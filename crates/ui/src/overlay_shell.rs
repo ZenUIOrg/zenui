@@ -63,6 +63,11 @@ impl OpenChangeGate {
         Self::default()
     }
 
+    /// 返回当前请求代际；用于跨同步订阅者通知校验是否已有更新的显式开合请求抢占。
+    pub(crate) fn generation(&self) -> u64 {
+        self.ask.get()
+    }
+
     /// 当一条请求因当前状态已是目标值而提前返回时，若此时正处于相反目标的外层回调内，
     /// 推进 `ask` 使外层过期而不覆盖内层意图。
     pub(crate) fn note_noop_target(&self, target_open: bool) {

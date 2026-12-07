@@ -1462,4 +1462,50 @@ fn overlay_host_rejects_concurrent_cross_runtime_mount_and_allows_reuse_after_un
         !rt_b.texts().iter().any(|t| t == "Runtime B Toast"),
         "toast on Runtime B must expire using Runtime B's own clock"
     );
+
+    // 3. 显式 `unmount(toaster_id)` 必须清空存活与排队 toast，重新推入新 toast 时不得复活旧条目。
+    let t_push_old = rt_b.spawn_task(scope_b, |_| ()).expect("spawn old toasts");
+    rt_b.task_done(t_push_old, {
+        let reg = reg.clone();
+        move |_| {
+            assert!(
+                reg.toast(ToastRequest::new("Stale Toast 1").persistent())
+                    .is_some()
+            );
+            assert!(
+                reg.toast(ToastRequest::new("Stale Toast 2").persistent())
+                    .is_some()
+            );
+            let toaster_id = reg
+                .entries()
+                .into_iter()
+                .find(|entry| entry.kind == OverlayEntryKind::Toaster)
+                .expect("toaster entry")
+                .id;
+            assert!(reg.unmount(toaster_id));
+            Ok(())
+        }
+    })
+    .expect("task unmount toaster");
+    rt_b.settle_tasks().expect("settle unmount toaster");
+    assert!(!rt_b.texts().iter().any(|t| t.starts_with("Stale Toast")));
+
+    let t_push_new = rt_b.spawn_task(scope_b, |_| ()).expect("spawn fresh toast");
+    rt_b.task_done(t_push_new, {
+        let reg = reg.clone();
+        move |_| {
+            assert!(
+                reg.toast(ToastRequest::new("Fresh Toast").persistent())
+                    .is_some()
+            );
+            Ok(())
+        }
+    })
+    .expect("task fresh toast");
+    rt_b.settle_tasks().expect("settle fresh toast");
+    assert!(rt_b.texts().iter().any(|t| t == "Fresh Toast"));
+    assert!(
+        !rt_b.texts().iter().any(|t| t.starts_with("Stale Toast")),
+        "unmounting toaster entry must clear prior live/queued toasts without resurrecting them"
+    );
 }

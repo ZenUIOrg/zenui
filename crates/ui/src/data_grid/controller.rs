@@ -1103,6 +1103,28 @@ impl GridInner {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
+        self.settle_with_column(
+            next_model,
+            update,
+            before_active,
+            force_focus,
+            None,
+            reason,
+            source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_with_column(
+        &self,
+        next_model: SelectionModel<TableRowKey>,
+        update: SelectionUpdate<TableRowKey>,
+        before_active: Option<TableRowKey>,
+        force_focus: Option<TableRowKey>,
+        next_column: Option<String>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
         if !self.commit_selection_or_cancel(
             next_model,
             update.selection_changed(),
@@ -1111,6 +1133,9 @@ impl GridInner {
             source,
         ) {
             return false;
+        }
+        if let Some(column) = next_column {
+            *self.active_column.borrow_mut() = Some(column);
         }
         self.remember_active();
         self.refresh();
@@ -1319,18 +1344,15 @@ impl GridInner {
             key: row,
             modifiers: event.modifiers(),
         });
-        let previous_column = self.active_column.borrow().clone();
-        *self.active_column.borrow_mut() = Some(column);
-        if !self.settle(
+        self.settle_with_column(
             next_model,
             update,
             before,
             Some(row),
+            Some(column),
             ChangeReason::ItemPress,
             source,
-        ) {
-            *self.active_column.borrow_mut() = previous_column;
-        }
+        );
     }
 
     pub(crate) fn on_row_click(&self, row: TableRowKey, event: &mut ClickEvent) {

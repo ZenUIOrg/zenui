@@ -755,4 +755,98 @@ fn controlled_value_clone_panic_and_replaced_pending_drop_stay_consistent() {
     );
     assert!(eq_calls.get() >= 4);
     *r_owner.borrow_mut() = None;
+
+    // 4. `poll_writeback` / `check_writeback_now` 在借用外比较 `PartialEq` 时，
+    //    若重入调用了 `sync(expected)` 或发起了新 `request()`，不得再写入过期的 `MissingWriteback` 诊断。
+    #[derive(Debug)]
+    struct ConvergeInEq {
+        id: u32,
+        owner: Rc<RefCell<Option<ControlledValue<ConvergeInEq>>>>,
+        sync_to: Rc<Cell<Option<u32>>>,
+        request_new: Rc<Cell<Option<u32>>>,
+    }
+    impl PartialEq for ConvergeInEq {
+        fn eq(&self, other: &Self) -> bool {
+            if let Some(cv) = self.owner.borrow().as_ref() {
+                if let Some(target) = self.sync_to.take() {
+                    let _ = cv.sync(ConvergeInEq {
+                        id: target,
+                        owner: Rc::clone(&self.owner),
+                        sync_to: Rc::clone(&self.sync_to),
+                        request_new: Rc::clone(&self.request_new),
+                    });
+                }
+                if let Some(next_id) = self.request_new.take() {
+                    let _ = cv.request(
+                        ConvergeInEq {
+                            id: next_id,
+                            owner: Rc::clone(&self.owner),
+                            sync_to: Rc::clone(&self.sync_to),
+                            request_new: Rc::clone(&self.request_new),
+                        },
+                        ChangeReason::ItemPress,
+                        Some(ChangeSource::Mouse),
+                        None,
+                        Duration::from_secs(10),
+                        |_, _| {},
+                    );
+                }
+            }
+            self.id == other.id
+        }
+    }
+    impl Clone for ConvergeInEq {
+        fn clone(&self) -> Self {
+            Self {
+                id: self.id,
+                owner: Rc::clone(&self.owner),
+                sync_to: Rc::clone(&self.sync_to),
+                request_new: Rc::clone(&self.request_new),
+            }
+        }
+    }
+
+    let c_owner: Rc<RefCell<Option<ControlledValue<ConvergeInEq>>>> = Rc::new(RefCell::new(None));
+    let sync_to = Rc::new(Cell::new(None));
+    let request_new = Rc::new(Cell::new(None));
+    let mk_conv = |id: u32| ConvergeInEq {
+        id,
+        owner: Rc::clone(&c_owner),
+        sync_to: Rc::clone(&sync_to),
+        request_new: Rc::clone(&request_new),
+    };
+    let ccv = ControlledValue::controlled("Select", "value", mk_conv(1));
+    *c_owner.borrow_mut() = Some(ccv.clone());
+
+    let _ = ccv.request(
+        mk_conv(2),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    sync_to.set(Some(2));
+    assert!(
+        ccv.poll_writeback(clock.now()).is_none(),
+        "re-entrant sync(expected) during poll_writeback PartialEq must suppress stale MissingWriteback"
+    );
+    assert!(ccv.take_diagnostics().is_empty());
+
+    let _ = ccv.request(
+        mk_conv(3),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    request_new.set(Some(4));
+    assert!(
+        ccv.check_writeback_now().is_none(),
+        "re-entrant newer request during check_writeback_now PartialEq must suppress stale MissingWriteback"
+    );
+    assert!(ccv.take_diagnostics().is_empty());
+    *c_owner.borrow_mut() = None;
 }

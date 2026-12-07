@@ -555,18 +555,20 @@ impl OverlayRegistry {
     ///
     /// 若移除的是活动中的 `confirm` 条目，会以 `(false, Imperative, Programmatic)`
     /// 结算其 [`ConfirmAnswer`] 并推进队列中的下一题；若移除的是 `toaster` 条目，
-    /// 会同步卸载宿主内的 `ToastHost`。
+    /// 会清空共享队列中的存活与排队 toast 并同步卸载宿主内的 `ToastHost`。
     pub fn unmount(&self, id: OverlayEntryId) -> bool {
-        let (removed, settled_cb, deferred_reg, listeners) = {
+        let (removed, settled_cb, cleared_toast, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             let before = state.entries.len();
             state.entries.retain(|entry| entry.id != id);
             let removed = state.entries.len() != before;
             let mut settled_cb = None;
+            let mut cleared_toast = None;
             let mut needs_sync = false;
             let mut deferred_reg = None;
             if state.toaster_entry == Some(id) {
                 state.toaster_entry = None;
+                cleared_toast = state.shared_toast.clone();
                 needs_sync = true;
             }
             if state
@@ -594,8 +596,11 @@ impl OverlayRegistry {
             } else {
                 Vec::new()
             };
-            (removed, settled_cb, deferred_reg, listeners)
+            (removed, settled_cb, cleared_toast, deferred_reg, listeners)
         };
+        if let Some(shared) = cleared_toast {
+            shared.clear_all();
+        }
         if let Some(reg) = deferred_reg {
             reg.note_schedule_changed();
         }

@@ -322,6 +322,8 @@ type ComboboxOpenCallback = dyn Fn(bool, ChangeDetails);
 ///
 /// 回调调用 [`ChangeDetails::cancel`] 在非受控模式下阻止本次提交，在受控模式下
 /// 撤回本次提案（不影响父级直接写入外部 signal）；生命周期强制关闭不可取消。
+/// 签名使用 `Fn` 以支持在受控回调内安全发起反向重入（如关闭回调内调用 `open()`），
+/// 需要可变状态时使用 `Signal` / `Cell` / `RefCell`。
 #[derive(Clone)]
 pub struct ComboboxOpenChange(Rc<ComboboxOpenCallback>);
 

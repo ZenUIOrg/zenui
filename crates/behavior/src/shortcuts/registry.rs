@@ -544,54 +544,77 @@ impl ShortcutRegistry {
         if input.default_prevented || input.composing {
             return None;
         }
-        let (platform, entries) = {
-            let inner = self.inner.borrow();
-            (inner.platform, inner.entries.clone())
-        };
-        let mut best: Option<(Entry, LayerOrder)> = None;
-        for entry in entries {
-            let Some(spec) = entry.keys.resolve() else {
-                continue;
+        let max_passes = self.inner.borrow().entries.len().saturating_add(1);
+        for _ in 0..max_passes {
+            let (platform, entries) = {
+                let inner = self.inner.borrow();
+                (inner.platform, inner.entries.clone())
             };
-            let Some(chord) =
-                spec.matched_with_code(input.key, input.code, input.modifiers, platform)
-            else {
-                continue;
-            };
-            if input.typing_in_input {
-                let allowed = match entry.options.allow_in_input {
-                    AllowInInput::Always => true,
-                    AllowInInput::Never => false,
-                    AllowInInput::Modifier => chord.has_command_modifier(platform),
-                };
-                if !allowed {
+            let mut best: Option<(Entry, LayerOrder)> = None;
+            for entry in entries {
+                if !self.is_registered(entry.id) {
                     continue;
                 }
-            }
-            let Some(order) = self.runnable_order(&entry, stack) else {
-                continue;
-            };
-            let beats = match &best {
-                None => true,
-                Some((prev, prev_order)) => {
-                    order > *prev_order || (order == *prev_order && entry.id > prev.id)
+                let Some(spec) = entry.keys.resolve() else {
+                    continue;
+                };
+                let Some(chord) =
+                    spec.matched_with_code(input.key, input.code, input.modifiers, platform)
+                else {
+                    continue;
+                };
+                if input.typing_in_input {
+                    let allowed = match entry.options.allow_in_input {
+                        AllowInInput::Always => true,
+                        AllowInInput::Never => false,
+                        AllowInInput::Modifier => chord.has_command_modifier(platform),
+                    };
+                    if !allowed {
+                        continue;
+                    }
                 }
-            };
-            if beats {
-                best = Some((entry, order));
+                let Some(order) = self.runnable_order(&entry, stack) else {
+                    continue;
+                };
+                if !self.is_registered(entry.id) {
+                    continue;
+                }
+                let beats = match &best {
+                    None => true,
+                    Some((prev, prev_order)) => {
+                        order > *prev_order || (order == *prev_order && entry.id > prev.id)
+                    }
+                };
+                if beats {
+                    best = Some((entry, order));
+                }
             }
+            let (winner, winner_order) = best?;
+            // 后续候选的 `when` / 动态 `keys` 回调可能注销了先前选中的 `winner`；
+            // 若 `winner` 已注销，基于当前实时注册表重试挑选。
+            if !self.is_registered(winner.id) {
+                continue;
+            }
+            if input.repeat && !winner.options.repeat {
+                return None;
+            }
+            if input.key == Key::Escape
+                && input.modifiers == Modifiers::default()
+                && stack.topmost_takes_escape_above(winner_order)
+            {
+                return None;
+            }
+            return Some((winner.id, winner.handler));
         }
-        let (winner, winner_order) = best?;
-        if input.repeat && !winner.options.repeat {
-            return None;
-        }
-        if input.key == Key::Escape
-            && input.modifiers == Modifiers::default()
-            && stack.topmost_takes_escape_above(winner_order)
-        {
-            return None;
-        }
-        Some((winner.id, winner.handler))
+        None
+    }
+
+    fn is_registered(&self, id: ShortcutId) -> bool {
+        self.inner
+            .borrow()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id)
     }
 
     fn runnable_order<T: Clone>(&self, entry: &Entry, stack: &PopupStack<T>) -> Option<LayerOrder> {

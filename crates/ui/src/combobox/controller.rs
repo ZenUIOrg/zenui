@@ -144,6 +144,9 @@ pub(crate) fn with_inner<R>(slot: &HandleSlot, run: impl FnOnce(&ComboboxInner) 
 /// 外点关闭；自动完成句柄与组合框句柄共用同一条弹层路径。
 pub(crate) fn handle_outside_press(slot: &HandleSlot, source: Option<ChangeSource>) {
     slot.write("outside_press", |inner| {
+        if !inner.sync_open_unless_preempted() {
+            return;
+        }
         let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, source);
     });
 }
@@ -151,6 +154,9 @@ pub(crate) fn handle_outside_press(slot: &HandleSlot, source: Option<ChangeSourc
 /// 焦点离开关闭。
 pub(crate) fn handle_focus_left(slot: &HandleSlot, source: Option<ChangeSource>) {
     slot.write("focus_left", |inner| {
+        if !inner.sync_open_unless_preempted() {
+            return;
+        }
         let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, source);
     });
 }
@@ -872,6 +878,15 @@ impl ComboboxInner {
         );
     }
 
+    fn sync_open_unless_preempted(&self) -> bool {
+        if self.open_source.controlled().is_none() {
+            return true;
+        }
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
+        self.open_gate.generation() == gate_before
+    }
+
     pub(crate) fn request_open(
         &self,
         open: bool,
@@ -884,6 +899,9 @@ impl ComboboxInner {
         }
         let id = self.id;
         if self.open_source.controlled().is_some() {
+            if !self.sync_open_unless_preempted() {
+                return false;
+            }
             if open {
                 self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source)
             } else if self.is_open() {
@@ -907,6 +925,9 @@ impl ComboboxInner {
     }
 
     pub(crate) fn toggle(&self, source: Option<ChangeSource>) {
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         if self.is_open() {
             let _ = self.request_open(false, ChangeReason::TriggerPress, source);
         } else {
@@ -995,7 +1016,9 @@ impl ComboboxInner {
         if self.is_disabled() {
             return;
         }
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         if !self.is_open() {
             let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
             let _ = self.request_open(true, ChangeReason::TriggerPress, source);
@@ -1012,7 +1035,9 @@ impl ComboboxInner {
             return;
         }
         let source = Some(ChangeSource::of_input(event.source(), None));
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         if proposed != self.is_open() {
             let _ = self.request_open(proposed, ChangeReason::TriggerPress, source);
         }
@@ -1022,6 +1047,9 @@ impl ComboboxInner {
         let modifiers = event.modifiers();
         let repeat = event.repeat();
         if modifiers.control() || modifiers.meta() {
+            return;
+        }
+        if !self.sync_open_unless_preempted() {
             return;
         }
         if self.is_disabled() {

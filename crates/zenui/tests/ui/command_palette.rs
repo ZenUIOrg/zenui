@@ -695,3 +695,165 @@ fn controlled_command_palette_empty_query_reopen_does_not_emit_redundant_query_c
     rt.settle_tasks().expect("settle 2");
     assert_eq!(*query_log.borrow(), vec![String::new()]);
 }
+
+#[test]
+fn controlled_command_palette_presyncs_before_close_and_aborts_on_preemption() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    // 1. 同回合 `open_sig.set(true); ctrl.close()` 与回调内同步写回+反向关闭
+    //    都必须交付 `on_open_change(false)` 并收敛为关闭。
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl_slot);
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            let ctrl = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .open(open_sig)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                        if open
+                            && veto_cb.get()
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <CommandPalette label="SyncPalette" commands={commands()} controller={ctrl} />
+            }
+        }
+    })
+    .expect("mount controlled palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!ctrl.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+
+    // 2. 预同步发出的 `on_query_change("")` 回调内重入 `close()->open()`：
+    //    外层陈旧的 `outside_press()` 必须被抢占放弃，不再发出过期 `OutsidePress`。
+    let ctrl2_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let open2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen2: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let preempted = Rc::new(Cell::new(false));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let ctrl2_slot = Rc::clone(&ctrl2_slot);
+        let open2_slot = Rc::clone(&open2_slot);
+        let seen2 = Rc::clone(&seen2);
+        let preempted = Rc::clone(&preempted);
+        move || {
+            let open_sig = signal(false);
+            let query_sig = signal(String::from("draft"));
+            *open2_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl2_slot);
+            let seen_cb = Rc::clone(&seen2);
+            let preempt_cb = Rc::clone(&preempted);
+            let ctrl = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .open(open_sig)
+                    .query(query_sig)
+                    .on_query_change(move |q: String| {
+                        if q.is_empty()
+                            && !preempt_cb.replace(true)
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                            c.open();
+                        }
+                    })
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                    }),
+            )?;
+            *ctrl2_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <CommandPalette label="PreemptPalette" commands={commands()} controller={ctrl} />
+            }
+        }
+    })
+    .expect("mount preempt palette");
+
+    let ctrl2 = ctrl2_slot.borrow().clone().expect("ctrl2");
+    let open_sig2 = open2_slot.borrow().expect("open_sig2");
+    let scope2 = rt2.task_scope();
+    let t_pre = rt2.spawn_task(scope2, |_| ()).expect("spawn preempt");
+    rt2.task_done(t_pre, {
+        let c = ctrl2.clone();
+        move |_| {
+            open_sig2.set(true);
+            c.outside_press();
+            assert!(open_sig2.get());
+            Ok(())
+        }
+    })
+    .expect("task preempt");
+    rt2.settle_tasks().expect("settle preempt");
+    rt2.settle_observations().expect("obs preempt");
+    assert!(preempted.get());
+    assert!(ctrl2.is_open());
+    assert_eq!(
+        *seen2.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "stale outer outside_press must abort when pre-sync on_query_change preempts open state"
+    );
+}

@@ -811,3 +811,88 @@ fn select_reentrant_opposite_open_change_supersedes_outer_in_both_modes() {
         "opposite-target controlled re-entry in Select must deliver nested callback without RefCell panic"
     );
 }
+
+#[test]
+fn controlled_select_presyncs_before_close_and_callback_writeback_reentry() {
+    use std::cell::Cell;
+
+    let handle = SelectHandle::new();
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let handle = handle.clone();
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let re_handle = handle.clone();
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="SyncSelect"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            seen_cb.borrow_mut().push((open, details.reason()));
+                            open_sig.set(open);
+                            if open && veto_cb.get() {
+                                re_handle.close();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount sync controlled select");
+
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let h = handle.clone();
+        move |_| {
+            open_sig.set(true);
+            h.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!handle.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let h = handle.clone();
+        move |_| {
+            h.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!handle.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+}

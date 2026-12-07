@@ -140,28 +140,28 @@ impl SelectHandle {
     /// 指针按下落在 trigger 与弹层之外。
     pub fn outside_press(&self) {
         self.controller.write("outside_press", |inner| {
-            inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
+            inner.dismiss_with_sync(PopupEvent::OutsidePress { hit: None }, None);
         });
     }
 
     /// 指针按下落在 trigger 与弹层之外并携带输入来源。
     pub fn outside_press_with_source(&self, source: ChangeSource) {
         self.controller.write("outside_press", |inner| {
-            inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, Some(source));
+            inner.dismiss_with_sync(PopupEvent::OutsidePress { hit: None }, Some(source));
         });
     }
 
     /// 焦点移动到 trigger 与弹层之外。
     pub fn focus_left(&self) {
         self.controller.write("focus_left", |inner| {
-            inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
+            inner.dismiss_with_sync(PopupEvent::FocusChanged { to: None }, None);
         });
     }
 
     /// 焦点移动到 trigger 与弹层之外并携带焦点移动来源。
     pub fn focus_left_with_source(&self, source: ChangeSource) {
         self.controller.write("focus_left", |inner| {
-            inner.dispatch_change(PopupEvent::FocusChanged { to: None }, Some(source));
+            inner.dismiss_with_sync(PopupEvent::FocusChanged { to: None }, Some(source));
         });
     }
 
@@ -313,7 +313,7 @@ impl SelectInner {
             let weak = weak.clone();
             Rc::new(move |source: Option<ChangeSource>| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.dispatch_change(PopupEvent::Escape, source);
+                    inner.dismiss_with_sync(PopupEvent::Escape, source);
                 }
             }) as Rc<dyn Fn(Option<ChangeSource>)>
         };
@@ -321,7 +321,7 @@ impl SelectInner {
             let weak = weak.clone();
             Rc::new(move |source: Option<ChangeSource>| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.dispatch_change(PopupEvent::FocusChanged { to: None }, source);
+                    inner.dismiss_with_sync(PopupEvent::FocusChanged { to: None }, source);
                 }
             }) as Rc<dyn Fn(Option<ChangeSource>)>
         };
@@ -538,6 +538,22 @@ impl SelectInner {
         );
     }
 
+    fn sync_open_unless_preempted(&self) -> bool {
+        if self.open_source.controlled().is_none() {
+            return true;
+        }
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
+        self.open_gate.generation() == gate_before
+    }
+
+    fn dismiss_with_sync(&self, event: PopupEvent, source: Option<ChangeSource>) {
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
+        self.dispatch_change(event, source);
+    }
+
     pub(crate) fn request_open(
         &self,
         open: bool,
@@ -547,6 +563,9 @@ impl SelectInner {
         let controlled = self.open_source.controlled().is_some();
         let id = self.id;
         if controlled {
+            if !self.sync_open_unless_preempted() {
+                return;
+            }
             // 显式意图先经 `on_open_change` 校验是否取消，再进入状态机记录
             // 失效后的重开资格并同步最终受控值。
             if open {
@@ -571,6 +590,9 @@ impl SelectInner {
     }
 
     fn toggle(&self, source: Option<ChangeSource>) {
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         self.request_open(!self.is_open(), ChangeReason::TriggerPress, source);
     }
 
@@ -581,7 +603,9 @@ impl SelectInner {
 
     pub(crate) fn trigger_click(&self, event: &mut ClickEvent) {
         event.consume();
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         if self.list.is_disabled() {
             return;
         }
@@ -591,7 +615,9 @@ impl SelectInner {
 
     pub(crate) fn trigger_change(&self, event: &mut ChangeEvent) {
         event.consume();
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         let proposed = event.proposed();
         if proposed != self.is_open() {
             let source = Some(ChangeSource::of_input(event.source(), None));
@@ -606,7 +632,9 @@ impl SelectInner {
         if modifiers.alt() {
             return;
         }
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         let source = Some(ChangeSource::Keyboard);
         if self.is_open() {
             match event.key() {

@@ -362,15 +362,16 @@ impl PopoverController {
     /// 程序化切换；只有声明 click 或 focus 触发器时生效。
     pub fn toggle(&self) {
         self.controller.write("toggle", |core_rc| {
-            let (sync_changed, sync_children, should_close) = {
-                let Ok(mut core) = core_rc.try_borrow_mut() else {
-                    return;
-                };
-                let (sync_changed, sync_children) = core.sync_from_source_collect();
-                let should_close = core.stack.is_open(core.id);
-                (sync_changed, sync_children, should_close)
+            if !self.sync_from_source_unless_preempted(core_rc) {
+                return;
+            }
+            let Some(should_close) = core_rc
+                .try_borrow()
+                .ok()
+                .map(|core| core.stack.is_open(core.id))
+            else {
+                return;
             };
-            self.flush_sync_effects(sync_changed, sync_children);
             if should_close {
                 self.request_close_with(ChangeReason::Imperative, None);
             } else {
@@ -547,13 +548,15 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (sync_changed, sync_children, action) = {
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return;
+        }
+        let action = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let triggers = core.options.triggers;
-            let (sync_changed, sync_children) = core.sync_from_source_collect();
-            let action = if triggers.contains(super::options::PopoverTrigger::CLICK) {
+            if triggers.contains(super::options::PopoverTrigger::CLICK) {
                 if core.hover_open && core.stack.is_open(core.id) {
                     // 悬停已经打开时，点击是“固定”而不是立即关闭；随后指针
                     // 离开不再触发悬停关闭。
@@ -570,10 +573,8 @@ impl PopoverController {
                 Action::Open
             } else {
                 Action::None
-            };
-            (sync_changed, sync_children, action)
+            }
         };
-        self.flush_sync_effects(sync_changed, sync_children);
         match action {
             Action::None => {}
             Action::Open => self.request_open_with(OpenCause::User, Some(source)),
@@ -585,7 +586,9 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return false;
         };
-        self.sync_from_source_and_flush();
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return false;
+        }
         let Some(open) = core_rc.try_borrow().ok().map(|core| core.is_open()) else {
             return false;
         };
@@ -635,7 +638,9 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return false;
         };
-        self.sync_from_source_and_flush();
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return false;
+        }
         let Some(open) = core_rc.try_borrow().ok().map(|core| core.is_open()) else {
             return false;
         };
@@ -730,7 +735,7 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (sync_changed, sync_children, should_open) = {
+        let proceed = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
@@ -741,15 +746,17 @@ impl PopoverController {
                     return;
                 }
             }
-            let (sync_changed, sync_children) = core.sync_from_source_collect();
-            let should_open = core
-                .options
+            true
+        };
+        if !proceed || !self.sync_from_source_unless_preempted(&core_rc) {
+            return;
+        }
+        let should_open = core_rc.try_borrow().is_ok_and(|core| {
+            core.options
                 .triggers
                 .contains(super::options::PopoverTrigger::FOCUS)
-                && !core.is_open();
-            (sync_changed, sync_children, should_open)
-        };
-        self.flush_sync_effects(sync_changed, sync_children);
+                && !core.is_open()
+        });
         if should_open {
             self.request_open_with(OpenCause::Focus, source);
         }
@@ -786,79 +793,64 @@ impl PopoverController {
     }
 
     fn request_open_with(&self, cause: OpenCause, source: Option<ChangeSource>) {
-        let Some(core_rc) = self.controller.target() else {
+        let Some(id) = self
+            .controller
+            .read(|core| core.try_borrow().ok().map(|core| core.id))
+            .flatten()
+        else {
             return;
         };
-        let (sync_changed, sync_children, event) = {
-            let Ok(mut core) = core_rc.try_borrow_mut() else {
-                return;
-            };
-            let (sync_changed, sync_children) = core.sync_from_source_collect();
-            let id = core.id;
-            let event = if core.open_signal.is_some() && core.stack.is_open(id) {
-                core.open_gate.note_noop_target(true);
-                None
-            } else {
-                Some(PopupEvent::RequestOpen {
-                    id,
-                    reason: cause.reason(),
-                })
-            };
-            (sync_changed, sync_children, event)
-        };
-        self.flush_sync_effects(sync_changed, sync_children);
-        if let Some(event) = event {
-            self.dispatch_change(event, source, None, Some(cause), false);
-        }
+        self.dispatch_change(
+            PopupEvent::RequestOpen {
+                id,
+                reason: cause.reason(),
+            },
+            source,
+            None,
+            Some(cause),
+            true,
+        );
     }
 
     fn request_close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        let Some(core_rc) = self.controller.target() else {
+        let Some(id) = self
+            .controller
+            .read(|core| core.try_borrow().ok().map(|core| core.id))
+            .flatten()
+        else {
             return;
         };
-        let (sync_changed, sync_children, event) = {
-            let Ok(mut core) = core_rc.try_borrow_mut() else {
-                return;
-            };
-            let (sync_changed, sync_children) = core.sync_from_source_collect();
-            let event = if !core.stack.is_open(core.id) {
-                core.open_gate.note_noop_target(false);
-                None
-            } else {
-                Some(PopupEvent::RequestClose {
-                    id: core.id,
-                    reason,
-                })
-            };
-            (sync_changed, sync_children, event)
-        };
-        self.flush_sync_effects(sync_changed, sync_children);
-        if let Some(event) = event {
-            let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
-            self.dispatch_change(event, source, cause, None, false);
-        }
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        self.dispatch_change(
+            PopupEvent::RequestClose { id, reason },
+            source,
+            cause,
+            None,
+            true,
+        );
     }
 
     fn hover_close_with(&self, source: Option<ChangeSource>) {
-        let Some(core_rc) = self.controller.target() else {
+        let Some(id) = self
+            .controller
+            .read(|core| core.try_borrow().ok().map(|core| core.id))
+            .flatten()
+        else {
             return;
         };
-        let (sync_changed, sync_children, event) = {
-            let Ok(mut core) = core_rc.try_borrow_mut() else {
-                return;
-            };
-            let (sync_changed, sync_children) = core.sync_from_source_collect();
-            // 指针离开不是外点：外点会移动焦点并可能关闭更深的层。悬停关闭走
-            // 与 tooltip 相同的 `RequestDismiss { reason: TriggerHover }` 路径，
-            // 不恢复焦点，仍由弹层栈拥有唯一的关闭顺序。
-            let event = PopupEvent::RequestDismiss {
-                id: core.id,
+        // 指针离开不是外点：外点会移动焦点并可能关闭更深的层。悬停关闭走
+        // 与 tooltip 相同的 `RequestDismiss { reason: TriggerHover }` 路径，
+        // 不恢复焦点，仍由弹层栈拥有唯一的关闭顺序。
+        self.dispatch_change(
+            PopupEvent::RequestDismiss {
+                id,
                 reason: ChangeReason::TriggerHover,
-            };
-            (sync_changed, sync_children, event)
-        };
-        self.flush_sync_effects(sync_changed, sync_children);
-        self.dispatch_change(event, source, None, None, false);
+            },
+            source,
+            None,
+            None,
+            true,
+        );
     }
 
     fn flush_sync_effects(&self, changed: bool, children: Vec<PopoverController>) {
@@ -870,17 +862,18 @@ impl PopoverController {
         }
     }
 
-    fn sync_from_source_and_flush(&self) {
-        let Some(core_rc) = self.controller.target() else {
-            return;
-        };
-        let (changed, children) = {
+    fn sync_from_source_unless_preempted(&self, core_rc: &RefCell<PopoverCore>) -> bool {
+        let (sync_changed, sync_children, gate, gate_before) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
-                return;
+                return false;
             };
-            core.sync_from_source_collect()
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
+            let (sync_changed, sync_children) = core.sync_from_source_collect();
+            (sync_changed, sync_children, gate, gate_before)
         };
-        self.flush_sync_effects(changed, children);
+        self.flush_sync_effects(sync_changed, sync_children);
+        gate.generation() == gate_before
     }
 
     fn dispatch_plain(&self, make_event: impl FnOnce(&PopoverCore) -> PopupEvent) {
@@ -919,14 +912,12 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (sync_changed, sync_children, preview, controlled, on_open_change, gate) = {
+        if sync_before && !self.sync_from_source_unless_preempted(&core_rc) {
+            return;
+        }
+        let (preview, controlled, on_open_change, gate) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
-            };
-            let (sync_changed, sync_children) = if sync_before {
-                core.sync_from_source_collect()
-            } else {
-                (false, Vec::new())
             };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
@@ -937,15 +928,12 @@ impl PopoverController {
                 }
             }
             (
-                sync_changed,
-                sync_children,
                 preview,
                 controlled,
                 core.options.on_open_change.clone(),
                 core.open_gate.clone(),
             )
         };
-        self.flush_sync_effects(sync_changed, sync_children);
         let Some((target_open, reason)) = preview else {
             return;
         };

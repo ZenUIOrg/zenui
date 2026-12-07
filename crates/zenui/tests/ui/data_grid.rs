@@ -1059,8 +1059,8 @@ fn data_grid_canceled_cell_click_preserves_previous_active_column() {
     .expect("declare cancel column grid window");
     let window = rt.show("main").expect("show grid window");
 
-    let cell_id = |rt: &Runtime, label: &str| {
-        rt.presentation_of(window)
+    let cell_id = |rt: &Runtime, win, label: &str| {
+        rt.presentation_of(win)
             .expect("snapshot")
             .elements()
             .find(|el| {
@@ -1072,7 +1072,7 @@ fn data_grid_canceled_cell_click_preserves_previous_active_column() {
     };
 
     // 1. 先点击第一行第 1 列（"B" / Name 列）建立活动列 `name`。
-    let name_b_cell = cell_id(&rt, "B");
+    let name_b_cell = cell_id(&rt, window, "B");
     rt.click_node(name_b_cell).expect("click B cell");
     assert_eq!(
         rt.presentation_of(window).expect("snapshot").focus(),
@@ -1082,7 +1082,7 @@ fn data_grid_canceled_cell_click_preserves_previous_active_column() {
     // 2. 开启选择取消并点击第二行第 2 列（"x" / Team 列）：取消后活动列必须保持在 `name`，
     //    随后按 ArrowDown 聚焦的应仍是 Name 列（"C"）而非被污染的 Team 列（"x"）。
     cancel_selection.set(true);
-    let team_x_cell = cell_id(&rt, "x");
+    let team_x_cell = cell_id(&rt, window, "x");
     rt.click_node(team_x_cell)
         .expect("canceled click on Team cell");
 
@@ -1103,5 +1103,64 @@ fn data_grid_canceled_cell_click_preserves_previous_active_column() {
         focused_label.as_deref(),
         Some("C"),
         "canceled cell click must restore previous active_column instead of keeping the clicked column"
+    );
+
+    // 3. 受控选择模式：在 `on_select` 取消另一列单元格点击时同样不提前改写 `active_column`。
+    let store2 = sorted_store();
+    let cancel2 = Rc::new(Cell::new(false));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.declare_windows({
+        let store = store2.clone();
+        let cancel2 = Rc::clone(&cancel2);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let cancel2 = Rc::clone(&cancel2);
+                let sel_sig = signal(Vec::<TableRowKey>::new());
+                view! {
+                    <DataGrid
+                        store={store}
+                        columns={columns()}
+                        selected={sel_sig}
+                        label="ControlledCancelColumnGrid"
+                        options={DataGridOptions::new()}
+                        on_select={move |keys: Vec<TableRowKey>, details: ChangeDetails| {
+                            if cancel2.get() {
+                                details.cancel();
+                            } else {
+                                sel_sig.set(keys);
+                            }
+                        }}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare controlled cancel column grid");
+    let win2 = rt2.show("main").expect("show controlled grid");
+    let b2 = cell_id(&rt2, win2, "B");
+    rt2.click_node(b2).expect("select B");
+    cancel2.set(true);
+    let x2 = cell_id(&rt2, win2, "x");
+    rt2.click_node(x2).expect("canceled click x");
+    cancel2.set(false);
+    rt2.keydown_node(b2, Key::ArrowDown)
+        .expect("arrow down in controlled grid");
+    let focused2 = rt2
+        .presentation_of(win2)
+        .expect("snapshot")
+        .focus()
+        .and_then(|id| {
+            rt2.presentation_of(win2)
+                .expect("snapshot")
+                .node(id)
+                .and_then(|node| node.label().map(str::to_owned))
+        });
+    assert_eq!(
+        focused2.as_deref(),
+        Some("C"),
+        "controlled canceled cell click must keep previous active_column aligned"
     );
 }

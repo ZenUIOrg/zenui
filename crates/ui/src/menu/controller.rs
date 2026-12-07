@@ -781,7 +781,9 @@ impl MenuInner {
     }
 
     fn dispatch_with_source(&self, event: MenuEvent<MenuId>, source: Option<ChangeSource>) {
-        self.sync_open();
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         self.sync_checked();
         self.dispatch_raw_with_source(event, source);
     }
@@ -891,6 +893,15 @@ impl MenuInner {
         self.apply_checked_keys(&keys);
     }
 
+    fn sync_open_unless_preempted(&self) -> bool {
+        if self.open.controlled().is_none() {
+            return true;
+        }
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
+        self.open_gate.generation() == gate_before
+    }
+
     /// 提交或提案一次打开值；回调先于提交运行，`cancel()` 在非受控下阻止提交，
     /// 在受控下撤回本次提案。
     pub(crate) fn request_open(
@@ -900,6 +911,9 @@ impl MenuInner {
         source: Option<ChangeSource>,
     ) {
         let controlled = self.open.controlled().is_some();
+        if controlled && !self.sync_open_unless_preempted() {
+            return;
+        }
         if !open && !self.is_open() {
             self.open_gate.note_noop_target(false);
             if controlled {
@@ -998,6 +1012,16 @@ impl MenuInner {
         let Some(popup) = &self.popup else {
             return;
         };
+        let is_lifecycle_event = matches!(
+            event,
+            PopupEvent::WindowHidden
+                | PopupEvent::WindowClosed
+                | PopupEvent::AnchorLost { .. }
+                | PopupEvent::AnchorVisibility { .. }
+        );
+        if !is_lifecycle_event && !self.sync_open_unless_preempted() {
+            return;
+        }
         let preview_reason = {
             let mut dry = popup.stack.borrow().clone();
             let (_, changes) = dry.apply(event).into_parts();
@@ -1153,6 +1177,9 @@ impl MenuInner {
     }
 
     pub(crate) fn toggle(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
         self.request_open(!self.is_open(), reason, source);
     }
 

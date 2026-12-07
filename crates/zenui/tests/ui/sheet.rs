@@ -319,3 +319,128 @@ fn sheet_cancel_withdraws_only_that_controlled_proposal() {
     assert_eq!(overlay_open(&runtime), Some(true));
     assert_eq!(seen.borrow().len(), 2);
 }
+
+#[test]
+fn controlled_sheet_presyncs_before_close_and_aborts_on_subscriber_preemption() {
+    use std::cell::Cell;
+
+    let ctrl_slot: Rc<RefCell<Option<SheetController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl_slot);
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            let ctrl = SheetController::new(
+                SheetOptions::default()
+                    .open(SheetOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                        if open
+                            && veto_cb.get()
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Sheet title="SyncSheet" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Sheet>
+            }
+        }
+    })
+    .expect("mount controlled sheet");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("sheet controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!ctrl.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+
+    // 订阅者于 `outside_press()` 预同步通知内执行 `close() -> open()` 抢占外层事件。
+    veto_open.set(false);
+    seen.borrow_mut().clear();
+    let sub_fired = Rc::new(Cell::new(false));
+    let _sub = ctrl.subscribe({
+        let c = ctrl.clone();
+        let fired = Rc::clone(&sub_fired);
+        move || {
+            if c.is_open() && !fired.replace(true) {
+                c.close();
+                c.open();
+            }
+        }
+    });
+    let t3 = rt.spawn_task(scope, |_| ()).expect("spawn 2");
+    rt.task_done(t3, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.outside_press();
+            assert!(open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 2");
+    rt.settle_tasks().expect("settle 2");
+    rt.settle_observations().expect("obs 2");
+    assert!(sub_fired.get());
+    assert!(ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ]
+    );
+}

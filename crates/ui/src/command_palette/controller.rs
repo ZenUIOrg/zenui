@@ -451,7 +451,7 @@ impl CommandPaletteController {
                     reason,
                 }
             };
-            self.dispatch_change(event, Some(source), false);
+            self.dispatch_change(event, Some(source), true);
         });
     }
 
@@ -485,6 +485,24 @@ impl CommandPaletteController {
             self.controller.write("close", |_| {});
             return;
         };
+        let (changed, query_callback, gate, gate_before) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
+            let (changed, cb) = core.sync_from_source();
+            (changed, cb, gate, gate_before)
+        };
+        if let Some((handler, text)) = query_callback {
+            handler.call(text);
+        }
+        if changed {
+            self.controller.notify();
+        }
+        if gate.generation() != gate_before {
+            return;
+        }
         let event = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
@@ -545,12 +563,14 @@ impl CommandPaletteController {
             self.controller.write("escape", |_| {});
             return false;
         };
-        let (is_open, changed, query_callback) = {
+        let (changed, query_callback, gate, gate_before) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
             let (changed, cb) = core.sync_from_source();
-            (core.stack.is_open(core.id), changed, cb)
+            (changed, cb, gate, gate_before)
         };
         if let Some((handler, text)) = query_callback {
             handler.call(text);
@@ -558,6 +578,12 @@ impl CommandPaletteController {
         if changed {
             self.controller.notify();
         }
+        if gate.generation() != gate_before {
+            return false;
+        }
+        let is_open = core_rc
+            .try_borrow()
+            .is_ok_and(|core| core.stack.is_open(core.id));
         if !is_open {
             return false;
         }
@@ -637,14 +663,30 @@ impl CommandPaletteController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (preview, controlled, on_open_change, pre_changed, pre_query_cb, gate) = {
+        if sync_before {
+            let (pre_changed, pre_query_cb, gate, gate_before) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                let gate = core.open_gate.clone();
+                let gate_before = gate.generation();
+                let (pre_changed, pre_query_cb) = core.sync_from_source();
+                (pre_changed, pre_query_cb, gate, gate_before)
+            };
+            if let Some((handler, text)) = pre_query_cb {
+                handler.call(text);
+            }
+            if pre_changed {
+                self.controller.notify();
+            }
+            // 同步通知或查询回调期间若重入了更新的开合请求，外层事件已过期，立即放弃。
+            if gate.generation() != gate_before {
+                return;
+            }
+        }
+        let (preview, controlled, on_open_change, gate) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
-            };
-            let (pre_changed, pre_query_cb) = if sync_before {
-                core.sync_from_source()
-            } else {
-                (false, None)
             };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
@@ -658,17 +700,9 @@ impl CommandPaletteController {
                 preview,
                 controlled,
                 core.options.on_open_change.clone(),
-                pre_changed,
-                pre_query_cb,
                 core.open_gate.clone(),
             )
         };
-        if let Some((handler, text)) = pre_query_cb {
-            handler.call(text);
-        }
-        if pre_changed {
-            self.controller.notify();
-        }
         let Some((target_open, reason)) = preview else {
             return;
         };

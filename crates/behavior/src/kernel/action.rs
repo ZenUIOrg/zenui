@@ -5,8 +5,9 @@
 //!   进行中拒绝重复进入，结算（成功或失败）后自动退出 `pending`；
 //! - 动作发起时的 [`ChangeSource`] 随 [`ActionDetails`] 跨异步边界传回成功回调；
 //!   调用方在异步完成后若继续触发下游变更（如保存后关闭对话框），通过
-//!   [`ActionDetails::resolve_change`] 或 [`ActionDetails::change_options`] 显式携带该
-//!   来源即可保留原始触发者（包括 `Agent`），不携带则按 `Programmatic` 报告；
+//!   [`ActionDetails::resolve_change`] 或 [`ActionDetails::change_options`] 显式传递：
+//!   对默认程序化原因（`Imperative`）仅 [`ChangeSource::Agent`] 跨异步保留，其余交互来源
+//!   按 `resolve_source` 规则收敛为 `Programmatic`（传入交互原因时则保留原输入来源）；
 //! - 同步或异步失败进入 [`ActionRunner::error`] 状态而不是逃逸为未处理异常；
 //! - 组件卸载（[`ActionRunner::bind_owner`] / [`ActionRunner::dispose`]）立即取消
 //!   未完成的异步工作并失效令牌，迟到结果不产生任何状态变化或回调；

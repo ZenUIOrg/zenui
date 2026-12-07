@@ -244,7 +244,7 @@ impl SheetController {
         else {
             return;
         };
-        self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, false);
+        self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, true);
     }
 
     fn close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
@@ -255,7 +255,7 @@ impl SheetController {
         else {
             return;
         };
-        self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, false);
+        self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, true);
     }
 
     /// 把组件本次挂载的触发器与面板交给控制器。
@@ -326,17 +326,20 @@ impl SheetController {
             self.controller.write("escape", |_| {});
             return false;
         };
-        let (synced, is_open, pre_closes, on_close) = {
+        let (synced, pre_closes, on_close, gate, gate_before) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
             let mut pre_closes = Vec::new();
             let synced = core.sync_from_source(&mut pre_closes);
             (
                 synced,
-                core.stack.is_open(core.id),
                 pre_closes,
                 core.options.on_close.clone(),
+                gate,
+                gate_before,
             )
         };
         if synced {
@@ -347,6 +350,12 @@ impl SheetController {
                 handler.call(reason);
             }
         }
+        if gate.generation() != gate_before {
+            return false;
+        }
+        let is_open = core_rc
+            .try_borrow()
+            .is_ok_and(|core| core.stack.is_open(core.id));
         if !is_open {
             return false;
         }
@@ -418,15 +427,39 @@ impl SheetController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (synced, preview, controlled, on_open_change, on_close, pre_closes, gate) = {
+        if sync_before {
+            let (synced, on_close, pre_closes, gate, gate_before) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                let gate = core.open_gate.clone();
+                let gate_before = gate.generation();
+                let mut pre_closes = Vec::new();
+                let synced = core.sync_from_source(&mut pre_closes);
+                (
+                    synced,
+                    core.options.on_close.clone(),
+                    pre_closes,
+                    gate,
+                    gate_before,
+                )
+            };
+            if synced {
+                self.controller.notify();
+            }
+            if let Some(handler) = &on_close {
+                for reason in pre_closes {
+                    handler.call(reason);
+                }
+            }
+            // 同步通知期间若订阅者或关闭回调重入了更新的开合请求，外层事件已过期，立即放弃。
+            if gate.generation() != gate_before {
+                return;
+            }
+        }
+        let (preview, controlled, on_open_change, gate) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
-            };
-            let mut pre_closes = Vec::new();
-            let synced = if sync_before {
-                core.sync_from_source(&mut pre_closes)
-            } else {
-                false
             };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
@@ -437,23 +470,12 @@ impl SheetController {
                 }
             }
             (
-                synced,
                 preview,
                 controlled,
                 core.options.on_open_change.clone(),
-                core.options.on_close.clone(),
-                pre_closes,
                 core.open_gate.clone(),
             )
         };
-        if synced {
-            self.controller.notify();
-        }
-        if let Some(handler) = &on_close {
-            for reason in pre_closes {
-                handler.call(reason);
-            }
-        }
         let Some((target_open, reason)) = preview else {
             return;
         };

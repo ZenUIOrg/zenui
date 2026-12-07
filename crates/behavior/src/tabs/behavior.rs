@@ -217,6 +217,15 @@ impl<T: Clone + 'static> Behavior for TabsBehavior<T> {
                 }
                 finish(next, changed, commands)
             }
+            TabsEvent::SyncFocus(index) => {
+                let (roving, _) = self.roving_event(state, RovingEvent::Focus(index));
+                let mut next = state.clone();
+                let changed = roving.is_some();
+                if let Some(roving) = roving {
+                    next.roving = roving;
+                }
+                finish(next, changed, Vec::new())
+            }
             TabsEvent::FocusLost => self.navigation(state, RovingEvent::FocusLost),
             TabsEvent::SetPreferred(preferred) => {
                 let (roving, commands) =

@@ -624,3 +624,86 @@ fn shortcut_unregister_and_clear_drop_handlers_outside_borrow() {
             .is_some()
     );
 }
+
+#[test]
+fn shortcut_when_guard_unregistering_another_entry_prevents_unregistered_winner() {
+    let stack = stack();
+    let input = ShortcutInput::new(Key::Character('k'), mods(false, true, false, false));
+
+    // 1. 先注册 A 再注册更高优先级 B：A 的 `when` 守卫注销 B 并返回 true，最终执行 A 且绝不执行已注销的 B。
+    let reg = ShortcutRegistry::new();
+    let id_b_slot: Rc<Cell<Option<zenui_behavior::shortcuts::ShortcutId>>> =
+        Rc::new(Cell::new(None));
+    let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let id_a = reg
+        .register(
+            "mod+k",
+            ShortcutOptions::new().with_when({
+                let reg = reg.clone();
+                let id_b_slot = Rc::clone(&id_b_slot);
+                move || {
+                    if let Some(id_b) = id_b_slot.take() {
+                        reg.unregister(id_b);
+                    }
+                    true
+                }
+            }),
+            {
+                let log = Rc::clone(&log);
+                move |_| log.borrow_mut().push("A")
+            },
+        )
+        .expect("register A");
+    let id_b = reg
+        .register("mod+k", ShortcutOptions::new(), {
+            let log = Rc::clone(&log);
+            move |_| log.borrow_mut().push("B")
+        })
+        .expect("register B");
+    id_b_slot.set(Some(id_b));
+
+    let fired = reg.dispatch(&input, &stack);
+    assert_eq!(fired, Some(id_a));
+    assert_eq!(*log.borrow(), vec!["A"]);
+
+    // 2. 反序场景：先注册高优先级（Persistent 层）B，再注册低优先级（Page 层）A；
+    //    B 先被选为临时胜出者，随后 A 的 `when` 注销 B 并返回 true -> 重试后改由存活的 A 胜出。
+    let reg2 = ShortcutRegistry::new();
+    let id_b2_slot: Rc<Cell<Option<zenui_behavior::shortcuts::ShortcutId>>> =
+        Rc::new(Cell::new(None));
+    let log2: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let id_b2 = reg2
+        .register(
+            "mod+k",
+            ShortcutOptions::new().with_layer(ShortcutLayer::Persistent),
+            {
+                let log = Rc::clone(&log2);
+                move |_| log.borrow_mut().push("B2")
+            },
+        )
+        .expect("register B2");
+    let id_a2 = reg2
+        .register(
+            "mod+k",
+            ShortcutOptions::new().with_when({
+                let reg = reg2.clone();
+                let id_b2_slot = Rc::clone(&id_b2_slot);
+                move || {
+                    if let Some(id) = id_b2_slot.take() {
+                        reg.unregister(id);
+                    }
+                    true
+                }
+            }),
+            {
+                let log = Rc::clone(&log2);
+                move |_| log.borrow_mut().push("A2")
+            },
+        )
+        .expect("register A2");
+    id_b2_slot.set(Some(id_b2));
+
+    let fired2 = reg2.dispatch(&input, &stack);
+    assert_eq!(fired2, Some(id_a2));
+    assert_eq!(*log2.borrow(), vec!["A2"]);
+}

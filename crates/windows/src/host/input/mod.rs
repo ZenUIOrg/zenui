@@ -174,7 +174,10 @@ impl Host {
             window.hovered = None;
             let report = self
                 .runtime
-                .blur_in(window.ctx)
+                .blur_in_with_origin(
+                    window.ctx,
+                    zenui_runtime::FocusOrigin::Pointer(Some(sample.pointer_type)),
+                )
                 .map_err(HostError::WindowState)?;
             self.surface_report(Some(window.ctx.key()), &report);
             self.refresh_cursor(window);

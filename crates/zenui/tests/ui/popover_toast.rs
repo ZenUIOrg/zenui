@@ -1298,3 +1298,94 @@ fn controlled_popover_ignored_hover_open_does_not_poison_programmatic_open_and_t
         "hover and focus pause/resume transitions must notify ToastQueue subscribers"
     );
 }
+
+#[test]
+fn controlled_popover_presyncs_before_close_and_callback_writeback_reentry() {
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl_slot);
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                        if open
+                            && veto_cb.get()
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Popover
+                    label="SyncPopover"
+                    trigger_label="SyncPopover trigger"
+                    controller={ctrl}
+                    trigger={trigger("SyncPopover")}
+                >
+                    <text>"Body"</text>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount sync controlled popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("popover controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!ctrl.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+}

@@ -558,6 +558,7 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                     let pending = inner.pending.take()?;
                     inner.version = inner.version.wrapping_add(1);
                     Some((
+                        inner.version,
                         pending,
                         Rc::clone(&inner.committed),
                         inner.component,
@@ -567,8 +568,8 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                 _ => None,
             }
         };
-        let (pending, committed_snap, component, key) = taken?;
-        self.finish_writeback_check(pending, committed_snap, component, key)
+        let (check_version, pending, committed_snap, component, key) = taken?;
+        self.finish_writeback_check(check_version, pending, committed_snap, component, key)
     }
 
     /// 立即结算未回写检查（用于已知父级已完成本轮同步的场景）。
@@ -587,18 +588,20 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             let pending = inner.pending.take()?;
             inner.version = inner.version.wrapping_add(1);
             Some((
+                inner.version,
                 pending,
                 Rc::clone(&inner.committed),
                 inner.component,
                 inner.key,
             ))
         };
-        let (pending, committed_snap, component, key) = taken?;
-        self.finish_writeback_check(pending, committed_snap, component, key)
+        let (check_version, pending, committed_snap, component, key) = taken?;
+        self.finish_writeback_check(check_version, pending, committed_snap, component, key)
     }
 
     fn finish_writeback_check(
         &self,
+        check_version: u64,
         pending: PendingRequest<T>,
         committed_snap: Rc<T>,
         component: &'static str,
@@ -624,7 +627,9 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         };
         let sink = {
             let mut inner = self.inner.borrow_mut();
-            if inner.disposed {
+            // 比较或析构期间若发生重入 `sync` / 新 `request` / `dispose`（推进了版本号），
+            // 说明旧待检快照已过期，放弃写入过时的 `MissingWriteback` 诊断。
+            if inner.disposed || inner.version != check_version {
                 return None;
             }
             inner.record_diagnostic(diagnostic.clone())

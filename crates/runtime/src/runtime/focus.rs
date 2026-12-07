@@ -338,6 +338,15 @@ impl Runtime {
     /// 宿主按可恢复诊断处理；只有调用约定失败（重入、其他 Runtime、已关闭的
     /// 窗口）返回 [`WindowError`]。
     pub fn blur_in(&mut self, window: WindowCtx) -> Result<TurnReport, WindowError> {
+        self.blur_in_with_origin(window, FocusOrigin::Programmatic)
+    }
+
+    /// 清除指定窗口的焦点并附带本次失焦的来源（例如指针按在空白/禁用区域时为 `Pointer`）。
+    pub fn blur_in_with_origin(
+        &mut self,
+        window: WindowCtx,
+        origin: FocusOrigin,
+    ) -> Result<TurnReport, WindowError> {
         let _turn = self
             .begin_direct_turn()
             .map_err(|_| WindowError::State(REENTRANT_TURN))?;
@@ -358,7 +367,7 @@ impl Runtime {
             let mut report = TurnReport::default();
             // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
             // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
-            let result = self.move_focus(tree, None, FocusOrigin::Programmatic);
+            let result = self.move_focus(tree, None, origin);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
             if diff.moved {

@@ -68,7 +68,8 @@ impl std::fmt::Debug for SelectOpen {
 /// 回调在状态提交或记录提案之前运行：`details.cancel()` 在非受控模式下阻止
 /// 提交并保留原状态，在受控模式下撤回本次提案（父级自己写入 signal 仍然生
 /// 效）。生命周期强制关闭（锚点失效/隐藏、窗口隐藏/关闭）也会通知 `false`，
-/// 强制生命周期关闭不能被取消。
+/// 强制生命周期关闭不能被取消。签名使用 `Fn` 以支持在受控回调内安全发起反向重入，
+/// 需要可变状态时使用 `Signal` / `Cell` / `RefCell`。
 #[derive(Clone)]
 pub struct SelectOpenChange(Rc<dyn Fn(bool, ChangeDetails)>);
 

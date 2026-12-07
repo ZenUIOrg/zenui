@@ -113,6 +113,11 @@ impl TabsAdapter {
                             .host
                             .dispatch(&self.key, TabsEvent::SetSelected(previous_selected));
                     }
+                    // `SetSelected` 会把 roving tab stop 移回旧选择项；若真实焦点已落在其他 tab
+                    // （例如手动激活指针点击取消），须把 tab stop 同步回真实焦点所在 tab 保持二者一致。
+                    if let Some(focused) = self.focused {
+                        let _ = self.host.dispatch(&self.key, TabsEvent::SyncFocus(focused));
+                    }
                 }
             }
         }

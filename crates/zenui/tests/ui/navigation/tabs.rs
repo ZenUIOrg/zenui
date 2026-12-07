@@ -836,3 +836,66 @@ fn tabs_automatic_activation_focus_origin_distinguishes_keyboard_a11y_and_progra
         ]
     );
 }
+
+#[test]
+fn canceled_manual_tabs_pointer_click_keeps_focus_and_roving_tab_stop_aligned() {
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount(move || {
+        view! {
+            <Tabs
+                tabs={vec![
+                    TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                        view! { <text>"alpha body"</text> }
+                    }),
+                    TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                        view! { <text>"beta body"</text> }
+                    }),
+                ]}
+                selected={TabsSelection::from(0usize)}
+                on_change={move |_index: usize, details: ChangeDetails| {
+                    details.cancel();
+                }}
+                options={TabsOptions::default().manual()}
+            />
+        }
+    })
+    .expect("mount manual tabs");
+
+    let alpha = label_id(&rt, "Alpha");
+    let beta = label_id(&rt, "Beta");
+    rt.focus_node(alpha).expect("focus Alpha");
+
+    // 模拟宿主先在指针按下时聚焦 Beta，再派发点击；回调取消选择后：
+    // 选中态保留在 Alpha，真实焦点在 Beta，且 roving tab stop（tab-index=0）必须与真实焦点保持一致在 Beta。
+    rt.focus_node_with_origin(beta, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("pointer focus Beta");
+    click_pointer_type(&mut rt, beta, PointerType::Mouse, 100);
+
+    let snap = snapshot(&rt);
+    assert_eq!(snap.focus(), Some(beta), "real focus must stay on Beta");
+    assert_eq!(
+        state(
+            role_label(&snap, Role::Tab, "Alpha"),
+            SnapshotState::Selected
+        ),
+        Some(true),
+        "canceled selection must stay on Alpha"
+    );
+    assert_eq!(
+        state(
+            role_label(&snap, Role::Tab, "Beta"),
+            SnapshotState::Selected
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        tab_stop(role_label(&snap, Role::Tab, "Beta")),
+        Some(true),
+        "roving tab stop must stay aligned with focused tab Beta after cancel"
+    );
+    assert_eq!(
+        tab_stop(role_label(&snap, Role::Tab, "Alpha")),
+        Some(false),
+        "non-focused tab Alpha must not steal tab-index=0 while Beta holds real focus"
+    );
+}

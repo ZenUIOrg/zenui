@@ -788,3 +788,165 @@ fn controlled_dialog_external_close_sync_in_escape_notifies_subscribers() {
         "same-value re-entrant open() must deduplicate"
     );
 }
+
+#[test]
+fn controlled_dialog_presyncs_before_close_and_aborts_stale_event_on_subscriber_preemption() {
+    // 1. 受控 Dialog：同回合 `open_sig.set(true); ctrl.close()` 与回调内同步写回+反向关闭
+    //    （`open_sig.set(open); if open { ctrl.close(); }`）均必须交付 `on_open_change(false)` 并最终保持关闭。
+    let ctrl_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl_slot);
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            let ctrl = DialogController::new(
+                DialogOptions::default()
+                    .open(zenui::ui::DialogOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                        if open
+                            && veto_cb.get()
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Dialog title="SyncClose" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Dialog>
+            }
+        }
+    })
+    .expect("mount controlled dialog");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("dialog controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    // 1a. 同一事件/任务回合内先写 open_sig = true 再调用 ctrl.close()。
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn same-turn close");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.close();
+            Ok(())
+        }
+    })
+    .expect("task same-turn close");
+    rt.settle_tasks().expect("settle same-turn close");
+    rt.settle_observations().expect("settle obs 1a");
+    assert!(!ctrl.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    // 1b. 回调同步写回 open_sig = true 后立即重入 ctrl.close()。
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn veto open");
+    rt.task_done(t2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task veto open");
+    rt.settle_tasks().expect("settle veto open");
+    rt.settle_observations().expect("settle obs 1b");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+
+    // 2. 订阅者在 `outside_press()` 的预同步通知内执行 `close() -> open()`：
+    //    外层陈旧的 `outside_press()` 必须被抢占放弃，不再向父级发出过期的 `on_open_change(false)`。
+    let ctrl2_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let sig2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen2: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let ctrl2_slot = Rc::clone(&ctrl2_slot);
+        let sig2_slot = Rc::clone(&sig2_slot);
+        let seen2 = Rc::clone(&seen2);
+        move || {
+            let open_sig = signal(false);
+            *sig2_slot.borrow_mut() = Some(open_sig);
+            let seen_cb = Rc::clone(&seen2);
+            let ctrl = DialogController::new(
+                DialogOptions::default()
+                    .open(zenui::ui::DialogOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                    }),
+            )?;
+            *ctrl2_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Dialog title="PreemptOutside" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Dialog>
+            }
+        }
+    })
+    .expect("mount preempt dialog");
+
+    let ctrl2 = ctrl2_slot.borrow().clone().expect("ctrl2");
+    let open_sig2 = sig2_slot.borrow().expect("open_sig2");
+    let sub_fired = Rc::new(Cell::new(false));
+    let _sub2 = ctrl2.subscribe({
+        let c = ctrl2.clone();
+        let fired = Rc::clone(&sub_fired);
+        move || {
+            if c.is_open() && !fired.replace(true) {
+                c.close();
+                c.open();
+            }
+        }
+    });
+    let scope2 = rt2.task_scope();
+    let t_pre = rt2.spawn_task(scope2, |_| ()).expect("spawn preempt");
+    rt2.task_done(t_pre, {
+        let c = ctrl2.clone();
+        move |_| {
+            open_sig2.set(true);
+            c.outside_press();
+            assert!(open_sig2.get());
+            Ok(())
+        }
+    })
+    .expect("task preempt");
+    rt2.settle_tasks().expect("settle preempt");
+    rt2.settle_observations().expect("settle obs 2");
+    assert!(sub_fired.get());
+    assert!(
+        ctrl2.is_open(),
+        "stale outer outside_press must not override subscriber close()->open()"
+    );
+    assert_eq!(
+        *seen2.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "outer OutsidePress must not fire after subscriber preemption"
+    );
+}

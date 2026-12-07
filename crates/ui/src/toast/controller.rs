@@ -288,6 +288,28 @@ impl SharedToastCore {
         }
     }
 
+    /// 显式卸载 `toaster` 条目时清空全部排队与可见 toast，避免旧条目在无宿主计时器下冻结或下次重新挂载时复活。
+    pub(crate) fn clear_all(&self) {
+        let changed = self.core.try_borrow_mut().is_ok_and(|mut core| {
+            let Some(state) = core.host.state(&core.key) else {
+                return false;
+            };
+            let pending: Vec<ToastId> = state.pending().collect();
+            let visible: Vec<ToastId> = state.visible().collect();
+            let mut any = false;
+            for id in pending {
+                any |= core.dismiss(id, ChangeReason::Imperative, None);
+            }
+            for id in visible {
+                any |= core.dismiss(id, ChangeReason::Imperative, None);
+            }
+            any
+        });
+        if changed {
+            self.controller.notify();
+        }
+    }
+
     /// 为当前正在挂载的 `<OverlayHost>` 构造由该宿主 owner 拥有的 lane signal；
     /// `populate_current` 为真时直接以当前可见快照初始化（不调用 `Signal::set`）。
     pub(crate) fn create_signals(
