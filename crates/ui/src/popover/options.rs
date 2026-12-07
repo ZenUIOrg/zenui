@@ -7,6 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Memo, Signal};
 use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
 
@@ -90,28 +91,27 @@ impl Default for PopoverOpen {
 
 /// 打开状态变化回调。
 ///
-/// 受控模式下每次用户意图产生一次调用，参数是提案值；生命周期原因（锚点
-/// 失效/隐藏、窗口隐藏/关闭、父层关闭）强制关闭时也调用一次 `false`，父级
-/// 据此同步外部 signal。回调可以同步写入 signal。非受控模式不调用该回调：
-/// 控制器自己的打开信号与弹层栈就是权威。回调必须可重复调用。
-///
-/// 回调只带打开值，不带关闭原因；关闭原因由弹层栈在内部记录。
+/// 无论非受控还是受控，都在提交或记录提案前以 `(open, details)` 调用一次；
+/// 回调调用 [`ChangeDetails::cancel`] 在非受控模式下阻止本次提交，在受控模式
+/// 下撤回本次提案（父级直接写入外部 signal 仍会收敛）。生命周期原因（锚点
+/// 失效/隐藏、窗口隐藏/关闭、父层关闭）强制关闭时也以 `(false, details)` 通知
+/// 一次，不可取消。回调可以同步写入 signal，必须可重复调用。
 #[derive(Clone)]
-pub struct PopoverChangeHandler(Rc<dyn Fn(bool)>);
+pub struct PopoverChangeHandler(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl PopoverChangeHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, open: bool) {
-        (self.0)(open);
+    pub fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
     }
 }
 
-impl<F: Fn(bool) + 'static> From<F> for PopoverChangeHandler {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for PopoverChangeHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

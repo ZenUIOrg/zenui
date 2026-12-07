@@ -176,7 +176,7 @@ pub(crate) fn mount_date_range_picker(
             .align(align)
             .offset(4.0);
         if let Some(handler) = on_open_change {
-            options = options.on_open_change(PopoverChangeHandler::new(move |open| {
+            options = options.on_open_change(PopoverChangeHandler::new(move |open, _details| {
                 handler.call(open);
             }));
         }

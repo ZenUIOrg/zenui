@@ -323,7 +323,7 @@ fn a_controlled_source_only_opens_after_the_parent_writes_the_signal() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             *capture.borrow_mut() = Some((controller.clone(), open));
             let toggle = controller.clone();
@@ -364,7 +364,7 @@ fn a_controlled_close_waits_for_the_parent_and_converges() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             *capture.borrow_mut() = Some((controller.clone(), open));
             let close = controller.clone();
@@ -418,7 +418,7 @@ fn a_controlled_lifecycle_close_notifies_the_parent() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             let anchor = controller.clone();
             view! {
@@ -543,7 +543,7 @@ fn a_controlled_child_is_notified_when_the_parent_closes() {
                 &parent,
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open_signal))
-                    .on_open_change(move |open: bool| record.borrow_mut().push(open)),
+                    .on_open_change(move |open: bool, _| record.borrow_mut().push(open)),
             )?;
             *capture.borrow_mut() = Some((parent.clone(), child.clone()));
             let open_parent = parent.clone();

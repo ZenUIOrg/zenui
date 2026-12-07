@@ -5,14 +5,15 @@
 
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
-    Button, ButtonOptions, Popover, PopoverController, PopoverOptions, ToastHost, ToastOptions,
-    ToastQueue, ToastRequest,
+    Button, ButtonOptions, Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOpen,
+    PopoverOptions, PopoverTrigger, ToastHost, ToastOptions, ToastQueue, ToastRequest,
 };
 
 fn trigger(text: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static {
@@ -203,4 +204,291 @@ fn a_controller_can_be_created_and_cloned_before_mount() {
     let controller = slot.borrow().clone().expect("controller");
     runtime.click_label("Programmatic").expect("open");
     assert!(controller.is_open());
+}
+
+type SeenOpen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+
+fn label_id(runtime: &Runtime, label: &str) -> NodeId {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label(label)
+        .unwrap_or_else(|| panic!("labelled element `{label}`"))
+        .id()
+}
+
+fn send_pointer(
+    runtime: &mut Runtime,
+    kind: PointerEventKind,
+    pointer_type: PointerType,
+    target: Option<NodeId>,
+) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = target.map(|node| HitPath::new(vec![HitLevel::new(node, rect)]));
+    let mut input =
+        PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0)).with_hit_path(path);
+    if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
+        input = input.with_button(Some(MouseButton::Primary)).with_buttons(
+            if kind == PointerEventKind::Down {
+                PointerButtons::new(true, false, false)
+            } else {
+                PointerButtons::NONE
+            },
+        );
+    }
+    runtime.dispatch_pointer(input).expect("pointer turn");
+}
+
+#[test]
+fn popover_focus_open_and_hover_leave_close_are_observable_on_public_callback() {
+    // 1. 焦点打开（TriggerFocus）在公开回调上直接断言。
+    let focus_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let mut focus_rt = Runtime::with_clock(FakeClock::new());
+    focus_rt
+        .mount({
+            let log = Rc::clone(&focus_log);
+            move || {
+                let controller = PopoverController::new(
+                    PopoverOptions::default()
+                        .triggers(PopoverTrigger::FOCUS)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            log.borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                        }),
+                )?;
+                view! {
+                    <Popover
+                        label="Focus panel"
+                        trigger_label="Focus trigger"
+                        controller={controller}
+                        trigger={trigger("Focus trigger")}
+                    >
+                        <text>"Focused body"</text>
+                    </Popover>
+                }
+            }
+        })
+        .expect("mount focus popover");
+    let trigger_id = label_id(&focus_rt, "Focus trigger");
+    focus_rt.focus_node(trigger_id).expect("focus trigger");
+    assert_eq!(
+        *focus_log.borrow(),
+        vec![(true, ChangeReason::TriggerFocus, ChangeSource::Programmatic)]
+    );
+
+    // 2. 悬停进入打开与悬停离开关闭（TriggerHover + 真实指针来源）在公开回调上直接断言。
+    let hover_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let mut hover_rt = Runtime::with_clock(FakeClock::new());
+    hover_rt
+        .mount({
+            let log = Rc::clone(&hover_log);
+            move || {
+                let controller = PopoverController::new(
+                    PopoverOptions::default()
+                        .triggers(PopoverTrigger::HOVER)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            log.borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                        }),
+                )?;
+                view! {
+                    <Popover
+                        label="Hover panel"
+                        trigger_label="Hover trigger"
+                        controller={controller}
+                        trigger={trigger("Hover trigger")}
+                    >
+                        <text>"Hover body"</text>
+                    </Popover>
+                }
+            }
+        })
+        .expect("mount hover popover");
+    let trigger_id = label_id(&hover_rt, "Hover trigger");
+    send_pointer(
+        &mut hover_rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut hover_rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        None,
+    );
+    assert_eq!(
+        *hover_log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerHover, ChangeSource::Mouse),
+            (false, ChangeReason::TriggerHover, ChangeSource::Mouse),
+        ]
+    );
+}
+
+#[test]
+fn popover_change_details_sources_cascade_and_cancel_semantics() {
+    // 非受控：点击、Escape、外点、Popconfirm 确认与 cancel() 阻止提交。
+    let seen: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                let controller = PopoverController::new(PopoverOptions::default().on_open_change(
+                    move |open: bool, details: ChangeDetails| {
+                        seen.borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                        if cancel_next.get() {
+                            details.cancel();
+                        }
+                    },
+                ))?;
+                view! {
+                    <Popconfirm
+                        label="Delete item"
+                        trigger_label="Delete"
+                        message="Delete permanently?"
+                        on_confirm={zenui::ui::PopconfirmHandler::new(|| {})}
+                        controller={controller}
+                        trigger={trigger("Delete")}
+                        options={PopconfirmOptions::default()}
+                    />
+                }
+            }
+        })
+        .expect("mount popconfirm");
+
+    // 触控点击打开。
+    let trigger_id = label_id(&runtime, "Delete");
+    send_pointer(
+        &mut runtime,
+        PointerEventKind::Down,
+        PointerType::Touch,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut runtime,
+        PointerEventKind::Up,
+        PointerType::Touch,
+        Some(trigger_id),
+    );
+    // 取消 Escape 关闭 -> 浮层保持打开。
+    cancel_next.set(true);
+    let panel = label_id(&runtime, "Delete item");
+    let confirm = label_id(&runtime, "Confirm");
+    runtime.keydown_node(panel, Key::Escape).expect("escape");
+    let open = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "overlay")
+        .and_then(|el| el.attr("open"))
+        .and_then(SnapshotAttr::as_bool);
+    assert_eq!(open, Some(true), "canceled Escape keeps popover open");
+
+    // 放开后点击 Confirm -> ClosePress + Mouse。
+    cancel_next.set(false);
+    send_pointer(
+        &mut runtime,
+        PointerEventKind::Down,
+        PointerType::Mouse,
+        Some(confirm),
+    );
+    send_pointer(
+        &mut runtime,
+        PointerEventKind::Up,
+        PointerType::Mouse,
+        Some(confirm),
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (false, ChangeReason::ClosePress, ChangeSource::Mouse),
+        ]
+    );
+
+    // 嵌套受控子级：父级键盘 Escape 关闭时，子级以 ParentClose 继承 Keyboard 来源；
+    // 受控 cancel() 仅撤回提案，父级直接写入 signal 仍可收敛。
+    let child_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let mut nested = Runtime::with_clock(FakeClock::new());
+    nested
+        .mount({
+            let child_log = Rc::clone(&child_log);
+            move || {
+                let parent = PopoverController::new(
+                    PopoverOptions::default().open(PopoverOpen::Uncontrolled(true)),
+                )?;
+                let child_open = signal(false);
+                let write = child_open;
+                let child = PopoverController::child_of(
+                    &parent,
+                    PopoverOptions::default()
+                        .open(PopoverOpen::Controlled(child_open))
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            child_log
+                                .borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                            if open {
+                                details.cancel();
+                            }
+                        }),
+                )?;
+                view! {
+                    <view>
+                        <button aria:label="Force child" on:click={move || write.set(true)}>"Force"</button>
+                        <Popover
+                            label="Outer"
+                            trigger_label="Outer trigger"
+                            controller={parent}
+                            trigger={trigger("Outer")}
+                        >
+                            <Popover
+                                label="Inner"
+                                trigger_label="Inner trigger"
+                                controller={child}
+                                trigger={trigger("Inner")}
+                            >
+                                <text>"Inner body"</text>
+                            </Popover>
+                        </Popover>
+                    </view>
+                }
+            }
+        })
+        .expect("mount nested");
+
+    // 取消受控提案不打开子浮层。
+    let inner_trigger = label_id(&nested, "Inner trigger");
+    send_pointer(
+        &mut nested,
+        PointerEventKind::Down,
+        PointerType::Pen,
+        Some(inner_trigger),
+    );
+    send_pointer(
+        &mut nested,
+        PointerEventKind::Up,
+        PointerType::Pen,
+        Some(inner_trigger),
+    );
+    // 父级直接写入 signal 并结算观察 -> 打开子浮层。
+    nested.click_label("Force child").expect("force open child");
+    nested.settle_observations().expect("settle child open");
+    // 在父面板按 Escape -> 父关闭并级联子关闭（ParentClose + Keyboard）。
+    let outer_trigger = label_id(&nested, "Outer trigger");
+    nested
+        .keydown_node(outer_trigger, Key::Escape)
+        .expect("escape outer");
+    assert_eq!(
+        *child_log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Pen),
+            (false, ChangeReason::ParentClose, ChangeSource::Keyboard),
+        ]
+    );
 }

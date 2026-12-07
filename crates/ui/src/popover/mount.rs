@@ -7,20 +7,21 @@
 
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{
-    Children, ChildrenFactory, ElementRef, FocusEvent, KeyEvent, MountPlan, MountResult,
-    PointerEvent, Read, element_ref, mount_cx,
+    Children, ChildrenFactory, ClickEvent, ElementRef, EventSource, FocusEvent, KeyEvent,
+    MountPlan, MountResult, PointerEvent, Read, element_ref, mount_cx,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
-    on_click0, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
+    on_click, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
     on_pointer_leave, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
     semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
 };
@@ -198,9 +199,12 @@ fn build_trigger(
         semantic_label(Read::Static(label.to_owned())),
         semantic_state(AttrKey::Expanded, open),
         semantic_relation(AttrKey::Controls, panel_ref),
-        on_click0({
+        on_click({
             let controller = controller.clone();
-            move || controller.trigger_click()
+            move |event: &mut ClickEvent| {
+                let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                controller.trigger_click(source);
+            }
         }),
         on_focus({
             let controller = controller.clone();
@@ -224,17 +228,21 @@ fn build_trigger(
         }),
         on_pointer_enter({
             let controller = controller.clone();
-            move |_event: &mut PointerEvent| {
+            move |event: &mut PointerEvent| {
                 if hover {
-                    controller.trigger_pointer_enter();
+                    let source =
+                        ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                    controller.trigger_pointer_enter(source);
                 }
             }
         }),
         on_pointer_leave({
             let controller = controller.clone();
-            move |_event: &mut PointerEvent| {
+            move |event: &mut PointerEvent| {
                 if hover {
-                    controller.trigger_pointer_leave();
+                    let source =
+                        ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                    controller.trigger_pointer_leave(source);
                 }
             }
         }),
@@ -270,7 +278,8 @@ fn build_dismiss_layer(controller: PopoverController) -> PlanNode {
     let attrs = vec![
         semantic_role(Role::Spacer),
         on_pointer_down(move |event: &mut PointerEvent| {
-            controller.outside_press();
+            let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+            controller.outside_press(Some(source));
             event.consume();
         }),
     ];
@@ -326,11 +335,19 @@ fn build_panel(
         }),
         on_pointer_enter({
             let controller = controller.clone();
-            move |_event: &mut PointerEvent| controller.panel_pointer_enter()
+            move |event: &mut PointerEvent| {
+                let source =
+                    ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                controller.panel_pointer_enter(source);
+            }
         }),
         on_pointer_leave({
             let controller = controller.clone();
-            move |_event: &mut PointerEvent| controller.panel_pointer_leave()
+            move |event: &mut PointerEvent| {
+                let source =
+                    ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                controller.panel_pointer_leave(source);
+            }
         }),
     ];
     if options.is_modal() {
