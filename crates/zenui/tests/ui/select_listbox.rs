@@ -1123,9 +1123,15 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
         .expect("arrow up 4");
     let scope4 = rt4.task_scope();
     let t_open4 = rt4.spawn_task(scope4, |_| ()).expect("spawn open 4");
-    rt4.task_done(t_open4, move |_| {
-        open_sig4.set(true);
-        Ok(())
+    rt4.task_done(t_open4, {
+        let h = handle4.clone();
+        move |_| {
+            // 关闭态下的 `anchor_visibility(false)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig4.set(true);
+            Ok(())
+        }
     })
     .expect("task open 4");
     rt4.settle_tasks().expect("settle open 4");
@@ -1134,6 +1140,6 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
     assert_eq!(
         handle4.selected_keys(),
         vec![String::from("delta")],
-        "sync_open_unless_preempted must run sync_open() before clearing pending_open_last"
+        "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_last"
     );
 }

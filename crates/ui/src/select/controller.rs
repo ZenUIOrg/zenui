@@ -358,9 +358,9 @@ impl SelectInner {
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        if visible {
-            // `visible == true` 不触发关闭，直接送入弹层栈以保留在途的异步受控开合提案。
-            self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible: true }, false);
+        if visible || !self.is_open() {
+            // `visible == true` 或弹层未打开时不触发关闭，直接送入弹层栈以保留在途的异步受控开合提案。
+            self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible }, false);
         } else {
             self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible: false });
         }
@@ -712,6 +712,25 @@ impl SelectInner {
     pub(crate) fn trigger_key(&self, event: &mut KeyEvent) {
         let modifiers = event.modifiers();
         if modifiers.alt() {
+            return;
+        }
+        let handled = matches!(
+            event.key(),
+            Key::Escape
+                | Key::Tab
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Space
+                | Key::Enter
+                | Key::Character(_)
+                | Key::Delete
+                | Key::Backspace
+        );
+        if !handled {
             return;
         }
         if !self.sync_open_unless_preempted() {

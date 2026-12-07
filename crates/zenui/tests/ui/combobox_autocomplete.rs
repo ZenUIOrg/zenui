@@ -1957,9 +1957,15 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
     rt5.keydown_node(input5, Key::ArrowUp).expect("arrow up 5");
     let scope5 = rt5.task_scope();
     let t_open5 = rt5.spawn_task(scope5, |_| ()).expect("spawn open 5");
-    rt5.task_done(t_open5, move |_| {
-        open_sig5.set(true);
-        Ok(())
+    rt5.task_done(t_open5, {
+        let h = handle5.clone();
+        move |_| {
+            // 关闭态下的 `anchor_visibility(false)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig5.set(true);
+            Ok(())
+        }
     })
     .expect("task open 5");
     rt5.settle_tasks().expect("settle open 5");
@@ -1967,6 +1973,6 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
     assert_eq!(
         *selected5.borrow(),
         vec![Some(String::from("你好"))],
-        "sync_open_unless_preempted must run sync_open() before clearing pending_open_arrow_up"
+        "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_arrow_up"
     );
 }

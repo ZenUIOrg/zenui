@@ -1226,4 +1226,28 @@ fn controlled_menu_trigger_arrow_up_respects_preemption_and_async_open() {
         Some(trigger4),
         "passive menu item hover during pending async OutsidePress must not restore focus to trigger"
     );
+
+    // 5. 关闭态 ArrowUp 后窗口隐藏再被动写回 `open=true`：
+    //    `window_hidden()` 必须清掉在途 `pending_open_end`，后续被动打开应停在首项 `"new"`。
+    rt4.focus_node(trigger4).expect("focus trigger4 again");
+    rt4.keydown_node(trigger4, Key::ArrowUp)
+        .expect("arrow up on closed menu");
+    let t_hide4 = rt4.spawn_task(scope4, |_| ()).expect("spawn hide 4");
+    rt4.task_done(t_hide4, {
+        let h = handle4.clone();
+        move |_| {
+            h.window_hidden();
+            open_sig4.set(true);
+            Ok(())
+        }
+    })
+    .expect("task hide 4");
+    rt4.settle_tasks().expect("settle hide 4");
+    rt4.settle_observations().expect("obs hide 4");
+    assert!(handle4.is_open());
+    assert_eq!(
+        handle4.active_key().as_deref(),
+        Some("new"),
+        "window_hidden on closed menu must clear pending_open_end before a later open"
+    );
 }

@@ -1108,6 +1108,13 @@ impl MenuInner {
             })
         };
         let Some(reason) = preview_reason else {
+            if matches!(
+                event,
+                PopupEvent::WindowHidden | PopupEvent::WindowClosed | PopupEvent::AnchorLost { .. }
+            ) {
+                self.pending_open_end.set(false);
+                self.pending_async_close.set(false);
+            }
             self.open_gate.note_noop_event(event);
             let update = popup.stack.borrow_mut().apply(event);
             self.apply_popup_commands(update);

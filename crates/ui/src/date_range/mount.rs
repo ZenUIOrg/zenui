@@ -153,11 +153,11 @@ pub(crate) fn mount_date_range_picker(
     let app_disabled = disabled.clone();
     let read_only_value = memo({
         let read_only = app_read_only.clone();
-        move || read_only.value_or(false)
+        move || read_only.value_or(true)
     });
     let disabled_value = memo({
         let disabled = app_disabled.clone();
-        move || disabled.value_or(false)
+        move || disabled.value_or(true)
     });
 
     let popover_options = {
