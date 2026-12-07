@@ -1481,3 +1481,141 @@ fn controlled_combobox_presyncs_before_close_and_callback_writeback_reentry() {
         ]
     );
 }
+
+#[test]
+fn controlled_combobox_arrow_up_async_open_positions_active_item() {
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    // 1. 无已提交选择：关闭态 ArrowUp 后父级异步写回 `open_sig = true` -> 活动项落到末项 `"你好 World"`。
+    let handle1 = ComboboxHandle::new();
+    let sig1_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let sig_slot = Rc::clone(&sig1_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AsyncArrowUpNone"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {
+                            // 异步写回：不在此处同步改信号。
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up combobox 1");
+
+    let open_sig1 = sig1_slot.borrow().expect("open_sig1");
+    let input1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpNone")
+        .expect("input1")
+        .id();
+    rt1.focus_node(input1).expect("focus input1");
+    rt1.keydown_node(input1, Key::ArrowUp)
+        .expect("arrow up open 1");
+    assert!(!handle1.is_open());
+
+    let scope1 = rt1.task_scope();
+    let t1 = rt1.spawn_task(scope1, |_| ()).expect("spawn open 1");
+    rt1.task_done(t1, move |_| {
+        open_sig1.set(true);
+        Ok(())
+    })
+    .expect("task open 1");
+    rt1.settle_tasks().expect("settle open 1");
+    rt1.settle_observations().expect("obs open 1");
+    assert!(handle1.is_open());
+    let snap1 = rt1.presentation().expect("snapshot 1");
+    let active1 = snap1
+        .node(input1)
+        .expect("input1")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap1.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        active1,
+        Some("你好 World"),
+        "controlled Combobox with no selection opened asynchronously via ArrowUp must activate last item"
+    );
+
+    // 2. 已有已提交选择 `"banana"`：关闭态 ArrowUp 后异步打开 -> 活动项落在其上一项 `"Apricot"`。
+    let handle2 = ComboboxHandle::new();
+    let sig2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let sig_slot = Rc::clone(&sig2_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AsyncArrowUpSelected"
+                    value={ComboboxText::Uncontrolled(String::from("Banana"))}
+                    selected={vec![String::from("banana")]}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up combobox 2");
+
+    let open_sig2 = sig2_slot.borrow().expect("open_sig2");
+    let input2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpSelected")
+        .expect("input2")
+        .id();
+    rt2.focus_node(input2).expect("focus input2");
+    rt2.keydown_node(input2, Key::ArrowUp)
+        .expect("arrow up open 2");
+    assert!(!handle2.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t2 = rt2.spawn_task(scope2, |_| ()).expect("spawn open 2");
+    rt2.task_done(t2, move |_| {
+        open_sig2.set(true);
+        Ok(())
+    })
+    .expect("task open 2");
+    rt2.settle_tasks().expect("settle open 2");
+    rt2.settle_observations().expect("obs open 2");
+    assert!(handle2.is_open());
+    let snap2 = rt2.presentation().expect("snapshot 2");
+    let active2 = snap2
+        .node(input2)
+        .expect("input2")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap2.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        active2,
+        Some("Apricot"),
+        "controlled Combobox with selection opened asynchronously via ArrowUp must activate previous item"
+    );
+}

@@ -822,3 +822,142 @@ fn tree_change_details_report_reason_source_and_honour_cancel() {
         ]
     );
 }
+
+#[test]
+fn collapsing_tree_prunes_hidden_selection_even_when_on_select_cancels_and_emits_once() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    // 1. 多选非受控树：折叠包含已选后代的节点，即使 `on_select` 调用 `details.cancel()`，
+    //    被隐藏的选中键也必须从已提交选择中剪除（重新展开时不再处于选中态），且只触发一次回调。
+    let multi_cancel = Rc::new(Cell::new(false));
+    let multi_seen: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt_multi = Runtime::with_clock(FakeClock::new());
+    rt_multi
+        .mount({
+            let cancel = Rc::clone(&multi_cancel);
+            let seen = Rc::clone(&multi_seen);
+            move || {
+                let nodes = vec![
+                    TreeNode::new("a", "Alpha").child(TreeNode::new("a1", "Alpha One")),
+                    TreeNode::new("b", "Beta"),
+                ];
+                let on_select = move |keys: Vec<String>, details: ChangeDetails| {
+                    seen.borrow_mut().push(keys);
+                    if cancel.get() {
+                        details.cancel();
+                    }
+                };
+                view! {
+                    <Tree
+                        label="MultiPrune"
+                        nodes={nodes}
+                        expanded={expanded(&["a"])}
+                        selected={TreeSelection::from(vec!["a1", "b"])}
+                        options={options().multiple(true)}
+                        on_expand={|_keys: &[String], _| {}}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount multi tree");
+
+    multi_cancel.set(true);
+    let alpha = label_id(&rt_multi, "Alpha");
+    rt_multi.focus_node(alpha).expect("focus Alpha");
+    key(&mut rt_multi, alpha, Key::ArrowLeft);
+    assert_eq!(labels(&rt_multi), ["Alpha", "Beta"]);
+    assert_eq!(
+        *multi_seen.borrow(),
+        vec![vec!["b".to_owned()]],
+        "multi-select collapse pruning must notify on_select once with pruned selection"
+    );
+    // 重新展开 Alpha：已隐藏并被剪除的 Alpha One 不得残留为选中状态，Beta 保持选中。
+    let alpha = label_id(&rt_multi, "Alpha");
+    key(&mut rt_multi, alpha, Key::ArrowRight);
+    assert_eq!(labels(&rt_multi), ["Alpha", "Alpha One", "Beta"]);
+    assert_eq!(
+        snapshot(&rt_multi)
+            .find_label("Alpha One")
+            .expect("Alpha One")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "canceling on_select during collapse must not leave hidden descendant selected"
+    );
+    assert_eq!(
+        snapshot(&rt_multi)
+            .find_label("Beta")
+            .expect("Beta")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true)
+    );
+
+    // 2. 单选非受控树：选中子节点后折叠父节点，即使 `on_select` 调用 `details.cancel()`，
+    //    也必须只触发一次 `on_select(["a"])` 并把已提交选择落到折叠祖先。
+    let single_cancel = Rc::new(Cell::new(false));
+    let single_seen: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt_single = Runtime::with_clock(FakeClock::new());
+    rt_single
+        .mount({
+            let cancel = Rc::clone(&single_cancel);
+            let seen = Rc::clone(&single_seen);
+            move || {
+                let nodes = vec![
+                    TreeNode::new("a", "Alpha").child(TreeNode::new("a1", "Alpha One")),
+                    TreeNode::new("b", "Beta"),
+                ];
+                let on_select = move |keys: Vec<String>, details: ChangeDetails| {
+                    seen.borrow_mut().push(keys);
+                    if cancel.get() {
+                        details.cancel();
+                    }
+                };
+                view! {
+                    <Tree
+                        label="SinglePrune"
+                        nodes={nodes}
+                        expanded={expanded(&["a"])}
+                        selected={TreeSelection::single("a1")}
+                        options={options()}
+                        on_expand={|_keys: &[String], _| {}}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount single tree");
+
+    single_cancel.set(true);
+    let alpha = label_id(&rt_single, "Alpha");
+    rt_single.focus_node(alpha).expect("focus Alpha");
+    key(&mut rt_single, alpha, Key::ArrowLeft);
+    assert_eq!(labels(&rt_single), ["Alpha", "Beta"]);
+    assert_eq!(
+        *single_seen.borrow(),
+        vec![vec!["a".to_owned()]],
+        "single-select collapse must emit on_select exactly once with collapsed ancestor"
+    );
+    assert_eq!(
+        snapshot(&rt_single)
+            .find_label("Alpha")
+            .expect("Alpha")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true)
+    );
+    let alpha = label_id(&rt_single, "Alpha");
+    key(&mut rt_single, alpha, Key::ArrowRight);
+    assert_eq!(
+        snapshot(&rt_single)
+            .find_label("Alpha One")
+            .expect("Alpha One")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "single-select collapse must not leave hidden descendant selected"
+    );
+}

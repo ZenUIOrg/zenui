@@ -284,6 +284,10 @@ impl EntryKeys {
             Self::Dynamic(_) => None,
         }
     }
+
+    const fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
+    }
 }
 
 #[derive(Clone)]
@@ -297,6 +301,7 @@ struct Entry {
 struct RegistryInner {
     platform: ShortcutPlatform,
     next_id: u64,
+    version: u64,
     entries: Vec<Entry>,
     scopes: HashSet<String>,
     diagnostics: VecDeque<ShortcutDiagnostic>,
@@ -340,6 +345,7 @@ impl ShortcutRegistry {
             inner: Rc::new(RefCell::new(RegistryInner {
                 platform,
                 next_id: 1,
+                version: 0,
                 entries: Vec::new(),
                 scopes: HashSet::new(),
                 diagnostics: VecDeque::new(),
@@ -394,6 +400,7 @@ impl ShortcutRegistry {
         }
         let id = ShortcutId(inner.next_id);
         inner.next_id = inner.next_id.wrapping_add(1).max(1);
+        inner.version = inner.version.wrapping_add(1);
         inner.entries.push(Entry {
             id,
             keys: EntryKeys::Static(spec),
@@ -416,6 +423,7 @@ impl ShortcutRegistry {
         let mut inner = self.inner.borrow_mut();
         let id = ShortcutId(inner.next_id);
         inner.next_id = inner.next_id.wrapping_add(1).max(1);
+        inner.version = inner.version.wrapping_add(1);
         inner.entries.push(Entry {
             id,
             keys: EntryKeys::Dynamic(Rc::new(keys)),
@@ -439,6 +447,9 @@ impl ShortcutRegistry {
                     idx += 1;
                 }
             }
+            if !removed.is_empty() {
+                inner.version = inner.version.wrapping_add(1);
+            }
             removed
         };
         let found = !removed.is_empty();
@@ -450,10 +461,13 @@ impl ShortcutRegistry {
     pub fn set_scope(&self, name: impl Into<String>, active: bool) {
         let name = name.into();
         let mut inner = self.inner.borrow_mut();
-        if active {
-            inner.scopes.insert(name);
+        let changed = if active {
+            inner.scopes.insert(name)
         } else {
-            inner.scopes.remove(&name);
+            inner.scopes.remove(&name)
+        };
+        if changed {
+            inner.version = inner.version.wrapping_add(1);
         }
     }
 
@@ -466,6 +480,9 @@ impl ShortcutRegistry {
     pub fn clear(&self) {
         let removed = {
             let mut inner = self.inner.borrow_mut();
+            if !inner.scopes.is_empty() || !inner.entries.is_empty() {
+                inner.version = inner.version.wrapping_add(1);
+            }
             inner.scopes.clear();
             std::mem::take(&mut inner.entries)
         };
@@ -493,6 +510,10 @@ impl ShortcutRegistry {
             let Some(spec) = entry.keys.resolve() else {
                 continue;
             };
+            // 动态按键提供者自身可能注销条目或停用其 scope；求值后再确认仍有效。
+            if !self.is_registered(entry.id) || !self.is_scope_allowed(&entry.options.scope) {
+                continue;
+            }
             out.push(ShortcutInfo {
                 id: entry.id,
                 keys: spec.raw().to_owned(),
@@ -502,6 +523,8 @@ impl ShortcutRegistry {
                 scope: entry.options.scope.clone(),
             });
         }
+        // 后续条目的 `when` 或动态按键回调可能注销先收录条目或停用其 scope；返回前按实时注册表过滤。
+        out.retain(|info| self.is_registered(info.id) && self.is_scope_allowed(&info.scope));
         out
     }
 
@@ -544,41 +567,33 @@ impl ShortcutRegistry {
         if input.default_prevented || input.composing {
             return None;
         }
-        let max_passes = self.inner.borrow().entries.len().saturating_add(1);
+        let max_passes = self.inner.borrow().entries.len().saturating_add(4);
         for _ in 0..max_passes {
-            let (platform, entries) = {
+            let (platform, entries, start_version) = {
                 let inner = self.inner.borrow();
-                (inner.platform, inner.entries.clone())
+                (inner.platform, inner.entries.clone(), inner.version)
             };
             let mut best: Option<(Entry, LayerOrder)> = None;
+            let mut callbacks_after_best = false;
             for entry in entries {
                 if !self.is_registered(entry.id) {
                     continue;
                 }
+                if best.is_some() && entry.keys.is_dynamic() {
+                    callbacks_after_best = true;
+                }
                 let Some(spec) = entry.keys.resolve() else {
                     continue;
                 };
-                let Some(chord) =
-                    spec.matched_with_code(input.key, input.code, input.modifiers, platform)
-                else {
+                if !Self::spec_matches_input(&spec, input, platform, entry.options.allow_in_input) {
                     continue;
-                };
-                if input.typing_in_input {
-                    let allowed = match entry.options.allow_in_input {
-                        AllowInInput::Always => true,
-                        AllowInInput::Never => false,
-                        AllowInInput::Modifier => chord.has_command_modifier(platform),
-                    };
-                    if !allowed {
-                        continue;
-                    }
+                }
+                if best.is_some() && entry.options.when.is_some() {
+                    callbacks_after_best = true;
                 }
                 let Some(order) = self.runnable_order(&entry, stack) else {
                     continue;
                 };
-                if !self.is_registered(entry.id) {
-                    continue;
-                }
                 let beats = match &best {
                     None => true,
                     Some((prev, prev_order)) => {
@@ -587,13 +602,21 @@ impl ShortcutRegistry {
                 };
                 if beats {
                     best = Some((entry, order));
+                    callbacks_after_best = false;
                 }
             }
-            let (winner, winner_order) = best?;
-            // 后续候选的 `when` / 动态 `keys` 回调可能注销了先前选中的 `winner`；
-            // 若 `winner` 已注销，基于当前实时注册表重试挑选。
-            if !self.is_registered(winner.id) {
+            // 本轮任意 `when` 或动态按键回调修改了注册表条目或 scope 集合时，基于最新实时状态重跑裁决。
+            if self.inner.borrow().version != start_version {
                 continue;
+            }
+            let (winner, winner_order) = best?;
+            // 注册表本身未变但胜者之后执行了其他回调时，它们可能修改了外部共享状态；
+            // 重新校验胜者的动态按键与 `when` 守卫，失效则重跑裁决。
+            if callbacks_after_best && (winner.keys.is_dynamic() || winner.options.when.is_some()) {
+                let still_valid = self.revalidate_winner(&winner, input, platform, stack);
+                if !still_valid || self.inner.borrow().version != start_version {
+                    continue;
+                }
             }
             if input.repeat && !winner.options.repeat {
                 return None;
@@ -609,6 +632,46 @@ impl ShortcutRegistry {
         None
     }
 
+    fn spec_matches_input(
+        spec: &ShortcutSpec,
+        input: &ShortcutInput,
+        platform: ShortcutPlatform,
+        allow_in_input: AllowInInput,
+    ) -> bool {
+        let Some(chord) = spec.matched_with_code(input.key, input.code, input.modifiers, platform)
+        else {
+            return false;
+        };
+        if input.typing_in_input {
+            match allow_in_input {
+                AllowInInput::Always => true,
+                AllowInInput::Never => false,
+                AllowInInput::Modifier => chord.has_command_modifier(platform),
+            }
+        } else {
+            true
+        }
+    }
+
+    fn revalidate_winner<T: Clone>(
+        &self,
+        winner: &Entry,
+        input: &ShortcutInput,
+        platform: ShortcutPlatform,
+        stack: &PopupStack<T>,
+    ) -> bool {
+        if !self.is_registered(winner.id) {
+            return false;
+        }
+        let Some(spec) = winner.keys.resolve() else {
+            return false;
+        };
+        if !Self::spec_matches_input(&spec, input, platform, winner.options.allow_in_input) {
+            return false;
+        }
+        self.runnable_order(winner, stack).is_some()
+    }
+
     fn is_registered(&self, id: ShortcutId) -> bool {
         self.inner
             .borrow()
@@ -617,16 +680,24 @@ impl ShortcutRegistry {
             .any(|entry| entry.id == id)
     }
 
+    fn is_scope_allowed(&self, scope: &Option<String>) -> bool {
+        match scope {
+            None => true,
+            Some(name) => self.inner.borrow().scopes.contains(name),
+        }
+    }
+
     fn runnable_order<T: Clone>(&self, entry: &Entry, stack: &PopupStack<T>) -> Option<LayerOrder> {
-        if let Some(scope) = &entry.options.scope {
-            let active = self.inner.borrow().scopes.contains(scope);
-            if !active {
-                return None;
-            }
+        if !self.is_registered(entry.id) || !self.is_scope_allowed(&entry.options.scope) {
+            return None;
         }
         if let Some(when) = &entry.options.when
             && !when()
         {
+            return None;
+        }
+        // `when` 守卫自身可能注销条目或停用其 scope；求值后再确认条目与 scope 仍有效。
+        if !self.is_registered(entry.id) || !self.is_scope_allowed(&entry.options.scope) {
             return None;
         }
         let order = match entry.options.layer {

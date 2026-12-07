@@ -880,17 +880,15 @@ impl TreeInner {
         // 重定位 active，之后再看只能看到重定位结果，永远“仍然可见”。
         let active_before = self.active_node();
         let visible = self.refresh_visible();
-        self.prune_hidden_selection(&visible, anchor, source);
-        let anchor_enabled = !self.slots[anchor].disabled;
+        let anchor_enabled = !self.slots[anchor].disabled && !self.slots[anchor].is_status();
         let active_hidden = active_before.is_some_and(|node| !visible.set.contains(&node));
-        // 单选树保持“选择跟随焦点”：焦点从被收起的子树移回折叠节点时，
-        // 选择也跟着落过去。多选树只剪掉隐藏键，不替用户改变其余选择。
-        if !self.multiple && anchor_enabled && active_hidden {
-            let next = vec![self.slots[anchor].key.clone()];
-            let mut next_model = self.model.borrow().clone();
-            let update = next_model.set_selected(next);
-            self.commit_selection(next_model, &update, ChangeReason::ListNavigation, source);
-        }
+        self.reconcile_selection_after_collapse(
+            &visible,
+            anchor,
+            anchor_enabled,
+            active_hidden,
+            source,
+        );
         let focused_hidden = self
             .focused
             .get()
@@ -922,17 +920,24 @@ impl TreeInner {
         }
     }
 
-    /// 收起子树后，选择值只保留仍然可见的键。
+    /// 收起子树后统一收敛选择状态（单次计算、至多一次 `on_select`）：
     ///
-    /// 多选树保留其余可见选中键；全部被隐藏且折叠节点可用时，选择落到
-    /// 折叠节点上（单选时代价与旧行为相同）。没有可用落点时选择清空，
-    /// 不把不可见的键留在已提交值里。
-    fn prune_hidden_selection(
+    /// - 存在被隐藏的选中键时，必须先剪掉隐藏键（单选与多选全部被隐藏且折叠
+    ///   节点可用时落到折叠节点，多选有其余可见键时只保留可见键）；非受控模式
+    ///   将其作为结构不变量直接提交再通知 `on_select`，避免 `details.cancel()` 把
+    ///   已卸载的隐藏行留在已提交选择或 UIA 选择态中（需保留隐藏选中项时应在
+    ///   `on_expand` 阶段取消折叠）。
+    /// - 未选中任何隐藏键、仅单选树 active 被收起时，跟随焦点提出折叠节点选择
+    ///   （可经 `details.cancel()` 保留原可见选择）。
+    fn reconcile_selection_after_collapse(
         &self,
         visible: &VisibleRows,
         anchor: usize,
+        anchor_enabled: bool,
+        active_hidden: bool,
         source: Option<ChangeSource>,
     ) {
+        self.sync_controlled_selection();
         let selected = self.model.borrow().selected().to_vec();
         let live: Vec<String> = selected
             .iter()
@@ -943,16 +948,37 @@ impl TreeInner {
             })
             .cloned()
             .collect();
-        if live.len() == selected.len() {
+        let had_hidden = live.len() < selected.len();
+        let next = if !self.multiple && anchor_enabled && active_hidden {
+            vec![self.slots[anchor].key.clone()]
+        } else if had_hidden {
+            let mut pruned = live;
+            if pruned.is_empty() && anchor_enabled {
+                pruned.push(self.slots[anchor].key.clone());
+            }
+            pruned
+        } else {
             return;
-        }
-        let mut next = live;
-        if next.is_empty() && !self.slots[anchor].disabled && !self.slots[anchor].is_status() {
-            next.push(self.slots[anchor].key.clone());
-        }
+        };
         let mut next_model = self.model.borrow().clone();
         let update = next_model.set_selected(next);
-        self.commit_selection(next_model, &update, ChangeReason::ListNavigation, source);
+        if !update.selection_changed() {
+            return;
+        }
+        if had_hidden && !self.selection.is_controlled() {
+            // 折叠已提交且隐藏行已卸载：先提交无隐藏键的结构剪枝结果再通知回调。
+            let proposal = update.selection().to_vec();
+            *self.model.borrow_mut() = next_model;
+            self.selected_projection.set(proposal.clone());
+            self.sync_roving_focus(&self.current_visible());
+            let details = ChangeDetails::new(
+                ChangeReason::ListNavigation,
+                resolve_source(ChangeReason::ListNavigation, source, None),
+            );
+            self.on_select.call(proposal, details);
+        } else {
+            self.commit_selection(next_model, &update, ChangeReason::ListNavigation, source);
+        }
     }
 
     /// 手势前把受控选择值同步给模型；非受控模式没有外部权威。

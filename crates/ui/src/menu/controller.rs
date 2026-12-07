@@ -5,7 +5,7 @@
 //! 行为事件，把行为/弹层命令落到元素引用与业务回调，以及在事件边界收敛
 //! 受控值。它不渲染、不读取几何，也不合成第二套关闭路径。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -386,6 +386,10 @@ pub(crate) struct MenuInner {
     popup: Option<PopupWiring>,
     observation: RefCell<Option<OpenObservation>>,
     open_gate: crate::overlay_shell::OpenChangeGate,
+    /// 关闭态由 `ArrowUp` 触发打开：在受控同步或异步打开提交时把活动项落到末项。
+    pending_open_end: Cell<bool>,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: Cell<bool>,
 }
 
 /// 菜单句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
@@ -629,6 +633,8 @@ pub(crate) fn mount_menu(
         popup: None,
         observation: RefCell::new(None),
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
+        pending_open_end: Cell::new(false),
+        pending_async_close: Cell::new(false),
     });
     handle.wire(&inner)?;
     Ok(inner)
@@ -709,6 +715,8 @@ pub(crate) fn mount_dropdown(
         }),
         observation: RefCell::new(None),
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
+        pending_open_end: Cell::new(false),
+        pending_async_close: Cell::new(false),
     });
     handle.wire(&inner)?;
     if initial_open {
@@ -862,6 +870,16 @@ impl MenuInner {
     }
 
     fn observed_source(&self, open: bool) {
+        if open
+            && self.pending_async_close.get()
+            && self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.stack.borrow().is_open(popup.id))
+        {
+            return;
+        }
+        self.pending_async_close.set(false);
         self.sync_menu_open(open, ChangeReason::Imperative);
     }
 
@@ -897,6 +915,7 @@ impl MenuInner {
         if self.open.controlled().is_none() {
             return true;
         }
+        self.pending_async_close.set(false);
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before
@@ -910,11 +929,22 @@ impl MenuInner {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) {
+        self.request_open_with_end(open, reason, source, false);
+    }
+
+    fn request_open_with_end(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+        open_at_end: bool,
+    ) {
         let controlled = self.open.controlled().is_some();
         if controlled && !self.sync_open_unless_preempted() {
             return;
         }
         if !open && !self.is_open() {
+            self.pending_open_end.set(false);
             self.open_gate.note_noop_target(false);
             if controlled {
                 self.request_observation();
@@ -922,6 +952,7 @@ impl MenuInner {
             return;
         }
         if !controlled && open == self.is_open() {
+            self.pending_open_end.set(false);
             self.open_gate.note_noop_target(open);
             return;
         }
@@ -936,6 +967,7 @@ impl MenuInner {
                 reason,
             });
             if !dry.is_open(id) {
+                self.pending_open_end.set(false);
                 self.open_gate.note_noop_target(true);
                 if controlled {
                     self.request_observation();
@@ -946,6 +978,8 @@ impl MenuInner {
         let Some(scope) = self.open_gate.enter(open) else {
             return;
         };
+        self.pending_open_end
+            .set(open && open_at_end && !self.is_open());
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
@@ -957,6 +991,8 @@ impl MenuInner {
             return;
         }
         if details.is_canceled() {
+            self.pending_open_end.set(false);
+            self.pending_async_close.set(false);
             // 清除行为层的 `pending_open`，避免下一次相同请求被去重吞掉。
             self.dispatch_raw(MenuEvent::SetOpen(self.is_open()));
             if controlled {
@@ -977,7 +1013,27 @@ impl MenuInner {
             Some(signal) => signal.get(),
             None => open,
         };
+        if controlled && !open && desired {
+            if let Some(popup) = &self.popup
+                && popup.stack.borrow().is_open(popup.id)
+            {
+                let update = popup.stack.borrow_mut().apply(PopupEvent::RequestClose {
+                    id: popup.id,
+                    reason,
+                });
+                self.apply_popup_commands(update);
+                self.pending_async_close.set(true);
+            }
+            // 父级尚未同步关闭时清掉行为层的 `pending_open`，保持打开期间菜单仍可交互。
+            self.dispatch_raw(MenuEvent::SetOpen(self.is_open()));
+            self.request_observation();
+            return;
+        }
+        self.pending_async_close.set(false);
         self.sync_menu_open(desired, reason);
+        if !controlled && !self.is_open() {
+            self.pending_open_end.set(false);
+        }
         if controlled {
             self.request_observation();
         }
@@ -989,6 +1045,11 @@ impl MenuInner {
             self.dispatch_raw(MenuEvent::SetOpen(open));
             if open {
                 self.sync_checked();
+                if self.pending_open_end.replace(false) {
+                    self.dispatch_raw(MenuEvent::Key(Key::End));
+                }
+            } else {
+                self.pending_open_end.set(false);
             }
         }
     }
@@ -1051,6 +1112,8 @@ impl MenuInner {
                 | ChangeReason::AnchorHidden
         );
         if lifecycle {
+            self.pending_open_end.set(false);
+            self.pending_async_close.set(false);
             let update = popup.stack.borrow_mut().apply(event);
             self.apply_popup_commands(update);
             // 先提交菜单关闭态再通知生命周期回调，确保回调内 `is_open()` 已反映关闭且重入打开不会被旧状态覆盖。
@@ -1076,6 +1139,7 @@ impl MenuInner {
             return;
         }
         if details.is_canceled() {
+            self.pending_async_close.set(false);
             if controlled {
                 self.sync_open();
                 self.request_observation();
@@ -1085,11 +1149,15 @@ impl MenuInner {
         let update = popup.stack.borrow_mut().apply(event);
         self.apply_popup_commands(update);
         if let Some(signal) = self.open.controlled() {
-            // 受控弹层只记录了关闭提案，尚未关闭也未归还焦点；按父级权威值
-            // 收敛：父级写 `false` 才提交关闭与焦点恢复，保持 `true` 则清除提案
-            // 且不产生关闭/重开或焦点回弹。
+            // 受控弹层只记录了关闭提案，尚未关闭也未归还焦点；父级立即写 `false`
+            // 时立刻提交关闭与焦点恢复，保持 `true` 时保留待消费原因等待延迟写回。
             let desired = signal.get();
-            self.sync_menu_open(desired, reason);
+            if desired && popup.stack.borrow().is_open(popup.id) {
+                self.pending_async_close.set(true);
+            } else {
+                self.pending_async_close.set(false);
+                self.sync_menu_open(desired, reason);
+            }
             self.request_observation();
         } else {
             self.apply_menu_open(false);
@@ -1264,14 +1332,12 @@ impl MenuInner {
                     return;
                 }
                 let arrow_up = event.key() == Key::ArrowUp;
-                self.request_open(
+                self.request_open_with_end(
                     true,
                     ChangeReason::TriggerPress,
                     Some(ChangeSource::Keyboard),
+                    arrow_up,
                 );
-                if arrow_up {
-                    self.dispatch_raw(MenuEvent::Key(Key::End));
-                }
             }
             _ => {}
         }

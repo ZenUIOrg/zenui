@@ -567,3 +567,103 @@ fn date_picker_blur_commit_reports_keyboard_and_mouse_origin() {
         ]
     );
 }
+
+#[test]
+fn controlled_date_picker_presyncs_before_trigger_escape_and_enter_branches() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use zenui::presentation::SnapshotAttr;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    let overlay_open = |runtime: &Runtime| -> Option<bool> {
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .elements()
+            .find(|element| element.tag() == "overlay")
+            .and_then(|element| element.attr("open"))
+            .and_then(SnapshotAttr::as_bool)
+    };
+
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let seen_cb = Rc::clone(&seen);
+            view! {
+                <DatePicker
+                    label="SyncDate"
+                    date={Some(date(2026, 3, 14))}
+                    on_change={|_date: Option<CivilDate>, _| {}}
+                    options={DatePickerOptions::new()
+                        .today(date(2026, 3, 14))
+                        .open(open_sig)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            seen_cb.borrow_mut().push((open, details.reason()));
+                            open_sig.set(open);
+                        })}
+                />
+            }
+        }
+    })
+    .expect("mount controlled sync date picker");
+
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+    let set_open = |rt: &mut Runtime, value: bool| {
+        let t = rt.spawn_task(scope, |_| ()).expect("spawn set_open");
+        rt.task_done(t, move |_| {
+            open_sig.set(value);
+            Ok(())
+        })
+        .expect("task set_open");
+        rt.settle_tasks().expect("settle set_open");
+    };
+    let input = rt
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "text-input")
+        .expect("input")
+        .id();
+    let trigger = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open calendar")
+        .expect("trigger")
+        .id();
+
+    // 1. 外部置 `open_sig = true` 后未 `settle_observations()` 直接点击触发器 -> 必须同步并提议关闭。
+    set_open(&mut rt, true);
+    rt.click_node(trigger).expect("click trigger");
+    rt.settle_observations().expect("obs 1");
+    assert_eq!(overlay_open(&rt), Some(false));
+
+    // 2. 外部置 `open_sig = true` 后未 `settle_observations()` 直接按 Escape -> 必须同步并提议关闭，不误清草稿。
+    rt.focus_node(input).expect("focus input");
+    rt.insert_text_node(input, "draft").expect("type draft");
+    set_open(&mut rt, true);
+    rt.keydown_node(input, Key::Escape).expect("escape");
+    rt.settle_observations().expect("obs 2");
+    assert_eq!(overlay_open(&rt), Some(false));
+
+    // 3. 外部置 `open_sig = true` 后未 `settle_observations()` 直接按 Enter -> 必须同步并提议关闭。
+    set_open(&mut rt, true);
+    rt.keydown_node(input, Key::Enter).expect("enter");
+    rt.settle_observations().expect("obs 3");
+    assert_eq!(overlay_open(&rt), Some(false));
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (false, ChangeReason::TriggerPress),
+            (false, ChangeReason::EscapeKey),
+            (false, ChangeReason::InputCommit),
+        ]
+    );
+}

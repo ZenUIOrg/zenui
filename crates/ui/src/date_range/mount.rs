@@ -355,24 +355,27 @@ pub(crate) fn mount_date_range_picker(
         let read_only = read_only_value;
         let disabled = disabled_value;
         Rc::new(move |event: &mut KeyEvent| match event.key() {
-            Key::Escape => {
-                if controller.is_open() {
+            Key::Escape => match controller.sync_and_is_open() {
+                Some(true) => {
                     if controller.panel_keydown(Key::Escape) {
                         event.consume();
                     }
-                } else if start_draft.get().is_some()
-                    || end_draft.get().is_some()
-                    || parse_failed.get()
+                }
+                Some(false)
+                    if start_draft.get().is_some()
+                        || end_draft.get().is_some()
+                        || parse_failed.get() =>
                 {
                     start_draft.set(None);
                     end_draft.set(None);
                     parse_failed.set(false);
                     event.consume();
                 }
-            }
+                Some(false) | None => {}
+            },
             Key::Enter => {
                 commit(field, true, Some(ChangeSource::Keyboard));
-                if controller.is_open() {
+                if controller.sync_and_is_open() == Some(true) {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
                     controller
                         .close_with_source(ChangeReason::InputCommit, Some(ChangeSource::Keyboard));
@@ -422,10 +425,10 @@ pub(crate) fn mount_date_range_picker(
             }
             let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
             commit(EditField::Both, false, source);
-            if controller.is_open() {
-                controller.close_with_source(ChangeReason::TriggerPress, source);
-            } else {
-                open_picker(source);
+            match controller.sync_and_is_open() {
+                Some(true) => controller.close_with_source(ChangeReason::TriggerPress, source),
+                Some(false) => open_picker(source),
+                None => {}
             }
         }
     };

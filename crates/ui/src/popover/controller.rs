@@ -103,6 +103,8 @@ struct PopoverCore {
     opened_from_trigger_focus: bool,
     /// `on_open_change` 回调的防重入与后发取代门。
     open_gate: OpenChangeGate,
+    /// 受控关闭提案等待父级异步回写 `false` 期间，跳过同值 `SyncOpen(true)` 以保留原始关闭原因。
+    pending_async_close: bool,
     children: Vec<PopoverController>,
 }
 
@@ -198,6 +200,7 @@ impl PopoverController {
             trigger_focused: false,
             opened_from_trigger_focus: false,
             open_gate: OpenChangeGate::new(),
+            pending_async_close: false,
             children: Vec::new(),
         };
         // 初始打开值与 Dialog/Sheet 一样在创建时提交进弹层栈：只在 signal
@@ -219,16 +222,21 @@ impl PopoverController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
-                    let id = core.id;
-                    let mut ignored = Vec::new();
-                    core.apply_event(
-                        PopupEvent::SyncOpen {
-                            id,
-                            open,
-                            reason: ChangeReason::Imperative,
-                        },
-                        &mut ignored,
-                    )
+                    if open && core.pending_async_close && core.stack.is_open(core.id) {
+                        (false, Vec::new())
+                    } else {
+                        core.pending_async_close = false;
+                        let id = core.id;
+                        let mut ignored = Vec::new();
+                        core.apply_event(
+                            PopupEvent::SyncOpen {
+                                id,
+                                open,
+                                reason: ChangeReason::Imperative,
+                            },
+                            &mut ignored,
+                        )
+                    }
                 };
                 if changed {
                     notify_ctrl.notify();
@@ -279,31 +287,23 @@ impl PopoverController {
     pub fn open_with_options(&self, options: ChangeOptions) {
         let (reason, source) = options.resolve(ChangeReason::Imperative);
         self.controller.write("open", |core_rc| {
-            let (sync_changed, sync_children, event) = {
-                let Ok(mut core) = core_rc.try_borrow_mut() else {
+            let event = {
+                let Ok(core) = core_rc.try_borrow() else {
                     return;
                 };
-                let (sync_changed, sync_children) = core.sync_from_source_collect();
-                let id = core.id;
-                let event = if core.open_signal.is_some() && core.stack.is_open(id) {
-                    core.open_gate.note_noop_target(true);
-                    None
-                } else {
-                    Some(PopupEvent::RequestOpen { id, reason })
-                };
-                (sync_changed, sync_children, event)
+                PopupEvent::RequestOpen {
+                    id: core.id,
+                    reason,
+                }
             };
-            self.flush_sync_effects(sync_changed, sync_children);
-            if let Some(event) = event {
-                let cause = (source == ChangeSource::Agent).then_some(ChangeSource::Agent);
-                self.dispatch_change(
-                    event,
-                    Some(source),
-                    cause,
-                    Some(OpenCause::Programmatic),
-                    false,
-                );
-            }
+            let cause = (source == ChangeSource::Agent).then_some(ChangeSource::Agent);
+            self.dispatch_change(
+                event,
+                Some(source),
+                cause,
+                Some(OpenCause::Programmatic),
+                true,
+            );
         });
     }
 
@@ -387,6 +387,7 @@ impl PopoverController {
     pub fn sync(&self) {
         self.controller.write("sync", |core_rc| {
             if let Ok(mut core) = core_rc.try_borrow_mut() {
+                core.pending_async_close = false;
                 core.request_observation();
             }
         });
@@ -661,16 +662,23 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let should_open = {
+        {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.trigger_hover = true;
-            core.options
-                .triggers
-                .contains(super::options::PopoverTrigger::HOVER)
+        }
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return;
+        }
+        let should_open = core_rc.try_borrow().is_ok_and(|core| {
+            core.trigger_hover
+                && core
+                    .options
+                    .triggers
+                    .contains(super::options::PopoverTrigger::HOVER)
                 && !core.is_open()
-        };
+        });
         if should_open {
             self.request_open_with(OpenCause::Hover, Some(source));
         }
@@ -696,20 +704,27 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let should_open = {
+        {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.panel_hover = true;
+        }
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return;
+        }
+        let should_open = core_rc.try_borrow().is_ok_and(|core| {
             // 指针从触发器直接移入面板时，同一次 move 先派发触发器 leave、
             // 再派发面板 enter；leave 已经关闭时在这里把悬停打开补回来，净
             // 状态仍是打开，不会提交一帧关闭。离开到页面时没有 panel enter，
             // 关闭保持生效。
-            core.options
-                .triggers
-                .contains(super::options::PopoverTrigger::HOVER)
+            core.panel_hover
+                && core
+                    .options
+                    .triggers
+                    .contains(super::options::PopoverTrigger::HOVER)
                 && !core.is_open()
-        };
+        });
         if should_open {
             self.request_open_with(OpenCause::Hover, Some(source));
         }
@@ -752,9 +767,11 @@ impl PopoverController {
             return;
         }
         let should_open = core_rc.try_borrow().is_ok_and(|core| {
-            core.options
-                .triggers
-                .contains(super::options::PopoverTrigger::FOCUS)
+            core.trigger_focused
+                && core
+                    .options
+                    .triggers
+                    .contains(super::options::PopoverTrigger::FOCUS)
                 && !core.is_open()
         });
         if should_open {
@@ -853,6 +870,15 @@ impl PopoverController {
         );
     }
 
+    /// 受控模式下先从外部来源同步再读取打开状态；若同步通知期间被更内层请求抢占则返回 `None`。
+    pub(crate) fn sync_and_is_open(&self) -> Option<bool> {
+        let core_rc = self.controller.target()?;
+        if !self.sync_from_source_unless_preempted(&core_rc) {
+            return None;
+        }
+        Some(core_rc.try_borrow().is_ok_and(|core| core.is_open()))
+    }
+
     fn flush_sync_effects(&self, changed: bool, children: Vec<PopoverController>) {
         if changed {
             self.controller.notify();
@@ -867,6 +893,7 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
+            core.pending_async_close = false;
             let gate = core.open_gate.clone();
             let gate_before = gate.generation();
             let (sync_changed, sync_children) = core.sync_from_source_collect();
@@ -884,7 +911,15 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
-            let (sync_changed, mut children) = core.sync_from_source_collect();
+            let preserve_async_close = core.pending_async_close
+                && core.stack.is_open(core.id)
+                && core.source_read.clone().read_once() == Ok(true);
+            let (sync_changed, mut children) = if preserve_async_close {
+                (false, Vec::new())
+            } else {
+                core.pending_async_close = false;
+                core.sync_from_source_collect()
+            };
             let event = make_event(&core);
             let mut ignored = Vec::new();
             let (event_changed, more) = core.apply_event(event, &mut ignored);
@@ -955,6 +990,7 @@ impl PopoverController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
+                    core.pending_async_close = false;
                     let (changed, children) = core.sync_from_source_collect();
                     core.request_observation();
                     (changed, children)
@@ -978,10 +1014,18 @@ impl PopoverController {
             let mut ignored = Vec::new();
             let (mut changed, mut children) = core.apply_event(event, &mut ignored);
             if controlled {
-                let (sync_changed, sync_children) =
-                    core.sync_from_source_with_cause(open_cause.unwrap_or(OpenCause::User));
-                changed |= sync_changed;
-                children.extend(sync_children);
+                let awaiting_async_close = !target_open
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                if awaiting_async_close {
+                    core.pending_async_close = true;
+                } else {
+                    core.pending_async_close = false;
+                    let (sync_changed, sync_children) =
+                        core.sync_from_source_with_cause(open_cause.unwrap_or(OpenCause::User));
+                    changed |= sync_changed;
+                    children.extend(sync_children);
+                }
                 core.request_observation();
             }
             (changed, children)
@@ -1008,6 +1052,7 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.pending_async_close = false;
             let mut changed = false;
             let mut children = Vec::new();
             if sync_before {

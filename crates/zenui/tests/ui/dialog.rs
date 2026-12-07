@@ -950,3 +950,149 @@ fn controlled_dialog_presyncs_before_close_and_aborts_stale_event_on_subscriber_
         "outer OutsidePress must not fire after subscriber preemption"
     );
 }
+
+#[test]
+fn controlled_dialog_async_close_preserves_dismiss_reason_and_retries_on_refusal() {
+    let ctrl_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let proposals: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let closed_reasons: Rc<RefCell<Vec<ChangeReason>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let proposals = Rc::clone(&proposals);
+        let closed_reasons = Rc::clone(&closed_reasons);
+        move || {
+            let open_sig = signal(true);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let prop = Rc::clone(&proposals);
+            let closed = Rc::clone(&closed_reasons);
+            let ctrl = DialogController::new(
+                DialogOptions::default()
+                    .open(zenui::ui::DialogOpen::Controlled(open_sig))
+                    .enter_motion(true)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        // 故意延迟写回：不在此处同步修改 `open_sig`。
+                        prop.borrow_mut().push((open, details.reason()));
+                    })
+                    .on_close(move |reason: ChangeReason| {
+                        closed.borrow_mut().push(reason);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Dialog title="AsyncDialog" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Dialog>
+            }
+        }
+    })
+    .expect("mount async controlled dialog");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("ctrl");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let run = |rt: &mut Runtime, f: Box<dyn FnOnce()>| {
+        let t = rt.spawn_task(scope, |_| ()).expect("spawn");
+        rt.task_done(t, move |_| {
+            f();
+            Ok(())
+        })
+        .expect("task_done");
+        rt.settle_tasks().expect("settle_tasks");
+    };
+
+    // 1. Escape + 中途 `settle_observations()` 与 `enter_finished()` -> 后续异步写回 `false` 仍保留 `EscapeKey`。
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    rt.settle_observations().expect("obs pending escape");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.enter_finished())
+    });
+    assert!(ctrl.is_open());
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs close escape");
+    assert!(!ctrl.is_open());
+    assert_eq!(*closed_reasons.borrow(), vec![ChangeReason::EscapeKey]);
+
+    // 2. 重开后 OutsidePress 异步写回保留 `OutsidePress`。
+    run(&mut rt, Box::new(move || open_sig.set(true)));
+    rt.settle_observations().expect("obs reopen 1");
+    assert!(ctrl.is_open());
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.outside_press())
+    });
+    rt.settle_observations().expect("obs pending outside");
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs close outside");
+    assert_eq!(
+        *closed_reasons.borrow(),
+        vec![ChangeReason::EscapeKey, ChangeReason::OutsidePress]
+    );
+
+    // 3. `entry.last = Some(false)` 时同回合 `open_sig.set(true); escape()`，再在无中途观察结算前异步写回 `false`。
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            open_sig.set(true);
+            assert!(c.escape());
+        })
+    });
+    assert!(ctrl.is_open());
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs close no-intervening");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *closed_reasons.borrow(),
+        vec![
+            ChangeReason::EscapeKey,
+            ChangeReason::OutsidePress,
+            ChangeReason::EscapeKey,
+        ]
+    );
+
+    // 4. 父级拒绝关闭时再次按 Escape 必须能重新提议；显式 `sync()` 清除待消费原因。
+    proposals.borrow_mut().clear();
+    run(&mut rt, Box::new(move || open_sig.set(true)));
+    rt.settle_observations().expect("obs reopen 2");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    rt.settle_observations().expect("obs refused escape 1");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    assert_eq!(
+        *proposals.borrow(),
+        vec![
+            (false, ChangeReason::EscapeKey),
+            (false, ChangeReason::EscapeKey),
+        ]
+    );
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.sync())
+    });
+    rt.settle_observations().expect("obs explicit sync");
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs direct close");
+    assert_eq!(
+        closed_reasons.borrow().last().copied(),
+        Some(ChangeReason::Imperative),
+        "explicit sync() must clear pending async close reason"
+    );
+}

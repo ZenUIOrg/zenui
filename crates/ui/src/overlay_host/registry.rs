@@ -661,10 +661,11 @@ impl OverlayRegistry {
 
     /// 附着一个自定义或无头宿主生命周期守卫，返回释放时自动解除附着的守卫。
     ///
-    /// 自定义宿主经 [`entries`](Self::entries)、[`subscribe`](Self::subscribe) 与
-    /// [`unmount`](Self::unmount) 驱动并结算自身浮层；内建 `<AlertDialog>` 与 `<ToastHost>`
-    /// 渲染由挂载 [`OverlayHost`](super::OverlayHost) 提供（仅持有本守卫而未挂载
-    /// `<OverlayHost>` 时调用 [`toast`](Self::toast) 会记录
+    /// 自定义宿主经 [`entries`](Self::entries)、[`subscribe`](Self::subscribe)、
+    /// [`active_confirm`](Self::active_confirm)、[`settle_confirm`](Self::settle_confirm) 与
+    /// [`unmount`](Self::unmount) 驱动并结算自身浮层（包括串行 `confirm`）；内建
+    /// `<AlertDialog>` 与 `<ToastHost>` 渲染由挂载 [`OverlayHost`](super::OverlayHost) 提供
+    /// （仅持有本守卫而未挂载 `<OverlayHost>` 时调用 [`toast`](Self::toast) 会记录
     /// [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`）。
     ///
     /// 当最后一个宿主解除附着且存在未完成的 `confirm` 时，会记录
@@ -796,6 +797,31 @@ impl OverlayRegistry {
         }
         self.invoke_listeners(listeners);
         answer
+    }
+
+    /// 查看当前处于活动态的确认条目与其只读请求快照（标题、说明与按钮选项）。
+    ///
+    /// 供自定义或无头宿主读取当前待回答的提问内容，并经 [`settle_confirm`](Self::settle_confirm)
+    /// 结算。返回的快照不持有 `on_settled` 回调所有权。
+    pub fn active_confirm(&self) -> Option<(OverlayEntryId, ConfirmRequest)> {
+        let state = self.state.borrow();
+        let active = state.active_confirm.as_ref()?;
+        Some((
+            active.entry_id,
+            ConfirmRequest {
+                title: active.request.title.clone(),
+                message: active.request.message.clone(),
+                options: active.request.options.clone(),
+                on_settled: None,
+            },
+        ))
+    }
+
+    /// 结算当前处于活动态的确认条目并推进队列中的下一题。
+    ///
+    /// 供自定义或无头宿主在用户确认/取消后结算提问；`id` 与当前活动确认不匹配时返回 `false`。
+    pub fn settle_confirm(&self, id: OverlayEntryId, outcome: ConfirmOutcome) -> bool {
+        self.settle_active_confirm(id, outcome.confirmed, outcome.reason, outcome.source)
     }
 
     /// 代码打开一条 toast 通知；首次使用时懒挂载 `"toaster"` 条目到宿主。
@@ -1111,7 +1137,7 @@ impl OverlayRegistry {
         confirmed: bool,
         reason: ChangeReason,
         source: ChangeSource,
-    ) {
+    ) -> bool {
         let (callback, outcome, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             let matches = state
@@ -1119,10 +1145,10 @@ impl OverlayRegistry {
                 .as_ref()
                 .is_some_and(|active| active.entry_id == entry_id);
             if !matches {
-                return;
+                return false;
             }
             let Some(active) = state.active_confirm.take() else {
-                return;
+                return false;
             };
             state.entries.retain(|entry| entry.id != entry_id);
             let outcome = ConfirmOutcome {
@@ -1151,6 +1177,7 @@ impl OverlayRegistry {
             cb(outcome);
         }
         self.invoke_listeners(listeners);
+        true
     }
 
     fn teardown_last_host_state(

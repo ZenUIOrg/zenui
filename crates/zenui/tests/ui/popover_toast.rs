@@ -1389,3 +1389,211 @@ fn controlled_popover_presyncs_before_close_and_callback_writeback_reentry() {
         ]
     );
 }
+
+#[test]
+fn controlled_popover_open_preemption_hover_presync_and_async_outside_press() {
+    // 1. 受控 `Popover::open()`：订阅者在预同步通知内调用 `close()`，外层陈旧 `open()` 必须被抢占放弃。
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let seen_cb = Rc::clone(&seen);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Popover
+                    label="OpenPreempt"
+                    trigger_label="OpenPreempt trigger"
+                    controller={ctrl}
+                    trigger={trigger("OpenPreempt")}
+                >
+                    <text>"Body"</text>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount open-preempt popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let preempted = Rc::new(Cell::new(false));
+    let _sub = ctrl.subscribe({
+        let c = ctrl.clone();
+        let preempted = Rc::clone(&preempted);
+        move || {
+            if c.is_open() && !preempted.replace(true) {
+                c.close();
+            }
+        }
+    });
+    let scope = rt.task_scope();
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn open preempt");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task open preempt");
+    rt.settle_tasks().expect("settle open preempt");
+    rt.settle_observations().expect("obs open preempt");
+    assert!(preempted.get());
+    assert!(
+        !ctrl.is_open(),
+        "stale outer Popover::open() must not override subscriber close()"
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![(false, ChangeReason::Imperative)],
+        "preempted outer Popover::open() must not fire on_open_change(true)"
+    );
+
+    // 2. 受控 hover `Popover`：外部先将 `open_sig` 置 false 且尚未 `settle_observations()` 时，
+    //    指针进入 trigger 必须先同步外部关闭态再提议 `on_open_change(true, TriggerHover)`。
+    let hover_ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let hover_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let hover_seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let hover_ctrl_slot = Rc::clone(&hover_ctrl_slot);
+        let hover_sig_slot = Rc::clone(&hover_sig_slot);
+        let hover_seen = Rc::clone(&hover_seen);
+        move || {
+            let open_sig = signal(true);
+            *hover_sig_slot.borrow_mut() = Some(open_sig);
+            let seen_cb = Rc::clone(&hover_seen);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                    }),
+            )?;
+            *hover_ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Popover
+                    label="HoverPresync"
+                    trigger_label="HoverPresync trigger"
+                    controller={ctrl}
+                    trigger={trigger("HoverPresync")}
+                >
+                    <text>"Body"</text>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount hover presync popover");
+
+    let hover_ctrl = hover_ctrl_slot.borrow().clone().expect("hover controller");
+    let hover_sig = hover_sig_slot.borrow().expect("hover open_sig");
+    let hover_trigger = label_id(&rt2, "HoverPresync trigger");
+    let scope2 = rt2.task_scope();
+    let t_close = rt2.spawn_task(scope2, |_| ()).expect("spawn close signal");
+    rt2.task_done(t_close, move |_| {
+        hover_sig.set(false);
+        Ok(())
+    })
+    .expect("task close signal");
+    rt2.settle_tasks().expect("settle close signal");
+    // 不调用 settle_observations：直接派发指针进入 trigger。
+    send_pointer(
+        &mut rt2,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hover_trigger),
+    );
+    assert!(hover_ctrl.is_open());
+    assert_eq!(
+        *hover_seen.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "hover trigger enter must pre-sync controlled open=false before checking !is_open()"
+    );
+
+    // 3. 受控 `Popover` 延迟写回 `OutsidePress`：跨异步回合仍保留 `OutsidePress` 原因，不把焦点错误还给 trigger。
+    let async_ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let async_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let async_ctrl_slot = Rc::clone(&async_ctrl_slot);
+        let async_sig_slot = Rc::clone(&async_sig_slot);
+        move || {
+            let open_sig = signal(true);
+            *async_sig_slot.borrow_mut() = Some(open_sig);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {
+                        // 故意不同步写回 open_sig，等待后续回合异步写回。
+                    }),
+            )?;
+            *async_ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="Other focus">"Other"</button>
+                    <Popover
+                        label="AsyncOutside"
+                        trigger_label="AsyncOutside trigger"
+                        controller={ctrl}
+                        trigger={trigger("AsyncOutside")}
+                    >
+                        <text>"Body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount async outside popover");
+
+    let async_ctrl = async_ctrl_slot.borrow().clone().expect("async ctrl");
+    let async_sig = async_sig_slot.borrow().expect("async sig");
+    let other_id = label_id(&rt3, "Other focus");
+    let trigger_id = label_id(&rt3, "AsyncOutside trigger");
+    rt3.focus_node(other_id).expect("focus other");
+    let scope3 = rt3.task_scope();
+    let t_out = rt3.spawn_task(scope3, |_| ()).expect("spawn outside");
+    rt3.task_done(t_out, {
+        let c = async_ctrl.clone();
+        move |_| {
+            c.outside_press_with_source(Some(ChangeSource::Mouse));
+            Ok(())
+        }
+    })
+    .expect("task outside");
+    rt3.settle_tasks().expect("settle outside");
+    rt3.settle_observations().expect("obs while pending");
+    assert!(async_ctrl.is_open());
+
+    let t_wb = rt3.spawn_task(scope3, |_| ()).expect("spawn writeback");
+    rt3.task_done(t_wb, move |_| {
+        async_sig.set(false);
+        Ok(())
+    })
+    .expect("task writeback");
+    rt3.settle_tasks().expect("settle writeback");
+    rt3.settle_observations().expect("obs writeback");
+    assert!(!async_ctrl.is_open());
+    assert_ne!(
+        rt3.presentation().expect("snapshot").focus(),
+        Some(trigger_id),
+        "async OutsidePress writeback must preserve OutsidePress reason and not restore focus to trigger"
+    );
+}

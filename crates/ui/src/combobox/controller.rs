@@ -129,6 +129,10 @@ pub(crate) struct ComboboxInner {
     open_gate: crate::overlay_shell::OpenChangeGate,
     /// 最近一次项提交发起的关闭意图：跨受控延迟回写保留，防止回写关闭误触发 `cancel_pending()`。
     pending_item_commit: Cell<bool>,
+    /// 关闭态由 `ArrowUp` 触发打开：在受控同步或异步打开提交时把活动项移到上一项或末项。
+    pending_open_arrow_up: Cell<bool>,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: Cell<bool>,
     disabled_read: Read<bool>,
     read_only_read: Read<bool>,
 }
@@ -520,6 +524,8 @@ pub(crate) fn mount(
         on_open_change: options.on_open_change,
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
         pending_item_commit: Cell::new(false),
+        pending_open_arrow_up: Cell::new(false),
+        pending_async_close: Cell::new(false),
         disabled_read: context.disabled(),
         read_only_read: context.read_only(),
     });
@@ -700,9 +706,19 @@ impl ComboboxInner {
     ///
     /// 返回 `true` 表示事件未被取消并已进入状态机。
     fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>) -> bool {
+        self.dispatch_change_with_intent(event, source, false)
+    }
+
+    fn dispatch_change_with_intent(
+        &self,
+        event: PopupEvent,
+        source: Option<ChangeSource>,
+        open_arrow_up: bool,
+    ) -> bool {
         let preview = self.preview_change(event);
         let controlled = self.open_source.controlled().is_some();
         let Some((target_open, reason)) = preview else {
+            self.pending_open_arrow_up.set(false);
             self.open_gate.note_noop_event(event);
             if controlled {
                 self.request_observation();
@@ -712,6 +728,8 @@ impl ComboboxInner {
         let Some(scope) = self.open_gate.enter(target_open) else {
             return false;
         };
+        self.pending_open_arrow_up
+            .set(target_open && open_arrow_up && !self.is_open());
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
@@ -721,6 +739,8 @@ impl ComboboxInner {
             return false;
         }
         if details.is_canceled() {
+            self.pending_open_arrow_up.set(false);
+            self.pending_async_close.set(false);
             if controlled {
                 self.sync_open();
                 self.request_observation();
@@ -732,8 +752,18 @@ impl ComboboxInner {
         }
         self.dispatch_raw(event, false);
         if controlled {
-            self.sync_open();
+            let awaiting_async_close = !target_open
+                && self.stack.borrow().is_open(self.id)
+                && self.open_source.controlled().is_some_and(Signal::get);
+            if awaiting_async_close {
+                self.pending_async_close.set(true);
+            } else {
+                self.pending_async_close.set(false);
+                self.sync_open();
+            }
             self.request_observation();
+        } else if !self.is_open() {
+            self.pending_open_arrow_up.set(false);
         }
         true
     }
@@ -741,6 +771,8 @@ impl ComboboxInner {
     /// 生命周期强制关闭事件：先提交关闭，再向 `on_open_change` 交付不可取消通知。
     fn dispatch_lifecycle(&self, event: PopupEvent) {
         self.pending_item_commit.set(false);
+        self.pending_open_arrow_up.set(false);
+        self.pending_async_close.set(false);
         let closes = self.dispatch_raw(event, true);
         for reason in closes {
             let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
@@ -797,10 +829,21 @@ impl ComboboxInner {
                         self.adopt_text_query();
                     }
                     self.sync_visible();
+                    if self.pending_open_arrow_up.replace(false) {
+                        // 关闭状态下 ArrowUp 打开弹层：有已提交选择时停在它
+                        // 前面，否则从末尾开始浏览。
+                        let had_selection = !self.model.borrow().selected().is_empty();
+                        if had_selection {
+                            self.move_active(SelectionMove::Previous, 1);
+                        } else {
+                            self.move_active(SelectionMove::Last, 1);
+                        }
+                    }
                     self.reveal_active();
                 }
                 PopupChange::Closed { reason, .. } => {
                     state_changed = true;
+                    self.pending_open_arrow_up.set(false);
                     if collect_closes {
                         closes.push(reason);
                     }
@@ -867,6 +910,10 @@ impl ComboboxInner {
     }
 
     fn observed_source(&self, open: bool) {
+        if open && self.pending_async_close.get() && self.stack.borrow().is_open(self.id) {
+            return;
+        }
+        self.pending_async_close.set(false);
         let id = self.id;
         let _ = self.dispatch_raw(
             PopupEvent::SyncOpen {
@@ -882,6 +929,7 @@ impl ComboboxInner {
         if self.open_source.controlled().is_none() {
             return true;
         }
+        self.pending_async_close.set(false);
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before
@@ -893,6 +941,16 @@ impl ComboboxInner {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
+        self.request_open_with_arrow_up(open, reason, source, false)
+    }
+
+    fn request_open_with_arrow_up(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+        open_arrow_up: bool,
+    ) -> bool {
         // 禁用仅阻止打开；已打开的组合框在被禁用后仍必须允许关闭。
         if open && self.is_disabled() {
             return false;
@@ -903,23 +961,41 @@ impl ComboboxInner {
                 return false;
             }
             if open {
-                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source)
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestOpen { id, reason },
+                    source,
+                    open_arrow_up,
+                )
             } else if self.is_open() {
-                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source)
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestClose { id, reason },
+                    source,
+                    false,
+                )
             } else {
+                self.pending_open_arrow_up.set(false);
                 self.open_gate.note_noop_target(false);
                 self.request_observation();
                 false
             }
         } else {
             if open == self.is_open() {
+                self.pending_open_arrow_up.set(false);
                 self.open_gate.note_noop_target(open);
                 return false;
             }
             if open {
-                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source)
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestOpen { id, reason },
+                    source,
+                    open_arrow_up,
+                )
             } else {
-                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source)
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestClose { id, reason },
+                    source,
+                    false,
+                )
             }
         }
     }
@@ -1117,21 +1193,12 @@ impl ComboboxInner {
                 if self.is_open() {
                     self.move_active(SelectionMove::Previous, 1);
                 } else {
-                    let had_selection = !self.model.borrow().selected().is_empty();
-                    let _ = self.request_open(
+                    let _ = self.request_open_with_arrow_up(
                         true,
                         ChangeReason::TriggerPress,
                         Some(ChangeSource::Keyboard),
+                        true,
                     );
-                    if self.is_open() {
-                        // 关闭状态下 ArrowUp 打开弹层：有已提交选择时停在它
-                        // 前面，否则从末尾开始浏览。
-                        if had_selection {
-                            self.move_active(SelectionMove::Previous, 1);
-                        } else {
-                            self.move_active(SelectionMove::Last, 1);
-                        }
-                    }
                 }
             }
             Key::Home | Key::End if self.is_open() => {

@@ -444,3 +444,126 @@ fn controlled_sheet_presyncs_before_close_and_aborts_on_subscriber_preemption() 
         ]
     );
 }
+
+#[test]
+fn controlled_sheet_async_close_preserves_dismiss_reason_and_retries_on_refusal() {
+    let ctrl_slot: Rc<RefCell<Option<SheetController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let proposals: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let closed_reasons: Rc<RefCell<Vec<ChangeReason>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let proposals = Rc::clone(&proposals);
+        let closed_reasons = Rc::clone(&closed_reasons);
+        move || {
+            let open_sig = signal(true);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let prop = Rc::clone(&proposals);
+            let closed = Rc::clone(&closed_reasons);
+            let ctrl = SheetController::new(
+                SheetOptions::default()
+                    .open(zenui::ui::SheetOpen::Controlled(open_sig))
+                    .enter_motion(true)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        prop.borrow_mut().push((open, details.reason()));
+                    })
+                    .on_close(move |reason: ChangeReason| {
+                        closed.borrow_mut().push(reason);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Sheet title="AsyncSheet" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Sheet>
+            }
+        }
+    })
+    .expect("mount async controlled sheet");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("ctrl");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let run = |rt: &mut Runtime, f: Box<dyn FnOnce()>| {
+        let t = rt.spawn_task(scope, |_| ()).expect("spawn");
+        rt.task_done(t, move |_| {
+            f();
+            Ok(())
+        })
+        .expect("task_done");
+        rt.settle_tasks().expect("settle_tasks");
+    };
+
+    // 1. Escape + 中途观察结算与 enter_finished -> 异步写回 `false` 保留 `EscapeKey`。
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    rt.settle_observations().expect("obs pending escape");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.enter_finished())
+    });
+    assert!(ctrl.is_open());
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs close escape");
+    assert!(!ctrl.is_open());
+    assert_eq!(*closed_reasons.borrow(), vec![ChangeReason::EscapeKey]);
+
+    // 2. 重开后 close_pressed 异步写回保留 `ClosePress`。
+    run(&mut rt, Box::new(move || open_sig.set(true)));
+    rt.settle_observations().expect("obs reopen");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.close_pressed())
+    });
+    rt.settle_observations().expect("obs pending close_pressed");
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs close close_pressed");
+    assert_eq!(
+        *closed_reasons.borrow(),
+        vec![ChangeReason::EscapeKey, ChangeReason::ClosePress]
+    );
+
+    // 3. 拒绝关闭后再次 Escape 必须重新提议，显式 `sync()` 清除待消费原因。
+    proposals.borrow_mut().clear();
+    run(&mut rt, Box::new(move || open_sig.set(true)));
+    rt.settle_observations().expect("obs reopen 2");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    rt.settle_observations().expect("obs refused 1");
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || {
+            assert!(c.escape());
+        })
+    });
+    assert_eq!(
+        *proposals.borrow(),
+        vec![
+            (false, ChangeReason::EscapeKey),
+            (false, ChangeReason::EscapeKey),
+        ]
+    );
+    run(&mut rt, {
+        let c = ctrl.clone();
+        Box::new(move || c.sync())
+    });
+    rt.settle_observations().expect("obs explicit sync");
+    run(&mut rt, Box::new(move || open_sig.set(false)));
+    rt.settle_observations().expect("obs direct close");
+    assert_eq!(
+        closed_reasons.borrow().last().copied(),
+        Some(ChangeReason::Imperative),
+        "explicit sync() must clear pending async close reason on Sheet"
+    );
+}

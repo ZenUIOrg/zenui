@@ -707,3 +707,160 @@ fn shortcut_when_guard_unregistering_another_entry_prevents_unregistered_winner(
     assert_eq!(fired2, Some(id_a2));
     assert_eq!(*log2.borrow(), vec!["A2"]);
 }
+
+#[test]
+fn shortcut_resolution_revalidates_scopes_dynamic_keys_and_guards_after_side_effects() {
+    let stack = stack();
+    let input = ShortcutInput::new(Key::Character('k'), mods(false, true, false, false));
+
+    // 1. A 在 Persistent 层且属于 `"editor"` scope；后注册的 Page 层 B 在 `when` 中停用 `"editor"` 并返回 false。
+    //    不得执行已失效的 A。
+    let reg1 = ShortcutRegistry::new();
+    reg1.set_scope("editor", true);
+    let log1: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    reg1.register(
+        "mod+k",
+        ShortcutOptions::new()
+            .with_layer(ShortcutLayer::Persistent)
+            .with_scope("editor"),
+        {
+            let log = Rc::clone(&log1);
+            move |_| log.borrow_mut().push("A")
+        },
+    )
+    .expect("register A");
+    reg1.register(
+        "mod+k",
+        ShortcutOptions::new().with_when({
+            let reg = reg1.clone();
+            move || {
+                reg.set_scope("editor", false);
+                false
+            }
+        }),
+        {
+            let log = Rc::clone(&log1);
+            move |_| log.borrow_mut().push("B")
+        },
+    )
+    .expect("register B");
+    assert_eq!(reg1.dispatch(&input, &stack), None);
+    assert!(log1.borrow().is_empty());
+
+    // 2. 动态键提供器停用 A 的 scope：不得执行 A。
+    let reg2 = ShortcutRegistry::new();
+    reg2.set_scope("editor", true);
+    let log2: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    reg2.register(
+        "mod+k",
+        ShortcutOptions::new()
+            .with_layer(ShortcutLayer::Persistent)
+            .with_scope("editor"),
+        {
+            let log = Rc::clone(&log2);
+            move |_| log.borrow_mut().push("A")
+        },
+    )
+    .expect("register A2");
+    reg2.register_dynamic(
+        {
+            let reg = reg2.clone();
+            move || {
+                reg.set_scope("editor", false);
+                None
+            }
+        },
+        ShortcutOptions::new(),
+        {
+            let log = Rc::clone(&log2);
+            move |_| log.borrow_mut().push("B")
+        },
+    );
+    assert_eq!(reg2.dispatch(&input, &stack), None);
+    assert!(log2.borrow().is_empty());
+
+    // 3. 条目自身的 `when` 停用自己的 scope 后返回 true：不得执行自身。
+    let reg3 = ShortcutRegistry::new();
+    reg3.set_scope("self_scope", true);
+    let log3: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    reg3.register(
+        "mod+k",
+        ShortcutOptions::new().with_scope("self_scope").with_when({
+            let reg = reg3.clone();
+            move || {
+                reg.set_scope("self_scope", false);
+                true
+            }
+        }),
+        {
+            let log = Rc::clone(&log3);
+            move |_| log.borrow_mut().push("Self")
+        },
+    )
+    .expect("register Self");
+    assert_eq!(reg3.dispatch(&input, &stack), None);
+    assert!(log3.borrow().is_empty());
+
+    // 4. 外部共享状态变更：高优先级 A 依赖 `flag`，后扫描的 B 在 `when` 中把 `flag` 置 false；
+    //    派发前必须复验胜出者 A 的 `when` 与动态键，不得执行已失效的 A。
+    let reg4 = ShortcutRegistry::new();
+    let flag = Rc::new(Cell::new(true));
+    let log4: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    reg4.register(
+        "mod+k",
+        ShortcutOptions::new()
+            .with_layer(ShortcutLayer::Persistent)
+            .with_when({
+                let flag = Rc::clone(&flag);
+                move || flag.get()
+            }),
+        {
+            let log = Rc::clone(&log4);
+            move |_| log.borrow_mut().push("A")
+        },
+    )
+    .expect("register A4");
+    reg4.register(
+        "mod+k",
+        ShortcutOptions::new().with_when({
+            let flag = Rc::clone(&flag);
+            move || {
+                flag.set(false);
+                false
+            }
+        }),
+        {
+            let log = Rc::clone(&log4);
+            move |_| log.borrow_mut().push("B")
+        },
+    )
+    .expect("register B4");
+    assert_eq!(reg4.dispatch(&input, &stack), None);
+    assert!(log4.borrow().is_empty());
+
+    // 5. `list()` 期间动态键回调注销或停用其他条目的 scope 时，返回快照不得包含已失效条目。
+    let reg5 = ShortcutRegistry::new();
+    reg5.set_scope("scoped", true);
+    let id_unreg = reg5
+        .register("mod+a", ShortcutOptions::new(), |_| {})
+        .expect("register unreg target");
+    let id_scoped = reg5
+        .register("mod+b", ShortcutOptions::new().with_scope("scoped"), |_| {})
+        .expect("register scoped target");
+    let id_mutator = reg5.register_dynamic(
+        {
+            let reg = reg5.clone();
+            move || {
+                reg.unregister(id_unreg);
+                reg.set_scope("scoped", false);
+                Some("mod+c".to_owned())
+            }
+        },
+        ShortcutOptions::new(),
+        |_| {},
+    );
+    let listed: Vec<_> = reg5.list(&stack).into_iter().map(|info| info.id).collect();
+    assert_eq!(listed, vec![id_mutator]);
+    assert!(!listed.contains(&id_unreg));
+    assert!(!listed.contains(&id_scoped));
+}

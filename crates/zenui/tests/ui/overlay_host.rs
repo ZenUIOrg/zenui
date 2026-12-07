@@ -1509,3 +1509,59 @@ fn overlay_host_rejects_concurrent_cross_runtime_mount_and_allows_reuse_after_un
         "unmounting toaster entry must clear prior live/queued toasts without resurrecting them"
     );
 }
+
+#[test]
+fn overlay_registry_headless_host_reads_and_settles_confirm_queue() {
+    let reg = OverlayRegistry::new();
+    let _host_guard = reg.attach_host();
+    assert!(reg.has_host());
+    assert!(reg.active_confirm().is_none());
+
+    let q1 = reg.confirm(ConfirmRequest::new("Delete item", "This cannot be undone."));
+    let q2 = reg.confirm(ConfirmRequest::new("Archive project", "Move to archive?"));
+
+    let (id1, req1) = reg.active_confirm().expect("first confirm active");
+    assert_eq!(req1.title(), "Delete item");
+    assert_eq!(req1.message(), "This cannot be undone.");
+    assert_eq!(reg.entries().len(), 1);
+    assert_eq!(reg.entries()[0].id, id1);
+
+    // 未知/非当前活动条目结算返回 false，不改变队列。
+    let other_id = reg.mount(OverlayEntryKind::Custom("custom"), "custom");
+    assert!(!reg.settle_confirm(
+        other_id,
+        ConfirmOutcome {
+            confirmed: true,
+            reason: ChangeReason::Press,
+            source: ChangeSource::Mouse,
+        }
+    ));
+    assert!(q1.outcome().is_none());
+    assert!(reg.unmount(other_id));
+
+    // 自定义无头宿主以 `confirmed: true` 结算 q1，并自动推进 FIFO 到 q2。
+    let outcome1 = ConfirmOutcome {
+        confirmed: true,
+        reason: ChangeReason::Press,
+        source: ChangeSource::Mouse,
+    };
+    assert!(reg.settle_confirm(id1, outcome1));
+    assert_eq!(q1.outcome(), Some(outcome1));
+    // 重复结算陈旧条目幂等返回 false。
+    assert!(!reg.settle_confirm(id1, outcome1));
+
+    let (id2, req2) = reg.active_confirm().expect("second confirm promoted");
+    assert_ne!(id2, id1);
+    assert_eq!(req2.title(), "Archive project");
+    assert_eq!(req2.message(), "Move to archive?");
+
+    let outcome2 = ConfirmOutcome {
+        confirmed: false,
+        reason: ChangeReason::EscapeKey,
+        source: ChangeSource::Keyboard,
+    };
+    assert!(reg.settle_confirm(id2, outcome2));
+    assert_eq!(q2.outcome(), Some(outcome2));
+    assert!(reg.active_confirm().is_none());
+    assert!(reg.entries().is_empty());
+}

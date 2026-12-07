@@ -896,3 +896,117 @@ fn controlled_select_presyncs_before_close_and_callback_writeback_reentry() {
         ]
     );
 }
+
+#[test]
+fn controlled_select_arrow_up_async_open_activates_last_item() {
+    use std::cell::Cell;
+
+    let handle = SelectHandle::new();
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let handle = handle.clone();
+        let sig_slot = Rc::clone(&sig_slot);
+        let cancel_next = Rc::clone(&cancel_next);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let cancel_cb = Rc::clone(&cancel_next);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="AsyncArrowUpSelect"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(move |_open: bool, details: ChangeDetails| {
+                            // 故意延迟写回：不在此处同步修改 `open_sig`。
+                            if cancel_cb.get() {
+                                details.cancel();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up select");
+
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+    let trigger = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpSelect")
+        .expect("trigger")
+        .id();
+
+    // 1. 先取消一次 ArrowUp 再由 ArrowDown 异步打开：不得残留被取消的 ArrowUp 末项意图，应保持首项 `"Alpha"`。
+    cancel_next.set(true);
+    rt.focus_node(trigger).expect("focus trigger 1");
+    rt.keydown_node(trigger, Key::ArrowUp)
+        .expect("canceled arrow up");
+    assert!(!handle.is_open());
+    cancel_next.set(false);
+    rt.keydown_node(trigger, Key::ArrowDown)
+        .expect("arrow down open");
+    assert!(!handle.is_open());
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn async open 1");
+    rt.task_done(t1, move |_| {
+        open_sig.set(true);
+        Ok(())
+    })
+    .expect("task async open 1");
+    rt.settle_tasks().expect("settle async open 1");
+    rt.settle_observations().expect("obs async open 1");
+    assert!(handle.is_open());
+    let snap1 = rt.presentation().expect("snapshot 1");
+    let focused1 = snap1
+        .focus()
+        .and_then(|id| snap1.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        focused1,
+        Some("Alpha"),
+        "canceled ArrowUp must not leak last-item positioning into a subsequent ArrowDown open"
+    );
+
+    // 2. 关闭后按 ArrowUp 并异步写回 `open_sig = true`：打开后活动项必须落到末项 `"Delta"`。
+    let t_close = rt.spawn_task(scope, |_| ()).expect("spawn close");
+    rt.task_done(t_close, move |_| {
+        open_sig.set(false);
+        Ok(())
+    })
+    .expect("task close");
+    rt.settle_tasks().expect("settle close");
+    rt.settle_observations().expect("obs close");
+    assert!(!handle.is_open());
+
+    rt.focus_node(trigger).expect("focus trigger 2");
+    rt.keydown_node(trigger, Key::ArrowUp)
+        .expect("arrow up open");
+    assert!(!handle.is_open());
+
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn async open 2");
+    rt.task_done(t2, move |_| {
+        open_sig.set(true);
+        Ok(())
+    })
+    .expect("task async open 2");
+    rt.settle_tasks().expect("settle async open 2");
+    rt.settle_observations().expect("obs async open 2");
+    assert!(handle.is_open());
+    let snap2 = rt.presentation().expect("snapshot 2");
+    let focused2 = snap2
+        .focus()
+        .and_then(|id| snap2.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        focused2,
+        Some("Delta"),
+        "controlled Select opened asynchronously via ArrowUp must activate and focus the last enabled item"
+    );
+}

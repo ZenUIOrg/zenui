@@ -950,3 +950,132 @@ fn controlled_menu_presyncs_before_close_and_callback_writeback_reentry() {
         ]
     );
 }
+
+#[test]
+fn controlled_menu_trigger_arrow_up_respects_preemption_and_async_open() {
+    // 1. 预同步订阅者抢占：`open_sig` 置 true 后直接对 trigger 派发 ArrowUp，订阅者调用 `close()`；
+    //    外层陈旧 ArrowUp 必须被放弃，不得在菜单已关闭时再派发 `Key::End` 或陈旧打开回调。
+    let handle1 = MenuHandle::new();
+    let sig1_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen1: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let sig_slot = Rc::clone(&sig1_slot);
+        let seen = Rc::clone(&seen1);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let seen_cb = Rc::clone(&seen);
+            view! {
+                <DropdownMenu
+                    trigger="PreemptArrowUp"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("PreemptArrowUp")
+                        .open(open_sig)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            seen_cb.borrow_mut().push((open, details.reason()));
+                            open_sig.set(open);
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount preempt arrow-up menu");
+
+    let open_sig1 = sig1_slot.borrow().expect("open_sig1");
+    let preempted = Rc::new(Cell::new(false));
+    let _sub1 = handle1.subscribe({
+        let h = handle1.clone();
+        let preempted = Rc::clone(&preempted);
+        move || {
+            if h.is_open() && !preempted.replace(true) {
+                h.close();
+            }
+        }
+    });
+    let trigger1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("PreemptArrowUp")
+        .expect("trigger1")
+        .id();
+    let scope1 = rt1.task_scope();
+    let t_open = rt1.spawn_task(scope1, |_| ()).expect("spawn open sig");
+    rt1.task_done(t_open, move |_| {
+        open_sig1.set(true);
+        Ok(())
+    })
+    .expect("task open sig");
+    rt1.settle_tasks().expect("settle open sig");
+    // 不调用 settle_observations，直接向 trigger 发送 ArrowUp。
+    rt1.focus_node(trigger1).expect("focus trigger1");
+    rt1.keydown_node(trigger1, Key::ArrowUp)
+        .expect("preempted arrow up");
+    rt1.settle_observations().expect("obs 1");
+    assert!(preempted.get());
+    assert!(!handle1.is_open());
+    assert_eq!(handle1.active_key(), None);
+    assert_eq!(
+        *seen1.borrow(),
+        vec![(false, ChangeReason::Imperative)],
+        "preempted trigger ArrowUp must not fire stale open or Key::End"
+    );
+
+    // 2. 异步受控打开：关闭态 trigger ArrowUp 后父级异步写回 `open_sig = true` -> 活动项落到末项 `"format"`。
+    let handle2 = MenuHandle::new();
+    let sig2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let sig_slot = Rc::clone(&sig2_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <DropdownMenu
+                    trigger="AsyncArrowUpMenu"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("AsyncArrowUpMenu")
+                        .open(open_sig)
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up menu");
+
+    let open_sig2 = sig2_slot.borrow().expect("open_sig2");
+    let trigger2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpMenu")
+        .expect("trigger2")
+        .id();
+    rt2.focus_node(trigger2).expect("focus trigger2");
+    rt2.keydown_node(trigger2, Key::ArrowUp)
+        .expect("arrow up 2");
+    assert!(!handle2.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t_wb = rt2.spawn_task(scope2, |_| ()).expect("spawn wb");
+    rt2.task_done(t_wb, move |_| {
+        open_sig2.set(true);
+        Ok(())
+    })
+    .expect("task wb");
+    rt2.settle_tasks().expect("settle wb");
+    rt2.settle_observations().expect("obs 2");
+    assert!(handle2.is_open());
+    assert_eq!(
+        handle2.active_key().as_deref(),
+        Some("format"),
+        "controlled DropdownMenu opened asynchronously via ArrowUp must activate last item"
+    );
+}

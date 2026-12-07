@@ -49,6 +49,10 @@ pub(crate) struct SelectInner {
     observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<SelectOpenChange>,
     open_gate: crate::overlay_shell::OpenChangeGate,
+    /// 关闭态由 `ArrowUp` 触发打开：在受控同步或异步打开提交时把活动项落到末项。
+    pending_open_last: Cell<bool>,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: Cell<bool>,
     close_on_select: bool,
     pub(crate) clearable: bool,
     pub(crate) direction: zenui_behavior::roving::RovingDirection,
@@ -264,6 +268,8 @@ pub(crate) fn mount(
         observation: RefCell::new(None),
         on_open_change: options.on_open_change,
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
+        pending_open_last: Cell::new(false),
+        pending_async_close: Cell::new(false),
         close_on_select,
         clearable: options.clearable,
         direction: options.direction,
@@ -389,6 +395,10 @@ impl SelectInner {
     }
 
     fn observed_source(&self, open: bool) {
+        if open && self.pending_async_close.get() && self.stack.borrow().is_open(self.id) {
+            return;
+        }
+        self.pending_async_close.set(false);
         let id = self.id;
         self.dispatch_raw(
             PopupEvent::SyncOpen {
@@ -425,8 +435,18 @@ impl SelectInner {
 
     /// 可取消的打开/关闭事件：在提交或记录提案之前调用 `on_open_change`。
     pub(crate) fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>) {
+        self.dispatch_change_with_intent(event, source, false);
+    }
+
+    fn dispatch_change_with_intent(
+        &self,
+        event: PopupEvent,
+        source: Option<ChangeSource>,
+        open_at_last: bool,
+    ) {
         let controlled = self.open_source.controlled().is_some();
         let Some((target_open, reason)) = self.preview_change(event) else {
+            self.pending_open_last.set(false);
             self.open_gate.note_noop_event(event);
             if controlled {
                 self.request_observation();
@@ -436,6 +456,8 @@ impl SelectInner {
         let Some(scope) = self.open_gate.enter(target_open) else {
             return;
         };
+        self.pending_open_last
+            .set(target_open && open_at_last && !self.is_open());
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
@@ -445,6 +467,8 @@ impl SelectInner {
             return;
         }
         if details.is_canceled() {
+            self.pending_open_last.set(false);
+            self.pending_async_close.set(false);
             if controlled {
                 self.sync_open();
                 self.request_observation();
@@ -453,13 +477,25 @@ impl SelectInner {
         }
         self.dispatch_raw(event, false);
         if controlled {
-            self.sync_open();
+            let awaiting_async_close = !target_open
+                && self.stack.borrow().is_open(self.id)
+                && self.open_source.controlled().is_some_and(Signal::get);
+            if awaiting_async_close {
+                self.pending_async_close.set(true);
+            } else {
+                self.pending_async_close.set(false);
+                self.sync_open();
+            }
             self.request_observation();
+        } else if !self.is_open() {
+            self.pending_open_last.set(false);
         }
     }
 
     /// 生命周期事件（窗口隐藏/关闭、锚点可见性/失效）：强制关闭并通知 `on_open_change`。
     fn dispatch_lifecycle(&self, event: PopupEvent) {
+        self.pending_open_last.set(false);
+        self.pending_async_close.set(false);
         self.dispatch_raw(event, true);
     }
 
@@ -500,10 +536,19 @@ impl SelectInner {
             match change {
                 PopupChange::Opened { .. } => {
                     state_changed = true;
+                    if self.pending_open_last.replace(false) {
+                        self.list.move_active(
+                            zenui_behavior::selection::SelectionMove::Last,
+                            Modifiers::new(false, false, false, false),
+                            1,
+                            Some(ChangeSource::Keyboard),
+                        );
+                    }
                     self.list.focus_active();
                 }
                 PopupChange::Closed { reason, .. } => {
                     state_changed = true;
+                    self.pending_open_last.set(false);
                     if notify_lifecycle && lifecycle_close(reason) {
                         let details =
                             ChangeDetails::new(reason, resolve_source(reason, None, None));
@@ -542,6 +587,7 @@ impl SelectInner {
         if self.open_source.controlled().is_none() {
             return true;
         }
+        self.pending_async_close.set(false);
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before
@@ -560,6 +606,16 @@ impl SelectInner {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) {
+        self.request_open_with_position(open, reason, source, false);
+    }
+
+    fn request_open_with_position(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+        open_at_last: bool,
+    ) {
         let controlled = self.open_source.controlled().is_some();
         let id = self.id;
         if controlled {
@@ -569,23 +625,41 @@ impl SelectInner {
             // 显式意图先经 `on_open_change` 校验是否取消，再进入状态机记录
             // 失效后的重开资格并同步最终受控值。
             if open {
-                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source);
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestOpen { id, reason },
+                    source,
+                    open_at_last,
+                );
             } else if self.is_open() {
-                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source);
+                self.dispatch_change_with_intent(
+                    PopupEvent::RequestClose { id, reason },
+                    source,
+                    false,
+                );
             } else {
+                self.pending_open_last.set(false);
                 self.open_gate.note_noop_target(false);
                 self.request_observation();
             }
             return;
         }
         if open == self.is_open() {
+            self.pending_open_last.set(false);
             self.open_gate.note_noop_target(open);
             return;
         }
         if open {
-            self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source);
+            self.dispatch_change_with_intent(
+                PopupEvent::RequestOpen { id, reason },
+                source,
+                open_at_last,
+            );
         } else {
-            self.dispatch_change(PopupEvent::RequestClose { id, reason }, source);
+            self.dispatch_change_with_intent(
+                PopupEvent::RequestClose { id, reason },
+                source,
+                false,
+            );
         }
     }
 
@@ -674,15 +748,7 @@ impl SelectInner {
                 if event.repeat() || self.list.is_disabled() {
                     return;
                 }
-                self.request_open(true, ChangeReason::TriggerPress, source);
-                if self.is_open() {
-                    self.list.move_active(
-                        zenui_behavior::selection::SelectionMove::Last,
-                        Modifiers::new(false, false, false, false),
-                        1,
-                        source,
-                    );
-                }
+                self.request_open_with_position(true, ChangeReason::TriggerPress, source, true);
             }
             Key::Delete | Key::Backspace if self.clearable => {
                 event.consume();

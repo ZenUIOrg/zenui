@@ -50,6 +50,8 @@ struct DialogCore {
     source_read: Read<bool>,
     observation: Option<OpenObservation>,
     open_gate: OpenChangeGate,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈里的待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: bool,
 }
 
 impl DialogController {
@@ -104,6 +106,7 @@ impl DialogController {
             source_read,
             observation: None,
             open_gate: OpenChangeGate::new(),
+            pending_async_close: false,
         };
         core.commit_initial_open();
         let mut initial_closes = Vec::new();
@@ -123,17 +126,22 @@ impl DialogController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
-                    let id = core.id;
-                    let mut closes = Vec::new();
-                    let changed = core.apply_event(
-                        PopupEvent::SyncOpen {
-                            id,
-                            open,
-                            reason: ChangeReason::Imperative,
-                        },
-                        &mut closes,
-                    );
-                    (changed, core.options.on_close.clone(), closes)
+                    if open && core.pending_async_close && core.stack.is_open(core.id) {
+                        (false, None, Vec::new())
+                    } else {
+                        core.pending_async_close = false;
+                        let id = core.id;
+                        let mut closes = Vec::new();
+                        let changed = core.apply_event(
+                            PopupEvent::SyncOpen {
+                                id,
+                                open,
+                                reason: ChangeReason::Imperative,
+                            },
+                            &mut closes,
+                        );
+                        (changed, core.options.on_close.clone(), closes)
+                    }
                 };
                 if changed {
                     notify_ctrl.notify();
@@ -243,6 +251,7 @@ impl DialogController {
     pub fn sync(&self) {
         self.controller.write("sync", |core| {
             if let Ok(mut core) = core.try_borrow_mut() {
+                core.pending_async_close = false;
                 core.request_observation();
             }
         });
@@ -282,6 +291,7 @@ impl DialogController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
+            core.pending_async_close = false;
             let gate = core.open_gate.clone();
             let gate_before = gate.generation();
             let mut pre_closes = Vec::new();
@@ -358,7 +368,15 @@ impl DialogController {
                 return;
             };
             let mut closes = Vec::new();
-            let mut changed = core.sync_from_source(&mut closes);
+            let preserve_async_close = core.pending_async_close
+                && core.stack.is_open(core.id)
+                && core.source_read.clone().read_once() == Ok(true);
+            let mut changed = if preserve_async_close {
+                false
+            } else {
+                core.pending_async_close = false;
+                core.sync_from_source(&mut closes)
+            };
             let event = make_event(&core);
             changed |= core.apply_event(event, &mut closes);
             (changed, core.options.on_close.clone(), closes)
@@ -384,6 +402,7 @@ impl DialogController {
                 let Ok(mut core) = core_rc.try_borrow_mut() else {
                     return;
                 };
+                core.pending_async_close = false;
                 let gate = core.open_gate.clone();
                 let gate_before = gate.generation();
                 let mut pre_closes = Vec::new();
@@ -450,6 +469,7 @@ impl DialogController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
+                    core.pending_async_close = false;
                     let mut closes = Vec::new();
                     let changed = core.sync_from_source(&mut closes);
                     core.request_observation();
@@ -473,7 +493,15 @@ impl DialogController {
             let mut closes = Vec::new();
             let mut changed = core.apply_event(event, &mut closes);
             if controlled {
-                changed |= core.sync_from_source(&mut closes);
+                let awaiting_async_close = !target_open
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                if awaiting_async_close {
+                    core.pending_async_close = true;
+                } else {
+                    core.pending_async_close = false;
+                    changed |= core.sync_from_source(&mut closes);
+                }
                 core.request_observation();
             }
             (changed, core.options.on_close.clone(), closes)
@@ -497,6 +525,7 @@ impl DialogController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.pending_async_close = false;
             let mut closes = Vec::new();
             let changed = core.apply_event(event, &mut closes);
             (
