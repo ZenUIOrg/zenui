@@ -486,6 +486,7 @@ impl RovingScope {
         key: impl Into<String>,
         listener: impl Fn() + 'static,
     ) -> RovingScopeSubscription {
+        let key = key.into();
         let active = Rc::new(Cell::new(true));
         let id = {
             let mut inner = self.inner.borrow_mut();
@@ -494,7 +495,7 @@ impl RovingScope {
             inner.followers.push(FollowerEntry {
                 id,
                 active: Rc::clone(&active),
-                key: key.into(),
+                key,
                 listener: Rc::new(listener),
             });
             id

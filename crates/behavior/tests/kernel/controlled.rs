@@ -477,3 +477,105 @@ fn controlled_redirect_to_committed_and_callback_panic_clear_pending_writeback()
     assert!(dialog.check_writeback_now().is_none());
     assert!(dialog.take_diagnostics().is_empty());
 }
+
+#[test]
+fn controlled_value_drop_reentry_does_not_borrow_conflict() {
+    #[derive(Clone)]
+    struct DropReentrant {
+        id: u32,
+        owner: Rc<RefCell<Option<ControlledValue<DropReentrant>>>>,
+        drop_reads: Rc<Cell<usize>>,
+    }
+
+    impl PartialEq for DropReentrant {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Drop for DropReentrant {
+        fn drop(&mut self) {
+            if let Some(cv) = self.owner.borrow().as_ref() {
+                let _ = cv.with_value(|v| v.id);
+                self.drop_reads.set(self.drop_reads.get() + 1);
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+    let owner: Rc<RefCell<Option<ControlledValue<DropReentrant>>>> = Rc::new(RefCell::new(None));
+    let drop_reads = Rc::new(Cell::new(0usize));
+    let mk = |id: u32| DropReentrant {
+        id,
+        owner: Rc::clone(&owner),
+        drop_reads: Rc::clone(&drop_reads),
+    };
+
+    // 非受控替换 committed / changing，以及受控 pending 替换、sync、poll_writeback 与 dispose：
+    // 任一路径析构旧值 `T` 时重入读取 `ControlledValue` 均不得发生 RefCell 借用冲突。
+    let cv = ControlledValue::controlled("Select", "value", mk(1));
+    *owner.borrow_mut() = Some(cv.clone());
+
+    let _ = cv.request(
+        mk(2),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    let _ = cv.request(
+        mk(3),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    let _ = cv.sync(mk(3));
+    let _ = cv.request(
+        mk(4),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(cv.poll_writeback(clock.now()).is_some());
+    let _ = cv.request(
+        mk(5),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    assert!(cv.check_writeback_now().is_some());
+    let _ = cv.request(
+        mk(6),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    cv.dispose();
+    assert!(drop_reads.get() > 0);
+    *owner.borrow_mut() = None;
+
+    // 非受控模式替换 committed / changing 同样不得冲突。
+    let unctrl = ControlledValue::uncontrolled("Tabs", "value", mk(10));
+    *owner.borrow_mut() = Some(unctrl.clone());
+    let before = drop_reads.get();
+    let _ = unctrl.request(
+        mk(11),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        |_, _| {},
+    );
+    assert!(drop_reads.get() > before);
+    *owner.borrow_mut() = None;
+}

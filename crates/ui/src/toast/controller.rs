@@ -9,7 +9,7 @@
 //! `advance`，也不需要给 Toast 补 Tick。托管来源在 `ToastHost` 挂载时登记，
 //! 悬停/焦点暂停只改变计时器集合，并推进调度修订号。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -130,6 +130,10 @@ struct ToastCore {
     closed: Vec<ToastClosed>,
     /// 最近一次 `ToastHost` 挂载登记的来源；卸载后旧代际是无操作。
     registration: Option<DeadlineRegistration>,
+    /// 非 `Event`/`Delivery` 阶段（如 `OverlayHost` 挂载附着或 `on_cleanup` 卸载回调）
+    /// 暂停写入 lane `Signal`，仅记录需要后续刷新的脏标记，避免触发 runtime 写信号故障。
+    defer_signal_sync: Rc<Cell<usize>>,
+    deferred_toast_dirty: Rc<Cell<bool>>,
 }
 
 /// `ToastHost` 挂载时登记的截止来源。
@@ -227,7 +231,12 @@ pub(crate) struct SharedToastCore {
 }
 
 impl SharedToastCore {
-    pub(crate) fn new(clock: RuntimeClock, options: ToastOptions) -> MountResult<Self> {
+    pub(crate) fn new(
+        clock: RuntimeClock,
+        options: ToastOptions,
+        defer_signal_sync: Rc<Cell<usize>>,
+        deferred_toast_dirty: Rc<Cell<bool>>,
+    ) -> MountResult<Self> {
         let mut host = BehaviorHost::new(clock);
         let key = host
             .start(ToastBehavior::new(options.queue_config()))
@@ -243,6 +252,8 @@ impl SharedToastCore {
             next_key: 1,
             closed: Vec::new(),
             registration: None,
+            defer_signal_sync,
+            deferred_toast_dirty,
         }));
         let controller = Controller::new("ToastQueue");
         let token = controller.attach(&core);
@@ -369,6 +380,8 @@ impl ToastQueue {
             next_key: 1,
             closed: Vec::new(),
             registration: None,
+            defer_signal_sync: Rc::new(Cell::new(0)),
+            deferred_toast_dirty: Rc::new(Cell::new(false)),
         }));
         let controller = Controller::new("ToastQueue");
         let token = controller.attach(&core);
@@ -856,60 +869,64 @@ impl ToastCore {
             return;
         };
         if !self.lanes.is_empty() {
-            let mut desired: HashMap<ToastId, ToastSlot> = HashMap::new();
-            let mut order: Vec<ToastId> = Vec::new();
-            for (id, config) in state.entries() {
-                if !state.is_visible(id) {
-                    continue;
-                }
-                let target = *config.target();
-                let Some(content) = self.contents.get(&target) else {
-                    continue;
-                };
-                desired.insert(
-                    id,
-                    ToastSlot {
+            if self.defer_signal_sync.get() > 0 {
+                self.deferred_toast_dirty.set(true);
+            } else {
+                let mut desired: HashMap<ToastId, ToastSlot> = HashMap::new();
+                let mut order: Vec<ToastId> = Vec::new();
+                for (id, config) in state.entries() {
+                    if !state.is_visible(id) {
+                        continue;
+                    }
+                    let target = *config.target();
+                    let Some(content) = self.contents.get(&target) else {
+                        continue;
+                    };
+                    desired.insert(
                         id,
-                        title: content.title.clone(),
-                        description: content.description.clone(),
-                        variant: content.variant,
-                        politeness: content.politeness,
-                        action_label: content.action_label.clone(),
-                    },
-                );
-                order.push(id);
-            }
-            let alive: HashSet<ToastId> = order.iter().copied().collect();
-            for lane in &self.lanes {
-                if let Some(slot) = lane.get()
-                    && !alive.contains(&slot.id)
-                {
-                    lane.set(None);
+                        ToastSlot {
+                            id,
+                            title: content.title.clone(),
+                            description: content.description.clone(),
+                            variant: content.variant,
+                            politeness: content.politeness,
+                            action_label: content.action_label.clone(),
+                        },
+                    );
+                    order.push(id);
                 }
-            }
-            for lane in &self.lanes {
-                if let Some(slot) = lane.get()
-                    && let Some(next) = desired.get(&slot.id)
-                    && *next != slot
-                {
-                    lane.set(Some(next.clone()));
+                let alive: HashSet<ToastId> = order.iter().copied().collect();
+                for lane in &self.lanes {
+                    if let Some(slot) = lane.get()
+                        && !alive.contains(&slot.id)
+                    {
+                        lane.set(None);
+                    }
                 }
-            }
-            let mut assigned: HashSet<ToastId> = self
-                .lanes
-                .iter()
-                .filter_map(|lane| lane.get().map(|slot| slot.id))
-                .collect();
-            for id in order {
-                if assigned.contains(&id) {
-                    continue;
+                for lane in &self.lanes {
+                    if let Some(slot) = lane.get()
+                        && let Some(next) = desired.get(&slot.id)
+                        && *next != slot
+                    {
+                        lane.set(Some(next.clone()));
+                    }
                 }
-                let Some(slot) = desired.get(&id).cloned() else {
-                    continue;
-                };
-                if let Some(lane) = self.lanes.iter().find(|lane| lane.get().is_none()) {
-                    lane.set(Some(slot));
-                    assigned.insert(id);
+                let mut assigned: HashSet<ToastId> = self
+                    .lanes
+                    .iter()
+                    .filter_map(|lane| lane.get().map(|slot| slot.id))
+                    .collect();
+                for id in order {
+                    if assigned.contains(&id) {
+                        continue;
+                    }
+                    let Some(slot) = desired.get(&id).cloned() else {
+                        continue;
+                    };
+                    if let Some(lane) = self.lanes.iter().find(|lane| lane.get().is_none()) {
+                        lane.set(Some(slot));
+                        assigned.insert(id);
+                    }
                 }
             }
         }

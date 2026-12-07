@@ -168,6 +168,13 @@ impl ConfirmRequest {
         &self.options
     }
 
+    fn is_valid(&self) -> bool {
+        !self.title.trim().is_empty()
+            && !self.message.trim().is_empty()
+            && !self.options.confirm_label_value().trim().is_empty()
+            && !self.options.cancel_label_value().trim().is_empty()
+    }
+
     fn take_callback(&self) -> Option<ConfirmSettledCallback> {
         self.on_settled
             .as_ref()
@@ -378,6 +385,47 @@ struct ListenerEntry {
     listener: ListenerFn,
 }
 
+struct DeferSignalSyncGuard {
+    registry: OverlayRegistry,
+    depth: Rc<Cell<usize>>,
+    toast_dirty: Rc<Cell<bool>>,
+}
+
+impl DeferSignalSyncGuard {
+    fn enter(registry: &OverlayRegistry) -> Self {
+        let (depth, toast_dirty) = {
+            let state = registry.state.borrow();
+            (
+                Rc::clone(&state.defer_signal_sync),
+                Rc::clone(&state.deferred_toast_dirty),
+            )
+        };
+        depth.set(depth.get() + 1);
+        Self {
+            registry: registry.clone(),
+            depth,
+            toast_dirty,
+        }
+    }
+}
+
+impl Drop for DeferSignalSyncGuard {
+    fn drop(&mut self) {
+        let next = self.depth.get().saturating_sub(1);
+        self.depth.set(next);
+        if next == 0 && self.toast_dirty.replace(false) {
+            let deadline = if let Ok(mut state) = self.registry.state.try_borrow_mut() {
+                OverlayRegistry::mark_primary_handoff_if_ready(&mut state)
+            } else {
+                None
+            };
+            if let Some(reg) = deadline {
+                reg.note_schedule_changed();
+            }
+        }
+    }
+}
+
 struct RegistryState {
     next_id: u64,
     entries: Vec<OverlayEntry>,
@@ -394,6 +442,8 @@ struct RegistryState {
     next_host_token: u64,
     host_bindings: Vec<(u64, HostBinding)>,
     handoff_pending: bool,
+    defer_signal_sync: Rc<Cell<usize>>,
+    deferred_toast_dirty: Rc<Cell<bool>>,
 }
 
 /// 应用内 overlay 宿主注册表。
@@ -449,6 +499,8 @@ impl OverlayRegistry {
                 next_host_token: 1,
                 host_bindings: Vec::new(),
                 handoff_pending: false,
+                defer_signal_sync: Rc::new(Cell::new(0)),
+                deferred_toast_dirty: Rc::new(Cell::new(false)),
             })),
         }
     }
@@ -468,18 +520,18 @@ impl OverlayRegistry {
     ///
     /// 若当前没有已挂载宿主，会记录一条 [`OverlayDiagnosticKind::NoHostMounted`] 诊断。
     pub fn mount(&self, kind: OverlayEntryKind, label: impl Into<String>) -> OverlayEntryId {
-        let (id, listeners) = {
+        let label = label.into();
+        let (id, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             let id = Self::alloc_id(&mut state);
-            state.entries.push(OverlayEntry {
-                id,
-                kind,
-                label: label.into(),
-            });
-            if kind == OverlayEntryKind::Toaster && state.toaster_entry.is_none() {
+            state.entries.push(OverlayEntry { id, kind, label });
+            let deferred_reg = if kind == OverlayEntryKind::Toaster && state.toaster_entry.is_none()
+            {
                 state.toaster_entry = Some(id);
-                Self::sync_host_signals(&mut state);
-            }
+                Self::sync_host_signals(&mut state)
+            } else {
+                None
+            };
             if state.hosts == 0 {
                 Self::push_diagnostic(
                     &mut state,
@@ -487,8 +539,11 @@ impl OverlayRegistry {
                     kind.as_str(),
                 );
             }
-            (id, Self::snapshot_listeners(&state))
+            (id, deferred_reg, Self::snapshot_listeners(&state))
         };
+        if let Some(reg) = deferred_reg {
+            reg.note_schedule_changed();
+        }
         self.invoke_listeners(listeners);
         id
     }
@@ -499,13 +554,14 @@ impl OverlayRegistry {
     /// 结算其 [`ConfirmAnswer`] 并推进队列中的下一题；若移除的是 `toaster` 条目，
     /// 会同步卸载宿主内的 `ToastHost`。
     pub fn unmount(&self, id: OverlayEntryId) -> bool {
-        let (removed, settled_cb, listeners) = {
+        let (removed, settled_cb, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             let before = state.entries.len();
             state.entries.retain(|entry| entry.id != id);
             let removed = state.entries.len() != before;
             let mut settled_cb = None;
             let mut needs_sync = false;
+            let mut deferred_reg = None;
             if state.toaster_entry == Some(id) {
                 state.toaster_entry = None;
                 needs_sync = true;
@@ -524,19 +580,22 @@ impl OverlayRegistry {
                 if active.answer.settle(outcome) {
                     settled_cb = active.request.take_callback().map(|cb| (cb, outcome));
                 }
-                Self::promote_next_confirm(&mut state);
+                deferred_reg = Self::promote_next_confirm(&mut state);
                 needs_sync = false;
             }
             if needs_sync {
-                Self::sync_host_signals(&mut state);
+                deferred_reg = Self::sync_host_signals(&mut state);
             }
             let listeners = if removed {
                 Self::snapshot_listeners(&state)
             } else {
                 Vec::new()
             };
-            (removed, settled_cb, listeners)
+            (removed, settled_cb, deferred_reg, listeners)
         };
+        if let Some(reg) = deferred_reg {
+            reg.note_schedule_changed();
+        }
         if let Some((cb, outcome)) = settled_cb {
             cb(outcome);
         }
@@ -634,7 +693,7 @@ impl OverlayRegistry {
     ///   立即以 `confirmed: false, reason: ChangeReason::Imperative` 结算。
     pub fn confirm(&self, request: ConfirmRequest) -> ConfirmAnswer {
         let answer = ConfirmAnswer::pending();
-        let (no_host_cb, listeners) = {
+        let (immediate_cb, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             if state.hosts == 0 {
                 Self::push_diagnostic(
@@ -648,22 +707,42 @@ impl OverlayRegistry {
                     source: ChangeSource::Programmatic,
                 };
                 answer.settle(outcome);
-                (request.take_callback().map(|cb| (cb, outcome)), Vec::new())
+                (
+                    request.take_callback().map(|cb| (cb, outcome)),
+                    None,
+                    Vec::new(),
+                )
+            } else if !request.is_valid() {
+                // 标题、说明或按钮文案为空会被 AlertDialog 拒绝挂载；提前结算避免卡死 FIFO 队列。
+                let outcome = ConfirmOutcome {
+                    confirmed: false,
+                    reason: ChangeReason::Imperative,
+                    source: ChangeSource::Programmatic,
+                };
+                answer.settle(outcome);
+                (
+                    request.take_callback().map(|cb| (cb, outcome)),
+                    None,
+                    Vec::new(),
+                )
             } else {
                 state.confirm_queue.push_back(QueuedConfirm {
                     request,
                     answer: answer.clone(),
                 });
-                let listeners = if state.active_confirm.is_none() {
-                    Self::promote_next_confirm(&mut state);
-                    Self::snapshot_listeners(&state)
+                let (deferred_reg, listeners) = if state.active_confirm.is_none() {
+                    let reg = Self::promote_next_confirm(&mut state);
+                    (reg, Self::snapshot_listeners(&state))
                 } else {
-                    Vec::new()
+                    (None, Vec::new())
                 };
-                (None, listeners)
+                (None, deferred_reg, listeners)
             }
         };
-        if let Some((cb, outcome)) = no_host_cb {
+        if let Some(reg) = deferred_reg {
+            reg.note_schedule_changed();
+        }
+        if let Some((cb, outcome)) = immediate_cb {
             cb(outcome);
         }
         self.invoke_listeners(listeners);
@@ -674,7 +753,7 @@ impl OverlayRegistry {
     ///
     /// 若当前没有已挂载宿主，记录 [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`。
     pub fn toast(&self, request: ToastRequest) -> Option<ToastId> {
-        let (shared, mounted_now, toaster_id, listeners) = {
+        let (shared, mounted_now, toaster_id, pre_deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             if state.hosts == 0 {
                 Self::push_diagnostic(
@@ -685,9 +764,11 @@ impl OverlayRegistry {
                 return None;
             }
             let shared = state.shared_toast.clone()?;
-            if state.handoff_pending {
-                Self::sync_host_signals(&mut state);
-            }
+            let pre_deferred_reg = if state.handoff_pending {
+                Self::sync_host_signals(&mut state)
+            } else {
+                None
+            };
             let mut mounted_now = false;
             let mut toaster_id = state.toaster_entry;
             if toaster_id.is_none() {
@@ -706,8 +787,11 @@ impl OverlayRegistry {
             } else {
                 Vec::new()
             };
-            (shared, mounted_now, toaster_id, listeners)
+            (shared, mounted_now, toaster_id, pre_deferred_reg, listeners)
         };
+        if let Some(reg) = pre_deferred_reg {
+            reg.note_schedule_changed();
+        }
         // 先入队当前 toast，再同步宿主信号并通知懒挂载订阅者：若订阅者重入调用 `toast(B)`，
         // 保证外层 `toast(A)` 始终排在 `B` 之前；若 `request` 无效返回 `None`，回滚懒挂载条目。
         let pushed = shared.push(request);
@@ -721,9 +805,18 @@ impl OverlayRegistry {
             }
             return None;
         }
-        if mounted_now {
+        let post_deferred_reg = {
             let mut state = self.state.borrow_mut();
-            Self::sync_host_signals(&mut state);
+            if mounted_now {
+                Self::sync_host_signals(&mut state)
+            } else if state.defer_signal_sync.get() > 0 {
+                Self::mark_primary_handoff_if_ready(&mut state)
+            } else {
+                None
+            }
+        };
+        if let Some(reg) = post_deferred_reg {
+            reg.note_schedule_changed();
         }
         if !listeners.is_empty() {
             self.invoke_listeners(listeners);
@@ -736,6 +829,17 @@ impl OverlayRegistry {
         let shared = self.state.borrow().shared_toast.clone();
         if let Some(shared) = shared {
             shared.dismiss(id);
+            let deferred_reg = {
+                let mut state = self.state.borrow_mut();
+                if state.defer_signal_sync.get() > 0 {
+                    Self::mark_primary_handoff_if_ready(&mut state)
+                } else {
+                    None
+                }
+            };
+            if let Some(reg) = deferred_reg {
+                reg.note_schedule_changed();
+            }
         }
     }
 
@@ -776,7 +880,12 @@ impl OverlayRegistry {
         let shared = match &state.shared_toast {
             Some(existing) => existing.clone(),
             None => {
-                let created = SharedToastCore::new(clock, state.toast_options)?;
+                let created = SharedToastCore::new(
+                    clock,
+                    state.toast_options,
+                    Rc::clone(&state.defer_signal_sync),
+                    Rc::clone(&state.deferred_toast_dirty),
+                )?;
                 state.shared_toast = Some(created.clone());
                 created
             }
@@ -794,6 +903,9 @@ impl OverlayRegistry {
     }
 
     pub(crate) fn notify_host_attached(&self, listeners: ListenerSnapshot) {
+        // 附着通知执行在 Setup/Binding 阶段：若已有主宿主处于 Ready，期间回调写入的
+        // overlay/toast 必须推迟到主宿主截止来源在合法 Event turn 同步，防止写信号故障。
+        let _defer = DeferSignalSyncGuard::enter(self);
         self.invoke_listeners(listeners);
     }
 
@@ -867,6 +979,9 @@ impl OverlayRegistry {
         if let Some(reg) = handoff_reg {
             reg.note_schedule_changed();
         }
+        // 仍在 `on_cleanup`（`disposing > 0`）阶段：延迟期间卸载回调对备用宿主的任何信号同步，
+        // 确保 `handoff_pending` 不会被拒绝的写信号清零，留给备用宿主截止来源统一落盘。
+        let _defer = DeferSignalSyncGuard::enter(self);
         self.detach_host_one();
     }
 
@@ -879,16 +994,23 @@ impl OverlayRegistry {
     }
 
     fn flush_handoff_sync(&self, token: u64) {
-        let mut state = self.state.borrow_mut();
-        if !state.handoff_pending {
-            return;
-        }
-        let is_primary = state
-            .host_bindings
-            .first()
-            .is_some_and(|(id, _)| *id == token);
-        if is_primary {
-            Self::sync_host_signals(&mut state);
+        let deferred_reg = {
+            let mut state = self.state.borrow_mut();
+            if !state.handoff_pending {
+                return;
+            }
+            let is_primary = state
+                .host_bindings
+                .first()
+                .is_some_and(|(id, _)| *id == token);
+            if is_primary {
+                Self::sync_host_signals(&mut state)
+            } else {
+                None
+            }
+        };
+        if let Some(reg) = deferred_reg {
+            reg.note_schedule_changed();
         }
     }
 
@@ -898,6 +1020,17 @@ impl OverlayRegistry {
         (active.slot_even == even_slot).then(|| active.clone())
     }
 
+    /// 确认槽位挂载意外失败时结算并推进下一题；运行在挂载期，因此延迟信号同步到下一合法 turn。
+    pub(crate) fn fail_active_confirm_mount(&self, entry_id: OverlayEntryId) {
+        let _defer = DeferSignalSyncGuard::enter(self);
+        self.settle_active_confirm(
+            entry_id,
+            false,
+            ChangeReason::Imperative,
+            ChangeSource::Programmatic,
+        );
+    }
+
     pub(crate) fn settle_active_confirm(
         &self,
         entry_id: OverlayEntryId,
@@ -905,7 +1038,7 @@ impl OverlayRegistry {
         reason: ChangeReason,
         source: ChangeSource,
     ) {
-        let (callback, outcome, listeners) = {
+        let (callback, outcome, deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
             let matches = state
                 .active_confirm
@@ -929,9 +1062,17 @@ impl OverlayRegistry {
             } else {
                 None
             };
-            Self::promote_next_confirm(&mut state);
-            (callback, outcome, Self::snapshot_listeners(&state))
+            let deferred_reg = Self::promote_next_confirm(&mut state);
+            (
+                callback,
+                outcome,
+                deferred_reg,
+                Self::snapshot_listeners(&state),
+            )
         };
+        if let Some(reg) = deferred_reg {
+            reg.note_schedule_changed();
+        }
         if let Some(cb) = callback {
             cb(outcome);
         }
@@ -991,7 +1132,7 @@ impl OverlayRegistry {
         self.invoke_listeners(listeners);
     }
 
-    fn promote_next_confirm(state: &mut RegistryState) {
+    fn promote_next_confirm(state: &mut RegistryState) -> Option<DeadlineRegistration> {
         if let Some(next) = state.confirm_queue.pop_front() {
             let entry_id = Self::alloc_id(state);
             // 独立的双槽交替位，与 toast/custom 条目的全局 ID 彻底解耦，确保连续两题
@@ -1011,16 +1152,28 @@ impl OverlayRegistry {
                 confirmed_flag: Rc::new(Cell::new(false)),
             });
         }
-        Self::sync_host_signals(state);
+        Self::sync_host_signals(state)
     }
 
-    fn sync_host_signals(state: &mut RegistryState) {
+    fn mark_primary_handoff_if_ready(state: &mut RegistryState) -> Option<DeadlineRegistration> {
+        let (_, binding) = state.host_bindings.first()?;
+        if !matches!(binding.stage, HostStage::Ready(_)) {
+            return None;
+        }
+        state.handoff_pending = true;
+        binding.deadline.clone()
+    }
+
+    fn sync_host_signals(state: &mut RegistryState) -> Option<DeadlineRegistration> {
+        if state.defer_signal_sync.get() > 0 {
+            return Self::mark_primary_handoff_if_ready(state);
+        }
         let Some((_, binding)) = state.host_bindings.first() else {
             state.handoff_pending = false;
-            return;
+            return None;
         };
         let HostStage::Ready(slots) = &binding.stage else {
-            return;
+            return None;
         };
         if state.handoff_pending
             && let Some(shared) = &state.shared_toast
@@ -1043,6 +1196,7 @@ impl OverlayRegistry {
             slots.slot_b_open.set(b_on);
         }
         state.handoff_pending = false;
+        None
     }
 
     fn alloc_id(state: &mut RegistryState) -> OverlayEntryId {

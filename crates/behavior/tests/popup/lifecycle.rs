@@ -330,3 +330,31 @@ fn passive_reopen_after_lifecycle_close_clears_invalidated_for_future_dismiss_pr
         )]
     );
 }
+
+#[test]
+fn window_closed_clears_stale_pending_open_reason() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+
+    // 先对关闭态受控弹层发起 TriggerPress 打开请求（写入 pending_open_reason），随后窗口关闭。
+    let _ = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    let _ = stack.apply(PopupEvent::WindowClosed);
+
+    // 之后以 Imperative 打开：不得消费窗口关闭前残留的 TriggerPress。
+    let opened_update = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_update.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
+    assert_eq!(opened_update.changes(), &[opened(id)]);
+}

@@ -452,13 +452,14 @@ impl LiveTarget {
 
     /// 设置由作者渲染提供的基准属性；通道释放时自动还原到此值。
     pub fn set_base_attr(&self, name: impl Into<String>, value: Option<String>) {
+        let name = name.into();
         let mut inner = self.inner.borrow_mut();
         match value {
             Some(v) => {
-                inner.base.insert(name.into(), v);
+                inner.base.insert(name, v);
             }
             None => {
-                inner.base.remove(&name.into());
+                inner.base.remove(&name);
             }
         }
     }

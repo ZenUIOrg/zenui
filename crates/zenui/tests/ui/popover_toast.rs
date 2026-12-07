@@ -932,3 +932,58 @@ fn controlled_popover_sync_notifies_and_cascades_children_and_reentrant_close_su
         "re-entrant close() inside on_open_change(true) must supersede outer open()"
     );
 }
+
+#[test]
+fn controlled_popover_toggle_syncs_source_before_branching() {
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Popover
+                    label="SyncToggle"
+                    trigger_label="SyncToggle trigger"
+                    controller={ctrl}
+                    trigger={trigger("SyncToggle")}
+                >
+                    <text>"Body"</text>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount controlled toggle popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = sig_slot.borrow().expect("signal");
+    assert!(!ctrl.is_open());
+
+    let scope = rt.task_scope();
+    let t = rt.spawn_task(scope, |_| ()).expect("spawn toggle");
+    rt.task_done(t, move |_| {
+        open_sig.set(true);
+        ctrl.toggle();
+        Ok(())
+    })
+    .expect("task toggle");
+    rt.settle_tasks().expect("settle toggle");
+    assert_eq!(
+        *seen.borrow(),
+        vec![(false, ChangeReason::Imperative)],
+        "toggle() must sync controlled source=true first and propose close(false)"
+    );
+}

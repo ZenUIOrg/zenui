@@ -554,11 +554,13 @@ impl SelectInner {
             } else if self.is_open() {
                 self.dispatch_change(PopupEvent::RequestClose { id, reason }, source);
             } else {
+                self.open_gate.note_noop_target(false);
                 self.request_observation();
             }
             return;
         }
         if open == self.is_open() {
+            self.open_gate.note_noop_target(open);
             return;
         }
         if open {

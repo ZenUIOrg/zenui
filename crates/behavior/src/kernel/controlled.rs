@@ -209,9 +209,13 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
 
     /// 标记实例已经卸载，遗忘未结算的受控回写期待。
     pub fn dispose(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.disposed = true;
-        inner.pending = None;
+        // 先把待确认请求移出借用再释放，防止用户值 `T` 的 `Drop` 重入同一 `RefCell`。
+        let old_pending = {
+            let mut inner = self.inner.borrow_mut();
+            inner.disposed = true;
+            inner.pending.take()
+        };
+        drop(old_pending);
     }
 
     /// 当前所有权模式。
@@ -282,14 +286,16 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         now: Duration,
         on_change: impl FnOnce(&T, ChangeDetails),
     ) -> ControlledOutcome {
-        let (my_ask, outer_changing, mode, details) = {
+        let (my_ask, outer_changing, mode, details, old_pending) = {
             let mut inner = self.inner.borrow_mut();
             if inner.changing.as_ref() == Some(&next) {
+                drop(inner);
                 return ControlledOutcome::Deduplicated;
             }
             inner.asked = inner.asked.saturating_add(1);
             let my_ask = inner.asked;
             if inner.committed == next {
+                drop(inner);
                 return ControlledOutcome::Unchanged;
             }
             let source = resolve_source(reason, event_source, cause);
@@ -297,9 +303,9 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             let outer_changing = inner.changing.replace(next.clone());
             // 在执行 `on_change` 之前先登记本次待回写请求，确保父级在回调内同步调用
             // `sync()` 时也能匹配到本次请求的 `ChangeSource`。
-            if inner.mode == ControlledMode::Controlled && !inner.disposed {
+            let old_pending = if inner.mode == ControlledMode::Controlled && !inner.disposed {
                 let before = inner.committed.clone();
-                inner.pending = Some(PendingRequest {
+                inner.pending.replace(PendingRequest {
                     ask: my_ask,
                     before,
                     expected: next.clone(),
@@ -307,10 +313,13 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                     source,
                     requested_at: now,
                     awaiting_writeback: true,
-                });
-            }
-            (my_ask, outer_changing, inner.mode, details)
+                })
+            } else {
+                None
+            };
+            (my_ask, outer_changing, inner.mode, details, old_pending)
         };
+        drop(old_pending);
 
         // 即使回调 panic 也必须还原外层 `changing`，并清掉本次尚未结算的 `pending`，
         // 避免后续请求被误判为重入同值或留下永不回写的幽灵诊断。
@@ -322,16 +331,23 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         }
         impl<T> Drop for ChangingGuard<T> {
             fn drop(&mut self) {
-                let mut inner = self.inner.borrow_mut();
-                inner.changing = self.outer.take();
-                if !self.completed
-                    && inner
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.ask == self.ask)
-                {
-                    inner.pending = None;
-                }
+                let (old_changing, old_pending) = {
+                    let mut inner = self.inner.borrow_mut();
+                    let old_changing = std::mem::replace(&mut inner.changing, self.outer.take());
+                    let old_pending = if !self.completed
+                        && inner
+                            .pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.ask == self.ask)
+                    {
+                        inner.pending.take()
+                    } else {
+                        None
+                    };
+                    (old_changing, old_pending)
+                };
+                drop(old_changing);
+                drop(old_pending);
             }
         }
         let mut guard = ChangingGuard {
@@ -344,48 +360,63 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         guard.completed = true;
         drop(guard);
 
-        let mut inner = self.inner.borrow_mut();
-        let asked_inside = inner.asked != my_ask;
-        if asked_inside {
-            // 若内层请求直接命中 `committed` 返回 `Unchanged` 而未覆盖 `pending`，
-            // 外层被取代的待回写期待必须清除，否则宽限到期后会误报 `MissingWriteback`。
-            if inner
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.ask == my_ask)
-            {
-                inner.pending = None;
-            }
-            return ControlledOutcome::Superseded;
-        }
-        if details.is_canceled() {
-            if inner
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.ask == my_ask)
-            {
-                inner.pending = None;
-            }
-            return ControlledOutcome::Canceled;
-        }
-        let source = details.source();
-        match mode {
-            ControlledMode::Uncontrolled => {
-                inner.committed = next;
-                ControlledOutcome::Committed { source }
-            }
-            ControlledMode::Controlled => {
-                if inner.disposed
-                    && inner
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.ask == my_ask)
+        let (outcome, old_committed, old_pending) = {
+            let mut inner = self.inner.borrow_mut();
+            let asked_inside = inner.asked != my_ask;
+            if asked_inside {
+                // 若内层请求直接命中 `committed` 返回 `Unchanged` 而未覆盖 `pending`，
+                // 外层被取代的待回写期待必须清除，否则宽限到期后会误报 `MissingWriteback`。
+                let old_pending = if inner
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.ask == my_ask)
                 {
-                    inner.pending = None;
+                    inner.pending.take()
+                } else {
+                    None
+                };
+                (ControlledOutcome::Superseded, None, old_pending)
+            } else if details.is_canceled() {
+                let old_pending = if inner
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.ask == my_ask)
+                {
+                    inner.pending.take()
+                } else {
+                    None
+                };
+                (ControlledOutcome::Canceled, None, old_pending)
+            } else {
+                let source = details.source();
+                match mode {
+                    ControlledMode::Uncontrolled => {
+                        let old_committed = std::mem::replace(&mut inner.committed, next);
+                        (
+                            ControlledOutcome::Committed { source },
+                            Some(old_committed),
+                            None,
+                        )
+                    }
+                    ControlledMode::Controlled => {
+                        let old_pending = if inner.disposed
+                            && inner
+                                .pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.ask == my_ask)
+                        {
+                            inner.pending.take()
+                        } else {
+                            None
+                        };
+                        (ControlledOutcome::Requested { source }, None, old_pending)
+                    }
                 }
-                ControlledOutcome::Requested { source }
             }
-        }
+        };
+        drop(old_committed);
+        drop(old_pending);
+        outcome
     }
 
     /// 同步父级给出的受控值。
@@ -393,23 +424,33 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
     /// 若值离开请求前的旧值，则立即解除未回写期待；若恰好等于待确认请求的期望值，
     /// 返回该请求的 [`ChangeSource`] 供适配器沿用。
     pub fn sync(&self, parent_value: T) -> ControlledSync {
-        let mut inner = self.inner.borrow_mut();
-        let changed = inner.committed != parent_value;
-        inner.committed = parent_value;
+        let (result, old_committed, old_pending) = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = inner.committed != parent_value;
+            let old_committed = std::mem::replace(&mut inner.committed, parent_value);
 
-        let mut matched_source = None;
-        if let Some(pending) = inner.pending.as_ref()
-            && inner.committed != pending.before
-        {
-            if inner.committed == pending.expected {
-                matched_source = Some(pending.source);
+            let mut matched_source = None;
+            let mut old_pending = None;
+            if let Some(pending) = inner.pending.as_ref()
+                && inner.committed != pending.before
+            {
+                if inner.committed == pending.expected {
+                    matched_source = Some(pending.source);
+                }
+                old_pending = inner.pending.take();
             }
-            inner.pending = None;
-        }
-        ControlledSync {
-            changed,
-            source: matched_source,
-        }
+            (
+                ControlledSync {
+                    changed,
+                    source: matched_source,
+                },
+                old_committed,
+                old_pending,
+            )
+        };
+        drop(old_committed);
+        drop(old_pending);
+        result
     }
 
     /// 在给定注入时钟读数 `now` 下轮询未回写诊断。
@@ -417,34 +458,43 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
     /// 当待确认请求已超过宽限时长且受控值仍停留在请求前的值时，产生一条
     /// [`ControlledDiagnosticKind::MissingWriteback`] 并返回 `Some(diagnostic)`。
     pub fn poll_writeback(&self, now: Duration) -> Option<ControlledDiagnostic> {
-        let (diagnostic, sink) = {
+        let (outcome, dropped_pending) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed {
-                inner.pending = None;
-                return None;
+                (None, inner.pending.take())
+            } else {
+                let deadline = inner
+                    .pending
+                    .as_ref()
+                    .filter(|pending| pending.awaiting_writeback)
+                    .map(|pending| pending.requested_at.saturating_add(inner.grace));
+                match deadline {
+                    Some(deadline) if now >= deadline => {
+                        let pending = inner.pending.take();
+                        let outcome = pending.as_ref().and_then(|pending| {
+                            if inner.committed != pending.before
+                                || pending.before == pending.expected
+                            {
+                                return None;
+                            }
+                            let diagnostic = ControlledDiagnostic {
+                                component: inner.component,
+                                key: inner.key,
+                                reason: pending.reason,
+                                source: pending.source,
+                                kind: ControlledDiagnosticKind::MissingWriteback,
+                            };
+                            let sink = inner.record_diagnostic(diagnostic.clone());
+                            Some((diagnostic, sink))
+                        });
+                        (outcome, pending)
+                    }
+                    _ => (None, None),
+                }
             }
-            let deadline = inner
-                .pending
-                .as_ref()
-                .filter(|pending| pending.awaiting_writeback)
-                .map(|pending| pending.requested_at.saturating_add(inner.grace))?;
-            if now < deadline {
-                return None;
-            }
-            let pending = inner.pending.take()?;
-            if inner.committed != pending.before || pending.before == pending.expected {
-                return None;
-            }
-            let diagnostic = ControlledDiagnostic {
-                component: inner.component,
-                key: inner.key,
-                reason: pending.reason,
-                source: pending.source,
-                kind: ControlledDiagnosticKind::MissingWriteback,
-            };
-            let sink = inner.record_diagnostic(diagnostic.clone());
-            (diagnostic, sink)
         };
+        drop(dropped_pending);
+        let (diagnostic, sink) = outcome?;
         if let Some(sink) = sink {
             sink(diagnostic.clone());
         }
@@ -455,29 +505,34 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
     ///
     /// 与 [`poll_writeback`](Self::poll_writeback) 规则相同，只是不等待宽限计时。
     pub fn check_writeback_now(&self) -> Option<ControlledDiagnostic> {
-        let (diagnostic, sink) = {
+        let (outcome, dropped_pending) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed {
-                inner.pending = None;
-                return None;
+                (None, inner.pending.take())
+            } else {
+                let pending = inner.pending.take();
+                let outcome = pending.as_ref().and_then(|pending| {
+                    if !pending.awaiting_writeback
+                        || inner.committed != pending.before
+                        || pending.before == pending.expected
+                    {
+                        return None;
+                    }
+                    let diagnostic = ControlledDiagnostic {
+                        component: inner.component,
+                        key: inner.key,
+                        reason: pending.reason,
+                        source: pending.source,
+                        kind: ControlledDiagnosticKind::MissingWriteback,
+                    };
+                    let sink = inner.record_diagnostic(diagnostic.clone());
+                    Some((diagnostic, sink))
+                });
+                (outcome, pending)
             }
-            let pending = inner.pending.take()?;
-            if !pending.awaiting_writeback
-                || inner.committed != pending.before
-                || pending.before == pending.expected
-            {
-                return None;
-            }
-            let diagnostic = ControlledDiagnostic {
-                component: inner.component,
-                key: inner.key,
-                reason: pending.reason,
-                source: pending.source,
-                kind: ControlledDiagnosticKind::MissingWriteback,
-            };
-            let sink = inner.record_diagnostic(diagnostic.clone());
-            (diagnostic, sink)
         };
+        drop(dropped_pending);
+        let (diagnostic, sink) = outcome?;
         if let Some(sink) = sink {
             sink(diagnostic.clone());
         }

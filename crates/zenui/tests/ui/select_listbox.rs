@@ -623,3 +623,139 @@ fn single_select_listbox_canceled_typeahead_rolls_back_active_item() {
         "ArrowDown after canceled typeahead must step from rolled-back Alpha to Beta"
     );
 }
+
+#[test]
+fn select_reentrant_opposite_open_change_supersedes_outer_in_both_modes() {
+    use std::cell::Cell;
+
+    // 1. 非受控关闭态：on_open_change(true) 内调用 handle.close() 必须取代外层 open()，保持关闭。
+    let handle_uncontrolled = SelectHandle::new();
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle_uncontrolled.clone();
+        move || {
+            let re_handle = handle.clone();
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="ChoiceClosed"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new().on_open_change(move |open: bool, _details| {
+                        if open {
+                            re_handle.close();
+                        }
+                    })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount closed uncontrolled select");
+
+    let scope1 = rt1.task_scope();
+    let t1 = rt1.spawn_task(scope1, |_| ()).expect("spawn open");
+    rt1.task_done(t1, {
+        let handle = handle_uncontrolled.clone();
+        move |_| {
+            handle.open();
+            Ok(())
+        }
+    })
+    .expect("task open");
+    rt1.settle_tasks().expect("settle open");
+    assert!(
+        !handle_uncontrolled.is_open(),
+        "re-entrant close() inside on_open_change(true) must supersede outer open()"
+    );
+
+    // 2. 非受控打开态：on_open_change(false) 内调用 handle.open() 必须取代外层 close()，保持打开。
+    let handle_open = SelectHandle::new();
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle_open.clone();
+        move || {
+            let re_handle = handle.clone();
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="ChoiceOpen"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Uncontrolled(true))
+                        .on_open_change(move |open: bool, _details| {
+                            if !open {
+                                re_handle.open();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount open uncontrolled select");
+    assert!(handle_open.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t2 = rt2.spawn_task(scope2, |_| ()).expect("spawn close");
+    rt2.task_done(t2, {
+        let handle = handle_open.clone();
+        move |_| {
+            handle.close();
+            Ok(())
+        }
+    })
+    .expect("task close");
+    rt2.settle_tasks().expect("settle close");
+    assert!(
+        handle_open.is_open(),
+        "re-entrant open() inside on_open_change(false) must supersede outer close()"
+    );
+
+    // 3. 受控关闭态：on_open_change(true) 内调用 handle.close() 必须推进门控取代外层提案，
+    //    回调本身只被触发一次且不会留下被提交的打开状态。
+    let handle_ctrl = SelectHandle::new();
+    let ctrl_calls = Rc::new(Cell::new(0usize));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle_ctrl.clone();
+        let ctrl_calls = Rc::clone(&ctrl_calls);
+        move || {
+            let open_sig = signal(false);
+            let re_handle = handle.clone();
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="ChoiceControlled"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(move |open: bool, _details| {
+                            ctrl_calls.set(ctrl_calls.get() + 1);
+                            if open {
+                                re_handle.close();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount controlled select");
+
+    let scope3 = rt3.task_scope();
+    let t3 = rt3.spawn_task(scope3, |_| ()).expect("spawn ctrl open");
+    rt3.task_done(t3, {
+        let handle = handle_ctrl.clone();
+        move |_| {
+            handle.open();
+            Ok(())
+        }
+    })
+    .expect("task ctrl open");
+    rt3.settle_tasks().expect("settle ctrl open");
+    assert_eq!(ctrl_calls.get(), 1);
+    assert!(!handle_ctrl.is_open());
+}

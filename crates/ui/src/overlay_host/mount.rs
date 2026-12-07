@@ -93,38 +93,44 @@ fn confirm_slot_factory(registry: OverlayRegistry, even_slot: bool) -> ChildrenF
             return Ok(MountPlan::new(Vec::new()));
         };
         let entry_id = active.entry_id;
-        let confirmed_flag = Rc::clone(&active.confirmed_flag);
-        let settle_registry = registry.clone();
-        let settle_flag = Rc::clone(&confirmed_flag);
-        let controller = DialogController::new(
-            DialogOptions::default()
-                .open(DialogOpen::Uncontrolled(true))
-                .on_open_change(move |open: bool, details: ChangeDetails| {
-                    if !open {
-                        settle_registry.settle_active_confirm(
-                            entry_id,
-                            settle_flag.get(),
-                            details.reason(),
-                            details.source(),
-                        );
-                    }
-                }),
-        )?;
-        let title = active.request.title().to_owned();
-        let message = active.request.message().to_owned();
-        let options = active.request.alert_options().clone();
-        let on_confirm = crate::dialog::DialogActionHandler::new(move || {
-            confirmed_flag.set(true);
-        });
-        view! {
-            root = ::zenui_runtime;
-            <AlertDialog
-                title={title}
-                message={message}
-                on_confirm={on_confirm}
-                controller={controller}
-                options={options}
-            />
+        let mount_result = (|| -> MountResult<MountPlan> {
+            let confirmed_flag = Rc::clone(&active.confirmed_flag);
+            let settle_registry = registry.clone();
+            let settle_flag = Rc::clone(&confirmed_flag);
+            let controller = DialogController::new(
+                DialogOptions::default()
+                    .open(DialogOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        if !open {
+                            settle_registry.settle_active_confirm(
+                                entry_id,
+                                settle_flag.get(),
+                                details.reason(),
+                                details.source(),
+                            );
+                        }
+                    }),
+            )?;
+            let title = active.request.title().to_owned();
+            let message = active.request.message().to_owned();
+            let options = active.request.alert_options().clone();
+            let on_confirm = crate::dialog::DialogActionHandler::new(move || {
+                confirmed_flag.set(true);
+            });
+            view! {
+                root = ::zenui_runtime;
+                <AlertDialog
+                    title={title}
+                    message={message}
+                    on_confirm={on_confirm}
+                    controller={controller}
+                    options={options}
+                />
+            }
+        })();
+        if mount_result.is_err() {
+            registry.fail_active_confirm_mount(entry_id);
         }
+        mount_result
     })
 }

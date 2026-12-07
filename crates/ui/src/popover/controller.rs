@@ -263,7 +263,7 @@ impl PopoverController {
         self.controller.subscribe(listener)
     }
 
-    /// 当前打开状态；受控模式读取外部来源。
+    /// 当前已提交的有效打开状态（受控模式经弹层栈同步后的有效值）。
     pub fn is_open(&self) -> bool {
         self.controller
             .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))
@@ -362,9 +362,15 @@ impl PopoverController {
     /// 程序化切换；只有声明 click 或 focus 触发器时生效。
     pub fn toggle(&self) {
         self.controller.write("toggle", |core_rc| {
-            let should_close = core_rc
-                .try_borrow()
-                .is_ok_and(|core| core.stack.is_open(core.id) || core.is_open());
+            let (sync_changed, sync_children, should_close) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                let (sync_changed, sync_children) = core.sync_from_source_collect();
+                let should_close = core.stack.is_open(core.id);
+                (sync_changed, sync_children, should_close)
+            };
+            self.flush_sync_effects(sync_changed, sync_children);
             if should_close {
                 self.request_close_with(ChangeReason::Imperative, None);
             } else {

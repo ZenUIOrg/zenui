@@ -80,6 +80,9 @@ impl OpenChangeGate {
             | PopupEvent::RequestDismiss { .. }
             | PopupEvent::Escape
             | PopupEvent::OutsidePress { .. }
+            | PopupEvent::FocusChanged { to: None }
+            | PopupEvent::Back
+            | PopupEvent::Swipe { .. }
             | PopupEvent::WindowBlur => Some(false),
             PopupEvent::SetOpen { open, .. } | PopupEvent::SyncOpen { open, .. } => Some(open),
             _ => None,

@@ -448,11 +448,12 @@ impl ShortcutRegistry {
 
     /// 启用或停用命名 scope。
     pub fn set_scope(&self, name: impl Into<String>, active: bool) {
+        let name = name.into();
         let mut inner = self.inner.borrow_mut();
         if active {
-            inner.scopes.insert(name.into());
+            inner.scopes.insert(name);
         } else {
-            inner.scopes.remove(&name.into());
+            inner.scopes.remove(&name);
         }
     }
 

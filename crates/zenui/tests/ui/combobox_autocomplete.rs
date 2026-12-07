@@ -785,3 +785,52 @@ fn combobox_open_change_details_alt_arrow_up_sources_and_cancel() {
         Some(true)
     );
 }
+
+#[test]
+fn combobox_reentrant_focus_left_inside_open_change_supersedes_outer_open() {
+    let handle = ComboboxHandle::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let handle = handle.clone();
+            move || {
+                let re_handle = handle.clone();
+                view! {
+                    <Combobox
+                        label="FruitReentrant"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().on_open_change(
+                            move |open: bool, _details| {
+                                if open {
+                                    re_handle.focus_left();
+                                }
+                            },
+                        )}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount reentrant combobox");
+
+    let scope = runtime.task_scope();
+    let t = runtime.spawn_task(scope, |_| ()).expect("spawn open");
+    runtime
+        .task_done(t, {
+            let handle = handle.clone();
+            move |_| {
+                handle.open();
+                Ok(())
+            }
+        })
+        .expect("task open");
+    runtime.settle_tasks().expect("settle open");
+    assert!(
+        !handle.is_open(),
+        "re-entrant focus_left() inside on_open_change(true) must supersede outer open()"
+    );
+}

@@ -8,8 +8,8 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// `disabled`、`id`、`type`、`name`、`alt`、`handle`、编辑器配置键（`multiline`、
 /// `rows`、`placeholder`、`password`、`max-length`）、`tab-index`、
 /// `access-key`、动效/命中键 `slide-from` 与 `hit-transparent`，以及 overlay
-/// 数据键（`open`、`side`、`align`、`offset`、`collision`、`anchor-x`、
-/// `anchor-y`、`frame`）。其余键是语义属性，只经类型化值进入
+/// 数据键（`open`、`side`、`align`、`offset`、`align-offset`、`collision`、
+/// `collision-padding`、`arrow-padding`、`anchor-x`、`anchor-y`、`frame`）。其余键是语义属性，只经类型化值进入
 /// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
 /// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///

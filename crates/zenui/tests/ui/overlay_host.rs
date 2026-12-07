@@ -906,3 +906,252 @@ fn overlay_host_attach_dismiss_staged_overflow_and_first_toast_subscriber_order(
     );
     assert!(order_rt.texts().iter().any(|t| t == "Outer A"));
 }
+
+#[test]
+fn overlay_host_invalid_confirm_does_not_wedge_queue_and_subscriber_mutations_defer_safely() {
+    use std::cell::Cell;
+
+    // 1. 无效的 ConfirmRequest（空标题/空说明/空按钮文案）必须立即结算为 false，绝不卡死 FIFO 队列，
+    //    紧随其后的合法确认请求仍能正常挂载与结算。
+    let reg = OverlayRegistry::new();
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let reg = reg.clone();
+        move || view! { <OverlayHost registry={reg} /> }
+    })
+    .expect("mount invalid confirm host");
+
+    let settled_bad = Rc::new(Cell::new(0usize));
+    let ans_blank_title: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let ans_blank_msg: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let ans_blank_btn: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let ans_valid: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let scope = rt.task_scope();
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn invalid confirm");
+    rt.task_done(t1, {
+        let reg = reg.clone();
+        let settled_bad = Rc::clone(&settled_bad);
+        let ans_blank_title = Rc::clone(&ans_blank_title);
+        let ans_blank_msg = Rc::clone(&ans_blank_msg);
+        let ans_blank_btn = Rc::clone(&ans_blank_btn);
+        let ans_valid = Rc::clone(&ans_valid);
+        move |_| {
+            let s1 = Rc::clone(&settled_bad);
+            *ans_blank_title.borrow_mut() = Some(reg.confirm(
+                ConfirmRequest::new("   ", "message").on_settled(move |o| {
+                    assert!(!o.confirmed);
+                    assert_eq!(o.reason, ChangeReason::Imperative);
+                    s1.set(s1.get() + 1);
+                }),
+            ));
+            let s2 = Rc::clone(&settled_bad);
+            *ans_blank_msg.borrow_mut() = Some(reg.confirm(
+                ConfirmRequest::new("Title", " ").on_settled(move |o| {
+                    assert!(!o.confirmed);
+                    s2.set(s2.get() + 1);
+                }),
+            ));
+            let s3 = Rc::clone(&settled_bad);
+            *ans_blank_btn.borrow_mut() = Some(
+                reg.confirm(
+                    ConfirmRequest::new("Title", "Body")
+                        .confirm_label("  ")
+                        .on_settled(move |o| {
+                            assert!(!o.confirmed);
+                            s3.set(s3.get() + 1);
+                        }),
+                ),
+            );
+            *ans_valid.borrow_mut() =
+                Some(reg.confirm(ConfirmRequest::new("Valid Question?", "Proceed?")));
+            Ok(())
+        }
+    })
+    .expect("task invalid confirm");
+    let report = rt.settle_tasks().expect("settle invalid confirm");
+    assert!(
+        report.errors().is_empty(),
+        "invalid confirm must not fail mount: {:?}",
+        report.errors()
+    );
+    assert_eq!(settled_bad.get(), 3);
+    assert_eq!(
+        ans_blank_title
+            .borrow()
+            .as_ref()
+            .and_then(|a| a.confirmed()),
+        Some(false)
+    );
+    assert_eq!(
+        ans_blank_msg.borrow().as_ref().and_then(|a| a.confirmed()),
+        Some(false)
+    );
+    assert_eq!(
+        ans_blank_btn.borrow().as_ref().and_then(|a| a.confirmed()),
+        Some(false)
+    );
+    assert!(
+        ans_valid.borrow().as_ref().is_some_and(|a| !a.is_settled()),
+        "valid confirm after invalid requests must be active"
+    );
+    assert!(rt.texts().iter().any(|t| t == "Valid Question?"));
+    rt.click_label("Confirm").expect("confirm valid");
+    assert_eq!(
+        ans_valid.borrow().as_ref().and_then(|a| a.confirmed()),
+        Some(true)
+    );
+
+    // 2. 双宿主场景：主宿主卸载的 `on_cleanup` 订阅者调用 `confirm()` + `toast()` 时，
+    //    绝不能触发 runtime 写信号故障，且不会提前清掉 `handoff_pending`；下一 tick 备用宿主
+    //    统一落盘渲染两项；次宿主挂载附着订阅者变更主宿主 overlay/toast 同理推迟到合法 turn 落盘。
+    let multi_reg = OverlayRegistry::new();
+    let show_primary_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let show_secondary_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut multi_rt = Runtime::with_clock(FakeClock::new());
+    multi_rt
+        .mount({
+            let reg = multi_reg.clone();
+            let p_slot = Rc::clone(&show_primary_slot);
+            let s_slot = Rc::clone(&show_secondary_slot);
+            move || {
+                let show_primary = signal(true);
+                let show_secondary = signal(false);
+                *p_slot.borrow_mut() = Some(show_primary);
+                *s_slot.borrow_mut() = Some(show_secondary);
+                let r1 = reg.clone();
+                let r2 = reg.clone();
+                let primary = {
+                    let reg = r1.clone();
+                    move || {
+                        let reg = reg.clone();
+                        zenui::view::ChildrenFactory::from(move || {
+                            let reg = reg.clone();
+                            view! { <OverlayHost registry={reg} /> }
+                        })
+                    }
+                };
+                let secondary = {
+                    let reg = r2.clone();
+                    move || {
+                        let reg = reg.clone();
+                        zenui::view::ChildrenFactory::from(move || {
+                            let reg = reg.clone();
+                            view! { <OverlayHost registry={reg} /> }
+                        })
+                    }
+                };
+                view! {
+                    <view>
+                        <Show when={show_primary}>{primary()}</Show>
+                        <Show when={show_secondary}>{secondary()}</Show>
+                    </view>
+                }
+            }
+        })
+        .expect("mount multi host");
+
+    let mscope = multi_rt.task_scope();
+    let initial_tid = Rc::new(Cell::new(None));
+    let t_init = multi_rt.spawn_task(mscope, |_| ()).expect("spawn init");
+    multi_rt
+        .task_done(t_init, {
+            let reg = multi_reg.clone();
+            let tid = Rc::clone(&initial_tid);
+            move |_| {
+                tid.set(reg.toast(ToastRequest::new("Primary Toast").persistent()));
+                Ok(())
+            }
+        })
+        .expect("task init");
+    multi_rt.settle_tasks().expect("settle init");
+    assert!(multi_rt.texts().iter().any(|t| t == "Primary Toast"));
+
+    // 2a. 次宿主挂载（Setup/Binding 阶段）的附着订阅者发起 confirm、toast 与 dismiss_toast：
+    //     主宿主处于 Ready，期间不得写信号故障，tick 后在主宿主统一生效。
+    let attach_fired = Rc::new(Cell::new(false));
+    let attach_sub = multi_reg.subscribe({
+        let reg = multi_reg.clone();
+        let fired = Rc::clone(&attach_fired);
+        let initial_tid = Rc::clone(&initial_tid);
+        move || {
+            if !fired.replace(true) {
+                let _ = reg.confirm(ConfirmRequest::new("Attach Confirm?", "From secondary"));
+                let _ = reg.toast(ToastRequest::new("Attach Toast").persistent());
+                if let Some(id) = initial_tid.get() {
+                    reg.dismiss_toast(id);
+                }
+            }
+        }
+    });
+    let show_secondary = show_secondary_slot.borrow().expect("show_secondary");
+    let t_sec = multi_rt.spawn_task(mscope, |_| ()).expect("spawn sec");
+    multi_rt
+        .task_done(t_sec, move |_| {
+            show_secondary.set(true);
+            Ok(())
+        })
+        .expect("task sec");
+    let sec_report = multi_rt.settle_tasks().expect("settle sec");
+    assert!(
+        sec_report.errors().is_empty(),
+        "secondary attach subscriber mutating overlays must not cause runtime signal faults: {:?}",
+        sec_report.errors()
+    );
+    assert!(attach_fired.get());
+    attach_sub.unsubscribe();
+
+    let tick_attach = multi_rt
+        .dispatch_tick()
+        .expect("flush secondary attach sync");
+    assert!(tick_attach.errors().is_empty());
+    assert!(multi_rt.texts().iter().any(|t| t == "Attach Confirm?"));
+    assert!(multi_rt.texts().iter().any(|t| t == "Attach Toast"));
+    assert!(!multi_rt.texts().iter().any(|t| t == "Primary Toast"));
+    multi_rt
+        .click_label("Confirm")
+        .expect("close attach confirm");
+
+    // 2b. 主宿主卸载（on_cleanup, disposing > 0）的订阅者发起 confirm + toast：
+    //     不得产生写信号故障，也不得过早清零 handoff_pending；tick 后次宿主完整渲染两项。
+    let detach_fired = Rc::new(Cell::new(false));
+    let _detach_sub = multi_reg.subscribe({
+        let reg = multi_reg.clone();
+        let fired = Rc::clone(&detach_fired);
+        move || {
+            if !fired.replace(true) {
+                let _ = reg.confirm(ConfirmRequest::new("Cleanup Confirm?", "From detach"));
+                let _ = reg.toast(ToastRequest::new("Cleanup Toast").persistent());
+            }
+        }
+    });
+    let show_primary = show_primary_slot.borrow().expect("show_primary");
+    let t_drop = multi_rt.spawn_task(mscope, |_| ()).expect("spawn drop");
+    multi_rt
+        .task_done(t_drop, move |_| {
+            show_primary.set(false);
+            Ok(())
+        })
+        .expect("task drop");
+    let drop_report = multi_rt.settle_tasks().expect("settle drop");
+    assert!(
+        drop_report.errors().is_empty(),
+        "primary unmount subscriber mutating overlays must not cause runtime faults: {:?}",
+        drop_report.errors()
+    );
+    assert!(detach_fired.get());
+
+    let tick_handoff = multi_rt.dispatch_tick().expect("flush detach handoff");
+    assert!(tick_handoff.errors().is_empty());
+    assert!(
+        multi_rt.texts().iter().any(|t| t == "Cleanup Confirm?"),
+        "secondary host must render confirm requested during primary cleanup"
+    );
+    assert!(
+        multi_rt.texts().iter().any(|t| t == "Cleanup Toast"),
+        "secondary host must render toast requested during primary cleanup"
+    );
+    assert!(
+        multi_rt.texts().iter().any(|t| t == "Attach Toast"),
+        "existing live toast must also survive handoff alongside cleanup-requested toast"
+    );
+}

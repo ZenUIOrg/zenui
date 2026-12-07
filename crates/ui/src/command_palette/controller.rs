@@ -422,7 +422,7 @@ impl CommandPaletteController {
         self.controller.subscribe(listener)
     }
 
-    /// 当前打开状态；受控模式读取外部来源。
+    /// 当前已提交的有效打开状态（受控模式经弹层栈同步后的有效值）。
     pub fn is_open(&self) -> bool {
         self.controller
             .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))

@@ -1074,6 +1074,7 @@ impl<T: Clone> PopupStack<T> {
                 entry.phase = PopupPhase::Closed;
             }
             entry.pending_open = false;
+            entry.pending_open_reason = None;
             entry.pending_close_reason = None;
         }
     }
