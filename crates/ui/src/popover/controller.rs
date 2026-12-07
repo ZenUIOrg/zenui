@@ -594,7 +594,8 @@ impl PopoverController {
             if triggers.contains(super::options::PopoverTrigger::CLICK) {
                 true
             } else if triggers.contains(super::options::PopoverTrigger::FOCUS) {
-                !core.has_in_flight_async_pending()
+                !core.has_in_flight_async_close()
+                    && !core.has_in_flight_async_open_for(OpenCause::Focus)
                     && (!core.is_open() || core.source_read.clone().read_once() == Ok(false))
             } else {
                 false
@@ -765,7 +766,8 @@ impl PopoverController {
             core.options
                 .triggers
                 .contains(super::options::PopoverTrigger::HOVER)
-                && !core.has_in_flight_async_pending()
+                && !core.has_in_flight_async_close()
+                && !core.has_in_flight_async_open_for(OpenCause::Hover)
         };
         if !proceed {
             return;
@@ -830,7 +832,8 @@ impl PopoverController {
             core.options
                 .triggers
                 .contains(super::options::PopoverTrigger::HOVER)
-                && !core.has_in_flight_async_pending()
+                && !core.has_in_flight_async_close()
+                && !core.has_in_flight_async_open_for(OpenCause::Hover)
         };
         if !proceed {
             return;
@@ -905,7 +908,8 @@ impl PopoverController {
             core.options
                 .triggers
                 .contains(super::options::PopoverTrigger::FOCUS)
-                && !core.has_in_flight_async_pending()
+                && !core.has_in_flight_async_close()
+                && !core.has_in_flight_async_open_for(OpenCause::Focus)
         };
         if !proceed || !self.sync_from_source_unless_preempted(&core_rc) {
             return;
@@ -1199,7 +1203,8 @@ impl PopoverController {
                     core.pending_async_open = None;
                 } else if awaiting_async_open {
                     core.pending_async_close = None;
-                    core.pending_async_open = Some(open_cause.unwrap_or(OpenCause::User));
+                    core.pending_async_open = open_cause
+                        .filter(|cause| matches!(cause, OpenCause::Hover | OpenCause::Focus));
                 } else {
                     core.pending_async_close = None;
                     core.pending_async_open = None;
@@ -1388,6 +1393,10 @@ impl PopoverCore {
         self.pending_async_open.is_some()
             && !self.stack.is_open(self.id)
             && self.source_read.clone().read_once() == Ok(false)
+    }
+
+    fn has_in_flight_async_open_for(&self, cause: OpenCause) -> bool {
+        self.pending_async_open == Some(cause) && self.has_in_flight_async_open()
     }
 
     fn has_in_flight_async_pending(&self) -> bool {

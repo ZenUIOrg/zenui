@@ -2786,4 +2786,204 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
         hidden_hover_events.borrow().is_empty(),
         "imperative open after closed anchor_visible(false) must not dismiss on pointer leave"
     );
+
+    // 13. 受控 Popover 在不同来源的打开提案被拒绝后，不得死锁悬停/焦点/焦点点击及跨触发器重试：
+    //     (a) HOVER-only 拒绝 `open()` 后悬停仍可提议；
+    //     (b) FOCUS-only 拒绝 `ArrowDown`/`open()` 后焦点与点击仍可提议；
+    //     (c) CLICK | HOVER 拒绝点击后悬停仍可提议；
+    //     (d) HOVER | FOCUS 悬停拒绝后聚焦仍可提议，聚焦拒绝后悬停仍可提议。
+    let mount_refused_case = |label: &'static str, triggers: PopoverTrigger| {
+        let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+        let events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        let trigger_label = format!("{label} trigger");
+        rt.mount({
+            let ctrl_slot = Rc::clone(&ctrl_slot);
+            let events = Rc::clone(&events);
+            let trigger_label = trigger_label.clone();
+            move || {
+                let open_sig = signal(false);
+                let cb = Rc::clone(&events);
+                let ctrl = PopoverController::new(
+                    PopoverOptions::default()
+                        .open(PopoverOpen::Controlled(open_sig))
+                        .triggers(triggers)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            cb.borrow_mut().push((open, details.reason()));
+                        }),
+                )?;
+                *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+                view! {
+                    <view>
+                        <button aria:label="RefusedOther">"Other"</button>
+                        <Popover
+                            label={label}
+                            trigger_label={trigger_label}
+                            controller={ctrl}
+                            trigger={trigger(label)}
+                        >
+                            <text>"Body"</text>
+                        </Popover>
+                    </view>
+                }
+            }
+        })
+        .expect("mount refused trigger popover");
+        let ctrl = ctrl_slot.borrow().clone().expect("ctrl");
+        let trigger_id = label_id(&rt, &trigger_label);
+        let other_id = label_id(&rt, "RefusedOther");
+        (rt, ctrl, events, trigger_id, other_id)
+    };
+
+    // (a) HOVER-only: 拒绝 `open()` 后悬停仍可正常提议打开。
+    let (mut rt_hover, ctrl_hover, events_hover, trigger_hover, _other_hover) =
+        mount_refused_case("RefusedHoverOpen", PopoverTrigger::HOVER);
+    let scope_hover = rt_hover.task_scope();
+    let task_hover = rt_hover
+        .spawn_task(scope_hover, |_| ())
+        .expect("spawn hover");
+    rt_hover
+        .task_done(task_hover, {
+            let c = ctrl_hover.clone();
+            move |_| {
+                c.open();
+                Ok(())
+            }
+        })
+        .expect("task hover");
+    rt_hover.settle_tasks().expect("settle hover");
+    rt_hover.settle_observations().expect("obs hover");
+    events_hover.borrow_mut().clear();
+    send_pointer(
+        &mut rt_hover,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_hover),
+    );
+    assert_eq!(
+        *events_hover.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "refused open() must not deadlock subsequent hover on HOVER-only controlled popover"
+    );
+
+    // (b) FOCUS-only: 拒绝 `ArrowDown` 与 `open()` 后，失焦再聚焦及点击仍可提议。
+    let (mut rt_focus, ctrl_focus, events_focus, trigger_focus, other_focus) =
+        mount_refused_case("RefusedFocusOpen", PopoverTrigger::FOCUS);
+    rt_focus.focus_node(other_focus).expect("focus other focus");
+    rt_focus
+        .keydown_node(trigger_focus, Key::ArrowDown)
+        .expect("arrow down focus");
+    rt_focus
+        .settle_observations()
+        .expect("obs arrow down focus");
+    events_focus.borrow_mut().clear();
+    rt_focus
+        .focus_node(trigger_focus)
+        .expect("focus trigger after refused arrow down");
+    assert_eq!(
+        *events_focus.borrow(),
+        vec![(true, ChangeReason::TriggerFocus)],
+        "refused ArrowDown must not deadlock subsequent focus on FOCUS-only controlled popover"
+    );
+    rt_focus
+        .focus_node(other_focus)
+        .expect("blur trigger focus");
+    let scope_focus = rt_focus.task_scope();
+    let task_focus = rt_focus
+        .spawn_task(scope_focus, |_| ())
+        .expect("spawn focus");
+    rt_focus
+        .task_done(task_focus, {
+            let c = ctrl_focus.clone();
+            move |_| {
+                c.open();
+                Ok(())
+            }
+        })
+        .expect("task focus");
+    rt_focus.settle_tasks().expect("settle focus");
+    rt_focus.settle_observations().expect("obs focus");
+    events_focus.borrow_mut().clear();
+    rt_focus
+        .click_node(trigger_focus)
+        .expect("click trigger after refused open");
+    assert_eq!(
+        *events_focus.borrow(),
+        vec![(true, ChangeReason::TriggerPress)],
+        "refused open() must not deadlock subsequent click on FOCUS-only controlled popover"
+    );
+
+    // (c) CLICK | HOVER: 拒绝点击后悬停仍可提议。
+    let (mut rt_click_hover, _ctrl_click_hover, events_click_hover, trigger_click_hover, _) =
+        mount_refused_case(
+            "RefusedClickHover",
+            PopoverTrigger::CLICK | PopoverTrigger::HOVER,
+        );
+    rt_click_hover
+        .click_node(trigger_click_hover)
+        .expect("refused click");
+    rt_click_hover
+        .settle_observations()
+        .expect("obs click hover");
+    events_click_hover.borrow_mut().clear();
+    send_pointer(
+        &mut rt_click_hover,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_click_hover),
+    );
+    assert_eq!(
+        *events_click_hover.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "refused click must not deadlock subsequent hover on CLICK | HOVER controlled popover"
+    );
+
+    // (d) HOVER | FOCUS: 悬停拒绝（指针未移出）时聚焦仍可提议，聚焦拒绝（未失焦）时悬停仍可提议。
+    let (
+        mut rt_hover_focus,
+        _ctrl_hover_focus,
+        events_hover_focus,
+        trigger_hover_focus,
+        other_hover_focus,
+    ) = mount_refused_case(
+        "RefusedHoverFocus",
+        PopoverTrigger::HOVER | PopoverTrigger::FOCUS,
+    );
+    send_pointer(
+        &mut rt_hover_focus,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_hover_focus),
+    );
+    rt_hover_focus
+        .settle_observations()
+        .expect("obs hover focus");
+    events_hover_focus.borrow_mut().clear();
+    rt_hover_focus
+        .focus_node(trigger_hover_focus)
+        .expect("focus while pointer stays on trigger");
+    assert_eq!(
+        *events_hover_focus.borrow(),
+        vec![(true, ChangeReason::TriggerFocus)],
+        "refused hover while pointer stays on trigger must not block focus open on HOVER | FOCUS popover"
+    );
+    // 移出指针再重新移入，同时触发器保持聚焦：悬停仍必须可提议。
+    send_pointer(
+        &mut rt_hover_focus,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(other_hover_focus),
+    );
+    events_hover_focus.borrow_mut().clear();
+    send_pointer(
+        &mut rt_hover_focus,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_hover_focus),
+    );
+    assert_eq!(
+        *events_hover_focus.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "refused focus while trigger stays focused must not block hover open on HOVER | FOCUS popover"
+    );
 }
