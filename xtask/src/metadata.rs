@@ -75,10 +75,12 @@ impl Workspace {
 }
 
 /// SDK crate 的稳定集合；验证 crate 与 xtask 不参与生产文件预算。
-pub const SDK_CRATES: [&str; 13] = [
+pub const SDK_CRATES: [&str; 15] = [
     "zenui",
     "zenui-core",
+    "zenui-css",
     "zenui-style",
+    "zenui-tailwind",
     "zenui-presentation",
     "zenui-view",
     "zenui-runtime",

@@ -349,6 +349,7 @@ impl AuxArenas {
                     .reserve(seed.class_styles.into_style_list()),
             ),
             inline_styles: StyleListId::from_raw(self.inline_styles.reserve(seed.inline_styles)),
+            style_set: seed.style_set,
             events: EventListId::from_raw(self.events.reserve(seed.events)),
             edit: EditStateId::from_raw(self.edits.reserve(seed.edit)),
             bindings: BindingListId::from_raw(self.binding_lists.reserve(BindingList::default())),

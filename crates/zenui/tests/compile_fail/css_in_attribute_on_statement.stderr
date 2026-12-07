@@ -1,0 +1,13 @@
+error: `css!` must be a statement in a `#[component]` function
+ --> tests/compile_fail/css_in_attribute_on_statement.rs:9:39
+  |
+9 |     #[cfg_attr(any(), discard_expr! { css! { .ghost { color: red; } } })]
+  |                                       ^^^
+
+warning: unused macro definition: `discard_expr`
+ --> tests/compile_fail/css_in_attribute_on_statement.rs:3:14
+  |
+3 | macro_rules! discard_expr {
+  |              ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_macros)]` (part of `#[warn(unused)]`) on by default

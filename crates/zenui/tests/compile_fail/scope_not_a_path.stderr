@@ -1,0 +1,5 @@
+error: `scope` expects a path, e.g. `scope = MY_SHEET;`
+ --> tests/compile_fail/scope_not_a_path.rs:5:17
+  |
+5 |         scope = 123;
+  |                 ^^^

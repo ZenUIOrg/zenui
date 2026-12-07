@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "tailwind": {
+    "version": "4.3.5",
+    "commit": "30cfc528020405fb69c28d3904758c3cb0e4fd96",
+    "packages": {
+      "tailwindcss": {
+        "version": "4.3.5",
+        "integrity": "sha512-FcQk9BuffmEHJP2G0XmB2SplU1aLTI7j07Kunk+U74Ny+XiWOtzXz9aujFZ/avntw1e2cOv/3PkgzflQ7gX2vQ=="
+      },
+      "@tailwindcss/cli": {
+        "version": "4.3.5",
+        "integrity": "sha512-+evrrLZEgNPDXgdIxD6Zfc23WhSYZQeGwniO5u9M4zC92kbEtIjKd8l2QWeO7du8kl4gF8z7YArnUGHG4y2Jzg=="
+      },
+      "@tailwindcss/oxide": {
+        "version": "4.3.5",
+        "integrity": "sha512-PynqGLZsZvwM9tqD/CUxkOIfyd6K5elZ2MooauzJryP/UqXYgi3yYbtt3N0Xe+MHV/eFKPFQCEfIKAqlAS1CBg=="
+      },
+      "@tailwindcss/oxide-win32-x64-msvc": {
+        "version": "4.3.5",
+        "integrity": "sha512-XiKFfIy1RWe7qK4WqByxNW7Oz1/nkOy8o/BWhHminyV1PmpUd8Eedj5v2A8h2kpqeVlz6xRnwk9Fr/ZXNLcZfg=="
+      }
+    }
+  },
+  "browser": "Chrome/158.0.8127.107",
+  "node": "v26.12.1",
+  "cli": "node <tools>/node_modules/@tailwindcss/cli/dist/index.mjs -i <work>/<id>/input.css -o <work>/<id>/output.css",
+  "input_css": "@import \"tailwindcss\" source(none);\n@source inline(\"%s\");\n",
+  "banner": "/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */",
+  "generate": "node generate.mjs --tools <tools> --work <work> --browser <chrome.exe> --out <corpus> [--check]",
+  "entry_count": 614,
+  "base_css_sha256": "755ab5c824833808662ba47832eea4c8e7cac644d4d04ca3e97563a390a7758c",
+  "corpus_sha256": "bc1f5079756e62f2a141cb254810687ee28d22ce0943fcd4fe26171425ab7f79"
+}

@@ -2553,6 +2553,10 @@ name = "zenui-core"
 version = "0.1.0"
 
 [[package]]
+name = "zenui-css"
+version = "0.1.0"
+
+[[package]]
 name = "zenui-demo"
 version = "0.1.0"
 dependencies = [
@@ -2584,6 +2588,7 @@ dependencies = [
  "quote",
  "rstml",
  "syn 3.0.10",
+ "zenui-css",
  "zenui-style",
 ]
 
@@ -2662,6 +2667,13 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+
+[[package]]
+name = "zenui-tailwind"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zenui-test"

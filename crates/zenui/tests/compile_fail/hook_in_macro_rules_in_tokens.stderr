@@ -1,0 +1,12 @@
+error: unknown class token `card` at 0-based character offset 0 in the class string
+         card
+         ^^^^
+  --> tests/compile_fail/hook_in_macro_rules_in_tokens.rs:12:41
+   |
+12 |             () => { view! { <view class="card" /> } };
+   |                                         ^^^^^^
+...
+15 |     plan!()
+   |     ------- in this macro invocation
+   |
+   = note: this error originates in the macro `plan` (in Nightly builds, run with -Z macro-backtrace for more info)

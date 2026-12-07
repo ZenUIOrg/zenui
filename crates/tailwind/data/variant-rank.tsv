@@ -1,0 +1,21 @@
+# table: variant-rank
+# source: packages/tailwindcss/src/design-system.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 6249a01353c7762b8e02f6f55c549dea540b4fced70bf2b765a081cdcc404af9
+# note: 行按 (step, arm) 升序求值；arm 为 0 的行没有 guard；kind 与 exit 的含义见 data/README.md；
+# note: source 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	arm	scope	key	kind	guard	result	exit	source	file	line
+1	1	variant-rank	cache-hit	return	cachedVariantOrder !== null && cachedVariantOrderSize === parsedVariants.size	cachedVariantOrder	2	if (cachedVariantOrder !== null && cachedVariantOrderSize === parsedVariants.size) {\n        return cachedVariantOrder\n      }	src/design-system.ts	194
+2	0	variant-rank	parsed-variants	set	-	let variants = Array.from(parsedVariants.values())	3	let variants = Array.from(parsedVariants.values())	src/design-system.ts	198
+3	0	variant-rank	sort-by-compare	set	-	variants.sort((a, z) => this.variants.compare(a, z))	4	variants.sort((a, z) => this.variants.compare(a, z))	src/design-system.ts	199
+4	0	variant-rank	order-map	set	-	let order = new Map<Variant, number>()	5	let order = new Map<Variant, number>()	src/design-system.ts	201
+5	0	variant-rank	prev-variant-init	set	-	let prevVariant: Variant | undefined = undefined	6	let prevVariant: Variant | undefined = undefined	src/design-system.ts	202
+6	0	variant-rank	index-init	set	-	let index: number = 0	7	let index: number = 0	src/design-system.ts	203
+7	1	variant-rank	variants-loop	loop	for (let variant of variants)	-	12	for (let variant of variants) {	src/design-system.ts	205
+8	1	variant-rank	skip-null	continue	variant === null	-	back	if (variant === null) {\n          continue\n        }	src/design-system.ts	206
+9	1	variant-rank	new-index	set	prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0	index++	10	if (prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0) {\n          index++\n        }	src/design-system.ts	211
+10	0	variant-rank	set-order	set	-	order.set(variant, index)	11	order.set(variant, index)	src/design-system.ts	215
+11	0	variant-rank	prev-variant-advance	set	-	prevVariant = variant	back	prevVariant = variant	src/design-system.ts	216
+12	0	variant-rank	cache-store	set	-	cachedVariantOrder = order\ncachedVariantOrderSize = parsedVariants.size	13	cachedVariantOrder = order\n      cachedVariantOrderSize = parsedVariants.size	src/design-system.ts	219
+13	0	variant-rank	return-order	return	-	order	-	return order	src/design-system.ts	222

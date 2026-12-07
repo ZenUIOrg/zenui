@@ -1,0 +1,5 @@
+error: invalid `css!` block: unsupported at-rule `@font-face`
+ --> tests/compile_fail/css_font_face.rs:5:12
+  |
+5 |     css! { @font-face { font-family: Zen; } }
+  |            ^

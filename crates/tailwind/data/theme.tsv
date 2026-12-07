@@ -1,0 +1,426 @@
+# table: theme
+# source: packages/tailwindcss/theme.css
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 443d7af364200f8ec8352dc78e39485a118a1840d498c97967bf0ae402b39167
+# note: block 是 @theme 的参数；@keyframes 块不是主题变量，不在表内。
+# columns: block	name	value	line
+default	--font-sans	-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', Arial, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji'	2
+default	--font-serif	ui-serif, Georgia, Cambria, 'Times New Roman', Times, serif	5
+default	--font-mono	ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace	6
+default	--color-red-50	oklch(97.1% 0.013 17.38)	10
+default	--color-red-100	oklch(93.6% 0.032 17.717)	11
+default	--color-red-200	oklch(88.5% 0.062 18.334)	12
+default	--color-red-300	oklch(80.8% 0.114 19.571)	13
+default	--color-red-400	oklch(70.4% 0.191 22.216)	14
+default	--color-red-500	oklch(63.7% 0.237 25.331)	15
+default	--color-red-600	oklch(57.7% 0.245 27.325)	16
+default	--color-red-700	oklch(50.5% 0.213 27.518)	17
+default	--color-red-800	oklch(44.4% 0.177 26.899)	18
+default	--color-red-900	oklch(39.6% 0.141 25.723)	19
+default	--color-red-950	oklch(25.8% 0.092 26.042)	20
+default	--color-orange-50	oklch(98% 0.016 73.684)	22
+default	--color-orange-100	oklch(95.4% 0.038 75.164)	23
+default	--color-orange-200	oklch(90.1% 0.076 70.697)	24
+default	--color-orange-300	oklch(83.7% 0.128 66.29)	25
+default	--color-orange-400	oklch(75% 0.183 55.934)	26
+default	--color-orange-500	oklch(70.5% 0.213 47.604)	27
+default	--color-orange-600	oklch(64.6% 0.222 41.116)	28
+default	--color-orange-700	oklch(55.3% 0.195 38.402)	29
+default	--color-orange-800	oklch(47% 0.157 37.304)	30
+default	--color-orange-900	oklch(40.8% 0.123 38.172)	31
+default	--color-orange-950	oklch(26.6% 0.079 36.259)	32
+default	--color-amber-50	oklch(98.7% 0.022 95.277)	34
+default	--color-amber-100	oklch(96.2% 0.059 95.617)	35
+default	--color-amber-200	oklch(92.4% 0.12 95.746)	36
+default	--color-amber-300	oklch(87.9% 0.169 91.605)	37
+default	--color-amber-400	oklch(82.8% 0.189 84.429)	38
+default	--color-amber-500	oklch(76.9% 0.188 70.08)	39
+default	--color-amber-600	oklch(66.6% 0.179 58.318)	40
+default	--color-amber-700	oklch(55.5% 0.163 48.998)	41
+default	--color-amber-800	oklch(47.3% 0.137 46.201)	42
+default	--color-amber-900	oklch(41.4% 0.112 45.904)	43
+default	--color-amber-950	oklch(27.9% 0.077 45.635)	44
+default	--color-yellow-50	oklch(98.7% 0.026 102.212)	46
+default	--color-yellow-100	oklch(97.3% 0.071 103.193)	47
+default	--color-yellow-200	oklch(94.5% 0.129 101.54)	48
+default	--color-yellow-300	oklch(90.5% 0.182 98.111)	49
+default	--color-yellow-400	oklch(85.2% 0.199 91.936)	50
+default	--color-yellow-500	oklch(79.5% 0.184 86.047)	51
+default	--color-yellow-600	oklch(68.1% 0.162 75.834)	52
+default	--color-yellow-700	oklch(55.4% 0.135 66.442)	53
+default	--color-yellow-800	oklch(47.6% 0.114 61.907)	54
+default	--color-yellow-900	oklch(42.1% 0.095 57.708)	55
+default	--color-yellow-950	oklch(28.6% 0.066 53.813)	56
+default	--color-lime-50	oklch(98.6% 0.031 120.757)	58
+default	--color-lime-100	oklch(96.7% 0.067 122.328)	59
+default	--color-lime-200	oklch(93.8% 0.127 124.321)	60
+default	--color-lime-300	oklch(89.7% 0.196 126.665)	61
+default	--color-lime-400	oklch(84.1% 0.238 128.85)	62
+default	--color-lime-500	oklch(76.8% 0.233 130.85)	63
+default	--color-lime-600	oklch(64.8% 0.2 131.684)	64
+default	--color-lime-700	oklch(53.2% 0.157 131.589)	65
+default	--color-lime-800	oklch(45.3% 0.124 130.933)	66
+default	--color-lime-900	oklch(40.5% 0.101 131.063)	67
+default	--color-lime-950	oklch(27.4% 0.072 132.109)	68
+default	--color-green-50	oklch(98.2% 0.018 155.826)	70
+default	--color-green-100	oklch(96.2% 0.044 156.743)	71
+default	--color-green-200	oklch(92.5% 0.084 155.995)	72
+default	--color-green-300	oklch(87.1% 0.15 154.449)	73
+default	--color-green-400	oklch(79.2% 0.209 151.711)	74
+default	--color-green-500	oklch(72.3% 0.219 149.579)	75
+default	--color-green-600	oklch(62.7% 0.194 149.214)	76
+default	--color-green-700	oklch(52.7% 0.154 150.069)	77
+default	--color-green-800	oklch(44.8% 0.119 151.328)	78
+default	--color-green-900	oklch(39.3% 0.095 152.535)	79
+default	--color-green-950	oklch(26.6% 0.065 152.934)	80
+default	--color-emerald-50	oklch(97.9% 0.021 166.113)	82
+default	--color-emerald-100	oklch(95% 0.052 163.051)	83
+default	--color-emerald-200	oklch(90.5% 0.093 164.15)	84
+default	--color-emerald-300	oklch(84.5% 0.143 164.978)	85
+default	--color-emerald-400	oklch(76.5% 0.177 163.223)	86
+default	--color-emerald-500	oklch(69.6% 0.17 162.48)	87
+default	--color-emerald-600	oklch(59.6% 0.145 163.225)	88
+default	--color-emerald-700	oklch(50.8% 0.118 165.612)	89
+default	--color-emerald-800	oklch(43.2% 0.095 166.913)	90
+default	--color-emerald-900	oklch(37.8% 0.077 168.94)	91
+default	--color-emerald-950	oklch(26.2% 0.051 172.552)	92
+default	--color-teal-50	oklch(98.4% 0.014 180.72)	94
+default	--color-teal-100	oklch(95.3% 0.051 180.801)	95
+default	--color-teal-200	oklch(91% 0.096 180.426)	96
+default	--color-teal-300	oklch(85.5% 0.138 181.071)	97
+default	--color-teal-400	oklch(77.7% 0.152 181.912)	98
+default	--color-teal-500	oklch(70.4% 0.14 182.503)	99
+default	--color-teal-600	oklch(60% 0.118 184.704)	100
+default	--color-teal-700	oklch(51.1% 0.096 186.391)	101
+default	--color-teal-800	oklch(43.7% 0.078 188.216)	102
+default	--color-teal-900	oklch(38.6% 0.063 188.416)	103
+default	--color-teal-950	oklch(27.7% 0.046 192.524)	104
+default	--color-cyan-50	oklch(98.4% 0.019 200.873)	106
+default	--color-cyan-100	oklch(95.6% 0.045 203.388)	107
+default	--color-cyan-200	oklch(91.7% 0.08 205.041)	108
+default	--color-cyan-300	oklch(86.5% 0.127 207.078)	109
+default	--color-cyan-400	oklch(78.9% 0.154 211.53)	110
+default	--color-cyan-500	oklch(71.5% 0.143 215.221)	111
+default	--color-cyan-600	oklch(60.9% 0.126 221.723)	112
+default	--color-cyan-700	oklch(52% 0.105 223.128)	113
+default	--color-cyan-800	oklch(45% 0.085 224.283)	114
+default	--color-cyan-900	oklch(39.8% 0.07 227.392)	115
+default	--color-cyan-950	oklch(30.2% 0.056 229.695)	116
+default	--color-sky-50	oklch(97.7% 0.013 236.62)	118
+default	--color-sky-100	oklch(95.1% 0.026 236.824)	119
+default	--color-sky-200	oklch(90.1% 0.058 230.902)	120
+default	--color-sky-300	oklch(82.8% 0.111 230.318)	121
+default	--color-sky-400	oklch(74.6% 0.16 232.661)	122
+default	--color-sky-500	oklch(68.5% 0.169 237.323)	123
+default	--color-sky-600	oklch(58.8% 0.158 241.966)	124
+default	--color-sky-700	oklch(50% 0.134 242.749)	125
+default	--color-sky-800	oklch(44.3% 0.11 240.79)	126
+default	--color-sky-900	oklch(39.1% 0.09 240.876)	127
+default	--color-sky-950	oklch(29.3% 0.066 243.157)	128
+default	--color-blue-50	oklch(97% 0.014 254.604)	130
+default	--color-blue-100	oklch(93.2% 0.032 255.585)	131
+default	--color-blue-200	oklch(88.2% 0.059 254.128)	132
+default	--color-blue-300	oklch(80.9% 0.105 251.813)	133
+default	--color-blue-400	oklch(70.7% 0.165 254.624)	134
+default	--color-blue-500	oklch(62.3% 0.214 259.815)	135
+default	--color-blue-600	oklch(54.6% 0.245 262.881)	136
+default	--color-blue-700	oklch(48.8% 0.243 264.376)	137
+default	--color-blue-800	oklch(42.4% 0.199 265.638)	138
+default	--color-blue-900	oklch(37.9% 0.146 265.522)	139
+default	--color-blue-950	oklch(28.2% 0.091 267.935)	140
+default	--color-indigo-50	oklch(96.2% 0.018 272.314)	142
+default	--color-indigo-100	oklch(93% 0.034 272.788)	143
+default	--color-indigo-200	oklch(87% 0.065 274.039)	144
+default	--color-indigo-300	oklch(78.5% 0.115 274.713)	145
+default	--color-indigo-400	oklch(67.3% 0.182 276.935)	146
+default	--color-indigo-500	oklch(58.5% 0.233 277.117)	147
+default	--color-indigo-600	oklch(51.1% 0.262 276.966)	148
+default	--color-indigo-700	oklch(45.7% 0.24 277.023)	149
+default	--color-indigo-800	oklch(39.8% 0.195 277.366)	150
+default	--color-indigo-900	oklch(35.9% 0.144 278.697)	151
+default	--color-indigo-950	oklch(25.7% 0.09 281.288)	152
+default	--color-violet-50	oklch(96.9% 0.016 293.756)	154
+default	--color-violet-100	oklch(94.3% 0.029 294.588)	155
+default	--color-violet-200	oklch(89.4% 0.057 293.283)	156
+default	--color-violet-300	oklch(81.1% 0.111 293.571)	157
+default	--color-violet-400	oklch(70.2% 0.183 293.541)	158
+default	--color-violet-500	oklch(60.6% 0.25 292.717)	159
+default	--color-violet-600	oklch(54.1% 0.281 293.009)	160
+default	--color-violet-700	oklch(49.1% 0.27 292.581)	161
+default	--color-violet-800	oklch(43.2% 0.232 292.759)	162
+default	--color-violet-900	oklch(38% 0.189 293.745)	163
+default	--color-violet-950	oklch(28.3% 0.141 291.089)	164
+default	--color-purple-50	oklch(97.7% 0.014 308.299)	166
+default	--color-purple-100	oklch(94.6% 0.033 307.174)	167
+default	--color-purple-200	oklch(90.2% 0.063 306.703)	168
+default	--color-purple-300	oklch(82.7% 0.119 306.383)	169
+default	--color-purple-400	oklch(71.4% 0.203 305.504)	170
+default	--color-purple-500	oklch(62.7% 0.265 303.9)	171
+default	--color-purple-600	oklch(55.8% 0.288 302.321)	172
+default	--color-purple-700	oklch(49.6% 0.265 301.924)	173
+default	--color-purple-800	oklch(43.8% 0.218 303.724)	174
+default	--color-purple-900	oklch(38.1% 0.176 304.987)	175
+default	--color-purple-950	oklch(29.1% 0.149 302.717)	176
+default	--color-fuchsia-50	oklch(97.7% 0.017 320.058)	178
+default	--color-fuchsia-100	oklch(95.2% 0.037 318.852)	179
+default	--color-fuchsia-200	oklch(90.3% 0.076 319.62)	180
+default	--color-fuchsia-300	oklch(83.3% 0.145 321.434)	181
+default	--color-fuchsia-400	oklch(74% 0.238 322.16)	182
+default	--color-fuchsia-500	oklch(66.7% 0.295 322.15)	183
+default	--color-fuchsia-600	oklch(59.1% 0.293 322.896)	184
+default	--color-fuchsia-700	oklch(51.8% 0.253 323.949)	185
+default	--color-fuchsia-800	oklch(45.2% 0.211 324.591)	186
+default	--color-fuchsia-900	oklch(40.1% 0.17 325.612)	187
+default	--color-fuchsia-950	oklch(29.3% 0.136 325.661)	188
+default	--color-pink-50	oklch(97.1% 0.014 343.198)	190
+default	--color-pink-100	oklch(94.8% 0.028 342.258)	191
+default	--color-pink-200	oklch(89.9% 0.061 343.231)	192
+default	--color-pink-300	oklch(82.3% 0.12 346.018)	193
+default	--color-pink-400	oklch(71.8% 0.202 349.761)	194
+default	--color-pink-500	oklch(65.6% 0.241 354.308)	195
+default	--color-pink-600	oklch(59.2% 0.249 0.584)	196
+default	--color-pink-700	oklch(52.5% 0.223 3.958)	197
+default	--color-pink-800	oklch(45.9% 0.187 3.815)	198
+default	--color-pink-900	oklch(40.8% 0.153 2.432)	199
+default	--color-pink-950	oklch(28.4% 0.109 3.907)	200
+default	--color-rose-50	oklch(96.9% 0.015 12.422)	202
+default	--color-rose-100	oklch(94.1% 0.03 12.58)	203
+default	--color-rose-200	oklch(89.2% 0.058 10.001)	204
+default	--color-rose-300	oklch(81% 0.117 11.638)	205
+default	--color-rose-400	oklch(71.2% 0.194 13.428)	206
+default	--color-rose-500	oklch(64.5% 0.246 16.439)	207
+default	--color-rose-600	oklch(58.6% 0.253 17.585)	208
+default	--color-rose-700	oklch(51.4% 0.222 16.935)	209
+default	--color-rose-800	oklch(45.5% 0.188 13.697)	210
+default	--color-rose-900	oklch(41% 0.159 10.272)	211
+default	--color-rose-950	oklch(27.1% 0.105 12.094)	212
+default	--color-slate-50	oklch(98.4% 0.003 247.858)	214
+default	--color-slate-100	oklch(96.8% 0.007 247.896)	215
+default	--color-slate-200	oklch(92.9% 0.013 255.508)	216
+default	--color-slate-300	oklch(86.9% 0.022 252.894)	217
+default	--color-slate-400	oklch(70.4% 0.04 256.788)	218
+default	--color-slate-500	oklch(55.4% 0.046 257.417)	219
+default	--color-slate-600	oklch(44.6% 0.043 257.281)	220
+default	--color-slate-700	oklch(37.2% 0.044 257.287)	221
+default	--color-slate-800	oklch(27.9% 0.041 260.031)	222
+default	--color-slate-900	oklch(20.8% 0.042 265.755)	223
+default	--color-slate-950	oklch(12.9% 0.042 264.695)	224
+default	--color-gray-50	oklch(98.5% 0.002 247.839)	226
+default	--color-gray-100	oklch(96.7% 0.003 264.542)	227
+default	--color-gray-200	oklch(92.8% 0.006 264.531)	228
+default	--color-gray-300	oklch(87.2% 0.01 258.338)	229
+default	--color-gray-400	oklch(70.7% 0.022 261.325)	230
+default	--color-gray-500	oklch(55.1% 0.027 264.364)	231
+default	--color-gray-600	oklch(44.6% 0.03 256.802)	232
+default	--color-gray-700	oklch(37.3% 0.034 259.733)	233
+default	--color-gray-800	oklch(27.8% 0.033 256.848)	234
+default	--color-gray-900	oklch(21% 0.034 264.665)	235
+default	--color-gray-950	oklch(13% 0.028 261.692)	236
+default	--color-zinc-50	oklch(98.5% 0 none)	238
+default	--color-zinc-100	oklch(96.7% 0.001 286.375)	239
+default	--color-zinc-200	oklch(92% 0.004 286.32)	240
+default	--color-zinc-300	oklch(87.1% 0.006 286.286)	241
+default	--color-zinc-400	oklch(70.5% 0.015 286.067)	242
+default	--color-zinc-500	oklch(55.2% 0.016 285.938)	243
+default	--color-zinc-600	oklch(44.2% 0.017 285.786)	244
+default	--color-zinc-700	oklch(37% 0.013 285.805)	245
+default	--color-zinc-800	oklch(27.4% 0.006 286.033)	246
+default	--color-zinc-900	oklch(21% 0.006 285.885)	247
+default	--color-zinc-950	oklch(14.1% 0.005 285.823)	248
+default	--color-neutral-50	oklch(98.5% 0 none)	250
+default	--color-neutral-100	oklch(97% 0 none)	251
+default	--color-neutral-200	oklch(92.2% 0 none)	252
+default	--color-neutral-300	oklch(87% 0 none)	253
+default	--color-neutral-400	oklch(70.8% 0 none)	254
+default	--color-neutral-500	oklch(55.6% 0 none)	255
+default	--color-neutral-600	oklch(43.9% 0 none)	256
+default	--color-neutral-700	oklch(37.1% 0 none)	257
+default	--color-neutral-800	oklch(26.9% 0 none)	258
+default	--color-neutral-900	oklch(20.5% 0 none)	259
+default	--color-neutral-950	oklch(14.5% 0 none)	260
+default	--color-stone-50	oklch(98.5% 0.001 106.423)	262
+default	--color-stone-100	oklch(97% 0.001 106.424)	263
+default	--color-stone-200	oklch(92.3% 0.003 48.717)	264
+default	--color-stone-300	oklch(86.9% 0.005 56.366)	265
+default	--color-stone-400	oklch(70.9% 0.01 56.259)	266
+default	--color-stone-500	oklch(55.3% 0.013 58.071)	267
+default	--color-stone-600	oklch(44.4% 0.011 73.639)	268
+default	--color-stone-700	oklch(37.4% 0.01 67.558)	269
+default	--color-stone-800	oklch(26.8% 0.007 34.298)	270
+default	--color-stone-900	oklch(21.6% 0.006 56.043)	271
+default	--color-stone-950	oklch(14.7% 0.004 49.25)	272
+default	--color-mauve-50	oklch(98.5% 0 none)	274
+default	--color-mauve-100	oklch(96% 0.003 325.6)	275
+default	--color-mauve-200	oklch(92.2% 0.005 325.62)	276
+default	--color-mauve-300	oklch(86.5% 0.012 325.68)	277
+default	--color-mauve-400	oklch(71.1% 0.019 323.02)	278
+default	--color-mauve-500	oklch(54.2% 0.034 322.5)	279
+default	--color-mauve-600	oklch(43.5% 0.029 321.78)	280
+default	--color-mauve-700	oklch(36.4% 0.029 323.89)	281
+default	--color-mauve-800	oklch(26.3% 0.024 320.12)	282
+default	--color-mauve-900	oklch(21.2% 0.019 322.12)	283
+default	--color-mauve-950	oklch(14.5% 0.008 326)	284
+default	--color-olive-50	oklch(98.8% 0.003 106.5)	286
+default	--color-olive-100	oklch(96.6% 0.005 106.5)	287
+default	--color-olive-200	oklch(93% 0.007 106.5)	288
+default	--color-olive-300	oklch(88% 0.011 106.6)	289
+default	--color-olive-400	oklch(73.7% 0.021 106.9)	290
+default	--color-olive-500	oklch(58% 0.031 107.3)	291
+default	--color-olive-600	oklch(46.6% 0.025 107.3)	292
+default	--color-olive-700	oklch(39.4% 0.023 107.4)	293
+default	--color-olive-800	oklch(28.6% 0.016 107.4)	294
+default	--color-olive-900	oklch(22.8% 0.013 107.4)	295
+default	--color-olive-950	oklch(15.3% 0.006 107.1)	296
+default	--color-mist-50	oklch(98.7% 0.002 197.1)	298
+default	--color-mist-100	oklch(96.3% 0.002 197.1)	299
+default	--color-mist-200	oklch(92.5% 0.005 214.3)	300
+default	--color-mist-300	oklch(87.2% 0.007 219.6)	301
+default	--color-mist-400	oklch(72.3% 0.014 214.4)	302
+default	--color-mist-500	oklch(56% 0.021 213.5)	303
+default	--color-mist-600	oklch(45% 0.017 213.2)	304
+default	--color-mist-700	oklch(37.8% 0.015 216)	305
+default	--color-mist-800	oklch(27.5% 0.011 216.9)	306
+default	--color-mist-900	oklch(21.8% 0.008 223.9)	307
+default	--color-mist-950	oklch(14.8% 0.004 228.8)	308
+default	--color-taupe-50	oklch(98.6% 0.002 67.8)	310
+default	--color-taupe-100	oklch(96% 0.002 17.2)	311
+default	--color-taupe-200	oklch(92.2% 0.005 34.3)	312
+default	--color-taupe-300	oklch(86.8% 0.007 39.5)	313
+default	--color-taupe-400	oklch(71.4% 0.014 41.2)	314
+default	--color-taupe-500	oklch(54.7% 0.021 43.1)	315
+default	--color-taupe-600	oklch(43.8% 0.017 39.3)	316
+default	--color-taupe-700	oklch(36.7% 0.016 35.7)	317
+default	--color-taupe-800	oklch(26.8% 0.011 36.5)	318
+default	--color-taupe-900	oklch(21.4% 0.009 43.1)	319
+default	--color-taupe-950	oklch(14.7% 0.004 49.3)	320
+default	--color-black	#000	322
+default	--color-white	#fff	323
+default	--spacing	0.25rem	325
+default	--breakpoint-sm	40rem	327
+default	--breakpoint-md	48rem	328
+default	--breakpoint-lg	64rem	329
+default	--breakpoint-xl	80rem	330
+default	--breakpoint-2xl	96rem	331
+default	--container-3xs	16rem	333
+default	--container-2xs	18rem	334
+default	--container-xs	20rem	335
+default	--container-sm	24rem	336
+default	--container-md	28rem	337
+default	--container-lg	32rem	338
+default	--container-xl	36rem	339
+default	--container-2xl	42rem	340
+default	--container-3xl	48rem	341
+default	--container-4xl	56rem	342
+default	--container-5xl	64rem	343
+default	--container-6xl	72rem	344
+default	--container-7xl	80rem	345
+default	--text-xs	0.75rem	347
+default	--text-xs--line-height	calc(1 / 0.75)	348
+default	--text-sm	0.875rem	349
+default	--text-sm--line-height	calc(1.25 / 0.875)	350
+default	--text-base	1rem	351
+default	--text-base--line-height	calc(1.5 / 1)	352
+default	--text-lg	1.125rem	353
+default	--text-lg--line-height	calc(1.75 / 1.125)	354
+default	--text-xl	1.25rem	355
+default	--text-xl--line-height	calc(1.75 / 1.25)	356
+default	--text-2xl	1.5rem	357
+default	--text-2xl--line-height	calc(2 / 1.5)	358
+default	--text-3xl	1.875rem	359
+default	--text-3xl--line-height	calc(2.25 / 1.875)	360
+default	--text-4xl	2.25rem	361
+default	--text-4xl--line-height	calc(2.5 / 2.25)	362
+default	--text-5xl	3rem	363
+default	--text-5xl--line-height	1	364
+default	--text-6xl	3.75rem	365
+default	--text-6xl--line-height	1	366
+default	--text-7xl	4.5rem	367
+default	--text-7xl--line-height	1	368
+default	--text-8xl	6rem	369
+default	--text-8xl--line-height	1	370
+default	--text-9xl	8rem	371
+default	--text-9xl--line-height	1	372
+default	--font-weight-thin	100	374
+default	--font-weight-extralight	200	375
+default	--font-weight-light	300	376
+default	--font-weight-normal	400	377
+default	--font-weight-medium	500	378
+default	--font-weight-semibold	600	379
+default	--font-weight-bold	700	380
+default	--font-weight-extrabold	800	381
+default	--font-weight-black	900	382
+default	--tracking-tighter	-0.05em	384
+default	--tracking-tight	-0.025em	385
+default	--tracking-normal	0em	386
+default	--tracking-wide	0.025em	387
+default	--tracking-wider	0.05em	388
+default	--tracking-widest	0.1em	389
+default	--leading-tight	1.25	391
+default	--leading-snug	1.375	392
+default	--leading-normal	1.5	393
+default	--leading-relaxed	1.625	394
+default	--leading-loose	2	395
+default	--radius-xs	0.125rem	397
+default	--radius-sm	0.25rem	398
+default	--radius-md	0.375rem	399
+default	--radius-lg	0.5rem	400
+default	--radius-xl	0.75rem	401
+default	--radius-2xl	1rem	402
+default	--radius-3xl	1.5rem	403
+default	--radius-4xl	2rem	404
+default	--shadow-2xs	0 1px rgb(0 0 0 / 0.05)	406
+default	--shadow-xs	0 1px 2px 0 rgb(0 0 0 / 0.05)	407
+default	--shadow-sm	0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)	408
+default	--shadow-md	0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)	409
+default	--shadow-lg	0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)	410
+default	--shadow-xl	0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1)	411
+default	--shadow-2xl	0 25px 50px -12px rgb(0 0 0 / 0.25)	412
+default	--inset-shadow-2xs	inset 0 1px rgb(0 0 0 / 0.05)	414
+default	--inset-shadow-xs	inset 0 1px 1px rgb(0 0 0 / 0.05)	415
+default	--inset-shadow-sm	inset 0 2px 4px rgb(0 0 0 / 0.05)	416
+default	--drop-shadow-xs	0 1px 1px rgb(0 0 0 / 0.05)	418
+default	--drop-shadow-sm	0 1px 2px rgb(0 0 0 / 0.15)	419
+default	--drop-shadow-md	0 3px 3px rgb(0 0 0 / 0.12)	420
+default	--drop-shadow-lg	0 4px 4px rgb(0 0 0 / 0.15)	421
+default	--drop-shadow-xl	0 9px 7px rgb(0 0 0 / 0.1)	422
+default	--drop-shadow-2xl	0 25px 25px rgb(0 0 0 / 0.15)	423
+default	--text-shadow-2xs	0px 1px 0px rgb(0 0 0 / 0.15)	425
+default	--text-shadow-xs	0px 1px 1px rgb(0 0 0 / 0.2)	426
+default	--text-shadow-sm	0px 1px 0px rgb(0 0 0 / 0.075), 0px 1px 1px rgb(0 0 0 / 0.075), 0px 2px 2px rgb(0 0 0 / 0.075)	427
+default	--text-shadow-md	0px 1px 1px rgb(0 0 0 / 0.1), 0px 1px 2px rgb(0 0 0 / 0.1), 0px 2px 4px rgb(0 0 0 / 0.1)	429
+default	--text-shadow-lg	0px 1px 2px rgb(0 0 0 / 0.1), 0px 3px 2px rgb(0 0 0 / 0.1), 0px 4px 8px rgb(0 0 0 / 0.1)	431
+default	--ease-in	cubic-bezier(0.4, 0, 1, 1)	434
+default	--ease-out	cubic-bezier(0, 0, 0.2, 1)	435
+default	--ease-in-out	cubic-bezier(0.4, 0, 0.2, 1)	436
+default	--animate-spin	spin 1s linear infinite	438
+default	--animate-ping	ping 1s cubic-bezier(0, 0, 0.2, 1) infinite	439
+default	--animate-pulse	pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite	440
+default	--animate-bounce	bounce 1s infinite	441
+default	--blur-xs	4px	476
+default	--blur-sm	8px	477
+default	--blur-md	12px	478
+default	--blur-lg	16px	479
+default	--blur-xl	24px	480
+default	--blur-2xl	40px	481
+default	--blur-3xl	64px	482
+default	--perspective-dramatic	100px	484
+default	--perspective-near	300px	485
+default	--perspective-normal	500px	486
+default	--perspective-midrange	800px	487
+default	--perspective-distant	1200px	488
+default	--aspect-video	16 / 9	490
+default	--default-transition-duration	150ms	492
+default	--default-transition-timing-function	cubic-bezier(0.4, 0, 0.2, 1)	493
+default	--default-font-family	--theme(--font-sans, initial)	494
+default	--default-font-feature-settings	--theme(--font-sans--font-feature-settings, initial)	495
+default	--default-font-variation-settings	--theme(--font-sans--font-variation-settings, initial)	496
+default	--default-mono-font-family	--theme(--font-mono, initial)	497
+default	--default-mono-font-feature-settings	--theme(--font-mono--font-feature-settings, initial)	498
+default	--default-mono-font-variation-settings	--theme(--font-mono--font-variation-settings, initial)	499
+default inline reference	--blur	8px	504
+default inline reference	--shadow	0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)	505
+default inline reference	--shadow-inner	inset 0 2px 4px 0 rgb(0 0 0 / 0.05)	506
+default inline reference	--drop-shadow	0 1px 2px rgb(0 0 0 / 0.1), 0 1px 1px rgb(0 0 0 / 0.06)	507
+default inline reference	--radius	0.25rem	508
+default inline reference	--max-width-prose	65ch	509

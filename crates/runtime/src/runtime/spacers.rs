@@ -45,6 +45,7 @@ pub(crate) fn ensure_spacers(
                 property: Property::Height,
                 binding: height,
             }],
+            style_set: zenui_style::cascade::StyleSet::EMPTY,
             events: Vec::new(),
             edit: LocalState::None,
             semantics: SnapshotSemantics::new(false, SnapshotActions::default()),

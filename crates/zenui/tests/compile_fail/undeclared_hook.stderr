@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: class hook `typo` is not declared by any `css!` selector in this component; declare it in a `css!` block or write a registered utility class
+ --> tests/compile_fail/undeclared_hook.rs:6:25
+  |
+6 |     view! { <view class="card typo" /> }
+  |                         ^^^^^^^^^^^ evaluation of `__zenui_render_Card::_` failed here

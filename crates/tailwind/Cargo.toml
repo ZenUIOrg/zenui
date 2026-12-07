@@ -1,0 +1,16 @@
+[package]
+name = "zenui-tailwind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Pinned Tailwind CSS 4.3.5 reference data for the ZenUI style engine"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -10,7 +10,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 |---|---|---|
 | `zenui`（根） | runtime 发布的常用类型，以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core` |
 | `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
-| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度与值 | `zenui-style` |
+| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度、值与 `cascade` 阶段/原点契约 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
 | `zenui::ui` | 组件层；行为层经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
@@ -31,20 +31,22 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## 宏契约
 
-`view!` 与 `component` 默认只生成 facade 路径：
+`view!`、`component` 与 `css!` 默认只生成 facade 路径：
 
-- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassList`、`MountPlan`、`MountError`；`class` 属性降为 `ClassList` 表达式（字面量展开成 `ClassList::from_static`）。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
-- `::zenui::style::*`：样式声明、属性、条件、颜色与长度。
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassList`、`MountPlan`、`MountError`；`class` 属性降为 `ClassList` 表达式（字面量展开成 `ClassList::from_static`），字面量的 token 表与作用域表经 `PlanNode::with_caller_sheet` 与 `PlanNode::in_scope` 挂到节点上。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
+- `::zenui::style::*`：样式声明、属性、条件、颜色与长度；`cascade` 下的 `Sheet` 与 `StyleSet`。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。
 
 默认配置下，前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
 
-宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`。`#[component]` 的参数可以标注 `#[optional]`，省略时取 `Default::default()`；参数上的其它属性是展开期错误。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
+`css!` 只允许作为 `#[component]` 函数体里的语句：`#[component]` 收集函数体里的 `css!` 块，合成 `::zenui::style::cascade::Sheet::scope(&[hook…])` 的组件级 `static`，并给函数体语句与表达式里的每个 `view!` 注入 `scope = <static>;` 前缀（嵌在其它宏 token 树与属性 token 树里的也算）；`css!` 出现在其它位置时展开成编译错误，语句上带属性、或被带属性的语句或表达式包住，也是编译错误。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到组件的作用域表，等同于写在组件之外的 `view!`；嵌在其它宏 token 树里、能交给 syn 的 item 解析器识别成 item 的 token 段也是这样，token 树里的 item 由 syn 的 item 解析器识别。注入是文本级的：item 位置的宏调用（`item! { … }`）在 token 层看不出它展开成什么，它捕获的 token 里的 `view!` 照样拿到作用域表，把捕获的 token 展开成嵌套 item 的宏因此会让其中的 `view!` 带着组件的作用域表；属性宏在 `#[component]` 之后才展开，它捕获的 token 里的 `view!` 同样拿到作用域表。`#[component]` 只重写它看得见的 token：包裹宏要把 `view!` 调用本身留在输入 token 里（`$($tokens:tt)*`），自己拼出 `view!` 调用的包裹宏展开出来的 `view!` 拿不到作用域表。藏在函数体里任何宏调用 token 树里的 `css!` 与属性自己的 token 树里的 `css!` 是编译错误，后者报位置诊断；语法树上的嵌套 item 不查，它自带作用域，嵌套的 `#[component]` 各自收集自己的块；token 树里的 item 不跳过，由宏在函数体里拼出带 `css!` 的嵌套 `#[component]` 也会被拒绝；`#[component]` 展开之后才由别的宏拼出来的 `css!` 语句也看不到，它展开时由 `css!` 自己报编译错误。带属性的外层报属性诊断：语法树上带属性的语句、表达式与 match 分支，以及 token 树里 `#[…]` 之后的第一个括号组，到 `;` 为止。`r#css!` 与 `css!`、`r#view!` 与 `view!` 各是同一个宏，按同样的规则处理。作用域表只作用于本组件创建的元素与子组件的根元素；子组件根元素上两张作用域表都在 components 原点，子组件自己的在前、父组件的在后，级联键的其余部分相同时父作用域胜出。
+
+宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`；`r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字，按同样的规则处理。`#[component]` 的参数可以标注 `#[optional]`，省略时取 `Default::default()`；参数上的其它属性是展开期错误。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
 
 ## prelude
 
-`zenui::prelude` 汇总常用类型、`component`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
+`zenui::prelude` 汇总常用类型、`component`/`css`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
 
 ## 已移除的转发
 
@@ -58,7 +60,7 @@ facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
 | 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
-| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`、`zenui-shadcn` | 通过 facade 使用；直接依赖不承诺路径稳定 |
+| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`、`zenui-shadcn`、`zenui-css`、`zenui-tailwind` | 通过 facade 使用；直接依赖不承诺路径稳定 |
 
 Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。
 
@@ -67,7 +69,7 @@ Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；
 facade 的依赖方向与规范路径由以下命令检查：
 
 ```text
-cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro/ui/behavior/shadcn
+cargo tree -p zenui --edges normal   # 只有 core/style/css/presentation/view/runtime/macro/ui/behavior/shadcn
 cargo doc -p zenui --no-deps         # 规范路径即文档入口
 cargo test -p zenui --test compile_fail
 cargo test -p zenui-conformance

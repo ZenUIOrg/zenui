@@ -1,12 +1,15 @@
 //! `view!` 与 `component` 的过程宏实现（Tier 1）。
 //!
-//! 宏只依赖 `zenui-style` 的编译期词表，生成宏根下的 `view::*`、`style::*`
-//! 与根类型/函数（`MountPlan`、`MountError`、`MountResult`、`memo`、`once`）
-//! 的绝对路径。默认宏根是 `::zenui` facade；内部 crate 用 `view! { root =
-//! ::zenui_runtime; … }` 或 `#[component(root = ::zenui_runtime)]` 显式指定
-//! 自己的根，不需要 `extern crate … as zenui` 别名。宏不依赖 runtime、view、
-//! render、host 或 facade，也不在展开期执行用户代码；语法错误经 `syn::Error`
-//! 变成编译错误，不产生运行时常量或全局状态。
+//! 宏依赖 `zenui-style` 的编译期词表与 `zenui-css` 的 `css!` 块扫描器，生成
+//! 宏根下的 `view::*`、`style::*` 与根类型/函数（`MountPlan`、`MountError`、
+//! `MountResult`、`memo`、`once`）的绝对路径。默认宏根是 `::zenui` facade；
+//! 内部 crate 用 `view! { root = ::zenui_runtime; … }` 或
+//! `#[component(root = ::zenui_runtime)]` 显式指定自己的根，不需要
+//! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
+//! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
+//! 展开产物里带进程级状态的地方只有 `zenui-style` 的驻留表调用
+//! （`Sheet::interned_class_tokens`），以及 `#[component]` 声明的组件级作用域表
+//! `static`。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -21,9 +24,10 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
 use zenui_style::vocabulary::{AttrKey, EventKey, Intrinsic, Role};
 
+mod scope;
 mod style;
 
-use style::lower_class;
+use style::{ClassLowering, lower_class};
 
 /// 把 `view!` 输入展开为挂载计划构造代码。
 #[proc_macro]
@@ -34,6 +38,38 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 }
 
 /// 把带 `#[component]` 的函数展开为挂载入口。
+///
+/// 函数体里的 `css!` 语句被收集成组件的作用域表（一张组件级的 `static`），函数体里
+/// 的 `view!` 拿到这张表。作用域规则按 token 套用到函数体里每个宏调用与每条属性的
+/// token 树：函数体语句与表达式里的 `view!`（包括嵌在其它宏 token 树与属性 token 树
+/// 里的）都拿到这张表，已经在作用域里还手写 `scope = …` 前缀的 `view!` 是编译错误。
+/// 嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）与 `macro_rules!` 定义体里的
+/// `view!` 不在函数体的语句与表达式里，拿不到组件的作用域表，等同于写在组件之外；
+/// 嵌在其它宏 token 树里、能交给 syn 的 item 解析器识别成 item 的 token 段也是这样。
+/// `css!` 语句上带属性、或被带属性的语句或表达式包住，都是编译错误：属性宏先于
+/// `cfg` 生效，属性不会被应用。
+///
+/// 注入是文本级的：`#[component]` 只看 token，不看别的宏展开成什么。item 位置的
+/// 宏调用（`item! { … }`）在 token 层看不出它展开成语句、表达式还是 item，它捕获的
+/// token 里的 `view!` 一律按函数体里的 `view!` 处理；把捕获的 token 展开成嵌套
+/// item 的宏，因此会让其中的 `view!` 带着组件的作用域表。属性宏在 `#[component]`
+/// 之后才展开，它捕获的 token 里的 `view!` 同样按函数体里的 `view!` 处理。
+/// `r#view!` 与 `view!` 是同一个宏。
+///
+/// 校验与注入分开：函数体里每个宏调用与每条属性的 token 树都扫一遍，藏在任何深度的
+/// `css!`（`view!` 模板、其它宏的 token 树、token 树里的 item、属性自己的 token 树）
+/// 都是编译错误——作用域表收集不到它。`r#css!` 与 `css!` 是同一个宏；带属性的外层报
+/// 属性诊断，token 树里 `#[…]` 之后的第一个括号组（到 `;` 为止）也算，属性自己的
+/// token 树里的 `css!` 报位置诊断。校验不进语法树上的嵌套 item：它自带作用域，
+/// 里面的 `css!` 由 `css!` 自己管，嵌套的 `#[component]` 各自收集自己的块。token
+/// 树里的 item 不跳过：token 层看不出它展开成函数体的语句还是自带作用域的 item，
+/// 所以由宏在函数体里拼出带 `css!` 的嵌套 `#[component]` 也会被拒绝。
+/// `#[component]` 展开之后才由别的宏拼出来的 `css!` 语句也看不到；它展开时由
+/// `css!` 自己报编译错误。
+///
+/// `#[component]` 只重写它看得见的 token：包裹宏要把 `view!` 调用本身留在输入
+/// token 里（`$($tokens:tt)*`）；自己拼出 `view!` 调用的包裹宏展开出来的 `view!`
+/// 拿不到作用域表。
 #[proc_macro_attribute]
 pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(attribute.into(), item.into())
@@ -41,55 +77,121 @@ pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
         .into()
 }
 
+/// `css!` 作用域样式表。
+///
+/// 它只允许作为 `#[component]` 函数体里的语句：`#[component]` 在展开期收集
+/// 这些块、校验块结构并把它们声明的 class hook 合成组件的作用域表，再从
+/// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误；藏在函数体里任何宏
+/// 调用或属性的 token 树里的 `css!` 在 `#[component]` 展开期报错，语法树上的嵌套
+/// item 里的不归它管；语句上带属性、或被带属性的语句或表达式包住，也是编译错误。
+/// `r#css!` 是同一个宏，按同样的规则处理。
+///
+/// 作用域表只给函数体语句与表达式里的 `view!`，包括嵌在其它宏 token 树与属性
+/// token 树里的 `view!`；item 位置的宏调用（`item! { … }`）在 token 层看不出它展开
+/// 成什么，它捕获的 token 里的 `view!` 也拿到这张表。嵌套 item（`fn`、`impl`、
+/// `const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到它。
+#[proc_macro]
+pub fn css(input: TokenStream1) -> TokenStream1 {
+    css_outside_component(input.into()).into()
+}
+
+/// `css!` 出现在 `#[component]` 之外时的编译错误。
+fn css_outside_component(input: TokenStream) -> TokenStream {
+    let span = input
+        .into_iter()
+        .next()
+        .map_or_else(proc_macro2::Span::call_site, |tree| tree.span());
+    syn::Error::new(
+        span,
+        "`css!` is only allowed as a statement inside a `#[component]` function; \
+         `#[component]` hoists it into the component's scope sheet",
+    )
+    .to_compile_error()
+}
+
 /// 公共调用的默认宏根：facade 的绝对路径。
 fn default_root() -> syn::Path {
     syn::parse_quote!(::zenui)
 }
 
-/// `view!` 的输入：可选的 `root = <path>;` 前缀与模板。
+/// `view!` 的输入：可选的 `root = <path>;` 与 `scope = <path>;` 前缀与模板
+/// （`r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字）。
 struct ViewInput {
     root: syn::Path,
+    scope: Option<syn::Path>,
     nodes: TokenStream,
 }
 
 impl Parse for ViewInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut root = None;
+        let mut scope = None;
+        while let Some((name, path)) = parse_view_prefix(input)? {
+            let slot = match name.as_str() {
+                "root" => &mut root,
+                _ => &mut scope,
+            };
+            if slot.is_some() {
+                return Err(syn::Error::new(
+                    input.span(),
+                    format!("duplicate `{name} = <path>;` prefix"),
+                ));
+            }
+            *slot = Some(path);
+        }
         Ok(Self {
-            root: parse_view_root(input)?.unwrap_or_else(default_root),
+            root: root.unwrap_or_else(default_root),
+            scope,
             nodes: input.parse()?,
         })
     }
 }
 
-/// 解析 `root = <path>;` 前缀；没有前缀时返回 `None`，交给 rstml。
-fn parse_view_root(input: ParseStream<'_>) -> syn::Result<Option<syn::Path>> {
+/// 解析一个 `root = <path>;` 或 `scope = <path>;` 前缀；下一个 token 不是
+/// 这种前缀时返回 `None`，交给 rstml。
+fn parse_view_prefix(input: ParseStream<'_>) -> syn::Result<Option<(String, syn::Path)>> {
     if !input.peek(syn::Ident) {
         return Ok(None);
     }
     let fork = input.fork();
     let ident: syn::Ident = fork.parse()?;
-    if ident != "root" || !fork.peek(syn::Token![=]) {
+    // `r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字。
+    let name = if scope::is_ident(&ident, "root") {
+        "root"
+    } else if scope::is_ident(&ident, "scope") {
+        "scope"
+    } else {
+        return Ok(None);
+    };
+    if !fork.peek(syn::Token![=]) {
         return Ok(None);
     }
     let _: syn::Ident = input.parse()?;
     let _: syn::Token![=] = input.parse()?;
+    // `root` 是宏根（crate 路径），`scope` 是一张 `Sheet` static 的路径。
+    let example = if name == "root" {
+        "::zenui"
+    } else {
+        "MY_SHEET"
+    };
     let path = input.parse::<syn::Path>().map_err(|error| {
         syn::Error::new(
             error.span(),
-            "`root` expects a path, e.g. `root = ::zenui;`",
+            format!("`{name}` expects a path, e.g. `{name} = {example};`"),
         )
     })?;
     if !input.peek(syn::Token![;]) {
         return Err(syn::Error::new(
             input.span(),
-            "macro root configuration must end with `;` before the view body",
+            format!("`{name} = <path>;` must end with `;` before the view body"),
         ));
     }
     input.parse::<syn::Token![;]>()?;
-    Ok(Some(path))
+    Ok(Some((name.to_string(), path)))
 }
 
-/// `#[component]` 的配置：空属性使用默认根，否则只接受 `root = <path>`。
+/// `#[component]` 的配置：空属性使用默认根，否则只接受 `root = <path>`
+/// （`r#root` 是同一个名字）。
 struct ComponentOptions {
     root: syn::Path,
 }
@@ -104,7 +206,7 @@ impl Parse for ComponentOptions {
         let ident: syn::Ident = input.parse().map_err(|error| {
             syn::Error::new(error.span(), "`#[component]` options are `root = <path>`")
         })?;
-        if ident != "root" {
+        if !scope::is_ident(&ident, "root") {
             return Err(syn::Error::new(
                 ident.span(),
                 format!(
@@ -130,20 +232,27 @@ impl Parse for ComponentOptions {
 }
 
 fn expand(input: TokenStream) -> syn::Result<TokenStream> {
-    let ViewInput { root, nodes } = syn::parse2(input)?;
+    let ViewInput { root, scope, nodes } = syn::parse2(input)?;
+    // 模板 token 流里嵌套的 `view!`（属性闭包、行 factory、子节点块）与外层
+    // 模板属于同一个组件作用域；它们在 token 层拿到同一张表。
+    let nodes = scope::inject_into_tokens(nodes, scope.as_ref())?;
     let nodes = rstml::parse2(nodes)?;
     let nodes = nodes
         .iter()
-        .map(|node| lower_node(node, &root))
+        .map(|node| lower_node(node, &root, scope.as_ref()))
         .collect::<syn::Result<Vec<_>>>()?;
     Ok(quote! {
         ::core::result::Result::Ok(#root::view::MountPlan::new(::std::vec![#(#nodes),*]))
     })
 }
 
-fn lower_node(node: &Node, root: &syn::Path) -> syn::Result<TokenStream> {
+fn lower_node(
+    node: &Node,
+    root: &syn::Path,
+    scope: Option<&syn::Path>,
+) -> syn::Result<TokenStream> {
     match node {
-        Node::Element(element) => lower_element(element, root),
+        Node::Element(element) => lower_element(element, root, scope),
         Node::Text(text) => {
             let literal = text.value_string();
             Ok(quote! { #root::view::text_static(#literal) })
@@ -191,15 +300,16 @@ fn single_expression(block: &Block) -> syn::Result<Option<&Expr>> {
 fn lower_element(
     element: &NodeElement<rstml::Infallible>,
     root: &syn::Path,
+    scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     let tag = element.name().to_string();
     match tag.as_str() {
-        "Show" => lower_show(element, root),
+        "Show" => lower_show(element, root, scope),
         "For" => lower_for(element, root),
         _ if tag.chars().next().is_some_and(char::is_uppercase) => {
-            lower_component(element, &tag, root)
+            lower_component(element, &tag, root, scope)
         }
-        _ => lower_intrinsic(element, &tag, root),
+        _ => lower_intrinsic(element, &tag, root, scope),
     }
 }
 
@@ -207,6 +317,7 @@ fn lower_intrinsic(
     element: &NodeElement<rstml::Infallible>,
     tag: &str,
     root: &syn::Path,
+    scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     // 小写标签只有词汇登记里的 intrinsic；`Show`/`For` 与组件已在分派前
     // 处理。未登记标签不再生成场景元素，而是指名报错。
@@ -249,7 +360,7 @@ fn lower_intrinsic(
                     ));
                 }
                 class_seen = true;
-                class_styles = Some(lower_class(attribute, root)?);
+                class_styles = Some(lower_class(attribute, root, scope.is_some())?);
                 continue;
             }
             if key.starts_with("style:") {
@@ -278,7 +389,7 @@ fn lower_intrinsic(
     let children = element
         .children
         .iter()
-        .map(|child| lower_node(child, root))
+        .map(|child| lower_node(child, root, scope))
         .collect::<syn::Result<Vec<_>>>()?;
     // `ref={handle}` 选择带引用的构造器；没有引用时保持原有构造路径。
     let (plain, styled, element_ref) = match element_ref {
@@ -293,25 +404,80 @@ fn lower_intrinsic(
             quote! {},
         ),
     };
-    if class_styles.is_none() && inline_styles.is_empty() {
-        return Ok(quote! {
+    let class = class_styles.unwrap_or_default();
+    let node = match &class.list {
+        None if inline_styles.is_empty() => quote! {
             #root::view::#plain(
                 #intrinsic_tokens #element_ref,
                 ::std::vec![#(#attributes),*],
                 ::std::vec![#(#children),*],
             )
-        });
+        },
+        list => {
+            let class_styles = list
+                .clone()
+                .unwrap_or_else(|| quote! { #root::view::ClassList::empty() });
+            quote! {
+                #root::view::#styled(
+                    #intrinsic_tokens #element_ref,
+                    ::std::vec![#(#attributes),*],
+                    #class_styles,
+                    ::std::vec![#(#inline_styles),*],
+                    ::std::vec![#(#children),*],
+                )
+            }
+        }
+    };
+    Ok(scoped(&node, root, scope, &class))
+}
+
+/// 把节点包进作用域块。
+///
+/// 块里生成非工具类 token 的 const 断言，并给节点挂上作用域表与 class token
+/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，class token 表按内容
+/// 驻留，节点块里不再声明任何 `static`。作用域表落在 components 原点，class
+/// token 表落在 utilities 原点；组件与结构节点把两张表传给它们产出的顶层节点。
+fn scoped(
+    node: &TokenStream,
+    root: &syn::Path,
+    scope: Option<&syn::Path>,
+    class: &ClassLowering,
+) -> TokenStream {
+    let sheet = quote! { #root::style::cascade::Sheet };
+    // 作用域表是 `#[component]` 声明的组件级 static，函数体里每个 `view!` 根都引用
+    // 同一张表；class token 表按内容驻留，token 相同的节点拿到同一张表。
+    let hook_sheet = match scope {
+        Some(path) => quote! { #path },
+        None => quote! { #sheet::EMPTY },
+    };
+    let assertions = class.hooks.iter().map(|hook| {
+        let message = format!(
+            "class hook `{hook}` is not declared by any `css!` selector in this component; \
+             declare it in a `css!` block or write a registered utility class",
+        );
+        quote_spanned! {class.span=>
+            const _: () = assert!(#hook_sheet.declares_hook(#hook), #message);
+        }
+    });
+    let node = if class.tokens.is_empty() {
+        node.clone()
+    } else {
+        let tokens = &class.tokens;
+        quote! {
+            #root::view::PlanNode::with_caller_sheet(
+                #node,
+                #sheet::interned_class_tokens(&[#(#tokens),*]),
+            )
+        }
+    };
+    let node = match scope {
+        Some(path) => quote! { #root::view::PlanNode::in_scope(#node, &#path) },
+        None => node,
+    };
+    if scope.is_none() && class.tokens.is_empty() && class.hooks.is_empty() {
+        return node;
     }
-    let class_styles = class_styles.unwrap_or_else(|| quote! { #root::view::ClassList::empty() });
-    Ok(quote! {
-        #root::view::#styled(
-            #intrinsic_tokens #element_ref,
-            ::std::vec![#(#attributes),*],
-            #class_styles,
-            ::std::vec![#(#inline_styles),*],
-            ::std::vec![#(#children),*],
-        )
-    })
+    quote! { { #(#assertions)* #node } }
 }
 
 /// intrinsic 枚举值到宏根路径的 token；展开只引用根下的路径。
@@ -1094,9 +1260,11 @@ fn lower_component(
     element: &NodeElement<rstml::Infallible>,
     tag: &str,
     root: &syn::Path,
+    scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     let mut setters = Vec::new();
     let mut class_seen = false;
+    let mut class = ClassLowering::default();
     for attribute in element.attributes() {
         let NodeAttribute::Attribute(attribute) = attribute else {
             return Err(syn::Error::new_spanned(
@@ -1122,8 +1290,10 @@ fn lower_component(
             // 组件的 class 与 intrinsic 走同一套降级：字面量在展开期校验，表达式
             // 位置只接受能转成 `ClassList` 的类型；配方与调用方 class 的合并顺序
             // 由组件决定。
-            let class_styles = lower_class(attribute, root)?;
-            setters.push(quote! { .class(#class_styles) });
+            class = lower_class(attribute, root, scope.is_some())?;
+            if let Some(list) = &class.list {
+                setters.push(quote! { .class(#list) });
+            }
             continue;
         }
         let key = format_ident!("{}", key_text);
@@ -1139,19 +1309,21 @@ fn lower_component(
     let children = if element.children.is_empty() {
         quote! {}
     } else {
-        let plan = children_plan(element, root)?;
+        let plan = children_plan(element, root, scope)?;
         quote! { .children(#plan) }
     };
-    Ok(quote! {
+    let node = quote! {
         #root::view::component(#label, move || {
             #component::builder() #(#setters)* #children .mount()
         })
-    })
+    };
+    Ok(scoped(&node, root, scope, &class))
 }
 
 fn lower_show(
     element: &NodeElement<rstml::Infallible>,
     root: &syn::Path,
+    scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     let mut when = None;
     let mut fallback = None;
@@ -1178,7 +1350,7 @@ fn lower_show(
         Some(literal) => quote! { #root::once(#literal) },
         None => data_position(when, root)?,
     };
-    let then = children_plan(element, root)?;
+    let then = children_plan(element, root, scope)?;
     let fallback = match fallback {
         Some(expression) => quote! {
             ::core::option::Option::Some(::core::convert::Into::into(#expression))
@@ -1279,11 +1451,12 @@ fn lower_for(
 fn children_plan(
     element: &NodeElement<rstml::Infallible>,
     root: &syn::Path,
+    scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     let nodes = element
         .children
         .iter()
-        .map(|child| lower_node(child, root))
+        .map(|child| lower_node(child, root, scope))
         .collect::<syn::Result<Vec<_>>>()?;
     Ok(quote! {
         move || ::core::result::Result::Ok(
@@ -1294,7 +1467,7 @@ fn children_plan(
 
 fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let ComponentOptions { root } = syn::parse2(attribute)?;
-    let function: ItemFn = syn::parse2(item)?;
+    let mut function: ItemFn = syn::parse2(item)?;
     if !function.sig.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &function.sig.generics,
@@ -1362,6 +1535,9 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
         });
     }
 
+    // 函数体里的 `css!` 语句在展开期合成组件的作用域表并从函数体移除；
+    // 有 `css!` 时每个 `view!` 都拿到这张表。
+    let scope = scope::rewrite_component_body(&mut function.block, &root)?;
     let body = &function.block;
     Ok(quote! {
         #(#docs)*
@@ -1391,6 +1567,7 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
         }
 
         fn #render_name(#(#parameters),*) -> #root::MountResult<#root::MountPlan> {
+            #scope
             #body
         }
     })

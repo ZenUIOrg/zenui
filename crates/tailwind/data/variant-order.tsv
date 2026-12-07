@@ -1,0 +1,96 @@
+# table: variant-order
+# source: packages/tailwindcss/src/variants.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: a4a3ff66b58fc0fd19b1b350a6de05afb498d81286d7c76e2a818b6bc52778d5
+# note: order 与 Variants.set/group/nextOrder 的注册顺序一致；group 列是断点与容器组的首个功能变体名；
+# note: theme 列是组内比较函数读取的主题命名空间；名字来自主题键的断点变体按 theme.css 的 --breakpoint-* 顺序列出。
+# columns: order	kind	name	line	group	theme
+1	static	*	391	-	-
+2	static	**	392	-	-
+3	compound	not	510	-	-
+4	compound	group	585	-	-
+5	compound	peer	643	-	-
+6	static	first-letter	696	-	-
+7	static	first-line	697	-	-
+8	static	marker	699	-	-
+9	static	selection	706	-	-
+10	static	file	707	-	-
+11	static	placeholder	708	-	-
+12	static	backdrop	709	-	-
+13	static	details-content	710	-	-
+14	static	before	722	-	-
+15	static	after	736	-	-
+16	static	first	752	-	-
+17	static	last	753	-	-
+18	static	only	754	-	-
+19	static	odd	755	-	-
+20	static	even	756	-	-
+21	static	first-of-type	757	-	-
+22	static	last-of-type	758	-	-
+23	static	only-of-type	759	-	-
+24	static	visited	762	-	-
+25	static	target	763	-	-
+26	static	open	764	-	-
+27	static	default	767	-	-
+28	static	checked	768	-	-
+29	static	indeterminate	769	-	-
+30	static	placeholder-shown	770	-	-
+31	static	autofill	771	-	-
+32	static	optional	772	-	-
+33	static	required	773	-	-
+34	static	valid	774	-	-
+35	static	invalid	775	-	-
+36	static	user-valid	776	-	-
+37	static	user-invalid	777	-	-
+38	static	in-range	778	-	-
+39	static	out-of-range	779	-	-
+40	static	read-only	780	-	-
+41	static	empty	783	-	-
+42	static	focus-within	786	-	-
+43	static	hover	787	-	-
+44	static	focus	790	-	-
+45	static	focus-visible	791	-	-
+46	static	active	792	-	-
+47	static	enabled	793	-	-
+48	static	disabled	794	-	-
+49	static	inert	796	-	-
+50	compound	in	798	-	-
+51	compound	has	833	-	-
+52	functional	aria	868	-	-
+53	functional	data	896	-	-
+54	functional	nth	906	-	-
+55	functional	nth-last	915	-	-
+56	functional	nth-of-type	924	-	-
+57	functional	nth-last-of-type	933	-	-
+58	functional	supports	942	-	-
+59	static	motion-safe	1003	-	-
+60	static	motion-reduce	1004	-	-
+61	static	contrast-more	1006	-	-
+62	static	contrast-less	1007	-	-
+63	functional	max	1063	max	--breakpoint
+64	static	sm	1089	min	--breakpoint
+64	static	md	1089	min	--breakpoint
+64	static	lg	1089	min	--breakpoint
+64	static	xl	1089	min	--breakpoint
+64	static	2xl	1089	min	--breakpoint
+64	functional	min	1098	min	--breakpoint
+65	functional	@max	1150	@max	--container
+66	functional	@	1179	@	--container
+66	functional	@min	1197	@	--container
+67	static	portrait	1231	-	-
+68	static	landscape	1232	-	-
+69	static	ltr	1234	-	-
+70	static	rtl	1235	-	-
+71	static	dark	1237	-	-
+72	static	starting	1239	-	-
+73	static	print	1241	-	-
+74	static	forced-colors	1243	-	-
+75	static	inverted-colors	1245	-	-
+76	static	pointer-none	1247	-	-
+77	static	pointer-coarse	1248	-	-
+78	static	pointer-fine	1249	-	-
+79	static	any-pointer-none	1250	-	-
+80	static	any-pointer-coarse	1251	-	-
+81	static	any-pointer-fine	1252	-	-
+82	static	noscript	1254	-	-

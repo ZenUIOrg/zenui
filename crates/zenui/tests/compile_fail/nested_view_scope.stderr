@@ -1,0 +1,5 @@
+error: a `view!` with an enclosing scope takes it from there: a component's `view!` gets the component's `css!` scope and a nested `view!` inherits the enclosing one; remove the `scope = …` prefix
+ --> tests/compile_fail/nested_view_scope.rs:8:44
+  |
+8 |             <Show when={true} fallback={|| view! { scope = OTHER; <view /> }} />
+  |                                            ^^^^

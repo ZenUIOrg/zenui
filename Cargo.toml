@@ -9,6 +9,8 @@ members = [
     "crates/macro",
     "crates/presentation",
     "crates/style",
+    "crates/css",
+    "crates/tailwind",
     "crates/view",
     "crates/render",
     "crates/runtime",
@@ -45,6 +47,7 @@ rust-version = "1.90.0"
 zenui = { path = "crates/zenui" }
 zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
+zenui-css = { path = "crates/css" }
 zenui-demo = { path = "crates/demo" }
 zenui-macro = { path = "crates/macro" }
 zenui-host = { path = "crates/host" }
@@ -53,6 +56,7 @@ zenui-render = { path = "crates/render" }
 zenui-runtime = { path = "crates/runtime" }
 zenui-shadcn = { path = "crates/shadcn" }
 zenui-style = { path = "crates/style" }
+zenui-tailwind = { path = "crates/tailwind" }
 zenui-test = { path = "crates/test" }
 zenui-test-support = { path = "crates/test-support" }
 zenui-ui = { path = "crates/ui" }
@@ -110,7 +114,7 @@ windows = { version = "=0.62.2", features = [
 proc-macro2 = "1"
 quote = "1"
 rstml = "=0.13.1"
-syn = { version = "3", features = ["full"] }
+syn = { version = "3", features = ["full", "visit-mut"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

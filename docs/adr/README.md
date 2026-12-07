@@ -30,7 +30,7 @@
 | [0026](0026-published-presentation-updates-and-deltas.md) | ADR-0026: Published presentation updates and renderer-side delta application | accepted | 2026-11-27 | - |
 | [0027](0027-reactive-slot-recycling-and-cleanup.md) | Signal/Memo 槽位回收、消费者索引与 owner cleanup 边界 | accepted | 2026-11-28 | - |
 | [0028](0028-virtual-workspace-and-facade.md) | 虚拟 workspace 与 `crates/zenui` facade | superseded-in-part | 2026-12-01 | superseded by [0033](0033-external-renderer-composition.md) |
-| [0029](0029-presentation-contract.md) | `zenui-presentation` 呈现输出契约 | accepted | 2026-12-01 | - |
+| [0029](0029-presentation-contract.md) | `zenui-presentation` 呈现输出契约 | superseded-in-part | 2026-12-01 | superseded by [0081](0081-presentation-carries-the-interned-style-set-handle.md) |
 | [0030](0030-view-contract.md) | `zenui-view` 输入契约 | accepted | 2026-12-01 | - |
 | [0031](0031-host-contract.md) | `zenui-host` 宿主能力契约 | accepted | 2026-12-01 | - |
 | [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | superseded | 2026-12-01 | superseded by [0055](0055-ui-crate-and-facade.md) |
@@ -82,6 +82,7 @@
 | [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | accepted | 2026-12-06 | supersedes [0042](0042-incremental-presentation-contract.md) |
 | [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
 | [0080](0080-change-reason-and-source.md) | change 的原因与来源词表 | accepted | 2026-12-06 | - |
+| [0081](0081-presentation-carries-the-interned-style-set-handle.md) | 呈现契约携带驻留的 StyleSet 句柄 | accepted | 2026-12-07 | supersedes [0029](0029-presentation-contract.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

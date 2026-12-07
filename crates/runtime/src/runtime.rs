@@ -578,6 +578,7 @@ struct AuxSeed {
     attrs: Vec<MountedAttr>,
     class_styles: zenui_view::ClassList,
     inline_styles: Vec<MountedInlineStyle>,
+    style_set: zenui_style::cascade::StyleSet,
     events: Vec<usize>,
     edit: LocalState,
     semantics: SnapshotSemantics,

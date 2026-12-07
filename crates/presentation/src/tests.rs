@@ -178,8 +178,8 @@ fn equal_revisions_still_compare_content_defensively() {
 fn snapshot_node_headers_stay_inside_the_layout_budget() {
     let header = std::mem::size_of::<SnapshotNode>();
     assert!(
-        (64..=96).contains(&header),
-        "snapshot node header must stay within 64–96 B, got {header}"
+        (64..=104).contains(&header),
+        "snapshot node header must stay within 64–104 B, got {header}"
     );
     assert!(
         std::mem::size_of::<SnapshotElement>() <= header,
