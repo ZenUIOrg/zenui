@@ -21,6 +21,7 @@ mod context;
 pub mod controlled;
 pub mod controller;
 mod host;
+pub mod live;
 
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
 pub use change::{
@@ -43,4 +44,5 @@ pub use host::{
     BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerDispatchReport, TimerReport,
     TimerTicket,
 };
+pub use live::{LiveAttrMap, LiveBinding, LiveProp, LiveTarget};
 pub use zenui_runtime::RuntimeClock;

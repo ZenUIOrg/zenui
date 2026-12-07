@@ -1,0 +1,458 @@
+//! 不推进快照 revision 的 live 通道（[`LiveProp`]、[`LiveBinding`] 与 [`LiveTarget`]）。
+//!
+//! ZenUI 采用单向不可变呈现快照模型（`Signal`/`Read` -> `PresentationSnapshot` ->
+//! `Scene` -> 表面），没有可原地修改的宿主 DOM。凡是经由 `Signal` 绑定的呈现属性，
+//! 写入时都会按增量提交推进 `PresentationSnapshot::revision()`。
+//!
+//! 当行为或组件只需要高频暂态（例如当前高亮键、实时拖拽位移、瞬时悬停坐标或
+//! 辅助通道属性）并按需读取、向已绑定目标同步，而不希望触发快照重渲染时，使用
+//! [`LiveProp`]：
+//! - 写入只更新实例本地单元并推进通道自身的 `version`，绝不接触 runtime `Signal`，
+//!   因此绝不推进 `PresentationSnapshot::revision()`；
+//! - 值可随时通过 [`LiveProp::get`] / [`LiveProp::with`] 按需读取；
+//! - 生命周期随挂载 owner（[`LiveProp::mount`] / [`LiveProp::bind_owner`]）：owner
+//!   卸载时自动释放全部绑定并执行清理，之后写入一律忽略；
+//! - 单个 [`LiveBinding`] 解除绑定或释放后立即停止接收后续写入，并执行释放回调。
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::rc::Rc;
+
+use zenui_runtime::{MountCx, MountResult};
+
+type WriteFn<T> = Rc<dyn Fn(&T)>;
+type ReleaseFn = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+
+struct BindingEntry<T> {
+    id: u64,
+    write: WriteFn<T>,
+    release: Option<ReleaseFn>,
+}
+
+struct LivePropInner<T> {
+    value: T,
+    version: u64,
+    alive: bool,
+    next_binding_id: u64,
+    bindings: Vec<BindingEntry<T>>,
+}
+
+/// 解除单个 live 目标绑定的守卫；释放或调用 [`unbind`](Self::unbind) 后停止接收写入并运行清理。
+#[must_use = "dropping a LiveBinding immediately unbinds the target and runs its release hook"]
+pub struct LiveBinding {
+    unbind: Option<Box<dyn FnOnce()>>,
+}
+
+impl LiveBinding {
+    fn inactive() -> Self {
+        Self { unbind: None }
+    }
+
+    /// 该绑定当前是否仍处于活动状态。
+    pub fn is_active(&self) -> bool {
+        self.unbind.is_some()
+    }
+
+    /// 显式解除绑定并执行释放回调（若有）；之后源通道的写入不再投递到该目标。
+    pub fn unbind(mut self) {
+        if let Some(unbind) = self.unbind.take() {
+            unbind();
+        }
+    }
+}
+
+impl Drop for LiveBinding {
+    fn drop(&mut self) {
+        if let Some(unbind) = self.unbind.take() {
+            unbind();
+        }
+    }
+}
+
+impl fmt::Debug for LiveBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveBinding")
+            .field("active", &self.unbind.is_some())
+            .finish()
+    }
+}
+
+/// 不触发呈现快照重渲染的实例级 live 状态通道。
+///
+/// `Clone` 共享同一份通道状态；在通知绑定目标期间不持有内部可变借用，绑定回调
+/// 可以安全地按需调用 [`get`](Self::get)、[`with`](Self::with) 或 [`version`](Self::version)。
+pub struct LiveProp<T> {
+    inner: Rc<RefCell<LivePropInner<T>>>,
+}
+
+impl<T> Clone for LiveProp<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for LiveProp<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("LiveProp")
+            .field("value", &inner.value)
+            .field("version", &inner.version)
+            .field("alive", &inner.alive)
+            .field("bindings", &inner.bindings.len())
+            .finish()
+    }
+}
+
+impl<T: 'static> LiveProp<T> {
+    /// 创建一个脱离 runtime owner 的独立 live 通道（适用于纯行为模型与测试）。
+    pub fn new(initial: T) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(LivePropInner {
+                value: initial,
+                version: 0,
+                alive: true,
+                next_binding_id: 1,
+                bindings: Vec::new(),
+            })),
+        }
+    }
+
+    /// 创建并绑定到当前组件挂载 owner 的 live 通道；owner 清理时自动调用 [`dispose`](Self::dispose)。
+    pub fn mount(cx: &mut MountCx<'_>, initial: T) -> MountResult<Self> {
+        let prop = Self::new(initial);
+        prop.bind_owner(cx)?;
+        Ok(prop)
+    }
+
+    /// 把已有通道绑定到指定挂载 owner；owner 卸载时释放所有目标并拒绝后续写入。
+    pub fn bind_owner(&self, cx: &mut MountCx<'_>) -> MountResult<()> {
+        let prop = self.clone();
+        cx.on_cleanup(move || {
+            prop.dispose();
+        })?;
+        Ok(())
+    }
+
+    /// 通道是否仍然存活；owner 清理或调用 [`dispose`](Self::dispose) 后为 `false`。
+    pub fn is_alive(&self) -> bool {
+        self.inner.borrow().alive
+    }
+
+    /// 通道本地写入版本号；仅在存活且发生有效写入时单调递增。
+    pub fn version(&self) -> u64 {
+        self.inner.borrow().version
+    }
+
+    /// 当前活动绑定数量。
+    pub fn binding_count(&self) -> usize {
+        self.inner.borrow().bindings.len()
+    }
+
+    /// 按需借用当前值，不建立任何响应式依赖。
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let inner = self.inner.borrow();
+        f(&inner.value)
+    }
+
+    /// 无条件替换当前值并通知所有活动绑定；通道已释放时静默返回 `false`。
+    pub fn set_unchecked(&self, value: T) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive {
+                return false;
+            }
+            inner.value = value;
+            inner.version = inner.version.saturating_add(1);
+            inner
+                .bindings
+                .iter()
+                .map(|entry| Rc::clone(&entry.write))
+                .collect::<Vec<_>>()
+        };
+        for write in snapshot {
+            let inner = self.inner.borrow();
+            if !inner.alive {
+                break;
+            }
+            // 在不可变借用期间读值，允许回调按需再读（不可变借用可重入）。
+            write(&inner.value);
+        }
+        true
+    }
+
+    /// 原地修改当前值；只有闭包返回 `true` 时才推进本地版本并通知活动绑定。
+    pub fn update(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive {
+                return false;
+            }
+            if !f(&mut inner.value) {
+                return false;
+            }
+            inner.version = inner.version.saturating_add(1);
+            inner
+                .bindings
+                .iter()
+                .map(|entry| Rc::clone(&entry.write))
+                .collect::<Vec<_>>()
+        };
+        for write in snapshot {
+            let inner = self.inner.borrow();
+            if !inner.alive {
+                break;
+            }
+            write(&inner.value);
+        }
+        true
+    }
+
+    /// 绑定一个目标写入器：立即同步一次当前值，并在后续每次有效写入时同步。
+    ///
+    /// 返回的 [`LiveBinding`] 释放或解绑后，该目标立即停止接收写入。
+    pub fn bind(&self, write: impl Fn(&T) + 'static) -> LiveBinding {
+        self.bind_inner(Rc::new(write), None)
+    }
+
+    /// 绑定一个目标写入器与释放钩子：立即同步一次当前值，解绑或 owner 卸载时
+    /// 恰好执行一次 `on_release`。
+    pub fn bind_with_release(
+        &self,
+        write: impl Fn(&T) + 'static,
+        on_release: impl FnOnce() + 'static,
+    ) -> LiveBinding {
+        let release = Rc::new(RefCell::new(
+            Some(Box::new(on_release) as Box<dyn FnOnce()>),
+        ));
+        self.bind_inner(Rc::new(write), Some(release))
+    }
+
+    fn bind_inner(&self, write: WriteFn<T>, release: Option<ReleaseFn>) -> LiveBinding {
+        let id = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive {
+                return LiveBinding::inactive();
+            }
+            let id = inner.next_binding_id;
+            inner.next_binding_id = inner.next_binding_id.saturating_add(1);
+            inner.bindings.push(BindingEntry {
+                id,
+                write: Rc::clone(&write),
+                release: release.clone(),
+            });
+            id
+        };
+        // 首次附着立即写入当前值，与 UI SDK `live.attach` 一致。
+        {
+            let inner = self.inner.borrow();
+            if inner.alive {
+                write(&inner.value);
+            }
+        }
+        let weak = Rc::downgrade(&self.inner);
+        LiveBinding {
+            unbind: Some(Box::new(move || {
+                let Some(inner_rc) = weak.upgrade() else {
+                    return;
+                };
+                let pending_release = {
+                    let mut inner = inner_rc.borrow_mut();
+                    let removed = inner
+                        .bindings
+                        .iter()
+                        .position(|entry| entry.id == id)
+                        .map(|index| inner.bindings.remove(index));
+                    removed.and_then(|entry| entry.release)
+                };
+                if let Some(slot) = pending_release
+                    && let Some(callback) = slot.borrow_mut().take()
+                {
+                    callback();
+                }
+            })),
+        }
+    }
+
+    /// 终止通道、解除全部活动绑定并执行它们的释放钩子；之后的写入一律忽略。
+    pub fn dispose(&self) {
+        let releases = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive {
+                return;
+            }
+            inner.alive = false;
+            let drained = std::mem::take(&mut inner.bindings);
+            drained
+                .into_iter()
+                .filter_map(|entry| entry.release)
+                .collect::<Vec<_>>()
+        };
+        for slot in releases {
+            if let Some(callback) = slot.borrow_mut().take() {
+                callback();
+            }
+        }
+    }
+}
+
+impl<T: Clone + 'static> LiveProp<T> {
+    /// 按需克隆当前值，不建立响应式依赖。
+    pub fn get(&self) -> T {
+        self.inner.borrow().value.clone()
+    }
+}
+
+impl<T: PartialEq + 'static> LiveProp<T> {
+    /// 写入新值；与当前值相等或通道已释放时静默返回 `false`，不通知绑定也不递增版本。
+    pub fn set(&self, value: T) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive || inner.value == value {
+                return false;
+            }
+            inner.value = value;
+            inner.version = inner.version.saturating_add(1);
+            inner
+                .bindings
+                .iter()
+                .map(|entry| Rc::clone(&entry.write))
+                .collect::<Vec<_>>()
+        };
+        for write in snapshot {
+            let inner = self.inner.borrow();
+            if !inner.alive {
+                break;
+            }
+            write(&inner.value);
+        }
+        true
+    }
+}
+
+/// 单个通道写入 [`LiveTarget`] 的属性映射：`Some(v)` 写入属性，`None` 移除该通道的写入。
+pub type LiveAttrMap = BTreeMap<String, Option<String>>;
+
+struct LiveTargetInner {
+    base: BTreeMap<String, String>,
+    next_channel: u64,
+    channels: Vec<(u64, BTreeMap<String, String>)>,
+}
+
+impl LiveTargetInner {
+    fn effective_attr(&self, name: &str) -> Option<String> {
+        // 后附着的通道优先覆盖同名属性；均未写入时回落到作者基准属性。
+        for (_, attrs) in self.channels.iter().rev() {
+            if let Some(value) = attrs.get(name) {
+                return Some(value.clone());
+            }
+        }
+        self.base.get(name).cloned()
+    }
+
+    fn effective_all(&self) -> BTreeMap<String, String> {
+        let mut merged = self.base.clone();
+        for (_, attrs) in &self.channels {
+            for (k, v) in attrs {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
+}
+
+/// 按通道隔离 live 属性的目标容器。
+///
+/// 对应 UI SDK `live.ts` 的按 channel 写入与释放语义：多个部件同时绑定同一目标时，
+/// 各自拥有独立通道，互不覆盖对方的所有权；任一通道解绑或随 owner 卸载时，仅清除
+/// 该通道写过的属性并自动还原底层作者属性或其余通道的值。
+#[derive(Clone, Default)]
+pub struct LiveTarget {
+    inner: Rc<RefCell<LiveTargetInner>>,
+}
+
+impl fmt::Debug for LiveTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("LiveTarget")
+            .field("effective", &inner.effective_all())
+            .field("channels", &inner.channels.len())
+            .finish()
+    }
+}
+
+impl Default for LiveTargetInner {
+    fn default() -> Self {
+        Self {
+            base: BTreeMap::new(),
+            next_channel: 1,
+            channels: Vec::new(),
+        }
+    }
+}
+
+impl LiveTarget {
+    /// 创建一个空的 live 属性目标。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置由作者渲染提供的基准属性；通道释放时自动还原到此值。
+    pub fn set_base_attr(&self, name: impl Into<String>, value: Option<String>) {
+        let mut inner = self.inner.borrow_mut();
+        match value {
+            Some(v) => {
+                inner.base.insert(name.into(), v);
+            }
+            None => {
+                inner.base.remove(&name.into());
+            }
+        }
+    }
+
+    /// 按需读取某属性的当前有效值（先查活动通道，再查基准属性）。
+    pub fn attr(&self, name: &str) -> Option<String> {
+        self.inner.borrow().effective_attr(name)
+    }
+
+    /// 按需导出当前全部有效属性快照。
+    pub fn attrs(&self) -> BTreeMap<String, String> {
+        self.inner.borrow().effective_all()
+    }
+
+    /// 把一个 [`LiveProp<LiveAttrMap>`] 以独立通道附着到本目标。
+    ///
+    /// 解绑或源通道 owner 清理时自动移除该通道写入的全部属性，不影响其它通道与基准属性。
+    pub fn attach(&self, prop: &LiveProp<LiveAttrMap>) -> LiveBinding {
+        let channel_id = {
+            let mut inner = self.inner.borrow_mut();
+            let id = inner.next_channel;
+            inner.next_channel = inner.next_channel.saturating_add(1);
+            inner.channels.push((id, BTreeMap::new()));
+            id
+        };
+        let write_target = self.clone();
+        let release_target = self.clone();
+        prop.bind_with_release(
+            move |map| {
+                let mut inner = write_target.inner.borrow_mut();
+                if let Some((_, attrs)) =
+                    inner.channels.iter_mut().find(|(id, _)| *id == channel_id)
+                {
+                    attrs.clear();
+                    for (key, value) in map {
+                        if let Some(v) = value {
+                            attrs.insert(key.clone(), v.clone());
+                        }
+                    }
+                }
+            },
+            move || {
+                let mut inner = release_target.inner.borrow_mut();
+                inner.channels.retain(|(id, _)| *id != channel_id);
+            },
+        )
+    }
+}

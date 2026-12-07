@@ -1,0 +1,186 @@
+//! A10-6 live props（不推进快照 revision 的写入通道）测试。
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use zenui_behavior::kernel::{LiveAttrMap, LiveProp, LiveTarget};
+use zenui_macro::view;
+use zenui_runtime::{Runtime, mount_cx};
+
+#[test]
+fn writing_live_prop_never_advances_presentation_snapshot_revision() {
+    let highlighted: Rc<RefCell<Option<LiveProp<Option<String>>>>> = Rc::new(RefCell::new(None));
+    let observed = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+    let mut runtime = Runtime::new();
+    runtime
+        .mount({
+            let highlighted = Rc::clone(&highlighted);
+            let observed = Rc::clone(&observed);
+            move || {
+                let mut cx = mount_cx()?;
+                let live = LiveProp::mount(&mut cx, None::<String>)?;
+                let binding = live.bind({
+                    let observed = Rc::clone(&observed);
+                    move |val| observed.borrow_mut().push(val.clone())
+                });
+                // 保持绑定在组件挂载期间存活，卸载时自动解绑。
+                cx.on_cleanup(move || drop(binding))?;
+                *highlighted.borrow_mut() = Some(live.clone());
+                let click_live = live.clone();
+                view! {
+                    root = ::zenui_runtime;
+                    <view>
+                        <button
+                            aria:label="Hover Item"
+                            on:click={move || {
+                                click_live.set(Some("item-1".to_owned()));
+                            }}
+                        >"Hover Item"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount");
+
+    let rev_before = runtime.presentation().expect("snapshot").revision();
+    let live = highlighted.borrow().clone().expect("live mounted");
+    assert_eq!(live.get(), None);
+    assert_eq!(*observed.borrow(), vec![None]);
+
+    // 连续高频写入 100 次：本地版本推进、按需读取最新值，但呈现快照 revision 纹丝不动。
+    for idx in 0..100 {
+        assert!(live.set(Some(format!("row-{idx}"))));
+    }
+    assert_eq!(live.version(), 100);
+    assert_eq!(live.get(), Some("row-99".to_owned()));
+    assert_eq!(
+        runtime.presentation().expect("snapshot").revision(),
+        rev_before,
+        "LiveProp writes must never advance PresentationSnapshot::revision()"
+    );
+
+    // 即使在事件处理器内写入 LiveProp，只要没有改动 Signal，快照 revision 仍不推进。
+    runtime.click_label("Hover Item").expect("click");
+    assert_eq!(live.get(), Some("item-1".to_owned()));
+    assert_eq!(
+        runtime.presentation().expect("snapshot").revision(),
+        rev_before
+    );
+    assert_eq!(
+        observed.borrow().last().cloned(),
+        Some(Some("item-1".to_owned()))
+    );
+}
+
+#[test]
+fn unbinding_and_owner_unmount_stop_further_writes_and_run_release() {
+    let live_slot: Rc<RefCell<Option<LiveProp<i32>>>> = Rc::new(RefCell::new(None));
+    let mut runtime = Runtime::new();
+    runtime
+        .mount({
+            let live_slot = Rc::clone(&live_slot);
+            move || {
+                let mut cx = mount_cx()?;
+                let prop = LiveProp::mount(&mut cx, 10_i32)?;
+                *live_slot.borrow_mut() = Some(prop);
+                view! {
+                    root = ::zenui_runtime;
+                    <text>"live"</text>
+                }
+            }
+        })
+        .expect("mount");
+
+    let prop = live_slot.borrow().clone().expect("mounted prop");
+    let sink_a = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let released_a = Rc::new(Cell::new(0usize));
+    let binding_a = prop.bind_with_release(
+        {
+            let sink_a = Rc::clone(&sink_a);
+            move |v| sink_a.borrow_mut().push(*v)
+        },
+        {
+            let released_a = Rc::clone(&released_a);
+            move || released_a.set(released_a.get() + 1)
+        },
+    );
+    let sink_b = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let released_b = Rc::new(Cell::new(0usize));
+    let _binding_b = prop.bind_with_release(
+        {
+            let sink_b = Rc::clone(&sink_b);
+            move |v| sink_b.borrow_mut().push(*v)
+        },
+        {
+            let released_b = Rc::clone(&released_b);
+            move || released_b.set(released_b.get() + 1)
+        },
+    );
+
+    assert_eq!(*sink_a.borrow(), vec![10]);
+    assert_eq!(*sink_b.borrow(), vec![10]);
+    assert!(prop.set(20));
+    // 相同值不重复投递。
+    assert!(!prop.set(20));
+    assert_eq!(*sink_a.borrow(), vec![10, 20]);
+    assert_eq!(*sink_b.borrow(), vec![10, 20]);
+
+    // 解除单个目标绑定后，该目标立即停止接收后续写入并运行一次释放钩子。
+    binding_a.unbind();
+    assert_eq!(released_a.get(), 1);
+    assert!(prop.set(30));
+    assert_eq!(*sink_a.borrow(), vec![10, 20]);
+    assert_eq!(*sink_b.borrow(), vec![10, 20, 30]);
+
+    // owner 卸载后：释放剩余活动绑定、通道标记为不存活、之后所有写入被忽略。
+    runtime.quit().expect("quit");
+    assert!(!prop.is_alive());
+    assert_eq!(released_b.get(), 1);
+    assert!(!prop.set(40));
+    assert_eq!(prop.get(), 30);
+    assert_eq!(*sink_b.borrow(), vec![10, 20, 30]);
+
+    // 已释放通道上新建的绑定处于非活动状态，不会写入。
+    let dead_sink = Rc::new(Cell::new(0usize));
+    let dead_binding = prop.bind({
+        let dead_sink = Rc::clone(&dead_sink);
+        move |_| dead_sink.set(dead_sink.get() + 1)
+    });
+    assert!(!dead_binding.is_active());
+    assert_eq!(dead_sink.get(), 0);
+}
+
+#[test]
+fn live_target_isolates_channels_and_restores_base_attrs_on_release() {
+    let target = LiveTarget::new();
+    target.set_base_attr("data-state", Some("idle".to_owned()));
+    assert_eq!(target.attr("data-state").as_deref(), Some("idle"));
+
+    let mut ch1_init: LiveAttrMap = BTreeMap::new();
+    ch1_init.insert("data-highlighted".to_owned(), Some(String::new()));
+    ch1_init.insert("data-state".to_owned(), Some("hover".to_owned()));
+    let ch1 = LiveProp::new(ch1_init);
+
+    let mut ch2_init: LiveAttrMap = BTreeMap::new();
+    ch2_init.insert("data-state".to_owned(), Some("pressed".to_owned()));
+    let ch2 = LiveProp::new(ch2_init);
+
+    let b1 = target.attach(&ch1);
+    assert_eq!(target.attr("data-highlighted").as_deref(), Some(""));
+    assert_eq!(target.attr("data-state").as_deref(), Some("hover"));
+
+    // 第二个通道附着后只覆盖自己写入的键，不破坏第一个通道的其它键。
+    let b2 = target.attach(&ch2);
+    assert_eq!(target.attr("data-highlighted").as_deref(), Some(""));
+    assert_eq!(target.attr("data-state").as_deref(), Some("pressed"));
+
+    // 第二个通道解绑后自动退回到第一个通道的值，而不是丢失。
+    b2.unbind();
+    assert_eq!(target.attr("data-state").as_deref(), Some("hover"));
+
+    // 第一个通道解绑后清除其写入并还原作者基准属性。
+    b1.unbind();
+    assert_eq!(target.attr("data-highlighted"), None);
+    assert_eq!(target.attr("data-state").as_deref(), Some("idle"));
+}
