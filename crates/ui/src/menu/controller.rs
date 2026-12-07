@@ -9,7 +9,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::menu::{
     MenuBehavior, MenuConfig, MenuEvent, MenuItem as BehaviorMenuItem, MenuOwnership, MenuState,
     RadioGroup,
@@ -685,12 +688,20 @@ impl MenuInner {
 
     /// 派发一个行为事件，并按需收敛受控值。
     fn dispatch(&self, event: MenuEvent<MenuId>) {
+        self.dispatch_with_source(event, None);
+    }
+
+    fn dispatch_with_source(&self, event: MenuEvent<MenuId>, source: Option<ChangeSource>) {
         self.sync_open();
         self.sync_checked();
-        self.dispatch_raw(event);
+        self.dispatch_raw_with_source(event, source);
     }
 
     fn dispatch_raw(&self, event: MenuEvent<MenuId>) {
+        self.dispatch_raw_with_source(event, None);
+    }
+
+    fn dispatch_raw_with_source(&self, event: MenuEvent<MenuId>, source: Option<ChangeSource>) {
         let before = {
             let view = self.snapshot.borrow();
             (view.path.clone(), view.active)
@@ -703,7 +714,7 @@ impl MenuInner {
         if changed {
             self.refresh_view();
         }
-        self.apply_commands(commands);
+        self.apply_commands(commands, source);
         if changed {
             self.focus_active_if_moved(before);
         }
@@ -729,7 +740,7 @@ impl MenuInner {
         }
     }
 
-    fn apply_commands(&self, commands: Vec<Command<MenuId>>) {
+    fn apply_commands(&self, commands: Vec<Command<MenuId>>, source: Option<ChangeSource>) {
         for command in commands {
             match command {
                 Command::Focus(target) => {
@@ -737,7 +748,7 @@ impl MenuInner {
                         let _ = slot.element.focus();
                     }
                 }
-                Command::Activate { target, .. } => self.activated(target),
+                Command::Activate { target, reason } => self.activated(target, reason, source),
                 // 根关闭命令带着引起它的那次输入的原因（项激活、Escape、
                 // 父层关闭）；这里不能把它换成程序化原因。
                 Command::Close { target, reason } if target == ROOT => {
@@ -1035,7 +1046,10 @@ impl MenuInner {
             Key::Enter | Key::Space => {
                 event.consume();
                 if !event.repeat() {
-                    self.dispatch(MenuEvent::Key(event.key()));
+                    self.dispatch_with_source(
+                        MenuEvent::Key(event.key()),
+                        Some(ChangeSource::Keyboard),
+                    );
                 }
             }
             Key::ArrowUp
@@ -1081,10 +1095,13 @@ impl MenuInner {
         }
     }
 
-    pub(crate) fn activate(&self, id: MenuId) {
-        self.dispatch(MenuEvent::ActivatePath {
-            path: self.slots[id].path.clone(),
-        });
+    pub(crate) fn activate(&self, id: MenuId, source: Option<ChangeSource>) {
+        self.dispatch_with_source(
+            MenuEvent::ActivatePath {
+                path: self.slots[id].path.clone(),
+            },
+            source,
+        );
     }
 
     pub(crate) fn hover(&self, id: MenuId) {
@@ -1123,13 +1140,21 @@ impl MenuInner {
         }
     }
 
-    pub(crate) fn checkable_changed(&self, id: MenuId, proposed: bool) {
+    pub(crate) fn checkable_changed(
+        &self,
+        id: MenuId,
+        proposed: bool,
+        source: Option<ChangeSource>,
+    ) {
         if matches!(self.slots[id].kind, SlotKind::Radio { .. }) && !proposed {
             return;
         }
-        self.dispatch(MenuEvent::ActivatePath {
-            path: self.slots[id].path.clone(),
-        });
+        self.dispatch_with_source(
+            MenuEvent::ActivatePath {
+                path: self.slots[id].path.clone(),
+            },
+            source,
+        );
     }
 
     fn slots_at_level(&self, path: &[usize]) -> Option<Vec<&Slot>> {
@@ -1152,7 +1177,7 @@ impl MenuInner {
             .collect()
     }
 
-    fn activated(&self, id: MenuId) {
+    fn activated(&self, id: MenuId, reason: ChangeReason, source: Option<ChangeSource>) {
         let Some(slot) = self.slots.get(id) else {
             return;
         };
@@ -1165,19 +1190,19 @@ impl MenuInner {
         if proposed == self.checked_keys() {
             return;
         }
-        match self.checked.controlled() {
-            Some(_) => {
-                if let Some(handler) = &self.on_checked {
-                    handler.call(proposed);
-                }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_checked {
+            handler.call(proposed.clone(), details.clone());
+        }
+        if details.is_canceled() {
+            if self.checked.controlled().is_some() {
                 self.sync_checked();
             }
-            None => {
-                self.apply_checked_keys(&proposed);
-                if let Some(handler) = &self.on_checked {
-                    handler.call(self.checked_keys());
-                }
-            }
+            return;
+        }
+        match self.checked.controlled() {
+            Some(_) => self.sync_checked(),
+            None => self.apply_checked_keys(&proposed),
         }
     }
 
@@ -1246,7 +1271,8 @@ impl MenuInner {
 impl MenuInner {
     pub(crate) fn on_item_click(&self, event: &mut ClickEvent, id: MenuId) {
         event.consume();
-        self.activate(id);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.activate(id, source);
     }
 
     pub(crate) fn on_item_pointer_enter(&self, _event: &mut PointerEvent, id: MenuId) {
@@ -1257,10 +1283,13 @@ impl MenuInner {
 
     pub(crate) fn on_item_change(&self, event: &mut ChangeEvent, id: MenuId) {
         let proposed = event.proposed();
+        let source = Some(ChangeSource::of_input(event.source(), None));
         event.consume();
         match self.slots[id].kind {
             SlotKind::Submenu => self.submenu_changed(id, proposed),
-            SlotKind::Checkbox | SlotKind::Radio { .. } => self.checkable_changed(id, proposed),
+            SlotKind::Checkbox | SlotKind::Radio { .. } => {
+                self.checkable_changed(id, proposed, source)
+            }
             SlotKind::Action => {}
         }
     }

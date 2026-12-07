@@ -168,8 +168,8 @@ pub use sheet::{
     SheetOpen, SheetOptions, SheetSide,
 };
 pub use slider::{
-    RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
-    SliderOptions, SliderOrientation, SliderValue,
+    RangeSlider, RangeSliderCommitHandler, RangeSliderHandler, RangeSliderValue, Slider,
+    SliderCommitHandler, SliderFlag, SliderHandler, SliderOptions, SliderOrientation, SliderValue,
 };
 pub use switch::{Switch, SwitchValue};
 pub use table::{

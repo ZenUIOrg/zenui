@@ -90,16 +90,16 @@ fn mount_app(
             let order_logs = Rc::clone(&logs);
             let options = options
                 .clone()
-                .on_width_change(move |column: &str, width: Length| {
+                .on_width_change(move |column: &str, width: Length, _| {
                     width_logs
                         .borrow_mut()
                         .widths
                         .push((column.to_owned(), width));
                 })
-                .on_sort_change(move |keys: Vec<zenui::ui::DataGridSortKey>| {
+                .on_sort_change(move |keys: Vec<zenui::ui::DataGridSortKey>, _| {
                     sort_logs.borrow_mut().sorts.push(keys);
                 })
-                .on_order_change(move |order: Vec<String>| {
+                .on_order_change(move |order: Vec<String>, _| {
                     order_logs.borrow_mut().orders.push(order);
                 });
             view! {
@@ -109,7 +109,7 @@ fn mount_app(
                     selected={selected}
                     label="Scores"
                     options={options}
-                    on_select={move |keys: Vec<TableRowKey>| select_logs.borrow_mut().selections.push(keys)}
+                    on_select={move |keys: Vec<TableRowKey>, _| select_logs.borrow_mut().selections.push(keys)}
                     on_row_activate={move |key: TableRowKey| activate_logs.borrow_mut().activations.push(key)}
                 />
             }
@@ -583,7 +583,7 @@ fn uia_reports_full_column_counts_and_logical_indices() {
 
 fn edit_store_options(logs: &SharedLogs) -> DataGridOptions {
     let logs = Rc::clone(logs);
-    DataGridOptions::new().edit(DataGridEditMode::store(move |edit: DataGridCellEdit| {
+    DataGridOptions::new().edit(DataGridEditMode::store(move |edit: DataGridCellEdit, _| {
         logs.borrow_mut().edits.push(edit);
     }))
 }
@@ -804,10 +804,9 @@ fn a_proposal_edit_reports_but_does_not_write_the_store() {
     let store = sample_store(3);
     let logs = Rc::new(RefCell::new(Logs::default()));
     let edit_logs = Rc::clone(&logs);
-    let options =
-        DataGridOptions::new().edit(DataGridEditMode::proposal(move |edit: DataGridCellEdit| {
-            edit_logs.borrow_mut().edits.push(edit)
-        }));
+    let options = DataGridOptions::new().edit(DataGridEditMode::proposal(
+        move |edit: DataGridCellEdit, _| edit_logs.borrow_mut().edits.push(edit),
+    ));
     let (mut app, window) = mount_app(
         store.clone(),
         TableSelection::none(),

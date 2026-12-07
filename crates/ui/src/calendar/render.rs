@@ -7,13 +7,14 @@
 
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_behavior::locale::calendar::MonthGrid;
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
-use zenui_runtime::{FocusEvent, KeyEvent, MountPlan, Read, memo};
+use zenui_runtime::{ClickEvent, FocusEvent, KeyEvent, MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    ChangeEvent, ChangeSubject, PlanNode, attr, keyed_attr, on_change, on_click0, on_focus,
+    ChangeEvent, ChangeSubject, PlanNode, attr, keyed_attr, on_change, on_click, on_focus,
     on_keydown, semantic_label, semantic_role, semantic_state, semantic_text, show, style_color,
     styled_element, styled_element_with_ref,
 };
@@ -106,7 +107,10 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
         Read::<bool>::from(prev_disabled),
         {
             let controller = controller.clone();
-            move || controller.page_by_button(-1)
+            move |event: &mut ClickEvent| {
+                let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+                controller.page_by_button(-1, source);
+            }
         },
         ICON_STYLES.as_slice(),
     ));
@@ -126,7 +130,10 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
         Read::<bool>::from(next_disabled),
         {
             let controller = controller.clone();
-            move || controller.page_by_button(1)
+            move |event: &mut ClickEvent| {
+                let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+                controller.page_by_button(1, source);
+            }
         },
         ICON_STYLES.as_slice(),
     ));
@@ -286,9 +293,12 @@ fn day_cell(
             Read::<bool>::from(disabled_memo),
         ),
         keyed_attr("tab-index", AttrKey::TabIndex, Read::<bool>::from(tab_memo)),
-        on_click0({
+        on_click({
             let controller = controller.clone();
-            move || controller.click(index)
+            move |event: &mut ClickEvent| {
+                let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+                controller.click(index, source);
+            }
         }),
         on_focus({
             let controller = controller.clone();
@@ -298,7 +308,8 @@ fn day_cell(
             let controller = controller.clone();
             move |event: &mut ChangeEvent| {
                 if event.subject() == ChangeSubject::Selected && event.proposed() {
-                    controller.change(index);
+                    let source = Some(ChangeSource::of_input(event.source(), None));
+                    controller.change(index, source);
                 }
             }
         }),
@@ -351,7 +362,7 @@ fn nav_button(
     label: &'static str,
     icon: &'static str,
     disabled: Read<bool>,
-    on_click: impl Fn() + 'static,
+    handler: impl FnMut(&mut ClickEvent) + 'static,
     icon_styles: &'static [StyleDeclaration],
 ) -> PlanNode {
     styled_element(
@@ -359,7 +370,7 @@ fn nav_button(
         vec![
             semantic_label(label),
             keyed_attr("disabled", AttrKey::Disabled, disabled),
-            on_click0(on_click),
+            on_click(handler),
         ],
         NAV_STYLES.as_slice(),
         Vec::new(),

@@ -216,7 +216,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                             }),
                         ]}
                         selected={TabsSelection::from(0usize)}
-                        on_change={|_: usize| {}}
+                        on_change={|_: usize, _: ChangeDetails| {}}
                         options={TabsOptions::default()}
                     />
                 </view>

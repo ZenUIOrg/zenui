@@ -10,7 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -537,15 +540,15 @@ impl CommandPaletteController {
         self.with_core(|core| core.propose_query(query));
     }
 
-    /// 通知一次已接受的命令执行；回调恰好调用一次。
-    pub(crate) fn notify_select(&self, key: String) {
+    /// 通知一次命令执行请求；回调恰好调用一次，可取消。
+    pub(crate) fn notify_select(&self, key: String, details: ChangeDetails) {
         let handler = self
             .core
             .try_borrow()
             .ok()
             .and_then(|core| core.options.on_select.clone());
         if let Some(handler) = handler {
-            handler.call(key);
+            handler.call(key, details);
         }
     }
 
@@ -1005,7 +1008,7 @@ impl PaletteInner {
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.execute_active();
+                    self.execute_active(Some(ChangeSource::Keyboard));
                 }
             }
             _ => {}
@@ -1014,7 +1017,8 @@ impl PaletteInner {
 
     pub(crate) fn row_click(&self, event: &mut ClickEvent, index: usize) {
         event.consume();
-        self.execute_index(index);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.execute_index(index, source);
     }
 
     pub(crate) fn row_change(&self, event: &mut ChangeEvent, index: usize) {
@@ -1023,7 +1027,8 @@ impl PaletteInner {
         }
         event.consume();
         if event.proposed() {
-            self.execute_index(index);
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            self.execute_index(index, source);
         }
     }
 
@@ -1045,23 +1050,23 @@ impl PaletteInner {
         }
     }
 
-    fn execute_active(&self) {
+    fn execute_active(&self, source: Option<ChangeSource>) {
         let Some(index) = self.active.get() else {
             return;
         };
-        self.execute_index(index);
+        self.execute_index(index, source);
     }
 
     /// 执行一个命令；一次手势最多执行一次，禁用命令从不执行。
-    fn execute_index(&self, index: usize) {
+    fn execute_index(&self, index: usize, source: Option<ChangeSource>) {
         if self.executing.replace(true) {
             return;
         }
-        self.run_execute(index);
+        self.run_execute(index, source);
         self.executing.set(false);
     }
 
-    fn run_execute(&self, index: usize) {
+    fn run_execute(&self, index: usize, source: Option<ChangeSource>) {
         if !self.is_open() {
             return;
         }
@@ -1072,11 +1077,16 @@ impl PaletteInner {
             return;
         }
         let key = slot.key.clone();
-        let update = self.model.borrow_mut().replace(key.clone());
+        let reason = ChangeReason::ItemPress;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.controller.notify_select(key.clone(), details.clone());
+        if details.is_canceled() {
+            return;
+        }
+        let update = self.model.borrow_mut().replace(key);
         if update.selection_changed() {
             self.sync_selected();
         }
-        self.controller.notify_select(key);
         // 执行一个命令项之后关闭：原因是被选中的那一项，不是程序化调用。
         self.controller.close_item();
     }

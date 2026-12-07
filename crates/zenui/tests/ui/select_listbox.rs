@@ -451,3 +451,102 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
         Some("Gamma")
     );
 }
+
+#[test]
+fn listbox_change_details_report_reason_source_and_honour_cancel() {
+    let seen: SeenValues = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(std::cell::Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Listbox
+                        items={vec![
+                            ListEntry::option(ListOption::new("alpha", "Alpha")),
+                            ListEntry::option(ListOption::new("beta", "Beta")),
+                            ListEntry::option(ListOption::new("gamma", "Gamma")),
+                        ]}
+                        selected={ListSelection::single("alpha")}
+                        label="Items"
+                        options={ListboxOptions::new().multiple(true)}
+                        on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((keys, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                    />
+                }
+            }
+        })
+        .expect("mount listbox");
+
+    let beta = label_id(&runtime, "Beta");
+    press_pointer(&mut runtime, beta, PointerType::Touch);
+    // 键盘 Shift+ArrowDown 触发 ListNavigation + Keyboard。
+    runtime.focus_node(beta).expect("focus Beta");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            beta,
+            Key::ArrowDown,
+            Code::Other(0),
+            Modifiers::new(true, false, false, false),
+            false,
+        ))
+        .expect("shift arrow down");
+    // UIA change_node_with_subject(Selected) 触发 ItemPress + Virtual。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime
+        .change_node_with_subject(alpha, true, zenui::view::ChangeSubject::Selected)
+        .expect("uia select");
+
+    cancel_next.set(true);
+    let gamma = label_id(&runtime, "Gamma");
+    press_pointer(&mut runtime, gamma, PointerType::Mouse);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                vec!["beta".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec!["beta".into(), "gamma".into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+            (
+                vec!["beta".into(), "gamma".into(), "alpha".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+            (
+                vec!["gamma".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+    let snap = runtime.presentation().expect("snapshot");
+    assert_eq!(
+        snap.find_label("Alpha")
+            .expect("Alpha")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "canceled change keeps previous selection"
+    );
+    assert_eq!(
+        snap.find_label("Beta")
+            .expect("Beta")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "canceled replacement must keep previous multi-selection intact"
+    );
+}

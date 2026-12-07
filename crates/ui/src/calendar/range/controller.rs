@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::locale::calendar::{DateRange, MonthGrid, YearMonth};
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_behavior::roving::RovingDirection;
@@ -102,10 +103,10 @@ impl RangeCalendarController {
     }
 
     /// 指针点击一个格子；空格子与禁用日期被忽略。
-    pub(crate) fn click(&self, index: usize) {
+    pub(crate) fn click(&self, index: usize, source: Option<ChangeSource>) {
         self.with(|core| {
             if let Some(date) = core.date_at(index) {
-                core.activate(date);
+                core.activate(date, source);
             }
         });
     }
@@ -142,17 +143,22 @@ impl RangeCalendarController {
     }
 
     /// 辅助技术的 SelectionItem 选中动作。
-    pub(crate) fn change(&self, index: usize) {
+    pub(crate) fn change(&self, index: usize, source: Option<ChangeSource>) {
         self.with(|core| {
             if let Some(date) = core.date_at(index) {
-                core.activate(date);
+                core.activate(date, source);
             }
         });
     }
 
     /// 翻月按钮：更新活动日期，但不把焦点从按钮移走。
-    pub(crate) fn page_by_button(&self, months: i64) {
-        self.with(|core| core.page(months, false));
+    pub(crate) fn page_by_button(&self, months: i64, source: Option<ChangeSource>) {
+        let reason = if months < 0 {
+            ChangeReason::PreviousPress
+        } else {
+            ChangeReason::NextPress
+        };
+        self.with(|core| core.page(months, false, reason, source));
     }
 
     /// 网格键盘：方向键、Home/End、PageUp/PageDown、激活键与 Escape。
@@ -232,15 +238,24 @@ impl RangeCalendarCore {
         }
     }
 
-    /// 把可见月份切到 `target`；受控模式只提案，返回父级是否已同步。
-    fn set_month(&mut self, target: YearMonth) -> bool {
+    /// 把可见月份切到 `target`；先通知 `on_month_change` 并检查取消，返回最终是否切换。
+    fn set_month(
+        &mut self,
+        target: YearMonth,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
         if target == self.view.month.get() {
             return true;
         }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.month_change {
+            handler.call(target, details.clone());
+        }
+        if details.is_canceled() {
+            return self.month_controlled && self.view.month.get() == target;
+        }
         if self.month_controlled {
-            if let Some(handler) = &self.month_change {
-                handler.call(target);
-            }
             self.view.month.get() == target
         } else {
             self.view.month.set(target);
@@ -248,37 +263,62 @@ impl RangeCalendarCore {
         }
     }
 
-    /// 提交范围：有序化、与当前显示比较，按所有权写投影或只提案。
-    fn commit(&mut self, range: Option<DateRange>) -> bool {
+    /// 预提交范围：有序化、与当前显示比较，先运行回调并检查取消，再写投影。
+    ///
+    /// 返回 `None` 表示本次提交被取消；`Some(changed)` 表示允许继续。
+    fn commit(
+        &mut self,
+        range: Option<DateRange>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> Option<bool> {
         let range = range.map(|range| DateRange::new(range.start(), range.end()));
         if range == self.view.range.get() {
-            return false;
+            return Some(false);
+        }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_change.call(range, details.clone());
+        if details.is_canceled() {
+            return None;
         }
         if !self.range_controlled {
             self.projection.set(range);
         }
-        self.on_change.call(range);
-        true
+        Some(true)
     }
 
     /// 一次端点提交：第一次点击设置单日范围与锚点，第二次完成区间。
-    fn activate(&mut self, date: CivilDate) {
+    fn activate(&mut self, date: CivilDate, source: Option<ChangeSource>) {
         if !self.view.enabled(date) {
             return;
         }
-        self.view.active.set(date);
         if let Some(start) = self.view.anchor.get() {
             let range = DateRange::new(start, date);
-            self.commit(Some(range));
+            if self
+                .commit(Some(range), ChangeReason::ItemPress, source)
+                .is_none()
+            {
+                return;
+            }
             self.view.anchor.set(None);
             self.view.hover.set(None);
         } else {
-            self.commit(Some(DateRange::single(date)));
+            if self
+                .commit(
+                    Some(DateRange::single(date)),
+                    ChangeReason::ItemPress,
+                    source,
+                )
+                .is_none()
+            {
+                return;
+            }
             self.view.anchor.set(Some(date));
         }
+        self.view.active.set(date);
         let month = YearMonth::from_date(date);
         if month != self.view.month.get() {
-            self.set_month(month);
+            self.set_month(month, ChangeReason::ItemPress, source);
         }
         self.focus_date(date);
     }
@@ -294,19 +334,30 @@ impl RangeCalendarCore {
     }
 
     fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let source = Some(ChangeSource::Keyboard);
         match key {
             Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
                 if let Some(delta) = arrow_delta(self.view.direction, key) {
-                    self.move_by(delta);
+                    self.move_by(delta, source);
                 }
             }
             Key::Home => self.month_edge(false),
             Key::End => self.month_edge(true),
-            Key::PageUp => self.page(if modifiers.shift() { -12 } else { -1 }, true),
-            Key::PageDown => self.page(if modifiers.shift() { 12 } else { 1 }, true),
+            Key::PageUp => self.page(
+                if modifiers.shift() { -12 } else { -1 },
+                true,
+                ChangeReason::ListNavigation,
+                source,
+            ),
+            Key::PageDown => self.page(
+                if modifiers.shift() { 12 } else { 1 },
+                true,
+                ChangeReason::ListNavigation,
+                source,
+            ),
             Key::Enter | Key::Space => {
                 if let Some(date) = self.effective_active() {
-                    self.activate(date);
+                    self.activate(date, source);
                 }
             }
             _ => {}
@@ -314,7 +365,7 @@ impl RangeCalendarCore {
     }
 
     /// 沿网格方向移动；禁用日期按同一方向跳过。
-    fn move_by(&mut self, delta: i64) {
+    fn move_by(&mut self, delta: i64, source: Option<ChangeSource>) {
         let Some(current) = self.effective_active() else {
             return;
         };
@@ -334,7 +385,9 @@ impl RangeCalendarCore {
             return;
         };
         let month = YearMonth::from_date(target);
-        if month != self.view.month.get() && !self.set_month(month) {
+        if month != self.view.month.get()
+            && !self.set_month(month, ChangeReason::ListNavigation, source)
+        {
             return;
         }
         self.view.active.set(target);
@@ -342,7 +395,13 @@ impl RangeCalendarCore {
     }
 
     /// 翻月/翻年：保留“同一个日”，越界时夹到目标月的最后一天。
-    fn page(&mut self, months: i64, move_focus: bool) {
+    fn page(
+        &mut self,
+        months: i64,
+        move_focus: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         let Some(target_month) = self.view.month.get().checked_add_months(months) else {
             return;
         };
@@ -356,7 +415,7 @@ impl RangeCalendarCore {
         ) else {
             return;
         };
-        if !self.set_month(target_month) {
+        if !self.set_month(target_month, reason, source) {
             return;
         }
         self.view.active.set(target);

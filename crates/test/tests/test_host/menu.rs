@@ -50,7 +50,7 @@ fn record_select(selection: MenuSelection) {
     SELECTED.with(|log| log.borrow_mut().push(selection.key().to_owned()));
 }
 
-fn record_checked(keys: Vec<String>) {
+fn record_checked(keys: Vec<String>, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     CHECKED.with(|log| log.borrow_mut().push(keys));
 }
 
@@ -919,7 +919,7 @@ fn ControlledCheckedProbe(accept: bool) -> MountResult<MountPlan> {
             options={DropdownMenuOptions::new()
                 .label("Actions menu")
                 .checked(checked)
-                .on_checked(move |keys: Vec<String>| {
+                .on_checked(move |keys: Vec<String>, _| {
                     CHECKED.with(|log| log.borrow_mut().push(keys.clone()));
                     if accept {
                         checked.set(keys);

@@ -28,7 +28,7 @@ fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() 
             mount_date_range_picker(
                 String::from("Report period"),
                 DateRangeValue::from(DateRange::new(date(2026, 3, 1), date(2026, 3, 14))),
-                DateRangeHandler::new(|_range| {}),
+                DateRangeHandler::new(|_range, _| {}),
                 DateRangePickerOptions::new(),
             )
         })

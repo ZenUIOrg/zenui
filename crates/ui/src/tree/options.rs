@@ -10,6 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{Memo, Signal};
 use zenui_style::Length;
@@ -474,33 +475,35 @@ impl Default for TreeOptions {
             loading_text: String::from("Loading…"),
             error_text: String::from("Could not load children."),
             checked: TreeChecked::default(),
-            on_check: TreeCheckHandler::new(|_: Vec<String>| {}),
+            on_check: TreeCheckHandler::new(|_: Vec<String>, _: ChangeDetails| {}),
         }
     }
 }
 
-/// 展开集合的变化回调：接收这次手势提交或提案的已展开键。
+/// 展开集合的变化回调：接收这次手势提交或提案的已展开键与变更细节。
 ///
-/// 键按前序（逻辑）顺序排列。非受控模式收到组件已提交的集合；受控模式
-/// 收到父级应采纳的提案，组件不会在回调之后自行提交。
-type ExpandCallback = dyn Fn(&[String]);
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。键按前序（逻辑）顺序
+/// 排列。
+type ExpandCallback = dyn Fn(&[String], ChangeDetails);
 
+/// 树展开变化回调。
 #[derive(Clone)]
 pub struct TreeExpandHandler(Rc<ExpandCallback>);
 
 impl TreeExpandHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(&[String]) + 'static) -> Self {
+    pub fn new(handler: impl Fn(&[String], ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub(crate) fn call(&self, keys: &[String]) {
-        (self.0)(keys);
+    pub(crate) fn call(&self, keys: &[String], details: ChangeDetails) {
+        (self.0)(keys, details);
     }
 }
 
-impl<F: Fn(&[String]) + 'static> From<F> for TreeExpandHandler {
+impl<F: Fn(&[String], ChangeDetails) + 'static> From<F> for TreeExpandHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -512,29 +515,30 @@ impl fmt::Debug for TreeExpandHandler {
     }
 }
 
-/// 选择值的变化回调：收到新的已选键集合。
+/// 选择值的变化回调：收到新的已选键集合与变更细节。
 ///
-/// 受控模式只收到一次提案；父级回写后组件在下一次手势前收敛。非受控
-/// 模式收到已提交的选择。纯 active 移动与类型查找在多选树中不改变
-/// 选择，因此不调用回调。
-type SelectCallback = dyn FnMut(Vec<String>);
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。纯 active 移动与类型
+/// 查找在多选树中不改变选择，因此不调用回调。
+type SelectCallback = dyn FnMut(Vec<String>, ChangeDetails);
 
+/// 树选择变化回调。
 #[derive(Clone)]
 pub struct TreeSelectHandler(Rc<RefCell<SelectCallback>>);
 
 impl TreeSelectHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
     /// 调用一次变化回调。
-    pub(crate) fn call(&self, keys: Vec<String>) {
-        (self.0.borrow_mut())(keys);
+    pub(crate) fn call(&self, keys: Vec<String>, details: ChangeDetails) {
+        (self.0.borrow_mut())(keys, details);
     }
 }
 
-impl<F: FnMut(Vec<String>) + 'static> From<F> for TreeSelectHandler {
+impl<F: FnMut(Vec<String>, ChangeDetails) + 'static> From<F> for TreeSelectHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -546,28 +550,30 @@ impl fmt::Debug for TreeSelectHandler {
     }
 }
 
-/// 勾选集合的变化回调：收到前序排列的已勾选键。
+/// 勾选集合的变化回调：收到前序排列的已勾选键与变更细节。
 ///
-/// 父节点只有在可勾选子树全部选中时出现在集合里；部分选中是派生的显示
-/// 状态，不是已勾选值。
-type CheckCallback = dyn Fn(Vec<String>);
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。父节点只有在可勾选
+/// 子树全部选中时出现在集合里；部分选中是派生的显示状态，不是已勾选值。
+type CheckCallback = dyn Fn(Vec<String>, ChangeDetails);
 
+/// 树勾选变化回调。
 #[derive(Clone)]
 pub struct TreeCheckHandler(Rc<CheckCallback>);
 
 impl TreeCheckHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub(crate) fn call(&self, keys: Vec<String>) {
-        (self.0)(keys);
+    pub(crate) fn call(&self, keys: Vec<String>, details: ChangeDetails) {
+        (self.0)(keys, details);
     }
 }
 
-impl<F: Fn(Vec<String>) + 'static> From<F> for TreeCheckHandler {
+impl<F: Fn(Vec<String>, ChangeDetails) + 'static> From<F> for TreeCheckHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

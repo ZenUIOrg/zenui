@@ -5,6 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{Memo, Once, Read, Signal};
 use zenui_style::{Length, px};
@@ -92,25 +93,28 @@ impl fmt::Debug for ComboboxInputHandler {
     }
 }
 
-/// 选项提交回调：接收这次手势提交的稳定项键，`None` 表示选择被清空。
+type ComboboxSelectCallback = dyn FnMut(Option<String>, ChangeDetails);
+
+/// 选项提交回调：接收这次手势提交的稳定项键与变更细节，`None` 表示选择被清空。
 ///
-/// 非受控选择在组件提交后调用；受控选择在用户请求提交时调用，组件不写
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。受控选择下组件不写
 /// 父级 signal。纯文本编辑不调用本回调。
 #[derive(Clone)]
-pub struct ComboboxSelectHandler(Rc<RefCell<dyn FnMut(Option<String>)>>);
+pub struct ComboboxSelectHandler(Rc<RefCell<ComboboxSelectCallback>>);
 
 impl ComboboxSelectHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Option<String>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Option<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, key: Option<String>) {
-        (self.0.borrow_mut())(key);
+    pub(crate) fn call(&self, key: Option<String>, details: ChangeDetails) {
+        (self.0.borrow_mut())(key, details);
     }
 }
 
-impl<F: FnMut(Option<String>) + 'static> From<F> for ComboboxSelectHandler {
+impl<F: FnMut(Option<String>, ChangeDetails) + 'static> From<F> for ComboboxSelectHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

@@ -24,7 +24,7 @@ fn RangeProbe() -> MountResult<MountPlan> {
             <DateRangePicker
                 label="Report period"
                 range={DateRange::new(date(2026, 3, 10), date(2026, 3, 14))}
-                on_change={|_: Option<DateRange>| {}}
+                on_change={|_: Option<DateRange>, _| {}}
                 options={DateRangePickerOptions::new()
                     .today(date(2026, 3, 14))
                     .min(date(2026, 3, 10))

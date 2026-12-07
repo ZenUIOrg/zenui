@@ -59,11 +59,11 @@ fn submits() -> usize {
     SUBMITS.with(|log| *log.borrow())
 }
 
-fn record_change(key: Option<String>) {
+fn record_change(key: Option<String>, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     CHANGES.with(|log| log.borrow_mut().push(key));
 }
 
-fn record_select(key: String) {
+fn record_select(key: String, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
@@ -947,8 +947,8 @@ fn ControlledSelectionProbe(accept: bool) -> MountResult<MountPlan> {
             selected={selected}
             items={entries()}
             on_input={record_input}
-            on_select={move |key: Option<String>| {
-                record_change(key.clone());
+            on_select={move |key: Option<String>, details| {
+                record_change(key.clone(), details);
                 if accept {
                     selected.set(key.into_iter().collect());
                 }
@@ -1227,7 +1227,7 @@ fn AutocompleteProbe() -> MountResult<MountPlan> {
                     record_input(next.clone());
                     write.set(next);
                 })}
-                on_select={move |key: String| record_select(key)}
+                on_select={move |key: String, details| record_select(key, details)}
                 options={AutocompleteOptions::new()}
                 handle={AutocompleteHandle::new()}
             />

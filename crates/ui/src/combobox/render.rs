@@ -8,6 +8,7 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{Read, memo};
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
@@ -151,7 +152,8 @@ fn clear_button(inner: &Rc<ComboboxInner>) -> PlanNode {
                 let inner = Rc::clone(inner);
                 move |event: &mut ClickEvent| {
                     event.consume();
-                    inner.clear();
+                    let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+                    inner.clear(source);
                 }
             }),
         ],

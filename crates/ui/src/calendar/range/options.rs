@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::locale::calendar::DateRange;
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_behavior::roving::RovingDirection;
@@ -47,23 +48,26 @@ impl From<Signal<Option<DateRange>>> for DateRangeValue {
     }
 }
 
-/// 范围变化回调：收到有序、可空的已提交范围或提案。
+/// 范围变化回调：收到有序、可空的已提交范围或提案与变更细节。
+///
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。
 #[derive(Clone)]
-pub struct DateRangeHandler(Rc<dyn Fn(Option<DateRange>)>);
+pub struct DateRangeHandler(Rc<dyn Fn(Option<DateRange>, ChangeDetails)>);
 
 impl DateRangeHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Option<DateRange>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Option<DateRange>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub fn call(&self, range: Option<DateRange>) {
-        (self.0)(range);
+    pub fn call(&self, range: Option<DateRange>, details: ChangeDetails) {
+        (self.0)(range, details);
     }
 }
 
-impl<F: Fn(Option<DateRange>) + 'static> From<F> for DateRangeHandler {
+impl<F: Fn(Option<DateRange>, ChangeDetails) + 'static> From<F> for DateRangeHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

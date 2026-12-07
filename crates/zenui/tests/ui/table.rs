@@ -63,7 +63,7 @@ fn table_widget(
                 selected={selection}
                 label="Scores"
                 options={options}
-                on_select={move |keys: Vec<TableRowKey>| log.borrow_mut().push(keys)}
+                on_select={move |keys: Vec<TableRowKey>, _| log.borrow_mut().push(keys)}
                 on_row_activate={move |key: TableRowKey| activated.borrow_mut().push(key)}
             />
         }
@@ -400,7 +400,7 @@ fn invalid_column_definitions_are_rejected_at_mount() {
                     selected={TableSelection::none()}
                     label="Scores"
                     options={TableOptions::new()}
-                    on_select={move |keys: Vec<TableRowKey>| log.borrow_mut().push(keys)}
+                    on_select={move |keys: Vec<TableRowKey>, _| log.borrow_mut().push(keys)}
                     on_row_activate={move |key: TableRowKey| activated.borrow_mut().push(key)}
                 />
             }
@@ -421,7 +421,7 @@ fn an_empty_label_is_rejected_at_mount() {
                 selected={TableSelection::none()}
                 label=" "
                 options={TableOptions::new()}
-                on_select={move |_keys: Vec<TableRowKey>| {}}
+                on_select={move |_keys: Vec<TableRowKey>, _| {}}
                 on_row_activate={move |_key: TableRowKey| {}}
             />
         }
@@ -443,7 +443,7 @@ fn ControlledTableProbe(
             selected={selected}
             label="Scores"
             options={TableOptions::new()}
-            on_select={move |keys: Vec<TableRowKey>| {
+            on_select={move |keys: Vec<TableRowKey>, _| {
                 log.borrow_mut().push(keys.clone());
                 if apply {
                     selected.set(keys);
@@ -728,5 +728,108 @@ fn keyboard_stops_at_the_first_row_and_moves_active_to_an_unmounted_last_row() {
         log.borrow().last().cloned(),
         Some(vec![39_u64.into()]),
         "End moved active to the last logical row even though it is outside the window"
+    );
+}
+
+#[test]
+fn table_change_details_report_reason_source_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type Seen = Rc<RefCell<Vec<(Vec<TableRowKey>, ChangeReason, ChangeSource)>>>;
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let store = sample_store(5);
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    {
+        let seen = Rc::clone(&seen);
+        let cancel_next = Rc::clone(&cancel_next);
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let store = store.clone();
+                    let seen = Rc::clone(&seen);
+                    let cancel_next = Rc::clone(&cancel_next);
+                    view! {
+                        <Table
+                            store={store}
+                            columns={columns()}
+                            selected={TableSelection::none()}
+                            label="Scores"
+                            options={TableOptions::new().multiple(true)}
+                            on_select={move |keys: Vec<TableRowKey>, details: ChangeDetails| {
+                                seen.borrow_mut().push((
+                                    keys,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            }}
+                            on_row_activate={move |_key: TableRowKey| {}}
+                        />
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare table");
+    }
+    let window = runtime.show("main").expect("show table");
+    let row0 = element(&runtime.presentation_of(window).expect("snap"), "Row 0").id();
+    let rect = Rect::new(0.0, 0.0, 200.0, 32.0);
+    let path = HitPath::new(vec![HitLevel::new(row0, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch row");
+    }
+    runtime.focus_node(row0).expect("focus row 0");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            row0,
+            Key::ArrowDown,
+            Code::Other(0),
+            Modifiers::new(true, false, false, false),
+            false,
+        ))
+        .expect("shift arrow down");
+
+    cancel_next.set(true);
+    let row2 = element(&runtime.presentation_of(window).expect("snap"), "Row 2").id();
+    runtime.click_node(row2).expect("canceled click");
+    assert_eq!(
+        selected(&runtime.presentation_of(window).expect("snap"), "Row 2"),
+        Some(false),
+        "canceled selection must not select Row 2"
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                vec![0_u64.into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec![0_u64.into(), 1_u64.into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+            (
+                vec![2_u64.into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+        ]
     );
 }

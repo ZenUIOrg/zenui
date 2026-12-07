@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Memo, Once, Read, Signal};
 use zenui_style::{Length, px};
 
@@ -482,26 +483,29 @@ impl fmt::Debug for CommandPaletteQueryChange {
     }
 }
 
-/// 命令执行回调：一次已接受的手势收到被执行的稳定命令键。
+type CommandPaletteSelectCallback = dyn FnMut(String, ChangeDetails);
+
+/// 命令执行回调：一次已接受的手势收到被执行的稳定命令键与变更细节。
 ///
-/// Enter、指针点击与辅助技术选择共享这条出口；禁用命令与没有活动结果的
-/// 激活不调用它。执行后面板请求关闭。
+/// 在记录选中命令与关闭面板之前调用；调用 [`ChangeDetails::cancel`] 阻止
+/// 本次执行与关闭。Enter、指针点击与辅助技术选择共享这条出口；禁用命令与
+/// 没有活动结果的激活不调用它。
 #[derive(Clone)]
-pub struct CommandPaletteSelectHandler(Rc<RefCell<dyn FnMut(String)>>);
+pub struct CommandPaletteSelectHandler(Rc<RefCell<CommandPaletteSelectCallback>>);
 
 impl CommandPaletteSelectHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(String) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(String, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
     /// 调用一次。
-    pub fn call(&self, key: String) {
-        (self.0.borrow_mut())(key);
+    pub fn call(&self, key: String, details: ChangeDetails) {
+        (self.0.borrow_mut())(key, details);
     }
 }
 
-impl<F: FnMut(String) + 'static> From<F> for CommandPaletteSelectHandler {
+impl<F: FnMut(String, ChangeDetails) + 'static> From<F> for CommandPaletteSelectHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

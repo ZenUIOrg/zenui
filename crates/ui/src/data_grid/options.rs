@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Read, Typeahead};
 use zenui_style::{Direction, Length};
 
@@ -65,9 +66,9 @@ impl DataGridEditMode {
         }
     }
 
-    pub(crate) fn notify(&self, edit: DataGridCellEdit) {
+    pub(crate) fn notify(&self, edit: DataGridCellEdit, details: ChangeDetails) {
         if let Some(handler) = self.handler() {
-            handler.call(edit);
+            handler.call(edit, details);
         }
     }
 }

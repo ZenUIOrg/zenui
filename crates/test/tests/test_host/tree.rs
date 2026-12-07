@@ -52,8 +52,8 @@ fn TreeProbe(
                 selected={TreeSelection::default()}
                 label="Files"
                 options={options}
-                on_expand={|_: &[String]| {}}
-                on_select={|_: Vec<String>| {}}
+                on_expand={|_: &[String], _| {}}
+                on_select={|_: Vec<String>, _| {}}
             />
         </view>
     }

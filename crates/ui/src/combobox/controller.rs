@@ -10,7 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -1008,7 +1011,7 @@ impl ComboboxInner {
             Key::Enter if self.is_open() => {
                 event.consume();
                 if !repeat {
-                    self.commit_active();
+                    self.commit_active(Some(ChangeSource::Keyboard));
                 }
             }
             Key::Escape if self.is_open() => {
@@ -1093,7 +1096,8 @@ impl ComboboxInner {
         if !self.visible.get().options.contains(&index) {
             return;
         }
-        self.commit_index(index);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.commit_index(index, source);
     }
 
     pub(crate) fn row_change(&self, event: &mut ChangeEvent, index: usize) {
@@ -1101,63 +1105,80 @@ impl ComboboxInner {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
+        let source = Some(ChangeSource::of_input(event.source(), None));
         if event.proposed() {
             self.sync_visible();
             if self.visible.get().options.contains(&index) {
-                self.commit_index(index);
+                self.commit_index(index, source);
             }
         } else {
-            self.clear_selection(true);
+            self.clear_selection(true, ChangeReason::Press, source);
         }
     }
 
-    fn commit_index(&self, index: usize) {
+    fn commit_index(&self, index: usize, source: Option<ChangeSource>) {
         let Some(slot) = self.options.get(index) else {
             return;
         };
         if slot.disabled {
             return;
         }
+        let reason = ChangeReason::ItemPress;
         match self.policy {
             CommitPolicy::Selection => {
+                self.sync_controlled_selection();
                 let key = slot.key.clone();
-                let update = self.model.borrow_mut().apply(SelectionEvent::Keyboard {
+                let mut next_model = self.model.borrow().clone();
+                let update = next_model.apply(SelectionEvent::Keyboard {
                     key: key.clone(),
                     modifiers: Modifiers::new(false, false, false, false),
                 });
-                self.refresh();
                 if update.selection_changed() {
-                    self.on_select.call(Some(key));
-                    self.sync_controlled_selection();
-                    self.refresh();
+                    let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+                    self.on_select.call(Some(key), details.clone());
+                    if details.is_canceled() {
+                        if self.selection_source.controlled().is_some() {
+                            self.sync_controlled_selection();
+                        }
+                        self.refresh();
+                        return;
+                    }
                 }
+                *self.model.borrow_mut() = next_model;
+                self.sync_controlled_selection();
+                self.refresh();
                 let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
                 self.query.set(String::new());
                 self.propose_text_if_changed(label);
                 self.request_open(false, ChangeReason::ItemPress);
             }
             CommitPolicy::Text => {
+                let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+                self.on_select.call(Some(slot.key.clone()), details.clone());
+                if details.is_canceled() {
+                    return;
+                }
                 self.query.set(String::new());
                 self.propose_text_if_changed(slot.label.clone());
-                self.on_select.call(Some(slot.key.clone()));
                 self.request_open(false, ChangeReason::ItemPress);
             }
         }
     }
 
-    fn commit_active(&self) {
+    fn commit_active(&self, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
         self.sync_visible();
         if let Some(index) = self.active_index() {
-            self.commit_index(index);
+            self.commit_index(index, source);
             return;
         }
         match self.policy {
             CommitPolicy::Selection if self.allow_custom => {
-                self.clear_selection(true);
-                self.request_open(false, ChangeReason::InputCommit);
+                if self.clear_selection(true, ChangeReason::InputChange, source) {
+                    self.request_open(false, ChangeReason::InputCommit);
+                }
             }
             CommitPolicy::Selection => {
                 self.cancel_pending();
@@ -1169,30 +1190,49 @@ impl ComboboxInner {
         }
     }
 
-    fn clear_selection(&self, notify: bool) {
+    /// 清空选择；返回是否允许继续提交（已为空或未被取消时为 `true`）。
+    ///
+    /// 内核词表尚未收录 UI SDK 的 `clear-press`，清空按钮与辅助技术取消选中
+    /// 使用 `Press` 并保留真实输入来源，不把用户清空手势伪装成程序化原因。
+    fn clear_selection(
+        &self,
+        notify: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
         if self.is_disabled() || self.is_read_only() {
-            return;
+            return false;
         }
         self.sync_controlled_selection();
         let had = !self.model.borrow().selected().is_empty();
         if !had {
-            return;
+            return true;
+        }
+        if notify {
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            self.on_select.call(None, details.clone());
+            if details.is_canceled() {
+                if self.selection_source.controlled().is_some() {
+                    self.sync_controlled_selection();
+                }
+                self.refresh();
+                return false;
+            }
         }
         self.model.borrow_mut().clear();
-        self.refresh();
-        if notify {
-            self.on_select.call(None);
-        }
         self.sync_controlled_selection();
         self.refresh();
+        true
     }
 
     /// 清空按钮：同时清空文本与选择，不改变打开值。
-    pub(crate) fn clear(&self) {
+    pub(crate) fn clear(&self, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        self.clear_selection(true);
+        if !self.clear_selection(true, ChangeReason::Press, source) {
+            return;
+        }
         self.query.set(String::new());
         self.propose_text_if_changed(String::new());
         let _ = self.input.focus();

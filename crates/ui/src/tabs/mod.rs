@@ -19,6 +19,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_behavior::tabs::TabActivation;
 use zenui_macro::component;
@@ -93,26 +94,27 @@ impl fmt::Debug for TabEntry {
     }
 }
 
-/// 选中 tab 的变化回调：接收这次手势提交或提案的下标。
+/// 选中 tab 的变化回调：接收这次手势提交或提案的下标与变更细节。
 ///
-/// 回调必须可重复调用（`Fn`）；受控父级在回调里写自己的 signal 即可收敛，
-/// 组件不会在回调之后再次提交或回滚。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。回调必须可重复调用
+/// （`Fn`）；受控父级在回调里写自己的 signal 即可收敛。
 #[derive(Clone)]
-pub struct TabsHandler(Rc<dyn Fn(usize)>);
+pub struct TabsHandler(Rc<dyn Fn(usize, ChangeDetails)>);
 
 impl TabsHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(usize) + 'static) -> Self {
+    pub fn new(handler: impl Fn(usize, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub fn call(&self, index: usize) {
-        (self.0)(index);
+    pub fn call(&self, index: usize, details: ChangeDetails) {
+        (self.0)(index, details);
     }
 }
 
-impl<F: Fn(usize) + 'static> From<F> for TabsHandler {
+impl<F: Fn(usize, ChangeDetails) + 'static> From<F> for TabsHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

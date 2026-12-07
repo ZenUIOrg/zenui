@@ -10,17 +10,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::locale::CivilDate;
 use zenui_behavior::locale::calendar::YearMonth;
 use zenui_runtime::{
-    BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal,
-    WindowClosedEvent, WindowHiddenEvent, memo, mount_cx, signal,
+    BlurEvent, ClickEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read,
+    Signal, WindowClosedEvent, WindowHiddenEvent, memo, mount_cx, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    keyed_attr, on_blur, on_click0, on_input, on_keydown, on_window_closed, on_window_hidden,
+    keyed_attr, on_blur, on_click, on_input, on_keydown, on_window_closed, on_window_hidden,
     semantic_label, semantic_relation, semantic_role, semantic_state, show, styled_element,
 };
 
@@ -148,30 +148,42 @@ pub(crate) fn mount_date_picker(
     };
     let controller = PopoverController::new(popover_options)?;
 
-    let commit: Rc<dyn Fn()> = {
+    let commit: Rc<dyn Fn(Option<ChangeSource>)> = {
         let provider = locale.clone();
         let handler = on_change.clone();
         let disabled = disabled_dates.clone();
-        Rc::new(move || {
+        Rc::new(move |source: Option<ChangeSource>| {
             let text = display.get();
             let current = date.get();
             match parse_typed(&provider, &text) {
                 ParsedDate::Empty => {
                     if current.is_some() {
+                        let reason = ChangeReason::InputCommit;
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, source, None));
+                        handler.call(None, details.clone());
+                        if details.is_canceled() {
+                            return;
+                        }
                         if !controlled {
                             date.set(None);
                         }
-                        handler.call(None);
                     }
                     draft.set(None);
                     parse_failed.set(false);
                 }
                 ParsedDate::Date(parsed) if date_enabled(parsed, min, max, &disabled) => {
                     if current != Some(parsed) {
+                        let reason = ChangeReason::InputCommit;
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, source, None));
+                        handler.call(Some(parsed), details.clone());
+                        if details.is_canceled() {
+                            return;
+                        }
                         if !controlled {
                             date.set(Some(parsed));
                         }
-                        handler.call(Some(parsed));
                     }
                     draft.set(None);
                     parse_failed.set(false);
@@ -202,7 +214,9 @@ pub(crate) fn mount_date_picker(
             .locale(locale.clone())
             .month(CalendarMonth::Controlled(month))
             .direction(direction)
-            .on_month_change(CalendarMonthHandler::new(move |next| month.set(next)));
+            .on_month_change(CalendarMonthHandler::new(move |next, _details| {
+                month.set(next)
+            }));
         if let Some(week_start) = week_start {
             calendar_options = calendar_options.week_start(week_start);
         }
@@ -222,19 +236,23 @@ pub(crate) fn mount_date_picker(
         calendar_options = calendar_options.grid_probe(Rc::clone(&grid_probe));
         let close = controller.clone();
         let handler = on_change.clone();
-        let calendar_handler = CalendarHandler::new(move |selected: Option<CivilDate>| {
-            if !controlled {
-                date.set(selected);
-            }
-            handler.call(selected);
-            draft.set(None);
-            parse_failed.set(false);
-            if let Some(selected) = selected {
-                month.set(YearMonth::from_date(selected));
-            }
-            // 在日历里选一天就是选中一个集合成员：关闭原因不是程序化调用。
-            close.close_with(ChangeReason::ItemPress);
-        });
+        let calendar_handler =
+            CalendarHandler::new(move |selected: Option<CivilDate>, details: ChangeDetails| {
+                handler.call(selected, details.clone());
+                if details.is_canceled() {
+                    return;
+                }
+                if !controlled {
+                    date.set(selected);
+                }
+                draft.set(None);
+                parse_failed.set(false);
+                if let Some(selected) = selected {
+                    month.set(YearMonth::from_date(selected));
+                }
+                // 在日历里选一天就是选中一个集合成员：关闭原因不是程序化调用。
+                close.close_with(ChangeReason::ItemPress);
+            });
         let plan = crate::calendar::mount_calendar(
             CalendarValue::Controlled(date),
             calendar_handler,
@@ -265,7 +283,7 @@ pub(crate) fn mount_date_picker(
                 }
             }
             Key::Enter => {
-                commit();
+                commit(Some(ChangeSource::Keyboard));
                 if controller.is_open() {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
                     controller.close_with(ChangeReason::InputCommit);
@@ -278,7 +296,7 @@ pub(crate) fn mount_date_picker(
                     && !read_only.value_or(true)
                     && !disabled.value_or(true) =>
             {
-                commit();
+                commit(Some(ChangeSource::Keyboard));
                 open_picker();
                 event.consume();
             }
@@ -292,7 +310,7 @@ pub(crate) fn mount_date_picker(
         move |_event: &mut BlurEvent| {
             // 禁用是编辑门：编辑中被禁用/只读时，失焦不提交未确认文本。
             if !read_only.value_or(true) && !disabled.value_or(true) {
-                commit();
+                commit(None);
             }
         }
     };
@@ -302,11 +320,12 @@ pub(crate) fn mount_date_picker(
         let open_picker = Rc::clone(&open_picker);
         let read_only = read_only.clone();
         let disabled = disabled.clone();
-        move || {
+        move |event: &mut ClickEvent| {
             if read_only.value_or(true) || disabled.value_or(true) {
                 return;
             }
-            commit();
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
+            commit(Some(source));
             if controller.is_open() {
                 controller.close_with(ChangeReason::TriggerPress);
             } else {
@@ -404,7 +423,7 @@ pub(crate) fn mount_date_picker(
                     AttrKey::Disabled,
                     Read::<bool>::from(trigger_disabled),
                 ),
-                on_click0(trigger_click),
+                on_click(trigger_click),
             ],
             TRIGGER_STYLES.as_slice(),
             Vec::new(),

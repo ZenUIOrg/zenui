@@ -25,7 +25,7 @@ fn queries() -> Vec<String> {
     QUERIES.with(|log| log.borrow().clone())
 }
 
-fn record_select(key: String) {
+fn record_select(key: String, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
@@ -301,4 +301,110 @@ fn the_command_palette_types_are_reachable_from_the_facade_root() {
     let _: Option<zenui::ui::CommandMatches> = None;
     let _: Option<zenui::ui::CommandEntry> = None;
     let _ = CommandPaletteOptions::default();
+}
+
+#[test]
+fn command_palette_select_change_details_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type Seen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(true));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default().on_select(
+                        move |key: String, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        },
+                    ),
+                )?;
+                let open = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount palette");
+
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(close, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer");
+    }
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(true),
+        "canceled on_select must keep the palette open"
+    );
+
+    cancel_next.set(false);
+    let input = input_id(&runtime);
+    runtime.focus_node(input).expect("focus input");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter execute");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    runtime
+        .change_node_with_subject(close, true, ChangeSubject::Selected)
+        .expect("uia select");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                String::from("close-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                String::from("open-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                String::from("close-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+        ]
+    );
 }

@@ -107,7 +107,7 @@ fn mount(range: DateRangeValue, options: DateRangePickerOptions) -> (Runtime, Lo
                 <DateRangePicker
                     label="Report period"
                     range={range.clone()}
-                    on_change={move |next: Option<DateRange>| {
+                    on_change={move |next: Option<DateRange>, _| {
                         capture.borrow_mut().push(next)
                     }}
                     options={options.clone()}
@@ -336,4 +336,92 @@ fn alt_down_opens_from_the_start_input() {
         ))
         .expect("alt+down");
     assert_eq!(overlay_open(&runtime), Some(true));
+}
+
+#[test]
+fn date_range_picker_change_details_and_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type RangeLog = Rc<RefCell<Vec<(Option<DateRange>, ChangeReason, ChangeSource)>>>;
+    let seen: RangeLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(true));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <DateRangePicker
+                        label="Report period"
+                        range={DateRangeValue::Uncontrolled(Some(DateRange::new(
+                            date(2026, 3, 10),
+                            date(2026, 3, 14),
+                        )))}
+                        on_change={move |next: Option<DateRange>, details: ChangeDetails| {
+                            seen.borrow_mut().push((
+                                next,
+                                details.reason(),
+                                details.source(),
+                            ));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={bounded()}
+                    />
+                }
+            }
+        })
+        .expect("mount date range picker");
+
+    replace_input(&mut runtime, "End date", "3/18/2026");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        *seen.borrow(),
+        vec![(
+            Some(DateRange::new(date(2026, 3, 10), date(2026, 3, 18))),
+            ChangeReason::InputCommit,
+            ChangeSource::Keyboard
+        )]
+    );
+    // 被取消后 Escape 还原为原已提交终点 3/14/2026。
+    press(&mut runtime, Key::Escape);
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/14/2026")
+    );
+
+    cancel_next.set(false);
+    let trigger = node_id(&runtime, "Open range calendar");
+    runtime.click_node(trigger).expect("open range popup");
+    let day12 = node_id(&runtime, "Thursday, 3/12/2026");
+    let day15 = node_id(&runtime, "Sunday, 3/15/2026");
+    for day in [day12, day15] {
+        let rect = Rect::new(0.0, 0.0, 40.0, 32.0);
+        let path = HitPath::new(vec![HitLevel::new(day, rect)]);
+        for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+            runtime
+                .dispatch_pointer(
+                    PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                        .with_button(Some(MouseButton::Primary))
+                        .with_buttons(if kind == PointerEventKind::Down {
+                            PointerButtons::new(true, false, false)
+                        } else {
+                            PointerButtons::NONE
+                        })
+                        .with_hit_path(Some(path.clone())),
+                )
+                .expect("touch day");
+        }
+    }
+    assert_eq!(
+        seen.borrow().last().cloned(),
+        Some((
+            Some(DateRange::new(date(2026, 3, 12), date(2026, 3, 15))),
+            ChangeReason::ItemPress,
+            ChangeSource::Touch
+        ))
+    );
 }

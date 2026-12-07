@@ -36,7 +36,7 @@ fn queries() -> Vec<String> {
     QUERIES.with(|log| log.borrow().clone())
 }
 
-fn record_select(key: String) {
+fn record_select(key: String, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 

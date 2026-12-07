@@ -9,9 +9,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use zenui_behavior::kernel::{ChangeReason, ChangeSource};
-
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionOutcome,
@@ -90,8 +91,8 @@ impl SegmentedAdapter {
         }
     }
 
-    /// 一次激活：单选替换、多选切换；受控模式只提案。
-    fn activate(&mut self, index: usize) {
+    /// 一次激活：单选替换、多选切换；先回调并检查取消，再提交非受控值。
+    fn activate(&mut self, index: usize, source: Option<ChangeSource>, reason: ChangeReason) {
         if self
             .model
             .items()
@@ -107,11 +108,24 @@ impl SegmentedAdapter {
         } else {
             SelectionEvent::Replace(key)
         };
-        let update = self.model.apply(event);
-        self.project();
+        let mut next = self.model.clone();
+        let update = next.apply(event);
         if update.selection_changed() {
-            self.on_change.call(update.selection().to_vec());
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            self.on_change
+                .call(update.selection().to_vec(), details.clone());
+            if details.is_canceled() {
+                if self.controlled.is_some() {
+                    self.sync_controlled();
+                }
+                return;
+            }
         }
+        self.model = next;
+        if self.controlled.is_some() {
+            self.sync_controlled();
+        }
+        self.project();
     }
 
     fn focus(&mut self, index: usize) {
@@ -174,11 +188,26 @@ impl SegmentedAdapter {
         if !event.proposed() && !self.multiple {
             return;
         }
-        let update = self.model.apply(SelectionEvent::Toggle(key));
-        self.project();
+        let mut next = self.model.clone();
+        let update = next.apply(SelectionEvent::Toggle(key));
         if update.selection_changed() {
-            self.on_change.call(update.selection().to_vec());
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            let reason = ChangeReason::ItemPress;
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            self.on_change
+                .call(update.selection().to_vec(), details.clone());
+            if details.is_canceled() {
+                if self.controlled.is_some() {
+                    self.sync_controlled();
+                }
+                return;
+            }
         }
+        self.model = next;
+        if self.controlled.is_some() {
+            self.sync_controlled();
+        }
+        self.project();
     }
 }
 
@@ -366,13 +395,11 @@ pub(crate) fn mount_segmented(
     for (index, segment) in segments.iter().enumerate() {
         let activate = {
             let slot = Rc::clone(&adapter);
-            Rc::new(
-                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
-                    if let Ok(mut adapter) = slot.try_borrow_mut() {
-                        adapter.activate(index);
-                    }
-                },
-            )
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                if let Ok(mut adapter) = slot.try_borrow_mut() {
+                    adapter.activate(index, source, reason);
+                }
+            })
         };
         let attrs = vec![
             semantic_label(Read::Static(segment.label.clone())),

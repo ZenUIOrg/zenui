@@ -4,6 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::drag::DragAxis;
+use zenui_behavior::kernel::{ChangeDetails, CommitDetails};
 use zenui_runtime::{Memo, Once, Read, Signal};
 use zenui_style::Direction;
 
@@ -162,23 +163,24 @@ impl From<Memo<(f64, f64)>> for RangeSliderValue {
 
 /// 单值滑块的变化回调。
 ///
-/// 指针拖动与键盘调整在值实际改变时各调用一次；受控模式下它只接收提案。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交并保留旧值，在受控模式下撤回本次提案。
 #[derive(Clone)]
-pub struct SliderHandler(Rc<dyn Fn(f64)>);
+pub struct SliderHandler(Rc<dyn Fn(f64, ChangeDetails)>);
 
 impl SliderHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(f64) + 'static) -> Self {
+    pub fn new(handler: impl Fn(f64, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, value: f64) {
-        (self.0)(value);
+    pub fn call(&self, value: f64, details: ChangeDetails) {
+        (self.0)(value, details);
     }
 }
 
-impl<F: Fn(f64) + 'static> From<F> for SliderHandler {
+impl<F: Fn(f64, ChangeDetails) + 'static> From<F> for SliderHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -190,23 +192,57 @@ impl fmt::Debug for SliderHandler {
     }
 }
 
-/// 范围滑块的变化回调。
+/// 单值滑块的手势结束（提交）回调。
+///
+/// 接收不可取消的 [`CommitDetails`]：指针手势抬起且值改变过时最多调用一次，
+/// 键盘步进与辅助技术写入每次改变后各调用一次。
 #[derive(Clone)]
-pub struct RangeSliderHandler(Rc<dyn Fn(f64, f64)>);
+pub struct SliderCommitHandler(Rc<dyn Fn(f64, CommitDetails)>);
 
-impl RangeSliderHandler {
+impl SliderCommitHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(f64, f64) + 'static) -> Self {
+    pub fn new(handler: impl Fn(f64, CommitDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, lower: f64, upper: f64) {
-        (self.0)(lower, upper);
+    pub fn call(&self, value: f64, details: CommitDetails) {
+        (self.0)(value, details);
     }
 }
 
-impl<F: Fn(f64, f64) + 'static> From<F> for RangeSliderHandler {
+impl<F: Fn(f64, CommitDetails) + 'static> From<F> for SliderCommitHandler {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for SliderCommitHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SliderCommitHandler")
+    }
+}
+
+/// 范围滑块的变化回调。
+///
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交并保留旧值，在受控模式下撤回本次提案。
+#[derive(Clone)]
+pub struct RangeSliderHandler(Rc<dyn Fn(f64, f64, ChangeDetails)>);
+
+impl RangeSliderHandler {
+    /// 从可重复调用的闭包构造。
+    pub fn new(handler: impl Fn(f64, f64, ChangeDetails) + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    /// 调用一次。
+    pub fn call(&self, lower: f64, upper: f64, details: ChangeDetails) {
+        (self.0)(lower, upper, details);
+    }
+}
+
+impl<F: Fn(f64, f64, ChangeDetails) + 'static> From<F> for RangeSliderHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -215,6 +251,37 @@ impl<F: Fn(f64, f64) + 'static> From<F> for RangeSliderHandler {
 impl fmt::Debug for RangeSliderHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RangeSliderHandler")
+    }
+}
+
+/// 范围滑块的手势结束（提交）回调。
+///
+/// 接收不可取消的 [`CommitDetails`]；指针手势抬起且值改变过时最多调用一次，
+/// 键盘步进与辅助技术写入每次改变后各调用一次。
+#[derive(Clone)]
+pub struct RangeSliderCommitHandler(Rc<dyn Fn(f64, f64, CommitDetails)>);
+
+impl RangeSliderCommitHandler {
+    /// 从可重复调用的闭包构造。
+    pub fn new(handler: impl Fn(f64, f64, CommitDetails) + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    /// 调用一次。
+    pub fn call(&self, lower: f64, upper: f64, details: CommitDetails) {
+        (self.0)(lower, upper, details);
+    }
+}
+
+impl<F: Fn(f64, f64, CommitDetails) + 'static> From<F> for RangeSliderCommitHandler {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for RangeSliderCommitHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RangeSliderCommitHandler")
     }
 }
 

@@ -59,7 +59,7 @@ fn mount_app(
                     selected={selected}
                     label="Scores"
                     options={options}
-                    on_select={move |keys: Vec<TableRowKey>| log.borrow_mut().push(keys)}
+                    on_select={move |keys: Vec<TableRowKey>, _| log.borrow_mut().push(keys)}
                     on_row_activate={move |_key: TableRowKey| {}}
                 />
             }

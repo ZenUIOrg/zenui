@@ -4,7 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason};
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::Read;
 use zenui_style::Length;
@@ -13,25 +13,26 @@ use crate::combobox::{ComboboxFilter, ComboboxOpen, ComboboxOpenChange, Combobox
 use crate::control::BoolProp;
 use crate::field::FieldFlag;
 
-/// 建议提交回调：接收被采纳建议的稳定项键。
+/// 建议提交回调：接收被采纳建议的稳定项键与变更细节。
 ///
-/// 自动完成没有独立的已提交值；文本始终是自由文本，本回调只报告用户采纳
-/// 了哪条建议。键入、取消与关闭都不调用它。
+/// 在采纳建议写回文本与关闭列表之前调用；调用 [`ChangeDetails::cancel`] 阻止
+/// 本次采纳。自动完成没有独立的已提交值；文本始终是自由文本，本回调只报告
+/// 用户采纳了哪条建议。键入、取消与关闭都不调用它。
 #[derive(Clone)]
-pub struct AutocompleteSelectHandler(Rc<dyn Fn(String)>);
+pub struct AutocompleteSelectHandler(Rc<dyn Fn(String, ChangeDetails)>);
 
 impl AutocompleteSelectHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(String) + 'static) -> Self {
+    pub fn new(handler: impl Fn(String, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
-    pub(crate) fn call(&self, key: String) {
-        (self.0)(key);
+    pub(crate) fn call(&self, key: String, details: ChangeDetails) {
+        (self.0)(key, details);
     }
 }
 
-impl<F: Fn(String) + 'static> From<F> for AutocompleteSelectHandler {
+impl<F: Fn(String, ChangeDetails) + 'static> From<F> for AutocompleteSelectHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

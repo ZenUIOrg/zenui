@@ -27,8 +27,8 @@ fn CheckTreeProbe(
                 selected={TreeSelection::default()}
                 label="Checks"
                 options={options}
-                on_expand={|_: &[String]| {}}
-                on_select={|_: Vec<String>| {}}
+                on_expand={|_: &[String], _| {}}
+                on_select={|_: Vec<String>, _| {}}
             />
         </view>
     }

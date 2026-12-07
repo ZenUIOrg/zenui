@@ -7,12 +7,13 @@ use std::time::Duration;
 use zenui::prelude::*;
 use zenui::presentation::SnapshotOrientation;
 use zenui::style::vocabulary::Role;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::behavior::roving::RovingDirection;
 use zenui::ui::{TabEntry, Tabs, TabsOptions, TabsSelection};
 
 use super::support::{
-    alt_key, by_role, click_pointer, key_with, label_id, only_role, role_label, snapshot, state,
-    tab_stop, texts, type_character,
+    alt_key, by_role, click_pointer, click_pointer_type, key_with, label_id, only_role, role_label,
+    snapshot, state, tab_stop, texts, type_character,
 };
 
 fn mount_three(
@@ -25,7 +26,7 @@ fn mount_three(
         .mount(move || {
             let on_change = {
                 let log = Rc::clone(&log);
-                move |index: usize| log.borrow_mut().push(index)
+                move |index: usize, _| log.borrow_mut().push(index)
             };
             view! {
                 <Tabs
@@ -304,7 +305,7 @@ fn a_memo_selection_stays_controlled_and_reactive() {
                 *holder.borrow_mut() = Some(base);
                 let on_change = {
                     let log = Rc::clone(&log);
-                    move |index: usize| log.borrow_mut().push(index)
+                    move |index: usize, _| log.borrow_mut().push(index)
                 };
                 view! {
                     <view>
@@ -434,7 +435,7 @@ fn controlled_selection_waits_for_the_parent_and_never_feedback_emits() {
                 *holder.borrow_mut() = Some(selected);
                 let on_change = {
                     let log = Rc::clone(&log);
-                    move |index: usize| log.borrow_mut().push(index)
+                    move |index: usize, _| log.borrow_mut().push(index)
                 };
                 view! {
                     <view>
@@ -590,7 +591,7 @@ fn unnamed_tabs_and_blank_mnemonics_are_rejected_at_mount() {
                 <Tabs
                     tabs={vec![TabEntry::new("  ")]}
                     selected={TabsSelection::none()}
-                    on_change={|_: usize| {}}
+                    on_change={|_: usize, _| {}}
                     options={TabsOptions::default()}
                 />
             }
@@ -605,7 +606,7 @@ fn unnamed_tabs_and_blank_mnemonics_are_rejected_at_mount() {
                 <Tabs
                     tabs={vec![TabEntry::new("Alpha").access_key(' ')]}
                     selected={TabsSelection::none()}
-                    on_change={|_: usize| {}}
+                    on_change={|_: usize, _| {}}
                     options={TabsOptions::default()}
                 />
             }
@@ -635,5 +636,146 @@ fn shift_arrow_still_navigates() {
         *log.borrow(),
         [1],
         "Shift does not disable horizontal navigation"
+    );
+}
+
+#[test]
+fn tabs_change_details_report_reason_source_and_honour_cancel() {
+    type DetailLog = Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>>;
+    let seen: DetailLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(std::cell::Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                let on_change = {
+                    let seen = Rc::clone(&seen);
+                    let cancel_next = Rc::clone(&cancel_next);
+                    move |index: usize, details: ChangeDetails| {
+                        seen.borrow_mut()
+                            .push((index, details.reason(), details.source()));
+                        if cancel_next.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                view! {
+                    <Tabs
+                        tabs={vec![
+                            TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                view! { <text>"alpha body"</text> }
+                            }),
+                            TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                view! { <text>"beta body"</text> }
+                            }),
+                        ]}
+                        selected={TabsSelection::from(0usize)}
+                        on_change={on_change}
+                        options={TabsOptions::default()}
+                    />
+                }
+            }
+        })
+        .expect("mount tabs");
+
+    // 1. 触控点击触发 ItemPress + Touch。
+    let beta = label_id(&runtime, "Beta");
+    click_pointer_type(&mut runtime, beta, PointerType::Touch, 0);
+    // 2. 键盘方向键触发 ListNavigation + Keyboard。
+    key_with(
+        &mut runtime,
+        beta,
+        Key::ArrowLeft,
+        Modifiers::new(false, false, false, false),
+    );
+    // 3. UIA change_node_with_subject(Selected) 触发 ItemPress + Virtual。
+    runtime
+        .change_node_with_subject(beta, true, zenui::view::ChangeSubject::Selected)
+        .expect("uia select");
+    // 4. 非受控 cancel() 阻止提交，保留当前选中项与面板。
+    cancel_next.set(true);
+    let alpha = label_id(&runtime, "Alpha");
+    click_pointer_type(&mut runtime, alpha, PointerType::Mouse, 200);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (1, ChangeReason::ItemPress, ChangeSource::Touch),
+            (0, ChangeReason::ListNavigation, ChangeSource::Keyboard),
+            (1, ChangeReason::ItemPress, ChangeSource::Virtual),
+            (0, ChangeReason::ItemPress, ChangeSource::Mouse),
+        ]
+    );
+    let presenting = snapshot(&runtime);
+    assert_eq!(
+        state(
+            role_label(&presenting, Role::Tab, "Beta"),
+            SnapshotState::Selected
+        ),
+        Some(true),
+        "canceled change must keep the previous tab selected"
+    );
+    assert_eq!(
+        texts(only_role(&presenting, Role::TabPanel)),
+        vec!["beta body"]
+    );
+
+    // 受控模式：cancel() 阻止本次提案，但不阻碍父级后续写入收敛。
+    let controlled_seen: DetailLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let selected = signal(Some(0usize));
+                let write = selected;
+                view! {
+                    <view>
+                        <Tabs
+                            tabs={vec![
+                                TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                    view! { <text>"alpha body"</text> }
+                                }),
+                                TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                    view! { <text>"beta body"</text> }
+                                }),
+                            ]}
+                            selected={TabsSelection::Controlled(selected)}
+                            on_change={move |index: usize, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((index, details.reason(), details.source()));
+                                details.cancel();
+                            }}
+                            options={TabsOptions::default()}
+                        />
+                        <button aria:label="Force beta" on:click={move || write.set(Some(1))}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled tabs");
+    let beta = label_id(&controlled_rt, "Beta");
+    click_pointer_type(&mut controlled_rt, beta, PointerType::Pen, 0);
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(1, ChangeReason::ItemPress, ChangeSource::Pen)]
+    );
+    assert_eq!(
+        state(
+            role_label(&snapshot(&controlled_rt), Role::Tab, "Alpha"),
+            SnapshotState::Selected
+        ),
+        Some(true)
+    );
+    controlled_rt
+        .click_label("Force beta")
+        .expect("parent sets beta");
+    assert_eq!(
+        state(
+            role_label(&snapshot(&controlled_rt), Role::Tab, "Beta"),
+            SnapshotState::Selected
+        ),
+        Some(true)
     );
 }

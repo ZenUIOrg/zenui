@@ -111,11 +111,11 @@ fn mount_with(
             move || {
                 let on_expand = {
                     let log = Rc::clone(&expand_log);
-                    move |keys: &[String]| log.borrow_mut().push(keys.to_vec())
+                    move |keys: &[String], _| log.borrow_mut().push(keys.to_vec())
                 };
                 let on_select = {
                     let log = Rc::clone(&select_log);
-                    move |keys: Vec<String>| log.borrow_mut().push(keys)
+                    move |keys: Vec<String>, _| log.borrow_mut().push(keys)
                 };
                 view! {
                     <Tree
@@ -431,8 +431,8 @@ fn disabled_nodes_and_their_subtrees_are_not_reachable() {
                     selected={TreeSelection::default()}
                     label="Files"
                     options={options()}
-                    on_expand={|_: &[String]| {}}
-                    on_select={|_: Vec<String>| {}}
+                    on_expand={|_: &[String], _| {}}
+                    on_select={|_: Vec<String>, _| {}}
                 />
             }
         })
@@ -493,8 +493,8 @@ fn typeahead_matches_all_visible_rows_and_cjk_labels() {
                     selected={TreeSelection::default()}
                     label="菜单"
                     options={options()}
-                    on_expand={|_: &[String]| {}}
-                    on_select={|_: Vec<String>| {}}
+                    on_expand={|_: &[String], _| {}}
+                    on_select={|_: Vec<String>, _| {}}
                 />
             }
         })
@@ -571,12 +571,12 @@ fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
                 selected={selected}
                 label="Files"
                 options={options()}
-                on_expand={move |keys: &[String]| {
+                on_expand={move |keys: &[String], _| {
                     if apply {
                         expanded.set(keys.to_vec());
                     }
                 }}
-                on_select={move |keys: Vec<String>| {
+                on_select={move |keys: Vec<String>, _| {
                     if apply {
                         selected.set(keys);
                     }
@@ -645,5 +645,180 @@ fn controlled_values_are_authoritative_and_accept_or_reject_proposals() {
             .semantics()
             .state(SnapshotState::Selected),
         Some(true)
+    );
+}
+
+#[test]
+fn tree_change_details_report_reason_source_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type Seen = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    let expand_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let select_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let check_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let cancel = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let expand_seen = Rc::clone(&expand_seen);
+            let select_seen = Rc::clone(&select_seen);
+            let check_seen = Rc::clone(&check_seen);
+            let cancel = Rc::clone(&cancel);
+            move || {
+                let on_expand = {
+                    let expand_seen = Rc::clone(&expand_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: &[String], details: ChangeDetails| {
+                        expand_seen.borrow_mut().push((
+                            keys.to_vec(),
+                            details.reason(),
+                            details.source(),
+                        ));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let on_select = {
+                    let select_seen = Rc::clone(&select_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: Vec<String>, details: ChangeDetails| {
+                        select_seen
+                            .borrow_mut()
+                            .push((keys, details.reason(), details.source()));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let on_check = {
+                    let check_seen = Rc::clone(&check_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: Vec<String>, details: ChangeDetails| {
+                        check_seen
+                            .borrow_mut()
+                            .push((keys, details.reason(), details.source()));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let tree_nodes = vec![
+                    TreeNode::new("a", "Alpha")
+                        .checkable(true)
+                        .child(TreeNode::new("a1", "Alpha One").checkable(true)),
+                    TreeNode::new("b", "Beta").checkable(true),
+                ];
+                view! {
+                    <Tree
+                        nodes={tree_nodes}
+                        expanded={TreeExpansion::default()}
+                        selected={TreeSelection::none()}
+                        label="Files"
+                        options={options().on_check(on_check)}
+                        on_expand={on_expand}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount tree");
+
+    // 1. 键盘 ArrowRight 展开 -> ListNavigation + Keyboard。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    key(&mut runtime, alpha, Key::ArrowRight);
+    assert_eq!(labels(&runtime), ["Alpha", "Alpha One", "Beta"]);
+    // 2. 键盘 Space 勾选 -> ItemPress + Keyboard。
+    key(&mut runtime, alpha, Key::Space);
+    // 3. 触控点击选中 Beta -> ItemPress + Touch。
+    let beta = label_id(&runtime, "Beta");
+    let rect = Rect::new(0.0, 0.0, 120.0, 24.0);
+    let path = HitPath::new(vec![HitLevel::new(beta, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch click");
+    }
+    // 4. UIA 折叠 Alpha -> ItemPress + Virtual。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime
+        .change_node_with_subject(alpha, false, zenui::view::ChangeSubject::Expanded)
+        .expect("uia collapse");
+    assert_eq!(labels(&runtime), ["Alpha", "Beta"]);
+
+    // 5. cancel() 阻止展开、选中与勾选提交。
+    cancel.set(true);
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    key(&mut runtime, alpha, Key::ArrowRight);
+    key(&mut runtime, alpha, Key::Enter);
+    key(&mut runtime, alpha, Key::Space);
+    assert_eq!(
+        labels(&runtime),
+        ["Alpha", "Beta"],
+        "canceled expand keeps Alpha collapsed"
+    );
+    assert_eq!(
+        snapshot(&runtime)
+            .find_label("Beta")
+            .expect("Beta")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "canceled select keeps Beta selected"
+    );
+
+    assert_eq!(
+        *expand_seen.borrow(),
+        vec![
+            (
+                vec!["a".into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+            (vec![], ChangeReason::ItemPress, ChangeSource::Virtual),
+            (
+                vec!["a".into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+        ]
+    );
+    assert_eq!(
+        *select_seen.borrow(),
+        vec![
+            (
+                vec!["b".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec!["a".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+        ]
+    );
+    assert_eq!(
+        *check_seen.borrow(),
+        vec![
+            (
+                vec!["a".into(), "a1".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (vec![], ChangeReason::ItemPress, ChangeSource::Keyboard),
+        ]
     );
 }

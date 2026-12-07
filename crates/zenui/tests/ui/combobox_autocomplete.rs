@@ -16,7 +16,7 @@ thread_local! {
     static SELECTS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn record_select(key: Option<String>) {
+fn record_select(key: Option<String>, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
@@ -62,7 +62,7 @@ fn a_combobox_mounts_combobox_value_and_list_semantics() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new()}
                     handle={ComboboxHandle::new()}
                 />
@@ -129,7 +129,7 @@ fn ime_composition_filters_and_opens_only_after_commit() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new().min_length(1)}
                     handle={ComboboxHandle::new()}
                 />
@@ -202,7 +202,7 @@ fn escape_during_composition_cancels_without_closing_the_popup() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new()}
                     handle={ComboboxHandle::new()}
                 />
@@ -255,7 +255,7 @@ fn an_autocomplete_mounts_combobox_semantics_without_selection() {
                     value={ComboboxText::Uncontrolled(String::from("ap"))}
                     items={items()}
                     on_input={ComboboxInputHandler::new(record_input)}
-                    on_select={|_key: String| {}}
+                    on_select={|_key: String, _| {}}
                     options={AutocompleteOptions::new()}
                     handle={AutocompleteHandle::new()}
                 />
@@ -381,4 +381,195 @@ fn the_combobox_and_autocomplete_types_are_reachable_from_the_facade_root() {
     let _: Option<zenui::ui::ComboboxMatches> = None;
     let _: Option<ComboboxSelectHandler> = None;
     let _ = ComboboxText::Uncontrolled(String::new());
+}
+
+fn press_pointer(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(node, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn combobox_and_autocomplete_select_change_details_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type SelectLog = Rc<RefCell<Vec<(Option<String>, ChangeReason, ChangeSource)>>>;
+    let seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    runtime.focus_node(input).expect("focus input");
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    press_pointer(&mut runtime, apple, PointerType::Touch);
+    // 清除按钮触发 Press + Mouse。
+    let clear = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 cancel() 阻止二次选择。
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter commit");
+    cancel_next.set(true);
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let banana = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Banana")
+        .expect("Banana")
+        .id();
+    press_pointer(&mut runtime, banana, PointerType::Mouse);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (None, ChangeReason::Press, ChangeSource::Mouse),
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                Some("banana".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some("Apple"),
+        "canceled selection keeps Apple"
+    );
+
+    // Autocomplete：选中与 cancel() 行为一致。
+    type AutoLog = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let auto_seen: AutoLog = Rc::new(RefCell::new(Vec::new()));
+    let auto_cancel = Rc::new(Cell::new(false));
+    let mut auto_rt = Runtime::with_clock(FakeClock::new());
+    auto_rt
+        .mount({
+            let seen = Rc::clone(&auto_seen);
+            let cancel = Rc::clone(&auto_cancel);
+            move || {
+                view! {
+                    <Autocomplete
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: String, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={AutocompleteOptions::new()}
+                        handle={AutocompleteHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount autocomplete");
+    let input = auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    auto_rt.focus_node(input).expect("focus");
+    auto_rt.keydown_node(input, Key::ArrowDown).expect("open");
+    let apricot = auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apricot")
+        .expect("Apricot")
+        .id();
+    auto_cancel.set(true);
+    press_pointer(&mut auto_rt, apricot, PointerType::Pen);
+    assert_eq!(
+        *auto_seen.borrow(),
+        vec![(
+            String::from("apricot"),
+            ChangeReason::ItemPress,
+            ChangeSource::Pen
+        )]
+    );
+    assert_eq!(
+        auto_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some(""),
+        "canceled autocomplete selection does not overwrite input"
+    );
 }

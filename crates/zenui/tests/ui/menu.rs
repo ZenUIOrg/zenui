@@ -1,12 +1,13 @@
 //! 菜单组件经 facade 公共路径挂载的结构与语义。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::menu::{
-    DropdownMenu, DropdownMenuOptions, Menu, MenuCheckboxItem, MenuEntry, MenuHandle, MenuItem,
-    MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
+    DropdownMenu, DropdownMenuOptions, Menu, MenuCheckboxItem, MenuChecked, MenuEntry, MenuHandle,
+    MenuItem, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
 };
 
 fn entries() -> Vec<MenuEntry> {
@@ -203,4 +204,204 @@ fn key_repeat_never_activates_a_menu_item_twice() {
         ))
         .expect("activate");
     assert_eq!(count.get(), 1, "one gesture activates exactly once");
+}
+
+fn press_pointer(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(node, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn menu_checked_change_details_report_reason_source_and_honour_cancel() {
+    type CheckedLog = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    let seen: CheckedLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Menu
+                        items={entries()}
+                        on_select={move |_selection: MenuSelection| {}}
+                        options={MenuOptions::new()
+                            .label("Actions")
+                            .on_checked(move |keys: Vec<String>, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((keys, details.reason(), details.source()));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            })}
+                    />
+                }
+            }
+        })
+        .expect("mount menu");
+
+    let wrap = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Word wrap")
+        .expect("wrap")
+        .id();
+    press_pointer(&mut runtime, wrap, PointerType::Touch);
+    // 用方向键把活动项从 Word wrap 移到 Left 再移到 Right，然后 Enter 选中 Right。
+    runtime.keydown_node(wrap, Key::ArrowDown).expect("to left");
+    let left = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Left")
+        .expect("left")
+        .id();
+    runtime
+        .keydown_node(left, Key::ArrowDown)
+        .expect("to right");
+    let right = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Right")
+        .expect("right")
+        .id();
+    runtime
+        .keydown_node(right, Key::Enter)
+        .expect("enter right");
+    runtime.change_node(wrap, true).expect("uia check wrap");
+
+    cancel_next.set(true);
+    let left = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Left")
+        .expect("left")
+        .id();
+    press_pointer(&mut runtime, left, PointerType::Mouse);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                vec!["left".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec!["right".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                vec!["wrap".into(), "right".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+            (
+                vec!["wrap".into(), "left".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+    let snap = runtime.presentation().expect("snapshot");
+    assert_eq!(
+        snap.find_label("Right")
+            .expect("Right")
+            .semantics()
+            .state(zenui::presentation::SnapshotState::Selected),
+        Some(true),
+        "canceled radio change keeps Right selected"
+    );
+
+    // 受控模式：cancel() 仅阻止本次提案，父级信号写入可正常生效。
+    let controlled_seen: CheckedLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let checked = signal(vec![String::from("left")]);
+                let write = checked;
+                view! {
+                    <view>
+                        <Menu
+                            items={entries()}
+                            on_select={move |_selection: MenuSelection| {}}
+                            options={MenuOptions::new()
+                                .label("Actions")
+                                .checked(MenuChecked::Controlled(checked))
+                                .on_checked(move |keys: Vec<String>, details: ChangeDetails| {
+                                    seen.borrow_mut()
+                                        .push((keys, details.reason(), details.source()));
+                                    details.cancel();
+                                })}
+                        />
+                        <button aria:label="Force right" on:click={move || write.set(vec![String::from("right")])}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled menu");
+    let right = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Right")
+        .expect("Right")
+        .id();
+    press_pointer(&mut controlled_rt, right, PointerType::Pen);
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(
+            vec!["right".into()],
+            ChangeReason::ItemPress,
+            ChangeSource::Pen
+        )]
+    );
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Left")
+            .expect("Left")
+            .semantics()
+            .state(zenui::presentation::SnapshotState::Selected),
+        Some(true)
+    );
+    controlled_rt
+        .click_label("Force right")
+        .expect("parent sets right");
+    // 受控勾选在下一个组件事件边界收敛：移动一次焦点同步父级新值。
+    let left = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Left")
+        .expect("Left")
+        .id();
+    controlled_rt
+        .keydown_node(left, Key::ArrowDown)
+        .expect("converge controlled checked");
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Right")
+            .expect("Right")
+            .semantics()
+            .state(zenui::presentation::SnapshotState::Selected),
+        Some(true)
+    );
 }

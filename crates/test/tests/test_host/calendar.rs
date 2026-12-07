@@ -27,7 +27,7 @@ fn PickerProbe(open: bool) -> MountResult<MountPlan> {
             <DatePicker
                 label="Release date"
                 date={Some(date(2026, 3, 14))}
-                on_change={|_date: Option<CivilDate>| {}}
+                on_change={|_date: Option<CivilDate>, _| {}}
                 options={DatePickerOptions::new()
                     .today(date(2026, 3, 14))
                     .open(open)}

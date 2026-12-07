@@ -64,7 +64,7 @@ pub(crate) fn DataPage(store: TableStore) -> MountResult<MountPlan> {
                 options={TableOptions::new()
                     .multiple(true)
                     .body_max_height(em(14.0))}
-                on_select={move |_keys: Vec<TableRowKey>| {}}
+                on_select={move |_keys: Vec<TableRowKey>, _| {}}
                 on_row_activate={move |_key: TableRowKey| {}}
             />
             <view class="flex-row gap-6">

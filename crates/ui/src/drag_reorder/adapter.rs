@@ -10,10 +10,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use zenui_behavior::drag::{DragAxis, DragBehavior, DragEvent, DragState, ScrollViewport};
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_runtime::{
-    BlurEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Modifiers, MouseButton,
-    PointerEvent, PointerType, Signal, Typeahead, TypeaheadItem,
+    BlurEvent, ClickEvent, ElementRef, EventSource, FocusEvent, Key, KeyEvent, Modifiers,
+    MouseButton, PointerEvent, PointerType, Signal, Typeahead, TypeaheadItem,
 };
 use zenui_view::Rect;
 
@@ -172,7 +175,11 @@ impl ReorderAdapter {
         let committed = self.state().is_some_and(|state| state.is_committed());
         let key = self.session.as_ref().map(|session| session.key.clone());
         if was_active && committed {
-            self.commit_preview();
+            let source = Some(ChangeSource::of_input(
+                EventSource::Pointer,
+                Some(event.pointer_type()),
+            ));
+            self.commit_preview(source);
         }
         self.clear_drag();
         if let Some(key) = key
@@ -215,7 +222,7 @@ impl ReorderAdapter {
     }
 
     /// 行点击：选择这一项。
-    pub(super) fn click(&mut self, slot: usize) {
+    pub(super) fn click(&mut self, slot: usize, event: &ClickEvent) {
         if self.disabled.current() {
             return;
         }
@@ -223,7 +230,8 @@ impl ReorderAdapter {
         let Some(key) = order.get(slot).cloned() else {
             return;
         };
-        self.select(&key);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.select(&key, source);
     }
 
     /// 行键盘；返回是否消费。
@@ -235,12 +243,13 @@ impl ReorderAdapter {
             // 指针手势进行中不接受键盘重排或选择。
             return false;
         }
+        let source = Some(ChangeSource::Keyboard);
         match key {
             Key::ArrowUp if modifiers.control() => {
-                self.reorder_step(slot, -1);
+                self.reorder_step(slot, -1, source);
             }
             Key::ArrowDown if modifiers.control() => {
-                self.reorder_step(slot, 1);
+                self.reorder_step(slot, 1, source);
             }
             Key::ArrowUp => self.focus_step(slot, FocusDirection::Backward),
             Key::ArrowDown => self.focus_step(slot, FocusDirection::Forward),
@@ -248,7 +257,7 @@ impl ReorderAdapter {
             Key::End => self.focus_edge(FocusDirection::Forward),
             Key::Space | Key::Enter => {
                 if let Some(key) = self.model.order().get(slot).cloned() {
-                    self.select(&key);
+                    self.select(&key, source);
                 }
             }
             Key::Character(character)
@@ -392,8 +401,8 @@ impl ReorderAdapter {
         )
     }
 
-    /// 提交预览顺序；只在顺序实际改变时调用回调。
-    fn commit_preview(&mut self) {
+    /// 提交预览顺序；先运行回调并检查取消，只在顺序实际改变且未取消时发布。
+    fn commit_preview(&mut self, source: Option<ChangeSource>) {
         if self.session.is_none() {
             return;
         }
@@ -403,12 +412,17 @@ impl ReorderAdapter {
         if pending == current {
             return;
         }
-        self.model.publish_order(pending.clone());
-        self.on_reorder.call(pending);
+        let reason = ChangeReason::Drag;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_reorder.call(pending.clone(), details.clone());
+        if details.is_canceled() {
+            return;
+        }
+        self.model.publish_order(pending);
     }
 
     /// 移动键盘活动项；越过禁用项时继续扫描直到可用位置或边界。
-    fn reorder_step(&mut self, slot: usize, direction: i32) -> bool {
+    fn reorder_step(&mut self, slot: usize, direction: i32, source: Option<ChangeSource>) -> bool {
         let order = self.model.order();
         let key = self
             .active
@@ -440,8 +454,13 @@ impl ReorderAdapter {
         if pending == order {
             return false;
         }
-        self.model.publish_order(pending.clone());
-        self.on_reorder.call(pending);
+        let reason = ChangeReason::MoveKey;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_reorder.call(pending.clone(), details.clone());
+        if details.is_canceled() {
+            return false;
+        }
+        self.model.publish_order(pending);
         self.focus_key(&key);
         true
     }
@@ -509,7 +528,7 @@ impl ReorderAdapter {
             .is_some_and(|item| !item.is_disabled())
     }
 
-    fn select(&mut self, key: &str) {
+    fn select(&mut self, key: &str, source: Option<ChangeSource>) {
         let Some(item) = self.model.item(key) else {
             return;
         };
@@ -520,8 +539,13 @@ impl ReorderAdapter {
         if self.model.selected().as_deref() == Some(key) {
             return;
         }
+        let reason = ChangeReason::ItemPress;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_select.call(Some(key.to_owned()), details.clone());
+        if details.is_canceled() {
+            return;
+        }
         self.model.publish_selection(Some(key.to_owned()));
-        self.on_select.call(Some(key.to_owned()));
     }
 
     fn clear_drag(&mut self) {
@@ -666,9 +690,9 @@ pub(super) fn click_handler(
     slot: usize,
     adapter: Rc<RefCell<ReorderAdapter>>,
 ) -> impl FnMut(&mut ClickEvent) + 'static {
-    move |_event: &mut ClickEvent| {
+    move |event: &mut ClickEvent| {
         if let Ok(mut adapter) = adapter.try_borrow_mut() {
-            adapter.click(slot);
+            adapter.click(slot, event);
         }
     }
 }

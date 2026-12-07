@@ -4,6 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Memo, Signal, Typeahead};
 use zenui_style::Length;
 
@@ -159,26 +160,27 @@ impl From<Memo<Option<String>>> for ReorderSelection {
     }
 }
 
-/// 顺序提交回调；接收提交后的完整键序列。
+/// 顺序提交回调；接收提交后的完整键序列与变更细节。
 ///
-/// 指针拖拽在抬起且位置实际改变时调用一次；键盘移动每次提交调用一次。
-/// 受控模式下它只接收提案，外部信号是唯一权威。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。指针拖拽在抬起且位置
+/// 实际改变时调用一次；键盘移动每次提交调用一次。
 #[derive(Clone)]
-pub struct ReorderHandler(Rc<dyn Fn(Vec<String>)>);
+pub struct ReorderHandler(Rc<dyn Fn(Vec<String>, ChangeDetails)>);
 
 impl ReorderHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, order: Vec<String>) {
-        (self.0)(order);
+    pub fn call(&self, order: Vec<String>, details: ChangeDetails) {
+        (self.0)(order, details);
     }
 }
 
-impl<F: Fn(Vec<String>) + 'static> From<F> for ReorderHandler {
+impl<F: Fn(Vec<String>, ChangeDetails) + 'static> From<F> for ReorderHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -190,25 +192,27 @@ impl fmt::Debug for ReorderHandler {
     }
 }
 
-/// 选择变化回调；接收新选择的稳定键。
+/// 选择变化回调；接收新选择的稳定键与变更细节。
 ///
-/// 点击、Space/Enter 在选中项实际变化后调用一次；受控模式只接收提案。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。点击、Space/Enter 在
+/// 选中项实际变化时调用一次。
 #[derive(Clone)]
-pub struct ReorderSelectionHandler(Rc<dyn Fn(Option<String>)>);
+pub struct ReorderSelectionHandler(Rc<dyn Fn(Option<String>, ChangeDetails)>);
 
 impl ReorderSelectionHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Option<String>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Option<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, selected: Option<String>) {
-        (self.0)(selected);
+    pub fn call(&self, selected: Option<String>, details: ChangeDetails) {
+        (self.0)(selected, details);
     }
 }
 
-impl<F: Fn(Option<String>) + 'static> From<F> for ReorderSelectionHandler {
+impl<F: Fn(Option<String>, ChangeDetails) + 'static> From<F> for ReorderSelectionHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

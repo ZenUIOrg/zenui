@@ -180,7 +180,7 @@ pub fn DataGridProbe() -> MountResult<MountPlan> {
                 options={DataGridOptions::new()
                     .sort(DataGridSort::ascending("score"))
                     .body_max_height(px(80.0))}
-                on_select={move |_keys: Vec<TableRowKey>| {}}
+                on_select={move |_keys: Vec<TableRowKey>, _| {}}
                 on_row_activate={move |_key: TableRowKey| {}}
             />
         </view>

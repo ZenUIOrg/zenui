@@ -188,8 +188,8 @@ fn reorder(options: DragReorderOptions) -> (Runtime, OrderLog, SelectionLog) {
                     .order(ReorderOrder::from(Vec::<String>::new()))
                     .selected(ReorderSelection::from(Option::<String>::None))
                     .label(LABEL)
-                    .on_reorder(move |next: Vec<String>| orders.borrow_mut().push(next))
-                    .on_select(move |key: Option<String>| selections.borrow_mut().push(key))
+                    .on_reorder(move |next: Vec<String>, _| orders.borrow_mut().push(next))
+                    .on_select(move |key: Option<String>, _| selections.borrow_mut().push(key))
                     .options(options)
                     .mount()
             })
@@ -353,8 +353,8 @@ fn keyboard_moves_focus_reorders_and_skips_disabled_items() {
                     .order(ReorderOrder::from(Vec::<String>::new()))
                     .selected(ReorderSelection::from(Option::<String>::None))
                     .label(LABEL)
-                    .on_reorder(move |next: Vec<String>| orders.borrow_mut().push(next))
-                    .on_select(|_key: Option<String>| {})
+                    .on_reorder(move |next: Vec<String>, _| orders.borrow_mut().push(next))
+                    .on_select(|_key: Option<String>, _| {})
                     .options(DragReorderOptions::default())
                     .mount()
             })
@@ -441,8 +441,8 @@ fn typeahead_accumulates_letters_cycles_repeats_and_never_selects() {
                     .order(ReorderOrder::from(Vec::<String>::new()))
                     .selected(ReorderSelection::from(Option::<String>::None))
                     .label(LABEL)
-                    .on_reorder(|_next: Vec<String>| {})
-                    .on_select(move |key: Option<String>| selections.borrow_mut().push(key))
+                    .on_reorder(|_next: Vec<String>, _| {})
+                    .on_select(move |key: Option<String>, _| selections.borrow_mut().push(key))
                     .options(DragReorderOptions::default())
                     .mount()
             })
@@ -527,13 +527,13 @@ fn a_controlled_order_accepts_or_ignores_reorder_proposals() {
                     order={order}
                     selected={ReorderSelection::from(Option::<String>::None)}
                     label={LABEL}
-                    on_reorder={move |next: Vec<String>| {
+                    on_reorder={move |next: Vec<String>, _| {
                         orders.borrow_mut().push(next.clone());
                         if converge {
                             order.set(next);
                         }
                     }}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={DragReorderOptions::default()}
                 />
                 <button
@@ -616,8 +616,8 @@ fn controlled_selection_accepts_and_ignores_proposals() {
                     order={ReorderOrder::from(Vec::<String>::new())}
                     selected={selected}
                     label={LABEL}
-                    on_reorder={|_order: Vec<String>| {}}
-                    on_select={move |key: Option<String>| {
+                    on_reorder={|_order: Vec<String>, _| {}}
+                    on_select={move |key: Option<String>, _| {
                         keys.borrow_mut().push(key.clone());
                         if converge {
                             selected.set(key);
@@ -737,5 +737,139 @@ fn a_disabled_list_rejects_drag_keyboard_and_clicks() {
         snapshot(&runtime)
             .elements()
             .all(|element| { element.label() != Some("Alpha") || element.disabled() })
+    );
+}
+
+#[test]
+fn drag_reorder_change_details_report_reason_source_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OrderSeen = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    type SelectSeen = Rc<RefCell<Vec<(Option<String>, ChangeReason, ChangeSource)>>>;
+
+    let orders: OrderSeen = Rc::new(RefCell::new(Vec::new()));
+    let selections: SelectSeen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_order = Rc::new(Cell::new(false));
+    let cancel_select = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let orders = Rc::clone(&orders);
+            let selections = Rc::clone(&selections);
+            let cancel_order = Rc::clone(&cancel_order);
+            let cancel_select = Rc::clone(&cancel_select);
+            move || {
+                view! {
+                    <DragReorder
+                        items={items()}
+                        order={ReorderOrder::Uncontrolled(vec![
+                            String::from("alpha"),
+                            String::from("bravo"),
+                            String::from("charlie"),
+                            String::from("delta"),
+                        ])}
+                        selected={ReorderSelection::Uncontrolled(None)}
+                        label={LABEL}
+                        options={DragReorderOptions::new().handle(false)}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            selections.borrow_mut().push((
+                                key,
+                                details.reason(),
+                                details.source(),
+                            ));
+                            if cancel_select.get() {
+                                details.cancel();
+                            }
+                        }}
+                        on_reorder={move |next: Vec<String>, details: ChangeDetails| {
+                            orders
+                                .borrow_mut()
+                                .push((next, details.reason(), details.source()));
+                            if cancel_order.get() {
+                                details.cancel();
+                            }
+                        }}
+                    />
+                }
+            }
+        })
+        .expect("mount drag reorder");
+
+    // 1. 点击选中 -> ItemPress + Mouse；取消后保持选中。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.click_node(alpha).expect("select alpha");
+    cancel_select.set(true);
+    let bravo = label_id(&runtime, "Bravo");
+    runtime.click_node(bravo).expect("canceled select bravo");
+    assert_eq!(selected_label(&runtime).as_deref(), Some("Alpha"));
+
+    // 2. 键盘 Ctrl+ArrowDown 重排 -> MoveKey + Keyboard；取消后保持原序。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus alpha");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            alpha,
+            Key::ArrowDown,
+            Code::Other(0),
+            Modifiers::new(false, true, false, false),
+            false,
+        ))
+        .expect("move down");
+    assert_eq!(
+        ordered_labels(&runtime),
+        ["Bravo", "Alpha", "Charlie", "Delta"]
+    );
+    cancel_order.set(true);
+    let alpha = label_id(&runtime, "Alpha");
+    let root = parent_id(&runtime, alpha);
+    press_row(&mut runtime, alpha, root, ROOT, 42.0, 0);
+    move_to(&mut runtime, 106.0, 100);
+    release(&mut runtime, 106.0, 200);
+    assert_eq!(
+        ordered_labels(&runtime),
+        ["Bravo", "Alpha", "Charlie", "Delta"],
+        "canceled drag drop must keep existing order"
+    );
+
+    assert_eq!(
+        *selections.borrow(),
+        vec![
+            (
+                Some(String::from("alpha")),
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+            (
+                Some(String::from("bravo")),
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+        ]
+    );
+    assert_eq!(
+        *orders.borrow(),
+        vec![
+            (
+                vec![
+                    "bravo".into(),
+                    "alpha".into(),
+                    "charlie".into(),
+                    "delta".into()
+                ],
+                ChangeReason::MoveKey,
+                ChangeSource::Keyboard
+            ),
+            (
+                vec![
+                    "bravo".into(),
+                    "charlie".into(),
+                    "delta".into(),
+                    "alpha".into()
+                ],
+                ChangeReason::Drag,
+                ChangeSource::Mouse
+            ),
+        ]
     );
 }

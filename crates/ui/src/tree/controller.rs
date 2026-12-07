@@ -27,7 +27,10 @@ use std::sync::Arc;
 use zenui_behavior::disclosure::{
     DisclosureBehavior, DisclosureConfig, DisclosureEvent, DisclosureItem, DisclosureOwnership,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingDirection, RovingEvent, RovingItem,
 };
@@ -819,9 +822,15 @@ impl TreeInner {
 
     /// 一次展开/收起手势或辅助技术写入。
     ///
-    /// 受控模式只把命令序列换算成提案并回调一次；父级在同一手势内回写时
-    /// 行为与可见性立即收敛，忽略提案时两者都保持父级值。
-    fn set_expanded(&self, node: usize, expanded: bool) {
+    /// 先预计算提案并调用 `on_expand`：`details.cancel()` 阻止非受控提交或
+    /// 撤回受控提案。
+    fn set_expanded(
+        &self,
+        node: usize,
+        expanded: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         let Some(disclosure_index) = self.disclosure_of.get(node).copied().flatten() else {
             return;
         };
@@ -830,67 +839,57 @@ impl TreeInner {
         }
         let before = self.expanded_set.get();
         self.sync_controlled_expansion();
-        let commands = {
+        let mut proposal_set = (*before).clone();
+        if expanded {
+            proposal_set.insert(self.slots[node].key.clone());
+        } else {
+            proposal_set.remove(&self.slots[node].key);
+        }
+        let proposal = self.expanded_ordered(&proposal_set);
+        let previous = self.expanded_ordered(&before);
+        if proposal == previous {
+            return;
+        }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_expand.call(&proposal, details.clone());
+        if details.is_canceled() {
+            if self.expansion.is_controlled() {
+                self.sync_controlled_expansion();
+                self.after_expansion_change(node, source);
+            }
+            return;
+        }
+        if self.expansion.is_controlled() {
+            self.sync_controlled_expansion();
+        } else {
             let event = if expanded {
                 DisclosureEvent::Expand(disclosure_index)
             } else {
                 DisclosureEvent::Collapse(disclosure_index)
             };
-            self.host
-                .borrow_mut()
-                .dispatch(&self.disclosure, event)
-                .into_commands()
-        };
-        if self.expansion.is_controlled() {
-            let mut proposal = (*before).clone();
-            for command in commands {
-                match command {
-                    Command::Open { target, .. } => {
-                        if let Some(slot) = self.slots.get(target) {
-                            proposal.insert(slot.key.clone());
-                        }
-                    }
-                    Command::Close { target, .. } => {
-                        if let Some(slot) = self.slots.get(target) {
-                            proposal.remove(&slot.key);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let proposal = self.expanded_ordered(&proposal);
-            let previous = self.expanded_ordered(&before);
-            if proposal != previous {
-                self.on_expand.call(&proposal);
-            }
-            self.sync_controlled_expansion();
-        } else {
+            let _ = self.host.borrow_mut().dispatch(&self.disclosure, event);
             self.project_disclosure();
-            let committed = self.expanded_ordered(&self.expanded_set.get());
-            let previous = self.expanded_ordered(&before);
-            if committed != previous {
-                self.on_expand.call(&committed);
-            }
         }
-        self.after_expansion_change(node);
+        self.after_expansion_change(node, source);
     }
 
     /// 展开集合提交或收敛之后：收敛可见行、剪掉被隐藏的选中键，并把被
     /// 隐藏的 active/焦点移到折叠节点。
-    fn after_expansion_change(&self, anchor: usize) {
+    fn after_expansion_change(&self, anchor: usize, source: Option<ChangeSource>) {
         // 隐藏判定必须用手势前的 active：`refresh_visible` 会按新项列表
         // 重定位 active，之后再看只能看到重定位结果，永远“仍然可见”。
         let active_before = self.active_node();
         let visible = self.refresh_visible();
-        self.prune_hidden_selection(&visible, anchor);
+        self.prune_hidden_selection(&visible, anchor, source);
         let anchor_enabled = !self.slots[anchor].disabled;
         let active_hidden = active_before.is_some_and(|node| !visible.set.contains(&node));
         // 单选树保持“选择跟随焦点”：焦点从被收起的子树移回折叠节点时，
         // 选择也跟着落过去。多选树只剪掉隐藏键，不替用户改变其余选择。
         if !self.multiple && anchor_enabled && active_hidden {
             let next = vec![self.slots[anchor].key.clone()];
-            let update = self.model.borrow_mut().set_selected(next);
-            self.publish_selection(&update);
+            let mut next_model = self.model.borrow().clone();
+            let update = next_model.set_selected(next);
+            self.commit_selection(next_model, &update, ChangeReason::ListNavigation, source);
         }
         let focused_hidden = self
             .focused
@@ -928,7 +927,12 @@ impl TreeInner {
     /// 多选树保留其余可见选中键；全部被隐藏且折叠节点可用时，选择落到
     /// 折叠节点上（单选时代价与旧行为相同）。没有可用落点时选择清空，
     /// 不把不可见的键留在已提交值里。
-    fn prune_hidden_selection(&self, visible: &VisibleRows, anchor: usize) {
+    fn prune_hidden_selection(
+        &self,
+        visible: &VisibleRows,
+        anchor: usize,
+        source: Option<ChangeSource>,
+    ) {
         let selected = self.model.borrow().selected().to_vec();
         let live: Vec<String> = selected
             .iter()
@@ -946,8 +950,9 @@ impl TreeInner {
         if next.is_empty() && !self.slots[anchor].disabled && !self.slots[anchor].is_status() {
             next.push(self.slots[anchor].key.clone());
         }
-        let update = self.model.borrow_mut().set_selected(next);
-        self.publish_selection(&update);
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.set_selected(next);
+        self.commit_selection(next_model, &update, ChangeReason::ListNavigation, source);
     }
 
     /// 手势前把受控选择值同步给模型；非受控模式没有外部权威。
@@ -958,27 +963,48 @@ impl TreeInner {
         let _ = self.model.borrow_mut().set_selected(value);
     }
 
-    /// 发布一次选择过渡：对齐 roving、按所有权回调并投影。
-    fn publish_selection(&self, update: &SelectionUpdate<String>) {
-        self.sync_roving_focus(&self.current_visible());
-        if !update.selection_changed() {
-            return;
-        }
-        let proposal = update.selection().to_vec();
-        if self.selection.is_controlled() {
-            self.on_select.call(proposal);
-            self.sync_controlled_selection();
+    /// 预提交一次选择过渡：先运行回调并检查取消，再提交模型与投影。
+    fn commit_selection(
+        &self,
+        next_model: SelectionModel<String>,
+        update: &SelectionUpdate<String>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if update.selection_changed() {
+            let proposal = update.selection().to_vec();
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            self.on_select.call(proposal.clone(), details.clone());
+            if details.is_canceled() {
+                if self.selection.is_controlled() {
+                    self.sync_controlled_selection();
+                }
+                return false;
+            }
+            *self.model.borrow_mut() = next_model;
+            if self.selection.is_controlled() {
+                self.sync_controlled_selection();
+            } else {
+                self.selected_projection.set(proposal);
+            }
         } else {
-            self.selected_projection.set(proposal.clone());
-            self.on_select.call(proposal);
+            *self.model.borrow_mut() = next_model;
         }
+        self.sync_roving_focus(&self.current_visible());
+        true
     }
 
-    fn apply_selection(&self, event: SelectionEvent<String>) {
+    fn apply_selection(
+        &self,
+        event: SelectionEvent<String>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
         self.refresh_visible();
         self.sync_controlled_selection();
-        let update = self.model.borrow_mut().apply(event);
-        self.publish_selection(&update);
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(event);
+        self.commit_selection(next_model, &update, reason, source)
     }
 
     fn focus_node(&self, node: usize) {
@@ -1001,37 +1027,55 @@ impl TreeInner {
         }
     }
 
-    fn move_active(&self, motion: SelectionMove) {
-        self.apply_selection(SelectionEvent::MoveActive {
-            motion,
-            modifiers: Modifiers::default(),
-        });
-        if let Some(node) = self.active_node() {
+    fn move_active(&self, motion: SelectionMove, source: Option<ChangeSource>) {
+        if self.apply_selection(
+            SelectionEvent::MoveActive {
+                motion,
+                modifiers: Modifiers::default(),
+            },
+            ChangeReason::ListNavigation,
+            source,
+        ) && let Some(node) = self.active_node()
+        {
             self.focus_node(node);
         }
     }
 
     /// 焦点移到父节点：多选只移动 active，单选让选择跟随。
-    fn focus_parent(&self, node: usize) {
-        if self.multiple {
-            self.apply_selection(SelectionEvent::SetActive(self.slots[node].key.clone()));
+    fn focus_parent(&self, node: usize, source: Option<ChangeSource>) {
+        let committed = if self.multiple {
+            self.apply_selection(
+                SelectionEvent::SetActive(self.slots[node].key.clone()),
+                ChangeReason::ListNavigation,
+                source,
+            )
         } else {
-            self.apply_selection(SelectionEvent::Replace(self.slots[node].key.clone()));
+            self.apply_selection(
+                SelectionEvent::Replace(self.slots[node].key.clone()),
+                ChangeReason::ListNavigation,
+                source,
+            )
+        };
+        if committed {
+            self.focus_node(node);
         }
-        self.focus_node(node);
     }
 
-    fn activate(&self, index: usize, modifiers: Modifiers) {
+    fn activate(&self, index: usize, modifiers: Modifiers, source: Option<ChangeSource>) {
         if self.slots[index].disabled || self.slots[index].is_status() {
             return;
         }
-        self.apply_selection(SelectionEvent::Keyboard {
-            key: self.slots[index].key.clone(),
-            modifiers,
-        });
+        self.apply_selection(
+            SelectionEvent::Keyboard {
+                key: self.slots[index].key.clone(),
+                modifiers,
+            },
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
-    fn typeahead(&self, text: String) {
+    fn typeahead(&self, text: String, source: Option<ChangeSource>) {
         let now = self.host.borrow().now();
         let commands = {
             let report = self
@@ -1049,17 +1093,27 @@ impl TreeInner {
         if self.slots.get(target).is_none_or(NodeSlot::is_status) {
             return;
         }
-        if self.multiple {
+        let committed = if self.multiple {
             // 多选树里类型查找只移动 active；选择由 Space/Enter 或指针
             // 修饰键决定，避免打字意外清空已有选择。
-            self.apply_selection(SelectionEvent::SetActive(self.slots[target].key.clone()));
+            self.apply_selection(
+                SelectionEvent::SetActive(self.slots[target].key.clone()),
+                ChangeReason::ListNavigation,
+                source,
+            )
         } else {
-            self.apply_selection(SelectionEvent::Replace(self.slots[target].key.clone()));
+            self.apply_selection(
+                SelectionEvent::Replace(self.slots[target].key.clone()),
+                ChangeReason::ListNavigation,
+                source,
+            )
+        };
+        if committed {
+            self.focus_node(target);
         }
-        self.focus_node(target);
     }
 
-    fn expand_from_key(&self, index: usize) {
+    fn expand_from_key(&self, index: usize, source: Option<ChangeSource>) {
         if self.slots[index].disabled {
             return;
         }
@@ -1068,21 +1122,21 @@ impl TreeInner {
             return;
         }
         if self.is_expanded(index) {
-            self.move_active(SelectionMove::Next);
+            self.move_active(SelectionMove::Next, source);
         } else {
-            self.set_expanded(index, true);
+            self.set_expanded(index, true, ChangeReason::ListNavigation, source);
         }
     }
 
-    fn collapse_from_key(&self, index: usize) {
+    fn collapse_from_key(&self, index: usize, source: Option<ChangeSource>) {
         if self.slots[index].disabled {
             return;
         }
         let has_children = self.slots[index].has_children();
         if has_children && self.is_expanded(index) {
-            self.set_expanded(index, false);
+            self.set_expanded(index, false, ChangeReason::ListNavigation, source);
         } else if let Some(parent) = self.slots[index].parent {
-            self.focus_parent(parent);
+            self.focus_parent(parent, source);
         }
     }
 
@@ -1091,54 +1145,55 @@ impl TreeInner {
     /// 可打印字符参与可见行的 typeahead。
     pub(crate) fn handle_key(&self, event: &mut KeyEvent, index: usize) {
         let modifiers = event.modifiers();
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::ArrowDown => {
                 event.consume();
-                self.move_active(SelectionMove::Next);
+                self.move_active(SelectionMove::Next, source);
             }
             Key::ArrowUp => {
                 event.consume();
-                self.move_active(SelectionMove::Previous);
+                self.move_active(SelectionMove::Previous, source);
             }
             Key::Home => {
                 event.consume();
-                self.move_active(SelectionMove::First);
+                self.move_active(SelectionMove::First, source);
             }
             Key::End => {
                 event.consume();
-                self.move_active(SelectionMove::Last);
+                self.move_active(SelectionMove::Last, source);
             }
             // 逻辑行尾方向展开、行首方向收起；物理左右键随方向环境交换。
             Key::ArrowRight => {
                 event.consume();
                 if self.direction == RovingDirection::Rtl {
-                    self.collapse_from_key(index);
+                    self.collapse_from_key(index, source);
                 } else {
-                    self.expand_from_key(index);
+                    self.expand_from_key(index, source);
                 }
             }
             Key::ArrowLeft => {
                 event.consume();
                 if self.direction == RovingDirection::Rtl {
-                    self.expand_from_key(index);
+                    self.expand_from_key(index, source);
                 } else {
-                    self.collapse_from_key(index);
+                    self.collapse_from_key(index, source);
                 }
             }
             Key::Space => {
                 event.consume();
                 if !event.repeat() {
                     if self.slots[index].checkable {
-                        self.toggle_check(index);
+                        self.toggle_check(index, source);
                     } else {
-                        self.activate(index, modifiers);
+                        self.activate(index, modifiers, source);
                     }
                 }
             }
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate(index, modifiers);
+                    self.activate(index, modifiers, source);
                 }
             }
             Key::Character(character) => {
@@ -1148,12 +1203,16 @@ impl TreeInner {
                 if modifiers.control() {
                     if self.multiple && character.eq_ignore_ascii_case(&'a') {
                         event.consume();
-                        self.apply_selection(SelectionEvent::SelectAll);
+                        self.apply_selection(
+                            SelectionEvent::SelectAll,
+                            ChangeReason::ItemPress,
+                            source,
+                        );
                     }
                     return;
                 }
                 event.consume();
-                self.typeahead(character.to_string());
+                self.typeahead(character.to_string(), source);
             }
             _ => {}
         }
@@ -1171,11 +1230,17 @@ impl TreeInner {
         let key = slot.key.clone();
         let modifiers = event.modifiers();
         let click_count = event.click_count();
-        self.apply_selection(SelectionEvent::Pointer { key, modifiers });
-        self.focus_node(index);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        if self.apply_selection(
+            SelectionEvent::Pointer { key, modifiers },
+            ChangeReason::ItemPress,
+            source,
+        ) {
+            self.focus_node(index);
+        }
         if click_count >= 2 && self.slots[index].has_children() {
             let expanded = self.is_expanded(index);
-            self.set_expanded(index, !expanded);
+            self.set_expanded(index, !expanded, ChangeReason::ItemPress, source);
         }
     }
 
@@ -1185,18 +1250,20 @@ impl TreeInner {
         if self.slots.get(index).is_none_or(|slot| slot.disabled) {
             return;
         }
-        self.toggle_check(index);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.toggle_check(index, source);
         self.focus_node(index);
     }
 
     /// 辅助技术写入：`Expanded` 显式设置展开值，`Selected` 选择/取消，
     /// `Toggle` 切换可勾选节点的勾选。
     pub(crate) fn handle_change(&self, event: &mut ChangeEvent, index: usize) {
+        let source = Some(ChangeSource::of_input(event.source(), None));
         match event.subject() {
             ChangeSubject::Expanded => {
                 event.consume();
                 let expanded = event.proposed();
-                self.set_expanded(index, expanded);
+                self.set_expanded(index, expanded, ChangeReason::ItemPress, source);
             }
             ChangeSubject::Selected => {
                 event.consume();
@@ -1209,26 +1276,46 @@ impl TreeInner {
                 }
                 let key = self.slots[index].key.clone();
                 if event.proposed() {
-                    if self.multiple {
+                    let committed = if self.multiple {
                         if !self.model.borrow().is_selected(&key) {
-                            self.apply_selection(SelectionEvent::Toggle(key));
+                            self.apply_selection(
+                                SelectionEvent::Toggle(key),
+                                ChangeReason::ItemPress,
+                                source,
+                            )
+                        } else {
+                            true
                         }
                     } else {
-                        self.apply_selection(SelectionEvent::Replace(key));
+                        self.apply_selection(
+                            SelectionEvent::Replace(key),
+                            ChangeReason::ItemPress,
+                            source,
+                        )
+                    };
+                    if committed {
+                        self.reveal_node(index);
                     }
-                    self.reveal_node(index);
                 } else if self.model.borrow().is_selected(&key) {
                     if self.multiple {
-                        self.apply_selection(SelectionEvent::Toggle(key));
+                        self.apply_selection(
+                            SelectionEvent::Toggle(key),
+                            ChangeReason::ItemPress,
+                            source,
+                        );
                     } else {
-                        self.apply_selection(SelectionEvent::Clear);
+                        self.apply_selection(
+                            SelectionEvent::Clear,
+                            ChangeReason::ItemPress,
+                            source,
+                        );
                     }
                 }
             }
             ChangeSubject::Toggle => {
                 event.consume();
                 if self.slots.get(index).is_some_and(|slot| slot.checkable) {
-                    self.set_check(index, event.proposed());
+                    self.set_check(index, event.proposed(), source);
                 }
             }
         }
@@ -1265,7 +1352,7 @@ impl TreeInner {
     /// 选中/部分选中都变成取消，未选中变成选中；选中时子树全部选中，
     /// 取消时子树全部取消。输出重新按可勾选子树派生，因此祖先在部分
     /// 选中时自动移出已勾选值。
-    fn toggle_check(&self, index: usize) {
+    fn toggle_check(&self, index: usize, source: Option<ChangeSource>) {
         if self
             .slots
             .get(index)
@@ -1275,11 +1362,11 @@ impl TreeInner {
         }
         let state = self.checked_state.get();
         let desired = !state.checked.contains(&self.slots[index].key);
-        self.set_check(index, desired);
+        self.set_check(index, desired, source);
     }
 
     /// 显式设置勾选值（复选框点击、Space 与辅助技术 Toggle）。
-    fn set_check(&self, index: usize, checked: bool) {
+    fn set_check(&self, index: usize, checked: bool, source: Option<ChangeSource>) {
         if self
             .slots
             .get(index)
@@ -1321,11 +1408,14 @@ impl TreeInner {
         if proposal == before.checked_order {
             return;
         }
-        if self.checked.is_controlled() {
-            self.on_check.call(proposal);
-        } else {
-            self.checked_projection.set(proposal.clone());
-            self.on_check.call(proposal);
+        let reason = ChangeReason::ItemPress;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_check.call(proposal.clone(), details.clone());
+        if details.is_canceled() {
+            return;
+        }
+        if !self.checked.is_controlled() {
+            self.checked_projection.set(proposal);
         }
     }
 }

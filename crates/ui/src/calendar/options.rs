@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::locale::calendar::YearMonth;
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_behavior::roving::RovingDirection;
@@ -77,24 +78,25 @@ impl From<Signal<YearMonth>> for CalendarMonth {
 
 /// 选中日期变化回调。
 ///
-/// 非受控模式在选择提交后调用；受控模式在用户手势提出新值时调用，参数是
-/// 提案。回调必须可重复调用，且可以在回调内同步写入父级 signal。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。回调必须可重复调用，
+/// 且可以在回调内同步写入父级 signal。
 #[derive(Clone)]
-pub struct CalendarHandler(Rc<dyn Fn(Option<CivilDate>)>);
+pub struct CalendarHandler(Rc<dyn Fn(Option<CivilDate>, ChangeDetails)>);
 
 impl CalendarHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Option<CivilDate>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Option<CivilDate>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub fn call(&self, date: Option<CivilDate>) {
-        (self.0)(date);
+    pub fn call(&self, date: Option<CivilDate>, details: ChangeDetails) {
+        (self.0)(date, details);
     }
 }
 
-impl<F: Fn(Option<CivilDate>) + 'static> From<F> for CalendarHandler {
+impl<F: Fn(Option<CivilDate>, ChangeDetails) + 'static> From<F> for CalendarHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -106,23 +108,26 @@ impl fmt::Debug for CalendarHandler {
     }
 }
 
-/// 可见月份变化回调；受控月份模式下接收翻月提案。
+/// 可见月份变化回调。
+///
+/// 在非受控翻月提交与受控翻月提案生效之前调用；调用 [`ChangeDetails::cancel`]
+/// 在非受控模式下阻止翻月，在受控模式下撤回本次提案。
 #[derive(Clone)]
-pub struct CalendarMonthHandler(Rc<dyn Fn(YearMonth)>);
+pub struct CalendarMonthHandler(Rc<dyn Fn(YearMonth, ChangeDetails)>);
 
 impl CalendarMonthHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(YearMonth) + 'static) -> Self {
+    pub fn new(handler: impl Fn(YearMonth, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次月份回调。
-    pub fn call(&self, month: YearMonth) {
-        (self.0)(month);
+    pub fn call(&self, month: YearMonth, details: ChangeDetails) {
+        (self.0)(month, details);
     }
 }
 
-impl<F: Fn(YearMonth) + 'static> From<F> for CalendarMonthHandler {
+impl<F: Fn(YearMonth, ChangeDetails) + 'static> From<F> for CalendarMonthHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

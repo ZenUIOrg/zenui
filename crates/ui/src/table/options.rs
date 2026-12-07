@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Read, Signal, Typeahead};
 use zenui_style::Length;
 
@@ -116,25 +117,28 @@ impl From<Signal<Vec<TableRowKey>>> for TableSelection {
     }
 }
 
-/// 选择变化回调：每次被接受的用户手势收到变化之后的选择值。
+type TableSelectionCallback = dyn FnMut(Vec<TableRowKey>, ChangeDetails);
+
+/// 选择变化回调：每次被接受的用户手势收到变化之后的选择值与变更细节。
 ///
-/// 非受控模式在组件提交后调用；受控模式在用户请求变化时调用，组件不写入
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。受控模式下组件不写入
 /// 父级 signal，由父级决定是否同步。纯 active 移动不调用回调。
 #[derive(Clone)]
-pub struct TableSelectionChange(Rc<RefCell<dyn FnMut(Vec<TableRowKey>)>>);
+pub struct TableSelectionChange(Rc<RefCell<TableSelectionCallback>>);
 
 impl TableSelectionChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Vec<TableRowKey>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Vec<TableRowKey>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, keys: Vec<TableRowKey>) {
-        (self.0.borrow_mut())(keys);
+    pub(crate) fn call(&self, keys: Vec<TableRowKey>, details: ChangeDetails) {
+        (self.0.borrow_mut())(keys, details);
     }
 }
 
-impl<F: FnMut(Vec<TableRowKey>) + 'static> From<F> for TableSelectionChange {
+impl<F: FnMut(Vec<TableRowKey>, ChangeDetails) + 'static> From<F> for TableSelectionChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

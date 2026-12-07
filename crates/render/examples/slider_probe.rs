@@ -22,8 +22,8 @@ fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64| {}}
-                on_change_end={|_value: f64| {}}
+                on_change={|_value: f64, _| {}}
+                on_change_end={|_value: f64, _| {}}
                 options={SliderOptions::default().ticks(5)}
             />
             <Slider
@@ -32,8 +32,8 @@ fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={10.0}
-                on_change={|_value: f64| {}}
-                on_change_end={|_value: f64| {}}
+                on_change={|_value: f64, _| {}}
+                on_change_end={|_value: f64, _| {}}
                 options={SliderOptions::default()
                     .orientation(SliderOrientation::Vertical)
                     .track_length(120.0)
@@ -45,8 +45,8 @@ fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={5.0}
-                on_change={|_lower: f64, _upper: f64| {}}
-                on_change_end={|_lower: f64, _upper: f64| {}}
+                on_change={|_lower: f64, _upper: f64, _| {}}
+                on_change_end={|_lower: f64, _upper: f64, _| {}}
                 options={SliderOptions::default().format(|value| format!("{value}%"))}
             />
             <Slider
@@ -55,8 +55,8 @@ fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64| {}}
-                on_change_end={|_value: f64| {}}
+                on_change={|_value: f64, _| {}}
+                on_change_end={|_value: f64, _| {}}
                 options={SliderOptions::default().direction(Direction::Rtl)}
             />
         </view>

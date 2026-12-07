@@ -21,6 +21,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_macro::component;
 #[allow(
@@ -166,25 +167,28 @@ impl From<Signal<Vec<String>>> for SegmentedSelection {
     }
 }
 
-/// 选择变化回调：每次被接受的激活收到变化之后的选择值。
+type SegmentedCallback = dyn FnMut(Vec<String>, ChangeDetails);
+
+/// 选择变化回调：每次被接受的激活收到变化之后的选择值与变更细节。
 ///
-/// 非受控模式在组件提交后调用；受控模式在用户请求变化时调用，组件不写
-/// 父级 signal。纯焦点移动不调用回调；单选重新激活已选分段也不会回调。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。纯焦点移动不调用回调；
+/// 单选重新激活已选分段也不会回调。
 #[derive(Clone)]
-pub struct SegmentedChange(Rc<RefCell<dyn FnMut(Vec<String>)>>);
+pub struct SegmentedChange(Rc<RefCell<SegmentedCallback>>);
 
 impl SegmentedChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, keys: Vec<String>) {
-        (self.0.borrow_mut())(keys);
+    pub(crate) fn call(&self, keys: Vec<String>, details: ChangeDetails) {
+        (self.0.borrow_mut())(keys, details);
     }
 }
 
-impl<F: FnMut(Vec<String>) + 'static> From<F> for SegmentedChange {
+impl<F: FnMut(Vec<String>, ChangeDetails) + 'static> From<F> for SegmentedChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

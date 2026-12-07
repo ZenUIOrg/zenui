@@ -91,7 +91,7 @@ fn mount_grid(
                             selected={selection}
                             label="Rankings"
                             options={options}
-                            on_select={move |keys: Vec<TableRowKey>| log.borrow_mut().push(keys)}
+                            on_select={move |keys: Vec<TableRowKey>, _| log.borrow_mut().push(keys)}
                             on_row_activate={move |key: TableRowKey| activated.borrow_mut().push(key)}
                         />
                     }
@@ -283,7 +283,7 @@ fn f2_starts_editing_and_the_editor_takes_focus() {
     let mut harness = mount_grid(
         store.clone(),
         TableSelection::none(),
-        DataGridOptions::new().edit(DataGridEditMode::proposal(|_edit: DataGridCellEdit| {})),
+        DataGridOptions::new().edit(DataGridEditMode::proposal(|_edit: DataGridCellEdit, _| {})),
     );
     let cell = harness.element_id("Alpha");
     harness.runtime.focus_node(cell).expect("focus the cell");
@@ -442,13 +442,13 @@ fn ControlledSortProbe(
             label="Rankings"
             options={DataGridOptions::new()
                 .sort(sort)
-                .on_sort_change(move |keys: Vec<DataGridSortKey>| {
+                .on_sort_change(move |keys: Vec<DataGridSortKey>, _| {
                     handler_log.borrow_mut().push(keys.clone());
                     if accept {
                         sort.set(keys);
                     }
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -571,13 +571,13 @@ fn ControlledOrderProbe(
             label="Rankings"
             options={DataGridOptions::new()
                 .order(order)
-                .on_order_change(move |next: Vec<String>| {
+                .on_order_change(move |next: Vec<String>, _| {
                     handler_log.borrow_mut().push(next.clone());
                     if accept {
                         order.set(next);
                     }
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -708,10 +708,10 @@ fn ControlledWidthProbe(
             options={DataGridOptions::new()
                 .direction(direction)
                 .widths(widths)
-                .on_width_change(move |column: &str, width: zenui::style::Length| {
+                .on_width_change(move |column: &str, width: zenui::style::Length, _| {
                     log.borrow_mut().push((column.to_owned(), width));
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -796,11 +796,150 @@ fn invalid_column_definitions_are_rejected() {
                     selected={TableSelection::none()}
                     label="Rankings"
                     options={DataGridOptions::new()}
-                    on_select={move |_keys: Vec<TableRowKey>| {}}
+                    on_select={move |_keys: Vec<TableRowKey>, _| {}}
                     on_row_activate={move |_key: TableRowKey| {}}
                 />
             }
         });
         assert!(mounted.is_err(), "invalid columns fail at mount");
     }
+}
+
+#[test]
+fn data_grid_callbacks_deliver_change_details_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type SortSeen = Rc<RefCell<Vec<(Vec<DataGridSortKey>, ChangeReason, ChangeSource)>>>;
+    type WidthSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    type OrderSeen = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    type EditSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+
+    let sort_seen: SortSeen = Rc::new(RefCell::new(Vec::new()));
+    let width_seen: WidthSeen = Rc::new(RefCell::new(Vec::new()));
+    let order_seen: OrderSeen = Rc::new(RefCell::new(Vec::new()));
+    let edit_seen: EditSeen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_sort = Rc::new(Cell::new(true));
+    let cancel_order = Rc::new(Cell::new(true));
+    let cancel_edit = Rc::new(Cell::new(true));
+
+    let store = sorted_store();
+    let options = DataGridOptions::new()
+        .on_sort_change({
+            let sort_seen = Rc::clone(&sort_seen);
+            let cancel_sort = Rc::clone(&cancel_sort);
+            move |keys: Vec<DataGridSortKey>, details: ChangeDetails| {
+                sort_seen
+                    .borrow_mut()
+                    .push((keys, details.reason(), details.source()));
+                if cancel_sort.get() {
+                    details.cancel();
+                }
+            }
+        })
+        .on_width_change({
+            let width_seen = Rc::clone(&width_seen);
+            move |col: &str, _width: zenui::style::Length, details: ChangeDetails| {
+                width_seen
+                    .borrow_mut()
+                    .push((col.to_owned(), details.reason(), details.source()));
+            }
+        })
+        .on_order_change({
+            let order_seen = Rc::clone(&order_seen);
+            let cancel_order = Rc::clone(&cancel_order);
+            move |order: Vec<String>, details: ChangeDetails| {
+                order_seen
+                    .borrow_mut()
+                    .push((order, details.reason(), details.source()));
+                if cancel_order.get() {
+                    details.cancel();
+                }
+            }
+        })
+        .edit(DataGridEditMode::store({
+            let edit_seen = Rc::clone(&edit_seen);
+            let cancel_edit = Rc::clone(&cancel_edit);
+            move |edit: DataGridCellEdit, details: ChangeDetails| {
+                edit_seen.borrow_mut().push((
+                    edit.value().to_owned(),
+                    details.reason(),
+                    details.source(),
+                ));
+                if cancel_edit.get() {
+                    details.cancel();
+                }
+            }
+        }));
+    let mut harness = mount_grid(store.clone(), TableSelection::none(), options);
+    let before_rows = row_labels(&harness);
+
+    // 1. 排序取消：UIA/点击列头触发 ItemPress + Virtual（click_node 走无障碍调用），cancel() 保持原行序。
+    let header = harness.element_id("Name");
+    harness.runtime.click_node(header).expect("click sort");
+    assert_eq!(
+        row_labels(&harness),
+        before_rows,
+        "canceled sort keeps order"
+    );
+    assert_eq!(
+        sort_seen.borrow().len(),
+        1,
+        "sort callback ran before commit"
+    );
+    assert_eq!(sort_seen.borrow()[0].1, ChangeReason::ItemPress);
+    assert_eq!(sort_seen.borrow()[0].2, ChangeSource::Virtual);
+
+    // 2. 键盘调整列宽：StepKey + Keyboard。
+    ctrl_arrow(&mut harness.runtime, "Team", Key::ArrowRight);
+    assert_eq!(
+        *width_seen.borrow(),
+        vec![(
+            String::from("team"),
+            ChangeReason::StepKey,
+            ChangeSource::Keyboard
+        )]
+    );
+
+    // 3. 键盘列重排取消：MoveKey + Keyboard，cancel() 保持原列序。
+    let team_before = column_index(&harness.runtime, "Team");
+    alt_arrow(&mut harness.runtime, "Team", Key::ArrowRight);
+    assert_eq!(
+        column_index(&harness.runtime, "Team"),
+        team_before,
+        "canceled reorder keeps column index"
+    );
+    assert_eq!(order_seen.borrow().len(), 1);
+    assert_eq!(order_seen.borrow()[0].1, ChangeReason::MoveKey);
+    assert_eq!(order_seen.borrow()[0].2, ChangeSource::Keyboard);
+
+    // 4. 单元格编辑取消：Enter 提交触发 InputCommit + Keyboard，cancel() 不写回 Store。
+    let cell = harness.element_id("y");
+    harness.runtime.focus_node(cell).expect("focus cell");
+    harness
+        .runtime
+        .keydown_node(cell, Key::Function(2))
+        .expect("start edit");
+    let editor = harness.element_id("Edit Team");
+    harness.runtime.select_all_node(editor).expect("select all");
+    harness
+        .runtime
+        .insert_text_node(editor, "Edited")
+        .expect("type edit");
+    harness
+        .runtime
+        .keydown_node(editor, Key::Enter)
+        .expect("commit edit");
+    assert_eq!(
+        *edit_seen.borrow(),
+        vec![(
+            String::from("Edited"),
+            ChangeReason::InputCommit,
+            ChangeSource::Keyboard
+        )]
+    );
+    assert!(
+        harness.snapshot().find_label("Edited").is_none(),
+        "canceled store edit must not overwrite the cell"
+    );
 }

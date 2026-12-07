@@ -106,8 +106,8 @@ fn multi_selection_follows_ctrl_toggle_shift_range_and_select_all() {
                         selected={TreeSelection::default()}
                         label="Files"
                         options={multi_options()}
-                        on_expand={|_: &[String]| {}}
-                        on_select={move |keys: Vec<String>| {
+                        on_expand={|_: &[String], _| {}}
+                        on_select={move |keys: Vec<String>, _| {
                             select_log.borrow_mut().push(keys)
                         }}
                     />
@@ -192,11 +192,11 @@ fn checkable_rows_expose_tri_state_and_toggle_the_subtree() {
                         label="Checks"
                         options={options()
                             .checked(vec!["b"])
-                            .on_check(move |keys: Vec<String>| {
+                            .on_check(move |keys: Vec<String>, _| {
                                 check_log.borrow_mut().push(keys)
                             })}
-                        on_expand={|_: &[String]| {}}
-                        on_select={|_: Vec<String>| {}}
+                        on_expand={|_: &[String], _| {}}
+                        on_select={|_: Vec<String>, _| {}}
                     />
                 }
             }
@@ -286,11 +286,11 @@ fn space_toggles_checks_and_enter_selects_checkable_rows() {
                         expanded={TreeExpansion::default()}
                         selected={TreeSelection::default()}
                         label="Checks"
-                        options={options().on_check(move |keys: Vec<String>| {
+                        options={options().on_check(move |keys: Vec<String>, _| {
                             check_log.borrow_mut().push(keys)
                         })}
-                        on_expand={|_: &[String]| {}}
-                        on_select={move |keys: Vec<String>| {
+                        on_expand={|_: &[String], _| {}}
+                        on_select={move |keys: Vec<String>, _| {
                             select_log.borrow_mut().push(keys)
                         }}
                     />
@@ -334,8 +334,8 @@ fn lazy_children_render_loading_error_and_ready_rows() {
                         .loading_text("Fetching…")
                         .row_height(px(24.0))
                         .max_height(px(240.0))}
-                    on_expand={|_: &[String]| {}}
-                    on_select={|_: Vec<String>| {}}
+                    on_expand={|_: &[String], _| {}}
+                    on_select={|_: Vec<String>, _| {}}
                 />
             }
         })
@@ -385,8 +385,8 @@ fn collapsing_a_multi_selection_prunes_hidden_keys() {
                         selected={TreeSelection::default()}
                         label="Files"
                         options={multi_options()}
-                        on_expand={|_: &[String]| {}}
-                        on_select={move |keys: Vec<String>| {
+                        on_expand={|_: &[String], _| {}}
+                        on_select={move |keys: Vec<String>, _| {
                             select_log.borrow_mut().push(keys)
                         }}
                     />
