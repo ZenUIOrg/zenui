@@ -115,6 +115,18 @@ let report = host.dispatch(
 assert_eq!(report.commands(), &[Command::Focus("tab-a")]);
 ```
 
+## 集合纯函数与跨原语 `RovingScope`
+
+对照 UI SDK 的 [`collection.ts`](https://github.com/vercel-labs/ui/blob/ae79760a20968c829485f14c938ff1e5659af02f/packages/core/src/foundation/focus/collection.ts) 与 [`roving-scope.ts`](https://github.com/vercel-labs/ui/blob/ae79760a20968c829485f14c938ff1e5659af02f/packages/core/src/foundation/focus/roving-scope.ts)，`zenui::ui::behavior::roving` 同时提供两块共享复用层：
+
+- `roving::collection`：无状态纯函数，服务列表、切换按钮组、工具栏与二维网格/日历：
+  - `step_for` / `radio_step`：按键与轴向（含 RTL）到 `CollectionStep` 的映射；
+  - `roving_stop`：组内唯一 tab stop 的解析（`remembered` -> 首个启用 `preferred` -> 首个启用 -> 首个可聚焦）；
+  - `field_keeps_key`：工具栏等复合容器内嵌文本字段何时保留光标键；
+  - `move_index` / `move_grid`：一维与二维网格的边界截断/循环下标计算；
+  - `in_order` / `scroll_to_show`：按文档序归整选中值与带前后留白的单轴最小滚动目标。
+- `roving::scope::RovingScope`：按实例持有的跨原语焦点作用域（例如 `ToggleGroup` / `Toolbar` 协调独立渲染的 `ToggleButton`、`Button`），支持 `register`（返回 `RovingMemberGuard`）、`update_member`、`claim`、`focus`、`handle_key`、`set_disabled` 与选择性订阅 `follow(key, listener)`（仅在组级状态改变或 tab stop 移入/移出该键时唤醒，不唤醒无关成员）。
+
 ## 测试与验证
 
 | 层 | 位置 | 覆盖 |
@@ -124,6 +136,7 @@ assert_eq!(report.commands(), &[Command::Focus("tab-a")]);
 | 集成 | `crates/behavior/tests/roving/typeahead.rs` | 累积、超时边界、自定义/零超时、重复字符循环、大小写、CJK 与注入时钟 |
 | 集成 | `crates/behavior/tests/roving/focus.rs` | 焦点命令目标、外部焦点、失焦清空累积、成员变化后的 stop |
 | 集成 | `crates/behavior/tests/roving/composition.rs` | 字符 keydown、非可打印键、IME 提交文本与控制字符 |
+| 集成 | `crates/behavior/tests/roving/collection_scope.rs` | `collection` 纯函数（一维/二维移动、`roving_stop`、`field_keeps_key`、`in_order`、`scroll_to_show`）与跨原语 `RovingScope` 选择性订阅 |
 | 单元 | `crates/runtime/src/roving.rs` | 首选成员更新与越界归一化 |
 | 公共路径 | `crates/zenui/tests/ui/main.rs` | 行为经 facade `zenui::ui::behavior::roving` 可达 |
 

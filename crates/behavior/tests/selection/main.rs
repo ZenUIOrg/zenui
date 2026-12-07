@@ -9,6 +9,7 @@
 mod controlled;
 mod gestures;
 mod invariants;
+mod list_engine;
 mod reconcile;
 mod support;
 mod transitions;
