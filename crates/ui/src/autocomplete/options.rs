@@ -4,7 +4,10 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
-use zenui_behavior::kernel::{ChangeDetails, ChangeReason};
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeOptions, ChangeReason, Controller, ControllerDiagnostic,
+    ControllerSubscription,
+};
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::Read;
 use zenui_style::Length;
@@ -228,28 +231,63 @@ impl Default for AutocompleteOptions {
 }
 
 /// 自动完成句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AutocompleteHandle {
     pub(crate) slot: crate::combobox::controller::HandleSlot,
+}
+
+impl Default for AutocompleteHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AutocompleteHandle {
     /// 创建未绑定句柄；组件挂载时绑定。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            slot: Controller::new("AutocompleteHandle"),
+        }
+    }
+
+    /// 当前是否绑定到存活的组件实例。
+    pub fn is_attached(&self) -> bool {
+        self.slot.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.slot.take_diagnostics()
+    }
+
+    /// 订阅句柄的绑定与状态通知；监听器随句柄跨重挂载存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.slot.subscribe(listener)
     }
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        crate::combobox::controller::with_inner(&self.slot, |inner| {
-            let _ = inner.request_open(true, ChangeReason::Imperative, None);
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.slot.write("open", |inner| {
+            let _ = inner.request_open(true, reason, Some(source));
         });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        crate::combobox::controller::with_inner(&self.slot, |inner| {
-            let _ = inner.request_open(false, ChangeReason::Imperative, None);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.slot.write("close", |inner| {
+            let _ = inner.request_open(false, reason, Some(source));
         });
     }
 

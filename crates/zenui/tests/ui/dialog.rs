@@ -415,3 +415,205 @@ fn alert_dialog_confirm_and_cancel_report_close_press_on_public_callbacks() {
         ]
     );
 }
+
+#[test]
+fn unified_controller_handles_report_detached_diagnostics_and_forward_change_options() {
+    use zenui::ui::behavior::kernel::{
+        ChangeOptions, ControllerDiagnostic, ControllerDiagnosticKind,
+    };
+    use zenui::ui::{ListEntry, ListOption, Select, SelectHandle, SelectOptions};
+
+    let handle = SelectHandle::new();
+    assert!(!handle.is_attached());
+    // 只读查询在未挂载时静默，不产生诊断。
+    assert!(!handle.is_open());
+    assert!(handle.take_diagnostics().is_empty());
+
+    // 未挂载写入无副作用并记录 BeforeAttach。
+    handle.open();
+    assert_eq!(
+        handle.take_diagnostics(),
+        vec![ControllerDiagnostic {
+            controller: "SelectHandle",
+            method: "open",
+            kind: ControllerDiagnosticKind::BeforeAttach,
+        }]
+    );
+
+    let select_seen = Rc::new(RefCell::new(
+        Vec::<(bool, ChangeReason, ChangeSource)>::new(),
+    ));
+    let dialog_seen = Rc::new(RefCell::new(
+        Vec::<(bool, ChangeReason, ChangeSource)>::new(),
+    ));
+    let dialog_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let mut runtime = Runtime::new();
+    runtime
+        .mount({
+            let handle = handle.clone();
+            let select_seen = Rc::clone(&select_seen);
+            let dialog_seen = Rc::clone(&dialog_seen);
+            let dialog_slot = Rc::clone(&dialog_slot);
+            move || {
+                let show_select = signal(true);
+                let dialog_controller =
+                    DialogController::new(DialogOptions::default().on_open_change({
+                        let dialog_seen = Rc::clone(&dialog_seen);
+                        move |open: bool, details: ChangeDetails| {
+                            dialog_seen.borrow_mut().push((
+                                open,
+                                details.reason(),
+                                details.source(),
+                            ));
+                        }
+                    }))?;
+                *dialog_slot.borrow_mut() = Some(dialog_controller.clone());
+                let open_shortcut_handle = handle.clone();
+                let close_agent_handle = handle.clone();
+                let open_shortcut_dialog = dialog_controller.clone();
+                let close_agent_dialog = dialog_controller.clone();
+                let select_on_open = zenui::ui::SelectOpenChange::new({
+                    let select_seen = Rc::clone(&select_seen);
+                    move |open: bool, details: ChangeDetails| {
+                        select_seen
+                            .borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }
+                });
+                let select_branch = {
+                    let handle = handle.clone();
+                    let select_on_open = select_on_open.clone();
+                    move || {
+                        let handle = handle.clone();
+                        let select_on_open = select_on_open.clone();
+                        zenui::view::ChildrenFactory::from(move || {
+                            let handle = handle.clone();
+                            let on_open = select_on_open.clone();
+                            view! {
+                                <Select
+                                    items={vec![ListEntry::option(ListOption::new("a", "Alpha"))]}
+                                    selected={Vec::<String>::new()}
+                                    label="Fruit"
+                                    on_change={|_: Vec<String>, _: ChangeDetails| {}}
+                                    options={SelectOptions::new().on_open_change(on_open)}
+                                    handle={handle}
+                                />
+                            }
+                        })
+                    }
+                };
+                view! {
+                    <view>
+                        <Show when={show_select}>{select_branch()}</Show>
+                        <Dialog title="Panel" description="" controller={dialog_controller}>
+                            <text>"Body"</text>
+                            <button
+                                aria:label="Close Dialog Agent"
+                                on:click={move || {
+                                    close_agent_dialog.close_with_options(
+                                        ChangeOptions::new().with_source(ChangeSource::Agent),
+                                    );
+                                }}
+                            >"Close Dialog"</button>
+                        </Dialog>
+                        <button
+                            aria:label="Open Select Shortcut"
+                            on:click={move || {
+                                open_shortcut_handle.open_with_options(
+                                    ChangeOptions::new()
+                                        .with_reason(ChangeReason::Shortcut)
+                                        .with_source(ChangeSource::Keyboard),
+                                );
+                            }}
+                        >"Open Select"</button>
+                        <button
+                            aria:label="Close Select Agent"
+                            on:click={move || {
+                                close_agent_handle.close_with_options(
+                                    ChangeOptions::new().with_source(ChangeSource::Agent),
+                                );
+                            }}
+                        >"Close Select"</button>
+                        <button
+                            aria:label="Unmount Select"
+                            on:click={move || show_select.set(false)}
+                        >"Unmount Select"</button>
+                        <button
+                            aria:label="Open Dialog Shortcut"
+                            on:click={move || {
+                                open_shortcut_dialog.open_with_options(
+                                    ChangeOptions::new()
+                                        .with_reason(ChangeReason::Shortcut)
+                                        .with_source(ChangeSource::Keyboard),
+                                );
+                            }}
+                        >"Open Dialog"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount");
+
+    assert!(handle.is_attached());
+    runtime
+        .click_label("Open Select Shortcut")
+        .expect("open select via shortcut options");
+    runtime
+        .click_label("Close Select Agent")
+        .expect("close select via agent options");
+    assert_eq!(
+        *select_seen.borrow(),
+        vec![
+            (true, ChangeReason::Shortcut, ChangeSource::Keyboard),
+            (false, ChangeReason::Imperative, ChangeSource::Agent),
+        ]
+    );
+
+    runtime
+        .click_label("Open Dialog Shortcut")
+        .expect("open dialog via shortcut options");
+    runtime
+        .click_label("Close Dialog Agent")
+        .expect("close dialog via agent options");
+    assert_eq!(
+        *dialog_seen.borrow(),
+        vec![
+            (true, ChangeReason::Shortcut, ChangeSource::Keyboard),
+            (false, ChangeReason::Imperative, ChangeSource::Agent),
+        ]
+    );
+
+    // 卸载 Select 子树后句柄自动解绑：写入无副作用并记录 AfterDetach，读取静默。
+    runtime
+        .click_label("Unmount Select")
+        .expect("unmount select");
+    assert!(!handle.is_attached());
+    assert!(!handle.is_open());
+    assert!(handle.take_diagnostics().is_empty());
+    handle.close();
+    assert_eq!(
+        handle.take_diagnostics(),
+        vec![ControllerDiagnostic {
+            controller: "SelectHandle",
+            method: "close",
+            kind: ControllerDiagnosticKind::AfterDetach,
+        }]
+    );
+
+    // 直接释放 runtime 不再执行 cleanup：弱引用失效后 DialogController 报告 StaleTarget。
+    let dialog_ctrl = dialog_slot.borrow().clone().expect("dialog controller");
+    assert!(dialog_ctrl.is_attached());
+    drop(runtime);
+    assert!(!dialog_ctrl.is_attached());
+    assert!(!dialog_ctrl.is_open());
+    assert!(dialog_ctrl.take_diagnostics().is_empty());
+    dialog_ctrl.open();
+    assert_eq!(
+        dialog_ctrl.take_diagnostics(),
+        vec![ControllerDiagnostic {
+            controller: "DialogController",
+            method: "open",
+            kind: ControllerDiagnosticKind::StaleTarget,
+        }]
+    );
+}

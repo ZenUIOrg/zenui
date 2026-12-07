@@ -9,7 +9,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source};
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command, Controller,
+    ControllerDiagnostic, ControllerSubscription, resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -32,8 +35,10 @@ pub(crate) enum SheetTarget {
 ///
 /// `Clone` 共享同一份状态与弹层栈；事件处理器与组件持有同一个控制器。
 /// `DrawerController` 是它的别名，`SheetOptions::drawer()` 提供非模态默认值。
+/// 绑定生命周期由行为内核 [`Controller`] 管理：owner 卸载时自动解绑，
+/// 卸载后的写入调用无副作用并记录诊断，只读查询不告警。
 pub struct SheetController {
-    core: Rc<RefCell<SheetCore>>,
+    controller: Controller<RefCell<SheetCore>>,
 }
 
 struct SheetCore {
@@ -62,7 +67,7 @@ impl SheetController {
     ///
     /// 当前没有挂载上下文或创建本地 signal 被拒绝时返回挂载错误。
     pub fn new(options: SheetOptions) -> MountResult<Self> {
-        let cx = mount_cx()?;
+        let mut cx = mount_cx()?;
         let (open_signal, source_read) = match &options.open {
             SheetOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
@@ -152,50 +157,99 @@ impl SheetController {
             })?;
             core.borrow_mut().observation = Some(observation);
         }
-        Ok(Self { core })
+        let controller = Controller::new("SheetController");
+        let token = controller.attach(&core);
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self { controller })
+    }
+
+    /// 当前是否绑定到存活的组件/挂载 owner。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅控制器的绑定与状态通知；监听器随句柄存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 当前打开状态；受控模式读取外部来源。
     pub fn is_open(&self) -> bool {
-        self.core.try_borrow().is_ok_and(|core| core.is_open())
+        self.controller
+            .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))
+            .unwrap_or(false)
     }
 
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
-        self.request_open_with(ChangeReason::Imperative, None);
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |_| {
+            self.request_open_with(reason, Some(source));
+        });
     }
 
     /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
-        self.close_with(ChangeReason::Imperative, None);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |_| {
+            self.close_with(reason, Some(source));
+        });
     }
 
     /// Close 部件按下时关闭；受控模式只产生提案。
     pub fn close_pressed(&self) {
-        self.close_with(ChangeReason::ClosePress, None);
+        self.controller.write("close_pressed", |_| {
+            self.close_with(ChangeReason::ClosePress, None);
+        });
     }
 
     fn request_open_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        let Some(id) = self.core.try_borrow().ok().map(|core| core.id) else {
+        let Some((id, sync_before)) = self
+            .controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .map(|core| (core.id, core.open_signal.is_some()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let sync_before = self
-            .core
-            .try_borrow()
-            .ok()
-            .is_some_and(|core| core.open_signal.is_some());
         self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, sync_before);
     }
 
     fn close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        let Some(id) = self.core.try_borrow().ok().map(|core| core.id) else {
+        let Some((id, sync_before)) = self
+            .controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .map(|core| (core.id, core.open_signal.is_some()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let sync_before = self
-            .core
-            .try_borrow()
-            .ok()
-            .is_some_and(|core| core.open_signal.is_some());
         self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, sync_before);
     }
 
@@ -205,23 +259,27 @@ impl SheetController {
     /// 新令牌，旧卸载随后到达时不会清掉新实例的引用。
     pub(crate) fn attach(&self, trigger: Option<ElementRef>, panel: ElementRef) -> u64 {
         let mut token = 0;
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.attachment = core.attachment.wrapping_add(1).max(1);
-            token = core.attachment;
-            core.trigger = trigger;
-            core.panel = Some(panel);
-        }
+        self.controller.read(|core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.attachment = core.attachment.wrapping_add(1).max(1);
+                token = core.attachment;
+                core.trigger = trigger;
+                core.panel = Some(panel);
+            }
+        });
         token
     }
 
     /// 解除一次挂载；令牌过期时是无操作。
     pub(crate) fn detach(&self, token: u64) {
-        if let Ok(mut core) = self.core.try_borrow_mut()
-            && core.attachment == token
-        {
-            core.trigger = None;
-            core.panel = None;
-        }
+        self.controller.read(|core| {
+            if let Ok(mut core) = core.try_borrow_mut()
+                && core.attachment == token
+            {
+                core.trigger = None;
+                core.panel = None;
+            }
+        });
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
@@ -236,15 +294,16 @@ impl SheetController {
 
     /// 背板或 dismiss 层按下并携带指针来源；外点关闭关闭时是静默无操作。
     pub(crate) fn outside_press_with_source(&self, source: Option<ChangeSource>) {
-        let allowed = self
-            .core
-            .try_borrow()
-            .ok()
-            .is_some_and(|core| core.options.dismisses_on_outside_press());
-        if !allowed {
-            return;
-        }
-        self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
+        self.controller.write("outside_press", |core| {
+            let allowed = core
+                .try_borrow()
+                .ok()
+                .is_some_and(|core| core.options.dismisses_on_outside_press());
+            if !allowed {
+                return;
+            }
+            self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
+        });
     }
 
     /// Escape；只有逻辑打开时消费。返回是否消费这次按键。
@@ -254,8 +313,12 @@ impl SheetController {
 
     /// Escape 并携带键盘来源；只有逻辑打开时消费。返回是否消费这次按键。
     pub(crate) fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
+        let Some(core_rc) = self.controller.target() else {
+            self.controller.write("escape", |_| {});
+            return false;
+        };
         let (is_open, pre_closes, on_close) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
             let mut pre_closes = Vec::new();
@@ -280,7 +343,9 @@ impl SheetController {
 
     /// 窗口隐藏；宿主在窗口失去可见性时调用。
     pub fn window_hidden(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowHidden);
+        self.controller.write("window_hidden", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowHidden);
+        });
     }
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
@@ -301,12 +366,17 @@ impl SheetController {
 
     /// 窗口关闭；宿主在窗口关闭时调用，关闭打开项。
     pub fn window_closed(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowClosed);
+        self.controller.write("window_closed", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowClosed);
+        });
     }
 
     fn dispatch_plain(&self, make_event: impl FnOnce(&SheetCore) -> PopupEvent) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (on_close, closes) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
@@ -325,8 +395,11 @@ impl SheetController {
     /// 在提交或记录提案之前调用 `on_open_change`；`details.cancel()` 阻止提交
     /// 或撤回本次提案，同时不持有核心借用。
     fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>, sync_before: bool) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (preview, controlled, on_open_change, on_close, pre_closes) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut pre_closes = Vec::new();
@@ -354,14 +427,15 @@ impl SheetController {
         let Some((target_open, reason)) = preview else {
             return;
         };
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = on_open_change {
             handler.call(target_open, details.clone());
         }
         if details.is_canceled() {
             if controlled {
                 let (on_close, closes) = {
-                    let Ok(mut core) = self.core.try_borrow_mut() else {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
                     let mut closes = Vec::new();
@@ -378,7 +452,7 @@ impl SheetController {
             return;
         }
         let (on_close, closes) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
@@ -398,8 +472,11 @@ impl SheetController {
 
     /// 生命周期强制关闭：先提交关闭，再通知 `on_open_change` 与 `on_close`。
     fn dispatch_lifecycle(&self, event: PopupEvent) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (on_open_change, on_close, closes) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
@@ -423,39 +500,51 @@ impl SheetController {
 
     /// 组件与适配器共享的选项。
     pub fn options(&self) -> SheetOptions {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.clone())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.clone())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     /// 面板是否模态；决定 B07 作用域与 dismiss 默认值。
     pub fn is_modal(&self) -> bool {
-        self.core
-            .try_borrow()
-            .is_ok_and(|core| core.options.is_modal())
+        self.controller
+            .read(|core| core.try_borrow().is_ok_and(|core| core.options.is_modal()))
+            .unwrap_or(false)
     }
 
     /// 面板贴边方向。
     pub fn side(&self) -> SheetSide {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.side_value())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.side_value())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     /// 面板沿交叉轴的尺寸。
     pub fn size(&self) -> Length {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.size_value())
-            .unwrap_or_else(|_| Length::em(24.0))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.size_value())
+                    .unwrap_or_else(|_| Length::em(24.0))
+            })
+            .unwrap_or_else(|| Length::em(24.0))
     }
 
     pub(crate) fn open_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .map(|core| Read::from(core.view_open))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| Read::from(core.view_open))
+                    .unwrap_or(Read::Static(false))
+            })
             .unwrap_or(Read::Static(false))
     }
 
@@ -463,17 +552,19 @@ impl SheetController {
     where
         R: Default,
     {
-        match self.core.try_borrow_mut() {
-            Ok(mut core) => f(&mut core),
-            Err(_) => R::default(),
-        }
+        self.controller
+            .read(|core| match core.try_borrow_mut() {
+                Ok(mut core) => f(&mut core),
+                Err(_) => R::default(),
+            })
+            .unwrap_or_default()
     }
 }
 
 impl Clone for SheetController {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            controller: self.controller.clone(),
         }
     }
 }

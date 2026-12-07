@@ -6,9 +6,12 @@
 //! 并在事件边界收敛受控打开值与受控选择值。
 
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
-use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source};
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command, Controller,
+    ControllerDiagnostic, ControllerSubscription, resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -54,55 +57,101 @@ pub(crate) struct SelectInner {
 /// select 句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
 ///
 /// 和菜单句柄一样，只有拥有已提交场景与焦点位置的适配器知道按下或焦点
-/// 落在弹层之外；句柄在挂载时绑定实例，卸载后所有方法静默无操作。
-#[derive(Clone, Default)]
+/// 落在弹层之外；句柄由行为内核 [`Controller`] 驱动，在挂载时绑定实例、
+/// 卸载时按代际令牌解绑，未挂载/已卸载时的写入无副作用并记录诊断，只读
+/// 查询不告警。
+#[derive(Clone)]
 pub struct SelectHandle {
-    inner: Rc<RefCell<Option<Weak<SelectInner>>>>,
+    controller: Controller<SelectInner>,
+}
+
+impl Default for SelectHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SelectHandle {
     /// 创建未绑定句柄；组件挂载时绑定。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            controller: Controller::new("SelectHandle"),
+        }
     }
 
-    fn wire(&self, inner: &Rc<SelectInner>) {
-        *self.inner.borrow_mut() = Some(Rc::downgrade(inner));
+    fn wire(&self, inner: &Rc<SelectInner>) -> Result<(), MountError> {
+        let token = self.controller.attach(inner);
+        let controller = self.controller.clone();
+        let mut cx = mount_cx()?;
+        cx.on_cleanup(move || {
+            controller.detach(token);
+        })?;
+        Ok(())
     }
 
-    fn with<R>(&self, run: impl FnOnce(&SelectInner) -> R) -> Option<R> {
-        let inner = self.inner.borrow().as_ref().and_then(Weak::upgrade)?;
-        Some(run(&inner))
+    /// 当前是否绑定到存活的组件实例。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅句柄的绑定与状态通知；监听器随句柄跨重挂载存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true, ChangeReason::Imperative, None));
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |inner| {
+            inner.request_open(true, reason, Some(source));
+        });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false, ChangeReason::Imperative, None));
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |inner| {
+            inner.request_open(false, reason, Some(source));
+        });
     }
 
     /// 弹层是否已提交为打开。
     pub fn is_open(&self) -> bool {
-        self.with(SelectInner::is_open).unwrap_or(false)
+        self.controller.read(SelectInner::is_open).unwrap_or(false)
     }
 
     /// 指针按下落在 trigger 与弹层之外。
     pub fn outside_press(&self) {
-        self.with(|inner| inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None));
+        self.controller.write("outside_press", |inner| {
+            inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
+        });
     }
 
     /// 焦点移动到 trigger 与弹层之外。
     pub fn focus_left(&self) {
-        self.with(|inner| inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None));
+        self.controller.write("focus_left", |inner| {
+            inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
+        });
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
     pub fn anchor_visibility(&self, visible: bool) {
-        self.with(|inner| {
+        self.controller.write("anchor_visibility", |inner| {
             let id = inner.id;
             inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
         });
@@ -110,17 +159,21 @@ impl SelectHandle {
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
-        self.with(|inner| inner.dispatch_lifecycle(PopupEvent::WindowHidden));
+        self.controller.write("window_hidden", |inner| {
+            inner.dispatch_lifecycle(PopupEvent::WindowHidden);
+        });
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
-        self.with(|inner| inner.dispatch_lifecycle(PopupEvent::WindowClosed));
+        self.controller.write("window_closed", |inner| {
+            inner.dispatch_lifecycle(PopupEvent::WindowClosed);
+        });
     }
 
     /// 已绑定锚点关系失效；由 runtime 事实交付。
     pub fn anchor_lost(&self) {
-        self.with(|inner| {
+        self.controller.write("anchor_lost", |inner| {
             let id = inner.id;
             inner.dispatch_lifecycle(PopupEvent::AnchorLost { id });
         });
@@ -128,7 +181,8 @@ impl SelectHandle {
 
     /// 已提交的选择键，按选择顺序。
     pub fn selected_keys(&self) -> Vec<String> {
-        self.with(|inner| inner.list.selected_keys())
+        self.controller
+            .read(|inner| inner.list.selected_keys())
             .unwrap_or_default()
     }
 }
@@ -198,7 +252,7 @@ pub(crate) fn mount(
         access_key: options.access_key,
         max_height: options.max_height,
     });
-    handle.wire(&inner);
+    handle.wire(&inner)?;
     SelectInner::install_hooks(&inner);
     if initial_open {
         inner.dispatch_set_open(true);
@@ -358,7 +412,8 @@ impl SelectInner {
             }
             return;
         };
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
         if details.is_canceled() {
             if controlled {

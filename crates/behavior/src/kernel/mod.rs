@@ -18,6 +18,7 @@ pub mod change;
 mod clock;
 mod command;
 mod context;
+pub mod controller;
 mod host;
 
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
@@ -29,6 +30,10 @@ pub use change::{
 pub use clock::{Clock, FakeClock, HostClock};
 pub use command::{Command, CommandError, CommandKind, CommandTarget};
 pub use context::BehaviorCx;
+pub use controller::{
+    ChangeOptions, Controller, ControllerDiagnostic, ControllerDiagnosticKind,
+    ControllerSubscription, ControllerToken,
+};
 pub use host::{
     BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerDispatchReport, TimerReport,
     TimerTicket,

@@ -12,9 +12,12 @@
 //! 屏障不在本层模拟。
 
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
-use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source};
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command, Controller,
+    ControllerDiagnostic, ControllerSubscription, resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -63,10 +66,10 @@ impl OpenCause {
 /// 一个 popover 实例的共享控制器。
 ///
 /// `Clone` 共享同一份状态与弹层栈；事件处理器与组件持有同一个控制器。
-/// 所有方法都可以在事件处理器中调用；在处理器之外调用时，写信号仍由
-/// runtime 的阶段检查决定（与普通 `Signal` 写入相同）。
+/// 绑定生命周期由行为内核 [`Controller`] 管理：owner 卸载时自动解绑，
+/// 卸载后的写入调用无副作用并记录诊断，只读查询不告警。
 pub struct PopoverController {
-    core: Rc<RefCell<PopoverCore>>,
+    controller: Controller<RefCell<PopoverCore>>,
 }
 
 struct PopoverCore {
@@ -90,7 +93,7 @@ struct PopoverCore {
     hover_open: bool,
     trigger_hover: bool,
     panel_hover: bool,
-    children: Vec<Weak<RefCell<PopoverCore>>>,
+    children: Vec<PopoverController>,
 }
 
 impl PopoverController {
@@ -113,14 +116,16 @@ impl PopoverController {
     /// 与 [`PopoverController::new`] 相同。
     pub fn child_of(parent: &Self, options: PopoverOptions) -> MountResult<Self> {
         let child = Self::create(options)?;
-        if let Ok(mut parent) = parent.core.try_borrow_mut() {
-            parent.children.push(Rc::downgrade(&child.core));
-        }
+        parent.controller.read(|parent_core| {
+            if let Ok(mut parent_core) = parent_core.try_borrow_mut() {
+                parent_core.children.push(child.clone());
+            }
+        });
         Ok(child)
     }
 
     fn create(options: PopoverOptions) -> MountResult<Self> {
-        let cx = mount_cx()?;
+        let mut cx = mount_cx()?;
         let (open_signal, source_read) = match &options.open {
             PopoverOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
@@ -186,6 +191,8 @@ impl PopoverController {
         core.commit_initial_open();
         core.sync_from_source();
         let core = Rc::new(RefCell::new(core));
+        let controller = Controller::new("PopoverController");
+        let token = controller.attach(&core);
         if controlled {
             let weak = Rc::downgrade(&core);
             let read = core.borrow().source_read.clone();
@@ -193,9 +200,8 @@ impl PopoverController {
                 let Some(core_rc) = weak.upgrade() else {
                     return;
                 };
-                let controller = Self { core: core_rc };
                 let children = {
-                    let Ok(mut core) = controller.core.try_borrow_mut() else {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
                     let id = core.id;
@@ -215,17 +221,66 @@ impl PopoverController {
             })?;
             core.borrow_mut().observation = Some(observation);
         }
-        Ok(Self { core })
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self { controller })
+    }
+
+    /// 当前是否绑定到存活的组件/挂载 owner。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅控制器的绑定与状态通知；监听器随句柄存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 当前打开状态；受控模式读取外部来源。
     pub fn is_open(&self) -> bool {
-        self.core.try_borrow().is_ok_and(|core| core.is_open())
+        self.controller
+            .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))
+            .unwrap_or(false)
     }
 
     /// 程序化打开；受控模式只产生提案。
     pub fn open(&self) {
-        self.request_open_with(OpenCause::Programmatic, None);
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |core_rc| {
+            let event = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                core.sync_from_source();
+                let id = core.id;
+                if core.open_signal.is_some() && core.stack.is_open(id) {
+                    return;
+                }
+                PopupEvent::RequestOpen { id, reason }
+            };
+            let cause = (source == ChangeSource::Agent).then_some(ChangeSource::Agent);
+            self.dispatch_change(
+                event,
+                Some(source),
+                cause,
+                Some(OpenCause::Programmatic),
+                false,
+            );
+        });
     }
 
     /// trigger 被按下（click、tap 或键盘）时打开；受控模式只产生提案。
@@ -237,12 +292,22 @@ impl PopoverController {
     }
 
     pub(crate) fn open_pressed_with_source(&self, source: Option<ChangeSource>) {
-        self.request_open_with(OpenCause::User, source);
+        self.controller.write("open_pressed", |_| {
+            self.request_open_with(OpenCause::User, source);
+        });
     }
 
     /// 程序化关闭；受控模式只产生提案，非模态时焦点回到触发器。
     pub fn close(&self) {
-        self.close_with_source(ChangeReason::Imperative, None);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |_| {
+            self.request_close_with(reason, Some(source));
+        });
     }
 
     /// 以指定原因关闭；受控模式只产生提案。
@@ -251,7 +316,9 @@ impl PopoverController {
     }
 
     pub(crate) fn close_with_source(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        self.request_close_with(reason, source);
+        self.controller.write("close", |_| {
+            self.request_close_with(reason, source);
+        });
     }
 
     /// Close 部件按下时关闭；受控模式只产生提案。
@@ -260,20 +327,23 @@ impl PopoverController {
     }
 
     pub(crate) fn close_pressed_with_source(&self, source: Option<ChangeSource>) {
-        self.request_close_with(ChangeReason::ClosePress, source);
+        self.controller.write("close_pressed", |_| {
+            self.request_close_with(ChangeReason::ClosePress, source);
+        });
     }
 
     /// 程序化切换；只有声明 click 或 focus 触发器时生效。
     pub fn toggle(&self) {
-        let should_close = self
-            .core
-            .try_borrow()
-            .is_ok_and(|core| core.stack.is_open(core.id) || core.is_open());
-        if should_close {
-            self.request_close_with(ChangeReason::Imperative, None);
-        } else {
-            self.request_open_with(OpenCause::Programmatic, None);
-        }
+        self.controller.write("toggle", |core_rc| {
+            let should_close = core_rc
+                .try_borrow()
+                .is_ok_and(|core| core.stack.is_open(core.id) || core.is_open());
+            if should_close {
+                self.request_close_with(ChangeReason::Imperative, None);
+            } else {
+                self.request_open_with(OpenCause::Programmatic, None);
+            }
+        });
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
@@ -289,39 +359,45 @@ impl PopoverController {
     /// 挂载组件不自动发送该事件；需要焦点离开关闭的宿主在能解析焦点新
     /// 目标时调用。
     pub fn focus_changed(&self, inside: bool) {
-        let event = {
-            let Ok(core) = self.core.try_borrow() else {
-                return;
+        self.controller.write("focus_changed", |core_rc| {
+            let event = {
+                let Ok(core) = core_rc.try_borrow() else {
+                    return;
+                };
+                let to = inside.then_some(core.id);
+                PopupEvent::FocusChanged { to }
             };
-            let to = inside.then_some(core.id);
-            PopupEvent::FocusChanged { to }
-        };
-        self.dispatch_change(event, None, None, None, true);
+            self.dispatch_change(event, None, None, None, true);
+        });
     }
 
     /// 把已提交场景的锚点可见性送入模型。
     pub fn anchor_visible(&self, visible: bool) {
-        let event = {
-            let Ok(core) = self.core.try_borrow() else {
-                return;
+        self.controller.write("anchor_visible", |core_rc| {
+            let event = {
+                let Ok(core) = core_rc.try_borrow() else {
+                    return;
+                };
+                PopupEvent::AnchorVisibility {
+                    id: core.id,
+                    visible,
+                }
             };
-            PopupEvent::AnchorVisibility {
-                id: core.id,
-                visible,
-            }
-        };
-        self.dispatch_lifecycle(event, None, true);
+            self.dispatch_lifecycle(event, None, true);
+        });
     }
 
     /// 已绑定锚点关系失效；关系不再发布时由 runtime 事实交付。
     pub fn anchor_lost(&self) {
-        let event = {
-            let Ok(core) = self.core.try_borrow() else {
-                return;
+        self.controller.write("anchor_lost", |core_rc| {
+            let event = {
+                let Ok(core) = core_rc.try_borrow() else {
+                    return;
+                };
+                PopupEvent::AnchorLost { id: core.id }
             };
-            PopupEvent::AnchorLost { id: core.id }
-        };
-        self.dispatch_lifecycle(event, None, true);
+            self.dispatch_lifecycle(event, None, true);
+        });
     }
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
@@ -339,26 +415,36 @@ impl PopoverController {
     /// 按逐项策略关闭并直接结束仍在退出的阶段：隐藏窗口不再调度帧，等待
     /// 一个不会到达的退出完成事件会留下 `Closing`。
     pub fn window_hidden(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowHidden, None, false);
+        self.controller.write("window_hidden", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowHidden, None, false);
+        });
     }
 
     /// 窗口关闭；宿主在窗口关闭时调用，关闭全部打开项。
     pub fn window_closed(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowClosed, None, false);
+        self.controller.write("window_closed", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowClosed, None, false);
+        });
     }
 
     /// 组件与适配器共享的选项。
     pub fn options(&self) -> PopoverOptions {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.clone())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.clone())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn open_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .map(|core| Read::from(core.view_open))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| Read::from(core.view_open))
+                    .unwrap_or(Read::Static(false))
+            })
             .unwrap_or(Read::Static(false))
     }
 
@@ -373,14 +459,16 @@ impl PopoverController {
         initial_focus: Option<ElementRef>,
     ) -> u64 {
         let mut token = 0;
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.attachment = core.attachment.wrapping_add(1).max(1);
-            token = core.attachment;
-            core.trigger = Some(trigger);
-            core.panel = Some(panel);
-            core.initial_focus = initial_focus;
-            core.sync_from_source();
-        }
+        self.controller.read(|core_rc| {
+            if let Ok(mut core) = core_rc.try_borrow_mut() {
+                core.attachment = core.attachment.wrapping_add(1).max(1);
+                token = core.attachment;
+                core.trigger = Some(trigger);
+                core.panel = Some(panel);
+                core.initial_focus = initial_focus;
+                core.sync_from_source();
+            }
+        });
         token
     }
 
@@ -390,13 +478,15 @@ impl PopoverController {
     /// owner cleanup 拒绝，关闭弹层栈会留下与视图信号不一致的状态。控制器
     /// 通常与组件同生命周期；需要显式收起时调用 [`PopoverController::close`]。
     pub(crate) fn detach(&self, token: u64) {
-        if let Ok(mut core) = self.core.try_borrow_mut()
-            && core.attachment == token
-        {
-            core.trigger = None;
-            core.panel = None;
-            core.initial_focus = None;
-        }
+        self.controller.read(|core_rc| {
+            if let Ok(mut core) = core_rc.try_borrow_mut()
+                && core.attachment == token
+            {
+                core.trigger = None;
+                core.panel = None;
+                core.initial_focus = None;
+            }
+        });
     }
 
     // 触发器事件；组件在视图处理器里调用。
@@ -406,8 +496,11 @@ impl PopoverController {
             Open,
             Close,
         }
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let action = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let triggers = core.options.triggers;
@@ -439,8 +532,11 @@ impl PopoverController {
     }
 
     pub(crate) fn trigger_keydown(&self, key: zenui_runtime::Key) -> bool {
+        let Some(core_rc) = self.controller.target() else {
+            return false;
+        };
         self.with_core(PopoverCore::sync_from_source);
-        let Some(open) = self.core.try_borrow().ok().map(|core| core.is_open()) else {
+        let Some(open) = core_rc.try_borrow().ok().map(|core| core.is_open()) else {
             return false;
         };
         if key == zenui_runtime::Key::Escape {
@@ -457,7 +553,7 @@ impl PopoverController {
             return true;
         }
         if matches!(key, zenui_runtime::Key::ArrowDown) {
-            let (allowed, already_open) = match self.core.try_borrow() {
+            let (allowed, already_open) = match core_rc.try_borrow() {
                 Ok(core) => {
                     let triggers = core.options.triggers;
                     let allowed = triggers.contains(super::options::PopoverTrigger::CLICK)
@@ -486,8 +582,11 @@ impl PopoverController {
         if key != zenui_runtime::Key::Escape {
             return false;
         }
+        let Some(core_rc) = self.controller.target() else {
+            return false;
+        };
         self.with_core(PopoverCore::sync_from_source);
-        let Some(open) = self.core.try_borrow().ok().map(|core| core.is_open()) else {
+        let Some(open) = core_rc.try_borrow().ok().map(|core| core.is_open()) else {
             return false;
         };
         if !open {
@@ -504,8 +603,11 @@ impl PopoverController {
     }
 
     pub(crate) fn trigger_pointer_enter(&self, source: ChangeSource) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let should_open = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.trigger_hover = true;
@@ -520,8 +622,11 @@ impl PopoverController {
     }
 
     pub(crate) fn trigger_pointer_leave(&self, source: ChangeSource) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let should_close = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.trigger_hover = false;
@@ -533,8 +638,11 @@ impl PopoverController {
     }
 
     pub(crate) fn panel_pointer_enter(&self, source: ChangeSource) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let should_open = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.panel_hover = true;
@@ -553,8 +661,11 @@ impl PopoverController {
     }
 
     pub(crate) fn panel_pointer_leave(&self, source: ChangeSource) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let should_close = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.panel_hover = false;
@@ -566,8 +677,11 @@ impl PopoverController {
     }
 
     pub(crate) fn trigger_focused(&self) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let should_open = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.sync_from_source();
@@ -582,25 +696,29 @@ impl PopoverController {
     }
 
     pub(crate) fn outside_press(&self, source: Option<ChangeSource>) {
-        let allowed = self
-            .core
-            .try_borrow()
-            .is_ok_and(|core| core.options.dismisses_on_outside_press());
-        if !allowed {
-            return;
-        }
-        self.dispatch_change(
-            PopupEvent::OutsidePress { hit: None },
-            source,
-            None,
-            None,
-            true,
-        );
+        self.controller.write("outside_press", |core_rc| {
+            let allowed = core_rc
+                .try_borrow()
+                .is_ok_and(|core| core.options.dismisses_on_outside_press());
+            if !allowed {
+                return;
+            }
+            self.dispatch_change(
+                PopupEvent::OutsidePress { hit: None },
+                source,
+                None,
+                None,
+                true,
+            );
+        });
     }
 
     fn request_open_with(&self, cause: OpenCause, source: Option<ChangeSource>) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let event = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.sync_from_source();
@@ -617,8 +735,11 @@ impl PopoverController {
     }
 
     fn request_close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let event = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.sync_from_source();
@@ -630,12 +751,16 @@ impl PopoverController {
                 reason,
             }
         };
-        self.dispatch_change(event, source, None, None, false);
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        self.dispatch_change(event, source, cause, None, false);
     }
 
     fn hover_close_with(&self, source: Option<ChangeSource>) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let event = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.sync_from_source();
@@ -651,8 +776,11 @@ impl PopoverController {
     }
 
     fn dispatch_plain(&self, make_event: impl FnOnce(&PopoverCore) -> PopupEvent) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let children = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             core.sync_from_source();
@@ -675,8 +803,11 @@ impl PopoverController {
         open_cause: Option<OpenCause>,
         sync_before: bool,
     ) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (preview, controlled, on_open_change) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             if sync_before {
@@ -699,7 +830,7 @@ impl PopoverController {
         if details.is_canceled() {
             if controlled {
                 let children = {
-                    let Ok(mut core) = self.core.try_borrow_mut() else {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
                     let children = core.sync_from_source_collect();
@@ -713,7 +844,7 @@ impl PopoverController {
             return;
         }
         let children = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             if let Some(open_cause) = open_cause {
@@ -742,8 +873,11 @@ impl PopoverController {
         cause: Option<ChangeSource>,
         sync_before: bool,
     ) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (on_open_change, closes, children) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             if sync_before {
@@ -767,17 +901,21 @@ impl PopoverController {
     }
 
     fn with_core(&self, f: impl FnOnce(&mut PopoverCore)) {
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            f(&mut core);
-        }
+        self.controller.read(|core_rc| {
+            if let Ok(mut core) = core_rc.try_borrow_mut() {
+                f(&mut core);
+            }
+        });
     }
 }
 
-fn cascade_children(children: Vec<Rc<RefCell<PopoverCore>>>, parent_source: Option<ChangeSource>) {
-    for child_rc in children {
-        let child = PopoverController { core: child_rc };
+fn cascade_children(children: Vec<PopoverController>, parent_source: Option<ChangeSource>) {
+    for child in children {
+        let Some(core_rc) = child.controller.target() else {
+            continue;
+        };
         let event = {
-            let Ok(core) = child.core.try_borrow() else {
+            let Ok(core) = core_rc.try_borrow() else {
                 continue;
             };
             if !core.stack.is_open(core.id) {
@@ -794,7 +932,7 @@ fn cascade_children(children: Vec<Rc<RefCell<PopoverCore>>>, parent_source: Opti
 impl Clone for PopoverController {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            controller: self.controller.clone(),
         }
     }
 }
@@ -869,7 +1007,7 @@ impl PopoverCore {
         let _ = self.sync_from_source_collect();
     }
 
-    fn sync_from_source_collect(&mut self) -> Vec<Rc<RefCell<PopoverCore>>> {
+    fn sync_from_source_collect(&mut self) -> Vec<PopoverController> {
         if self.open_signal.is_some() {
             return Vec::new();
         }
@@ -894,7 +1032,7 @@ impl PopoverCore {
         &mut self,
         event: PopupEvent,
         closes: &mut Vec<ChangeReason>,
-    ) -> Vec<Rc<RefCell<PopoverCore>>> {
+    ) -> Vec<PopoverController> {
         #[cfg(test)]
         crate::test_seam::record_dispatch(event);
         let update = self.stack.apply(event);
@@ -905,7 +1043,7 @@ impl PopoverCore {
         &mut self,
         update: PopupUpdate<PopoverZone>,
         closes: &mut Vec<ChangeReason>,
-    ) -> Vec<Rc<RefCell<PopoverCore>>> {
+    ) -> Vec<PopoverController> {
         #[cfg(test)]
         crate::test_seam::record(&update);
         if update.is_empty() {
@@ -962,11 +1100,9 @@ impl PopoverCore {
         }
     }
 
-    fn live_children(&mut self) -> Vec<Rc<RefCell<PopoverCore>>> {
-        let live: Vec<Rc<RefCell<PopoverCore>>> =
-            self.children.iter().filter_map(Weak::upgrade).collect();
-        self.children.retain(|child| child.strong_count() > 0);
-        live
+    fn live_children(&mut self) -> Vec<PopoverController> {
+        self.children.retain(PopoverController::is_attached);
+        self.children.clone()
     }
 }
 

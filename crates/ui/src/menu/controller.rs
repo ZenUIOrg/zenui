@@ -7,11 +7,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
-    resolve_source,
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command,
+    Controller, ControllerDiagnostic, ControllerSubscription, RuntimeClock, resolve_source,
 };
 use zenui_behavior::menu::{
     MenuBehavior, MenuConfig, MenuEvent, MenuItem as BehaviorMenuItem, MenuOwnership, MenuState,
@@ -388,87 +388,141 @@ pub(crate) struct MenuInner {
 /// 菜单句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
 ///
 /// `DropdownMenu` 把弹层栈的 dismiss 决策交给外层：只有拥有已提交场景与
-/// 焦点位置的适配器知道按下或焦点落在菜单之外。句柄在挂载时绑定实例，
-/// 卸载后所有方法变成静默无操作。
+/// 焦点位置的适配器知道按下或焦点落在菜单之外。句柄由行为内核 [`Controller`]
+/// 驱动，在挂载时绑定实例、卸载时按代际令牌解绑，未挂载/已卸载时的写入无副作用
+/// 并记录诊断，只读查询不告警。
 ///
 /// `is_open`、`checked_keys` 与 `active_key` 读取最近一次提交的镜像，可在
 /// 事件之外调用。打开/关闭、dismiss 路由与 `anchor_visibility` 读取受控
 /// signal 或派发行为事件，必须像 `ElementRef` 能力一样在事件或任务交付
 /// 处理器中调用；挂载、绑定求值与 cleanup 阶段会被拒绝。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MenuHandle {
-    inner: Rc<RefCell<Option<Weak<MenuInner>>>>,
+    controller: Controller<MenuInner>,
+}
+
+impl Default for MenuHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MenuHandle {
     /// 创建未绑定句柄；组件挂载时绑定。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            controller: Controller::new("MenuHandle"),
+        }
     }
 
-    fn wire(&self, inner: &Rc<MenuInner>) {
-        *self.inner.borrow_mut() = Some(Rc::downgrade(inner));
+    fn wire(&self, inner: &Rc<MenuInner>) -> Result<(), MountError> {
+        let token = self.controller.attach(inner);
+        let controller = self.controller.clone();
+        let mut cx = mount_cx()?;
+        cx.on_cleanup(move || {
+            controller.detach(token);
+        })?;
+        Ok(())
     }
 
-    fn with<R>(&self, run: impl FnOnce(&MenuInner) -> R) -> Option<R> {
-        let inner = self.inner.borrow().as_ref().and_then(Weak::upgrade)?;
-        Some(run(&inner))
+    /// 当前是否绑定到存活的组件实例。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅句柄的绑定与状态通知；监听器随句柄跨重挂载存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true, ChangeReason::Imperative, None));
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |inner| {
+            inner.request_open(true, reason, Some(source));
+        });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false, ChangeReason::Imperative, None));
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |inner| {
+            inner.request_open(false, reason, Some(source));
+        });
     }
 
     /// 根菜单是否已提交为打开。
     pub fn is_open(&self) -> bool {
-        self.with(MenuInner::is_open).unwrap_or(false)
+        self.controller.read(MenuInner::is_open).unwrap_or(false)
     }
 
     /// 指针按下落在所有菜单表面之外。
     pub fn outside_press(&self) {
-        self.with(|inner| inner.dismiss_with_source(PopupEvent::OutsidePress { hit: None }, None));
+        self.controller.write("outside_press", |inner| {
+            inner.dismiss_with_source(PopupEvent::OutsidePress { hit: None }, None);
+        });
     }
 
     /// 焦点移动到菜单子树之外。
     pub fn focus_left(&self) {
-        self.with(|inner| inner.dismiss_with_source(PopupEvent::FocusChanged { to: None }, None));
+        self.controller.write("focus_left", |inner| {
+            inner.dismiss_with_source(PopupEvent::FocusChanged { to: None }, None);
+        });
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
     pub fn anchor_visibility(&self, visible: bool) {
-        self.with(|inner| inner.anchor_visibility(visible));
+        self.controller.write("anchor_visibility", |inner| {
+            inner.anchor_visibility(visible);
+        });
     }
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
-        self.with(|inner| inner.dismiss_with_source(PopupEvent::WindowHidden, None));
+        self.controller.write("window_hidden", |inner| {
+            inner.dismiss_with_source(PopupEvent::WindowHidden, None);
+        });
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
-        self.with(|inner| inner.dismiss_with_source(PopupEvent::WindowClosed, None));
+        self.controller.write("window_closed", |inner| {
+            inner.dismiss_with_source(PopupEvent::WindowClosed, None);
+        });
     }
 
     /// 已提交的勾选键集合，按项声明顺序。
     pub fn checked_keys(&self) -> Vec<String> {
-        self.with(MenuInner::checked_keys).unwrap_or_default()
+        self.controller
+            .read(MenuInner::checked_keys)
+            .unwrap_or_default()
     }
 
     /// 当前活动项（最深打开层）的稳定键。
     pub fn active_key(&self) -> Option<String> {
-        self.with(|inner| {
-            let state = inner.state()?;
-            let active = state.active()?;
-            let slots = inner.slots_at_level(state.path())?;
-            slots.get(active).map(|slot| slot.key.clone())
-        })
-        .flatten()
+        self.controller
+            .read(|inner| {
+                let state = inner.state()?;
+                let active = state.active()?;
+                let slots = inner.slots_at_level(state.path())?;
+                slots.get(active).map(|slot| slot.key.clone())
+            })
+            .flatten()
     }
 }
 
@@ -557,7 +611,7 @@ pub(crate) fn mount_menu(
         popup: None,
         observation: RefCell::new(None),
     });
-    handle.wire(&inner);
+    handle.wire(&inner)?;
     Ok(inner)
 }
 
@@ -629,7 +683,7 @@ pub(crate) fn mount_dropdown(
         }),
         observation: RefCell::new(None),
     });
-    handle.wire(&inner);
+    handle.wire(&inner)?;
     if initial_open {
         // 初始打开是挂载声明而不是用户意图；受控弹层在初始状态没有失效
         // 记忆，一次同步即可建立根层。
@@ -814,7 +868,8 @@ impl MenuInner {
         if !controlled && open == self.is_open() {
             return;
         }
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
             handler.call(open, details.clone());
         }
@@ -910,7 +965,8 @@ impl MenuInner {
             self.apply_menu_open(false);
             return;
         }
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
             handler.call(false, details.clone());
         }

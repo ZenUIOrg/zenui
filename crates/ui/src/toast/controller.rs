@@ -15,7 +15,8 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock, TimerTicket,
+    BehaviorHost, BehaviorKey, ChangeOptions, ChangeReason, Command, Controller,
+    ControllerDiagnostic, ControllerSubscription, RuntimeClock, TimerTicket,
 };
 use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
@@ -104,9 +105,10 @@ const RETAINED_CLOSES: usize = 64;
 ///
 /// 在挂载期（组件 setup 或窗口 factory）创建；`Clone` 共享同一份队列。
 /// 一个队列只应挂载一个 `ToastHost`：每个 lane 是一个实时区域，重复挂载
-/// 会重复公告。
+/// 会重复公告。绑定生命周期由行为内核 [`Controller`] 管理：owner 卸载时
+/// 自动解绑，卸载后的写入调用无副作用并记录诊断，只读查询不告警。
 pub struct ToastQueue {
-    core: Rc<RefCell<ToastCore>>,
+    controller: Controller<RefCell<ToastCore>>,
 }
 
 struct ToastCore {
@@ -217,66 +219,117 @@ impl ToastQueue {
             let lanes = lanes.clone();
             cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
         };
-        Ok(Self {
-            core: Rc::new(RefCell::new(ToastCore {
-                host,
-                key,
-                options,
-                lanes,
-                any_visible,
-                contents: HashMap::new(),
-                actions: HashMap::new(),
-                next_key: 1,
-                closed: Vec::new(),
-                registration: None,
-            })),
-        })
+        let core = Rc::new(RefCell::new(ToastCore {
+            host,
+            key,
+            options,
+            lanes,
+            any_visible,
+            contents: HashMap::new(),
+            actions: HashMap::new(),
+            next_key: 1,
+            closed: Vec::new(),
+            registration: None,
+        }));
+        let controller = Controller::new("ToastQueue");
+        let token = controller.attach(&core);
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self { controller })
+    }
+
+    /// 当前是否绑定到存活的挂载 owner。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅控制器的绑定与状态通知；监听器随句柄存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 入队一条 toast；返回分配的标识。
     ///
-    /// 标题为空、控制器正在被重入、标识空间耗尽或行为宿主已停止时返回
-    /// `None`。
+    /// 标题为空、控制器正在被重入、标识空间耗尽、已卸载或行为宿主已停止时
+    /// 返回 `None`。
     pub fn push(&self, request: ToastRequest) -> Option<ToastId> {
-        let mut core = self.core.try_borrow_mut().ok()?;
-        core.push(request)
+        self.controller
+            .write("push", |core| core.try_borrow_mut().ok()?.push(request))
+            .flatten()
     }
 
     /// 程序化关闭一条 toast；排队中的条目直接丢弃。
     pub fn dismiss(&self, id: ToastId) {
-        self.with_core(|core| core.dismiss(id, ChangeReason::Imperative));
+        self.dismiss_with_options(id, ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭一条 toast；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn dismiss_with_options(&self, id: ToastId, options: ChangeOptions) {
+        let (reason, _source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("dismiss", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.dismiss(id, reason);
+            }
+        });
     }
 
     /// 内置关闭按钮按下时关闭一条 toast。
     pub fn dismiss_pressed(&self, id: ToastId) {
-        self.with_core(|core| core.dismiss(id, ChangeReason::ClosePress));
+        self.controller.write("dismiss_pressed", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.dismiss(id, ChangeReason::ClosePress);
+            }
+        });
     }
 
     /// 指针进入/离开一条可见 toast。
     pub fn hover(&self, id: ToastId, entered: bool) {
-        self.with_core(|core| core.pause(id, entered, Pause::Pointer));
+        self.controller.write("hover", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.pause(id, entered, Pause::Pointer);
+            }
+        });
     }
 
     /// 焦点进入/离开一条可见 toast。
     pub fn focus(&self, id: ToastId, entered: bool) {
-        self.with_core(|core| core.pause(id, entered, Pause::Focus));
+        self.controller.write("focus", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.pause(id, entered, Pause::Focus);
+            }
+        });
     }
 
     /// 窗口隐藏：关闭全部可见 toast、丢弃排队项并取消计时器。
     pub fn window_hidden(&self) {
-        self.with_core(|core| {
-            let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
-            core.schedule_tracked(report.timers_changed());
-            core.reconcile(report.state_changed());
+        self.controller.write("window_hidden", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                let core = &mut *core;
+                let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
+                core.schedule_tracked(report.timers_changed());
+                core.reconcile(report.state_changed());
+            }
         });
     }
 
     /// 窗口关闭：原因记为 `WindowClosed`，其余同隐藏。
     pub fn window_closed(&self) {
-        self.with_core(|core| {
-            let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
-            core.schedule_tracked(report.timers_changed());
-            core.reconcile(report.state_changed());
+        self.controller.write("window_closed", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                let core = &mut *core;
+                let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
+                core.schedule_tracked(report.timers_changed());
+                core.reconcile(report.state_changed());
+            }
         });
     }
 
@@ -286,13 +339,16 @@ impl ToastQueue {
     /// 用新登记替换控制器持有的句柄；一个队列仍只应挂载一个宿主。
     pub(crate) fn register_timer_source(&self) -> MountResult<()> {
         let cx = mount_cx()?;
+        let core_rc = self
+            .controller
+            .target()
+            .ok_or(zenui_runtime::MountError::Component("ToastHost"))?;
         let source = ToastDeadlineSource {
-            core: Rc::downgrade(&self.core),
+            core: Rc::downgrade(&core_rc),
             frozen: VecDeque::new(),
         };
         let registration = cx.register_deadline_source(source)?;
-        let mut core = self
-            .core
+        let mut core = core_rc
             .try_borrow_mut()
             .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
         core.registration = Some(registration);
@@ -304,43 +360,59 @@ impl ToastQueue {
     /// 未取走的记录最多保留 64 条；更早的记录被丢弃，避免长会话里诊断
     /// 缓冲无界增长。
     pub fn take_closed(&self) -> Vec<ToastClosed> {
-        self.core
-            .try_borrow_mut()
-            .map(|mut core| std::mem::take(&mut core.closed))
+        self.controller
+            .read(|core| {
+                core.try_borrow_mut()
+                    .map(|mut core| std::mem::take(&mut core.closed))
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     /// 当前可见条目，按队列顺序。
     pub fn visible(&self) -> Vec<ToastId> {
-        self.core
-            .try_borrow()
-            .ok()
-            .map(|core| core.visible_ids())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .map(|core| core.visible_ids())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     /// 一条 toast 是否正在显示。
     pub fn is_visible(&self, id: ToastId) -> bool {
-        self.core
-            .try_borrow()
-            .is_ok_and(|core| core.phase(id) == Some(ToastPhase::Visible))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .is_ok_and(|core| core.phase(id) == Some(ToastPhase::Visible))
+            })
+            .unwrap_or(false)
     }
 
     /// 一条 toast 是否被悬停或焦点暂停；未知标识返回 `None`。
     pub fn is_paused(&self, id: ToastId) -> Option<bool> {
-        self.core.try_borrow().ok().and_then(|core| {
-            core.host
-                .state(&core.key)
-                .and_then(|state| state.paused(id))
-        })
+        self.controller
+            .read(|core| {
+                core.try_borrow().ok().and_then(|core| {
+                    core.host
+                        .state(&core.key)
+                        .and_then(|state| state.paused(id))
+                })
+            })
+            .flatten()
     }
 
     /// 存活条目数（可见加排队）。
     pub fn len(&self) -> usize {
-        self.core
-            .try_borrow()
-            .ok()
-            .and_then(|core| core.host.state(&core.key).map(ToastState::len))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .and_then(|core| core.host.state(&core.key).map(ToastState::len))
+                    .unwrap_or(0)
+            })
             .unwrap_or(0)
     }
 
@@ -351,44 +423,52 @@ impl ToastQueue {
 
     /// 队列选项。
     pub fn options(&self) -> ToastOptions {
-        self.core
-            .try_borrow()
-            .map(|core| core.options)
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options)
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn slots(&self) -> Vec<Signal<Option<ToastSlot>>> {
-        self.core
-            .try_borrow()
-            .map(|core| core.lanes.clone())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.lanes.clone())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn any_visible_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .map(|core| Read::from(core.any_visible))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| Read::from(core.any_visible))
+                    .unwrap_or(Read::Static(false))
+            })
             .unwrap_or(Read::Static(false))
     }
 
     /// 调用一次条目的动作处理器；未知或已关闭条目是无操作。
     pub(crate) fn invoke_action(&self, id: ToastId) {
-        let action = self.core.try_borrow().ok().and_then(|core| {
-            let state = core.host.state(&core.key)?;
-            let target = state
-                .entries()
-                .find(|(entry, _)| *entry == id)
-                .map(|(_, config)| *config.target())?;
-            core.actions.get(&target).cloned()
-        });
+        let action = self
+            .controller
+            .read(|core| {
+                core.try_borrow().ok().and_then(|core| {
+                    let state = core.host.state(&core.key)?;
+                    let target = state
+                        .entries()
+                        .find(|(entry, _)| *entry == id)
+                        .map(|(_, config)| *config.target())?;
+                    core.actions.get(&target).cloned()
+                })
+            })
+            .flatten();
         if let Some(action) = action {
             action.call();
-        }
-    }
-
-    fn with_core(&self, f: impl FnOnce(&mut ToastCore)) {
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            f(&mut core);
         }
     }
 }
@@ -396,7 +476,7 @@ impl ToastQueue {
 impl Clone for ToastQueue {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            controller: self.controller.clone(),
         }
     }
 }

@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
-    resolve_source,
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command,
+    Controller, ControllerDiagnostic, ControllerSubscription, RuntimeClock, resolve_source,
 };
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
@@ -267,9 +267,10 @@ pub(crate) fn resolve_active(
 ///
 /// `Clone` 共享同一份状态与弹层栈；事件处理器与组件持有同一个控制器。
 /// 打开/关闭、受控收敛与查询提案都经过这里；命令目录属于组件，不进入
-/// 控制器。
+/// 控制器。绑定生命周期由行为内核 [`Controller`] 管理：owner 卸载时自动
+/// 解绑，卸载后的写入调用无副作用并记录诊断，只读查询不告警。
 pub struct CommandPaletteController {
-    core: Rc<RefCell<PaletteCore>>,
+    controller: Controller<RefCell<PaletteCore>>,
     /// 查询 signal 在控制器构造后不变；放在借用之外，回调里读取不会与
     /// 弹层状态的可变借用冲突。
     query_signal: Signal<String>,
@@ -300,7 +301,7 @@ impl CommandPaletteController {
     ///
     /// 当前没有挂载上下文或创建本地 signal 被拒绝时返回挂载错误。
     pub fn new(options: CommandPaletteOptions) -> MountResult<Self> {
-        let cx = mount_cx()?;
+        let mut cx = mount_cx()?;
         let (open_signal, source_read) = match &options.open {
             CommandPaletteOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
@@ -378,37 +379,81 @@ impl CommandPaletteController {
             })?;
             core.borrow_mut().observation = Some(observation);
         }
-        Ok(Self { core, query_signal })
+        let controller = Controller::new("CommandPaletteController");
+        let token = controller.attach(&core);
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self {
+            controller,
+            query_signal,
+        })
+    }
+
+    /// 当前是否绑定到存活的组件/挂载 owner。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅控制器的绑定与状态通知；监听器随句柄存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
     }
 
     /// 当前打开状态；受控模式读取外部来源。
     pub fn is_open(&self) -> bool {
-        self.core.try_borrow().is_ok_and(|core| core.is_open())
+        self.controller
+            .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))
+            .unwrap_or(false)
     }
 
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
-        let event = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
-                return;
-            };
-            if core.open_signal.is_some() {
-                core.sync_from_source();
-                if core.stack.is_open(core.id) {
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |core_rc| {
+            let event = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
                     return;
+                };
+                if core.open_signal.is_some() {
+                    core.sync_from_source();
+                    if core.stack.is_open(core.id) {
+                        return;
+                    }
                 }
-            }
-            PopupEvent::RequestOpen {
-                id: core.id,
-                reason: ChangeReason::Imperative,
-            }
-        };
-        self.dispatch_change(event, None, false);
+                PopupEvent::RequestOpen {
+                    id: core.id,
+                    reason,
+                }
+            };
+            self.dispatch_change(event, Some(source), false);
+        });
     }
 
     /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
-        self.close_with_source(ChangeReason::Imperative, None);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |_| {
+            self.close_with_source(reason, Some(source));
+        });
     }
 
     /// 命令项被执行后关闭；受控模式只产生提案。
@@ -417,12 +462,17 @@ impl CommandPaletteController {
     }
 
     pub(crate) fn close_item_with_source(&self, source: Option<ChangeSource>) {
-        self.close_with_source(ChangeReason::ItemPress, source);
+        self.controller.write("close_item", |_| {
+            self.close_with_source(ChangeReason::ItemPress, source);
+        });
     }
 
     pub(crate) fn close_with_source(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let event = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             if core.open_signal.is_some() {
@@ -453,14 +503,15 @@ impl CommandPaletteController {
     }
 
     pub(crate) fn outside_press_with_source(&self, source: Option<ChangeSource>) {
-        let allowed = self
-            .core
-            .try_borrow()
-            .is_ok_and(|core| core.options.dismisses_on_outside_press());
-        if !allowed {
-            return;
-        }
-        self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
+        self.controller.write("outside_press", |core_rc| {
+            let allowed = core_rc
+                .try_borrow()
+                .is_ok_and(|core| core.options.dismisses_on_outside_press());
+            if !allowed {
+                return;
+            }
+            self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
+        });
     }
 
     /// Escape；只有逻辑打开时消费。返回是否消费这次按键。
@@ -469,8 +520,12 @@ impl CommandPaletteController {
     }
 
     pub(crate) fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
+        let Some(core_rc) = self.controller.target() else {
+            self.controller.write("escape", |_| {});
+            return false;
+        };
         let is_open = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
             core.sync_from_source();
@@ -485,7 +540,9 @@ impl CommandPaletteController {
 
     /// 窗口隐藏；宿主在窗口失去可见性时调用。
     pub fn window_hidden(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowHidden);
+        self.controller.write("window_hidden", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowHidden);
+        });
     }
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
@@ -510,14 +567,19 @@ impl CommandPaletteController {
 
     /// 窗口关闭；宿主在窗口关闭时调用，关闭打开项。
     pub fn window_closed(&self) {
-        self.dispatch_lifecycle(PopupEvent::WindowClosed);
+        self.controller.write("window_closed", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowClosed);
+        });
     }
 
     /// 在提交或记录提案之前调用 `on_open_change`；`details.cancel()` 阻止提交
     /// 或撤回本次提案，同时不持有核心借用。
     fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>, sync_before: bool) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (preview, controlled, on_open_change) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             if sync_before {
@@ -533,7 +595,8 @@ impl CommandPaletteController {
         let Some((target_open, reason)) = preview else {
             return;
         };
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = on_open_change {
             handler.call(target_open, details.clone());
         }
@@ -558,8 +621,11 @@ impl CommandPaletteController {
 
     /// 生命周期强制关闭：先提交关闭，再向 `on_open_change` 交付不可取消通知。
     fn dispatch_lifecycle(&self, event: PopupEvent) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
         let (on_open_change, closes) = {
-            let Ok(mut core) = self.core.try_borrow_mut() else {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
@@ -581,21 +647,32 @@ impl CommandPaletteController {
 
     /// 提议一段查询文本；受控模式只通知父级。
     pub fn set_query(&self, query: impl Into<String>) {
-        self.with_core(|core| core.propose_query(query.into()));
+        let query = query.into();
+        self.controller.write("set_query", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.propose_query(query);
+            }
+        });
     }
 
     /// 组件与适配器共享的选项。
     pub fn options(&self) -> CommandPaletteOptions {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.clone())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.clone())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn open_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .map(|core| Read::from(core.view_open))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| Read::from(core.view_open))
+                    .unwrap_or(Read::Static(false))
+            })
             .unwrap_or(Read::Static(false))
     }
 
@@ -614,10 +691,13 @@ impl CommandPaletteController {
     /// 通知一次命令执行请求；回调恰好调用一次，可取消。
     pub(crate) fn notify_select(&self, key: String, details: ChangeDetails) {
         let handler = self
-            .core
-            .try_borrow()
-            .ok()
-            .and_then(|core| core.options.on_select.clone());
+            .controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .and_then(|core| core.options.on_select.clone())
+            })
+            .flatten();
         if let Some(handler) = handler {
             handler.call(key, details);
         }
@@ -627,17 +707,19 @@ impl CommandPaletteController {
     where
         R: Default,
     {
-        match self.core.try_borrow_mut() {
-            Ok(mut core) => f(&mut core),
-            Err(_) => R::default(),
-        }
+        self.controller
+            .read(|core| match core.try_borrow_mut() {
+                Ok(mut core) => f(&mut core),
+                Err(_) => R::default(),
+            })
+            .unwrap_or_default()
     }
 }
 
 impl Clone for CommandPaletteController {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            controller: self.controller.clone(),
             query_signal: self.query_signal,
         }
     }

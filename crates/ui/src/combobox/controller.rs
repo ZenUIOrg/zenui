@@ -8,11 +8,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
-    resolve_source,
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command,
+    Controller, ControllerDiagnostic, ControllerSubscription, RuntimeClock, resolve_source,
 };
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
@@ -129,32 +129,31 @@ pub(crate) struct ComboboxInner {
     read_only_read: Read<bool>,
 }
 
-/// 句柄槽：公开句柄只持有弱引用，卸载后所有方法静默无操作。
-pub(crate) type HandleSlot = Rc<RefCell<Option<Weak<ComboboxInner>>>>;
+/// 句柄槽：由统一控制器内核驱动，卸载后写入无副作用并记录诊断。
+pub(crate) type HandleSlot = Controller<ComboboxInner>;
 
-/// 对已绑定实例运行一次只读操作。
+/// 对已绑定实例运行一次只读操作；未挂载时不告警。
 pub(crate) fn with_inner<R>(slot: &HandleSlot, run: impl FnOnce(&ComboboxInner) -> R) -> Option<R> {
-    let inner = slot.borrow().as_ref().and_then(Weak::upgrade)?;
-    Some(run(&inner))
+    slot.read(run)
 }
 
 /// 外点关闭；自动完成句柄与组合框句柄共用同一条弹层路径。
 pub(crate) fn handle_outside_press(slot: &HandleSlot) {
-    with_inner(slot, |inner| {
+    slot.write("outside_press", |inner| {
         let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
     });
 }
 
 /// 焦点离开关闭。
 pub(crate) fn handle_focus_left(slot: &HandleSlot) {
-    with_inner(slot, |inner| {
+    slot.write("focus_left", |inner| {
         let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
     });
 }
 
 /// 锚点可见性同步。
 pub(crate) fn handle_anchor_visibility(slot: &HandleSlot, visible: bool) {
-    with_inner(slot, |inner| {
+    slot.write("anchor_visibility", |inner| {
         let id = inner.id;
         inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
     });
@@ -162,14 +161,14 @@ pub(crate) fn handle_anchor_visibility(slot: &HandleSlot, visible: bool) {
 
 /// 窗口隐藏。
 pub(crate) fn handle_window_hidden(slot: &HandleSlot) {
-    with_inner(slot, |inner| {
+    slot.write("window_hidden", |inner| {
         inner.dispatch_lifecycle(PopupEvent::WindowHidden);
     });
 }
 
 /// 窗口关闭。
 pub(crate) fn handle_window_closed(slot: &HandleSlot) {
-    with_inner(slot, |inner| {
+    slot.write("window_closed", |inner| {
         inner.dispatch_lifecycle(PopupEvent::WindowClosed);
     });
 }
@@ -511,7 +510,11 @@ pub(crate) fn mount(
         disabled_read: context.disabled(),
         read_only_read: context.read_only(),
     });
-    *handle.borrow_mut() = Some(Rc::downgrade(&inner));
+    let token = handle.attach(&inner);
+    let detach_handle = handle.clone();
+    cx.on_cleanup(move || {
+        detach_handle.detach(token);
+    })?;
     if initial_open {
         inner.dispatch_set_open(true);
     }
@@ -692,7 +695,8 @@ impl ComboboxInner {
             }
             return false;
         };
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
         if details.is_canceled() {
             if controlled {
@@ -1203,7 +1207,9 @@ impl ComboboxInner {
                     modifiers: Modifiers::new(false, false, false, false),
                 });
                 if update.selection_changed() {
-                    let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+                    let cause =
+                        (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+                    let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
                     self.on_select.call(Some(key), details.clone());
                     if details.is_canceled() {
                         if self.selection_source.controlled().is_some() {
@@ -1222,7 +1228,8 @@ impl ComboboxInner {
                 let _ = self.request_open(false, ChangeReason::ItemPress, source);
             }
             CommitPolicy::Text => {
-                let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+                let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+                let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
                 self.on_select.call(Some(slot.key.clone()), details.clone());
                 if details.is_canceled() {
                     return;
@@ -1279,7 +1286,8 @@ impl ComboboxInner {
             return true;
         }
         if notify {
-            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
             self.on_select.call(None, details.clone());
             if details.is_canceled() {
                 if self.selection_source.controlled().is_some() {
@@ -1324,32 +1332,67 @@ impl ComboboxInner {
 }
 
 /// 组合框句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ComboboxHandle {
     slot: HandleSlot,
+}
+
+impl Default for ComboboxHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ComboboxHandle {
     /// 创建未绑定句柄；组件挂载时绑定。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            slot: Controller::new("ComboboxHandle"),
+        }
     }
 
     pub(crate) fn slot(&self) -> &HandleSlot {
         &self.slot
     }
 
+    /// 当前是否绑定到存活的组件实例。
+    pub fn is_attached(&self) -> bool {
+        self.slot.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.slot.take_diagnostics()
+    }
+
+    /// 订阅句柄的绑定与状态通知；监听器随句柄跨重挂载存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.slot.subscribe(listener)
+    }
+
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        with_inner(&self.slot, |inner| {
-            let _ = inner.request_open(true, ChangeReason::Imperative, None);
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.slot.write("open", |inner| {
+            let _ = inner.request_open(true, reason, Some(source));
         });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        with_inner(&self.slot, |inner| {
-            let _ = inner.request_open(false, ChangeReason::Imperative, None);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.slot.write("close", |inner| {
+            let _ = inner.request_open(false, reason, Some(source));
         });
     }
 
@@ -1360,43 +1403,32 @@ impl ComboboxHandle {
 
     /// 指针按下落在输入框与弹层之外。
     pub fn outside_press(&self) {
-        with_inner(&self.slot, |inner| {
-            let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
-        });
+        handle_outside_press(&self.slot);
     }
 
     /// 焦点移动到输入框与弹层之外。
     pub fn focus_left(&self) {
-        with_inner(&self.slot, |inner| {
-            let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
-        });
+        handle_focus_left(&self.slot);
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
     pub fn anchor_visibility(&self, visible: bool) {
-        with_inner(&self.slot, |inner| {
-            let id = inner.id;
-            inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
-        });
+        handle_anchor_visibility(&self.slot, visible);
     }
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
-        with_inner(&self.slot, |inner| {
-            inner.dispatch_lifecycle(PopupEvent::WindowHidden);
-        });
+        handle_window_hidden(&self.slot);
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
-        with_inner(&self.slot, |inner| {
-            inner.dispatch_lifecycle(PopupEvent::WindowClosed);
-        });
+        handle_window_closed(&self.slot);
     }
 
     /// 已绑定锚点关系失效；由 runtime 事实交付。
     pub fn anchor_lost(&self) {
-        with_inner(&self.slot, |inner| {
+        self.slot.write("anchor_lost", |inner| {
             let id = inner.id;
             inner.dispatch_lifecycle(PopupEvent::AnchorLost { id });
         });

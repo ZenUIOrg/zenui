@@ -83,6 +83,7 @@
 | [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
 | [0080](0080-change-reason-and-source.md) | change 的原因与来源词表 | accepted | 2026-12-06 | - |
 | [0081](0081-presentation-carries-the-interned-style-set-handle.md) | 呈现契约携带驻留的 StyleSet 句柄 | accepted | 2026-12-07 | supersedes [0029](0029-presentation-contract.md) |
+| [0082](0082-unified-controller-kernel.md) | 统一控制器内核 | accepted | 2026-12-07 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
