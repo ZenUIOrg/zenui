@@ -12,6 +12,9 @@
 //! 显式模式与数字格式、日期/时间/数字的解析与格式化，以及固定偏移下的
 //! 瞬时时间换算。它没有状态，也不读取系统 locale 或时区。
 //!
+//! [`announce`] 是共享实时区域播报器：按实例维护 polite 与 assertive 一对区域、
+//! 清空后延迟写入、同优先级替换而不排队，并提供可替换的投递 seam。
+//!
 //! [`kernel`] 是显式状态机内核：行为定义、实例宿主、类型化命令词表、注入
 //! 时钟与 owner 作用域生命周期。组件与行为都经它组织交互，不把一次性逻辑
 //! 写进事件闭包。
@@ -73,6 +76,7 @@
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+pub mod announce;
 pub mod disclosure;
 pub mod drag;
 pub mod field;

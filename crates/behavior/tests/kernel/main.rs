@@ -5,6 +5,7 @@
 
 #![allow(unused_braces)]
 
+mod announce;
 mod clock;
 mod controlled;
 mod controller;

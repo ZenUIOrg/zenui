@@ -1,0 +1,404 @@
+//! 共享实时区域播报器：polite 与 assertive 一对通道、清空后延迟写入与可替换投递 seam。
+//!
+//! 解决没有自带实时区域的组件（如异步动作等待提示、拖放到达、按钮切换反馈）向
+//! 辅助技术播报状态变化的问题：
+//! - 维护 `Polite`（`role="status"`、`aria-live="polite"`）与 `Assertive`
+//!   （`role="alert"`、`aria-live="assertive"`）一对按实例持有的原子区域；
+//! - [`Announcer::prepare`] 提前建好两个区域，防止读屏软件忽略首次变更；
+//! - [`Announcer::announce`] 忽略空文本，非空文本先清空对应区域并取消同优先级尚未
+//!   写入的旧定时，在注入时钟推进默认 100 ms 后写入新文本：
+//!   - 同优先级不排队，新文本顶掉尚未写入的旧文本；
+//!   - 同一文本连续两次调用仍会经历“清空 -> 延迟写入”，因此读屏软件会读两次；
+//!   - `Polite` 与 `Assertive` 各自独立，互不覆盖对方的待写入定时与文本；
+//! - 通过 [`Announcer::set_sink`] 观测区域事件，或通过 [`Announcer::set_override`]
+//!   替换整条投递路径以便测试与宿主接入。
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
+
+use zenui_runtime::{MountCx, MountResult};
+use zenui_style::vocabulary::Role;
+
+use crate::kernel::Clock;
+
+/// 区域清空后等待写入的默认延迟，与 UI SDK `announce.ts` 一致。
+pub const DEFAULT_ANNOUNCE_DELAY: Duration = Duration::from_millis(100);
+
+/// 屏幕阅读器播报的礼貌级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncePriority {
+    /// 等待读屏软件空闲后播报（`role="status"`、`aria-live="polite"`）。
+    Polite,
+    /// 立即打断当前朗读并播报（`role="alert"`、`aria-live="assertive"`）。
+    Assertive,
+}
+
+impl AnnouncePriority {
+    /// 该礼貌级别对应的语义角色。
+    pub const fn role(self) -> Role {
+        match self {
+            Self::Polite => Role::Status,
+            Self::Assertive => Role::Alert,
+        }
+    }
+
+    /// 该礼貌级别对应的 `aria-live` 属性文本。
+    pub const fn aria_live(self) -> &'static str {
+        match self {
+            Self::Polite => "polite",
+            Self::Assertive => "assertive",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Polite => 0,
+            Self::Assertive => 1,
+        }
+    }
+}
+
+/// 实时区域生命周期与内容变更事件；供宿主渲染层或测试 sink 观测。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnnouncementEvent {
+    /// 某礼貌级别的实时区域首次建立（`atomic = true`）。
+    Prepare {
+        /// 区域礼貌级别。
+        priority: AnnouncePriority,
+        /// 区域对应的语义角色（`Status` 或 `Alert`）。
+        role: Role,
+        /// 是否原子播报整个区域内容。
+        atomic: bool,
+    },
+    /// 写入新文本前立即清空该礼貌级别的区域内容。
+    Clear(AnnouncePriority),
+    /// 延迟窗口到期后向该礼貌级别的区域写入文本。
+    Write {
+        /// 区域礼貌级别。
+        priority: AnnouncePriority,
+        /// 写入的播报文本。
+        text: String,
+    },
+}
+
+/// 实时区域事件的投递接口；宿主或测试可实现此 trait 以接管或记录区域更新。
+pub trait AnnouncementSink {
+    /// 收到一条实时区域事件。
+    fn on_event(&self, event: AnnouncementEvent);
+}
+
+impl<F: Fn(AnnouncementEvent)> AnnouncementSink for F {
+    fn on_event(&self, event: AnnouncementEvent) {
+        self(event);
+    }
+}
+
+/// 供测试使用的默认记录型 [`AnnouncementSink`]。
+#[derive(Clone, Default, Debug)]
+pub struct RecordingAnnouncementSink {
+    events: Rc<RefCell<Vec<AnnouncementEvent>>>,
+}
+
+impl RecordingAnnouncementSink {
+    /// 创建一个空的记录型接收器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 读取迄今记录的全部事件克隆。
+    pub fn events(&self) -> Vec<AnnouncementEvent> {
+        self.events.borrow().clone()
+    }
+
+    /// 取出并清空迄今记录的全部事件。
+    pub fn take_events(&self) -> Vec<AnnouncementEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
+    }
+}
+
+impl AnnouncementSink for RecordingAnnouncementSink {
+    fn on_event(&self, event: AnnouncementEvent) {
+        self.events.borrow_mut().push(event);
+    }
+}
+
+#[derive(Default)]
+struct RegionSlot {
+    prepared: bool,
+    text: String,
+    pending: Option<PendingWrite>,
+}
+
+struct PendingWrite {
+    deadline: Duration,
+    sequence: u64,
+    text: String,
+}
+
+type OverrideFn = Rc<dyn Fn(&str, AnnouncePriority)>;
+
+struct AnnouncerInner<Clk> {
+    clock: Clk,
+    delay: Duration,
+    next_sequence: u64,
+    disposed: bool,
+    slots: [RegionSlot; 2],
+    sink: Option<Rc<dyn AnnouncementSink>>,
+    override_fn: Option<OverrideFn>,
+}
+
+impl<Clk> AnnouncerInner<Clk> {
+    fn ensure_prepared(&mut self, priority: AnnouncePriority) -> Option<AnnouncementEvent> {
+        let slot = &mut self.slots[priority.index()];
+        if slot.prepared {
+            return None;
+        }
+        slot.prepared = true;
+        Some(AnnouncementEvent::Prepare {
+            priority,
+            role: priority.role(),
+            atomic: true,
+        })
+    }
+}
+
+/// 按实例持有的共享实时区域播报器，时间全部来自注入时钟 `Clk`。
+///
+/// `Clone` 共享同一份播报器实例；没有进程级全局状态。
+pub struct Announcer<Clk> {
+    inner: Rc<RefCell<AnnouncerInner<Clk>>>,
+}
+
+impl<Clk> Clone for Announcer<Clk> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<Clk> fmt::Debug for Announcer<Clk> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("Announcer")
+            .field("delay", &inner.delay)
+            .field("disposed", &inner.disposed)
+            .field("polite_prepared", &inner.slots[0].prepared)
+            .field("polite_text", &inner.slots[0].text)
+            .field("polite_pending", &inner.slots[0].pending.is_some())
+            .field("assertive_prepared", &inner.slots[1].prepared)
+            .field("assertive_text", &inner.slots[1].text)
+            .field("assertive_pending", &inner.slots[1].pending.is_some())
+            .finish()
+    }
+}
+
+impl<Clk: Clock + 'static> Announcer<Clk> {
+    /// 以默认延迟（[`DEFAULT_ANNOUNCE_DELAY`] = 100 ms）创建播报器。
+    pub fn new(clock: Clk) -> Self {
+        Self::with_delay(clock, DEFAULT_ANNOUNCE_DELAY)
+    }
+
+    /// 以显式清空后写入延迟创建播报器。
+    pub fn with_delay(clock: Clk, delay: Duration) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(AnnouncerInner {
+                clock,
+                delay,
+                next_sequence: 1,
+                disposed: false,
+                slots: [RegionSlot::default(), RegionSlot::default()],
+                sink: None,
+                override_fn: None,
+            })),
+        }
+    }
+
+    /// 绑定到组件挂载 owner；卸载时丢弃待写入定时并拒绝后续播报。
+    pub fn bind_owner(&self, cx: &mut MountCx<'_>) -> MountResult<()> {
+        let announcer = self.clone();
+        cx.on_cleanup(move || {
+            announcer.dispose();
+        })?;
+        Ok(())
+    }
+
+    /// 停止播报器并取消两个礼貌级别上尚未写入的定时。
+    pub fn dispose(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.disposed = true;
+        for slot in &mut inner.slots {
+            slot.pending = None;
+        }
+    }
+
+    /// 安装或替换底层实时区域事件接收器。
+    pub fn set_sink(&self, sink: impl AnnouncementSink + 'static) {
+        self.inner.borrow_mut().sink = Some(Rc::new(sink));
+    }
+
+    /// 移除自定义区域事件接收器。
+    pub fn clear_sink(&self) {
+        self.inner.borrow_mut().sink = None;
+    }
+
+    /// 安装直接投递覆盖（对应 UI SDK `setAnnouncer(fn)`）；安装后播报直接交给
+    /// 该闭包，不再建立或修改区域定时器。
+    pub fn set_override(&self, handler: impl Fn(&str, AnnouncePriority) + 'static) {
+        self.inner.borrow_mut().override_fn = Some(Rc::new(handler));
+    }
+
+    /// 取消直接投递覆盖，恢复由实时区域与延迟定时驱动的默认路径。
+    pub fn clear_override(&self) {
+        self.inner.borrow_mut().override_fn = None;
+    }
+
+    /// 提前建立 `Polite` 与 `Assertive` 两个实时区域（幂等）。
+    ///
+    /// 若已安装直接投递覆盖或实例已停止，则静默无操作。
+    pub fn prepare(&self) {
+        let (events, sink) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed || inner.override_fn.is_some() {
+                return;
+            }
+            let mut events = Vec::new();
+            for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
+                if let Some(event) = inner.ensure_prepared(priority) {
+                    events.push(event);
+                }
+            }
+            (events, inner.sink.clone())
+        };
+        if let Some(sink) = sink {
+            for event in events {
+                sink.on_event(event);
+            }
+        }
+    }
+
+    /// 指定礼貌级别的实时区域是否已建立。
+    pub fn is_prepared(&self, priority: AnnouncePriority) -> bool {
+        self.inner.borrow().slots[priority.index()].prepared
+    }
+
+    /// 读取指定礼貌级别区域当前已写入的文本；刚清空等待写入时为空字符串。
+    pub fn text(&self, priority: AnnouncePriority) -> String {
+        self.inner.borrow().slots[priority.index()].text.clone()
+    }
+
+    /// 发起一次播报；空文本或实例已停止时返回 `false` 并无操作。
+    ///
+    /// 同优先级上若存在尚未写入的旧文本，会被新文本立即顶掉而不是排队。
+    pub fn announce(&self, text: impl Into<String>, priority: AnnouncePriority) -> bool {
+        let text = text.into();
+        if text.is_empty() {
+            return false;
+        }
+        let direct_override = {
+            let inner = self.inner.borrow();
+            if inner.disposed {
+                return false;
+            }
+            inner.override_fn.clone()
+        };
+        if let Some(handler) = direct_override {
+            handler(&text, priority);
+            return true;
+        }
+
+        let (events, sink) = {
+            let mut inner = self.inner.borrow_mut();
+            let now = inner.clock.now();
+            let deadline = now.saturating_add(inner.delay);
+            let seq = inner.next_sequence;
+            inner.next_sequence = inner.next_sequence.saturating_add(1);
+
+            let mut events = Vec::with_capacity(2);
+            if let Some(prepare) = inner.ensure_prepared(priority) {
+                events.push(prepare);
+            }
+            let slot = &mut inner.slots[priority.index()];
+            slot.text.clear();
+            slot.pending = Some(PendingWrite {
+                deadline,
+                sequence: seq,
+                text,
+            });
+            events.push(AnnouncementEvent::Clear(priority));
+            (events, inner.sink.clone())
+        };
+        if let Some(sink) = sink {
+            for event in events {
+                sink.on_event(event);
+            }
+        }
+        true
+    }
+
+    /// 以 [`AnnouncePriority::Polite`] 发起一次播报。
+    pub fn announce_polite(&self, text: impl Into<String>) -> bool {
+        self.announce(text, AnnouncePriority::Polite)
+    }
+
+    /// 以 [`AnnouncePriority::Assertive`] 发起一次播报。
+    pub fn announce_assertive(&self, text: impl Into<String>) -> bool {
+        self.announce(text, AnnouncePriority::Assertive)
+    }
+
+    /// 距下一条待写入播报到期的剩余时间；无待写入或已停止时返回 `None`，已到期返回零。
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let inner = self.inner.borrow();
+        if inner.disposed {
+            return None;
+        }
+        let now = inner.clock.now();
+        inner
+            .slots
+            .iter()
+            .filter_map(|slot| slot.pending.as_ref().map(|p| p.deadline))
+            .min()
+            .map(|deadline| deadline.saturating_sub(now))
+    }
+
+    /// 按注入时钟当前读数结算所有已到期的待写入播报，并按 `(deadline, sequence)` 顺序投递。
+    pub fn poll(&self) -> Vec<(AnnouncePriority, String)> {
+        let (delivered, sink) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                return Vec::new();
+            }
+            let now = inner.clock.now();
+            let mut due: Vec<(Duration, u64, AnnouncePriority, String)> = Vec::new();
+            for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
+                let slot = &mut inner.slots[priority.index()];
+                if slot
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.deadline <= now)
+                    && let Some(pending) = slot.pending.take()
+                {
+                    slot.text = pending.text.clone();
+                    due.push((pending.deadline, pending.sequence, priority, pending.text));
+                }
+            }
+            due.sort_by_key(|(deadline, seq, _, _)| (*deadline, *seq));
+            let delivered = due
+                .into_iter()
+                .map(|(_, _, priority, text)| (priority, text))
+                .collect::<Vec<_>>();
+            (delivered, inner.sink.clone())
+        };
+        if let Some(sink) = sink {
+            for (priority, text) in &delivered {
+                sink.on_event(AnnouncementEvent::Write {
+                    priority: *priority,
+                    text: text.clone(),
+                });
+            }
+        }
+        delivered
+    }
+}
