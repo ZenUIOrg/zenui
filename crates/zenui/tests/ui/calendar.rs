@@ -479,3 +479,91 @@ fn date_picker_open_change_details_trigger_enter_sources_and_cancel() {
         vec![(true, ChangeReason::TriggerPress, ChangeSource::Mouse)]
     );
 }
+
+#[test]
+fn date_picker_blur_commit_reports_keyboard_and_mouse_origin() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type DateLog = Rc<RefCell<Vec<(Option<CivilDate>, ChangeReason, ChangeSource)>>>;
+    let seen: DateLog = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            move || {
+                view! {
+                    <view>
+                        <DatePicker
+                            label="Release date"
+                            date={Some(date(2026, 3, 14))}
+                            on_change={move |next: Option<CivilDate>, details: ChangeDetails| {
+                                seen.borrow_mut().push((
+                                    next,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                            }}
+                            options={DatePickerOptions::new().today(date(2026, 3, 14))}
+                        />
+                        <button aria:label="Outside target">"Outside"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount date picker");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "text-input")
+        .expect("input")
+        .id();
+    let outside = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Outside target")
+        .expect("outside")
+        .id();
+
+    // 1. 键入新日期后按 Tab 失焦提交 -> InputCommit + Keyboard。
+    runtime.focus_node(input).expect("focus input");
+    runtime.select_all_node(input).expect("select all");
+    runtime
+        .insert_text_node(input, "3/20/2026")
+        .expect("type date 1");
+    runtime.focus_next().expect("tab away");
+
+    // 2. 再次键入新日期后鼠标按压外部控件失焦提交 -> InputCommit + Mouse。
+    runtime.focus_node(input).expect("focus input 2");
+    runtime.select_all_node(input).expect("select all 2");
+    runtime
+        .insert_text_node(input, "3/21/2026")
+        .expect("type date 2");
+    runtime
+        .dispatch_intent(Intent::press_with_pointer(
+            outside,
+            TextPressHint::default(),
+            Modifiers::default(),
+            Some(PointerType::Mouse),
+        ))
+        .expect("mouse press outside");
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                Some(date(2026, 3, 20)),
+                ChangeReason::InputCommit,
+                ChangeSource::Keyboard,
+            ),
+            (
+                Some(date(2026, 3, 21)),
+                ChangeReason::InputCommit,
+                ChangeSource::Mouse,
+            ),
+        ]
+    );
+}

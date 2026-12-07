@@ -608,13 +608,22 @@ impl<T: Clone> PopupStack<T> {
                 }
             }
             PopupEvent::WindowHidden => {
-                let targets: Vec<usize> = self
+                let mut targets: Vec<usize> = self
                     .order
                     .iter()
                     .rev()
                     .filter_map(|id| self.index_of(*id))
                     .filter(|index| self.entries[*index].config.close_on_window_hide)
                     .collect();
+                // 持久层不在 `order` 中，同样遵守 `close_on_window_hide` 生命周期策略。
+                for (index, entry) in self.entries.iter().enumerate() {
+                    if entry.config.persistent
+                        && entry.phase.is_open()
+                        && entry.config.close_on_window_hide
+                    {
+                        targets.push(index);
+                    }
+                }
                 for index in targets {
                     self.dismiss_at(index, ChangeReason::WindowHidden, true, &mut update);
                 }
@@ -1043,14 +1052,19 @@ impl<T: Clone> PopupStack<T> {
         order
     }
 
-    /// 窗口关闭：关闭全部，结束仍在退出的阶段。
+    /// 窗口关闭：关闭全部（含持久层），结束仍在退出的阶段。
     fn window_closed(&mut self, update: &mut UpdateBuilder<T>) {
-        let targets: Vec<usize> = self
+        let mut targets: Vec<usize> = self
             .order
             .iter()
             .rev()
             .filter_map(|id| self.index_of(*id))
             .collect();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.config.persistent && entry.phase.is_open() {
+                targets.push(index);
+            }
+        }
         for index in targets {
             self.dismiss_at(index, ChangeReason::WindowClosed, true, update);
         }

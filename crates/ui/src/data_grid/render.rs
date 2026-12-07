@@ -10,6 +10,7 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
     Field, Memo, MountError, MountPlan, MountResult, Read, RowField, RowView, element_ref, memo,
 };
@@ -876,7 +877,13 @@ fn editor_plan(
     };
     let blur = {
         let inner = Rc::clone(inner);
-        move |_event: &mut BlurEvent| inner.editor_blur(row, slot)
+        move |event: &mut BlurEvent| {
+            inner.editor_blur(
+                row,
+                slot,
+                Some(ChangeSource::of_focus_origin(event.origin())),
+            )
+        }
     };
     styled_element_with_ref(
         "text-input",

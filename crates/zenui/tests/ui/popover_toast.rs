@@ -685,3 +685,80 @@ fn toast_queue_subscribe_and_closed_source_preserve_real_trigger_source() {
         "ToastQueue::subscribe must notify on push, dismiss, and timeout expiry"
     );
 }
+
+#[test]
+fn modal_focus_popover_escape_stays_closed_and_subsequent_user_focus_reopens() {
+    let log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let log = Rc::clone(&log);
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        move || {
+            let controller = PopoverController::new(
+                PopoverOptions::default()
+                    .modal(true)
+                    .triggers(PopoverTrigger::FOCUS)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        log.borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(controller.clone());
+            view! {
+                <view>
+                    <button aria:label="Before">"Before"</button>
+                    <Popover
+                        label="Modal focus panel"
+                        trigger_label="Modal focus trigger"
+                        controller={controller}
+                        trigger={trigger("Modal focus trigger")}
+                    >
+                        <button aria:label="Inside panel">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount modal focus popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let before = label_id(&rt, "Before");
+    let trigger_id = label_id(&rt, "Modal focus trigger");
+
+    // 1. Tab 落焦到触发器 -> 打开模态浮层，焦点进入面板内。
+    rt.focus_node(before).expect("focus before");
+    rt.focus_next().expect("tab to trigger");
+    assert!(ctrl.is_open());
+
+    // 2. 在模态面板内按 Escape 关闭：runtime 把焦点程序化恢复回触发器时，不得立即把浮层再次顶开！
+    let focused = rt
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("focused inside modal");
+    rt.keydown_node(focused, Key::Escape)
+        .expect("escape closes modal popover");
+    assert!(
+        !ctrl.is_open(),
+        "modal focus-triggered popover must stay closed when runtime restores focus to trigger"
+    );
+    assert_eq!(
+        rt.presentation().expect("snapshot").focus(),
+        Some(trigger_id)
+    );
+
+    // 3. 移开焦点后再经键盘 Tab 聚焦触发器：能够正常重新打开。
+    rt.focus_node(before).expect("focus before again");
+    rt.focus_next().expect("tab to trigger again");
+    assert!(ctrl.is_open());
+
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerFocus, ChangeSource::Keyboard),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerFocus, ChangeSource::Keyboard),
+        ]
+    );
+}

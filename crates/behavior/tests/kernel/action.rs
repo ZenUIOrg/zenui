@@ -364,3 +364,52 @@ fn foreign_runner_token_disposed_run_sync_and_external_task_cancel_are_safe() {
     let _ = runtime.drive_tasks().expect("drive tasks");
     assert!(!runner_c.is_pending());
 }
+
+#[test]
+fn action_runner_drops_hooks_and_errors_outside_borrow() {
+    struct ReenterOnDrop {
+        runner: ActionRunner<ReenterErr, FakeClock>,
+        dropped: Rc<Cell<usize>>,
+    }
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            let _ = self.runner.is_pending();
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+    struct ReenterErr {
+        runner: ActionRunner<ReenterErr, FakeClock>,
+        dropped: Rc<Cell<usize>>,
+    }
+    impl Drop for ReenterErr {
+        fn drop(&mut self) {
+            let _ = self.runner.is_pending();
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    let clock = FakeClock::new();
+    let runner: ActionRunner<ReenterErr, FakeClock> = ActionRunner::new(clock);
+    let hook_drops = Rc::new(Cell::new(0usize));
+    let err_drops = Rc::new(Cell::new(0usize));
+
+    let tok1 = runner.start(ChangeSource::Mouse).expect("start 1");
+    let guard = ReenterOnDrop {
+        runner: runner.clone(),
+        dropped: Rc::clone(&hook_drops),
+    };
+    runner.set_cancel_hook(tok1, move || {
+        let _keep = &guard;
+    });
+    assert!(runner.complete(
+        tok1,
+        Err(ReenterErr {
+            runner: runner.clone(),
+            dropped: Rc::clone(&err_drops),
+        }),
+        |_| {}
+    ));
+    assert_eq!(hook_drops.get(), 1);
+    runner.clear_error();
+    assert_eq!(err_drops.get(), 1);
+}

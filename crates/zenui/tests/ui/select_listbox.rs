@@ -554,3 +554,72 @@ fn listbox_change_details_report_reason_source_and_honour_cancel() {
         "canceled replacement must keep previous multi-selection intact"
     );
 }
+
+#[test]
+fn single_select_listbox_canceled_typeahead_rolls_back_active_item() {
+    let seen: SeenValues = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(std::cell::Cell::new(true));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Listbox
+                        items={vec![
+                            ListEntry::option(ListOption::new("alpha", "Alpha")),
+                            ListEntry::option(ListOption::new("beta", "Beta")),
+                            ListEntry::option(ListOption::new("gamma", "Gamma")),
+                        ]}
+                        selected={ListSelection::single("alpha")}
+                        label="Items"
+                        options={ListboxOptions::new()}
+                        on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((keys, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                    />
+                }
+            }
+        })
+        .expect("mount single-select listbox");
+
+    // 聚焦 Alpha 后键入 'g'（匹配 Gamma），但 on_change 取消本次变更。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            alpha,
+            Key::Character('g'),
+            Code::Key('g'),
+            Modifiers::default(),
+            false,
+        ))
+        .expect("canceled typeahead g");
+
+    let snap = runtime.presentation().expect("snapshot after cancel");
+    assert_eq!(
+        snap.find_label("Alpha")
+            .expect("Alpha")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "selection must stay on Alpha after canceled typeahead"
+    );
+
+    // 取消限制后按 ArrowDown：因为 active 已回滚到 Alpha，下一步必须移到 Beta（而不是留在 Gamma）。
+    cancel_next.set(false);
+    let focused = snap.focus().expect("focused item");
+    runtime
+        .keydown_node(focused, Key::ArrowDown)
+        .expect("arrow down after canceled typeahead");
+    assert_eq!(
+        seen.borrow().last().map(|(keys, _, _)| keys.clone()),
+        Some(vec!["beta".into()]),
+        "ArrowDown after canceled typeahead must step from rolled-back Alpha to Beta"
+    );
+}

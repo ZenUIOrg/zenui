@@ -402,3 +402,42 @@ fn request_dismiss_honors_per_reason_policies_and_silent_escape_does_not_claim_e
     request_open(&mut stack, attempt_esc);
     assert!(stack.topmost_takes_escape_above(LayerOrder::Page));
 }
+
+#[test]
+fn persistent_layer_closes_on_window_hidden_and_window_closed() {
+    let mut stack = stack();
+    let toast = stack
+        .bind_persistent_layer("toast")
+        .expect("bind persistent");
+    assert!(stack.is_persistent(toast.id()));
+
+    // 窗口隐藏时持久层同样遵守默认 `close_on_window_hide`，并退出持久层集合。
+    let hidden = stack.apply(PopupEvent::WindowHidden);
+    assert_eq!(
+        hidden.commands(),
+        &[close_command("toast", ChangeReason::WindowHidden)]
+    );
+    assert_eq!(
+        hidden.changes(),
+        &[closed(toast.id(), ChangeReason::WindowHidden)]
+    );
+    assert_phase(&stack, toast.id(), PopupPhase::Closed);
+    assert!(!stack.is_persistent(toast.id()));
+
+    // 窗口关闭时无论配置如何都强制关闭打开的持久层。
+    let sticky = stack
+        .bind_persistent_layer("sticky")
+        .expect("bind sticky persistent");
+    assert!(stack.is_persistent(sticky.id()));
+    let closed_ev = stack.apply(PopupEvent::WindowClosed);
+    assert_eq!(
+        closed_ev.commands(),
+        &[close_command("sticky", ChangeReason::WindowClosed)]
+    );
+    assert_eq!(
+        closed_ev.changes(),
+        &[closed(sticky.id(), ChangeReason::WindowClosed)]
+    );
+    assert_phase(&stack, sticky.id(), PopupPhase::Closed);
+    assert!(!stack.is_persistent(sticky.id()));
+}

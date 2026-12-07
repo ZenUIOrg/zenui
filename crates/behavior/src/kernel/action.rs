@@ -275,7 +275,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
 
     /// 安装或移除共享播报器。
     pub fn set_announcer(&self, announcer: Option<Announcer<Clk>>) {
-        self.inner.borrow_mut().announcer = announcer;
+        let _old = std::mem::replace(&mut self.inner.borrow_mut().announcer, announcer);
     }
 
     /// 绑定到组件挂载 owner；卸载时立即取消未完成的异步工作并失效令牌。
@@ -310,7 +310,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
 
     /// 清除上一次动作留下的错误状态。
     pub fn clear_error(&self) {
-        self.inner.borrow_mut().error = None;
+        let _old = self.inner.borrow_mut().error.take();
     }
 
     /// 运行一次同步动作：不进入 `pending`；返回 `Ok(true)` 时以原 `source` 调用 `on_done`，
@@ -321,13 +321,14 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         action: impl FnOnce(ActionDetails) -> Result<bool, E>,
         on_done: impl FnOnce(ActionDetails),
     ) -> SyncActionOutcome {
-        {
+        let _old_error = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed || inner.active_generation.is_some() {
                 return SyncActionOutcome::Rejected;
             }
-            inner.error = None;
-        }
+            inner.error.take()
+        };
+        drop(_old_error);
         let details = ActionDetails::new(source);
         match action(details) {
             Ok(true) => {
@@ -339,10 +340,15 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             }
             Ok(false) => SyncActionOutcome::Canceled,
             Err(err) => {
-                let mut inner = self.inner.borrow_mut();
-                if !inner.disposed {
-                    inner.error = Some(err);
-                }
+                let _old_error = {
+                    let mut inner = self.inner.borrow_mut();
+                    if !inner.disposed {
+                        inner.error.replace(err)
+                    } else {
+                        Some(err)
+                    }
+                };
+                drop(_old_error);
                 SyncActionOutcome::Failed
             }
         }
@@ -353,27 +359,35 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
     /// 返回的 [`ActionToken`] 携带代际与触发来源，供异步完成后传入
     /// [`complete`](Self::complete)。
     pub fn start(&self, source: ChangeSource) -> Option<ActionToken> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.disposed || inner.active_generation.is_some() {
-            return None;
-        }
-        let runner_id = inner.runner_id;
-        let generation = inner.next_generation;
-        inner.next_generation = inner.next_generation.saturating_add(1);
-        let now = inner.clock.now();
-        let delay = inner.config.announce_delay;
-        inner.active_generation = Some(generation);
-        inner.active_source = Some(source);
-        inner.announce_deadline = Some(now.saturating_add(delay));
-        inner.announced = false;
-        let _old_hook = inner.cancel_hook.take();
-        inner.error = None;
-        drop(inner);
-        Some(ActionToken {
-            runner_id,
-            generation,
-            source,
-        })
+        let (token, _old_hook, _old_error) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed || inner.active_generation.is_some() {
+                return None;
+            }
+            let runner_id = inner.runner_id;
+            let generation = inner.next_generation;
+            inner.next_generation = inner.next_generation.saturating_add(1);
+            let now = inner.clock.now();
+            let delay = inner.config.announce_delay;
+            inner.active_generation = Some(generation);
+            inner.active_source = Some(source);
+            inner.announce_deadline = Some(now.saturating_add(delay));
+            inner.announced = false;
+            let old_hook = inner.cancel_hook.take();
+            let old_error = inner.error.take();
+            (
+                ActionToken {
+                    runner_id,
+                    generation,
+                    source,
+                },
+                old_hook,
+                old_error,
+            )
+        };
+        drop(_old_hook);
+        drop(_old_error);
+        Some(token)
     }
 
     /// 为当前活动异步动作登记取消钩子；当动作取消或组件卸载时调用一次。
@@ -402,7 +416,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         result: Result<(), E>,
         on_done: impl FnOnce(ActionDetails),
     ) -> bool {
-        let (details, _old_hook) = {
+        let (details, _old_hook, _old_error) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed
                 || inner.runner_id != token.runner_id
@@ -415,16 +429,18 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             inner.announce_deadline = None;
             inner.announced = false;
             let old_hook = inner.cancel_hook.take();
+            let mut old_error = None;
             let details = match result {
                 Ok(()) => Some(ActionDetails::new(token.source)),
                 Err(err) => {
-                    inner.error = Some(err);
+                    old_error = inner.error.replace(err);
                     None
                 }
             };
-            (details, old_hook)
+            (details, old_hook, old_error)
         };
         drop(_old_hook);
+        drop(_old_error);
         if let Some(details) = details {
             on_done(details);
         }

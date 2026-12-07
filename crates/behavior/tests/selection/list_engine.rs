@@ -203,3 +203,92 @@ fn list_engine_skip_disabled_false_navigates_disabled_without_selecting_and_pinn
         "pinned items must be excluded from typeahead"
     );
 }
+
+#[test]
+fn list_engine_unanchored_shift_extend_additive_and_blocked_select_all_clear_preserve_active() {
+    let mut engine = ListEngine::new(
+        ListEngineConfig::default()
+            .mode(SelectionMode::Multiple)
+            .skip_disabled(false),
+        vec![
+            ListEngineItem::new("apple", "Apple"),
+            ListEngineItem::new("avocado", "Avocado"),
+            ListEngineItem::new("banana", "Banana"),
+            ListEngineItem::new("cherry", "Cherry"),
+        ],
+    );
+
+    // 1. 无锚点（anchor == None）时从 active="apple" 按 Shift+ArrowDown：
+    //    必须以旧 active="apple" 为锚点，选中 ["apple", "avocado"]，而不是只选 ["avocado"]。
+    assert!(engine.set_active(&"apple"));
+    assert_eq!(engine.anchor(), None);
+    let shift = Modifiers::new(true, false, false, false);
+    let extend = engine.apply_selection(SelectionEvent::MoveActive {
+        motion: SelectionMove::Next,
+        modifiers: shift,
+    });
+    assert!(extend.selection_changed());
+    assert_eq!(engine.selected(), &["apple", "avocado"]);
+    assert_eq!(engine.anchor().copied(), Some("apple"));
+    assert_eq!(engine.active().copied(), Some("avocado"));
+
+    // 2. Ctrl+Shift+ArrowDown（additive=true）在不丢失已有离散选区的前提下合并范围。
+    let _ = engine.apply_selection(SelectionEvent::Clear);
+    let _ = engine.apply_selection(SelectionEvent::Toggle("cherry"));
+    assert!(engine.set_active(&"apple"));
+    // 重置 anchor 模拟新起点：通过 set_items 去掉原 anchor 并重新放入，这里直接用新建引擎验证无锚点 additive。
+    let mut additive_engine = ListEngine::new(
+        ListEngineConfig::default()
+            .mode(SelectionMode::Multiple)
+            .skip_disabled(false),
+        vec![
+            ListEngineItem::new("apple", "Apple"),
+            ListEngineItem::new("avocado", "Avocado"),
+            ListEngineItem::new("banana", "Banana").disabled(true),
+            ListEngineItem::new("cherry", "Cherry"),
+        ],
+    );
+    let _ = additive_engine.sync_selected(["cherry"]);
+    assert!(additive_engine.set_active(&"apple"));
+    assert_eq!(additive_engine.anchor(), None);
+    let ctrl_shift = Modifiers::new(true, true, false, false);
+    let u1 = additive_engine.apply_selection(SelectionEvent::MoveActive {
+        motion: SelectionMove::Next,
+        modifiers: ctrl_shift,
+    });
+    assert!(u1.selection_changed());
+    assert_eq!(additive_engine.selected(), &["cherry", "apple", "avocado"]);
+    assert_eq!(additive_engine.anchor().copied(), Some("apple"));
+    assert_eq!(additive_engine.active().copied(), Some("avocado"));
+
+    // 继续 Ctrl+Shift+ArrowDown 落到禁用项 "banana"：保留已有选区并保持 anchor="apple"，集合相等时不误报变更。
+    let u2 = additive_engine.apply_selection(SelectionEvent::MoveActive {
+        motion: SelectionMove::Next,
+        modifiers: ctrl_shift,
+    });
+    assert!(!u2.selection_changed());
+    assert_eq!(u2.outcome(), SelectionOutcome::Applied);
+    assert_eq!(additive_engine.active().copied(), Some("banana"));
+    assert_eq!(additive_engine.selected(), &["cherry", "apple", "avocado"]);
+
+    // 3. 当 active 停留在“被阻塞且未选中”的项上时，SelectAll 与 Clear 绝不改写 active。
+    engine.set_blocked(|key| *key == "banana");
+    let _ = engine.apply_selection(SelectionEvent::Clear);
+    assert!(engine.set_active(&"banana"));
+    let all = engine.apply_selection(SelectionEvent::SelectAll);
+    assert!(all.selection_changed());
+    assert_eq!(engine.selected(), &["apple", "avocado", "cherry"]);
+    assert_eq!(
+        engine.active().copied(),
+        Some("banana"),
+        "SelectAll with blocked active must preserve active"
+    );
+    let cleared = engine.apply_selection(SelectionEvent::Clear);
+    assert!(cleared.selection_changed());
+    assert!(engine.selected().is_empty());
+    assert_eq!(
+        engine.active().copied(),
+        Some("banana"),
+        "Clear with blocked active must preserve active"
+    );
+}

@@ -308,10 +308,10 @@ pub(crate) fn mount_date_picker(
         let commit = Rc::clone(&commit);
         let read_only = read_only.clone();
         let disabled = disabled.clone();
-        move |_event: &mut BlurEvent| {
+        move |event: &mut BlurEvent| {
             // 禁用是编辑门：编辑中被禁用/只读时，失焦不提交未确认文本。
             if !read_only.value_or(true) && !disabled.value_or(true) {
-                commit(None);
+                commit(Some(ChangeSource::of_focus_origin(event.origin())));
             }
         }
     };

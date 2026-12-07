@@ -121,7 +121,7 @@ assert_eq!(report.commands(), &[Command::Focus("tab-a")]);
 
 - `roving::collection`：无状态纯函数，服务列表、切换按钮组、工具栏与二维网格/日历：
   - `step_for` / `radio_step`：按键与轴向（含 RTL）到 `CollectionStep` 的映射；
-  - `roving_stop`：组内唯一 tab stop 的解析（`remembered` -> 首个启用 `preferred` -> 首个启用 -> 首个可聚焦）；
+  - `roving_stop`：组内唯一 tab stop 的解析（可聚焦的 `remembered` -> 首个启用 `preferred` -> 首个启用 -> 首个可聚焦；与 `RovingBehavior::tab_stop()` 始终跳过禁用项不同，此处对齐 UI SDK 保持当前仍可聚焦的 `remembered` 成员）；
   - `field_keeps_key`：工具栏等复合容器内嵌文本字段何时保留光标键；
   - `move_index` / `move_grid`：一维与二维网格的边界截断/循环下标计算；
   - `in_order` / `scroll_to_show`：按文档序归整选中值与带前后留白的单轴最小滚动目标。

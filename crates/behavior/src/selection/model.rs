@@ -353,6 +353,11 @@ impl<K: Clone + Eq + Hash> SelectionModel<K> {
         self.active = None;
     }
 
+    /// 供同模块上层列表引擎同步或保留既有范围选择锚点。
+    pub(super) fn set_anchor(&mut self, anchor: Option<K>) {
+        self.anchor = anchor;
+    }
+
     /// 把选择替换为单个项，并把 active 与 anchor 移到它。
     ///
     /// 禁用或缺失的项被忽略。

@@ -427,10 +427,23 @@ impl ShortcutRegistry {
 
     /// 注销一条快捷键；未知或已注销返回 `false`。
     pub fn unregister(&self, id: ShortcutId) -> bool {
-        let mut inner = self.inner.borrow_mut();
-        let before = inner.entries.len();
-        inner.entries.retain(|entry| entry.id != id);
-        inner.entries.len() != before
+        // 先把条目移出可变借用再释放，防止 handler/`when` 捕获值的 `Drop` 重入同一 `RefCell`。
+        let removed = {
+            let mut inner = self.inner.borrow_mut();
+            let mut removed = Vec::new();
+            let mut idx = 0;
+            while idx < inner.entries.len() {
+                if inner.entries[idx].id == id {
+                    removed.push(inner.entries.remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            removed
+        };
+        let found = !removed.is_empty();
+        drop(removed);
+        found
     }
 
     /// 启用或停用命名 scope。
@@ -450,9 +463,12 @@ impl ShortcutRegistry {
 
     /// 清空全部已注册快捷键与激活的 scope。
     pub fn clear(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.entries.clear();
-        inner.scopes.clear();
+        let removed = {
+            let mut inner = self.inner.borrow_mut();
+            inner.scopes.clear();
+            std::mem::take(&mut inner.entries)
+        };
+        drop(removed);
     }
 
     /// 取走并清空记录的重复绑定诊断。

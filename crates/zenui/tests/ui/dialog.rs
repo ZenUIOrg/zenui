@@ -666,3 +666,59 @@ fn unified_controller_handles_report_detached_diagnostics_and_forward_change_opt
         }]
     );
 }
+
+#[test]
+fn controlled_dialog_external_close_sync_in_escape_notifies_subscribers() {
+    let ctrl_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let open_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let ctrl_slot = Rc::clone(&ctrl_slot);
+            let open_sig_slot = Rc::clone(&open_sig_slot);
+            move || {
+                let open_sig = signal(true);
+                *open_sig_slot.borrow_mut() = Some(open_sig);
+                let controller = DialogController::new(
+                    DialogOptions::default().open(zenui::ui::DialogOpen::Controlled(open_sig)),
+                )?;
+                *ctrl_slot.borrow_mut() = Some(controller.clone());
+                view! {
+                    <Dialog title="Controlled" description="" controller={controller}>
+                        <text>"Body"</text>
+                    </Dialog>
+                }
+            }
+        })
+        .expect("mount controlled dialog");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = open_sig_slot.borrow().expect("open signal");
+    let hits = Rc::new(Cell::new(0usize));
+    let _sub = ctrl.subscribe({
+        let hits = Rc::clone(&hits);
+        move || hits.set(hits.get() + 1)
+    });
+
+    // 在合法任务回合内先写外部受控 signal 为 false，再直接调用 escape()：
+    // escape() 内 sync_from_source 同步到外部关闭状态后，必须触发 subscribe() 通知。
+    let scope = runtime.task_scope();
+    let t = runtime.spawn_task(scope, |_| ()).expect("spawn");
+    let c = ctrl.clone();
+    runtime
+        .task_done(t, move |_| {
+            open_sig.set(false);
+            assert!(
+                !c.escape(),
+                "externally closed dialog must not consume Escape"
+            );
+            Ok(())
+        })
+        .expect("task");
+    runtime.settle_tasks().expect("settle");
+    assert!(!ctrl.is_open());
+    assert!(
+        hits.get() >= 1,
+        "sync_from_source closing controlled Dialog inside escape() must notify subscribers"
+    );
+}

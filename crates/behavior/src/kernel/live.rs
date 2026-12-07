@@ -14,7 +14,7 @@
 //!   卸载时自动释放全部绑定并执行清理，之后写入一律忽略；
 //! - 单个 [`LiveBinding`] 解除绑定或释放后立即停止接收后续写入，并执行释放回调。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ type ReleaseFn = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
 
 struct BindingEntry<T> {
     id: u64,
+    active: Rc<Cell<bool>>,
     write: WriteFn<T>,
     release: Option<ReleaseFn>,
 }
@@ -41,17 +42,21 @@ struct LivePropInner<T> {
 /// 解除单个 live 目标绑定的守卫；释放或调用 [`unbind`](Self::unbind) 后停止接收写入并运行清理。
 #[must_use = "dropping a LiveBinding immediately unbinds the target and runs its release hook"]
 pub struct LiveBinding {
+    active: Rc<Cell<bool>>,
     unbind: Option<Box<dyn FnOnce()>>,
 }
 
 impl LiveBinding {
     fn inactive() -> Self {
-        Self { unbind: None }
+        Self {
+            active: Rc::new(Cell::new(false)),
+            unbind: None,
+        }
     }
 
     /// 该绑定当前是否仍处于活动状态。
     pub fn is_active(&self) -> bool {
-        self.unbind.is_some()
+        self.unbind.is_some() && self.active.get()
     }
 
     /// 显式解除绑定并执行释放回调（若有）；之后源通道的写入不再投递到该目标。
@@ -73,7 +78,7 @@ impl Drop for LiveBinding {
 impl fmt::Debug for LiveBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveBinding")
-            .field("active", &self.unbind.is_some())
+            .field("active", &self.is_active())
             .finish()
     }
 }
@@ -97,11 +102,12 @@ impl<T> Clone for LiveProp<T> {
 impl<T: fmt::Debug> fmt::Debug for LiveProp<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.inner.borrow();
+        let active_bindings = inner.bindings.iter().filter(|e| e.active.get()).count();
         f.debug_struct("LiveProp")
             .field("value", &inner.value)
             .field("version", &inner.version)
             .field("alive", &inner.alive)
-            .field("bindings", &inner.bindings.len())
+            .field("bindings", &active_bindings)
             .finish()
     }
 }
@@ -148,7 +154,12 @@ impl<T: 'static> LiveProp<T> {
 
     /// 当前活动绑定数量。
     pub fn binding_count(&self) -> usize {
-        self.inner.borrow().bindings.len()
+        self.inner
+            .borrow()
+            .bindings
+            .iter()
+            .filter(|entry| entry.active.get())
+            .count()
     }
 
     /// 按需借用当前值，不建立任何响应式依赖。
@@ -159,21 +170,23 @@ impl<T: 'static> LiveProp<T> {
 
     /// 无条件替换当前值并通知所有活动绑定；通道已释放时静默返回 `false`。
     pub fn set_unchecked(&self, value: T) -> bool {
-        let (value_snapshot, bindings_snapshot) = {
+        let (_old_value, value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return false;
             }
             let next = Rc::new(value);
-            inner.value = Rc::clone(&next);
+            let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
             inner.version = inner.version.saturating_add(1);
             let bindings = inner
                 .bindings
                 .iter()
+                .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (next, bindings)
+            (old_value, next, bindings)
         };
+        drop(_old_value);
         self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
         true
     }
@@ -185,7 +198,11 @@ impl<T: 'static> LiveProp<T> {
         for (id, write) in bindings {
             let still_active = {
                 let inner = self.inner.borrow();
-                inner.alive && inner.bindings.iter().any(|entry| entry.id == id)
+                inner.alive
+                    && inner
+                        .bindings
+                        .iter()
+                        .any(|entry| entry.id == id && entry.active.get())
             };
             if still_active {
                 write(value);
@@ -214,6 +231,7 @@ impl<T: 'static> LiveProp<T> {
     }
 
     fn bind_inner(&self, write: WriteFn<T>, release: Option<ReleaseFn>) -> LiveBinding {
+        let active = Rc::new(Cell::new(true));
         let (id, initial_value) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
@@ -223,6 +241,7 @@ impl<T: 'static> LiveProp<T> {
             inner.next_binding_id = inner.next_binding_id.saturating_add(1);
             inner.bindings.push(BindingEntry {
                 id,
+                active: Rc::clone(&active),
                 write: Rc::clone(&write),
                 release: release.clone(),
             });
@@ -230,26 +249,42 @@ impl<T: 'static> LiveProp<T> {
         };
         // 先构造 `LiveBinding` 守卫再执行首次同步：若首次写入 panic，栈展开会自动
         // 清理已登记的绑定条目，避免泄漏；且此时不持有 `RefCell` 借用，允许重入。
+        // 解除绑定时先置 `active = false`，并把整条 `BindingEntry` 移出可变借用后
+        // 再执行释放钩子与析构 `write`，防止 `write` 捕获值的 `Drop` 重入触发借用冲突。
         let weak = Rc::downgrade(&self.inner);
+        let unbind_active = Rc::clone(&active);
         let binding = LiveBinding {
+            active,
             unbind: Some(Box::new(move || {
+                unbind_active.set(false);
                 let Some(inner_rc) = weak.upgrade() else {
                     return;
                 };
-                let pending_release = {
-                    let mut inner = inner_rc.borrow_mut();
-                    let removed = inner
-                        .bindings
-                        .iter()
-                        .position(|entry| entry.id == id)
-                        .map(|index| inner.bindings.remove(index));
-                    removed.and_then(|entry| entry.release)
+                let removed = {
+                    let Ok(mut inner) = inner_rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let mut removed = Vec::new();
+                    let mut idx = 0;
+                    while idx < inner.bindings.len() {
+                        if inner.bindings[idx].id == id || !inner.bindings[idx].active.get() {
+                            let entry = inner.bindings.remove(idx);
+                            entry.active.set(false);
+                            removed.push(entry);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    removed
                 };
-                if let Some(slot) = pending_release
-                    && let Some(callback) = slot.borrow_mut().take()
-                {
-                    callback();
+                for entry in &removed {
+                    if let Some(slot) = &entry.release
+                        && let Some(callback) = slot.borrow_mut().take()
+                    {
+                        callback();
+                    }
                 }
+                drop(removed);
             })),
         };
         write(&initial_value);
@@ -258,23 +293,26 @@ impl<T: 'static> LiveProp<T> {
 
     /// 终止通道、解除全部活动绑定并执行它们的释放钩子；之后的写入一律忽略。
     pub fn dispose(&self) {
-        let releases = {
+        let drained = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return;
             }
             inner.alive = false;
             let drained = std::mem::take(&mut inner.bindings);
+            for entry in &drained {
+                entry.active.set(false);
+            }
             drained
-                .into_iter()
-                .filter_map(|entry| entry.release)
-                .collect::<Vec<_>>()
         };
-        for slot in releases {
-            if let Some(callback) = slot.borrow_mut().take() {
+        for entry in &drained {
+            if let Some(slot) = &entry.release
+                && let Some(callback) = slot.borrow_mut().take()
+            {
                 callback();
             }
         }
+        drop(drained);
     }
 }
 
@@ -298,6 +336,7 @@ impl<T: Clone + 'static> LiveProp<T> {
             let bindings = inner
                 .bindings
                 .iter()
+                .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
             (Rc::clone(&inner.value), bindings)
@@ -310,21 +349,23 @@ impl<T: Clone + 'static> LiveProp<T> {
 impl<T: PartialEq + 'static> LiveProp<T> {
     /// 写入新值；与当前值相等或通道已释放时静默返回 `false`，不通知绑定也不递增版本。
     pub fn set(&self, value: T) -> bool {
-        let (value_snapshot, bindings_snapshot) = {
+        let (_old_value, value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive || *inner.value == value {
                 return false;
             }
             let next = Rc::new(value);
-            inner.value = Rc::clone(&next);
+            let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
             inner.version = inner.version.saturating_add(1);
             let bindings = inner
                 .bindings
                 .iter()
+                .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (next, bindings)
+            (old_value, next, bindings)
         };
+        drop(_old_value);
         self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
         true
     }
@@ -436,7 +477,7 @@ impl LiveTarget {
         };
         let write_target = self.clone();
         let release_target = self.clone();
-        prop.bind_with_release(
+        let binding = prop.bind_with_release(
             move |map| {
                 let mut inner = write_target.inner.borrow_mut();
                 if let Some((_, attrs)) =
@@ -454,6 +495,11 @@ impl LiveTarget {
                 let mut inner = release_target.inner.borrow_mut();
                 inner.channels.retain(|(id, _)| *id != channel_id);
             },
-        )
+        );
+        if !binding.is_active() {
+            let mut inner = self.inner.borrow_mut();
+            inner.channels.retain(|(id, _)| *id != channel_id);
+        }
+        binding
     }
 }

@@ -546,3 +546,58 @@ fn physical_code_fallback_symbol_shift_ctrl_escape_reentrant_when_platform_dup_a
     );
     assert_eq!(dyn_hits.get(), 2);
 }
+
+#[test]
+fn shortcut_unregister_and_clear_drop_handlers_outside_borrow() {
+    struct DropUnregister {
+        registry: ShortcutRegistry,
+        other_id: Rc<Cell<Option<zenui_behavior::shortcuts::ShortcutId>>>,
+        dropped: Rc<Cell<usize>>,
+    }
+    impl Drop for DropUnregister {
+        fn drop(&mut self) {
+            let _ = self.registry.is_scope_active("any");
+            if let Some(id) = self.other_id.take() {
+                let _ = self.registry.unregister(id);
+            }
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    let registry = ShortcutRegistry::new();
+    let other_id = Rc::new(Cell::new(None));
+    let dropped = Rc::new(Cell::new(0usize));
+    let guard = DropUnregister {
+        registry: registry.clone(),
+        other_id: Rc::clone(&other_id),
+        dropped: Rc::clone(&dropped),
+    };
+    let id_a = registry
+        .register("mod+1", ShortcutOptions::new(), move |_| {
+            let _keep = &guard;
+        })
+        .expect("register a");
+    let id_b = registry
+        .register("mod+2", ShortcutOptions::new(), |_| {})
+        .expect("register b");
+    other_id.set(Some(id_b));
+
+    assert!(registry.unregister(id_a));
+    assert_eq!(dropped.get(), 1);
+    // B 已在 A 的 Drop 内注销，再次注销返回 false。
+    assert!(!registry.unregister(id_b));
+
+    // `clear()` 同样在释放借用后析构闭包。
+    let clear_guard = DropUnregister {
+        registry: registry.clone(),
+        other_id: Rc::new(Cell::new(None)),
+        dropped: Rc::clone(&dropped),
+    };
+    registry
+        .register("mod+3", ShortcutOptions::new(), move |_| {
+            let _keep = &clear_guard;
+        })
+        .expect("register c");
+    registry.clear();
+    assert_eq!(dropped.get(), 2);
+}

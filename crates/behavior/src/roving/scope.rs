@@ -8,7 +8,7 @@
 //! - [`RovingScope::follow`] 仅在组级状态改变，或 tab stop 移入/移出指定成员键时
 //!   触发订阅者（对应 UI SDK `followStop`），避免一次方向键唤醒全组所有成员。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -24,6 +24,7 @@ type FollowerFn = Rc<dyn Fn()>;
 
 struct FollowerEntry {
     id: u64,
+    active: Rc<Cell<bool>>,
     key: String,
     listener: FollowerFn,
 }
@@ -80,7 +81,8 @@ impl ScopeInner {
         self.followers
             .iter()
             .filter(|entry| {
-                Some(entry.key.as_str()) == previous || Some(entry.key.as_str()) == next
+                entry.active.get()
+                    && (Some(entry.key.as_str()) == previous || Some(entry.key.as_str()) == next)
             })
             .map(|entry| (entry.id, Rc::clone(&entry.listener)))
             .collect()
@@ -89,6 +91,7 @@ impl ScopeInner {
     fn all_followers(&self) -> Vec<(u64, FollowerFn)> {
         self.followers
             .iter()
+            .filter(|entry| entry.active.get())
             .map(|entry| (entry.id, Rc::clone(&entry.listener)))
             .collect()
     }
@@ -206,7 +209,12 @@ impl RovingScope {
             return;
         }
         for (id, listener) in listeners {
-            let still_live = self.inner.borrow().followers.iter().any(|e| e.id == id);
+            let still_live = self
+                .inner
+                .borrow()
+                .followers
+                .iter()
+                .any(|e| e.id == id && e.active.get());
             if still_live {
                 listener();
             }
@@ -266,7 +274,7 @@ impl RovingScope {
         if let Some(claimed) = inner.claimed.as_deref() {
             return claimed == member.key;
         }
-        if !member.disabled || member.preferred {
+        if !member.disabled {
             inner.claimed = Some(member.key.clone());
             return true;
         }
@@ -438,12 +446,14 @@ impl RovingScope {
         key: impl Into<String>,
         listener: impl Fn() + 'static,
     ) -> RovingScopeSubscription {
+        let active = Rc::new(Cell::new(true));
         let id = {
             let mut inner = self.inner.borrow_mut();
             let id = inner.next_follower_id;
             inner.next_follower_id = inner.next_follower_id.saturating_add(1);
             inner.followers.push(FollowerEntry {
                 id,
+                active: Rc::clone(&active),
                 key: key.into(),
                 listener: Rc::new(listener),
             });
@@ -452,9 +462,27 @@ impl RovingScope {
         let weak = Rc::downgrade(&self.inner);
         RovingScopeSubscription {
             cancel: Some(Box::new(move || {
-                if let Some(rc) = weak.upgrade() {
-                    rc.borrow_mut().followers.retain(|entry| entry.id != id);
-                }
+                active.set(false);
+                let Some(rc) = weak.upgrade() else {
+                    return;
+                };
+                // 把待移除关注者移出可变借用后再析构，防止其捕获值的 `Drop` 重入同一 `RefCell`。
+                let removed = {
+                    let Ok(mut inner) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let mut removed = Vec::new();
+                    let mut idx = 0;
+                    while idx < inner.followers.len() {
+                        if inner.followers[idx].id == id || !inner.followers[idx].active.get() {
+                            removed.push(inner.followers.remove(idx));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    removed
+                };
+                drop(removed);
             })),
         }
     }

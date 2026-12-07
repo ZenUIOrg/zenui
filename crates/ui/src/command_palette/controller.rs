@@ -941,15 +941,15 @@ impl PaletteCore {
         if !self.options.resets_query_on_open() {
             return None;
         }
+        if self.query_signal.get().is_empty() {
+            return None;
+        }
         if self.query_controlled {
             return self
                 .options
                 .on_query_change
                 .clone()
                 .map(|handler| (handler, String::new()));
-        }
-        if self.query_signal.get().is_empty() {
-            return None;
         }
         self.query_signal.set(String::new());
         self.options

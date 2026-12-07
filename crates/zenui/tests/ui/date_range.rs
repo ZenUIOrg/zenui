@@ -519,3 +519,72 @@ fn date_range_picker_open_change_details_trigger_enter_and_cancel() {
         ]
     );
 }
+
+#[test]
+fn date_range_picker_blur_commit_reports_keyboard_and_mouse_origin() {
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type RangeLog = Rc<RefCell<Vec<(Option<DateRange>, ChangeReason, ChangeSource)>>>;
+    let seen: RangeLog = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            move || {
+                view! {
+                    <view>
+                        <DateRangePicker
+                            label="Report period"
+                            range={DateRangeValue::Uncontrolled(Some(DateRange::new(
+                                date(2026, 3, 10),
+                                date(2026, 3, 14),
+                            )))}
+                            on_change={move |next: Option<DateRange>, details: ChangeDetails| {
+                                seen.borrow_mut().push((
+                                    next,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                            }}
+                            options={bounded()}
+                        />
+                        <button aria:label="Outside range">"Outside"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount date range picker");
+
+    let outside = node_id(&runtime, "Outside range");
+
+    // 1. 修改 Start date 后 Tab 失焦提交 -> InputCommit + Keyboard。
+    replace_input(&mut runtime, "Start date", "3/11/2026");
+    runtime.focus_next().expect("tab away from start date");
+
+    // 2. 修改 Start date 后鼠标按压外部按钮失焦提交 -> InputCommit + Mouse。
+    replace_input(&mut runtime, "Start date", "3/12/2026");
+    runtime
+        .dispatch_intent(Intent::press_with_pointer(
+            outside,
+            TextPressHint::default(),
+            Modifiers::default(),
+            Some(PointerType::Mouse),
+        ))
+        .expect("mouse press outside");
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                Some(DateRange::new(date(2026, 3, 11), date(2026, 3, 14))),
+                ChangeReason::InputCommit,
+                ChangeSource::Keyboard,
+            ),
+            (
+                Some(DateRange::new(date(2026, 3, 12), date(2026, 3, 14))),
+                ChangeReason::InputCommit,
+                ChangeSource::Mouse,
+            ),
+        ]
+    );
+}

@@ -18,7 +18,7 @@ ZenUI 此前只有逐组件附带的实时区域（例如 `Toast` 队列按礼�
   - 维护 `AnnouncePriority::Polite`（`Role::Status`、`aria-live="polite"`）与 `AnnouncePriority::Assertive`（`Role::Alert`、`aria-live="assertive"`）一对独立的原子实时区域；`prepare()` 幂等地提前建好两个区域，防止读屏软件错过首次变更。
   - **清空后延迟写入与同优先级替换**：`announce(text, priority)` 忽略空文本；对非空文本立即清空对应优先级区域、取消同优先级上尚未写入的旧定时，并安排默认 100 ms（`DEFAULT_ANNOUNCE_DELAY`）后的写入。同优先级不排队、由新文本顶掉未写入的旧文本；连续两次相同文本都会经历“清空 -> 延迟写入”，因此读屏软件会读两次；`Polite` 与 `Assertive` 各自独立互不覆盖。
   - **可替换投递 seam**：提供 `AnnouncementSink`（观测 `Prepare`/`Clear`/`Write` 区域事件，供渲染适配器或测试接入）与 `set_override`/`clear_override`（直接截获 `(text, priority)` 投递，对应 UI SDK `setAnnouncer`）。
-- 既有的 `Toast` 与 `Field` 实时区域继续保留各自组件语义；跨组件或无自带区域的播报（如 A10-10 的异步 action 等待播报）复用 `Announcer`。
+- 既有的 `Toast` 与 `Field` 实时区域继续保留各自组件语义；跨组件或无自带区域的播报（如异步 action `kernel::action::ActionRunner` 的等待播报）复用 `Announcer`。
 
 ## 后果
 

@@ -943,3 +943,81 @@ fn data_grid_callbacks_deliver_change_details_and_honour_cancel() {
         "canceled store edit must not overwrite the cell"
     );
 }
+
+#[test]
+fn data_grid_editor_blur_commit_reports_keyboard_and_mouse_origin() {
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type EditSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let edit_seen: EditSeen = Rc::new(RefCell::new(Vec::new()));
+    let store = sorted_store();
+    let options = DataGridOptions::new().edit(DataGridEditMode::store({
+        let edit_seen = Rc::clone(&edit_seen);
+        move |edit: DataGridCellEdit, details: ChangeDetails| {
+            edit_seen.borrow_mut().push((
+                edit.value().to_owned(),
+                details.reason(),
+                details.source(),
+            ));
+        }
+    }));
+    let mut harness = mount_grid(store, TableSelection::none(), options);
+
+    // 1. F2 进入编辑，输入后按 Tab 失焦提交 -> InputCommit + Keyboard。
+    let cell = harness.element_id("y");
+    harness.runtime.focus_node(cell).expect("focus cell");
+    harness
+        .runtime
+        .keydown_node(cell, Key::Function(2))
+        .expect("start edit 1");
+    let editor = harness.element_id("Edit Team");
+    harness.runtime.select_all_node(editor).expect("select all");
+    harness
+        .runtime
+        .insert_text_node(editor, "BlurTab")
+        .expect("type tab edit");
+    harness.runtime.focus_next().expect("tab away to commit");
+
+    // 2. 再次进入编辑，鼠标按压列头失焦提交 -> InputCommit + Mouse。
+    let cell2 = harness.element_id("BlurTab");
+    harness.runtime.focus_node(cell2).expect("focus cell 2");
+    harness
+        .runtime
+        .keydown_node(cell2, Key::Function(2))
+        .expect("start edit 2");
+    let editor2 = harness.element_id("Edit Team");
+    harness
+        .runtime
+        .select_all_node(editor2)
+        .expect("select all 2");
+    harness
+        .runtime
+        .insert_text_node(editor2, "BlurMouse")
+        .expect("type mouse edit");
+    let header = harness.element_id("Name");
+    harness
+        .runtime
+        .dispatch_intent(Intent::press_with_pointer(
+            header,
+            TextPressHint::default(),
+            Modifiers::default(),
+            Some(PointerType::Mouse),
+        ))
+        .expect("mouse press header to blur commit");
+
+    assert_eq!(
+        *edit_seen.borrow(),
+        vec![
+            (
+                String::from("BlurTab"),
+                ChangeReason::InputCommit,
+                ChangeSource::Keyboard,
+            ),
+            (
+                String::from("BlurMouse"),
+                ChangeReason::InputCommit,
+                ChangeSource::Mouse,
+            ),
+        ]
+    );
+}

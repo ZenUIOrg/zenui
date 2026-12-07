@@ -527,8 +527,13 @@ fn confirm_toast_interleaving_on_settled_reentry_multi_host_and_explicit_unmount
     press_pointer(&mut runtime, yes3, PointerType::Mouse);
     assert_eq!(answers.borrow()[2].confirmed(), Some(true));
 
-    // 多宿主交接：先卸载主宿主，次宿主仍保持 `has_host() == true` 且可继续承载 confirm。
-    runtime.click_label("Drop Primary").expect("drop primary");
+    // 多宿主交接：先卸载主宿主，次宿主仍保持 `has_host() == true` 且卸载回合零 runtime 错误。
+    let drop_report = runtime.click_label("Drop Primary").expect("drop primary");
+    assert!(
+        drop_report.errors().is_empty(),
+        "dropping primary overlay host during handoff must not emit runtime signal errors: {:?}",
+        drop_report.errors()
+    );
     assert!(registry.has_host());
     let handoff_slot: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
     let ask_handoff = runtime
@@ -560,4 +565,191 @@ fn confirm_toast_interleaving_on_settled_reentry_multi_host_and_explicit_unmount
         .click_label("Drop Secondary")
         .expect("drop secondary");
     assert!(!registry.has_host());
+}
+
+#[test]
+fn overlay_host_mount_attach_reentry_handoff_live_confirm_toast_and_nested_subscription_drop() {
+    use std::cell::Cell;
+    use zenui::ui::OverlaySubscription;
+
+    // 1. 挂载前注册的 attach 订阅者在 `<OverlayHost>` 挂载通知内同步调用 confirm 与 toast：
+    //    toast 必须返回 Some(ToastId)，挂载零错误，且 confirm 与 toast 首帧均可见。
+    let attach_reg = OverlayRegistry::new();
+    let mounted_toast_id = Rc::new(Cell::new(None));
+    let mounted_confirm: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let fired = Rc::new(Cell::new(false));
+    let _attach_sub = attach_reg.subscribe({
+        let reg = attach_reg.clone();
+        let toast_slot = Rc::clone(&mounted_toast_id);
+        let confirm_slot = Rc::clone(&mounted_confirm);
+        let fired = Rc::clone(&fired);
+        move || {
+            if reg.has_host() && !fired.replace(true) {
+                let ans = reg.confirm(ConfirmRequest::new("Mounted Q?", "From attach listener"));
+                let tid = reg.toast(ToastRequest::new("Mounted toast"));
+                *confirm_slot.borrow_mut() = Some(ans);
+                toast_slot.set(tid);
+            }
+        }
+    });
+
+    let mut attach_rt = Runtime::with_clock(FakeClock::new());
+    attach_rt
+        .mount({
+            let reg = attach_reg.clone();
+            move || view! { <OverlayHost registry={reg} /> }
+        })
+        .expect("mount host with reentrant attach listener");
+    assert!(
+        mounted_toast_id.get().is_some(),
+        "toast() inside attach subscriber must return Some(ToastId)"
+    );
+    assert!(
+        mounted_confirm
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| !a.is_settled())
+    );
+    assert!(attach_rt.texts().iter().any(|t| t == "Mounted Q?"));
+    assert!(attach_rt.texts().iter().any(|t| t == "Mounted toast"));
+    assert!(attach_reg.take_diagnostics().is_empty());
+
+    // 2. 活动 confirm 打开期间卸载主宿主并交接给次宿主：
+    //    卸载回合零错误，dispatch_tick 后活动 confirm 在次宿主上保持存活且可见，随后 toast 亦可见。
+    let handoff_reg = OverlayRegistry::new();
+    let show_primary_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let reg = handoff_reg.clone();
+        let slot = Rc::clone(&show_primary_slot);
+        move || {
+            let show_primary = signal(true);
+            *slot.borrow_mut() = Some(show_primary);
+            let reg_p = reg.clone();
+            let reg_s = reg.clone();
+            let primary = {
+                let reg = reg_p.clone();
+                move || {
+                    let reg = reg.clone();
+                    zenui::view::ChildrenFactory::from(move || {
+                        let reg = reg.clone();
+                        view! { <OverlayHost registry={reg} /> }
+                    })
+                }
+            };
+            view! {
+                <view>
+                    <Show when={show_primary}>{primary()}</Show>
+                    <OverlayHost registry={reg_s} />
+                </view>
+            }
+        }
+    })
+    .expect("mount dual hosts for live handoff");
+
+    let scope = rt.task_scope();
+    let live_answer: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let t_open = rt.spawn_task(scope, |_| ()).expect("spawn open");
+    rt.task_done(t_open, {
+        let reg = handoff_reg.clone();
+        let ans = Rc::clone(&live_answer);
+        move |_| {
+            *ans.borrow_mut() =
+                Some(reg.confirm(ConfirmRequest::new("Survives Handoff?", "Still live")));
+            assert!(reg.toast(ToastRequest::new("Initial toast")).is_some());
+            Ok(())
+        }
+    })
+    .expect("task open");
+    rt.settle_tasks().expect("settle open");
+    assert!(rt.texts().iter().any(|t| t == "Survives Handoff?"));
+
+    // 在 confirm 仍打开期间直接卸载主宿主。
+    let show_primary = show_primary_slot.borrow().expect("show_primary");
+    let t_drop = rt.spawn_task(scope, |_| ()).expect("spawn drop");
+    rt.task_done(t_drop, move |_| {
+        show_primary.set(false);
+        Ok(())
+    })
+    .expect("task drop");
+    let drop_tasks = rt.settle_tasks().expect("settle drop");
+    assert_eq!(drop_tasks.delivered, 1);
+    assert!(
+        drop_tasks.errors().is_empty(),
+        "live confirm handoff unmount must not record runtime faults: {:?}",
+        drop_tasks.errors()
+    );
+    assert!(
+        !rt.texts().iter().any(|t| t == "Survives Handoff?"),
+        "primary host must be unmounted before the secondary host flushes handoff"
+    );
+    let tick_report = rt.dispatch_tick().expect("flush handoff deadline");
+    assert!(
+        tick_report.errors().is_empty(),
+        "handoff deadline flush must not record runtime faults: {:?}",
+        tick_report.errors()
+    );
+    assert!(handoff_reg.has_host());
+    assert!(
+        live_answer
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| !a.is_settled()),
+        "active confirm must survive primary-to-secondary handoff"
+    );
+    assert!(
+        rt.texts().iter().any(|t| t == "Survives Handoff?"),
+        "secondary host must render the handed-off confirm"
+    );
+
+    // 交接完成后继续发送 toast，次宿主必须懒挂载并展示。
+    let t_toast = rt
+        .spawn_task(scope, |_| ())
+        .expect("spawn post-handoff toast");
+    rt.task_done(t_toast, {
+        let reg = handoff_reg.clone();
+        move |_| {
+            assert!(reg.toast(ToastRequest::new("Post handoff toast")).is_some());
+            Ok(())
+        }
+    })
+    .expect("task toast");
+    rt.settle_tasks().expect("settle toast");
+    assert!(rt.texts().iter().any(|t| t == "Post handoff toast"));
+
+    // 3. 嵌套退订：一个 OverlaySubscription 的监听闭包捕获的 Drop 守卫在释放时退订另一个订阅，不得借用冲突。
+    struct NestedDrop {
+        reg: OverlayRegistry,
+        other: Rc<RefCell<Option<OverlaySubscription>>>,
+        dropped: Rc<Cell<bool>>,
+    }
+    impl Drop for NestedDrop {
+        fn drop(&mut self) {
+            let _ = self.reg.has_host();
+            if let Some(sub) = self.other.borrow_mut().take() {
+                sub.unsubscribe();
+            }
+            self.dropped.set(true);
+        }
+    }
+    let nested_reg = OverlayRegistry::new();
+    let other_slot: Rc<RefCell<Option<OverlaySubscription>>> = Rc::new(RefCell::new(None));
+    let other_hits = Rc::new(Cell::new(0usize));
+    let dropped = Rc::new(Cell::new(false));
+    *other_slot.borrow_mut() = Some(nested_reg.subscribe({
+        let hits = Rc::clone(&other_hits);
+        move || hits.set(hits.get() + 1)
+    }));
+    let drop_guard = NestedDrop {
+        reg: nested_reg.clone(),
+        other: Rc::clone(&other_slot),
+        dropped: Rc::clone(&dropped),
+    };
+    let sub_a = nested_reg.subscribe(move || {
+        let _keep = &drop_guard;
+    });
+    sub_a.unsubscribe();
+    assert!(dropped.get());
+    let _host = nested_reg.attach_host();
+    assert_eq!(other_hits.get(), 0);
 }

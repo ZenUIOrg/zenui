@@ -709,7 +709,9 @@ impl PopoverController {
             };
             if core.suppress_next_trigger_focus {
                 core.suppress_next_trigger_focus = false;
-                return;
+                if source == Some(ChangeSource::Programmatic) {
+                    return;
+                }
             }
             core.sync_from_source();
             core.options
@@ -1138,6 +1140,17 @@ impl PopoverCore {
                 PopupChange::Closed { reason, .. } => {
                     changed = true;
                     self.hover_open = false;
+                    // 模态 Popover 使用 `FocusRestore::Runtime` 由模态作用域恢复焦点，
+                    // 不走 `focus_zone(Trigger)`；关闭时同样标记一次性抑制，避免焦点
+                    // 回到带 `PopoverTrigger::FOCUS` 的触发器时立刻重开。
+                    if self.options.is_modal()
+                        && self
+                            .options
+                            .triggers
+                            .contains(super::options::PopoverTrigger::FOCUS)
+                    {
+                        self.suppress_next_trigger_focus = true;
+                    }
                     closes.push(reason);
                     cascade.extend(self.live_children());
                 }

@@ -195,11 +195,11 @@ impl GridInner {
         self.focused_slot.set(Some(slot));
     }
 
-    pub(crate) fn editor_blur(&self, row: TableRowKey, slot: usize) {
+    pub(crate) fn editor_blur(&self, row: TableRowKey, slot: usize, source: Option<ChangeSource>) {
         if let Some(addr) = self.editing_addr()
             && self.editor_slot_matches(row, slot, &addr)
         {
-            self.commit_edit(false, None);
+            self.commit_edit(false, source);
         }
         self.cell_blur(row, slot);
     }

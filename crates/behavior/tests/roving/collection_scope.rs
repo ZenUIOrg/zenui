@@ -225,4 +225,49 @@ fn roving_scope_and_collection_edge_cases_cover_grid_wrap_in_order_claim_and_sta
     }));
     assert!(caught.is_err());
     assert_eq!(panic_scope.member_count(), 0);
+
+    // 7. 禁用但标记 preferred 的成员在注册前不得通过 `claim` 抢占首个启用成员的暂领资格。
+    let claim_scope = RovingScope::new(RovingAxis::Horizontal, RovingDirection::Ltr, true);
+    let disabled_pref = RovingMember::new("disabled-pref")
+        .disabled(true)
+        .preferred(true);
+    let enabled = RovingMember::new("enabled");
+    assert!(!claim_scope.claim(&disabled_pref));
+    assert!(claim_scope.claim(&enabled));
+
+    // 8. 关注者退订时在借用之外析构闭包，捕获值的 Drop 可安全重入退订其他关注者。
+    struct DropFollower {
+        scope: RovingScope,
+        other: Rc<std::cell::RefCell<Option<zenui_behavior::roving::RovingScopeSubscription>>>,
+        dropped: Rc<Cell<bool>>,
+    }
+    impl Drop for DropFollower {
+        fn drop(&mut self) {
+            let _ = self.scope.is_disabled();
+            if let Some(sub) = self.other.borrow_mut().take() {
+                sub.unsubscribe();
+            }
+            self.dropped.set(true);
+        }
+    }
+    let other_sub: Rc<std::cell::RefCell<Option<zenui_behavior::roving::RovingScopeSubscription>>> =
+        Rc::new(std::cell::RefCell::new(None));
+    let other_hits = Rc::new(Cell::new(0usize));
+    let dropped = Rc::new(Cell::new(false));
+    *other_sub.borrow_mut() = Some(claim_scope.follow("enabled", {
+        let hits = Rc::clone(&other_hits);
+        move || hits.set(hits.get() + 1)
+    }));
+    let drop_guard = DropFollower {
+        scope: claim_scope.clone(),
+        other: Rc::clone(&other_sub),
+        dropped: Rc::clone(&dropped),
+    };
+    let sub_a = claim_scope.follow("enabled", move || {
+        let _keep = &drop_guard;
+    });
+    sub_a.unsubscribe();
+    assert!(dropped.get());
+    claim_scope.set_disabled(true);
+    assert_eq!(other_hits.get(), 0);
 }

@@ -282,18 +282,22 @@ impl DialogController {
             self.controller.write("escape", |_| {});
             return false;
         };
-        let (is_open, pre_closes, on_close) = {
+        let (synced, is_open, pre_closes, on_close) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
             let mut pre_closes = Vec::new();
-            core.sync_from_source(&mut pre_closes);
+            let synced = core.sync_from_source(&mut pre_closes);
             (
+                synced,
                 core.stack.is_open(core.id),
                 pre_closes,
                 core.options.on_close.clone(),
             )
         };
+        if synced {
+            self.controller.notify();
+        }
         if let Some(handler) = on_close {
             for reason in pre_closes {
                 handler.call(reason);
@@ -370,20 +374,23 @@ impl DialogController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (preview, controlled, on_open_change, on_close, pre_closes) = {
+        let (synced, preview, controlled, on_open_change, on_close, pre_closes) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut pre_closes = Vec::new();
-            if sync_before {
-                core.sync_from_source(&mut pre_closes);
-            }
+            let synced = if sync_before {
+                core.sync_from_source(&mut pre_closes)
+            } else {
+                false
+            };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
             if preview.is_none() && controlled {
                 core.request_observation();
             }
             (
+                synced,
                 preview,
                 controlled,
                 core.options.on_open_change.clone(),
@@ -391,6 +398,9 @@ impl DialogController {
                 pre_closes,
             )
         };
+        if synced {
+            self.controller.notify();
+        }
         if let Some(handler) = &on_close {
             for reason in pre_closes {
                 handler.call(reason);

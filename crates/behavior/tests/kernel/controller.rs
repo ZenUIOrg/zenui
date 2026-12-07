@@ -240,3 +240,45 @@ fn change_options_resolve_matches_event_path_rules() {
         vec![(true, ChangeReason::TriggerPress, ChangeSource::Touch)]
     );
 }
+
+#[test]
+fn controller_unsubscribe_drops_listener_outside_borrow() {
+    struct NestedUnsub {
+        ctrl: Controller<Widget>,
+        other: Rc<RefCell<Option<zenui_behavior::kernel::ControllerSubscription>>>,
+        checked_attached: Rc<Cell<bool>>,
+    }
+    impl Drop for NestedUnsub {
+        fn drop(&mut self) {
+            let _ = self.ctrl.is_attached();
+            self.checked_attached.set(true);
+            if let Some(sub) = self.other.borrow_mut().take() {
+                sub.unsubscribe();
+            }
+        }
+    }
+
+    let ctrl = Controller::<Widget>::new("DropOrderController");
+    let other_slot: Rc<RefCell<Option<zenui_behavior::kernel::ControllerSubscription>>> =
+        Rc::new(RefCell::new(None));
+    let checked = Rc::new(Cell::new(false));
+    let other_hits = Rc::new(Cell::new(0usize));
+
+    *other_slot.borrow_mut() = Some(ctrl.subscribe({
+        let hits = Rc::clone(&other_hits);
+        move || hits.set(hits.get() + 1)
+    }));
+    let guard = NestedUnsub {
+        ctrl: ctrl.clone(),
+        other: Rc::clone(&other_slot),
+        checked_attached: Rc::clone(&checked),
+    };
+    let sub_a = ctrl.subscribe(move || {
+        let _keep = &guard;
+    });
+
+    sub_a.unsubscribe();
+    assert!(checked.get());
+    ctrl.notify();
+    assert_eq!(other_hits.get(), 0);
+}

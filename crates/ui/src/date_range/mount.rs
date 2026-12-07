@@ -396,9 +396,13 @@ pub(crate) fn mount_date_range_picker(
         let commit = Rc::clone(&commit);
         let read_only = read_only_value;
         let disabled = disabled_value;
-        Rc::new(move |_event: &mut BlurEvent| {
+        Rc::new(move |event: &mut BlurEvent| {
             if !read_only.get() && !disabled.get() {
-                commit(field, false, None);
+                commit(
+                    field,
+                    false,
+                    Some(ChangeSource::of_focus_origin(event.origin())),
+                );
             }
         })
     };

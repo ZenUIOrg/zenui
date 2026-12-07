@@ -631,3 +631,67 @@ fn command_palette_on_query_change_supports_reentrant_reads_and_notifies_subscri
         "CommandPaletteController::subscribe must fire on open, set_query, and close"
     );
 }
+
+#[test]
+fn controlled_command_palette_empty_query_reopen_does_not_emit_redundant_query_change() {
+    use std::rc::Rc;
+
+    let query_log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let query_sig_slot: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let log = Rc::clone(&query_log);
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let query_sig_slot = Rc::clone(&query_sig_slot);
+        move || {
+            let query_sig = signal(String::new());
+            *query_sig_slot.borrow_mut() = Some(query_sig);
+            let controller = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .query(query_sig)
+                    .on_query_change(move |q: String| {
+                        log.borrow_mut().push(q);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(controller.clone());
+            view! {
+                <CommandPalette label="Commands" commands={commands()} controller={controller} />
+            }
+        }
+    })
+    .expect("mount controlled query palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let query_sig = query_sig_slot.borrow().expect("query signal");
+    let scope = rt.task_scope();
+
+    // 1. 受控查询已经为空时打开、关闭、再打开：不得发出多余的 on_query_change("")。
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1");
+    let c1 = ctrl.clone();
+    rt.task_done(t1, move |_| {
+        c1.open();
+        c1.close();
+        c1.open();
+        Ok(())
+    })
+    .expect("task 1");
+    rt.settle_tasks().expect("settle 1");
+    assert!(
+        query_log.borrow().is_empty(),
+        "reopening controlled CommandPalette with empty query must not emit redundant on_query_change(\"\")"
+    );
+
+    // 2. 受控查询非空时关闭再打开：提出一次 "" 重置提案。
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 2");
+    let c2 = ctrl.clone();
+    rt.task_done(t2, move |_| {
+        query_sig.set(String::from("open"));
+        c2.close();
+        c2.open();
+        Ok(())
+    })
+    .expect("task 2");
+    rt.settle_tasks().expect("settle 2");
+    assert_eq!(*query_log.borrow(), vec![String::new()]);
+}

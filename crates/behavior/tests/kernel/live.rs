@@ -235,3 +235,64 @@ fn unbinding_self_or_sibling_during_fanout_never_panics_and_skips_unbound_siblin
     assert!(!binding.is_active());
     assert_eq!(target.attr("data-x").as_deref(), Some("base"));
 }
+
+#[test]
+fn live_prop_drops_bindings_outside_borrow_and_reflects_disposed_in_is_active() {
+    struct DropReenter {
+        prop: LiveProp<i32>,
+        sibling: Rc<RefCell<Option<zenui_behavior::kernel::LiveBinding>>>,
+        observed_alive: Rc<Cell<Option<bool>>>,
+    }
+    impl Drop for DropReenter {
+        fn drop(&mut self) {
+            // 在 `write` 闭包释放时重入查询 `prop.is_alive()` 并解绑兄弟绑定，不能触发 RefCell borrow panic。
+            self.observed_alive.set(Some(self.prop.is_alive()));
+            if let Some(sibling) = self.sibling.borrow_mut().take() {
+                sibling.unbind();
+            }
+        }
+    }
+
+    let prop = LiveProp::new(1_i32);
+    let sibling_slot: Rc<RefCell<Option<zenui_behavior::kernel::LiveBinding>>> =
+        Rc::new(RefCell::new(None));
+    let observed_alive = Rc::new(Cell::new(None));
+    let guard = DropReenter {
+        prop: prop.clone(),
+        sibling: Rc::clone(&sibling_slot),
+        observed_alive: Rc::clone(&observed_alive),
+    };
+    let binding_a = prop.bind(move |_v| {
+        let _keep = &guard;
+    });
+    *sibling_slot.borrow_mut() = Some(prop.bind(|_| {}));
+    assert_eq!(prop.binding_count(), 2);
+
+    // 显式解绑 A 触发 A 的 `write` 捕获值析构，后者安全解绑兄弟绑定。
+    binding_a.unbind();
+    assert_eq!(observed_alive.get(), Some(true));
+    assert_eq!(prop.binding_count(), 0);
+
+    // `dispose()` 后原 `LiveBinding::is_active()` 立即反映为 `false`，且析构仍在借用之外运行。
+    let dispose_observed = Rc::new(Cell::new(None));
+    let dispose_guard = DropReenter {
+        prop: prop.clone(),
+        sibling: Rc::new(RefCell::new(None)),
+        observed_alive: Rc::clone(&dispose_observed),
+    };
+    let surviving_handle = prop.bind(move |_| {
+        let _keep = &dispose_guard;
+    });
+    assert!(surviving_handle.is_active());
+    prop.dispose();
+    assert!(!surviving_handle.is_active());
+    assert_eq!(dispose_observed.get(), Some(false));
+
+    // 若首次同步 `write` 回调内调用了 `dispose()`，返回的 `LiveBinding::is_active()` 立即为 `false`。
+    let self_dispose_prop = LiveProp::new(42_i32);
+    let b = self_dispose_prop.bind({
+        let p = self_dispose_prop.clone();
+        move |_| p.dispose()
+    });
+    assert!(!b.is_active());
+}

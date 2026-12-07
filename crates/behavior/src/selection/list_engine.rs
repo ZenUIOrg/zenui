@@ -359,6 +359,12 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         true
     }
 
+    /// 清除当前高亮键，保留选择与锚点。
+    pub fn clear_active(&mut self) {
+        self.active = None;
+        self.selection.clear_active();
+    }
+
     /// 按集合步进移动高亮键；遵循 `skip_disabled`，并保持外部 `blocked` 项可达。
     pub fn move_active(&mut self, step: CollectionStep) -> Option<&K> {
         self.typeahead.reset();
@@ -506,12 +512,13 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             );
         };
         let previous_active = self.active.clone();
-        let _ = self.set_active(&target);
+        let additive = modifiers.control() || modifiers.meta();
         let target_disabled = self.find_visible(&target).is_some_and(|item| item.disabled);
         let target_blocked = self.is_blocked_key(&target) && !self.selection.is_selected(&target);
 
-        if self.config.mode == SelectionMode::Single && !modifiers.control() && !modifiers.meta() {
+        if self.config.mode == SelectionMode::Single && !additive {
             if target_disabled || target_blocked {
+                let _ = self.set_active(&target);
                 let outcome = if previous_active.as_ref() == Some(&target) {
                     SelectionOutcome::Unchanged
                 } else {
@@ -519,7 +526,19 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                 };
                 return SelectionUpdate::new(self.selection.selected().to_vec(), outcome, false);
             }
-            return self.apply_selection_with_blocked_mask(SelectionEvent::Replace(target));
+            let update =
+                self.apply_selection_with_blocked_mask(SelectionEvent::Replace(target.clone()));
+            self.active = Some(target.clone());
+            if previous_active.as_ref() != Some(&target)
+                && update.outcome() == SelectionOutcome::Unchanged
+            {
+                return SelectionUpdate::new(
+                    update.selection().to_vec(),
+                    SelectionOutcome::Applied,
+                    update.selection_changed(),
+                );
+            }
+            return update;
         }
 
         if self.config.mode == SelectionMode::Multiple && modifiers.shift() {
@@ -529,13 +548,28 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                 .cloned()
                 .or(previous_active.clone())
                 .unwrap_or_else(|| target.clone());
+            if self.selection.anchor().is_none() {
+                self.selection.set_anchor(Some(anchor_key.clone()));
+            }
             if !target_disabled && !target_blocked {
-                return self.apply_selection_with_blocked_mask(SelectionEvent::Extend {
-                    key: target,
-                    additive: false,
+                let update = self.apply_selection_with_blocked_mask(SelectionEvent::Extend {
+                    key: target.clone(),
+                    additive,
                 });
+                self.active = Some(target.clone());
+                if previous_active.as_ref() != Some(&target)
+                    && update.outcome() == SelectionOutcome::Unchanged
+                {
+                    return SelectionUpdate::new(
+                        update.selection().to_vec(),
+                        SelectionOutcome::Applied,
+                        update.selection_changed(),
+                    );
+                }
+                return update;
             }
             // 目标项本身被禁用或阻塞：仍对锚点到目标之间的非禁用非阻塞项执行范围选择。
+            let _ = self.set_active(&target);
             let anchor_pos = self
                 .visible_indices
                 .iter()
@@ -556,21 +590,41 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                     })
                     .map(|item| item.key.clone())
                     .collect();
-                let changed = range_keys.as_slice() != self.selection.selected();
+                let proposal = if additive {
+                    let mut seen: HashSet<K> = self.selection.selected().iter().cloned().collect();
+                    let mut merged = self.selection.selected().to_vec();
+                    for key in range_keys {
+                        if seen.insert(key.clone()) {
+                            merged.push(key);
+                        }
+                    }
+                    merged
+                } else {
+                    range_keys
+                };
+                let changed = proposal.len() != self.selection.selected().len()
+                    || !proposal.iter().all(|key| self.selection.is_selected(key));
                 if self.config.ownership.is_controlled() {
                     let outcome = if changed || previous_active.as_ref() != Some(&target) {
                         SelectionOutcome::Applied
                     } else {
                         SelectionOutcome::Unchanged
                     };
-                    return SelectionUpdate::new(range_keys, outcome, changed);
+                    return SelectionUpdate::new(proposal, outcome, changed);
                 }
                 if changed {
-                    return self.selection.set_selected(range_keys);
+                    return self.selection.set_selected(proposal);
                 }
             }
+            let outcome = if previous_active.as_ref() == Some(&target) {
+                SelectionOutcome::Unchanged
+            } else {
+                SelectionOutcome::Applied
+            };
+            return SelectionUpdate::new(self.selection.selected().to_vec(), outcome, false);
         }
 
+        let _ = self.set_active(&target);
         let outcome = if previous_active.as_ref() == Some(&target) {
             SelectionOutcome::Unchanged
         } else {
@@ -583,9 +637,11 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         &mut self,
         event: SelectionEvent<K>,
     ) -> SelectionUpdate<K> {
+        let preserves_active = matches!(event, SelectionEvent::SelectAll | SelectionEvent::Clear);
         if self.blocked.is_none() {
             let update = self.selection.apply(event);
-            if update.outcome() != SelectionOutcome::Ignored
+            if !preserves_active
+                && update.outcome() != SelectionOutcome::Ignored
                 && let Some(active) = self.selection.active()
             {
                 self.active = Some(active.clone());
@@ -595,6 +651,9 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         // 把“被阻塞且尚未选中”的项临时标为不可选，使 Replace / Toggle / Extend /
         // SelectAll / Shift 指针与键盘事件全部遵守 blocked，同时保留已选中阻塞项的
         // 取消选择能力；在克隆上试跑避免 Ignored 路径误改既有 active/anchor。
+        let saved_before_active = self.active.clone();
+        let saved_before_selection_active = self.selection.active().cloned();
+        let saved_before_anchor = self.selection.anchor().cloned();
         let mut trial = self.selection.clone();
         let masked_items: Vec<SelectionItem<K>> = self
             .visible_indices
@@ -611,11 +670,16 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             })
             .collect();
         trial.set_items(masked_items);
+        // `set_items` 在 `anchor` 为 `None` 时会以重定位后的 `active` 补齐 `anchor`；
+        // 这里还原试跑前的 `anchor`，确保 `SelectAll`/`Clear` 不篡改锚点、
+        // `Extend` 按真实锚点扩展。
+        trial.set_anchor(saved_before_anchor.clone());
         let update = trial.apply(event);
         if update.outcome() == SelectionOutcome::Ignored {
             return update;
         }
         let saved_trial_active = trial.active().cloned();
+        let saved_trial_anchor = trial.anchor().cloned();
         let real_items: Vec<SelectionItem<K>> = self
             .visible_indices
             .iter()
@@ -629,11 +693,26 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             })
             .collect();
         trial.set_items(real_items);
-        if let Some(active) = saved_trial_active {
-            trial.set_active(active);
+        if preserves_active {
+            match saved_before_selection_active {
+                Some(active) => {
+                    let _ = trial.set_active(active);
+                }
+                None => {
+                    trial.clear_active();
+                }
+            }
+            trial.set_anchor(saved_before_anchor);
+        } else {
+            if let Some(active) = saved_trial_active {
+                let _ = trial.set_active(active);
+            }
+            trial.set_anchor(saved_trial_anchor);
         }
         self.selection = trial;
-        if let Some(active) = self.selection.active() {
+        if preserves_active {
+            self.active = saved_before_active;
+        } else if let Some(active) = self.selection.active() {
             self.active = Some(active.clone());
         }
         update

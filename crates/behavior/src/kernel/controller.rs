@@ -14,7 +14,7 @@
 //! - [`Controller::subscribe`] 注册的监听器归控制器句柄本身所有，跨组件重挂载存活，
 //!   在 attach、detach 与 [`Controller::notify`] 时触发。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::rc::{Rc, Weak};
@@ -155,13 +155,19 @@ struct Attached<T> {
     target: Weak<T>,
 }
 
+struct ListenerEntry {
+    id: u64,
+    active: Rc<Cell<bool>>,
+    listener: ListenerFn,
+}
+
 struct ControllerState<T> {
     name: &'static str,
     current: Option<Attached<T>>,
     generation: u64,
     has_attached: bool,
     next_listener_id: u64,
-    listeners: Vec<(u64, ListenerFn)>,
+    listeners: Vec<ListenerEntry>,
     diagnostics: VecDeque<ControllerDiagnostic>,
     diagnostic_sink: Option<DiagnosticSink>,
 }
@@ -340,21 +346,42 @@ impl<T: 'static> Controller<T> {
 
     /// 注册一个随控制器存活的监听器；跨组件卸载与重挂载保持有效。
     pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        let active = Rc::new(Cell::new(true));
         let id = {
             let mut state = self.state.borrow_mut();
             let id = state.next_listener_id;
             state.next_listener_id = id.wrapping_add(1).max(1);
-            state.listeners.push((id, Rc::new(listener)));
+            state.listeners.push(ListenerEntry {
+                id,
+                active: Rc::clone(&active),
+                listener: Rc::new(listener),
+            });
             id
         };
         let weak = Rc::downgrade(&self.state);
         ControllerSubscription {
             unsubscribe: Some(Box::new(move || {
-                if let Some(state) = weak.upgrade()
-                    && let Ok(mut state) = state.try_borrow_mut()
-                {
-                    state.listeners.retain(|(entry_id, _)| *entry_id != id);
-                }
+                active.set(false);
+                let Some(state_rc) = weak.upgrade() else {
+                    return;
+                };
+                // 把待移除监听器移出可变借用后再析构，防止其捕获值的 `Drop` 重入同一 `RefCell`。
+                let removed = {
+                    let Ok(mut state) = state_rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let mut removed = Vec::new();
+                    let mut idx = 0;
+                    while idx < state.listeners.len() {
+                        if state.listeners[idx].id == id || !state.listeners[idx].active.get() {
+                            removed.push(state.listeners.remove(idx));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    removed
+                };
+                drop(removed);
             })),
         }
     }
@@ -395,7 +422,8 @@ impl<T: 'static> Controller<T> {
         state
             .listeners
             .iter()
-            .map(|(id, listener)| (*id, Rc::clone(listener)))
+            .filter(|entry| entry.active.get())
+            .map(|entry| (entry.id, Rc::clone(&entry.listener)))
             .collect()
     }
 
@@ -406,7 +434,7 @@ impl<T: 'static> Controller<T> {
                 .borrow()
                 .listeners
                 .iter()
-                .any(|(entry_id, _)| *entry_id == id);
+                .any(|entry| entry.id == id && entry.active.get());
             if alive {
                 listener();
             }

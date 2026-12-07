@@ -638,6 +638,7 @@ impl ListboxInner {
         }
         self.sync_controlled();
         let before = self.active_index();
+        let before_key = self.engine.borrow().active().cloned();
         let matched_key = self.engine.borrow_mut().typeahead(&text, now).cloned();
         let Some(key) = matched_key else {
             return;
@@ -649,6 +650,18 @@ impl ListboxInner {
             self.refresh();
             self.focus_index(index);
         } else {
+            // 单选提交前先还原 engine 的活动键，避免 `on_change` 取消时留下未提交的高亮态。
+            {
+                let mut engine = self.engine.borrow_mut();
+                match before_key {
+                    Some(prev) => {
+                        let _ = engine.set_active(&prev);
+                    }
+                    None => {
+                        engine.clear_active();
+                    }
+                }
+            }
             let mut next_model = self.engine.borrow().clone_selection();
             let update = next_model.replace(key);
             if self.settle(
@@ -658,7 +671,8 @@ impl ListboxInner {
                 None,
                 ChangeReason::ListNavigation,
                 source,
-            ) {
+            ) && before == Some(index)
+            {
                 self.focus_index(index);
             }
         }

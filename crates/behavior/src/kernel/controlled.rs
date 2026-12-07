@@ -312,26 +312,50 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             (my_ask, outer_changing, inner.mode, details)
         };
 
-        // 即使回调 panic 也必须还原外层 `changing`，避免后续请求被永久误判为重入同值。
+        // 即使回调 panic 也必须还原外层 `changing`，并清掉本次尚未结算的 `pending`，
+        // 避免后续请求被误判为重入同值或留下永不回写的幽灵诊断。
         struct ChangingGuard<T> {
             inner: Rc<RefCell<ControlledInner<T>>>,
             outer: Option<T>,
+            ask: u64,
+            completed: bool,
         }
         impl<T> Drop for ChangingGuard<T> {
             fn drop(&mut self) {
-                self.inner.borrow_mut().changing = self.outer.take();
+                let mut inner = self.inner.borrow_mut();
+                inner.changing = self.outer.take();
+                if !self.completed
+                    && inner
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.ask == self.ask)
+                {
+                    inner.pending = None;
+                }
             }
         }
-        let guard = ChangingGuard {
+        let mut guard = ChangingGuard {
             inner: Rc::clone(&self.inner),
             outer: outer_changing,
+            ask: my_ask,
+            completed: false,
         };
         on_change(&next, details.clone());
+        guard.completed = true;
         drop(guard);
 
         let mut inner = self.inner.borrow_mut();
         let asked_inside = inner.asked != my_ask;
         if asked_inside {
+            // 若内层请求直接命中 `committed` 返回 `Unchanged` 而未覆盖 `pending`，
+            // 外层被取代的待回写期待必须清除，否则宽限到期后会误报 `MissingWriteback`。
+            if inner
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.ask == my_ask)
+            {
+                inner.pending = None;
+            }
             return ControlledOutcome::Superseded;
         }
         if details.is_canceled() {

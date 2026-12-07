@@ -22,7 +22,7 @@ use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
 };
 use zenui_runtime::{
-    DeadlineRegistration, DeadlineSource, DeadlineSourceError, Memo, MountResult,
+    DeadlineRegistration, DeadlineSource, DeadlineSourceError, Memo, MountCx, MountResult,
     PreparedDeadlines, Read, Signal, mount_cx,
 };
 
@@ -122,7 +122,7 @@ struct ToastCore {
     key: BehaviorKey<ToastBehavior<ToastKey>>,
     options: ToastOptions,
     lanes: Vec<Signal<Option<ToastSlot>>>,
-    any_visible: Memo<bool>,
+    any_visible: Option<Memo<bool>>,
     contents: HashMap<ToastKey, ToastContent>,
     actions: HashMap<ToastKey, ToastAction>,
     next_key: ToastKey,
@@ -209,6 +209,66 @@ struct ToastContent {
     action_label: Option<String>,
 }
 
+/// 挂载期暂存队列：允许 `<OverlayHost>` 附着监听器在 `Signal` 建好前安全入队
+/// 并返回真实 [`ToastId`]，不触发 `Phase::Setup`/`Phase::Binding` 信号写入拒绝。
+#[derive(Clone)]
+pub(crate) struct StagedToastQueue {
+    core: Rc<RefCell<ToastCore>>,
+}
+
+impl StagedToastQueue {
+    pub(crate) fn new(cx: &mut MountCx<'_>, options: ToastOptions) -> MountResult<Self> {
+        let clock = cx.clock()?;
+        let mut host = BehaviorHost::mount(cx, clock)?;
+        let key = host
+            .start(ToastBehavior::new(options.queue_config()))
+            .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
+        let core = Rc::new(RefCell::new(ToastCore {
+            host,
+            key,
+            options,
+            lanes: Vec::new(),
+            any_visible: None,
+            contents: HashMap::new(),
+            actions: HashMap::new(),
+            next_key: 1,
+            closed: Vec::new(),
+            registration: None,
+        }));
+        Ok(Self { core })
+    }
+
+    pub(crate) fn push(&self, request: ToastRequest) -> Option<ToastId> {
+        self.core.try_borrow_mut().ok()?.push(request)
+    }
+
+    pub(crate) fn finalize(self, cx: &mut MountCx<'_>) -> MountResult<ToastQueue> {
+        let initial_slots = self.core.borrow().initial_lane_slots();
+        let mut lanes = Vec::with_capacity(initial_slots.len());
+        for slot in initial_slots {
+            lanes.push(cx.signal(slot)?);
+        }
+        let any_visible = {
+            let lanes = lanes.clone();
+            cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
+        };
+        {
+            let mut core = self.core.borrow_mut();
+            core.lanes = lanes;
+            core.any_visible = Some(any_visible);
+        }
+        let controller = Controller::new("ToastQueue");
+        let token = controller.attach(&self.core);
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&self.core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(ToastQueue { controller })
+    }
+}
+
 impl ToastQueue {
     /// 用队列选项创建控制器；必须在挂载期调用。
     ///
@@ -218,40 +278,7 @@ impl ToastQueue {
     /// 挂载错误。
     pub fn new(options: ToastOptions) -> MountResult<Self> {
         let mut cx = mount_cx()?;
-        let clock = cx.clock()?;
-        let mut host = BehaviorHost::mount(&mut cx, clock)?;
-        let key = host
-            .start(ToastBehavior::new(options.queue_config()))
-            .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
-        let mut lanes = Vec::with_capacity(options.max_visible());
-        for _ in 0..options.max_visible() {
-            lanes.push(cx.signal(None)?);
-        }
-        let any_visible = {
-            let lanes = lanes.clone();
-            cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
-        };
-        let core = Rc::new(RefCell::new(ToastCore {
-            host,
-            key,
-            options,
-            lanes,
-            any_visible,
-            contents: HashMap::new(),
-            actions: HashMap::new(),
-            next_key: 1,
-            closed: Vec::new(),
-            registration: None,
-        }));
-        let controller = Controller::new("ToastQueue");
-        let token = controller.attach(&core);
-        let detach_ctrl = controller.clone();
-        let keep_core = Rc::clone(&core);
-        cx.on_cleanup(move || {
-            detach_ctrl.detach(token);
-            drop(keep_core);
-        })?;
-        Ok(Self { controller })
+        StagedToastQueue::new(&mut cx, options)?.finalize(&mut cx)
     }
 
     /// 当前是否绑定到存活的挂载 owner。
@@ -493,7 +520,8 @@ impl ToastQueue {
         self.controller
             .read(|core| {
                 core.try_borrow()
-                    .map(|core| Read::from(core.any_visible))
+                    .ok()
+                    .and_then(|core| core.any_visible.map(Read::from))
                     .unwrap_or(Read::Static(false))
             })
             .unwrap_or(Read::Static(false))
@@ -690,11 +718,42 @@ impl ToastCore {
             .unwrap_or_default()
     }
 
+    /// 挂载期完成前根据当前可见条目计算各 lane 初始快照，不调用 `Signal::set`。
+    fn initial_lane_slots(&self) -> Vec<Option<ToastSlot>> {
+        let mut slots = vec![None; self.options.max_visible()];
+        let Some(state) = self.host.state(&self.key) else {
+            return slots;
+        };
+        let mut idx = 0;
+        for (id, config) in state.entries() {
+            if !state.is_visible(id) || idx >= slots.len() {
+                continue;
+            }
+            let target = *config.target();
+            let Some(content) = self.contents.get(&target) else {
+                continue;
+            };
+            slots[idx] = Some(ToastSlot {
+                id,
+                title: content.title.clone(),
+                description: content.description.clone(),
+                variant: content.variant,
+                politeness: content.politeness,
+                action_label: content.action_label.clone(),
+            });
+            idx += 1;
+        }
+        slots
+    }
+
     /// 把 lane 与 C09 队列状态对齐。
     ///
     /// 存活 lane 不移动：消失的条目清空 lane，新晋升条目占用第一个空 lane。
     /// 可见条目的内容快照每次都对账，同键替换因此原地更新文本而不重建节点。
     fn reconcile(&mut self, state_changed: bool, source: Option<ChangeSource>) {
+        if self.lanes.is_empty() {
+            return;
+        }
         let Some(state) = self.host.state(&self.key) else {
             return;
         };

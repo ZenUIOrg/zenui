@@ -426,3 +426,54 @@ fn synchronous_sync_inside_on_change_preserves_source_and_callback_panic_restore
     assert_eq!(calls.get(), 1);
     assert_eq!(value.value(), "b");
 }
+
+#[test]
+fn controlled_redirect_to_committed_and_callback_panic_clear_pending_writeback() {
+    let clock = FakeClock::new();
+
+    // 1. 外层请求 `2`，回调内重定向回当前已提交值 `1`（内层返回 Unchanged，外层返回 Superseded）：
+    //    外层已失效的 pending 必须清除，宽限到期后绝不能误报 MissingWriteback。
+    let slider = ControlledValue::controlled("Slider", "value", 1_i32);
+    let inner_outcome = Rc::new(Cell::new(None));
+    let outer = slider.request(
+        2,
+        ChangeReason::TrackPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        {
+            let slider = slider.clone();
+            let inner_outcome = Rc::clone(&inner_outcome);
+            let now = clock.now();
+            move |_next, _details| {
+                let res = slider.request(1, ChangeReason::Imperative, None, None, now, |_, _| {
+                    unreachable!("unchanged request must not invoke callback")
+                });
+                inner_outcome.set(Some(res));
+            }
+        },
+    );
+    assert_eq!(inner_outcome.get(), Some(ControlledOutcome::Unchanged));
+    assert_eq!(outer, ControlledOutcome::Superseded);
+    assert!(!slider.has_pending_writeback());
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(slider.poll_writeback(clock.now()).is_none());
+    assert!(slider.take_diagnostics().is_empty());
+
+    // 2. 受控模式 `on_change` 回调 panic：栈展开清理本次未结算的 pending，后续不会误报诊断。
+    let dialog = ControlledValue::controlled("Dialog", "open", false);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = dialog.request(
+            true,
+            ChangeReason::TriggerPress,
+            Some(ChangeSource::Mouse),
+            None,
+            clock.now(),
+            |_next, _details| panic!("boom in controlled callback"),
+        );
+    }));
+    assert!(panicked.is_err());
+    assert!(!dialog.has_pending_writeback());
+    assert!(dialog.check_writeback_now().is_none());
+    assert!(dialog.take_diagnostics().is_empty());
+}

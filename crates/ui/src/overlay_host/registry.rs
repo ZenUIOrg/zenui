@@ -8,13 +8,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 
 use zenui_behavior::kernel::{ChangeReason, ChangeSource};
 use zenui_behavior::toast::ToastId;
-use zenui_runtime::Signal;
+use zenui_runtime::{
+    DeadlineRegistration, DeadlineSource, DeadlineSourceError, PreparedDeadlines, Signal,
+};
 
 use crate::dialog::AlertDialogOptions;
-use crate::toast::{ToastOptions, ToastQueue, ToastRequest};
+use crate::toast::{StagedToastQueue, ToastOptions, ToastQueue, ToastRequest};
 
 /// 诊断缓冲上限，避免长期运行会话无界增长。
 const MAX_DIAGNOSTICS: usize = 64;
@@ -298,21 +301,87 @@ struct QueuedConfirm {
 
 /// 挂在 `<OverlayHost>` 上的响应式投影槽。
 #[derive(Clone)]
-pub(crate) struct HostBinding {
+pub(crate) struct HostSlots {
     pub(crate) toaster_mounted: Signal<bool>,
     pub(crate) slot_a_open: Signal<bool>,
     pub(crate) slot_b_open: Signal<bool>,
     pub(crate) toast_queue: ToastQueue,
 }
 
+#[derive(Clone)]
+enum HostStage {
+    /// `<OverlayHost>` 正在执行挂载与附着监听通知；允许提前 `toast()`/`confirm()`
+    /// 而不调用 `Signal::set`。
+    Mounting(StagedToastQueue),
+    /// `<OverlayHost>` 挂载完成，可经信号投影到视图。
+    Ready(HostSlots),
+}
+
+struct HostBinding {
+    stage: HostStage,
+    deadline: Option<DeadlineRegistration>,
+}
+
+/// 备用 `<OverlayHost>` 接管主宿主后的零延迟截止来源：在合法 Event turn 中同步信号，
+/// 避免在 `on_cleanup`（`disposing > 0`）里调用 `Signal::set` 被 runtime 拒绝。
+pub(crate) struct OverlayHostDeadlineSource {
+    registry: OverlayRegistry,
+    token: u64,
+    due: bool,
+}
+
+impl OverlayHostDeadlineSource {
+    pub(crate) fn new(registry: OverlayRegistry, token: u64) -> Self {
+        Self {
+            registry,
+            token,
+            due: false,
+        }
+    }
+}
+
+impl DeadlineSource for OverlayHostDeadlineSource {
+    fn next_timeout(&mut self) -> Result<Option<Duration>, DeadlineSourceError> {
+        if self.registry.needs_handoff_sync(self.token) {
+            Ok(Some(Duration::ZERO))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn prepare(&mut self) -> Result<Option<PreparedDeadlines>, DeadlineSourceError> {
+        if self.registry.needs_handoff_sync(self.token) {
+            self.due = true;
+            Ok(Some(PreparedDeadlines::new(1)))
+        } else {
+            self.due = false;
+            Ok(None)
+        }
+    }
+
+    fn execute_next(&mut self) -> Result<bool, DeadlineSourceError> {
+        if self.due {
+            self.due = false;
+            self.registry.flush_handoff_sync(self.token);
+        }
+        Ok(false)
+    }
+}
+
 type ListenerFn = Rc<dyn Fn()>;
+
+struct ListenerEntry {
+    id: u64,
+    active: Rc<Cell<bool>>,
+    listener: ListenerFn,
+}
 
 struct RegistryState {
     next_id: u64,
     entries: Vec<OverlayEntry>,
     hosts: usize,
     next_listener_id: u64,
-    listeners: Vec<(u64, ListenerFn)>,
+    listeners: Vec<ListenerEntry>,
     diagnostics: VecDeque<OverlayDiagnostic>,
     toast_options: ToastOptions,
     toaster_entry: Option<OverlayEntryId>,
@@ -321,6 +390,7 @@ struct RegistryState {
     confirm_queue: VecDeque<QueuedConfirm>,
     next_host_token: u64,
     host_bindings: Vec<(u64, HostBinding)>,
+    handoff_pending: bool,
 }
 
 /// 应用内 overlay 宿主注册表。
@@ -374,6 +444,7 @@ impl OverlayRegistry {
                 confirm_queue: VecDeque::new(),
                 next_host_token: 1,
                 host_bindings: Vec::new(),
+                handoff_pending: false,
             })),
         }
     }
@@ -403,7 +474,7 @@ impl OverlayRegistry {
             });
             if kind == OverlayEntryKind::Toaster && state.toaster_entry.is_none() {
                 state.toaster_entry = Some(id);
-                Self::sync_host_signals(&state);
+                Self::sync_host_signals(&mut state);
             }
             if state.hosts == 0 {
                 Self::push_diagnostic(
@@ -453,7 +524,7 @@ impl OverlayRegistry {
                 needs_sync = false;
             }
             if needs_sync {
-                Self::sync_host_signals(&state);
+                Self::sync_host_signals(&mut state);
             }
             let listeners = if removed {
                 Self::snapshot_listeners(&state)
@@ -478,21 +549,41 @@ impl OverlayRegistry {
 
     /// 订阅注册表条目增删与宿主附着变化。
     pub fn subscribe(&self, listener: impl Fn() + 'static) -> OverlaySubscription {
+        let active = Rc::new(Cell::new(true));
         let id = {
             let mut state = self.state.borrow_mut();
             let id = state.next_listener_id;
             state.next_listener_id = id.wrapping_add(1).max(1);
-            state.listeners.push((id, Rc::new(listener)));
+            state.listeners.push(ListenerEntry {
+                id,
+                active: Rc::clone(&active),
+                listener: Rc::new(listener),
+            });
             id
         };
         let weak = Rc::downgrade(&self.state);
         OverlaySubscription {
             cancel: Some(Box::new(move || {
-                if let Some(state) = weak.upgrade()
+                // 先标记失效，即使嵌套重入取消无法获取可变借用也不会继续触发；
+                // 并把移除条目带出借用作用域再释放，防止用户析构重入借用冲突。
+                active.set(false);
+                let removed = if let Some(state) = weak.upgrade()
                     && let Ok(mut state) = state.try_borrow_mut()
                 {
-                    state.listeners.retain(|(entry_id, _)| *entry_id != id);
-                }
+                    let mut dropped = Vec::new();
+                    let mut idx = 0;
+                    while idx < state.listeners.len() {
+                        if state.listeners[idx].id == id || !state.listeners[idx].active.get() {
+                            dropped.push(state.listeners.swap_remove(idx));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    dropped
+                } else {
+                    Vec::new()
+                };
+                drop(removed);
             })),
         }
     }
@@ -579,7 +670,11 @@ impl OverlayRegistry {
     ///
     /// 若当前没有已挂载宿主，记录 [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`。
     pub fn toast(&self, request: ToastRequest) -> Option<ToastId> {
-        let (queue, listeners) = {
+        enum ToastSink {
+            Mounting(StagedToastQueue),
+            Ready(ToastQueue),
+        }
+        let (sink, listeners) = {
             let mut state = self.state.borrow_mut();
             if state.hosts == 0 {
                 Self::push_diagnostic(
@@ -600,22 +695,28 @@ impl OverlayRegistry {
                 state.toaster_entry = Some(id);
                 mounted_now = true;
             }
-            if mounted_now {
-                Self::sync_host_signals(&state);
+            if mounted_now || state.handoff_pending {
+                Self::sync_host_signals(&mut state);
             }
-            let queue = state
+            let sink = state
                 .host_bindings
                 .first()
-                .map(|(_, binding)| binding.toast_queue.clone());
+                .map(|(_, binding)| match &binding.stage {
+                    HostStage::Mounting(staged) => ToastSink::Mounting(staged.clone()),
+                    HostStage::Ready(slots) => ToastSink::Ready(slots.toast_queue.clone()),
+                });
             let listeners = if mounted_now {
                 Self::snapshot_listeners(&state)
             } else {
                 Vec::new()
             };
-            (queue, listeners)
+            (sink, listeners)
         };
         self.invoke_listeners(listeners);
-        queue?.push(request)
+        match sink? {
+            ToastSink::Mounting(staged) => staged.push(request),
+            ToastSink::Ready(queue) => queue.push(request),
+        }
     }
 
     /// 关闭内建 `ToastHost` 中的一条 toast。
@@ -632,14 +733,53 @@ impl OverlayRegistry {
             .borrow()
             .host_bindings
             .first()
-            .map(|(_, binding)| binding.toast_queue.clone())
+            .and_then(|(_, binding)| match &binding.stage {
+                HostStage::Ready(slots) => Some(slots.toast_queue.clone()),
+                HostStage::Mounting(_) => None,
+            })
     }
 
-    pub(crate) fn initial_slot_flags(&self) -> (bool, bool, bool) {
+    pub(crate) fn allocate_host_token(&self) -> u64 {
+        let mut state = self.state.borrow_mut();
+        let token = state.next_host_token;
+        state.next_host_token = token.wrapping_add(1).max(1);
+        token
+    }
+
+    /// 原子登记正在挂载的 `<OverlayHost>`（含 `hosts += 1` 与暂存队列）并拍下附着监听器快照。
+    ///
+    /// 调用方须先向 runtime 登记 `on_cleanup` 再调用 [`notify_host_attached`](Self::notify_host_attached)，
+    /// 保证监听器重入调用 `confirm()` / `toast()` 或 panic 时均不丢条目、不泄漏宿主计数。
+    pub(crate) fn begin_host_mount(
+        &self,
+        token: u64,
+        staged_queue: StagedToastQueue,
+        deadline: DeadlineRegistration,
+    ) -> Vec<(u64, Rc<Cell<bool>>, ListenerFn)> {
+        let mut state = self.state.borrow_mut();
+        state.hosts += 1;
+        state.host_bindings.push((
+            token,
+            HostBinding {
+                stage: HostStage::Mounting(staged_queue),
+                deadline: Some(deadline),
+            },
+        ));
+        Self::snapshot_listeners(&state)
+    }
+
+    pub(crate) fn notify_host_attached(&self, listeners: Vec<(u64, Rc<Cell<bool>>, ListenerFn)>) {
+        self.invoke_listeners(listeners);
+    }
+
+    pub(crate) fn initial_slot_flags_for(&self, token: u64) -> (bool, bool, bool) {
         let state = self.state.borrow();
-        // 若已有主宿主在渲染，后挂载的备用宿主初始化为全关，避免同时渲染两份对话框；
-        // 主宿主卸载后备用宿主立即接管并同步信号。
-        if !state.host_bindings.is_empty() {
+        // 只有当前排在首位的宿主渲染活动条目；备用宿主初始化为全关，避免同时渲染两份对话框。
+        let is_primary = state
+            .host_bindings
+            .first()
+            .is_some_and(|(id, _)| *id == token);
+        if !is_primary {
             return (false, false, false);
         }
         let toaster = state.toaster_entry.is_some();
@@ -651,24 +791,67 @@ impl OverlayRegistry {
         (toaster, a, b)
     }
 
-    pub(crate) fn bind_host(&self, binding: HostBinding) -> u64 {
+    pub(crate) fn finish_host_mount(&self, token: u64, slots: HostSlots) {
         let mut state = self.state.borrow_mut();
-        let token = state.next_host_token;
-        state.next_host_token = token.wrapping_add(1).max(1);
-        state.host_bindings.push((token, binding));
-        token
+        if let Some((_, binding)) = state.host_bindings.iter_mut().find(|(id, _)| *id == token) {
+            binding.stage = HostStage::Ready(slots);
+        }
     }
 
-    pub(crate) fn unbind_host(&self, token: u64) {
+    /// `<OverlayHost>` 卸载清理入口：不在 `on_cleanup`（`disposing > 0`）中调用 `Signal::set`，
+    /// 而是标记交接待同步并唤醒备用宿主的零延迟截止来源。
+    pub(crate) fn unmount_host(&self, token: u64) {
+        let (removed_binding, handoff_reg) = {
+            let mut state = self.state.borrow_mut();
+            let was_primary = state
+                .host_bindings
+                .first()
+                .is_some_and(|(id, _)| *id == token);
+            let removed = state
+                .host_bindings
+                .iter()
+                .position(|(id, _)| *id == token)
+                .map(|index| state.host_bindings.remove(index));
+            let reg = if was_primary && !state.host_bindings.is_empty() {
+                state.handoff_pending = true;
+                state
+                    .host_bindings
+                    .first()
+                    .and_then(|(_, binding)| binding.deadline.clone())
+            } else {
+                if state.host_bindings.is_empty() {
+                    state.handoff_pending = false;
+                }
+                None
+            };
+            (removed, reg)
+        };
+        drop(removed_binding);
+        if let Some(reg) = handoff_reg {
+            reg.note_schedule_changed();
+        }
+        self.detach_host_one();
+    }
+
+    fn needs_handoff_sync(&self, token: u64) -> bool {
+        let state = self.state.borrow();
+        state.handoff_pending
+            && state.host_bindings.first().is_some_and(|(id, binding)| {
+                *id == token && matches!(binding.stage, HostStage::Ready(_))
+            })
+    }
+
+    fn flush_handoff_sync(&self, token: u64) {
         let mut state = self.state.borrow_mut();
-        let was_primary = state
+        if !state.handoff_pending {
+            return;
+        }
+        let is_primary = state
             .host_bindings
             .first()
             .is_some_and(|(id, _)| *id == token);
-        state.host_bindings.retain(|(id, _)| *id != token);
-        // 若卸载的是主宿主且仍有存活备用宿主，立即将当前活动条目同步给新主宿主。
-        if was_primary && !state.host_bindings.is_empty() {
-            Self::sync_host_signals(&state);
+        if is_primary {
+            Self::sync_host_signals(&mut state);
         }
     }
 
@@ -789,25 +972,30 @@ impl OverlayRegistry {
         Self::sync_host_signals(state);
     }
 
-    fn sync_host_signals(state: &RegistryState) {
+    fn sync_host_signals(state: &mut RegistryState) {
         let Some((_, binding)) = state.host_bindings.first() else {
+            state.handoff_pending = false;
+            return;
+        };
+        let HostStage::Ready(slots) = &binding.stage else {
             return;
         };
         let toaster_on = state.toaster_entry.is_some();
-        if binding.toaster_mounted.get() != toaster_on {
-            binding.toaster_mounted.set(toaster_on);
+        if slots.toaster_mounted.get() != toaster_on {
+            slots.toaster_mounted.set(toaster_on);
         }
         let (a_on, b_on) = match &state.active_confirm {
             Some(active) if active.slot_even => (true, false),
             Some(_) => (false, true),
             None => (false, false),
         };
-        if binding.slot_a_open.get() != a_on {
-            binding.slot_a_open.set(a_on);
+        if slots.slot_a_open.get() != a_on {
+            slots.slot_a_open.set(a_on);
         }
-        if binding.slot_b_open.get() != b_on {
-            binding.slot_b_open.set(b_on);
+        if slots.slot_b_open.get() != b_on {
+            slots.slot_b_open.set(b_on);
         }
+        state.handoff_pending = false;
     }
 
     fn alloc_id(state: &mut RegistryState) -> OverlayEntryId {
@@ -829,22 +1017,32 @@ impl OverlayRegistry {
             .push_back(OverlayDiagnostic { kind, entry_kind });
     }
 
-    fn snapshot_listeners(state: &RegistryState) -> Vec<(u64, ListenerFn)> {
+    fn snapshot_listeners(state: &RegistryState) -> Vec<(u64, Rc<Cell<bool>>, ListenerFn)> {
         state
             .listeners
             .iter()
-            .map(|(id, listener)| (*id, Rc::clone(listener)))
+            .filter(|entry| entry.active.get())
+            .map(|entry| {
+                (
+                    entry.id,
+                    Rc::clone(&entry.active),
+                    Rc::clone(&entry.listener),
+                )
+            })
             .collect()
     }
 
-    fn invoke_listeners(&self, listeners: Vec<(u64, ListenerFn)>) {
-        for (id, listener) in listeners {
+    fn invoke_listeners(&self, listeners: Vec<(u64, Rc<Cell<bool>>, ListenerFn)>) {
+        for (id, active, listener) in listeners {
+            if !active.get() {
+                continue;
+            }
             let alive = self
                 .state
                 .borrow()
                 .listeners
                 .iter()
-                .any(|(entry_id, _)| *entry_id == id);
+                .any(|entry| entry.id == id && entry.active.get());
             if alive {
                 listener();
             }
