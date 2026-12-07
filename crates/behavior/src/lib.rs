@@ -33,6 +33,9 @@
 //! 记忆/首选 stop，以及经注入时钟结算的 typeahead 累积与重复字符循环。
 //! 它组合 runtime 的确定性 roving 模型与内核命令，不拥有渲染或焦点作用域。
 //!
+//! [`shortcuts`] 是应用内分层快捷键注册表：键与修饰键解析、命名 scope、按弹层栈
+//! 层序裁决、阻塞层暂停下层快捷键、文本输入焦点门、重复按键门与 Escape 让位。
+//!
 //! [`popup`] 是 popover、tooltip、select、dialog、menu 与 toast 共享的
 //! overlay 栈：打开/关闭阶段、嵌套关闭顺序、dismiss 原因矩阵、焦点恢复与
 //! 受控 open 提案。它只读事件、产出命令，不读取几何或实现第二套焦点作用域。
@@ -81,6 +84,7 @@ pub mod pressable;
 pub mod radio;
 pub mod roving;
 pub mod selection;
+pub mod shortcuts;
 pub mod tabs;
 pub mod toast;
 pub mod toggle;
