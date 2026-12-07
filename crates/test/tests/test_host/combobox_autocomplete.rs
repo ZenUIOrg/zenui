@@ -1397,20 +1397,31 @@ fn rtl_places_the_popup_on_the_logical_start_side() {
     fn RtlProbe() -> MountResult<MountPlan> {
         reset_log();
         view! {
-            <Combobox
-                label="RTL choice"
-                value={ComboboxText::Uncontrolled(String::new())}
-                selected={Vec::<String>::new()}
-                items={entries()}
-                on_input={record_input}
-                on_select={record_change}
-                options={ComboboxOptions::new()
-                    .direction(zenui::ui::behavior::roving::RovingDirection::Rtl)}
-                handle={ComboboxHandle::new()}
-            />
+            <view class="p-8" style:width={once(px(320.0))}>
+                <Combobox
+                    label="RTL choice"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={entries()}
+                    on_input={record_input}
+                    on_select={record_change}
+                    options={ComboboxOptions::new()
+                        .direction(zenui::ui::behavior::roving::RovingDirection::Rtl)}
+                    handle={ComboboxHandle::new()}
+                />
+            </view>
         }
     }
-    let (mut app, window) = shown(|_| view! { <RtlProbe /> });
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <RtlProbe /> }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    app.host_mut().set_direction(Direction::Rtl);
+    let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.focus("RTL choice").expect("focus");
     win.key(Key::ArrowDown, mods()).expect("open");
@@ -1424,8 +1435,14 @@ fn rtl_places_the_popup_on_the_logical_start_side() {
     let placement = scene.placement(overlay).expect("resolved placement");
     assert_eq!(
         placement.align(),
-        zenui::style::vocabulary::PlacementAlign::End,
-        "RTL aligns the popup to the input's right edge"
+        zenui::style::vocabulary::PlacementAlign::Start,
+        "Combobox passes logical Start so overlay::place mirrors it once in RTL"
+    );
+    let anchor = placement.anchor_rect().expect("anchor rect");
+    let overlay_rect = scene.node(overlay).expect("overlay node").rect();
+    assert!(
+        ((overlay_rect.x + overlay_rect.width) - (anchor.x + anchor.width)).abs() < 1.0,
+        "RTL window aligns Combobox popup right edge to input right edge (logical start): overlay={overlay_rect:?} anchor={anchor:?}"
     );
 }
 

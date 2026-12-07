@@ -1597,3 +1597,288 @@ fn controlled_popover_open_preemption_hover_presync_and_async_outside_press() {
         "async OutsidePress writeback must preserve OutsidePress reason and not restore focus to trigger"
     );
 }
+
+#[test]
+fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_preserve_close() {
+    use zenui::ui::behavior::kernel::ChangeOptions;
+
+    // 1. 受控父级延迟关闭（来源 Agent）必须把 `ParentClose + Agent` 级联到已打开的子 Popover，
+    //    而不是退化成 `Programmatic`。
+    let parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let parent_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let child_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let parent_slot = Rc::clone(&parent_slot);
+        let parent_sig_slot = Rc::clone(&parent_sig_slot);
+        let child_events = Rc::clone(&child_events);
+        move || {
+            let parent_open = signal(true);
+            *parent_sig_slot.borrow_mut() = Some(parent_open);
+            let parent = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(parent_open))
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {
+                        // 故意异步延迟写回。
+                    }),
+            )?;
+            let child_cb = Rc::clone(&child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        child_cb
+                            .borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *parent_slot.borrow_mut() = Some(parent.clone());
+            view! {
+                <Popover
+                    label="AsyncParent"
+                    trigger_label="AsyncParent trigger"
+                    controller={parent}
+                    trigger={trigger("AsyncParent")}
+                >
+                    <Popover
+                        label="AsyncChild"
+                        trigger_label="AsyncChild trigger"
+                        controller={child}
+                        trigger={trigger("AsyncChild")}
+                    >
+                        <text>"Child body"</text>
+                    </Popover>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount nested async close popover");
+
+    let parent_ctrl = parent_slot.borrow().clone().expect("parent ctrl");
+    let parent_sig = parent_sig_slot.borrow().expect("parent sig");
+    let scope1 = rt1.task_scope();
+    let t_close = rt1.spawn_task(scope1, |_| ()).expect("spawn agent close");
+    rt1.task_done(t_close, {
+        let p = parent_ctrl.clone();
+        move |_| {
+            p.close_with_options(ChangeOptions::new().with_source(ChangeSource::Agent));
+            Ok(())
+        }
+    })
+    .expect("task agent close");
+    rt1.settle_tasks().expect("settle agent close");
+    rt1.settle_observations().expect("obs pending close");
+    assert!(parent_ctrl.is_open());
+    assert!(child_events.borrow().is_empty());
+
+    let t_wb = rt1.spawn_task(scope1, |_| ()).expect("spawn writeback");
+    rt1.task_done(t_wb, move |_| {
+        parent_sig.set(false);
+        Ok(())
+    })
+    .expect("task writeback");
+    rt1.settle_tasks().expect("settle writeback");
+    rt1.settle_observations().expect("obs writeback");
+    assert!(!parent_ctrl.is_open());
+    assert_eq!(
+        *child_events.borrow(),
+        vec![(false, ChangeReason::ParentClose, ChangeSource::Agent)],
+        "delayed controlled parent close must forward original ChangeSource to child cascade"
+    );
+
+    // 2. 受控悬停 Popover（`CLICK | HOVER`）异步写回打开：
+    //    不得抢走键盘焦点、离开后能关闭，且悬停打开期间点击触发器应固定（不立刻关闭）。
+    let hover_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let hover_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let hover_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let hover_slot = Rc::clone(&hover_slot);
+        let hover_sig_slot = Rc::clone(&hover_sig_slot);
+        let hover_events = Rc::clone(&hover_events);
+        move || {
+            let open_sig = signal(false);
+            *hover_sig_slot.borrow_mut() = Some(open_sig);
+            let ev_cb = Rc::clone(&hover_events);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::CLICK | PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        ev_cb.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *hover_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="KeepFocus">"Keep"</button>
+                    <Popover
+                        label="AsyncHoverPanel"
+                        trigger_label="AsyncHover trigger"
+                        controller={ctrl}
+                        trigger={trigger("AsyncHover")}
+                    >
+                        <button aria:label="InsidePanel">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount async hover popover");
+
+    let hover_ctrl = hover_slot.borrow().clone().expect("hover ctrl");
+    let hover_sig = hover_sig_slot.borrow().expect("hover sig");
+    let keep_id = label_id(&rt2, "KeepFocus");
+    let hover_trigger = label_id(&rt2, "AsyncHover trigger");
+    rt2.focus_node(keep_id).expect("focus keep");
+    send_pointer(
+        &mut rt2,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hover_trigger),
+    );
+    // 中间先结算一次观察（仍为 false），再由后续任务写回 true。
+    rt2.settle_observations().expect("obs while closed");
+    assert!(!hover_ctrl.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t_open = rt2.spawn_task(scope2, |_| ()).expect("spawn hover open");
+    rt2.task_done(t_open, move |_| {
+        hover_sig.set(true);
+        Ok(())
+    })
+    .expect("task hover open");
+    rt2.settle_tasks().expect("settle hover open");
+    rt2.settle_observations().expect("obs hover open");
+    assert!(hover_ctrl.is_open());
+    assert_eq!(
+        rt2.presentation().expect("snapshot").focus(),
+        Some(keep_id),
+        "controlled async hover open must not steal keyboard focus"
+    );
+
+    // 悬停打开后点击触发器应固定面板，不提出关闭提案。
+    rt2.click_node(hover_trigger).expect("click to pin");
+    assert_eq!(
+        *hover_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "clicking trigger while hover-opened must pin instead of proposing close"
+    );
+
+    // 再次从关闭态异步悬停打开，不点击固定，直接指针离开 -> 必须提出 `TriggerHover` 关闭。
+    let t_reset = rt2.spawn_task(scope2, |_| ()).expect("spawn reset");
+    rt2.task_done(t_reset, move |_| {
+        hover_sig.set(false);
+        Ok(())
+    })
+    .expect("task reset");
+    rt2.settle_tasks().expect("settle reset");
+    rt2.settle_observations().expect("obs reset");
+    send_pointer(
+        &mut rt2,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(keep_id),
+    );
+    send_pointer(
+        &mut rt2,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hover_trigger),
+    );
+    let t_open2 = rt2.spawn_task(scope2, |_| ()).expect("spawn hover open 2");
+    rt2.task_done(t_open2, move |_| {
+        hover_sig.set(true);
+        Ok(())
+    })
+    .expect("task hover open 2");
+    rt2.settle_tasks().expect("settle hover open 2");
+    rt2.settle_observations().expect("obs hover open 2");
+    assert!(hover_ctrl.is_open());
+    send_pointer(
+        &mut rt2,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(keep_id),
+    );
+    assert_eq!(
+        hover_events.borrow().last().copied(),
+        Some((false, ChangeReason::TriggerHover)),
+        "controlled async hover open must dismiss on pointer leave"
+    );
+
+    // 3. 受控悬停 Popover 在 `OutsidePress` 待异步写回期间发生被动悬停进入：
+    //    不得清掉待消费的 `OutsidePress` 原因，延迟写回 `false` 后焦点不能被错误拉回 trigger。
+    let passive_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let passive_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let passive_slot = Rc::clone(&passive_slot);
+        let passive_sig_slot = Rc::clone(&passive_sig_slot);
+        move || {
+            let open_sig = signal(true);
+            *passive_sig_slot.borrow_mut() = Some(open_sig);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::CLICK | PopoverTrigger::HOVER)
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {}),
+            )?;
+            *passive_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="OutsideBtn">"Outside"</button>
+                    <Popover
+                        label="PassiveHoverClose"
+                        trigger_label="PassiveHover trigger"
+                        controller={ctrl}
+                        trigger={trigger("PassiveHover")}
+                    >
+                        <text>"Body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount passive hover close popover");
+
+    let passive_ctrl = passive_slot.borrow().clone().expect("passive ctrl");
+    let passive_sig = passive_sig_slot.borrow().expect("passive sig");
+    let outside_btn = label_id(&rt3, "OutsideBtn");
+    let passive_trigger = label_id(&rt3, "PassiveHover trigger");
+    rt3.focus_node(outside_btn).expect("focus outside");
+    let scope3 = rt3.task_scope();
+    let t_out = rt3.spawn_task(scope3, |_| ()).expect("spawn outside");
+    rt3.task_done(t_out, {
+        let c = passive_ctrl.clone();
+        move |_| {
+            c.outside_press_with_source(Some(ChangeSource::Mouse));
+            Ok(())
+        }
+    })
+    .expect("task outside");
+    rt3.settle_tasks().expect("settle outside");
+    // 在父级异步写回前，指针被动滑过 trigger：不得抹掉 pending OutsidePress。
+    send_pointer(
+        &mut rt3,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(passive_trigger),
+    );
+    let t_wb3 = rt3.spawn_task(scope3, |_| ()).expect("spawn wb3");
+    rt3.task_done(t_wb3, move |_| {
+        passive_sig.set(false);
+        Ok(())
+    })
+    .expect("task wb3");
+    rt3.settle_tasks().expect("settle wb3");
+    rt3.settle_observations().expect("obs wb3");
+    assert!(!passive_ctrl.is_open());
+    assert_ne!(
+        rt3.presentation().expect("snapshot").focus(),
+        Some(passive_trigger),
+        "passive pointer hover during pending async OutsidePress must not clear reason or restore focus to trigger"
+    );
+}

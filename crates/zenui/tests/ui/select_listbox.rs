@@ -1009,4 +1009,74 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
         Some("Delta"),
         "controlled Select opened asynchronously via ArrowUp must activate and focus the last enabled item"
     );
+
+    // 3. 独立受控 Select：父级忽略 ArrowUp（保持 open=false 并结算观察）后再被动打开 ->
+    //    不得残留末项定位意图，也不能在单选模式下误改选择或触发 on_change。
+    let handle3 = SelectHandle::new();
+    let sig3_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let changes3: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let sig_slot = Rc::clone(&sig3_slot);
+        let changes = Rc::clone(&changes3);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let changes_cb = Rc::clone(&changes);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="RefusedArrowUpSelect"
+                    on_change={move |keys: Vec<String>, _| changes_cb.borrow_mut().push(keys)}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {
+                            // 故意忽略打开提案。
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount refused arrow-up select");
+
+    let open_sig3 = sig3_slot.borrow().expect("open_sig3");
+    let trigger3 = rt3
+        .presentation()
+        .expect("snapshot")
+        .find_label("RefusedArrowUpSelect")
+        .expect("trigger3")
+        .id();
+    rt3.focus_node(trigger3).expect("focus trigger3");
+    rt3.keydown_node(trigger3, Key::ArrowUp)
+        .expect("refused arrow up");
+    rt3.settle_observations().expect("obs refused arrow up");
+    assert!(!handle3.is_open());
+
+    let scope3 = rt3.task_scope();
+    let t_passive = rt3.spawn_task(scope3, |_| ()).expect("spawn passive open");
+    rt3.task_done(t_passive, move |_| {
+        open_sig3.set(true);
+        Ok(())
+    })
+    .expect("task passive open");
+    rt3.settle_tasks().expect("settle passive open");
+    rt3.settle_observations().expect("obs passive open");
+    assert!(handle3.is_open());
+    let snap3 = rt3.presentation().expect("snapshot 3");
+    let focused3 = snap3
+        .focus()
+        .and_then(|id| snap3.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        focused3,
+        Some("Alpha"),
+        "refused controlled ArrowUp must not leak last-item positioning into a later passive open"
+    );
+    assert!(
+        changes3.borrow().is_empty(),
+        "passive open after refused ArrowUp must not mutate selection or emit on_change"
+    );
 }

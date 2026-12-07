@@ -1078,4 +1078,152 @@ fn controlled_menu_trigger_arrow_up_respects_preemption_and_async_open() {
         Some("format"),
         "controlled DropdownMenu opened asynchronously via ArrowUp must activate last item"
     );
+
+    // 3. 受控拒绝 ArrowUp（父级保持 open=false 跨过观察结算）后再由父级被动置 open=true：
+    //    不得残留上次 ArrowUp 的末项定位意图，活动项应从首项 `"open"` 开始。
+    let handle3 = MenuHandle::new();
+    let sig3_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let sig_slot = Rc::clone(&sig3_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <DropdownMenu
+                    trigger="RefusedArrowUpMenu"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("RefusedArrowUpMenu")
+                        .open(open_sig)
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount refused arrow-up menu");
+
+    let open_sig3 = sig3_slot.borrow().expect("open_sig3");
+    let trigger3 = rt3
+        .presentation()
+        .expect("snapshot")
+        .find_label("RefusedArrowUpMenu")
+        .expect("trigger3")
+        .id();
+    rt3.focus_node(trigger3).expect("focus trigger3");
+    rt3.keydown_node(trigger3, Key::ArrowUp)
+        .expect("refused arrow up 3");
+    rt3.settle_observations()
+        .expect("settle refused arrow up 3");
+    assert!(!handle3.is_open());
+
+    let scope3 = rt3.task_scope();
+    let t_passive = rt3.spawn_task(scope3, |_| ()).expect("spawn passive open");
+    rt3.task_done(t_passive, move |_| {
+        open_sig3.set(true);
+        Ok(())
+    })
+    .expect("task passive open");
+    rt3.settle_tasks().expect("settle passive open");
+    rt3.settle_observations().expect("obs passive open");
+    assert!(handle3.is_open());
+    assert_eq!(
+        handle3.active_key().as_deref(),
+        Some("new"),
+        "refused controlled ArrowUp must not leak end-item positioning into a later passive open"
+    );
+
+    // 4. 受控打开态收到 OutsidePress 等待异步关闭期间，被动悬停菜单项不得抹掉 OutsidePress 原因：
+    //    延迟写回 open=false 后不得把焦点误拉回 trigger。
+    let handle4 = MenuHandle::new();
+    let sig4_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle4.clone();
+        let sig_slot = Rc::clone(&sig4_slot);
+        move || {
+            let open_sig = signal(true);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <view>
+                    <button aria:label="MenuOutside">"Outside"</button>
+                    <DropdownMenu
+                        trigger="PassiveHoverMenu"
+                        items={entries()}
+                        on_select={move |_selection: MenuSelection| {}}
+                        options={DropdownMenuOptions::new()
+                            .label("PassiveHoverMenu")
+                            .open(open_sig)
+                            .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                        handle={handle}
+                    />
+                </view>
+            }
+        }
+    })
+    .expect("mount passive hover menu");
+
+    let open_sig4 = sig4_slot.borrow().expect("open_sig4");
+    let trigger4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("PassiveHoverMenu")
+        .expect("trigger4")
+        .id();
+    let outside4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("MenuOutside")
+        .expect("outside4")
+        .id();
+    let wrap_item = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("Word wrap")
+        .expect("Word wrap item")
+        .id();
+    rt4.focus_node(outside4).expect("focus outside4");
+    let scope4 = rt4.task_scope();
+    let t_out4 = rt4.spawn_task(scope4, |_| ()).expect("spawn outside 4");
+    rt4.task_done(t_out4, {
+        let h = handle4.clone();
+        move |_| {
+            h.outside_press_with_source(ChangeSource::Mouse);
+            Ok(())
+        }
+    })
+    .expect("task outside 4");
+    rt4.settle_tasks().expect("settle outside 4");
+
+    // 指针被动悬停到菜单项上。
+    let rect = Rect::new(0.0, 0.0, 120.0, 32.0);
+    let path = HitPath::new(vec![HitLevel::new(wrap_item, rect)]);
+    rt4.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_hit_path(Some(path)),
+    )
+    .expect("hover menu item");
+
+    let t_wb4 = rt4.spawn_task(scope4, |_| ()).expect("spawn wb 4");
+    rt4.task_done(t_wb4, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task wb 4");
+    rt4.settle_tasks().expect("settle wb 4");
+    rt4.settle_observations().expect("obs wb 4");
+    assert!(!handle4.is_open());
+    assert_ne!(
+        rt4.presentation().expect("snapshot").focus(),
+        Some(trigger4),
+        "passive menu item hover during pending async OutsidePress must not restore focus to trigger"
+    );
 }

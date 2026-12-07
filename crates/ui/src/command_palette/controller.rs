@@ -294,6 +294,8 @@ struct PaletteCore {
     /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
     initializing: bool,
     open_gate: crate::overlay_shell::OpenChangeGate,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: bool,
 }
 
 impl CommandPaletteController {
@@ -357,6 +359,7 @@ impl CommandPaletteController {
             query_controlled,
             initializing: true,
             open_gate: crate::overlay_shell::OpenChangeGate::new(),
+            pending_async_close: false,
         };
         core.commit_initial_open();
         core.initializing = false;
@@ -375,16 +378,21 @@ impl CommandPaletteController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
-                    let id = core.id;
-                    let mut ignored = Vec::new();
-                    core.apply_event(
-                        PopupEvent::SyncOpen {
-                            id,
-                            open,
-                            reason: ChangeReason::Imperative,
-                        },
-                        &mut ignored,
-                    )
+                    if open && core.pending_async_close && core.stack.is_open(core.id) {
+                        (false, None)
+                    } else {
+                        core.pending_async_close = false;
+                        let id = core.id;
+                        let mut ignored = Vec::new();
+                        core.apply_event(
+                            PopupEvent::SyncOpen {
+                                id,
+                                open,
+                                reason: ChangeReason::Imperative,
+                            },
+                            &mut ignored,
+                        )
+                    }
                 };
                 if let Some((handler, text)) = query_callback {
                     handler.call(text);
@@ -489,6 +497,7 @@ impl CommandPaletteController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.pending_async_close = false;
             let gate = core.open_gate.clone();
             let gate_before = gate.generation();
             let (changed, cb) = core.sync_from_source();
@@ -529,6 +538,7 @@ impl CommandPaletteController {
     pub fn sync(&self) {
         self.controller.write("sync", |core| {
             if let Ok(mut core) = core.try_borrow_mut() {
+                core.pending_async_close = false;
                 core.request_observation();
             }
         });
@@ -567,6 +577,7 @@ impl CommandPaletteController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
             };
+            core.pending_async_close = false;
             let gate = core.open_gate.clone();
             let gate_before = gate.generation();
             let (changed, cb) = core.sync_from_source();
@@ -585,6 +596,7 @@ impl CommandPaletteController {
             .try_borrow()
             .is_ok_and(|core| core.stack.is_open(core.id));
         if !is_open {
+            gate.note_noop_target(false);
             return false;
         }
         self.dispatch_change(PopupEvent::Escape, source, false);
@@ -605,7 +617,15 @@ impl CommandPaletteController {
                 let Ok(mut core) = core_rc.try_borrow_mut() else {
                     return;
                 };
-                let (mut changed, mut cb) = core.sync_from_source();
+                let preserve_async_close = core.pending_async_close
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                let (mut changed, mut cb) = if preserve_async_close {
+                    (false, None)
+                } else {
+                    core.pending_async_close = false;
+                    core.sync_from_source()
+                };
                 let id = core.id;
                 let mut ignored = Vec::new();
                 let (c2, cb2) = core.apply_event(PopupEvent::EnterFinished { id }, &mut ignored);
@@ -631,7 +651,15 @@ impl CommandPaletteController {
                 let Ok(mut core) = core_rc.try_borrow_mut() else {
                     return;
                 };
-                let (mut changed, mut cb) = core.sync_from_source();
+                let preserve_async_close = core.pending_async_close
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                let (mut changed, mut cb) = if preserve_async_close {
+                    (false, None)
+                } else {
+                    core.pending_async_close = false;
+                    core.sync_from_source()
+                };
                 let id = core.id;
                 let mut ignored = Vec::new();
                 let (c2, cb2) = core.apply_event(PopupEvent::ExitFinished { id }, &mut ignored);
@@ -668,6 +696,7 @@ impl CommandPaletteController {
                 let Ok(mut core) = core_rc.try_borrow_mut() else {
                     return;
                 };
+                core.pending_async_close = false;
                 let gate = core.open_gate.clone();
                 let gate_before = gate.generation();
                 let (pre_changed, pre_query_cb) = core.sync_from_source();
@@ -725,6 +754,7 @@ impl CommandPaletteController {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
+                    core.pending_async_close = false;
                     let res = core.sync_from_source();
                     core.request_observation();
                     res
@@ -745,10 +775,18 @@ impl CommandPaletteController {
             let mut ignored = Vec::new();
             let (mut changed, mut query_cb) = core.apply_event(event, &mut ignored);
             if controlled {
-                let (c2, cb2) = core.sync_from_source();
-                changed |= c2;
-                if cb2.is_some() {
-                    query_cb = cb2;
+                let awaiting_async_close = !target_open
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                if awaiting_async_close {
+                    core.pending_async_close = true;
+                } else {
+                    core.pending_async_close = false;
+                    let (c2, cb2) = core.sync_from_source();
+                    changed |= c2;
+                    if cb2.is_some() {
+                        query_cb = cb2;
+                    }
                 }
                 core.request_observation();
             }
@@ -771,6 +809,7 @@ impl CommandPaletteController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.pending_async_close = false;
             let mut closes = Vec::new();
             let (changed, query_cb) = core.apply_event(event, &mut closes);
             (

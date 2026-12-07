@@ -55,7 +55,6 @@ pub(crate) struct SelectInner {
     pending_async_close: Cell<bool>,
     close_on_select: bool,
     pub(crate) clearable: bool,
-    pub(crate) direction: zenui_behavior::roving::RovingDirection,
     pub(crate) access_key: Option<char>,
     pub(crate) max_height: zenui_style::Length,
 }
@@ -272,7 +271,6 @@ pub(crate) fn mount(
         pending_async_close: Cell::new(false),
         close_on_select,
         clearable: options.clearable,
-        direction: options.direction,
         access_key: options.access_key,
         max_height: options.max_height,
     });
@@ -399,6 +397,9 @@ impl SelectInner {
             return;
         }
         self.pending_async_close.set(false);
+        if !open {
+            self.pending_open_last.set(false);
+        }
         let id = self.id;
         self.dispatch_raw(
             PopupEvent::SyncOpen {
@@ -588,6 +589,9 @@ impl SelectInner {
             return true;
         }
         self.pending_async_close.set(false);
+        if !self.is_open() {
+            self.pending_open_last.set(false);
+        }
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before

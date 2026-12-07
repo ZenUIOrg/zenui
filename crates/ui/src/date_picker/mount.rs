@@ -151,8 +151,13 @@ pub(crate) fn mount_date_picker(
     let commit: Rc<dyn Fn(Option<ChangeSource>)> = {
         let provider = locale.clone();
         let handler = on_change.clone();
-        let disabled = disabled_dates.clone();
+        let disabled_dates = disabled_dates.clone();
+        let read_only = read_only.clone();
+        let disabled = disabled.clone();
         Rc::new(move |source: Option<ChangeSource>| {
+            if read_only.value_or(true) || disabled.value_or(true) {
+                return;
+            }
             let text = display.get();
             let current = date.get();
             match parse_typed(&provider, &text) {
@@ -172,7 +177,7 @@ pub(crate) fn mount_date_picker(
                     draft.set(None);
                     parse_failed.set(false);
                 }
-                ParsedDate::Date(parsed) if date_enabled(parsed, min, max, &disabled) => {
+                ParsedDate::Date(parsed) if date_enabled(parsed, min, max, &disabled_dates) => {
                     if current != Some(parsed) {
                         let reason = ChangeReason::InputCommit;
                         let details =

@@ -125,7 +125,8 @@ impl TooltipOptions {
         self
     }
 
-    /// 设置首选放置边；物理边，RTL 不镜像。
+    /// 设置首选放置边；物理边（`Top`/`Bottom`/`Left`/`Right`）不随 RTL 镜像，
+    /// 逻辑边（`Start`/`End`/`InlineStart`/`InlineEnd`）在 RTL 下按书写方向镜像。
     #[must_use]
     pub fn side(mut self, side: PlacementSide) -> Self {
         self.side = side;

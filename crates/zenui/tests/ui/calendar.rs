@@ -667,3 +667,65 @@ fn controlled_date_picker_presyncs_before_trigger_escape_and_enter_branches() {
         ]
     );
 }
+
+#[test]
+fn read_only_date_picker_does_not_commit_draft_on_enter() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let ro_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let committed: Rc<RefCell<Vec<Option<CivilDate>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ro_slot = Rc::clone(&ro_slot);
+        let committed = Rc::clone(&committed);
+        move || {
+            let ro_sig = signal(false);
+            *ro_slot.borrow_mut() = Some(ro_sig);
+            let committed_cb = Rc::clone(&committed);
+            view! {
+                <DatePicker
+                    label="ReadOnlyEnterDate"
+                    date={Some(date(2026, 3, 14))}
+                    on_change={move |next: Option<CivilDate>, _| {
+                        committed_cb.borrow_mut().push(next);
+                    }}
+                    options={DatePickerOptions::new()
+                        .today(date(2026, 3, 14))
+                        .read_only(ro_sig)}
+                />
+            }
+        }
+    })
+    .expect("mount read_only date picker");
+
+    let input = rt
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "text-input")
+        .expect("input")
+        .id();
+    // 可编辑时输入一个未提交的新日期草稿。
+    rt.focus_node(input).expect("focus");
+    rt.select_all_node(input).expect("select all");
+    rt.insert_text_node(input, "3/25/2026").expect("type draft");
+
+    // 切换为只读后再按 Enter：绝不可提交草稿或调用 on_change。
+    let ro_sig = ro_slot.borrow().expect("ro_sig");
+    let scope = rt.task_scope();
+    let t = rt.spawn_task(scope, |_| ()).expect("spawn ro");
+    rt.task_done(t, move |_| {
+        ro_sig.set(true);
+        Ok(())
+    })
+    .expect("task ro");
+    rt.settle_tasks().expect("settle ro");
+
+    rt.keydown_node(input, Key::Enter)
+        .expect("enter while read-only");
+    assert!(
+        committed.borrow().is_empty(),
+        "read-only DatePicker must not commit drafts or fire on_change on Enter"
+    );
+}

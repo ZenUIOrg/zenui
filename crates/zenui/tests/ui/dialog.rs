@@ -1095,4 +1095,46 @@ fn controlled_dialog_async_close_preserves_dismiss_reason_and_retries_on_refusal
         Some(ChangeReason::Imperative),
         "explicit sync() must clear pending async close reason"
     );
+
+    // 关闭态 `on_open_change(true)` 回调内重入调用 `escape()`：无操作目标 `false` 也必须取代外层打开。
+    let esc_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let mut rt_esc = Runtime::with_clock(FakeClock::new());
+    rt_esc
+        .mount({
+            let slot = Rc::clone(&esc_slot);
+            move || {
+                let holder = Rc::clone(&slot);
+                let ctrl = DialogController::new(DialogOptions::default().on_open_change(
+                    move |open: bool, _details: ChangeDetails| {
+                        if open && let Some(c) = holder.borrow().as_ref() {
+                            let _ = c.escape();
+                        }
+                    },
+                ))?;
+                *slot.borrow_mut() = Some(ctrl.clone());
+                view! {
+                    <Dialog title="ReentrantEscDialog" description="Desc" controller={ctrl}>
+                        <text>"Body"</text>
+                    </Dialog>
+                }
+            }
+        })
+        .expect("mount reentrant escape dialog");
+    let esc_ctrl = esc_slot.borrow().clone().expect("esc ctrl");
+    let esc_scope = rt_esc.task_scope();
+    let t_esc = rt_esc.spawn_task(esc_scope, |_| ()).expect("spawn open");
+    rt_esc
+        .task_done(t_esc, {
+            let c = esc_ctrl.clone();
+            move |_| {
+                c.open();
+                Ok(())
+            }
+        })
+        .expect("task open");
+    rt_esc.settle_tasks().expect("settle open");
+    assert!(
+        !esc_ctrl.is_open(),
+        "re-entrant escape() while closed inside on_open_change(true) must supersede outer open()"
+    );
 }

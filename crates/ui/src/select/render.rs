@@ -174,16 +174,14 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
 }
 
 fn overlay(inner: &Rc<SelectInner>) -> PlanNode {
-    let align = match inner.direction {
-        zenui_behavior::roving::RovingDirection::Ltr => PlacementAlign::Start,
-        _ => PlacementAlign::End,
-    };
+    // 场景放置层已按窗口书写方向把垂直边上的逻辑 `Start` 镜像到 RTL 右缘，
+    // 这里直接传逻辑 `Start`，避免与渲染层二次翻转。
     AnchoredSurface::new(
         Rc::clone(inner),
         inner.trigger(),
         Read::from(inner.open),
         PlacementSide::Bottom,
-        align,
+        PlacementAlign::Start,
         Read::Static(String::from("4")),
         None,
         listbox::panel_styles(),

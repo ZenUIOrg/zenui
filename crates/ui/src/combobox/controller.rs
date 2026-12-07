@@ -914,6 +914,9 @@ impl ComboboxInner {
             return;
         }
         self.pending_async_close.set(false);
+        if !open {
+            self.pending_open_arrow_up.set(false);
+        }
         let id = self.id;
         let _ = self.dispatch_raw(
             PopupEvent::SyncOpen {
@@ -930,6 +933,9 @@ impl ComboboxInner {
             return true;
         }
         self.pending_async_close.set(false);
+        if !self.is_open() {
+            self.pending_open_arrow_up.set(false);
+        }
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before
@@ -1062,6 +1068,10 @@ impl ComboboxInner {
     /// 输入框上的本地编辑；过滤与自动打开都发生在编辑提交之后。
     pub(crate) fn handle_input(&self, event: &mut InputEvent) {
         self.pending_item_commit.set(false);
+        if !self.sync_open_unless_preempted() {
+            return;
+        }
+        let gate_before = self.open_gate.generation();
         let next = event.value().to_owned();
         if !self.text_controlled {
             self.text.set(next.clone());
@@ -1079,6 +1089,13 @@ impl ComboboxInner {
         self.query.set(query.clone());
         self.sync_visible();
         if query.chars().count() < self.min_length {
+            return;
+        }
+        // 若 `on_input` 回调已通过控制器显式驱动开合，尊重其决定不再补发自动打开。
+        if self.open_gate.generation() != gate_before {
+            return;
+        }
+        if !self.sync_open_unless_preempted() {
             return;
         }
         if !self.is_open() {
@@ -1367,6 +1384,8 @@ impl ComboboxInner {
                 *self.model.borrow_mut() = next_model;
                 self.sync_controlled_selection();
                 self.refresh();
+                // 受控选择以父级同步后的已提交值为权威：父级未采纳新选择时保留原已提交标签，
+                // 避免覆盖输入框文本；仅当尚无已提交选择时回落到本次点击项的标签。
                 let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
                 self.query.set(String::new());
                 self.propose_text_if_changed(label);

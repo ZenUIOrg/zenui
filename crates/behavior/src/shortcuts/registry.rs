@@ -496,36 +496,75 @@ impl ShortcutRegistry {
 
     /// 列出在当前弹层栈与 scope 状态下可运行的全部快捷键（按注册先后顺序）。
     ///
-    /// `when` 守卫与动态按键提供者在释放内部借用之后求值，避免回调重入导致借用冲突。
+    /// `when` 守卫与动态按键提供者在释放内部借用之后求值，避免回调重入导致借用冲突；
+    /// 若求值期间回调修改了注册表、scope 或共享外部状态，则在有界次数内重跑至结果稳定。
     pub fn list<T: Clone>(&self, stack: &PopupStack<T>) -> Vec<ShortcutInfo> {
-        let (platform, entries) = {
-            let inner = self.inner.borrow();
-            (inner.platform, inner.entries.clone())
-        };
-        let mut out = Vec::new();
-        for entry in &entries {
-            if self.runnable_order(entry, stack).is_none() {
-                continue;
-            }
-            let Some(spec) = entry.keys.resolve() else {
-                continue;
+        let max_passes = self.inner.borrow().entries.len().saturating_add(4);
+        let mut prev_signature: Option<Vec<(ShortcutId, String)>> = None;
+        let mut last_out = Vec::new();
+        for _ in 0..max_passes {
+            let (platform, entries, start_version) = {
+                let inner = self.inner.borrow();
+                (inner.platform, inner.entries.clone(), inner.version)
             };
-            // 动态按键提供者自身可能注销条目或停用其 scope；求值后再确认仍有效。
-            if !self.is_registered(entry.id) || !self.is_scope_allowed(&entry.options.scope) {
+            let mut out = Vec::new();
+            let mut signature = Vec::new();
+            let mut seen_sensitive = false;
+            let mut needs_verify = false;
+            for entry in &entries {
+                if !self.is_registered(entry.id) {
+                    continue;
+                }
+                let is_dynamic = entry.keys.is_dynamic();
+                let has_when = entry.options.when.is_some();
+                if seen_sensitive && is_dynamic {
+                    needs_verify = true;
+                }
+                let Some(spec) = entry.keys.resolve() else {
+                    if is_dynamic {
+                        seen_sensitive = true;
+                    }
+                    continue;
+                };
+                if seen_sensitive && has_when {
+                    needs_verify = true;
+                }
+                if is_dynamic && has_when {
+                    needs_verify = true;
+                }
+                let runnable = self.runnable_order(entry, stack).is_some();
+                if is_dynamic || has_when {
+                    seen_sensitive = true;
+                }
+                if !runnable {
+                    continue;
+                }
+                signature.push((entry.id, spec.raw().to_owned()));
+                out.push(ShortcutInfo {
+                    id: entry.id,
+                    keys: spec.raw().to_owned(),
+                    hint: spec.hint(platform),
+                    aria_keyshortcuts: spec.aria_keyshortcuts(platform),
+                    description: entry.options.description.clone(),
+                    scope: entry.options.scope.clone(),
+                });
+            }
+            // 注册表条目或 scope 发生变化时，放弃本次候选并基于最新状态重跑。
+            if self.inner.borrow().version != start_version {
+                prev_signature = None;
+                last_out = out;
                 continue;
             }
-            out.push(ShortcutInfo {
-                id: entry.id,
-                keys: spec.raw().to_owned(),
-                hint: spec.hint(platform),
-                aria_keyshortcuts: spec.aria_keyshortcuts(platform),
-                description: entry.options.description.clone(),
-                scope: entry.options.scope.clone(),
-            });
+            if needs_verify && prev_signature.as_ref() != Some(&signature) {
+                prev_signature = Some(signature);
+                last_out = out;
+                continue;
+            }
+            return out;
         }
-        // 后续条目的 `when` 或动态按键回调可能注销先收录条目或停用其 scope；返回前按实时注册表过滤。
-        out.retain(|info| self.is_registered(info.id) && self.is_scope_allowed(&info.scope));
-        out
+        // 回调持续振荡达到上限时，按实时注册表过滤后返回最后一轮结果。
+        last_out.retain(|info| self.is_registered(info.id) && self.is_scope_allowed(&info.scope));
+        last_out
     }
 
     /// 按当前弹层栈与输入事实解析胜出的快捷键标识，不调用处理器。
@@ -568,30 +607,47 @@ impl ShortcutRegistry {
             return None;
         }
         let max_passes = self.inner.borrow().entries.len().saturating_add(4);
+        let mut prev_winner: Option<Option<ShortcutId>> = None;
         for _ in 0..max_passes {
             let (platform, entries, start_version) = {
                 let inner = self.inner.borrow();
                 (inner.platform, inner.entries.clone(), inner.version)
             };
             let mut best: Option<(Entry, LayerOrder)> = None;
-            let mut callbacks_after_best = false;
+            let mut seen_sensitive = false;
+            let mut needs_verify = false;
             for entry in entries {
                 if !self.is_registered(entry.id) {
                     continue;
                 }
-                if best.is_some() && entry.keys.is_dynamic() {
-                    callbacks_after_best = true;
+                let is_dynamic = entry.keys.is_dynamic();
+                let has_when = entry.options.when.is_some();
+                if seen_sensitive && is_dynamic {
+                    needs_verify = true;
                 }
                 let Some(spec) = entry.keys.resolve() else {
+                    if is_dynamic {
+                        seen_sensitive = true;
+                    }
                     continue;
                 };
                 if !Self::spec_matches_input(&spec, input, platform, entry.options.allow_in_input) {
+                    if is_dynamic {
+                        seen_sensitive = true;
+                    }
                     continue;
                 }
-                if best.is_some() && entry.options.when.is_some() {
-                    callbacks_after_best = true;
+                if seen_sensitive && has_when {
+                    needs_verify = true;
                 }
-                let Some(order) = self.runnable_order(&entry, stack) else {
+                if is_dynamic && has_when {
+                    needs_verify = true;
+                }
+                let order = self.runnable_order(&entry, stack);
+                if is_dynamic || has_when {
+                    seen_sensitive = true;
+                }
+                let Some(order) = order else {
                     continue;
                 };
                 let beats = match &best {
@@ -602,22 +658,21 @@ impl ShortcutRegistry {
                 };
                 if beats {
                     best = Some((entry, order));
-                    callbacks_after_best = false;
                 }
             }
             // 本轮任意 `when` 或动态按键回调修改了注册表条目或 scope 集合时，基于最新实时状态重跑裁决。
             if self.inner.borrow().version != start_version {
+                prev_winner = None;
+                continue;
+            }
+            // 后续回调可能修改了外部共享状态（使先前跳过的更高层条目变为可运行，或使先前胜者失效）；
+            // 再跑一轮确认胜出者稳定后才提交执行。
+            let winner_id = best.as_ref().map(|(entry, _)| entry.id);
+            if needs_verify && prev_winner != Some(winner_id) {
+                prev_winner = Some(winner_id);
                 continue;
             }
             let (winner, winner_order) = best?;
-            // 注册表本身未变但胜者之后执行了其他回调时，它们可能修改了外部共享状态；
-            // 重新校验胜者的动态按键与 `when` 守卫，失效则重跑裁决。
-            if callbacks_after_best && (winner.keys.is_dynamic() || winner.options.when.is_some()) {
-                let still_valid = self.revalidate_winner(&winner, input, platform, stack);
-                if !still_valid || self.inner.borrow().version != start_version {
-                    continue;
-                }
-            }
             if input.repeat && !winner.options.repeat {
                 return None;
             }
@@ -651,25 +706,6 @@ impl ShortcutRegistry {
         } else {
             true
         }
-    }
-
-    fn revalidate_winner<T: Clone>(
-        &self,
-        winner: &Entry,
-        input: &ShortcutInput,
-        platform: ShortcutPlatform,
-        stack: &PopupStack<T>,
-    ) -> bool {
-        if !self.is_registered(winner.id) {
-            return false;
-        }
-        let Some(spec) = winner.keys.resolve() else {
-            return false;
-        };
-        if !Self::spec_matches_input(&spec, input, platform, winner.options.allow_in_input) {
-            return false;
-        }
-        self.runnable_order(winner, stack).is_some()
     }
 
     fn is_registered(&self, id: ShortcutId) -> bool {

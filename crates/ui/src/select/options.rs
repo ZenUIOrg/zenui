@@ -192,7 +192,8 @@ impl SelectOptions {
         self
     }
 
-    /// 设置逻辑方向；RTL 把弹层靠向 trigger 的逻辑行首侧。
+    /// 设置逻辑方向；弹层水平对齐统一传递逻辑 [`PlacementAlign::Start`](zenui_style::vocabulary::PlacementAlign::Start)，
+    /// 由场景放置层按窗口书写方向在 RTL 下镜像到逻辑行首侧。
     #[must_use]
     pub fn direction(mut self, direction: RovingDirection) -> Self {
         self.direction = direction;

@@ -880,6 +880,9 @@ impl MenuInner {
             return;
         }
         self.pending_async_close.set(false);
+        if !open {
+            self.pending_open_end.set(false);
+        }
         self.sync_menu_open(open, ChangeReason::Imperative);
     }
 
@@ -911,11 +914,23 @@ impl MenuInner {
         self.apply_checked_keys(&keys);
     }
 
+    fn preserve_pending_async_close(&self) -> bool {
+        self.pending_async_close.get()
+            && self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.stack.borrow().is_open(popup.id))
+            && self.open.controlled().is_some_and(Signal::get)
+    }
+
     fn sync_open_unless_preempted(&self) -> bool {
         if self.open.controlled().is_none() {
             return true;
         }
         self.pending_async_close.set(false);
+        if !self.is_open() {
+            self.pending_open_end.set(false);
+        }
         let gate_before = self.open_gate.generation();
         self.sync_open();
         self.open_gate.generation() == gate_before
@@ -1353,9 +1368,16 @@ impl MenuInner {
     }
 
     pub(crate) fn hover(&self, id: MenuId) {
-        self.dispatch(MenuEvent::Hover {
+        let event = MenuEvent::Hover {
             path: self.slots[id].path.clone(),
-        });
+        };
+        if self.preserve_pending_async_close() {
+            // 受控关闭提案待异步写回期间，被动悬停只更新高亮，不以同值 `SyncOpen(true)` 清掉关闭原因。
+            self.sync_checked();
+            self.dispatch_raw_with_source(event, None);
+        } else {
+            self.dispatch(event);
+        }
     }
 
     fn collapse_submenu(&self, id: MenuId) {

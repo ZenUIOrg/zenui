@@ -1231,11 +1231,16 @@ fn rtl_places_the_popup_on_the_logical_start_side() {
     let mut app = TestApp::new();
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
-            view! { <RtlSelectProbe /> }
+            view! {
+                <view class="p-8" style:width={once(px(320.0))}>
+                    <RtlSelectProbe />
+                </view>
+            }
         })?;
         Ok(())
     })
     .expect("catalog");
+    app.host_mut().set_direction(Direction::Rtl);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("RTL choice").expect("open");
@@ -1249,8 +1254,14 @@ fn rtl_places_the_popup_on_the_logical_start_side() {
     let placement = scene.placement(overlay).expect("resolved placement");
     assert_eq!(
         placement.align(),
-        zenui::style::vocabulary::PlacementAlign::End,
-        "RTL aligns the popup to the trigger's right edge"
+        zenui::style::vocabulary::PlacementAlign::Start,
+        "Select passes logical Start so overlay::place mirrors it once in RTL"
+    );
+    let anchor = placement.anchor_rect().expect("anchor rect");
+    let overlay_rect = scene.node(overlay).expect("overlay node").rect();
+    assert!(
+        ((overlay_rect.x + overlay_rect.width) - (anchor.x + anchor.width)).abs() < 1.0,
+        "RTL window aligns Select popup right edge to trigger right edge (logical start): overlay={overlay_rect:?} anchor={anchor:?}"
     );
 }
 

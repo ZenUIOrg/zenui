@@ -864,3 +864,140 @@ fn shortcut_resolution_revalidates_scopes_dynamic_keys_and_guards_after_side_eff
     assert!(!listed.contains(&id_unreg));
     assert!(!listed.contains(&id_scoped));
 }
+
+#[test]
+fn shortcut_resolution_and_list_reconsider_external_state_enables_and_disables() {
+    let stack = stack();
+    let input = ShortcutInput::new(Key::Character('k'), mods(false, true, false, false));
+
+    // 1. 后扫描的 Page 条目把共享 flag 置为 true 且自身返回 false：
+    //    必须重新考虑先前跳过的更高层 Persistent 条目 A，不能返回 None。
+    let reg1 = ShortcutRegistry::new();
+    let flag1 = Rc::new(Cell::new(false));
+    let log1: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let id_a1 = reg1
+        .register(
+            "mod+k",
+            ShortcutOptions::new()
+                .with_layer(ShortcutLayer::Persistent)
+                .with_when({
+                    let flag = Rc::clone(&flag1);
+                    move || flag.get()
+                }),
+            {
+                let log = Rc::clone(&log1);
+                move |_| log.borrow_mut().push("A")
+            },
+        )
+        .expect("register A1");
+    reg1.register(
+        "mod+k",
+        ShortcutOptions::new().with_when({
+            let flag = Rc::clone(&flag1);
+            move || {
+                flag.set(true);
+                false
+            }
+        }),
+        {
+            let log = Rc::clone(&log1);
+            move |_| log.borrow_mut().push("B")
+        },
+    )
+    .expect("register B1");
+    assert_eq!(reg1.dispatch(&input, &stack), Some(id_a1));
+    assert_eq!(*log1.borrow(), vec!["A"]);
+
+    // 2. 后扫描的 Page 条目把共享 flag 置为 true 且自身返回 true：
+    //    更高层的 Persistent 条目 A 现已可运行，必须由 A 胜出而非 B。
+    let reg2 = ShortcutRegistry::new();
+    let flag2 = Rc::new(Cell::new(false));
+    let log2: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let id_a2 = reg2
+        .register(
+            "mod+k",
+            ShortcutOptions::new()
+                .with_layer(ShortcutLayer::Persistent)
+                .with_when({
+                    let flag = Rc::clone(&flag2);
+                    move || flag.get()
+                }),
+            {
+                let log = Rc::clone(&log2);
+                move |_| log.borrow_mut().push("A")
+            },
+        )
+        .expect("register A2");
+    reg2.register(
+        "mod+k",
+        ShortcutOptions::new().with_when({
+            let flag = Rc::clone(&flag2);
+            move || {
+                flag.set(true);
+                true
+            }
+        }),
+        {
+            let log = Rc::clone(&log2);
+            move |_| log.borrow_mut().push("B")
+        },
+    )
+    .expect("register B2");
+    assert_eq!(reg2.resolve(&input, &stack), Some(id_a2));
+    flag2.set(false);
+    assert_eq!(reg2.dispatch(&input, &stack), Some(id_a2));
+    assert_eq!(*log2.borrow(), vec!["A"]);
+
+    // 3. `list()` 中条目自身的动态键回调把自己的 `when` 守卫置为 false：
+    //    `list()` 先求值动态键再求值 `when`（与 `dispatch()` 一致），不得返回已不可运行的条目。
+    let reg3 = ShortcutRegistry::new();
+    let flag3 = Rc::new(Cell::new(true));
+    reg3.register_dynamic(
+        {
+            let flag = Rc::clone(&flag3);
+            move || {
+                flag.set(false);
+                Some("mod+k".to_owned())
+            }
+        },
+        ShortcutOptions::new().with_when({
+            let flag = Rc::clone(&flag3);
+            move || flag.get()
+        }),
+        |_| {},
+    );
+    assert!(reg3.list(&stack).is_empty());
+    flag3.set(true);
+    assert_eq!(reg3.resolve(&input, &stack), None);
+
+    // 4. `list()` 中后扫描条目 B 的 `when` 停用先收录条目 A 的外部 `when` 守卫：
+    //    `list()` 稳定重跑后不得返回已失效的 A。
+    let reg4 = ShortcutRegistry::new();
+    let flag4 = Rc::new(Cell::new(true));
+    let id_a4 = reg4
+        .register(
+            "mod+a",
+            ShortcutOptions::new().with_when({
+                let flag = Rc::clone(&flag4);
+                move || flag.get()
+            }),
+            |_| {},
+        )
+        .expect("register A4");
+    let id_b4 = reg4
+        .register(
+            "mod+b",
+            ShortcutOptions::new().with_when({
+                let flag = Rc::clone(&flag4);
+                move || {
+                    flag.set(false);
+                    true
+                }
+            }),
+            |_| {},
+        )
+        .expect("register B4");
+    let listed4: Vec<_> = reg4.list(&stack).into_iter().map(|info| info.id).collect();
+    assert_eq!(listed4, vec![id_b4]);
+    assert!(!listed4.contains(&id_a4));
+}

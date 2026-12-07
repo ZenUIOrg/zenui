@@ -367,6 +367,7 @@ impl SheetController {
             .try_borrow()
             .is_ok_and(|core| core.stack.is_open(core.id));
         if !is_open {
+            gate.note_noop_target(false);
             return false;
         }
         self.dispatch_change(PopupEvent::Escape, source, false);

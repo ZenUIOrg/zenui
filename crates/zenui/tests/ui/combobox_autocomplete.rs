@@ -1619,3 +1619,215 @@ fn controlled_combobox_arrow_up_async_open_positions_active_item() {
         "controlled Combobox with selection opened asynchronously via ArrowUp must activate previous item"
     );
 }
+
+#[test]
+fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_presync() {
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    // 1. 拒绝受控 ArrowUp 后跨过观察结算，再由父级被动打开：不得残留末项定位意图。
+    let handle1 = ComboboxHandle::new();
+    let sig1_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let sig_slot = Rc::clone(&sig1_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="RefusedArrowUpCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount refused arrow up combobox");
+
+    let open_sig1 = sig1_slot.borrow().expect("open_sig1");
+    let input1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("RefusedArrowUpCombo")
+        .expect("input1")
+        .id();
+    rt1.focus_node(input1).expect("focus input1");
+    rt1.keydown_node(input1, Key::ArrowUp)
+        .expect("refused arrow up");
+    rt1.settle_observations().expect("obs refused arrow up");
+    assert!(!handle1.is_open());
+
+    let scope1 = rt1.task_scope();
+    let t_open1 = rt1.spawn_task(scope1, |_| ()).expect("spawn passive open");
+    rt1.task_done(t_open1, move |_| {
+        open_sig1.set(true);
+        Ok(())
+    })
+    .expect("task passive open");
+    rt1.settle_tasks().expect("settle passive open");
+    rt1.settle_observations().expect("obs passive open");
+    assert!(handle1.is_open());
+    let snap1 = rt1.presentation().expect("snap 1");
+    let active1 = snap1
+        .node(input1)
+        .expect("input1")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap1.node(id))
+        .and_then(|node| node.label());
+    assert_ne!(
+        active1,
+        Some("你好 World"),
+        "refused ArrowUp must not leak last-item positioning into a later passive open"
+    );
+
+    // 2. 受控选择已有 `"apple"` 且父级保持打开/未改写 `selected` 时点击 `"Banana"`：
+    //    文本保持已提交标签 `"Apple"` 且不重复触发 `on_input("Apple")`；
+    //    接着用户在保持打开期间键入无效草稿 `"zzz"`，再由父级命令式关闭：
+    //    `handle_input` 必须预同步清掉旧 `ItemPress` 关闭原因，关闭后把草稿回退为 `"Apple"`。
+    let handle2 = ComboboxHandle::new();
+    let open2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let inputs2: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let open_slot = Rc::clone(&open2_slot);
+        let inputs = Rc::clone(&inputs2);
+        move || {
+            let sel_sig = signal(vec!["apple".to_owned()]);
+            let open_sig = signal(true);
+            *open_slot.borrow_mut() = Some(open_sig);
+            let inputs_cb = Rc::clone(&inputs);
+            view! {
+                <Combobox
+                    label="DeferredItemAndInput"
+                    value={ComboboxText::Uncontrolled(String::from("Apple"))}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={move |text: String| inputs_cb.borrow_mut().push(text)}
+                    on_select={|_key: Option<String>, _| {
+                        // 父级拒绝切换 selected，保持 ["apple"]。
+                    }}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {
+                            // 故意保持打开，不立即关闭。
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount deferred item + input combobox");
+
+    let open_sig2 = open2_slot.borrow().expect("open_sig2");
+    let input2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("DeferredItemAndInput")
+        .expect("input2")
+        .id();
+    let banana = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("Banana")
+        .expect("Banana option")
+        .id();
+    rt2.click_node(banana).expect("click Banana");
+    assert!(
+        inputs2.borrow().is_empty(),
+        "rejected controlled selection must keep committed label without emitting redundant on_input"
+    );
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("Apple")
+    );
+
+    // 键入无效草稿 `"zzz"`（必须清掉弹层栈残留的 `ItemPress` 关闭原因）。
+    rt2.input("DeferredItemAndInput", "zzz")
+        .expect("type invalid draft");
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("zzz")
+    );
+
+    // 父级命令式关闭：严格非自定义 Combobox 必须触发 `cancel_pending()` 回退为已提交的 `"Apple"`。
+    let scope2 = rt2.task_scope();
+    let t_close2 = rt2.spawn_task(scope2, |_| ()).expect("spawn close 2");
+    rt2.task_done(t_close2, move |_| {
+        open_sig2.set(false);
+        Ok(())
+    })
+    .expect("task close 2");
+    rt2.settle_tasks().expect("settle close 2");
+    rt2.settle_observations().expect("obs close 2");
+    assert!(!handle2.is_open());
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("Apple"),
+        "typing after a deferred ItemPress close must clear stale ItemPress reason so imperative close reverts invalid draft"
+    );
+
+    // 3. `on_input` 回调内同步置 `open_sig = true` 时，`handle_input` 必须预同步而不发出多余的 `on_open_change(true, InputChange)`。
+    let handle3 = ComboboxHandle::new();
+    let open_events3: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let open_events = Rc::clone(&open_events3);
+        move || {
+            let open_sig = signal(false);
+            let ev_cb = Rc::clone(&open_events);
+            view! {
+                <Combobox
+                    label="SyncOpenInOnInput"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={move |_text: String| {
+                        open_sig.set(true);
+                    }}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            ev_cb.borrow_mut().push((open, details.reason()));
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount sync open in on_input combobox");
+
+    rt3.input("SyncOpenInOnInput", "a")
+        .expect("type to trigger on_input");
+    rt3.settle_observations().expect("obs 3");
+    assert!(handle3.is_open());
+    assert!(
+        open_events3.borrow().is_empty(),
+        "synchronously setting controlled open=true inside on_input must not trigger a spurious on_open_change(true, InputChange)"
+    );
+}
