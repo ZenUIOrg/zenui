@@ -222,6 +222,11 @@ impl State {
             .filter(|entry| !active_ids.contains(&entry.root))
             .cloned()
             .collect();
+        // 同一轮中一个模态作用域关闭、同时新模态作用域打开（例如串行确认流）：
+        // 旧作用域里的焦点元素已经失效或隐藏，把最外层已移除作用域保存的恢复
+        // 目标交接给新作用域，而不是把旧对话框里的按钮记成恢复目标。
+        let inherited_focus = removed.first().and_then(|entry| entry.saved_focus);
+        let mut handed_off = false;
         let mut next_stack: Vec<FocusScopeEntry> = Vec::with_capacity(active.len());
         for (root_slot, root_id) in &active {
             if let Some(entry) = old_stack.iter().find(|entry| entry.root == *root_id) {
@@ -231,9 +236,21 @@ impl State {
             // 焦点已经在新作用域里时不保存恢复目标：关闭时它多半与作用域
             // 一起消失，恢复只会产生无意义的失效诊断。
             let inside = current.is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot));
+            let saved_focus = if inside {
+                None
+            } else if !removed.is_empty() {
+                if !handed_off {
+                    handed_off = true;
+                    inherited_focus
+                } else {
+                    None
+                }
+            } else {
+                saved_id
+            };
             next_stack.push(FocusScopeEntry {
                 root: *root_id,
-                saved_focus: if inside { None } else { saved_id },
+                saved_focus,
             });
         }
         let mut stale: Vec<NodeId> = Vec::new();
@@ -258,18 +275,23 @@ impl State {
             let inside_top = current.is_some_and(|slot| self.element_is_in_subtree(slot, top_slot));
             if !inside_top {
                 // 优先回到刚关闭的内层作用域保存的焦点（仍在当前 topmost
-                // 内时）；否则落到 topmost 的第一个可聚焦元素。
-                let saved_slot = removed
-                    .last()
-                    .and_then(|entry| entry.saved_focus)
-                    .and_then(|saved| match self.restore_slot(key, saved) {
-                        Some(slot) => Some(slot),
-                        None => {
-                            stale.push(saved);
-                            None
-                        }
-                    })
-                    .filter(|slot| self.element_is_in_subtree(*slot, top_slot));
+                // 内时）；若恢复目标已交接给同轮新打开的作用域，直接落到新
+                // 作用域的第一个可聚焦元素，不在交接轮提前报告 stale。
+                let saved_slot = if handed_off {
+                    None
+                } else {
+                    removed
+                        .last()
+                        .and_then(|entry| entry.saved_focus)
+                        .and_then(|saved| match self.restore_slot(key, saved) {
+                            Some(slot) => Some(slot),
+                            None => {
+                                stale.push(saved);
+                                None
+                            }
+                        })
+                        .filter(|slot| self.element_is_in_subtree(*slot, top_slot))
+                };
                 target = Some(saved_slot.or_else(|| self.first_focusable_in_scope(top_slot)));
             }
         }

@@ -1,0 +1,779 @@
+//! overlay host 注册表：条目管理、host 附着计数、串行 `confirm` 与懒挂载 `toast`。
+//!
+//! 对齐 UI SDK 的 `page/overlays/overlays.ts`、`components/dialog/alert-dialog.ts`
+//! （`createConfirm`）与 `components/toast/toaster.ts`（首次 `toast()` 挂 `"toaster"` 条目）。
+//! 遵循 ZenUI 行为内核约定，注册表按实例创建与传递，不维护进程级全局单例。
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::rc::Rc;
+
+use zenui_behavior::kernel::{ChangeReason, ChangeSource};
+use zenui_behavior::toast::ToastId;
+use zenui_runtime::Signal;
+
+use crate::dialog::AlertDialogOptions;
+use crate::toast::{ToastOptions, ToastQueue, ToastRequest};
+
+/// 诊断缓冲上限，避免长期运行会话无界增长。
+const MAX_DIAGNOSTICS: usize = 64;
+
+/// 注册表分配的稳定 overlay 条目标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OverlayEntryId(u64);
+
+impl OverlayEntryId {
+    /// 单调递增的条目序号。
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// overlay 条目的类别；`<OverlayHost>` 按类别选择对应渲染器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverlayEntryKind {
+    /// 代码打开的确认对话框（`"confirm"`）。
+    Confirm,
+    /// 代码打开的 toast 宿主（`"toaster"`）。
+    Toaster,
+    /// 自定义扩展类型。
+    Custom(&'static str),
+}
+
+impl OverlayEntryKind {
+    /// 稳定的类别名称。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Toaster => "toaster",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+/// 注册表里一条由宿主渲染的 overlay 描述。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayEntry {
+    /// 注册表内唯一的稳定标识。
+    pub id: OverlayEntryId,
+    /// 条目类别。
+    pub kind: OverlayEntryKind,
+    /// 供诊断与调试识别的标签。
+    pub label: String,
+}
+
+/// overlay 宿主相关的显式诊断分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverlayDiagnosticKind {
+    /// 调用 `confirm`/`toast` 时没有任何已挂载的 `<OverlayHost>` 渲染该注册表。
+    NoHostMounted,
+    /// 存在待回答的 `confirm` 时最后一个 `<OverlayHost>` 被卸载，问题以 `false` 结算。
+    HostUnmountedDuringConfirm,
+}
+
+/// overlay 注册表记录的一条显式诊断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayDiagnostic {
+    /// 诊断分类。
+    pub kind: OverlayDiagnosticKind,
+    /// 触发诊断的条目类别（如 `"confirm"`、`"toaster"`）。
+    pub entry_kind: &'static str,
+}
+
+type ConfirmSettledCallback = Box<dyn FnOnce(ConfirmOutcome)>;
+type ConfirmSettledSlot = Rc<RefCell<Option<ConfirmSettledCallback>>>;
+
+/// 代码打开的确认对话框请求。
+#[derive(Clone)]
+pub struct ConfirmRequest {
+    title: String,
+    message: String,
+    options: AlertDialogOptions,
+    on_settled: Option<ConfirmSettledSlot>,
+}
+
+impl fmt::Debug for ConfirmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmRequest")
+            .field("title", &self.title)
+            .field("message", &self.message)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfirmRequest {
+    /// 用标题与说明文本构造一次确认请求；按钮文案与样式取 [`AlertDialogOptions`] 默认值。
+    pub fn new(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            options: AlertDialogOptions::default(),
+            on_settled: None,
+        }
+    }
+
+    /// 替换确认对话框选项（按钮文案、危险强调）。
+    #[must_use]
+    pub fn options(mut self, options: AlertDialogOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// 设置确认按钮文案。
+    #[must_use]
+    pub fn confirm_label(mut self, label: impl Into<String>) -> Self {
+        self.options = self.options.confirm_label(label);
+        self
+    }
+
+    /// 设置取消按钮文案。
+    #[must_use]
+    pub fn cancel_label(mut self, label: impl Into<String>) -> Self {
+        self.options = self.options.cancel_label(label);
+        self
+    }
+
+    /// 标记为破坏性操作。
+    #[must_use]
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.options = self.options.danger(danger);
+        self
+    }
+
+    /// 注册结算回调；确认、取消、Escape 或宿主卸载时恰好调用一次。
+    #[must_use]
+    pub fn on_settled(mut self, handler: impl FnOnce(ConfirmOutcome) + 'static) -> Self {
+        self.on_settled = Some(Rc::new(RefCell::new(Some(Box::new(handler)))));
+        self
+    }
+
+    /// 标题。
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// 说明文本。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 对话框选项。
+    pub fn alert_options(&self) -> &AlertDialogOptions {
+        &self.options
+    }
+
+    fn take_callback(&self) -> Option<ConfirmSettledCallback> {
+        self.on_settled
+            .as_ref()
+            .and_then(|slot| slot.borrow_mut().take())
+    }
+}
+
+/// 一次代码确认流的最终结果：答案、关闭原因与来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmOutcome {
+    /// 用户是否点击确认；取消、Escape、无宿主或宿主提前卸载均为 `false`。
+    pub confirmed: bool,
+    /// 关闭该确认对话框的原因（`ClosePress`、`EscapeKey`、`Unmount` 或 `Imperative`）。
+    pub reason: ChangeReason,
+    /// 引起该结果的来源。
+    pub source: ChangeSource,
+}
+
+/// [`OverlayRegistry::confirm`] 返回的答案句柄。
+///
+/// `Clone` 共享同一份结算槽；提问进行中或排队中返回 `None`，回答或宿主消失后
+/// 永久保持该次提问的 [`ConfirmOutcome`]，绝不与队列里的其它问题串扰。
+#[derive(Clone, Debug)]
+pub struct ConfirmAnswer {
+    slot: Rc<RefCell<Option<ConfirmOutcome>>>,
+}
+
+impl ConfirmAnswer {
+    fn pending() -> Self {
+        Self {
+            slot: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn settle(&self, outcome: ConfirmOutcome) -> bool {
+        let mut slot = self.slot.borrow_mut();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(outcome);
+        true
+    }
+
+    /// 已结算的完整结果；仍在等待回答时为 `None`。
+    pub fn outcome(&self) -> Option<ConfirmOutcome> {
+        *self.slot.borrow()
+    }
+
+    /// 是否已确认；未结算时为 `None`。
+    pub fn confirmed(&self) -> Option<bool> {
+        self.outcome().map(|outcome| outcome.confirmed)
+    }
+
+    /// 是否已经结算。
+    pub fn is_settled(&self) -> bool {
+        self.slot.borrow().is_some()
+    }
+}
+
+/// 注册表变化订阅句柄；释放或调用 [`unsubscribe`](Self::unsubscribe) 后停止接收通知。
+#[must_use = "dropping an OverlaySubscription immediately unsubscribes the listener"]
+pub struct OverlaySubscription {
+    cancel: Option<Box<dyn FnOnce()>>,
+}
+
+impl OverlaySubscription {
+    /// 显式取消订阅。
+    pub fn unsubscribe(mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl Drop for OverlaySubscription {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl fmt::Debug for OverlaySubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OverlaySubscription")
+    }
+}
+
+/// 宿主附着守卫；由 [`OverlayRegistry::attach_host`] 返回，释放时自动解除附着。
+#[must_use = "dropping an OverlayHostGuard detaches the overlay host"]
+pub struct OverlayHostGuard {
+    release: Option<Box<dyn FnOnce()>>,
+}
+
+impl OverlayHostGuard {
+    /// 显式解除宿主附着。
+    pub fn detach(mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl Drop for OverlayHostGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl fmt::Debug for OverlayHostGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OverlayHostGuard")
+    }
+}
+
+/// 当前由 `<OverlayHost>` 渲染的一条活动确认问题。
+#[derive(Clone)]
+pub(crate) struct ActiveConfirm {
+    pub(crate) entry_id: OverlayEntryId,
+    pub(crate) request: ConfirmRequest,
+    pub(crate) answer: ConfirmAnswer,
+    pub(crate) confirmed_flag: Rc<Cell<bool>>,
+}
+
+struct QueuedConfirm {
+    request: ConfirmRequest,
+    answer: ConfirmAnswer,
+}
+
+/// 挂在 `<OverlayHost>` 上的响应式投影槽。
+#[derive(Clone)]
+pub(crate) struct HostBinding {
+    pub(crate) toaster_mounted: Signal<bool>,
+    pub(crate) slot_a_open: Signal<bool>,
+    pub(crate) slot_b_open: Signal<bool>,
+    pub(crate) toast_queue: ToastQueue,
+}
+
+type ListenerFn = Rc<dyn Fn()>;
+
+struct RegistryState {
+    next_id: u64,
+    entries: Vec<OverlayEntry>,
+    hosts: usize,
+    next_listener_id: u64,
+    listeners: Vec<(u64, ListenerFn)>,
+    diagnostics: VecDeque<OverlayDiagnostic>,
+    toast_options: ToastOptions,
+    toaster_entry: Option<OverlayEntryId>,
+    active_confirm: Option<ActiveConfirm>,
+    confirm_queue: VecDeque<QueuedConfirm>,
+    host_binding: Option<HostBinding>,
+}
+
+/// 应用内 overlay 宿主注册表。
+///
+/// `Clone` 共享同一份注册表、串行确认队列与诊断缓冲；将它传给根处的
+/// [`OverlayHost`](super::OverlayHost)，随后在任意事件处理器中调用
+/// [`confirm`](Self::confirm) 或 [`toast`](Self::toast)。
+#[derive(Clone)]
+pub struct OverlayRegistry {
+    state: Rc<RefCell<RegistryState>>,
+}
+
+impl Default for OverlayRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for OverlayRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.state.borrow();
+        f.debug_struct("OverlayRegistry")
+            .field("entries", &state.entries.len())
+            .field("hosts", &state.hosts)
+            .field("queued_confirms", &state.confirm_queue.len())
+            .finish()
+    }
+}
+
+impl OverlayRegistry {
+    /// 创建空注册表，使用默认 [`ToastOptions`]。
+    pub fn new() -> Self {
+        Self::with_toast_options(ToastOptions::default())
+    }
+
+    /// 以指定 [`ToastOptions`] 创建空注册表；首次调用 [`toast`](Self::toast) 时
+    /// 宿主按该选项挂载内建 `ToastHost`。
+    pub fn with_toast_options(toast_options: ToastOptions) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(RegistryState {
+                next_id: 1,
+                entries: Vec::new(),
+                hosts: 0,
+                next_listener_id: 1,
+                listeners: Vec::new(),
+                diagnostics: VecDeque::new(),
+                toast_options,
+                toaster_entry: None,
+                active_confirm: None,
+                confirm_queue: VecDeque::new(),
+                host_binding: None,
+            })),
+        }
+    }
+
+    /// 内建 `ToastHost` 使用的队列配置。
+    pub fn toast_options(&self) -> ToastOptions {
+        self.state.borrow().toast_options
+    }
+
+    /// 登记一条由宿主渲染的 overlay，返回稳定标识。
+    ///
+    /// 若当前没有已挂载宿主，会记录一条 [`OverlayDiagnosticKind::NoHostMounted`] 诊断。
+    pub fn mount(&self, kind: OverlayEntryKind, label: impl Into<String>) -> OverlayEntryId {
+        let (id, listeners) = {
+            let mut state = self.state.borrow_mut();
+            let id = Self::alloc_id(&mut state);
+            state.entries.push(OverlayEntry {
+                id,
+                kind,
+                label: label.into(),
+            });
+            if state.hosts == 0 {
+                Self::push_diagnostic(
+                    &mut state,
+                    OverlayDiagnosticKind::NoHostMounted,
+                    kind.as_str(),
+                );
+            }
+            (id, Self::snapshot_listeners(&state))
+        };
+        Self::invoke_listeners(listeners);
+        id
+    }
+
+    /// 移除一条已登记的 overlay；未知或已移除返回 `false`。
+    pub fn unmount(&self, id: OverlayEntryId) -> bool {
+        let (removed, listeners) = {
+            let mut state = self.state.borrow_mut();
+            let before = state.entries.len();
+            state.entries.retain(|entry| entry.id != id);
+            if state.toaster_entry == Some(id) {
+                state.toaster_entry = None;
+            }
+            let removed = state.entries.len() != before;
+            let listeners = if removed {
+                Self::snapshot_listeners(&state)
+            } else {
+                Vec::new()
+            };
+            (removed, listeners)
+        };
+        if removed {
+            Self::invoke_listeners(listeners);
+        }
+        removed
+    }
+
+    /// 当前登记的全部 overlay 条目，按挂载先后排序（最旧在前）。
+    pub fn entries(&self) -> Vec<OverlayEntry> {
+        self.state.borrow().entries.clone()
+    }
+
+    /// 订阅注册表条目增删与宿主附着变化。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> OverlaySubscription {
+        let id = {
+            let mut state = self.state.borrow_mut();
+            let id = state.next_listener_id;
+            state.next_listener_id = id.wrapping_add(1).max(1);
+            state.listeners.push((id, Rc::new(listener)));
+            id
+        };
+        let weak = Rc::downgrade(&self.state);
+        OverlaySubscription {
+            cancel: Some(Box::new(move || {
+                if let Some(state) = weak.upgrade()
+                    && let Ok(mut state) = state.try_borrow_mut()
+                {
+                    state.listeners.retain(|(entry_id, _)| *entry_id != id);
+                }
+            })),
+        }
+    }
+
+    /// 附着一个渲染本注册表的宿主，返回释放时自动解除附着的守卫。
+    ///
+    /// 当最后一个宿主解除附着且存在未完成的 `confirm` 时，会记录
+    /// [`OverlayDiagnosticKind::HostUnmountedDuringConfirm`] 并将活动与排队中的
+    /// 全部确认请求按 `confirmed: false, reason: ChangeReason::Unmount` 结算。
+    pub fn attach_host(&self) -> OverlayHostGuard {
+        let listeners = {
+            let mut state = self.state.borrow_mut();
+            state.hosts += 1;
+            Self::snapshot_listeners(&state)
+        };
+        Self::invoke_listeners(listeners);
+        let registry = self.clone();
+        OverlayHostGuard {
+            release: Some(Box::new(move || {
+                registry.detach_host_one();
+            })),
+        }
+    }
+
+    /// 当前是否有至少一个已挂载的 `<OverlayHost>` 渲染本注册表。
+    pub fn has_host(&self) -> bool {
+        self.state.borrow().hosts > 0
+    }
+
+    /// 查看当前记录的全部诊断（不清空）。
+    pub fn diagnostics(&self) -> Vec<OverlayDiagnostic> {
+        self.state.borrow().diagnostics.iter().cloned().collect()
+    }
+
+    /// 取走并清空记录的全部诊断。
+    pub fn take_diagnostics(&self) -> Vec<OverlayDiagnostic> {
+        self.state.borrow_mut().diagnostics.drain(..).collect()
+    }
+
+    /// 代码打开一条确认提问；返回该次提问专属的 [`ConfirmAnswer`]。
+    ///
+    /// - 严格 FIFO 串行：前一题回答并卸载后才挂载下一题，答案绝不串扰。
+    /// - 若当前没有已挂载宿主，记录 [`OverlayDiagnosticKind::NoHostMounted`] 并
+    ///   立即以 `confirmed: false, reason: ChangeReason::Imperative` 结算。
+    pub fn confirm(&self, request: ConfirmRequest) -> ConfirmAnswer {
+        let answer = ConfirmAnswer::pending();
+        let (no_host_cb, listeners) = {
+            let mut state = self.state.borrow_mut();
+            if state.hosts == 0 {
+                Self::push_diagnostic(
+                    &mut state,
+                    OverlayDiagnosticKind::NoHostMounted,
+                    OverlayEntryKind::Confirm.as_str(),
+                );
+                let outcome = ConfirmOutcome {
+                    confirmed: false,
+                    reason: ChangeReason::Imperative,
+                    source: ChangeSource::Programmatic,
+                };
+                answer.settle(outcome);
+                (request.take_callback().map(|cb| (cb, outcome)), Vec::new())
+            } else {
+                state.confirm_queue.push_back(QueuedConfirm {
+                    request,
+                    answer: answer.clone(),
+                });
+                let listeners = if state.active_confirm.is_none() {
+                    Self::promote_next_confirm(&mut state);
+                    Self::snapshot_listeners(&state)
+                } else {
+                    Vec::new()
+                };
+                (None, listeners)
+            }
+        };
+        if let Some((cb, outcome)) = no_host_cb {
+            cb(outcome);
+        }
+        Self::invoke_listeners(listeners);
+        answer
+    }
+
+    /// 代码打开一条 toast 通知；首次使用时懒挂载 `"toaster"` 条目到宿主。
+    ///
+    /// 若当前没有已挂载宿主，记录 [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`。
+    pub fn toast(&self, request: ToastRequest) -> Option<ToastId> {
+        let (queue, listeners) = {
+            let mut state = self.state.borrow_mut();
+            if state.hosts == 0 {
+                Self::push_diagnostic(
+                    &mut state,
+                    OverlayDiagnosticKind::NoHostMounted,
+                    OverlayEntryKind::Toaster.as_str(),
+                );
+                return None;
+            }
+            let mut mounted_now = false;
+            if state.toaster_entry.is_none() {
+                let id = Self::alloc_id(&mut state);
+                state.entries.push(OverlayEntry {
+                    id,
+                    kind: OverlayEntryKind::Toaster,
+                    label: String::from("Toaster"),
+                });
+                state.toaster_entry = Some(id);
+                mounted_now = true;
+            }
+            let queue = state.host_binding.as_ref().map(|b| {
+                if mounted_now {
+                    b.toaster_mounted.set(true);
+                }
+                b.toast_queue.clone()
+            });
+            let listeners = if mounted_now {
+                Self::snapshot_listeners(&state)
+            } else {
+                Vec::new()
+            };
+            (queue, listeners)
+        };
+        Self::invoke_listeners(listeners);
+        queue?.push(request)
+    }
+
+    /// 关闭内建 `ToastHost` 中的一条 toast。
+    pub fn dismiss_toast(&self, id: ToastId) {
+        let queue = self.toast_queue();
+        if let Some(queue) = queue {
+            queue.dismiss(id);
+        }
+    }
+
+    /// 取回当前宿主绑定的内建 [`ToastQueue`]；尚未挂载宿主时返回 `None`。
+    pub fn toast_queue(&self) -> Option<ToastQueue> {
+        self.state
+            .borrow()
+            .host_binding
+            .as_ref()
+            .map(|binding| binding.toast_queue.clone())
+    }
+
+    pub(crate) fn initial_slot_flags(&self) -> (bool, bool, bool) {
+        let state = self.state.borrow();
+        let toaster = state.toaster_entry.is_some();
+        let (a, b) = match &state.active_confirm {
+            Some(active) if active.entry_id.value().is_multiple_of(2) => (true, false),
+            Some(_) => (false, true),
+            None => (false, false),
+        };
+        (toaster, a, b)
+    }
+
+    pub(crate) fn bind_host(&self, binding: HostBinding) {
+        let mut state = self.state.borrow_mut();
+        state.host_binding = Some(binding);
+    }
+
+    pub(crate) fn unbind_host(&self) {
+        let mut state = self.state.borrow_mut();
+        state.host_binding = None;
+    }
+
+    pub(crate) fn active_confirm_for_slot(&self, even_slot: bool) -> Option<ActiveConfirm> {
+        let state = self.state.borrow();
+        let active = state.active_confirm.as_ref()?;
+        let is_even = active.entry_id.value().is_multiple_of(2);
+        (is_even == even_slot).then(|| active.clone())
+    }
+
+    pub(crate) fn settle_active_confirm(
+        &self,
+        entry_id: OverlayEntryId,
+        confirmed: bool,
+        reason: ChangeReason,
+        source: ChangeSource,
+    ) {
+        let (callback, outcome, listeners) = {
+            let mut state = self.state.borrow_mut();
+            let matches = state
+                .active_confirm
+                .as_ref()
+                .is_some_and(|active| active.entry_id == entry_id);
+            if !matches {
+                return;
+            }
+            let Some(active) = state.active_confirm.take() else {
+                return;
+            };
+            state.entries.retain(|entry| entry.id != entry_id);
+            let outcome = ConfirmOutcome {
+                confirmed,
+                reason,
+                source,
+            };
+            let settled = active.answer.settle(outcome);
+            let callback = if settled {
+                active.request.take_callback()
+            } else {
+                None
+            };
+            Self::promote_next_confirm(&mut state);
+            (callback, outcome, Self::snapshot_listeners(&state))
+        };
+        if let Some(cb) = callback {
+            cb(outcome);
+        }
+        Self::invoke_listeners(listeners);
+    }
+
+    fn detach_host_one(&self) {
+        let (settled_callbacks, listeners) = {
+            let mut state = self.state.borrow_mut();
+            state.hosts = state.hosts.saturating_sub(1);
+            let mut callbacks = Vec::new();
+            if state.hosts == 0 {
+                let mut had_pending = false;
+                let outcome = ConfirmOutcome {
+                    confirmed: false,
+                    reason: ChangeReason::Unmount,
+                    source: ChangeSource::Programmatic,
+                };
+                if let Some(active) = state.active_confirm.take() {
+                    had_pending = true;
+                    state.entries.retain(|entry| entry.id != active.entry_id);
+                    if active.answer.settle(outcome)
+                        && let Some(cb) = active.request.take_callback()
+                    {
+                        callbacks.push((cb, outcome));
+                    }
+                }
+                while let Some(queued) = state.confirm_queue.pop_front() {
+                    had_pending = true;
+                    if queued.answer.settle(outcome)
+                        && let Some(cb) = queued.request.take_callback()
+                    {
+                        callbacks.push((cb, outcome));
+                    }
+                }
+                if had_pending {
+                    Self::push_diagnostic(
+                        &mut state,
+                        OverlayDiagnosticKind::HostUnmountedDuringConfirm,
+                        OverlayEntryKind::Confirm.as_str(),
+                    );
+                }
+                if let Some(toaster_id) = state.toaster_entry.take() {
+                    state.entries.retain(|entry| entry.id != toaster_id);
+                }
+            }
+            (callbacks, Self::snapshot_listeners(&state))
+        };
+        for (cb, outcome) in settled_callbacks {
+            cb(outcome);
+        }
+        Self::invoke_listeners(listeners);
+    }
+
+    fn promote_next_confirm(state: &mut RegistryState) {
+        if let Some(next) = state.confirm_queue.pop_front() {
+            let entry_id = Self::alloc_id(state);
+            state.entries.push(OverlayEntry {
+                id: entry_id,
+                kind: OverlayEntryKind::Confirm,
+                label: next.request.title.clone(),
+            });
+            state.active_confirm = Some(ActiveConfirm {
+                entry_id,
+                request: next.request,
+                answer: next.answer,
+                confirmed_flag: Rc::new(Cell::new(false)),
+            });
+        }
+        Self::sync_host_signals(state);
+    }
+
+    fn sync_host_signals(state: &RegistryState) {
+        let Some(binding) = &state.host_binding else {
+            return;
+        };
+        let toaster_on = state.toaster_entry.is_some();
+        if binding.toaster_mounted.get() != toaster_on {
+            binding.toaster_mounted.set(toaster_on);
+        }
+        let (a_on, b_on) = match &state.active_confirm {
+            Some(active) if active.entry_id.value().is_multiple_of(2) => (true, false),
+            Some(_) => (false, true),
+            None => (false, false),
+        };
+        if binding.slot_a_open.get() != a_on {
+            binding.slot_a_open.set(a_on);
+        }
+        if binding.slot_b_open.get() != b_on {
+            binding.slot_b_open.set(b_on);
+        }
+    }
+
+    fn alloc_id(state: &mut RegistryState) -> OverlayEntryId {
+        let id = OverlayEntryId(state.next_id);
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_diagnostic(
+        state: &mut RegistryState,
+        kind: OverlayDiagnosticKind,
+        entry_kind: &'static str,
+    ) {
+        if state.diagnostics.len() >= MAX_DIAGNOSTICS {
+            state.diagnostics.pop_front();
+        }
+        state
+            .diagnostics
+            .push_back(OverlayDiagnostic { kind, entry_kind });
+    }
+
+    fn snapshot_listeners(state: &RegistryState) -> Vec<ListenerFn> {
+        state
+            .listeners
+            .iter()
+            .map(|(_, listener)| Rc::clone(listener))
+            .collect()
+    }
+
+    fn invoke_listeners(listeners: Vec<ListenerFn>) {
+        for listener in listeners {
+            listener();
+        }
+    }
+}
