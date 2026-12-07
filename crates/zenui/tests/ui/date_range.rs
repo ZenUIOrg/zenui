@@ -425,3 +425,97 @@ fn date_range_picker_change_details_and_cancel() {
         ))
     );
 }
+
+#[test]
+fn date_range_picker_open_change_details_trigger_enter_and_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <DateRangePicker
+                        label="Report period"
+                        range={DateRangeValue::Uncontrolled(Some(DateRange::new(
+                            date(2026, 3, 10),
+                            date(2026, 3, 14),
+                        )))}
+                        on_change={|_next: Option<DateRange>, _| {}}
+                        options={bounded().on_open_change(
+                            move |open: bool, details: ChangeDetails| {
+                                seen.borrow_mut().push((
+                                    open,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            },
+                        )}
+                    />
+                }
+            }
+        })
+        .expect("mount date range picker");
+
+    // 1. 触控点击触发器打开 -> (true, TriggerPress, Touch)；
+    //    在输入框按 Enter 提交关闭 -> (false, InputCommit, Keyboard)。
+    let trigger = node_id(&runtime, "Open range calendar");
+    let rect = Rect::new(0.0, 0.0, 40.0, 32.0);
+    let path = HitPath::new(vec![HitLevel::new(trigger, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch trigger");
+    }
+    assert_eq!(overlay_open(&runtime), Some(true));
+
+    let start = node_id(&runtime, "Start date");
+    runtime.focus_node(start).expect("focus start");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 2. 非受控 cancel() 阻止 Alt+Down 打开。
+    cancel_next.set(true);
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            start,
+            Key::ArrowDown,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("canceled alt+down");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(false),
+        "canceled Alt+Down keeps DateRangePicker closed"
+    );
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::InputCommit, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+        ]
+    );
+}

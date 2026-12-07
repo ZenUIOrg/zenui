@@ -176,8 +176,8 @@ pub(crate) fn mount_date_range_picker(
             .align(align)
             .offset(4.0);
         if let Some(handler) = on_open_change {
-            options = options.on_open_change(PopoverChangeHandler::new(move |open, _details| {
-                handler.call(open);
+            options = options.on_open_change(PopoverChangeHandler::new(move |open, details| {
+                handler.call(open, details);
             }));
         }
         options
@@ -280,11 +280,11 @@ pub(crate) fn mount_date_range_picker(
         )
     };
 
-    let open_picker: Rc<dyn Fn()> = {
+    let open_picker: Rc<dyn Fn(Option<ChangeSource>)> = {
         let controller = controller.clone();
-        Rc::new(move || {
+        Rc::new(move |source: Option<ChangeSource>| {
             // 触发按钮与 Alt+ArrowDown 都是 trigger 激活，不是控制器调用。
-            controller.open_pressed();
+            controller.open_pressed_with_source(source);
             if controller.is_open()
                 && let Some(start) = range.get().map(|range| range.start()).or(today)
             {
@@ -374,7 +374,8 @@ pub(crate) fn mount_date_range_picker(
                 commit(field, true, Some(ChangeSource::Keyboard));
                 if controller.is_open() {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
-                    controller.close_with(ChangeReason::InputCommit);
+                    controller
+                        .close_with_source(ChangeReason::InputCommit, Some(ChangeSource::Keyboard));
                 }
             }
             Key::ArrowDown
@@ -385,7 +386,7 @@ pub(crate) fn mount_date_range_picker(
                     && !disabled.get() =>
             {
                 commit(field, false, Some(ChangeSource::Keyboard));
-                open_picker();
+                open_picker(Some(ChangeSource::Keyboard));
                 event.consume();
             }
             _ => {}
@@ -418,9 +419,9 @@ pub(crate) fn mount_date_range_picker(
             let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
             commit(EditField::Both, false, source);
             if controller.is_open() {
-                controller.close_with(ChangeReason::TriggerPress);
+                controller.close_with_source(ChangeReason::TriggerPress, source);
             } else {
-                open_picker();
+                open_picker(source);
             }
         }
     };

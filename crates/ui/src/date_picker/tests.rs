@@ -373,7 +373,7 @@ fn a_controlled_open_only_reports_the_proposal() {
                 DatePickerHandler::new(|_, _| {}),
                 DatePickerOptions::new()
                     .open(DatePickerOpen::Controlled(open))
-                    .on_open_change(DatePickerOpenChange::new(move |value| {
+                    .on_open_change(DatePickerOpenChange::new(move |value, _| {
                         record.borrow_mut().push(value);
                     })),
             )?

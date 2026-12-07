@@ -313,3 +313,169 @@ fn calendar_and_date_picker_change_details_and_cancel() {
         Some("3/14/2026")
     );
 }
+
+#[test]
+fn date_picker_open_change_details_trigger_enter_sources_and_cancel() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use zenui::presentation::SnapshotAttr;
+    use zenui::ui::DatePickerOpen;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <DatePicker
+                        label="Release date"
+                        date={Some(date(2026, 3, 14))}
+                        on_change={|_date: Option<CivilDate>, _| {}}
+                        options={DatePickerOptions::new()
+                            .today(date(2026, 3, 14))
+                            .on_open_change(move |open: bool, details: ChangeDetails| {
+                                seen.borrow_mut().push((
+                                    open,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            })}
+                    />
+                }
+            }
+        })
+        .expect("mount date picker");
+
+    let overlay_open = |rt: &Runtime| {
+        rt.presentation()
+            .expect("snapshot")
+            .elements()
+            .find(|el| el.tag() == "overlay")
+            .and_then(|el| el.attr("open"))
+            .and_then(SnapshotAttr::as_bool)
+    };
+
+    // 1. 触控点击触发器打开 -> (true, TriggerPress, Touch)；
+    //    在输入框按 Enter 提交关闭 -> (false, InputCommit, Keyboard)。
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open calendar")
+        .expect("trigger")
+        .id();
+    press_pointer(&mut runtime, trigger, PointerType::Touch);
+    assert_eq!(overlay_open(&runtime), Some(true));
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "text-input")
+        .expect("input")
+        .id();
+    runtime.focus_node(input).expect("focus input");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter close");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 2. Alt+Down 打开 -> (true, TriggerPress, Keyboard)；
+    //    日历点击选一天关闭 -> (false, ItemPress, Mouse)。
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowDown,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("alt+down open");
+    assert_eq!(overlay_open(&runtime), Some(true));
+    let day15 = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Sunday, 3/15/2026")
+        .expect("day 15")
+        .id();
+    press_pointer(&mut runtime, day15, PointerType::Mouse);
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 3. 非受控 cancel() 阻止触发器打开。
+    cancel_next.set(true);
+    press_pointer(&mut runtime, trigger, PointerType::Pen);
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(false),
+        "canceled trigger press keeps DatePicker closed"
+    );
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::InputCommit, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (true, ChangeReason::TriggerPress, ChangeSource::Pen),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回提案，父级写入 signal + settle_observations 仍收敛。
+    let controlled_seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let open_sig = signal(false);
+                let write = open_sig;
+                view! {
+                    <view>
+                        <DatePicker
+                            label="Release date"
+                            date={Some(date(2026, 3, 14))}
+                            on_change={|_date: Option<CivilDate>, _| {}}
+                            options={DatePickerOptions::new()
+                                .today(date(2026, 3, 14))
+                                .open(DatePickerOpen::Controlled(open_sig))
+                                .on_open_change(move |open: bool, details: ChangeDetails| {
+                                    seen.borrow_mut().push((
+                                        open,
+                                        details.reason(),
+                                        details.source(),
+                                    ));
+                                    details.cancel();
+                                })}
+                        />
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled picker");
+    let trigger = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open calendar")
+        .expect("trigger")
+        .id();
+    press_pointer(&mut controlled_rt, trigger, PointerType::Mouse);
+    assert_eq!(overlay_open(&controlled_rt), Some(false));
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled date picker open");
+    assert_eq!(overlay_open(&controlled_rt), Some(true));
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Mouse)]
+    );
+}
