@@ -1,0 +1,505 @@
+//! 异步 action 契约（[`ActionRunner`]、[`ActionDetails`] 与 [`ActionToken`]）。
+//!
+//! 把按钮、关闭动作、确认动作等可触发异步工作的交互收敛到统一契约：
+//! - `pending` 状态由 [`ActionRunner`] 自身拥有，不要求调用方手工维护 `loading` 布尔值；
+//!   进行中拒绝重复进入，结算（成功或失败）后自动退出 `pending`；
+//! - 动作发起时的 [`ChangeSource`] 随 [`ActionDetails`] 跨异步边界传回成功回调；
+//!   调用方在异步完成后若继续触发下游变更（如保存后关闭对话框），通过
+//!   [`ActionDetails::resolve_change`] 或 [`ActionDetails::change_options`] 显式携带该
+//!   来源即可保留原始触发者（包括 `Agent`），不携带则按 `Programmatic` 报告；
+//! - 同步或异步失败进入 [`ActionRunner::error`] 状态而不是逃逸为未处理异常；
+//! - 组件卸载（[`ActionRunner::bind_owner`] / [`ActionRunner::dispose`]）立即取消
+//!   未完成的异步工作并失效令牌，迟到结果不产生任何状态变化或回调；
+//! - 若挂载了 [`Announcer`]，持续 `pending` 超过阈值（默认 1000 ms）时经由共享
+//!   播报器礼貌播报等待提示；在阈值前完成或卸载则不播报。
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
+
+use zenui_runtime::{MountCx, MountResult, Task, TaskError, TaskScope, TaskToken};
+
+use crate::announce::Announcer;
+
+use super::change::{ChangeReason, ChangeSource, resolve_source};
+use super::clock::Clock;
+use super::controller::ChangeOptions;
+
+/// 动作等待超过阈值时的默认礼貌播报文本，与 UI SDK `action.ts` 一致。
+pub const DEFAULT_PENDING_ANNOUNCEMENT: &str = "Loading";
+
+/// 触发礼貌等待播报的默认 `pending` 持续时长（1000 ms），与 UI SDK `action.ts` 一致。
+pub const DEFAULT_PENDING_ANNOUNCE_DELAY: Duration = Duration::from_secs(1);
+
+/// 传给动作处理器与完成回调的来源详情。
+///
+/// 异步工作跨越 `await` 或 worker 交付边界后，原始输入事件已经结束；若完成回调希望
+/// 后续变更继续归因到最初的触发者（如 `Agent`、`Mouse`、`Keyboard`），需显式携带
+/// 本结构并调用 [`resolve_change`](Self::resolve_change) 或
+/// [`change_options`](Self::change_options)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ActionDetails {
+    source: ChangeSource,
+}
+
+impl ActionDetails {
+    /// 以给定的触发来源构造动作详情。
+    pub const fn new(source: ChangeSource) -> Self {
+        Self { source }
+    }
+
+    /// 启动本次动作的输入来源。
+    pub const fn source(self) -> ChangeSource {
+        self.source
+    }
+
+    /// 显式把本次动作的来源作为 `cause` 传给 [`resolve_source`]，用于跨异步边界的下游变更。
+    pub const fn resolve_change(
+        self,
+        reason: ChangeReason,
+        event_source: Option<ChangeSource>,
+    ) -> ChangeSource {
+        resolve_source(reason, event_source, Some(self.source))
+    }
+
+    /// 转换为控制器写入选项 [`ChangeOptions`]；`Agent` 来源保持代理归因，其他来源按
+    /// [`ChangeOptions::with_source`] 透传。
+    pub const fn change_options(self) -> ChangeOptions {
+        ChangeOptions::new().with_source(self.source)
+    }
+}
+
+/// [`ActionRunner`] 的播报配置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionConfig {
+    pending_announcement: String,
+    announce_delay: Duration,
+}
+
+impl Default for ActionConfig {
+    fn default() -> Self {
+        Self {
+            pending_announcement: DEFAULT_PENDING_ANNOUNCEMENT.to_owned(),
+            announce_delay: DEFAULT_PENDING_ANNOUNCE_DELAY,
+        }
+    }
+}
+
+impl ActionConfig {
+    /// 覆盖持续 `pending` 超过阈值时礼貌播报的文本。
+    #[must_use]
+    pub fn pending_announcement(mut self, text: impl Into<String>) -> Self {
+        self.pending_announcement = text.into();
+        self
+    }
+
+    /// 覆盖触发礼貌等待播报的持续时长阈值。
+    #[must_use]
+    pub fn announce_delay(mut self, delay: Duration) -> Self {
+        self.announce_delay = delay;
+        self
+    }
+
+    /// 当前配置的等待播报文本。
+    pub fn pending_announcement_text(&self) -> &str {
+        &self.pending_announcement
+    }
+
+    /// 当前配置的等待播报阈值。
+    pub fn announce_delay_duration(&self) -> Duration {
+        self.announce_delay
+    }
+}
+
+/// 一次进行中的异步动作令牌，用于结算时校验代际与保留触发来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ActionToken {
+    generation: u64,
+    source: ChangeSource,
+}
+
+impl ActionToken {
+    /// 启动该异步动作时的输入来源。
+    pub const fn source(self) -> ChangeSource {
+        self.source
+    }
+}
+
+/// 同步动作调用 [`ActionRunner::run_sync`] 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncActionOutcome {
+    /// 同步成功并已调用 `on_done`。
+    Completed,
+    /// 动作显式取消，未调用 `on_done` 且不进入错误态。
+    Canceled,
+    /// 动作失败，错误已写入部件错误状态。
+    Failed,
+    /// 实例当前正处于 `pending` 或已卸载，拒绝执行。
+    Rejected,
+}
+
+/// 经 [`ActionRunner::run_task`] 启动 runtime 任务时的失败原因。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ActionTaskError {
+    /// 实例正在等待上一个异步动作或已卸载，拒绝启动。
+    BusyOrDisposed,
+    /// runtime 拒绝启动任务或登记 continuation。
+    Task(TaskError),
+}
+
+type CancelHook = Box<dyn FnOnce()>;
+
+struct ActionInner<E, Clk> {
+    clock: Clk,
+    config: ActionConfig,
+    announcer: Option<Announcer<Clk>>,
+    next_generation: u64,
+    active_generation: Option<u64>,
+    active_source: Option<ChangeSource>,
+    announce_deadline: Option<Duration>,
+    announced: bool,
+    cancel_hook: Option<CancelHook>,
+    error: Option<E>,
+    disposed: bool,
+}
+
+/// 实例级异步 action 契约运行器。
+///
+/// `Clone` 共享同一份实例状态，时间由注入时钟 `Clk` 驱动，不设全局单例。
+/// 可直接配合纯令牌（[`start`](Self::start) / [`complete`](Self::complete)）做确定性测试，
+/// 也可经 [`run_task`](Self::run_task) 接入 runtime 的 [`TaskScope`] 与卸载取消。
+pub struct ActionRunner<E, Clk> {
+    inner: Rc<RefCell<ActionInner<E, Clk>>>,
+}
+
+impl<E, Clk> Clone for ActionRunner<E, Clk> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<E: fmt::Debug, Clk> fmt::Debug for ActionRunner<E, Clk> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("ActionRunner")
+            .field("pending", &inner.active_generation.is_some())
+            .field("active_source", &inner.active_source)
+            .field("announced", &inner.announced)
+            .field("error", &inner.error)
+            .field("disposed", &inner.disposed)
+            .finish()
+    }
+}
+
+impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
+    /// 以默认配置（1000 ms 后礼貌播报 `"Loading"`）创建异步 action 运行器。
+    pub fn new(clock: Clk) -> Self {
+        Self::with_config(clock, ActionConfig::default())
+    }
+
+    /// 以显式配置创建异步 action 运行器。
+    pub fn with_config(clock: Clk, config: ActionConfig) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(ActionInner {
+                clock,
+                config,
+                announcer: None,
+                next_generation: 1,
+                active_generation: None,
+                active_source: None,
+                announce_deadline: None,
+                announced: false,
+                cancel_hook: None,
+                error: None,
+                disposed: false,
+            })),
+        }
+    }
+
+    /// 接入共享播报器，用于在 `pending` 超过阈值时发出礼貌播报。
+    #[must_use]
+    pub fn with_announcer(self, announcer: Announcer<Clk>) -> Self {
+        self.set_announcer(Some(announcer));
+        self
+    }
+
+    /// 安装或移除共享播报器。
+    pub fn set_announcer(&self, announcer: Option<Announcer<Clk>>) {
+        self.inner.borrow_mut().announcer = announcer;
+    }
+
+    /// 绑定到组件挂载 owner；卸载时立即取消未完成的异步工作并失效令牌。
+    pub fn bind_owner(&self, cx: &mut MountCx<'_>) -> MountResult<()> {
+        let runner = self.clone();
+        cx.on_cleanup(move || {
+            runner.dispose();
+        })?;
+        Ok(())
+    }
+
+    /// 动作契约当前是否处于 `pending` 状态（由本结构拥有，不由调用方自管）。
+    pub fn is_pending(&self) -> bool {
+        self.inner.borrow().active_generation.is_some()
+    }
+
+    /// 当前进行中异步动作的触发来源；非 `pending` 时为 `None`。
+    pub fn active_source(&self) -> Option<ChangeSource> {
+        self.inner.borrow().active_source
+    }
+
+    /// 实例是否已经卸载/停止。
+    pub fn is_disposed(&self) -> bool {
+        self.inner.borrow().disposed
+    }
+
+    /// 借用当前捕获的错误状态（失败进入部件 error 状态，不逃逸）。
+    pub fn with_error<R>(&self, f: impl FnOnce(Option<&E>) -> R) -> R {
+        let inner = self.inner.borrow();
+        f(inner.error.as_ref())
+    }
+
+    /// 清除上一次动作留下的错误状态。
+    pub fn clear_error(&self) {
+        self.inner.borrow_mut().error = None;
+    }
+
+    /// 运行一次同步动作：不进入 `pending`；返回 `Ok(true)` 时以原 `source` 调用 `on_done`，
+    /// 返回 `Ok(false)` 视为取消，返回 `Err(e)` 时把错误写入部件状态而不逃逸。
+    pub fn run_sync(
+        &self,
+        source: ChangeSource,
+        action: impl FnOnce(ActionDetails) -> Result<bool, E>,
+        on_done: impl FnOnce(ActionDetails),
+    ) -> SyncActionOutcome {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed || inner.active_generation.is_some() {
+                return SyncActionOutcome::Rejected;
+            }
+            inner.error = None;
+        }
+        let details = ActionDetails::new(source);
+        match action(details) {
+            Ok(true) => {
+                on_done(details);
+                SyncActionOutcome::Completed
+            }
+            Ok(false) => SyncActionOutcome::Canceled,
+            Err(err) => {
+                let mut inner = self.inner.borrow_mut();
+                if !inner.disposed {
+                    inner.error = Some(err);
+                }
+                SyncActionOutcome::Failed
+            }
+        }
+    }
+
+    /// 开启一次异步动作并把实例置为 `pending`；正在执行或已卸载时返回 `None`。
+    ///
+    /// 返回的 [`ActionToken`] 携带代际与触发来源，供异步完成后传入
+    /// [`complete`](Self::complete)。
+    pub fn start(&self, source: ChangeSource) -> Option<ActionToken> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.disposed || inner.active_generation.is_some() {
+            return None;
+        }
+        let generation = inner.next_generation;
+        inner.next_generation = inner.next_generation.saturating_add(1);
+        let now = inner.clock.now();
+        let delay = inner.config.announce_delay;
+        inner.active_generation = Some(generation);
+        inner.active_source = Some(source);
+        inner.announce_deadline = Some(now.saturating_add(delay));
+        inner.announced = false;
+        inner.cancel_hook = None;
+        inner.error = None;
+        Some(ActionToken { generation, source })
+    }
+
+    /// 为当前活动异步动作登记取消钩子；当动作取消或组件卸载时调用一次。
+    pub fn set_cancel_hook(&self, token: ActionToken, hook: impl FnOnce() + 'static) {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.disposed && inner.active_generation == Some(token.generation) {
+            inner.cancel_hook = Some(Box::new(hook));
+        }
+    }
+
+    /// 结算一次异步动作。
+    ///
+    /// 若令牌已因取消或组件卸载而失效，则直接忽略迟到结果并返回 `false`：
+    /// 不修改 `pending`/`error`，也不调用 `on_done`。
+    pub fn complete(
+        &self,
+        token: ActionToken,
+        result: Result<(), E>,
+        on_done: impl FnOnce(ActionDetails),
+    ) -> bool {
+        let details = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed || inner.active_generation != Some(token.generation) {
+                return false;
+            }
+            inner.active_generation = None;
+            inner.active_source = None;
+            inner.announce_deadline = None;
+            inner.announced = false;
+            inner.cancel_hook = None;
+            match result {
+                Ok(()) => Some(ActionDetails::new(token.source)),
+                Err(err) => {
+                    inner.error = Some(err);
+                    None
+                }
+            }
+        };
+        if let Some(details) = details {
+            on_done(details);
+        }
+        true
+    }
+
+    /// 在 runtime [`TaskScope`] 上启动异步 worker 任务并由本契约拥有 `pending`、
+    /// 错误状态、卸载取消与跨交付边界的 [`ActionDetails`] 来源保留。
+    pub fn run_task<T, Job, Done>(
+        &self,
+        scope: TaskScope,
+        source: ChangeSource,
+        job: Job,
+        on_done: Done,
+    ) -> Result<Task<Result<T, E>>, ActionTaskError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        Job: FnOnce(TaskToken) -> Result<T, E> + Send + 'static,
+        Done: FnOnce(T, ActionDetails) + 'static,
+    {
+        let Some(token) = self.start(source) else {
+            return Err(ActionTaskError::BusyOrDisposed);
+        };
+        let task = match scope.spawn(job) {
+            Ok(task) => task,
+            Err(err) => {
+                self.cancel_active();
+                return Err(ActionTaskError::Task(err));
+            }
+        };
+        self.set_cancel_hook(token, move || {
+            let _ = task.cancel();
+        });
+        let runner = self.clone();
+        if let Err(err) = task.on_done(move |result| {
+            match result {
+                Ok(value) => {
+                    let mut payload = Some(value);
+                    let mut callback = Some(on_done);
+                    let _ = runner.complete(token, Ok(()), move |details| {
+                        if let (Some(value), Some(cb)) = (payload.take(), callback.take()) {
+                            cb(value, details);
+                        }
+                    });
+                }
+                Err(err) => {
+                    let _ = runner.complete(token, Err(err), |_| {});
+                }
+            }
+            Ok(())
+        }) {
+            let _ = task.cancel();
+            self.cancel_active();
+            return Err(ActionTaskError::Task(err));
+        }
+        Ok(task)
+    }
+
+    /// 取消当前进行中的异步动作，触发取消钩子并失效活动令牌。
+    pub fn cancel_active(&self) -> bool {
+        let hook = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.active_generation.is_none() {
+                return false;
+            }
+            inner.active_generation = None;
+            inner.active_source = None;
+            inner.announce_deadline = None;
+            inner.announced = false;
+            inner.cancel_hook.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        true
+    }
+
+    /// 卸载/停止运行器：取消当前活动异步动作并拒绝之后所有启动与迟到结算。
+    pub fn dispose(&self) {
+        let hook = {
+            let mut inner = self.inner.borrow_mut();
+            inner.disposed = true;
+            inner.active_generation = None;
+            inner.active_source = None;
+            inner.announce_deadline = None;
+            inner.announced = false;
+            inner.cancel_hook.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// 距礼貌等待播报触发（以及所接 [`Announcer`] 写入定时）的最近剩余时长。
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let inner = self.inner.borrow();
+        if inner.disposed {
+            return None;
+        }
+        let now = inner.clock.now();
+        let own = inner
+            .announce_deadline
+            .filter(|_| !inner.announced && inner.active_generation.is_some())
+            .map(|deadline| deadline.saturating_sub(now));
+        let announcer = inner.announcer.as_ref().and_then(Announcer::next_timeout);
+        match (own, announcer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// 按注入时钟轮询等待播报阈值；达到阈值时经由所接 [`Announcer`] 发出礼貌播报并返回 `true`。
+    pub fn poll(&self) -> bool {
+        let to_announce = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed || inner.announced || inner.active_generation.is_none() {
+                return false;
+            }
+            let Some(deadline) = inner.announce_deadline else {
+                return false;
+            };
+            if inner.clock.now() < deadline {
+                return false;
+            }
+            inner.announced = true;
+            inner.announce_deadline = None;
+            inner
+                .announcer
+                .clone()
+                .map(|announcer| (announcer, inner.config.pending_announcement.clone()))
+        };
+        if let Some((announcer, text)) = to_announce {
+            return announcer.announce_polite(text);
+        }
+        false
+    }
+}
+
+impl<E: Clone + 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
+    /// 读取当前捕获的错误克隆。
+    pub fn error(&self) -> Option<E> {
+        self.inner.borrow().error.clone()
+    }
+}

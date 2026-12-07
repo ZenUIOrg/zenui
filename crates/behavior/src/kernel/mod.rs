@@ -13,6 +13,7 @@
 //! 引用与 cleanup；[`BehaviorHost::mount`] 在 owner 释放时把 host 置为停止，
 //! 之后的派发按 stale 忽略、计时器不再轮询。没有全局单例或进程级注册表。
 
+pub mod action;
 mod behavior;
 pub mod change;
 mod clock;
@@ -23,6 +24,10 @@ pub mod controller;
 mod host;
 pub mod live;
 
+pub use action::{
+    ActionConfig, ActionDetails, ActionRunner, ActionTaskError, ActionToken,
+    DEFAULT_PENDING_ANNOUNCE_DELAY, DEFAULT_PENDING_ANNOUNCEMENT, SyncActionOutcome,
+};
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
 pub use change::{
     ChangeDetails, ChangeReason, ChangeSource, CommitDetails, is_dismiss_attempt, is_dismissal,
