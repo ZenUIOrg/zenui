@@ -27,8 +27,8 @@ use zenui_css::syntax::{
 /// 作用域表 `static` 的名字；`#[component]` 声明它，`view!` 的展开引用它。
 pub(crate) const SCOPE_CONST: &str = "__ZENUI_SCOPE";
 
-/// 标识符拼成的名字是否是给定的名字；`r#css` 与 `css` 是同一个名字。
-fn is_ident(ident: &proc_macro2::Ident, name: &str) -> bool {
+/// 标识符拼成的名字是否是给定的名字；`r#css` 与 `css`、`r#root` 与 `root` 是同一个名字。
+pub(crate) fn is_ident(ident: &proc_macro2::Ident, name: &str) -> bool {
     let text = ident.to_string();
     text.strip_prefix("r#").unwrap_or(&text) == name
 }

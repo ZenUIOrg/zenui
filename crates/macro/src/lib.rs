@@ -114,7 +114,8 @@ fn default_root() -> syn::Path {
     syn::parse_quote!(::zenui)
 }
 
-/// `view!` 的输入：可选的 `root = <path>;` 与 `scope = <path>;` 前缀与模板。
+/// `view!` 的输入：可选的 `root = <path>;` 与 `scope = <path>;` 前缀与模板
+/// （`r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字）。
 struct ViewInput {
     root: syn::Path,
     scope: Option<syn::Path>,
@@ -154,8 +155,15 @@ fn parse_view_prefix(input: ParseStream<'_>) -> syn::Result<Option<(String, syn:
     }
     let fork = input.fork();
     let ident: syn::Ident = fork.parse()?;
-    let name = ident.to_string();
-    if !matches!(name.as_str(), "root" | "scope") || !fork.peek(syn::Token![=]) {
+    // `r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字。
+    let name = if scope::is_ident(&ident, "root") {
+        "root"
+    } else if scope::is_ident(&ident, "scope") {
+        "scope"
+    } else {
+        return Ok(None);
+    };
+    if !fork.peek(syn::Token![=]) {
         return Ok(None);
     }
     let _: syn::Ident = input.parse()?;
@@ -179,10 +187,11 @@ fn parse_view_prefix(input: ParseStream<'_>) -> syn::Result<Option<(String, syn:
         ));
     }
     input.parse::<syn::Token![;]>()?;
-    Ok(Some((name, path)))
+    Ok(Some((name.to_string(), path)))
 }
 
-/// `#[component]` 的配置：空属性使用默认根，否则只接受 `root = <path>`。
+/// `#[component]` 的配置：空属性使用默认根，否则只接受 `root = <path>`
+/// （`r#root` 是同一个名字）。
 struct ComponentOptions {
     root: syn::Path,
 }
@@ -197,7 +206,7 @@ impl Parse for ComponentOptions {
         let ident: syn::Ident = input.parse().map_err(|error| {
             syn::Error::new(error.span(), "`#[component]` options are `root = <path>`")
         })?;
-        if ident != "root" {
+        if !scope::is_ident(&ident, "root") {
             return Err(syn::Error::new(
                 ident.span(),
                 format!(

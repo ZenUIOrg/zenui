@@ -583,6 +583,38 @@ fn a_malformed_scope_prefix_names_a_sheet_path() {
 }
 
 #[test]
+fn raw_root_and_scope_prefixes_are_the_same_prefixes() {
+    // `r#root` 与 `root`、`r#scope` 与 `scope` 各是同一个名字。
+    for (plain, raw) in [
+        (
+            quote! { root = ::zenui_runtime; <view class="p-2" role="main" /> },
+            quote! { r#root = ::zenui_runtime; <view class="p-2" role="main" /> },
+        ),
+        (
+            quote! { scope = SHEET; <view class="card" /> },
+            quote! { r#scope = SHEET; <view class="card" /> },
+        ),
+    ] {
+        let plain = expand(plain).expect("a plain prefix lowers").to_string();
+        let raw = expand(raw).expect("a raw prefix lowers").to_string();
+        assert_eq!(plain, raw);
+    }
+    let item = quote! {
+        pub fn Probe(value: String) -> MountResult<MountPlan> {
+            view! { <text>{value}</text> }
+        }
+    };
+    let plain = expand_component(quote! { root = ::zenui_runtime }, item.clone())
+        .expect("a plain component root expands")
+        .to_string();
+    let raw = expand_component(quote! { r#root = ::zenui_runtime }, item)
+        .expect("a raw component root expands")
+        .to_string();
+    assert_eq!(plain, raw);
+    assert!(plain.contains(":: zenui_runtime :: MountResult"), "{plain}");
+}
+
+#[test]
 fn component_accepts_an_explicit_root() {
     let expanded = expand_component(
         quote! { root = ::zenui_runtime },
