@@ -417,12 +417,12 @@ impl MenuHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true, ChangeReason::Imperative));
+        self.with(|inner| inner.request_open(true, ChangeReason::Imperative, None));
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false, ChangeReason::Imperative));
+        self.with(|inner| inner.request_open(false, ChangeReason::Imperative, None));
     }
 
     /// 根菜单是否已提交为打开。
@@ -432,12 +432,12 @@ impl MenuHandle {
 
     /// 指针按下落在所有菜单表面之外。
     pub fn outside_press(&self) {
-        self.with(|inner| inner.dismiss(PopupEvent::OutsidePress { hit: None }));
+        self.with(|inner| inner.dismiss_with_source(PopupEvent::OutsidePress { hit: None }, None));
     }
 
     /// 焦点移动到菜单子树之外。
     pub fn focus_left(&self) {
-        self.with(|inner| inner.dismiss(PopupEvent::FocusChanged { to: None }));
+        self.with(|inner| inner.dismiss_with_source(PopupEvent::FocusChanged { to: None }, None));
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
@@ -447,12 +447,12 @@ impl MenuHandle {
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
-        self.with(|inner| inner.dismiss(PopupEvent::WindowHidden));
+        self.with(|inner| inner.dismiss_with_source(PopupEvent::WindowHidden, None));
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
-        self.with(|inner| inner.dismiss(PopupEvent::WindowClosed));
+        self.with(|inner| inner.dismiss_with_source(PopupEvent::WindowClosed, None));
     }
 
     /// 已提交的勾选键集合，按项声明顺序。
@@ -750,9 +750,9 @@ impl MenuInner {
                 }
                 Command::Activate { target, reason } => self.activated(target, reason, source),
                 // 根关闭命令带着引起它的那次输入的原因（项激活、Escape、
-                // 父层关闭）；这里不能把它换成程序化原因。
+                // 父层关闭）与来源；这里不能把它换成程序化原因。
                 Command::Close { target, reason } if target == ROOT => {
-                    self.request_open(false, reason)
+                    self.request_open(false, reason, source)
                 }
                 // 子菜单 overlay 的开关由已提交的路径驱动；根 Open 意图由
                 // request_open 直接提交，二者都不需要第二套命令处理。
@@ -802,12 +802,31 @@ impl MenuInner {
         self.apply_checked_keys(&keys);
     }
 
-    /// 提交或提案一次打开值；受控模式先通知父级再按 signal 收敛。
-    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
-        if let Some(handler) = &self.on_open_change {
-            handler.call(open);
-        }
+    /// 提交或提案一次打开值；回调先于提交运行，`cancel()` 在非受控下阻止提交，
+    /// 在受控下撤回本次提案。
+    pub(crate) fn request_open(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         let controlled = self.open.controlled().is_some();
+        if !controlled && open == self.is_open() {
+            return;
+        }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_open_change {
+            handler.call(open, details.clone());
+        }
+        if details.is_canceled() {
+            // 清除行为层的 `pending_open`，避免下一次相同请求被去重吞掉。
+            self.dispatch_raw(MenuEvent::SetOpen(self.is_open()));
+            if controlled {
+                self.sync_open();
+                self.request_observation();
+            }
+            return;
+        }
         if open && let Some(popup) = &self.popup {
             // 记录失效后的新意图；最终值仍由受控 signal 或本地值决定。
             let id = popup.id;
@@ -847,23 +866,83 @@ impl MenuInner {
             open,
             reason,
         });
-        self.apply_popup(update, false);
+        self.apply_popup_commands(update);
         popup.stack.borrow().is_open(popup.id)
     }
 
-    fn dismiss(&self, event: PopupEvent) {
+    fn dismiss_with_source(&self, event: PopupEvent, source: Option<ChangeSource>) {
         let Some(popup) = &self.popup else {
             return;
         };
+        let preview_reason = {
+            let mut dry = popup.stack.borrow().clone();
+            let (_, changes) = dry.apply(event).into_parts();
+            changes.into_iter().find_map(|change| match change {
+                PopupChange::Closed { reason, .. } => Some(reason),
+                _ => None,
+            })
+        };
+        let Some(reason) = preview_reason else {
+            let update = popup.stack.borrow_mut().apply(event);
+            self.apply_popup_commands(update);
+            return;
+        };
+        if reason == ChangeReason::Imperative {
+            let update = popup.stack.borrow_mut().apply(event);
+            self.apply_popup_commands(update);
+            return;
+        }
+        let lifecycle = matches!(
+            reason,
+            ChangeReason::TriggerUnmounted
+                | ChangeReason::WindowClosed
+                | ChangeReason::WindowHidden
+                | ChangeReason::AnchorLost
+                | ChangeReason::AnchorHidden
+        );
+        if lifecycle {
+            let update = popup.stack.borrow_mut().apply(event);
+            self.apply_popup_commands(update);
+            let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
+            if let Some(handler) = &self.on_open_change {
+                handler.call(false, details);
+            }
+            self.apply_menu_open(false);
+            return;
+        }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_open_change {
+            handler.call(false, details.clone());
+        }
+        if details.is_canceled() {
+            if self.open.controlled().is_some() {
+                self.sync_open();
+                self.request_observation();
+            }
+            return;
+        }
         let update = popup.stack.borrow_mut().apply(event);
-        self.apply_popup(update, true);
+        self.apply_popup_commands(update);
+        let desired = match self.open.controlled() {
+            Some(signal) => signal.get(),
+            None => false,
+        };
+        if !desired {
+            self.apply_menu_open(false);
+        } else {
+            // 受控父级拒绝关闭：同一 gesture 内重新提交打开，并把焦点带回
+            // 活动项；弹层的 Escape 还焦点命令已经执行。
+            self.sync_popup(true, ChangeReason::Imperative);
+            self.apply_menu_open(true);
+            self.focus_active();
+        }
     }
 
     /// 窗口隐藏/关闭：有根弹层时交给弹层栈关闭根菜单；裸 Menu 只收束
     /// 自身子菜单与瞬态，不改变宿主容器决定的内联可见性。
     pub(crate) fn window_hidden(&self) {
         if self.popup.is_some() {
-            self.dismiss(PopupEvent::WindowHidden);
+            self.dismiss_with_source(PopupEvent::WindowHidden, None);
         } else {
             self.collapse_submenus(ChangeReason::WindowHidden);
         }
@@ -871,7 +950,7 @@ impl MenuInner {
 
     pub(crate) fn window_closed(&self) {
         if self.popup.is_some() {
-            self.dismiss(PopupEvent::WindowClosed);
+            self.dismiss_with_source(PopupEvent::WindowClosed, None);
         } else {
             self.collapse_submenus(ChangeReason::WindowClosed);
         }
@@ -892,11 +971,8 @@ impl MenuInner {
 
     pub(crate) fn handle_anchor_lost(&self) {
         if let Some(popup) = &self.popup {
-            let update = popup
-                .stack
-                .borrow_mut()
-                .apply(PopupEvent::AnchorLost { id: popup.id });
-            self.apply_popup(update, true);
+            let id = popup.id;
+            self.dismiss_with_source(PopupEvent::AnchorLost { id }, None);
         }
     }
 
@@ -925,67 +1001,20 @@ impl MenuInner {
     }
 
     fn anchor_visibility(&self, visible: bool) {
-        let Some(popup) = &self.popup else {
-            return;
-        };
-        let update = popup
-            .stack
-            .borrow_mut()
-            .apply(PopupEvent::AnchorVisibility {
-                id: popup.id,
-                visible,
-            });
-        self.apply_popup(update, true);
+        if let Some(popup) = &self.popup {
+            let id = popup.id;
+            self.dismiss_with_source(PopupEvent::AnchorVisibility { id, visible }, None);
+        }
     }
 
-    fn apply_popup(&self, update: PopupUpdate<ElementRef>, dismissals: bool) {
+    fn apply_popup_commands(&self, update: PopupUpdate<ElementRef>) {
         #[cfg(test)]
         crate::test_seam::record(&update);
-        let (commands, changes) = update.into_parts();
+        let (commands, _) = update.into_parts();
         for command in commands {
             if let Command::Focus(target) = command {
                 let _ = target.focus();
             }
-        }
-        if !dismissals {
-            return;
-        }
-        for change in changes {
-            if let PopupChange::Closed { reason, .. } = change {
-                self.popup_closed(reason);
-            }
-        }
-    }
-
-    /// 弹层栈提交了一次我们没有主动发起的关闭。
-    fn popup_closed(&self, reason: ChangeReason) {
-        if reason == ChangeReason::Imperative {
-            // 程序化关闭由 request_open 发起，它已经同步菜单状态与回调。
-            return;
-        }
-        let lifecycle = matches!(
-            reason,
-            ChangeReason::TriggerUnmounted
-                | ChangeReason::WindowClosed
-                | ChangeReason::WindowHidden
-                | ChangeReason::AnchorLost
-                | ChangeReason::AnchorHidden
-        );
-        if let Some(handler) = &self.on_open_change {
-            handler.call(false);
-        }
-        let desired = match self.open.controlled() {
-            Some(signal) => signal.get(),
-            None => false,
-        };
-        if lifecycle || !desired {
-            self.apply_menu_open(false);
-        } else {
-            // 受控父级拒绝关闭：同一 gesture 内重新提交打开，并把焦点带回
-            // 活动项；弹层的 Escape 还焦点命令已经执行。
-            self.sync_popup(true, ChangeReason::Imperative);
-            self.apply_menu_open(true);
-            self.focus_active();
         }
     }
 
@@ -1001,21 +1030,21 @@ impl MenuInner {
         }
     }
 
-    pub(crate) fn toggle(&self, reason: ChangeReason) {
-        self.request_open(!self.is_open(), reason);
+    pub(crate) fn toggle(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        self.request_open(!self.is_open(), reason, source);
     }
 
-    fn escape_root(&self) {
+    fn escape_root(&self, source: Option<ChangeSource>) {
         if self.popup.is_some() {
-            self.dismiss(PopupEvent::Escape);
+            self.dismiss_with_source(PopupEvent::Escape, source);
         } else if let Some(handler) = &self.on_dismiss {
             handler.call();
         }
     }
 
-    fn close_for_focus_move(&self) {
+    fn close_for_focus_move(&self, source: Option<ChangeSource>) {
         if self.popup.is_some() {
-            self.dismiss(PopupEvent::FocusChanged { to: None });
+            self.dismiss_with_source(PopupEvent::FocusChanged { to: None }, source);
             return;
         }
         while self.depth() > 0 {
@@ -1040,7 +1069,7 @@ impl MenuInner {
                 if self.depth() > 0 {
                     self.dispatch(MenuEvent::Key(Key::Escape));
                 } else {
-                    self.escape_root();
+                    self.escape_root(Some(ChangeSource::Keyboard));
                 }
             }
             Key::Enter | Key::Space => {
@@ -1061,7 +1090,7 @@ impl MenuInner {
                 event.consume();
                 self.dispatch(MenuEvent::Key(event.key()));
             }
-            Key::Tab => self.close_for_focus_move(),
+            Key::Tab => self.close_for_focus_move(Some(ChangeSource::Keyboard)),
             Key::Character(character) if !character.is_whitespace() => {
                 event.consume();
                 let now = self.now();
@@ -1086,7 +1115,11 @@ impl MenuInner {
                     return;
                 }
                 let arrow_up = event.key() == Key::ArrowUp;
-                self.request_open(true, ChangeReason::TriggerPress);
+                self.request_open(
+                    true,
+                    ChangeReason::TriggerPress,
+                    Some(ChangeSource::Keyboard),
+                );
                 if arrow_up {
                     self.dispatch_raw(MenuEvent::Key(Key::End));
                 }
@@ -1296,7 +1329,8 @@ impl MenuInner {
 
     pub(crate) fn on_trigger_click(&self, event: &mut ClickEvent) {
         event.consume();
-        self.toggle(ChangeReason::TriggerPress);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.toggle(ChangeReason::TriggerPress, source);
     }
 }
 

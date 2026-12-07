@@ -405,3 +405,178 @@ fn menu_checked_change_details_report_reason_source_and_honour_cancel() {
         Some(true)
     );
 }
+
+#[test]
+fn dropdown_menu_open_change_details_item_press_sources_and_cancel() {
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_close = Rc::new(Cell::new(false));
+    let handle = MenuHandle::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_close = Rc::clone(&cancel_close);
+            let handle = handle.clone();
+            move || {
+                view! {
+                    <DropdownMenu
+                        trigger="Actions"
+                        items={entries()}
+                        on_select={move |_selection: MenuSelection| {}}
+                        options={DropdownMenuOptions::new()
+                            .label("Actions menu")
+                            .on_open_change(move |open: bool, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((open, details.reason(), details.source()));
+                                if !open && cancel_close.get() {
+                                    details.cancel();
+                                }
+                            })}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount dropdown menu");
+
+    // 1. 触控点击触发器打开 -> (true, TriggerPress, Touch)；
+    //    鼠标点击菜单项激活后根关闭 -> (false, ItemPress, Mouse)。
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Actions")
+        .expect("trigger")
+        .id();
+    press_pointer(&mut runtime, trigger, PointerType::Touch);
+    assert!(handle.is_open());
+
+    // 先取消一次项激活根关闭：菜单保持打开，并且下一次激活仍能关闭。
+    cancel_close.set(true);
+    let new_item = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("New")
+        .expect("New")
+        .id();
+    press_pointer(&mut runtime, new_item, PointerType::Mouse);
+    assert!(
+        handle.is_open(),
+        "canceled ItemPress root close must keep the dropdown open"
+    );
+
+    cancel_close.set(false);
+    press_pointer(&mut runtime, new_item, PointerType::Mouse);
+    assert!(!handle.is_open());
+
+    // 2. 键盘打开 + Enter 激活项关闭 -> (true, TriggerPress, Keyboard) / (false, ItemPress, Keyboard)。
+    runtime.focus_node(trigger).expect("focus trigger");
+    runtime
+        .keydown_node(trigger, Key::ArrowDown)
+        .expect("open via arrow");
+    let focused = runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("focused item");
+    runtime
+        .keydown_node(focused, Key::Enter)
+        .expect("enter item");
+    assert!(!handle.is_open());
+
+    // 3. 键盘打开 + UIA 勾选激活项关闭 -> (false, ItemPress, Virtual)。
+    runtime.focus_node(trigger).expect("focus trigger");
+    runtime
+        .keydown_node(trigger, Key::Enter)
+        .expect("open via enter");
+    let wrap = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Word wrap")
+        .expect("wrap")
+        .id();
+    runtime.change_node(wrap, false).expect("uia toggle item");
+    assert!(!handle.is_open());
+
+    // 4. 键盘打开 + Escape 关闭 -> (false, EscapeKey, Keyboard)。
+    runtime.focus_node(trigger).expect("focus trigger");
+    runtime
+        .keydown_node(trigger, Key::Space)
+        .expect("open via space");
+    let focused = runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("focused item");
+    runtime.keydown_node(focused, Key::Escape).expect("escape");
+    assert!(!handle.is_open());
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (false, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::ItemPress, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::ItemPress, ChangeSource::Virtual),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回打开提案，外部 signal 写入 + settle_observations 仍收敛。
+    let controlled_seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let controlled_handle = MenuHandle::new();
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            let handle = controlled_handle.clone();
+            move || {
+                let open_sig = signal(false);
+                let write = open_sig;
+                view! {
+                    <view>
+                        <DropdownMenu
+                            trigger="Actions"
+                            items={entries()}
+                            on_select={move |_selection: MenuSelection| {}}
+                            options={DropdownMenuOptions::new()
+                                .label("Actions menu")
+                                .open(open_sig)
+                                .on_open_change(move |open: bool, details: ChangeDetails| {
+                                    seen.borrow_mut().push((
+                                        open,
+                                        details.reason(),
+                                        details.source(),
+                                    ));
+                                    details.cancel();
+                                })}
+                            handle={handle}
+                        />
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled menu");
+    let trigger = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Actions")
+        .expect("trigger")
+        .id();
+    press_pointer(&mut controlled_rt, trigger, PointerType::Pen);
+    assert!(!controlled_handle.is_open());
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled menu open");
+    assert!(controlled_handle.is_open());
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Pen)]
+    );
+}

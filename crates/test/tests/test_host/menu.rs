@@ -134,7 +134,7 @@ fn DropdownProbe() -> MountResult<MountPlan> {
                     .label("Actions menu")
                     .typeahead_timeout(Duration::from_secs(30))
                     .on_checked(record_checked)
-                    .on_open_change(|open: bool| OPEN_CHANGES.with(|log| log.borrow_mut().push(open)))}
+                    .on_open_change(|open: bool, _| OPEN_CHANGES.with(|log| log.borrow_mut().push(open)))}
                 handle={handle}
             />
             <button
@@ -743,7 +743,7 @@ fn ControlledOpenProbe(accept: bool) -> MountResult<MountPlan> {
             options={DropdownMenuOptions::new()
                 .label("Actions menu")
                 .open(open)
-                .on_open_change(move |value: bool| {
+                .on_open_change(move |value: bool, _| {
                     OPEN_CHANGES.with(|log| log.borrow_mut().push(value));
                     if accept {
                         open.set(value);
@@ -812,7 +812,7 @@ fn ControlledDismissProbe() -> MountResult<MountPlan> {
                 options={DropdownMenuOptions::new()
                     .label("Actions menu")
                     .open(open)
-                    .on_open_change(move |value: bool| {
+                    .on_open_change(move |value: bool, _| {
                         OPEN_CHANGES.with(|log| log.borrow_mut().push(value));
                         if value {
                             open.set(true);
