@@ -273,3 +273,145 @@ fn dialog_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
     assert_eq!(overlay_open(&runtime), Some(true));
     assert_eq!(controlled_seen.borrow().len(), 2);
 }
+
+fn press_pointer(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(node, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn alert_dialog_confirm_and_cancel_report_close_press_on_public_callbacks() {
+    type CloseSeen = Rc<RefCell<Vec<ChangeReason>>>;
+    let open_seen: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let close_seen: CloseSeen = Rc::new(RefCell::new(Vec::new()));
+    let confirms = Rc::new(Cell::new(0usize));
+    let cancel_close = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let open_seen = Rc::clone(&open_seen);
+            let close_seen = Rc::clone(&close_seen);
+            let confirms = Rc::clone(&confirms);
+            let cancel_close = Rc::clone(&cancel_close);
+            move || {
+                let controller = DialogController::new(
+                    DialogOptions::default()
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            open_seen
+                                .borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                            if !open && cancel_close.get() {
+                                details.cancel();
+                            }
+                        })
+                        .on_close(move |reason: ChangeReason| {
+                            close_seen.borrow_mut().push(reason);
+                        }),
+                )?;
+                let open_btn = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open" on:click={move || open_btn.open()}>"Open"</button>
+                        <AlertDialog
+                            title="Delete this file?"
+                            message="This cannot be undone."
+                            on_confirm={move || confirms.set(confirms.get() + 1)}
+                            controller={controller}
+                            options={AlertDialogOptions::default().danger(true)}
+                        />
+                    </view>
+                }
+            }
+        })
+        .expect("mount alert dialog");
+
+    // 1. 触控点击确认按钮：on_open_change 收到 (false, ClosePress, Touch)，on_close 收到 ClosePress。
+    runtime.click_label("Open").expect("open");
+    let confirm = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Confirm")
+        .expect("Confirm")
+        .id();
+    press_pointer(&mut runtime, confirm, PointerType::Touch);
+    assert_eq!(confirms.get(), 1);
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 2. UIA 调用确认按钮：on_open_change 收到 (false, ClosePress, Virtual)，on_close 收到 ClosePress。
+    runtime.click_label("Open").expect("reopen");
+    runtime.click_label("Confirm").expect("uia confirm");
+    assert_eq!(confirms.get(), 2);
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 3. 背板按下不产生 OutsidePress（AlertDialogOpenChangeReason 排除 outside-press/swipe）。
+    runtime.click_label("Open").expect("reopen");
+    let backdrop = backdrop_id(&runtime);
+    pointer_down(&mut runtime, backdrop, PointerType::Mouse);
+    assert_eq!(overlay_open(&runtime), Some(true));
+
+    // 4. 取消关闭：on_open_change 调用 details.cancel() 保持 AlertDialog 打开且不触发 on_close。
+    cancel_close.set(true);
+    let cancel_btn = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Cancel")
+        .expect("Cancel")
+        .id();
+    press_pointer(&mut runtime, cancel_btn, PointerType::Mouse);
+    assert_eq!(overlay_open(&runtime), Some(true));
+    assert_eq!(close_seen.borrow().len(), 2);
+
+    // 5. 放开后按 Escape：on_open_change 收到 (false, EscapeKey, Keyboard)，on_close 收到 EscapeKey。
+    cancel_close.set(false);
+    let focused = runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("cancel focus");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            focused,
+            Key::Escape,
+            Code::Other(0),
+            Modifiers::new(false, false, false, false),
+            false,
+        ))
+        .expect("escape alert");
+    assert_eq!(overlay_open(&runtime), Some(false));
+    assert_eq!(confirms.get(), 2, "Cancel and Escape never call on_confirm");
+
+    assert_eq!(
+        *open_seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ClosePress, ChangeSource::Touch),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ClosePress, ChangeSource::Virtual),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ClosePress, ChangeSource::Mouse),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+        ]
+    );
+    assert_eq!(
+        *close_seen.borrow(),
+        vec![
+            ChangeReason::ClosePress,
+            ChangeReason::ClosePress,
+            ChangeReason::EscapeKey,
+        ]
+    );
+}
