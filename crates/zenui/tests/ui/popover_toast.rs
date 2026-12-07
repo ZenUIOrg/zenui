@@ -2602,19 +2602,19 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
 
     // 11. 受控纯 FOCUS Popover 点击触发器（先聚焦触发异步打开，再触发 click）：
     //     只发出一次 `TriggerFocus` 提案，不得在同一次点击手势里重复发出 `TriggerPress`。
-    let fo_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
-    let fo_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
-    let fo_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+    let focus_only_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let focus_only_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let focus_only_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
         Rc::new(RefCell::new(Vec::new()));
     let mut rt11 = Runtime::with_clock(FakeClock::new());
     rt11.mount({
-        let fo_slot = Rc::clone(&fo_slot);
-        let fo_sig_slot = Rc::clone(&fo_sig_slot);
-        let fo_events = Rc::clone(&fo_events);
+        let focus_only_slot = Rc::clone(&focus_only_slot);
+        let focus_only_sig_slot = Rc::clone(&focus_only_sig_slot);
+        let focus_only_events = Rc::clone(&focus_only_events);
         move || {
             let open_sig = signal(false);
-            *fo_sig_slot.borrow_mut() = Some(open_sig);
-            let cb = Rc::clone(&fo_events);
+            *focus_only_sig_slot.borrow_mut() = Some(open_sig);
+            let cb = Rc::clone(&focus_only_events);
             let ctrl = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open_sig))
@@ -2624,16 +2624,16 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
                             .push((open, details.reason(), details.source()));
                     }),
             )?;
-            *fo_slot.borrow_mut() = Some(ctrl.clone());
+            *focus_only_slot.borrow_mut() = Some(ctrl.clone());
             view! {
                 <view>
                     <Popover
-                        label="FoPanel"
-                        trigger_label="FoPanel trigger"
+                        label="FocusOnlyPanel"
+                        trigger_label="FocusOnlyPanel trigger"
                         controller={ctrl}
-                        trigger={trigger("FoPanel")}
+                        trigger={trigger("FocusOnlyPanel")}
                     >
-                        <button aria:label="FoInside">"Inside"</button>
+                        <button aria:label="FocusOnlyInside">"Inside"</button>
                     </Popover>
                 </view>
             }
@@ -2641,18 +2641,18 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
     })
     .expect("mount focus-only async popover");
 
-    let p11 = fo_slot.borrow().clone().expect("p11");
-    let sig11 = fo_sig_slot.borrow().expect("sig11");
-    let fo_trigger = label_id(&rt11, "FoPanel trigger");
+    let p11 = focus_only_slot.borrow().clone().expect("p11");
+    let sig11 = focus_only_sig_slot.borrow().expect("sig11");
+    let focus_only_trigger = label_id(&rt11, "FocusOnlyPanel trigger");
     rt11.focus_node_with_origin(
-        fo_trigger,
+        focus_only_trigger,
         zenui_runtime::FocusOrigin::Pointer(Some(PointerType::Mouse)),
     )
     .expect("pointer focus trigger");
-    rt11.click_node(fo_trigger)
+    rt11.click_node(focus_only_trigger)
         .expect("click focus-only trigger during pending async focus open");
     assert_eq!(
-        *fo_events.borrow(),
+        *focus_only_events.borrow(),
         vec![(true, ChangeReason::TriggerFocus, ChangeSource::Mouse)],
         "click on FOCUS-only popover during in-flight async focus open must not emit a duplicate TriggerPress proposal"
     );
@@ -2666,4 +2666,124 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
     rt11.settle_tasks().expect("settle t11");
     rt11.settle_observations().expect("obs t11");
     assert!(p11.is_open());
+
+    // 12. 关闭态受控 HOVER Popover 在途异步悬停打开期间收到 `anchor_visible(false)`：
+    //     必须清除 `pending_async_open`，恢复可见后再次悬停不得死锁，且命令式打开不再误成 hover_open。
+    let hidden_hover_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let hidden_hover_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let hidden_hover_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt12 = Runtime::with_clock(FakeClock::new());
+    rt12.mount({
+        let hidden_hover_slot = Rc::clone(&hidden_hover_slot);
+        let hidden_hover_sig_slot = Rc::clone(&hidden_hover_sig_slot);
+        let hidden_hover_events = Rc::clone(&hidden_hover_events);
+        move || {
+            let open_sig = signal(false);
+            *hidden_hover_sig_slot.borrow_mut() = Some(open_sig);
+            let cb = Rc::clone(&hidden_hover_events);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        cb.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *hidden_hover_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="HiddenHoverOther">"Other"</button>
+                    <Popover
+                        label="HiddenHoverPanel"
+                        trigger_label="HiddenHoverPanel trigger"
+                        controller={ctrl}
+                        trigger={trigger("HiddenHoverPanel")}
+                    >
+                        <button aria:label="HiddenHoverInside">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount hidden hover popover");
+
+    let p12 = hidden_hover_slot.borrow().clone().expect("p12");
+    let sig12 = hidden_hover_sig_slot.borrow().expect("sig12");
+    let hidden_hover_other = label_id(&rt12, "HiddenHoverOther");
+    let hidden_hover_trigger = label_id(&rt12, "HiddenHoverPanel trigger");
+    rt12.focus_node(hidden_hover_other)
+        .expect("focus hidden hover other");
+    send_pointer(
+        &mut rt12,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hidden_hover_trigger),
+    );
+    assert_eq!(
+        *hidden_hover_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)]
+    );
+    let scope12 = rt12.task_scope();
+    let t12_hide = rt12.spawn_task(scope12, |_| ()).expect("spawn t12 hide");
+    rt12.task_done(t12_hide, {
+        let p = p12.clone();
+        move |_| {
+            p.anchor_visible(false);
+            p.anchor_visible(true);
+            Ok(())
+        }
+    })
+    .expect("task t12 hide");
+    rt12.settle_tasks().expect("settle t12 hide");
+    hidden_hover_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt12,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hidden_hover_other),
+    );
+    send_pointer(
+        &mut rt12,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hidden_hover_trigger),
+    );
+    assert_eq!(
+        *hidden_hover_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "closed anchor_visible(false) must clear pending_async_open so subsequent hover open does not deadlock"
+    );
+    // 再次 `anchor_visible(false)` -> `anchor_visible(true)` 后命令式打开：必须聚焦面板且离开不关闭。
+    let t12_imp = rt12.spawn_task(scope12, |_| ()).expect("spawn t12 imp");
+    rt12.task_done(t12_imp, {
+        let p = p12.clone();
+        move |_| {
+            p.anchor_visible(false);
+            p.anchor_visible(true);
+            sig12.set(true);
+            Ok(())
+        }
+    })
+    .expect("task t12 imp");
+    rt12.settle_tasks().expect("settle t12 imp");
+    rt12.settle_observations().expect("obs t12 imp");
+    assert!(p12.is_open());
+    let hidden_hover_panel = label_id(&rt12, "HiddenHoverPanel");
+    assert_eq!(
+        rt12.presentation().expect("snapshot").focus(),
+        Some(hidden_hover_panel),
+        "imperative open after closed anchor_visible(false) must focus panel instead of inheriting hover_open"
+    );
+    hidden_hover_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt12,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hidden_hover_other),
+    );
+    assert!(
+        hidden_hover_events.borrow().is_empty(),
+        "imperative open after closed anchor_visible(false) must not dismiss on pointer leave"
+    );
 }

@@ -1114,6 +1114,7 @@ impl MenuInner {
                     PopupEvent::WindowHidden
                         | PopupEvent::WindowClosed
                         | PopupEvent::AnchorLost { .. }
+                        | PopupEvent::AnchorVisibility { visible: false, .. }
                 )
             {
                 self.pending_open_end.set(false);

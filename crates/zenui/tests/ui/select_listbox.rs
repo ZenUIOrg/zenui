@@ -1139,8 +1139,7 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
     rt4.task_done(t_open4, {
         let h = handle4.clone();
         move |_| {
-            // 关闭态下的 `anchor_visibility(false)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
-            h.anchor_visibility(false);
+            // 关闭态下的 `anchor_visibility(true)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
             h.anchor_visibility(true);
             open_sig4.set(true);
             Ok(())
@@ -1153,7 +1152,68 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
     assert_eq!(
         handle4.selected_keys(),
         vec![String::from("delta")],
-        "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_last"
+        "anchor_visibility(true) + sync_open_unless_preempted must preserve and consume pending_open_last"
+    );
+
+    // 关闭态 `ArrowUp` 后收到 `anchor_visibility(false)`：必须撤销在途 `pending_open_last`，
+    // 随后恢复可见并命令式打开时应保持已选首项（而非末项 `"delta"`）。
+    let t_reset4 = rt4.spawn_task(scope4, |_| ()).expect("spawn reset 4");
+    rt4.task_done(t_reset4, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task reset 4");
+    rt4.settle_tasks().expect("settle reset 4");
+    rt4.settle_observations().expect("obs reset 4");
+    rt4.focus_node(trigger4).expect("focus trigger4 again");
+    rt4.keydown_node(trigger4, Key::ArrowDown)
+        .expect("open via down to reset selection");
+    let t_sel_alpha = rt4.spawn_task(scope4, |_| ()).expect("spawn sel alpha");
+    rt4.task_done(t_sel_alpha, move |_| {
+        open_sig4.set(true);
+        Ok(())
+    })
+    .expect("task sel alpha");
+    rt4.settle_tasks().expect("settle sel alpha");
+    rt4.settle_observations().expect("obs sel alpha");
+    rt4.keydown_node(trigger4, Key::Home).expect("home 4");
+    rt4.keydown_node(trigger4, Key::Enter)
+        .expect("enter alpha 4");
+    let t_close_alpha = rt4.spawn_task(scope4, |_| ()).expect("spawn close alpha");
+    rt4.task_done(t_close_alpha, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task close alpha");
+    rt4.settle_tasks().expect("settle close alpha");
+    rt4.settle_observations().expect("obs close alpha");
+    assert_eq!(handle4.selected_keys(), vec![String::from("alpha")]);
+    rt4.focus_node(trigger4).expect("focus trigger4 for hidden");
+    rt4.keydown_node(trigger4, Key::ArrowUp)
+        .expect("arrow up before anchor hidden");
+    let t_hidden4 = rt4.spawn_task(scope4, |_| ()).expect("spawn hidden 4");
+    rt4.task_done(t_hidden4, {
+        let h = handle4.clone();
+        move |_| {
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig4.set(true);
+            Ok(())
+        }
+    })
+    .expect("task hidden 4");
+    rt4.settle_tasks().expect("settle hidden 4");
+    rt4.settle_observations().expect("obs hidden 4");
+    assert!(handle4.is_open());
+    let snap4_hidden = rt4.presentation().expect("snapshot 4 hidden");
+    let focused4_hidden = snap4_hidden
+        .focus()
+        .and_then(|id| snap4_hidden.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        focused4_hidden,
+        Some("Alpha"),
+        "closed anchor_visibility(false) must clear pending_open_last so later imperative open focuses first/selected item"
     );
 
     // 5. 受控 clearable Select 经 `window_hidden()` 失效关闭后，若父级 signal 仍保持旧 `true`：

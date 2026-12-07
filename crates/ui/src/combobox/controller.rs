@@ -892,9 +892,9 @@ impl ComboboxInner {
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        if visible || !self.is_open() {
-            // `visible == true` 或弹层未打开时不触发关闭，直接送入弹层栈以保留在途的异步受控开合与项提交状态。
-            let _ = self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible }, false);
+        if visible {
+            // `visible == true` 不触发关闭，直接送入弹层栈以保留在途的异步受控开合与项提交状态。
+            let _ = self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible: true }, false);
         } else {
             self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible: false });
         }

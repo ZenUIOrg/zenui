@@ -1250,4 +1250,37 @@ fn controlled_menu_trigger_arrow_up_respects_preemption_and_async_open() {
         Some("new"),
         "window_hidden on closed menu must clear pending_open_end before a later open"
     );
+
+    // 关闭态 `ArrowUp` 后收到 `anchor_visibility(false)`：同样必须清除 `pending_open_end`。
+    let t_close4 = rt4.spawn_task(scope4, |_| ()).expect("spawn close 4");
+    rt4.task_done(t_close4, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task close 4");
+    rt4.settle_tasks().expect("settle close 4");
+    rt4.settle_observations().expect("obs close 4");
+    rt4.focus_node(trigger4)
+        .expect("focus trigger4 for anchor hidden");
+    rt4.keydown_node(trigger4, Key::ArrowUp)
+        .expect("arrow up before menu anchor hidden");
+    let t_anchor_hide4 = rt4.spawn_task(scope4, |_| ()).expect("spawn anchor hide 4");
+    rt4.task_done(t_anchor_hide4, {
+        let h = handle4.clone();
+        move |_| {
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig4.set(true);
+            Ok(())
+        }
+    })
+    .expect("task anchor hide 4");
+    rt4.settle_tasks().expect("settle anchor hide 4");
+    rt4.settle_observations().expect("obs anchor hide 4");
+    assert!(handle4.is_open());
+    assert_eq!(
+        handle4.active_key().as_deref(),
+        Some("new"),
+        "closed anchor_visibility(false) on menu must clear pending_open_end before a later imperative open"
+    );
 }

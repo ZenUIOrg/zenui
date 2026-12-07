@@ -1953,7 +1953,52 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         .find_label("PresyncArrowUpCombo")
         .expect("input5")
         .id();
+    let scope5 = rt5.task_scope();
+    // 5a. 关闭态 `ArrowUp` 后收到 `anchor_visibility(false)`：必须清除 `pending_open_arrow_up`，
+    //     恢复可见并命令式打开后不得停在过期末项 `"你好 World"`。
     rt5.focus_node(input5).expect("focus input5");
+    rt5.keydown_node(input5, Key::ArrowUp)
+        .expect("arrow up before anchor hidden 5");
+    let t_hidden5 = rt5.spawn_task(scope5, |_| ()).expect("spawn hidden 5");
+    rt5.task_done(t_hidden5, {
+        let h = handle5.clone();
+        move |_| {
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig5.set(true);
+            Ok(())
+        }
+    })
+    .expect("task hidden 5");
+    rt5.settle_tasks().expect("settle hidden 5");
+    rt5.settle_observations().expect("obs hidden 5");
+    assert!(handle5.is_open());
+    let snap5 = rt5.presentation().expect("snap 5");
+    let active5 = snap5
+        .node(input5)
+        .expect("input5")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap5.node(id))
+        .and_then(|node| node.label());
+    assert_ne!(
+        active5,
+        Some("你好 World"),
+        "closed anchor_visibility(false) must clear pending_open_arrow_up so later imperative open does not highlight last item"
+    );
+
+    // 5b. 关闭后再次 `ArrowUp` + 关闭态无操作按键 + `anchor_visibility(true)` + 异步写回 `open_sig = true`
+    //     （未 settle_observations）立即按 Enter：`sync_open_unless_preempted` 必须先同步打开并消费 `pending_open_arrow_up`，提交末项 `"你好"`。
+    let t_close5 = rt5.spawn_task(scope5, |_| ()).expect("spawn close 5");
+    rt5.task_done(t_close5, move |_| {
+        open_sig5.set(false);
+        Ok(())
+    })
+    .expect("task close 5");
+    rt5.settle_tasks().expect("settle close 5");
+    rt5.settle_observations().expect("obs close 5");
+    rt5.focus_node(input5).expect("focus input5 again");
     rt5.keydown_node(input5, Key::ArrowUp).expect("arrow up 5");
     // 关闭态下的无操作按键（Escape、Home、Alt+ArrowUp）不得清除在途 `pending_open_arrow_up`。
     rt5.keydown_node(input5, Key::Escape)
@@ -1968,13 +2013,11 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         false,
     ))
     .expect("closed alt+arrow_up noop 5");
-    let scope5 = rt5.task_scope();
     let t_open5 = rt5.spawn_task(scope5, |_| ()).expect("spawn open 5");
     rt5.task_done(t_open5, {
         let h = handle5.clone();
         move |_| {
-            // 关闭态下的 `anchor_visibility(false)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
-            h.anchor_visibility(false);
+            // 关闭态下的 `anchor_visibility(true)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
             h.anchor_visibility(true);
             open_sig5.set(true);
             Ok(())
@@ -1986,7 +2029,7 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
     assert_eq!(
         *selected5.borrow(),
         vec![Some(String::from("你好"))],
-        "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_arrow_up"
+        "anchor_visibility(true) + sync_open_unless_preempted must preserve and consume pending_open_arrow_up"
     );
 
     // 6. 受控 Combobox 经 `window_hidden()` 生命周期关闭后，若父级 signal 仍保持旧 `true`（已失效）：

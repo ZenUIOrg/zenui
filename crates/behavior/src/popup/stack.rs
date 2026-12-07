@@ -563,12 +563,28 @@ impl<T: Clone> PopupStack<T> {
             PopupEvent::AnchorVisibility { id, visible } => {
                 if let Some(index) = self.index_of(id) {
                     // 最新事实同时是重新打开的前置条件；`true` 本身不重开。
+                    // 不可见事实在关闭态撤销未落地的受控打开提案与重开意图，
+                    // 在打开态按 `dismiss_on_anchor_hidden` 决定是否强制关闭；
+                    // 保持打开时保留在途的 `pending_close_reason`。
                     self.entries[index].anchor_visible = Some(visible);
-                    if !visible
-                        && self.entries[index].phase.is_open()
-                        && self.entries[index].config.dismiss_on_anchor_hidden
-                    {
-                        self.dismiss_at(index, ChangeReason::AnchorHidden, true, &mut update);
+                    if !visible {
+                        if self.entries[index].phase.is_open() {
+                            if self.entries[index].config.dismiss_on_anchor_hidden {
+                                self.dismiss_at(
+                                    index,
+                                    ChangeReason::AnchorHidden,
+                                    true,
+                                    &mut update,
+                                );
+                            }
+                        } else {
+                            let entry = &mut self.entries[index];
+                            entry.pending_open = false;
+                            entry.pending_open_reason = None;
+                            entry.pending_close_reason = None;
+                            entry.reopen_intent = false;
+                            self.clear_closed_descendant_proposals(id);
+                        }
                     }
                 }
             }

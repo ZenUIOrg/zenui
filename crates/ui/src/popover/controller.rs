@@ -441,12 +441,12 @@ impl PopoverController {
     /// 把已提交场景的锚点可见性送入模型。
     pub fn anchor_visible(&self, visible: bool) {
         self.controller.write("anchor_visible", |core_rc| {
-            let needs_lifecycle_close = !visible
-                && core_rc
+            let preserve_plain = visible
+                || core_rc
                     .try_borrow()
-                    .is_ok_and(|core| core.options.dismisses_on_anchor_hidden() && core.is_open());
-            if !needs_lifecycle_close {
-                // 不触发关闭的可见性更新（`visible == true`、`anchor_hidden_dismiss(false)` 或尚未打开）
+                    .is_ok_and(|core| core.is_open() && !core.options.dismisses_on_anchor_hidden());
+            if preserve_plain {
+                // `visible == true` 或打开态且 `anchor_hidden_dismiss(false)` 不触发关闭或撤销提案，
                 // 走 `dispatch_plain`，保留在途受控异步开合状态与级联来源。
                 self.dispatch_plain(|core| PopupEvent::AnchorVisibility {
                     id: core.id,
@@ -1238,12 +1238,19 @@ impl PopoverController {
                         PopupEvent::WindowHidden
                             | PopupEvent::WindowClosed
                             | PopupEvent::AnchorLost { .. }
+                            | PopupEvent::AnchorVisibility { visible: false, .. }
                             | PopupEvent::ParentClose { .. }
                     ))
             {
                 core.pending_async_close = None;
                 core.pending_async_open = None;
-                if matches!(event, PopupEvent::ParentClose { .. }) && children.is_empty() {
+                if matches!(
+                    event,
+                    PopupEvent::ParentClose { .. }
+                        | PopupEvent::AnchorLost { .. }
+                        | PopupEvent::AnchorVisibility { visible: false, .. }
+                ) && children.is_empty()
+                {
                     children = core.live_children();
                 }
             }

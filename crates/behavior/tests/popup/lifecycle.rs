@@ -674,3 +674,92 @@ fn parent_close_clears_closed_descendant_pending_open_and_sync_preserves_invalid
     assert!(!stack.is_open(child));
     assert!(passive_after_parent_reopen.is_empty());
 }
+
+#[test]
+fn anchor_hidden_while_closed_clears_pending_open_reopen_intent_and_closed_descendants() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let req = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerHover,
+    });
+    assert_eq!(
+        req.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+
+    // 关闭态收到锚点不可见后再恢复可见：不得因残留 `reopen_intent` 复活，
+    // 不得因残留 `pending_open` 吞掉新请求，也不得把过期 `TriggerHover` 泄漏给 `SetOpen`。
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: false });
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: true });
+
+    let stale_sync = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(id));
+    assert!(stale_sync.is_empty());
+
+    let req2 = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        req2.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: false });
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: true });
+    let opened_imp = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_imp.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
+
+    // 打开态且 `with_anchor_hidden_dismiss(false)`：收到 `AnchorVisibility(false)` 时保持打开，
+    // 必须保留在途的 `pending_close_reason`。
+    let sticky = register(
+        &mut stack,
+        panel("sticky")
+            .with_ownership(PopupOwnership::Controlled)
+            .with_trigger("trigger")
+            .with_focus_restore(zenui_behavior::popup::FocusRestore::Trigger)
+            .with_anchor_hidden_dismiss(false),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: sticky,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::OutsidePress { hit: None });
+    let _ = stack.apply(PopupEvent::AnchorVisibility {
+        id: sticky,
+        visible: false,
+    });
+    assert!(stack.is_open(sticky));
+    let closed = stack.apply(PopupEvent::SyncOpen {
+        id: sticky,
+        open: false,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        closed.commands(),
+        &[close_command("sticky", ChangeReason::OutsidePress)],
+        "AnchorVisibility(false) on open anchor_hidden_dismiss(false) entry must preserve pending OutsidePress close reason"
+    );
+}
