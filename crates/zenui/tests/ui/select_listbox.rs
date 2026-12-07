@@ -1155,4 +1155,62 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
         vec![String::from("delta")],
         "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_last"
     );
+
+    // 5. 受控 clearable Select 经 `window_hidden()` 失效关闭后，若父级 signal 仍保持旧 `true`：
+    //    在关闭态触发器按 `Delete` 必须清空选项，且 UIA `Expanded = true` 必须能重新打开。
+    let handle5 = SelectHandle::new();
+    let mut rt5 = Runtime::with_clock(FakeClock::new());
+    rt5.mount({
+        let handle = handle5.clone();
+        move || {
+            let open_sig = signal(true);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="InvalidatedClearableSelect"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .clearable(true)
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount invalidated clearable select");
+    assert!(handle5.is_open());
+    let scope5 = rt5.task_scope();
+    let t5_hide = rt5.spawn_task(scope5, |_| ()).expect("spawn hide 5");
+    rt5.task_done(t5_hide, {
+        let h = handle5.clone();
+        move |_| {
+            h.window_hidden();
+            Ok(())
+        }
+    })
+    .expect("task hide 5");
+    rt5.settle_tasks().expect("settle hide 5");
+    assert!(!handle5.is_open());
+
+    let trigger5 = rt5
+        .presentation()
+        .expect("snapshot")
+        .find_label("InvalidatedClearableSelect")
+        .expect("trigger5")
+        .id();
+    rt5.focus_node(trigger5).expect("focus trigger5");
+    rt5.keydown_node(trigger5, Key::Delete)
+        .expect("delete on invalidated closed clearable select");
+    assert!(
+        handle5.selected_keys().is_empty(),
+        "Delete on invalidated closed clearable controlled Select must clear selection even when parent signal still holds stale true"
+    );
+    rt5.change_node_with_subject(trigger5, true, zenui_runtime::ChangeSubject::Expanded)
+        .expect("AT expand on invalidated closed select");
+    assert!(
+        handle5.is_open(),
+        "AT Expanded=true must reopen invalidated controlled Select when parent signal still holds stale true"
+    );
 }

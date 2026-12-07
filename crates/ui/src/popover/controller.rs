@@ -594,7 +594,7 @@ impl PopoverController {
             if triggers.contains(super::options::PopoverTrigger::CLICK) {
                 true
             } else if triggers.contains(super::options::PopoverTrigger::FOCUS) {
-                !core.has_in_flight_async_close()
+                !core.has_in_flight_async_pending()
                     && (!core.is_open() || core.source_read.clone().read_once() == Ok(false))
             } else {
                 false
@@ -705,12 +705,24 @@ impl PopoverController {
         if key == zenui_runtime::Key::Escape {
             return self.handle_escape_key(&core_rc);
         }
-        let allowed = core_rc.try_borrow().is_ok_and(|core| {
-            let triggers = core.options.triggers;
-            triggers.contains(super::options::PopoverTrigger::CLICK)
-                || triggers.contains(super::options::PopoverTrigger::FOCUS)
-        });
+        let (allowed, focus_only_while_pending_close) = match core_rc.try_borrow() {
+            Ok(core) => {
+                let triggers = core.options.triggers;
+                let allowed = triggers.contains(super::options::PopoverTrigger::CLICK)
+                    || triggers.contains(super::options::PopoverTrigger::FOCUS);
+                (allowed, allowed && core.has_in_flight_async_close())
+            }
+            Err(_) => return false,
+        };
         if !allowed {
+            return true;
+        }
+        if focus_only_while_pending_close {
+            self.with_core(|core| {
+                if core.is_open() {
+                    core.focus_panel();
+                }
+            });
             return true;
         }
         if !self.sync_from_source_unless_preempted(&core_rc) {
@@ -1218,7 +1230,7 @@ impl PopoverController {
                 return;
             };
             let mut closes = Vec::new();
-            let (changed, children) = core.apply_event(event, &mut closes);
+            let (changed, mut children) = core.apply_event(event, &mut closes);
             if !closes.is_empty()
                 || (!core.is_open()
                     && matches!(
@@ -1226,10 +1238,14 @@ impl PopoverController {
                         PopupEvent::WindowHidden
                             | PopupEvent::WindowClosed
                             | PopupEvent::AnchorLost { .. }
+                            | PopupEvent::ParentClose { .. }
                     ))
             {
                 core.pending_async_close = None;
                 core.pending_async_open = None;
+                if matches!(event, PopupEvent::ParentClose { .. }) && children.is_empty() {
+                    children = core.live_children();
+                }
             }
             (
                 changed,
@@ -1272,11 +1288,9 @@ fn cascade_children(children: Vec<PopoverController>, parent_source: Option<Chan
             let Ok(core) = core_rc.try_borrow() else {
                 continue;
             };
-            if !core.stack.is_open(core.id) {
-                continue;
-            }
             // 父项关闭时子项随之关闭（包括受控子项），不恢复焦点；子项的
-            // 原因是「父层关闭」，并沿用父项的关闭来源。
+            // 原因是「父层关闭」，并沿用父项的关闭来源；未打开的子项同样
+            // 经由 `ParentClose` 清除在途的受控异步打开提案。
             PopupEvent::ParentClose { id: core.id }
         };
         child.dispatch_lifecycle(event, parent_source);

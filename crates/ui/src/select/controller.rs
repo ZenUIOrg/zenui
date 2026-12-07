@@ -695,14 +695,28 @@ impl SelectInner {
         self.toggle(source);
     }
 
+    /// 预测被动 `SyncOpen` 后的打开状态，完整遵守失效记忆与锚点可见性规则且不修改任何状态。
+    fn effective_open_on_sync(&self) -> bool {
+        let Some(signal) = self.open_source.controlled() else {
+            return self.is_open();
+        };
+        let desired = signal.get();
+        if desired == self.is_open() {
+            return desired;
+        }
+        let mut preview = self.stack.borrow().clone();
+        let _ = preview.apply(PopupEvent::SyncOpen {
+            id: self.id,
+            open: desired,
+            reason: ChangeReason::Imperative,
+        });
+        preview.is_open(self.id)
+    }
+
     pub(crate) fn trigger_change(&self, event: &mut ChangeEvent) {
         event.consume();
         let proposed = event.proposed();
-        let effective_open = self
-            .open_source
-            .controlled()
-            .map_or_else(|| self.is_open(), Signal::get);
-        if proposed == effective_open {
+        if proposed == self.effective_open_on_sync() {
             return;
         }
         if !self.sync_open_unless_preempted() {
@@ -721,10 +735,7 @@ impl SelectInner {
         if modifiers.alt() {
             return;
         }
-        let effective_open = self
-            .open_source
-            .controlled()
-            .map_or_else(|| self.is_open(), Signal::get);
+        let effective_open = self.effective_open_on_sync();
         if effective_open {
             let handled = matches!(
                 event.key(),

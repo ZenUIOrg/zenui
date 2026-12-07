@@ -1108,16 +1108,30 @@ impl ComboboxInner {
         }
     }
 
+    /// 预测被动 `SyncOpen` 后的打开状态，完整遵守失效记忆与锚点可见性规则且不修改任何状态。
+    fn effective_open_on_sync(&self) -> bool {
+        let Some(signal) = self.open_source.controlled() else {
+            return self.is_open();
+        };
+        let desired = signal.get();
+        if desired == self.is_open() {
+            return desired;
+        }
+        let mut preview = self.stack.borrow().clone();
+        let _ = preview.apply(PopupEvent::SyncOpen {
+            id: self.id,
+            open: desired,
+            reason: ChangeReason::Imperative,
+        });
+        preview.is_open(self.id)
+    }
+
     pub(crate) fn input_click(&self, event: &mut ClickEvent) {
         event.consume();
         if self.is_disabled() {
             return;
         }
-        let effective_open = self
-            .open_source
-            .controlled()
-            .map_or_else(|| self.is_open(), Signal::get);
-        if effective_open {
+        if self.effective_open_on_sync() {
             return;
         }
         if !self.sync_open_unless_preempted() {
@@ -1138,11 +1152,7 @@ impl ComboboxInner {
         if proposed && self.is_disabled() {
             return;
         }
-        let effective_open = self
-            .open_source
-            .controlled()
-            .map_or_else(|| self.is_open(), Signal::get);
-        if proposed == effective_open {
+        if proposed == self.effective_open_on_sync() {
             return;
         }
         let source = Some(ChangeSource::of_input(event.source(), None));
@@ -1160,10 +1170,7 @@ impl ComboboxInner {
         if modifiers.control() || modifiers.meta() {
             return;
         }
-        let effective_open = self
-            .open_source
-            .controlled()
-            .map_or_else(|| self.is_open(), Signal::get);
+        let effective_open = self.effective_open_on_sync();
         let disabled = self.is_disabled();
         if disabled {
             if !effective_open {

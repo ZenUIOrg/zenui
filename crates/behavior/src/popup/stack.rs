@@ -577,6 +577,10 @@ impl<T: Clone> PopupStack<T> {
                     self.entries[index].pending_open = false;
                     self.entries[index].pending_open_reason = None;
                     self.entries[index].reopen_intent = false;
+                    if !self.entries[index].phase.is_open() {
+                        self.entries[index].pending_close_reason = None;
+                    }
+                    self.clear_closed_descendant_proposals(id);
                     self.dismiss_at(index, ChangeReason::ParentClose, true, &mut update);
                 }
             }
@@ -592,6 +596,7 @@ impl<T: Clone> PopupStack<T> {
                     if !entry.phase.is_open() {
                         entry.pending_close_reason = None;
                     }
+                    self.clear_closed_descendant_proposals(id);
                     self.dismiss_at(index, ChangeReason::AnchorLost, true, &mut update);
                 }
             }
@@ -606,6 +611,7 @@ impl<T: Clone> PopupStack<T> {
                         if !entry.phase.is_open() {
                             entry.pending_close_reason = None;
                         }
+                        self.clear_closed_descendant_proposals(id);
                         self.dismiss_at(index, ChangeReason::TriggerUnmounted, true, &mut update);
                     }
                 }
@@ -703,6 +709,13 @@ impl<T: Clone> PopupStack<T> {
         if self.entries[index].phase.is_open() {
             return;
         }
+        let parent_open = self.entries[index]
+            .config
+            .parent
+            .is_none_or(|parent| self.is_open(parent));
+        if !parent_open || self.entries[index].config.disabled {
+            return;
+        }
         self.entries[index].invalidated = false;
         self.entries[index].observed_false = false;
         self.request_open_at(index, false, reason, update);
@@ -729,18 +742,27 @@ impl<T: Clone> PopupStack<T> {
             if entry.anchor_visible == Some(false) {
                 return;
             }
-            // 走到此处意味着要么是显式权威同步、要么被动同步已满足重开条件
-            //（交付过 `false` 或存在新打开意图）：解除失效记忆，防止重开后后续
-            // `SyncOpen(true)` 被过期的 `invalidated` 拦截而无法清除 `pending_close_reason`。
-            self.entries[index].invalidated = false;
-            self.entries[index].observed_false = false;
-            self.entries[index].reopen_intent = false;
-            if self.entries[index].phase.is_open() {
+            if entry.phase.is_open() {
+                self.entries[index].invalidated = false;
+                self.entries[index].observed_false = false;
+                self.entries[index].reopen_intent = false;
                 self.entries[index].pending_close_reason = None;
                 self.entries[index].pending_open = false;
                 self.entries[index].pending_open_reason = None;
                 return;
             }
+            let parent_open = entry
+                .config
+                .parent
+                .is_none_or(|parent| self.is_open(parent));
+            if !parent_open {
+                return;
+            }
+            // 所有前置条件均已满足（显式权威同步或满足重开依据、锚点可见且父项已打开）：
+            // 解除失效记忆并消费待定打开原因后提交打开。
+            self.entries[index].invalidated = false;
+            self.entries[index].observed_false = false;
+            self.entries[index].reopen_intent = false;
             // 父级回写不是一次新的变化：有提案时沿用提出它的那次输入的
             // 原因，没有提案时才是父级自己的写入。
             let reason = self.entries[index]
@@ -889,6 +911,7 @@ impl<T: Clone> PopupStack<T> {
                 self.commit_close_at(index, ChangeReason::ParentClose, false, update);
             }
         }
+        self.clear_closed_descendant_proposals(id);
         if !self.entries[index].phase.is_open() {
             return;
         }
@@ -1070,6 +1093,25 @@ impl<T: Clone> PopupStack<T> {
         }
         for index in targets {
             self.dismiss_at(index, ChangeReason::WindowBlur, false, update);
+        }
+    }
+
+    fn clear_closed_descendant_proposals(&mut self, parent: PopupId) {
+        let closed_descendants: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.id != parent && !entry.phase.is_open() && self.contains(parent, entry.id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in closed_descendants {
+            let entry = &mut self.entries[index];
+            entry.pending_open = false;
+            entry.pending_open_reason = None;
+            entry.pending_close_reason = None;
+            entry.reopen_intent = false;
         }
     }
 

@@ -1988,4 +1988,87 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         vec![Some(String::from("你好"))],
         "closed anchor_visibility(false) + sync_open_unless_preempted must preserve and consume pending_open_arrow_up"
     );
+
+    // 6. 受控 Combobox 经 `window_hidden()` 生命周期关闭后，若父级 signal 仍保持旧 `true`（已失效）：
+    //    点击输入框、`Alt+ArrowDown` 与 UIA `Expanded = true` 仍必须能重新打开，不得误判为已打开。
+    let open_events6: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let handle6 = ComboboxHandle::new();
+    let mut rt6 = Runtime::with_clock(FakeClock::new());
+    rt6.mount({
+        let handle = handle6.clone();
+        let events = Rc::clone(&open_events6);
+        move || {
+            let open_sig = signal(true);
+            let ev_cb = Rc::clone(&events);
+            view! {
+                <Combobox
+                    label="InvalidatedReopenCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            ev_cb.borrow_mut().push((open, details.reason()));
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount invalidated reopen combobox");
+    assert!(handle6.is_open());
+    let scope6 = rt6.task_scope();
+    let input6 = rt6
+        .presentation()
+        .expect("snapshot")
+        .find_label("InvalidatedReopenCombo")
+        .expect("input6")
+        .id();
+    let hide6 = |rt: &mut Runtime| {
+        let t = rt.spawn_task(scope6, |_| ()).expect("spawn hide6");
+        rt.task_done(t, {
+            let h = handle6.clone();
+            move |_| {
+                h.window_hidden();
+                Ok(())
+            }
+        })
+        .expect("task hide6");
+        rt.settle_tasks().expect("settle hide6");
+        assert!(!handle6.is_open());
+    };
+
+    hide6(&mut rt6);
+    rt6.click_node(input6)
+        .expect("click input after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "input_click must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
+
+    hide6(&mut rt6);
+    rt6.focus_node(input6).expect("focus input6");
+    rt6.dispatch_intent(zenui_runtime::Intent::keydown_with(
+        input6,
+        Key::ArrowDown,
+        zenui_runtime::Code::ArrowDown,
+        zenui_runtime::Modifiers::new(false, false, true, false),
+        false,
+    ))
+    .expect("alt+arrow_down after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "Alt+ArrowDown must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
+
+    hide6(&mut rt6);
+    rt6.change_node_with_subject(input6, true, zenui_runtime::ChangeSubject::Expanded)
+        .expect("AT expand after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "AT Expanded=true must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
 }

@@ -559,3 +559,118 @@ fn window_hidden_preserves_pending_close_for_sticky_open_and_clears_reopen_inten
     assert!(!stack.is_open(ephemeral));
     assert!(resurrected_close.is_empty());
 }
+
+#[test]
+fn parent_close_clears_closed_descendant_pending_open_and_sync_preserves_invalidation_when_parent_closed()
+ {
+    // 1. 父项关闭时，未打开的受控子项残留的 `pending_open`、`pending_open_reason` 与 `reopen_intent`
+    //    必须被同步清除；父项重新打开后不得复活已失效子项、吞掉新请求或消费过期打开原因。
+    let mut stack = stack();
+    let parent = register(&mut stack, panel("parent"));
+    let child = register(
+        &mut stack,
+        panel("child")
+            .with_parent(parent)
+            .with_ownership(PopupOwnership::Controlled),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: child,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    // 子项在关闭态发起受控悬停打开提案（置 `pending_open`/`pending_open_reason`/`reopen_intent`）。
+    let req = stack.apply(PopupEvent::RequestOpen {
+        id: child,
+        reason: ChangeReason::TriggerHover,
+    });
+    assert_eq!(
+        req.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id: child }]
+    );
+    // 父项关闭（子项此时仍是 Closed），随后父项重新打开。
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: false,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+
+    // 被动 `SyncOpen(true)` 不得因残留 `reopen_intent` 复活已失效子项。
+    let stale_sync = stack.apply(PopupEvent::SyncOpen {
+        id: child,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(child));
+    assert!(stale_sync.is_empty());
+
+    // 新的 `RequestOpen` 不得被残留 `pending_open` 去重吞掉。
+    let req2 = stack.apply(PopupEvent::RequestOpen {
+        id: child,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        req2.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id: child }]
+    );
+
+    // 再次关闭并重开父项后，显式 `SetOpen(child, true, Imperative)` 不得消费过期 `TriggerPress`。
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: false,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let opened_imp = stack.apply(PopupEvent::SetOpen {
+        id: child,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_imp.commands(),
+        &[open_command("child", ChangeReason::Imperative)]
+    );
+
+    // 2. 父项关闭时对已失效子项调用 `SetOpen(child, true)` 会因 `!parent_open` 拒绝，
+    //    但不得提前清掉 `invalidated`；父项随后重新打开时被动 `SyncOpen(child, true)` 仍不得复活它。
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    assert!(!stack.is_open(parent));
+    assert!(!stack.is_open(child));
+    let rejected_while_parent_closed = stack.apply(PopupEvent::SetOpen {
+        id: child,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(rejected_while_parent_closed.is_empty());
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: parent,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let passive_after_parent_reopen = stack.apply(PopupEvent::SyncOpen {
+        id: child,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(child));
+    assert!(passive_after_parent_reopen.is_empty());
+}

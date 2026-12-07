@@ -2373,4 +2373,297 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
         vec![(false, ChangeReason::ParentClose, ChangeSource::Mouse)],
         "no-op focus_changed / escape_dismiss(false) Escape must preserve child cascade source"
     );
+
+    // 9. 父 Popover 关闭时必须清除未打开受控子 Popover 的在途异步 hover 打开，
+    //    重开父项后再次悬停可正常提议，且命令式打开不再误成 hover_open。
+    let cc_parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let cc_child_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let cc_child_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let cc_child_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt9 = Runtime::with_clock(FakeClock::new());
+    rt9.mount({
+        let cc_parent_slot = Rc::clone(&cc_parent_slot);
+        let cc_child_slot = Rc::clone(&cc_child_slot);
+        let cc_child_sig_slot = Rc::clone(&cc_child_sig_slot);
+        let cc_child_events = Rc::clone(&cc_child_events);
+        move || {
+            let child_sig = signal(false);
+            *cc_child_sig_slot.borrow_mut() = Some(child_sig);
+            let parent = PopoverController::new(
+                PopoverOptions::default().open(PopoverOpen::Uncontrolled(true)),
+            )?;
+            let cb = Rc::clone(&cc_child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(child_sig))
+                    .triggers(PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        cb.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *cc_parent_slot.borrow_mut() = Some(parent.clone());
+            *cc_child_slot.borrow_mut() = Some(child.clone());
+            view! {
+                <view>
+                    <button aria:label="CcOther">"Other"</button>
+                    <Popover
+                        label="CcParent"
+                        trigger_label="CcParent trigger"
+                        controller={parent}
+                        trigger={trigger("CcParent")}
+                    >
+                        <Popover
+                            label="CcChild"
+                            trigger_label="CcChild trigger"
+                            controller={child}
+                            trigger={trigger("CcChild")}
+                        >
+                            <button aria:label="CcChildInside">"ChildInside"</button>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount closed child cascade popover");
+
+    let cc_parent = cc_parent_slot.borrow().clone().expect("cc_parent");
+    let cc_child = cc_child_slot.borrow().clone().expect("cc_child");
+    let cc_child_sig = cc_child_sig_slot.borrow().expect("cc_child_sig");
+    let cc_other = label_id(&rt9, "CcOther");
+    let cc_child_trigger = label_id(&rt9, "CcChild trigger");
+    send_pointer(
+        &mut rt9,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(cc_child_trigger),
+    );
+    assert_eq!(
+        *cc_child_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)]
+    );
+    let scope9 = rt9.task_scope();
+    let t9_close_reopen = rt9.spawn_task(scope9, |_| ()).expect("spawn t9");
+    rt9.task_done(t9_close_reopen, {
+        let p = cc_parent.clone();
+        move |_| {
+            p.close();
+            p.open();
+            Ok(())
+        }
+    })
+    .expect("task t9");
+    rt9.settle_tasks().expect("settle t9");
+    // 移出再移入子触发器：若旧 `pending_async_open` 未被父关闭清除，此次悬停会被误拦。
+    cc_child_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt9,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(cc_other),
+    );
+    let cc_child_trigger2 = label_id(&rt9, "CcChild trigger");
+    send_pointer(
+        &mut rt9,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(cc_child_trigger2),
+    );
+    assert_eq!(
+        *cc_child_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "closing parent must clear closed child pending_async_open so subsequent hover open still fires"
+    );
+    // 再次关闭并重开父项后，直接命令式打开子项：必须聚焦子面板且指针离开不关闭。
+    let t9_imp = rt9.spawn_task(scope9, |_| ()).expect("spawn t9 imp");
+    rt9.task_done(t9_imp, {
+        let p = cc_parent.clone();
+        move |_| {
+            p.close();
+            p.open();
+            cc_child_sig.set(true);
+            Ok(())
+        }
+    })
+    .expect("task t9 imp");
+    rt9.settle_tasks().expect("settle t9 imp");
+    rt9.settle_observations().expect("obs t9 imp");
+    assert!(cc_child.is_open());
+    let cc_child_panel = label_id(&rt9, "CcChild");
+    assert_eq!(
+        rt9.presentation().expect("snapshot").focus(),
+        Some(cc_child_panel),
+        "imperative child open after parent close must focus child panel rather than inheriting stale hover cause"
+    );
+    cc_child_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt9,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(cc_other),
+    );
+    assert!(
+        cc_child_events.borrow().is_empty(),
+        "imperative child open after parent close must not dismiss on pointer leave"
+    );
+
+    // 10. 打开态受控 CLICK Popover 在途异步 `OutsidePress` 关闭期间按触发器 `ArrowDown`：
+    //     只聚焦面板，不得抹掉 `pending_async_close` 或子级联来源 `Mouse`。
+    let ad_parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let ad_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let ad_child_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt10 = Runtime::with_clock(FakeClock::new());
+    rt10.mount({
+        let ad_parent_slot = Rc::clone(&ad_parent_slot);
+        let ad_sig_slot = Rc::clone(&ad_sig_slot);
+        let ad_child_events = Rc::clone(&ad_child_events);
+        move || {
+            let open_sig = signal(true);
+            *ad_sig_slot.borrow_mut() = Some(open_sig);
+            let parent = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {}),
+            )?;
+            let cb = Rc::clone(&ad_child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        cb.borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *ad_parent_slot.borrow_mut() = Some(parent.clone());
+            view! {
+                <view>
+                    <button aria:label="AdOutside">"Outside"</button>
+                    <Popover
+                        label="AdParent"
+                        trigger_label="AdParent trigger"
+                        controller={parent}
+                        trigger={trigger("AdParent")}
+                    >
+                        <Popover
+                            label="AdChild"
+                            trigger_label="AdChild trigger"
+                            controller={child}
+                            trigger={trigger("AdChild")}
+                        >
+                            <text>"Child"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount arrow_down pending close popover");
+
+    let p10 = ad_parent_slot.borrow().clone().expect("p10");
+    let sig10 = ad_sig_slot.borrow().expect("sig10");
+    let ad_outside = label_id(&rt10, "AdOutside");
+    let ad_trigger = label_id(&rt10, "AdParent trigger");
+    rt10.focus_node(ad_outside).expect("focus ad outside");
+    let scope10 = rt10.task_scope();
+    let t10_a = rt10.spawn_task(scope10, |_| ()).expect("spawn t10a");
+    rt10.task_done(t10_a, {
+        let p = p10.clone();
+        move |_| {
+            p.outside_press_with_source(Some(ChangeSource::Mouse));
+            Ok(())
+        }
+    })
+    .expect("task t10a");
+    rt10.settle_tasks().expect("settle t10a");
+    rt10.keydown_node(ad_trigger, Key::ArrowDown)
+        .expect("arrow down while pending close");
+    let t10_b = rt10.spawn_task(scope10, |_| ()).expect("spawn t10b");
+    rt10.task_done(t10_b, move |_| {
+        sig10.set(false);
+        Ok(())
+    })
+    .expect("task t10b");
+    rt10.settle_tasks().expect("settle t10b");
+    rt10.settle_observations().expect("obs t10b");
+    assert!(!p10.is_open());
+    assert_ne!(
+        rt10.presentation().expect("snapshot").focus(),
+        Some(ad_trigger),
+        "ArrowDown on already-open popover must not overwrite pending OutsidePress close reason"
+    );
+    assert_eq!(
+        *ad_child_events.borrow(),
+        vec![(false, ChangeReason::ParentClose, ChangeSource::Mouse)],
+        "ArrowDown on already-open popover must preserve child cascade source"
+    );
+
+    // 11. 受控纯 FOCUS Popover 点击触发器（先聚焦触发异步打开，再触发 click）：
+    //     只发出一次 `TriggerFocus` 提案，不得在同一次点击手势里重复发出 `TriggerPress`。
+    let fo_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let fo_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let fo_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt11 = Runtime::with_clock(FakeClock::new());
+    rt11.mount({
+        let fo_slot = Rc::clone(&fo_slot);
+        let fo_sig_slot = Rc::clone(&fo_sig_slot);
+        let fo_events = Rc::clone(&fo_events);
+        move || {
+            let open_sig = signal(false);
+            *fo_sig_slot.borrow_mut() = Some(open_sig);
+            let cb = Rc::clone(&fo_events);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::FOCUS)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        cb.borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *fo_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <Popover
+                        label="FoPanel"
+                        trigger_label="FoPanel trigger"
+                        controller={ctrl}
+                        trigger={trigger("FoPanel")}
+                    >
+                        <button aria:label="FoInside">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount focus-only async popover");
+
+    let p11 = fo_slot.borrow().clone().expect("p11");
+    let sig11 = fo_sig_slot.borrow().expect("sig11");
+    let fo_trigger = label_id(&rt11, "FoPanel trigger");
+    rt11.focus_node_with_origin(
+        fo_trigger,
+        zenui_runtime::FocusOrigin::Pointer(Some(PointerType::Mouse)),
+    )
+    .expect("pointer focus trigger");
+    rt11.click_node(fo_trigger)
+        .expect("click focus-only trigger during pending async focus open");
+    assert_eq!(
+        *fo_events.borrow(),
+        vec![(true, ChangeReason::TriggerFocus, ChangeSource::Mouse)],
+        "click on FOCUS-only popover during in-flight async focus open must not emit a duplicate TriggerPress proposal"
+    );
+    let scope11 = rt11.task_scope();
+    let t11 = rt11.spawn_task(scope11, |_| ()).expect("spawn t11");
+    rt11.task_done(t11, move |_| {
+        sig11.set(true);
+        Ok(())
+    })
+    .expect("task t11");
+    rt11.settle_tasks().expect("settle t11");
+    rt11.settle_observations().expect("obs t11");
+    assert!(p11.is_open());
 }
