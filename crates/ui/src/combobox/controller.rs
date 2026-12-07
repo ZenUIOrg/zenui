@@ -1113,6 +1113,13 @@ impl ComboboxInner {
         if self.is_disabled() {
             return;
         }
+        let effective_open = self
+            .open_source
+            .controlled()
+            .map_or_else(|| self.is_open(), Signal::get);
+        if effective_open {
+            return;
+        }
         if !self.sync_open_unless_preempted() {
             return;
         }
@@ -1131,6 +1138,13 @@ impl ComboboxInner {
         if proposed && self.is_disabled() {
             return;
         }
+        let effective_open = self
+            .open_source
+            .controlled()
+            .map_or_else(|| self.is_open(), Signal::get);
+        if proposed == effective_open {
+            return;
+        }
         let source = Some(ChangeSource::of_input(event.source(), None));
         if !self.sync_open_unless_preempted() {
             return;
@@ -1146,24 +1160,52 @@ impl ComboboxInner {
         if modifiers.control() || modifiers.meta() {
             return;
         }
-        let handled = if modifiers.alt() {
-            matches!(event.key(), Key::ArrowDown | Key::ArrowUp)
+        let effective_open = self
+            .open_source
+            .controlled()
+            .map_or_else(|| self.is_open(), Signal::get);
+        let disabled = self.is_disabled();
+        if disabled {
+            if !effective_open {
+                return;
+            }
+            if modifiers.alt() && event.key() == Key::ArrowUp {
+                // 继续同步并走关闭路径。
+            } else if !modifiers.alt() && event.key() == Key::Escape {
+                if repeat {
+                    event.consume();
+                    return;
+                }
+            } else {
+                return;
+            }
+        } else if modifiers.alt() {
+            match event.key() {
+                Key::ArrowDown if effective_open => {
+                    event.consume();
+                    return;
+                }
+                Key::ArrowUp if !effective_open => {
+                    event.consume();
+                    return;
+                }
+                Key::ArrowDown | Key::ArrowUp => {}
+                _ => return,
+            }
         } else {
-            matches!(
-                event.key(),
-                Key::ArrowDown
-                    | Key::ArrowUp
-                    | Key::Home
-                    | Key::End
-                    | Key::PageUp
-                    | Key::PageDown
-                    | Key::Enter
-                    | Key::Escape
-                    | Key::Tab
-            )
-        };
-        if !handled {
-            return;
+            match event.key() {
+                Key::ArrowDown | Key::ArrowUp => {}
+                Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Enter | Key::Escape
+                    if effective_open =>
+                {
+                    if repeat {
+                        event.consume();
+                        return;
+                    }
+                }
+                Key::Tab if effective_open => {}
+                _ => return,
+            }
         }
         if !self.sync_open_unless_preempted() {
             return;

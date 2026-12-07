@@ -566,4 +566,67 @@ fn controlled_sheet_async_close_preserves_dismiss_reason_and_retries_on_refusal(
         Some(ChangeReason::Imperative),
         "explicit sync() must clear pending async close reason on Sheet"
     );
+
+    // 4. `escape_dismiss(false)` 的受控 Sheet：在途异步 `OutsidePress` 关闭期间按 Escape，
+    //    Escape 消费按键但不清除 `pending_async_close`，写回 `false` 后仍以 `OutsidePress` 关闭。
+    let esc_ctrl_slot: Rc<RefCell<Option<SheetController>>> = Rc::new(RefCell::new(None));
+    let esc_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let esc_closed: Rc<RefCell<Vec<ChangeReason>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let ctrl_slot = Rc::clone(&esc_ctrl_slot);
+        let sig_slot = Rc::clone(&esc_sig_slot);
+        let closed = Rc::clone(&esc_closed);
+        move || {
+            let open_sig = signal(true);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let closed_cb = Rc::clone(&closed);
+            let ctrl = SheetController::new(
+                SheetOptions::default()
+                    .open(SheetOpen::Controlled(open_sig))
+                    .escape_dismiss(false)
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {})
+                    .on_close(move |reason: ChangeReason| closed_cb.borrow_mut().push(reason)),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Sheet title="NoEscSheet" description="Desc" controller={ctrl}>
+                    <text>"Body"</text>
+                </Sheet>
+            }
+        }
+    })
+    .expect("mount escape_dismiss(false) sheet");
+
+    let ctrl2 = esc_ctrl_slot.borrow().clone().expect("ctrl2");
+    let sig2 = esc_sig_slot.borrow().expect("sig2");
+    let scope2 = rt2.task_scope();
+    let t2_a = rt2.spawn_task(scope2, |_| ()).expect("spawn t2a");
+    rt2.task_done(t2_a, {
+        let c = ctrl2.clone();
+        move |_| {
+            c.outside_press();
+            assert!(
+                c.escape(),
+                "open Sheet still consumes Escape when escape_dismiss(false)"
+            );
+            Ok(())
+        }
+    })
+    .expect("task t2a");
+    rt2.settle_tasks().expect("settle t2a");
+    let t2_b = rt2.spawn_task(scope2, |_| ()).expect("spawn t2b");
+    rt2.task_done(t2_b, move |_| {
+        sig2.set(false);
+        Ok(())
+    })
+    .expect("task t2b");
+    rt2.settle_tasks().expect("settle t2b");
+    rt2.settle_observations().expect("obs t2b");
+    assert!(!ctrl2.is_open());
+    assert_eq!(
+        *esc_closed.borrow(),
+        vec![ChangeReason::OutsidePress],
+        "escape_dismiss(false) Escape must not overwrite pending async OutsidePress close reason"
+    );
 }

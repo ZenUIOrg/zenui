@@ -573,6 +573,15 @@ impl CommandPaletteController {
             self.controller.write("escape", |_| {});
             return false;
         };
+        let preserve_async_close = core_rc.try_borrow().is_ok_and(|core| {
+            !core.options.dismisses_on_escape()
+                && core.pending_async_close
+                && core.stack.is_open(core.id)
+                && core.source_read.clone().read_once() == Ok(true)
+        });
+        if preserve_async_close {
+            return true;
+        }
         let (changed, query_callback, gate, gate_before) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
@@ -592,12 +601,20 @@ impl CommandPaletteController {
         if gate.generation() != gate_before {
             return false;
         }
-        let is_open = core_rc
-            .try_borrow()
-            .is_ok_and(|core| core.stack.is_open(core.id));
+        let Some((is_open, dismisses_escape)) = core_rc.try_borrow().ok().map(|core| {
+            (
+                core.stack.is_open(core.id),
+                core.options.dismisses_on_escape(),
+            )
+        }) else {
+            return false;
+        };
         if !is_open {
             gate.note_noop_target(false);
             return false;
+        }
+        if !dismisses_escape {
+            return true;
         }
         self.dispatch_change(PopupEvent::Escape, source, false);
         true
@@ -809,9 +826,11 @@ impl CommandPaletteController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
-            core.pending_async_close = false;
             let mut closes = Vec::new();
             let (changed, query_cb) = core.apply_event(event, &mut closes);
+            if !closes.is_empty() || !core.stack.is_open(core.id) {
+                core.pending_async_close = false;
+            }
             (
                 changed,
                 query_cb,

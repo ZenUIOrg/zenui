@@ -420,14 +420,21 @@ impl PopoverController {
     /// 把焦点新位置与焦点移动来源送入模型：`inside` 表示焦点落在面板子树内。
     pub fn focus_changed_with_source(&self, inside: bool, source: Option<ChangeSource>) {
         self.controller.write("focus_changed", |core_rc| {
-            let event = {
-                let Ok(core) = core_rc.try_borrow() else {
-                    return;
-                };
-                let to = inside.then_some(core.id);
-                PopupEvent::FocusChanged { to }
-            };
-            self.dispatch_change(event, source, None, None, true);
+            let allowed = core_rc.try_borrow().is_ok_and(|core| {
+                !inside
+                    && core.options.dismisses_on_focus_loss()
+                    && !core.has_in_flight_async_open()
+            });
+            if !allowed {
+                return;
+            }
+            self.dispatch_change(
+                PopupEvent::FocusChanged { to: None },
+                source,
+                None,
+                None,
+                true,
+            );
         });
     }
 
@@ -582,6 +589,20 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
+        let may_act = core_rc.try_borrow().is_ok_and(|core| {
+            let triggers = core.options.triggers;
+            if triggers.contains(super::options::PopoverTrigger::CLICK) {
+                true
+            } else if triggers.contains(super::options::PopoverTrigger::FOCUS) {
+                !core.has_in_flight_async_close()
+                    && (!core.is_open() || core.source_read.clone().read_once() == Ok(false))
+            } else {
+                false
+            }
+        });
+        if !may_act {
+            return;
+        }
         if !self.sync_from_source_unless_preempted(&core_rc) {
             return;
         }
@@ -616,6 +637,61 @@ impl PopoverController {
         }
     }
 
+    fn handle_escape_key(&self, core_rc: &RefCell<PopoverCore>) -> bool {
+        enum PreCheck {
+            NoopClosed(crate::overlay_shell::OpenChangeGate),
+            ConsumeOnly,
+            Proceed,
+        }
+        let pre = match core_rc.try_borrow() {
+            Ok(core) => {
+                if core.has_in_flight_async_open() {
+                    PreCheck::NoopClosed(core.open_gate.clone())
+                } else if !core.options.dismisses_on_escape() && core.has_in_flight_async_close() {
+                    PreCheck::ConsumeOnly
+                } else {
+                    PreCheck::Proceed
+                }
+            }
+            Err(_) => return false,
+        };
+        match pre {
+            PreCheck::NoopClosed(gate) => {
+                gate.note_noop_target(false);
+                return false;
+            }
+            PreCheck::ConsumeOnly => return true,
+            PreCheck::Proceed => {}
+        }
+        if !self.sync_from_source_unless_preempted(core_rc) {
+            return false;
+        }
+        let Some((open, dismisses_escape, gate)) = core_rc.try_borrow().ok().map(|core| {
+            (
+                core.is_open(),
+                core.options.dismisses_on_escape(),
+                core.open_gate.clone(),
+            )
+        }) else {
+            return false;
+        };
+        if !open {
+            gate.note_noop_target(false);
+            return false;
+        }
+        if !dismisses_escape {
+            return true;
+        }
+        self.dispatch_change(
+            PopupEvent::Escape,
+            Some(ChangeSource::Keyboard),
+            None,
+            None,
+            false,
+        );
+        true
+    }
+
     pub(crate) fn trigger_keydown(&self, key: zenui_runtime::Key) -> bool {
         if !matches!(
             key,
@@ -626,54 +702,33 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return false;
         };
+        if key == zenui_runtime::Key::Escape {
+            return self.handle_escape_key(&core_rc);
+        }
+        let allowed = core_rc.try_borrow().is_ok_and(|core| {
+            let triggers = core.options.triggers;
+            triggers.contains(super::options::PopoverTrigger::CLICK)
+                || triggers.contains(super::options::PopoverTrigger::FOCUS)
+        });
+        if !allowed {
+            return true;
+        }
         if !self.sync_from_source_unless_preempted(&core_rc) {
             return false;
         }
-        let Some((open, gate)) = core_rc
-            .try_borrow()
-            .ok()
-            .map(|core| (core.is_open(), core.open_gate.clone()))
-        else {
-            return false;
+        let already_open = match core_rc.try_borrow() {
+            Ok(core) => core.is_open(),
+            Err(_) => return false,
         };
-        if key == zenui_runtime::Key::Escape {
-            if !open {
-                gate.note_noop_target(false);
-                return false;
-            }
-            self.dispatch_change(
-                PopupEvent::Escape,
-                Some(ChangeSource::Keyboard),
-                None,
-                None,
-                false,
-            );
-            return true;
+        if !already_open {
+            self.request_open_with(OpenCause::User, Some(ChangeSource::Keyboard));
         }
-        if matches!(key, zenui_runtime::Key::ArrowDown) {
-            let (allowed, already_open) = match core_rc.try_borrow() {
-                Ok(core) => {
-                    let triggers = core.options.triggers;
-                    let allowed = triggers.contains(super::options::PopoverTrigger::CLICK)
-                        || triggers.contains(super::options::PopoverTrigger::FOCUS);
-                    (allowed, core.is_open())
-                }
-                Err(_) => return false,
-            };
-            if !allowed {
-                return true;
+        self.with_core(|core| {
+            if core.is_open() {
+                core.focus_panel();
             }
-            if !already_open {
-                self.request_open_with(OpenCause::User, Some(ChangeSource::Keyboard));
-            }
-            self.with_core(|core| {
-                if core.is_open() {
-                    core.focus_panel();
-                }
-            });
-            return true;
-        }
-        false
+        });
+        true
     }
 
     pub(crate) fn panel_keydown(&self, key: zenui_runtime::Key) -> bool {
@@ -683,28 +738,7 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return false;
         };
-        if !self.sync_from_source_unless_preempted(&core_rc) {
-            return false;
-        }
-        let Some((open, gate)) = core_rc
-            .try_borrow()
-            .ok()
-            .map(|core| (core.is_open(), core.open_gate.clone()))
-        else {
-            return false;
-        };
-        if !open {
-            gate.note_noop_target(false);
-            return false;
-        }
-        self.dispatch_change(
-            PopupEvent::Escape,
-            Some(ChangeSource::Keyboard),
-            None,
-            None,
-            false,
-        );
-        true
+        self.handle_escape_key(&core_rc)
     }
 
     pub(crate) fn trigger_pointer_enter(&self, source: ChangeSource) {
@@ -904,9 +938,9 @@ impl PopoverController {
 
     pub(crate) fn outside_press(&self, source: Option<ChangeSource>) {
         self.controller.write("outside_press", |core_rc| {
-            let allowed = core_rc
-                .try_borrow()
-                .is_ok_and(|core| core.options.dismisses_on_outside_press());
+            let allowed = core_rc.try_borrow().is_ok_and(|core| {
+                core.options.dismisses_on_outside_press() && !core.has_in_flight_async_open()
+            });
             if !allowed {
                 return;
             }
@@ -1186,12 +1220,13 @@ impl PopoverController {
             let mut closes = Vec::new();
             let (changed, children) = core.apply_event(event, &mut closes);
             if !closes.is_empty()
-                || matches!(
-                    event,
-                    PopupEvent::WindowHidden
-                        | PopupEvent::WindowClosed
-                        | PopupEvent::AnchorLost { .. }
-                )
+                || (!core.is_open()
+                    && matches!(
+                        event,
+                        PopupEvent::WindowHidden
+                            | PopupEvent::WindowClosed
+                            | PopupEvent::AnchorLost { .. }
+                    ))
             {
                 core.pending_async_close = None;
                 core.pending_async_open = None;
@@ -1322,13 +1357,20 @@ impl PopoverCore {
         );
     }
 
-    fn has_in_flight_async_pending(&self) -> bool {
-        (self.pending_async_close.is_some()
+    fn has_in_flight_async_close(&self) -> bool {
+        self.pending_async_close.is_some()
             && self.stack.is_open(self.id)
-            && self.source_read.clone().read_once() == Ok(true))
-            || (self.pending_async_open.is_some()
-                && !self.stack.is_open(self.id)
-                && self.source_read.clone().read_once() == Ok(false))
+            && self.source_read.clone().read_once() == Ok(true)
+    }
+
+    fn has_in_flight_async_open(&self) -> bool {
+        self.pending_async_open.is_some()
+            && !self.stack.is_open(self.id)
+            && self.source_read.clone().read_once() == Ok(false)
+    }
+
+    fn has_in_flight_async_pending(&self) -> bool {
+        self.has_in_flight_async_close() || self.has_in_flight_async_open()
     }
 
     fn sync_from_source_collect(&mut self) -> (bool, Vec<PopoverController>) {

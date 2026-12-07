@@ -2148,4 +2148,229 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
         Some((false, ChangeReason::TriggerHover)),
         "hover-only popover must still dismiss on pointer leave after passive trigger focus"
     );
+
+    // 7. 关闭态受控 HOVER Popover 在途异步悬停打开期间收到 `anchor_lost()`：
+    //    锚点恢复后父级命令式写回 `open=true` 不得继承过期 `TriggerHover`，
+    //    必须作为命令式打开聚焦面板且指针离开不得关闭。
+    let al_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let al_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let al_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt7 = Runtime::with_clock(FakeClock::new());
+    rt7.mount({
+        let al_slot = Rc::clone(&al_slot);
+        let al_sig_slot = Rc::clone(&al_sig_slot);
+        let al_events = Rc::clone(&al_events);
+        move || {
+            let open_sig = signal(false);
+            *al_sig_slot.borrow_mut() = Some(open_sig);
+            let ev_cb = Rc::clone(&al_events);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .triggers(PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        ev_cb.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *al_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="AlOther">"Other"</button>
+                    <Popover
+                        label="AlPanel"
+                        trigger_label="AlPanel trigger"
+                        controller={ctrl}
+                        trigger={trigger("AlPanel")}
+                    >
+                        <button aria:label="AlInside">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount anchor_lost hover popover");
+
+    let p7 = al_slot.borrow().clone().expect("p7");
+    let sig7 = al_sig_slot.borrow().expect("sig7");
+    let al_other = label_id(&rt7, "AlOther");
+    let al_trigger = label_id(&rt7, "AlPanel trigger");
+    rt7.focus_node(al_other).expect("focus al other");
+    send_pointer(
+        &mut rt7,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(al_trigger),
+    );
+    // HOVER-only 模式下点击触发器、按 ArrowDown 或关闭态按 Escape 均是无操作，不得抹掉在途 hover 打开；
+    // 先验证无操作不破坏在途状态，再由 `anchor_lost()` 清除它。
+    rt7.click_node(al_trigger)
+        .expect("click hover-only trigger");
+    rt7.keydown_node(al_trigger, Key::ArrowDown)
+        .expect("arrow down hover-only trigger");
+    rt7.keydown_node(al_trigger, Key::Escape)
+        .expect("escape closed hover-only trigger");
+    let scope7 = rt7.task_scope();
+    let t7_open_hover = rt7.spawn_task(scope7, |_| ()).expect("spawn t7 hover");
+    rt7.task_done(t7_open_hover, move |_| {
+        sig7.set(true);
+        Ok(())
+    })
+    .expect("task t7 hover");
+    rt7.settle_tasks().expect("settle t7 hover");
+    rt7.settle_observations().expect("obs t7 hover");
+    assert!(p7.is_open());
+    assert_eq!(
+        rt7.presentation().expect("snapshot").focus(),
+        Some(al_other),
+        "no-op click/ArrowDown/Escape on HOVER-only popover must not corrupt pending async hover open into focus-stealing open"
+    );
+    // 关闭后再测 `anchor_lost()` 清除过期 hover 提案。
+    let t7_close = rt7.spawn_task(scope7, |_| ()).expect("spawn t7 close");
+    rt7.task_done(t7_close, move |_| {
+        sig7.set(false);
+        Ok(())
+    })
+    .expect("task t7 close");
+    rt7.settle_tasks().expect("settle t7 close");
+    rt7.settle_observations().expect("obs t7 close");
+    send_pointer(
+        &mut rt7,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(al_other),
+    );
+    send_pointer(
+        &mut rt7,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(al_trigger),
+    );
+    let t7_lost = rt7.spawn_task(scope7, |_| ()).expect("spawn t7 lost");
+    rt7.task_done(t7_lost, {
+        let p = p7.clone();
+        move |_| {
+            p.anchor_lost();
+            p.anchor_visible(true);
+            sig7.set(true);
+            Ok(())
+        }
+    })
+    .expect("task t7 lost");
+    rt7.settle_tasks().expect("settle t7 lost");
+    rt7.settle_observations().expect("obs t7 lost");
+    assert!(p7.is_open());
+    let al_panel = label_id(&rt7, "AlPanel");
+    assert_eq!(
+        rt7.presentation().expect("snapshot").focus(),
+        Some(al_panel),
+        "anchor_lost while closed must clear stale TriggerHover so later imperative open focuses panel"
+    );
+    al_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt7,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(al_other),
+    );
+    assert!(
+        al_events.borrow().is_empty(),
+        "imperative open after anchor_lost must not behave as hover_open on pointer leave"
+    );
+
+    // 8. 默认 `focus_loss_dismiss(false)` 且 `escape_dismiss(false)` 的受控 Popover：
+    //    在途异步 `OutsidePress` 关闭期间收到 `focus_changed(true/false)` 与 `Escape`，
+    //    不得清除 `pending_async_close` 或子级联来源 `Mouse`。
+    let fc_parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let fc_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let fc_child_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt8 = Runtime::with_clock(FakeClock::new());
+    rt8.mount({
+        let fc_parent_slot = Rc::clone(&fc_parent_slot);
+        let fc_sig_slot = Rc::clone(&fc_sig_slot);
+        let fc_child_events = Rc::clone(&fc_child_events);
+        move || {
+            let open_sig = signal(true);
+            *fc_sig_slot.borrow_mut() = Some(open_sig);
+            let parent = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .escape_dismiss(false)
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {}),
+            )?;
+            let child_cb = Rc::clone(&fc_child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        child_cb
+                            .borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *fc_parent_slot.borrow_mut() = Some(parent.clone());
+            view! {
+                <view>
+                    <button aria:label="FcOutside">"Outside"</button>
+                    <Popover
+                        label="FcParent"
+                        trigger_label="FcParent trigger"
+                        controller={parent}
+                        trigger={trigger("FcParent")}
+                    >
+                        <Popover
+                            label="FcChild"
+                            trigger_label="FcChild trigger"
+                            controller={child}
+                            trigger={trigger("FcChild")}
+                        >
+                            <text>"Child"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount focus_changed/escape noop popover");
+
+    let p8 = fc_parent_slot.borrow().clone().expect("p8");
+    let sig8 = fc_sig_slot.borrow().expect("sig8");
+    let fc_outside = label_id(&rt8, "FcOutside");
+    let fc_trigger = label_id(&rt8, "FcParent trigger");
+    rt8.focus_node(fc_outside).expect("focus fc outside");
+    let scope8 = rt8.task_scope();
+    let t8_a = rt8.spawn_task(scope8, |_| ()).expect("spawn t8a");
+    rt8.task_done(t8_a, {
+        let p = p8.clone();
+        move |_| {
+            p.outside_press_with_source(Some(ChangeSource::Mouse));
+            p.focus_changed(true);
+            p.focus_changed(false);
+            Ok(())
+        }
+    })
+    .expect("task t8a");
+    rt8.settle_tasks().expect("settle t8a");
+    rt8.keydown_node(fc_trigger, Key::Escape)
+        .expect("escape disabled on popover");
+    let t8_b = rt8.spawn_task(scope8, |_| ()).expect("spawn t8b");
+    rt8.task_done(t8_b, move |_| {
+        sig8.set(false);
+        Ok(())
+    })
+    .expect("task t8b");
+    rt8.settle_tasks().expect("settle t8b");
+    rt8.settle_observations().expect("obs t8b");
+    assert!(!p8.is_open());
+    assert_ne!(
+        rt8.presentation().expect("snapshot").focus(),
+        Some(fc_trigger),
+        "no-op focus_changed / escape_dismiss(false) Escape must preserve pending OutsidePress close reason"
+    );
+    assert_eq!(
+        *fc_child_events.borrow(),
+        vec![(false, ChangeReason::ParentClose, ChangeSource::Mouse)],
+        "no-op focus_changed / escape_dismiss(false) Escape must preserve child cascade source"
+    );
 }

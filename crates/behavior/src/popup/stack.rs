@@ -574,14 +574,24 @@ impl<T: Clone> PopupStack<T> {
             }
             PopupEvent::ParentClose { id } => {
                 if let Some(index) = self.index_of(id) {
+                    self.entries[index].pending_open = false;
+                    self.entries[index].pending_open_reason = None;
+                    self.entries[index].reopen_intent = false;
                     self.dismiss_at(index, ChangeReason::ParentClose, true, &mut update);
                 }
             }
             PopupEvent::AnchorLost { id } => {
                 if let Some(index) = self.index_of(id) {
                     // 关系失效不是“几何不可见”，但同样不能作为重开依据；
-                    // 新关系必须重新交付可见性事实。
-                    self.entries[index].anchor_visible = Some(false);
+                    // 新关系必须重新交付可见性事实，并撤销此前未落地的受控打开提案。
+                    let entry = &mut self.entries[index];
+                    entry.anchor_visible = Some(false);
+                    entry.pending_open = false;
+                    entry.pending_open_reason = None;
+                    entry.reopen_intent = false;
+                    if !entry.phase.is_open() {
+                        entry.pending_close_reason = None;
+                    }
                     self.dismiss_at(index, ChangeReason::AnchorLost, true, &mut update);
                 }
             }
@@ -589,6 +599,13 @@ impl<T: Clone> PopupStack<T> {
                 if let Some(index) = self.index_of(id) {
                     self.entries[index].trigger = None;
                     if self.entries[index].config.close_on_trigger_unmount {
+                        let entry = &mut self.entries[index];
+                        entry.pending_open = false;
+                        entry.pending_open_reason = None;
+                        entry.reopen_intent = false;
+                        if !entry.phase.is_open() {
+                            entry.pending_close_reason = None;
+                        }
                         self.dismiss_at(index, ChangeReason::TriggerUnmounted, true, &mut update);
                     }
                 }
@@ -634,9 +651,14 @@ impl<T: Clone> PopupStack<T> {
                     if entry.phase == PopupPhase::Closing {
                         entry.phase = PopupPhase::Closed;
                     }
-                    entry.pending_open = false;
-                    entry.pending_open_reason = None;
-                    entry.pending_close_reason = None;
+                    // 只有未保持打开的项清除受控提案与重开意图；`close_on_window_hide == false`
+                    // 且继续打开的项必须保留在途的 `pending_close_reason`。
+                    if !entry.phase.is_open() {
+                        entry.pending_open = false;
+                        entry.pending_open_reason = None;
+                        entry.pending_close_reason = None;
+                        entry.reopen_intent = false;
+                    }
                 }
             }
             PopupEvent::WindowClosed => self.window_closed(&mut update),
@@ -1080,6 +1102,7 @@ impl<T: Clone> PopupStack<T> {
             entry.pending_open = false;
             entry.pending_open_reason = None;
             entry.pending_close_reason = None;
+            entry.reopen_intent = false;
         }
     }
 

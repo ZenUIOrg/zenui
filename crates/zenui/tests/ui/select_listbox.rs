@@ -1121,6 +1121,19 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
     rt4.focus_node(trigger4).expect("focus trigger4");
     rt4.keydown_node(trigger4, Key::ArrowUp)
         .expect("arrow up 4");
+    // 关闭态下的无操作按键（Escape、Home、Ctrl+C）不得清除在途 `pending_open_last`。
+    rt4.keydown_node(trigger4, Key::Escape)
+        .expect("closed escape noop 4");
+    rt4.keydown_node(trigger4, Key::Home)
+        .expect("closed home noop 4");
+    rt4.dispatch_intent(zenui_runtime::Intent::keydown_with(
+        trigger4,
+        Key::Character('c'),
+        zenui_runtime::Code::Key('c'),
+        zenui_runtime::Modifiers::new(false, true, false, false),
+        false,
+    ))
+    .expect("closed ctrl+c noop 4");
     let scope4 = rt4.task_scope();
     let t_open4 = rt4.spawn_task(scope4, |_| ()).expect("spawn open 4");
     rt4.task_done(t_open4, {

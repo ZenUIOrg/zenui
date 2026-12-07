@@ -1955,6 +1955,19 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         .id();
     rt5.focus_node(input5).expect("focus input5");
     rt5.keydown_node(input5, Key::ArrowUp).expect("arrow up 5");
+    // 关闭态下的无操作按键（Escape、Home、Alt+ArrowUp）不得清除在途 `pending_open_arrow_up`。
+    rt5.keydown_node(input5, Key::Escape)
+        .expect("closed escape noop 5");
+    rt5.keydown_node(input5, Key::Home)
+        .expect("closed home noop 5");
+    rt5.dispatch_intent(zenui_runtime::Intent::keydown_with(
+        input5,
+        Key::ArrowUp,
+        zenui_runtime::Code::ArrowUp,
+        zenui_runtime::Modifiers::new(false, false, true, false),
+        false,
+    ))
+    .expect("closed alt+arrow_up noop 5");
     let scope5 = rt5.task_scope();
     let t_open5 = rt5.spawn_task(scope5, |_| ()).expect("spawn open 5");
     rt5.task_done(t_open5, {

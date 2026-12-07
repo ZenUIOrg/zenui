@@ -685,10 +685,10 @@ impl SelectInner {
 
     pub(crate) fn trigger_click(&self, event: &mut ClickEvent) {
         event.consume();
-        if !self.sync_open_unless_preempted() {
+        if self.list.is_disabled() {
             return;
         }
-        if self.list.is_disabled() {
+        if !self.sync_open_unless_preempted() {
             return;
         }
         let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
@@ -697,10 +697,17 @@ impl SelectInner {
 
     pub(crate) fn trigger_change(&self, event: &mut ChangeEvent) {
         event.consume();
+        let proposed = event.proposed();
+        let effective_open = self
+            .open_source
+            .controlled()
+            .map_or_else(|| self.is_open(), Signal::get);
+        if proposed == effective_open {
+            return;
+        }
         if !self.sync_open_unless_preempted() {
             return;
         }
-        let proposed = event.proposed();
         if proposed != self.is_open() {
             let source = Some(ChangeSource::of_input(event.source(), None));
             self.request_open(proposed, ChangeReason::TriggerPress, source);
@@ -714,24 +721,51 @@ impl SelectInner {
         if modifiers.alt() {
             return;
         }
-        let handled = matches!(
-            event.key(),
-            Key::Escape
-                | Key::Tab
-                | Key::ArrowUp
-                | Key::ArrowDown
-                | Key::Home
-                | Key::End
-                | Key::PageUp
-                | Key::PageDown
-                | Key::Space
-                | Key::Enter
-                | Key::Character(_)
-                | Key::Delete
-                | Key::Backspace
-        );
-        if !handled {
-            return;
+        let effective_open = self
+            .open_source
+            .controlled()
+            .map_or_else(|| self.is_open(), Signal::get);
+        if effective_open {
+            let handled = matches!(
+                event.key(),
+                Key::Escape
+                    | Key::Tab
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Space
+                    | Key::Enter
+                    | Key::Character(_)
+            );
+            if !handled {
+                return;
+            }
+        } else {
+            if modifiers.control() || modifiers.meta() {
+                return;
+            }
+            match event.key() {
+                Key::Enter | Key::Space | Key::ArrowDown | Key::ArrowUp => {
+                    if event.repeat() || self.list.is_disabled() {
+                        event.consume();
+                        return;
+                    }
+                }
+                Key::Delete | Key::Backspace if self.clearable => {
+                    if self.is_open() && !self.sync_open_unless_preempted() {
+                        return;
+                    }
+                    if !self.is_open() {
+                        event.consume();
+                        self.clear_selection(Some(ChangeSource::Keyboard));
+                    }
+                    return;
+                }
+                _ => return,
+            }
         }
         if !self.sync_open_unless_preempted() {
             return;

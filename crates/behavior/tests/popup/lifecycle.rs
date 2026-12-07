@@ -402,3 +402,160 @@ fn window_hidden_clears_stale_pending_open_and_reason() {
     );
     assert_eq!(opened_update.changes(), &[opened(id)]);
 }
+
+#[test]
+fn anchor_lost_and_trigger_unmounted_clear_closed_pending_open_and_reopen_intent() {
+    // 1. `AnchorLost` 在关闭态必须清除 `pending_open`、`pending_open_reason` 与 `reopen_intent`。
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    // 先由生命周期失效关闭，使 `invalidated = true`。
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    // 再发起关闭态受控悬停打开提案（置 `reopen_intent = true`, `pending_open = true`, `pending_open_reason = TriggerHover`）。
+    let req = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerHover,
+    });
+    assert_eq!(
+        req.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+    // 锚点关系失效后重新可见。
+    let _ = stack.apply(PopupEvent::AnchorLost { id });
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: true });
+
+    // 被动 `SyncOpen(true)` 不得因残留 `reopen_intent` 复活已失效弹层。
+    let stale_sync = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(id));
+    assert!(stale_sync.is_empty());
+
+    // 新的 `RequestOpen` 不得被 `pending_open` 静默吞掉。
+    let req2 = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        req2.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+
+    // 再次 `AnchorLost` 后显式 `SetOpen(true, Imperative)` 不得消费过期 `TriggerPress`。
+    let _ = stack.apply(PopupEvent::AnchorLost { id });
+    let _ = stack.apply(PopupEvent::AnchorVisibility { id, visible: true });
+    let opened_imp = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_imp.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
+
+    // 2. `TriggerUnmounted`（默认 `close_on_trigger_unmount == true`）在关闭态同样清除三项字段。
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let _ = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerHover,
+    });
+    let _ = stack.apply(PopupEvent::TriggerUnmounted { id });
+    let stale_after_unmount = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(id));
+    assert!(stale_after_unmount.is_empty());
+    let opened_after_unmount = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_after_unmount.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
+}
+
+#[test]
+fn window_hidden_preserves_pending_close_for_sticky_open_and_clears_reopen_intent_for_closed() {
+    // 1. `close_on_window_hide(false)` 且已打开的受控弹层：隐藏期间保持打开，
+    //    在途 `OutsidePress` 的 `pending_close_reason` 不得被 `WindowHidden` 抹掉。
+    let mut stack = stack();
+    let sticky = register(
+        &mut stack,
+        panel("sticky")
+            .with_ownership(PopupOwnership::Controlled)
+            .with_trigger("trigger")
+            .with_focus_restore(zenui_behavior::popup::FocusRestore::Trigger)
+            .with_window_hide_close(false),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: sticky,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::OutsidePress { hit: None });
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    assert!(stack.is_open(sticky));
+
+    let closed = stack.apply(PopupEvent::SyncOpen {
+        id: sticky,
+        open: false,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        closed.commands(),
+        &[close_command("sticky", ChangeReason::OutsidePress)],
+        "WindowHidden must preserve pending OutsidePress close reason (and skip trigger focus restore) on sticky open popups"
+    );
+
+    // 2. 已被 `WindowHidden` 失效的关闭态受控弹层：先 `RequestOpen` 置 `reopen_intent`，
+    //    随后再次 `WindowHidden` 或 `WindowClosed` 必须清掉 `reopen_intent`，阻止旧 `SyncOpen(true)` 复活。
+    let ephemeral = register(
+        &mut stack,
+        panel("ephemeral").with_ownership(PopupOwnership::Controlled),
+    );
+    let _ = stack.apply(PopupEvent::SetOpen {
+        id: ephemeral,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let _ = stack.apply(PopupEvent::RequestOpen {
+        id: ephemeral,
+        reason: ChangeReason::TriggerPress,
+    });
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let resurrected_hide = stack.apply(PopupEvent::SyncOpen {
+        id: ephemeral,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(ephemeral));
+    assert!(resurrected_hide.is_empty());
+
+    let _ = stack.apply(PopupEvent::RequestOpen {
+        id: ephemeral,
+        reason: ChangeReason::TriggerPress,
+    });
+    let _ = stack.apply(PopupEvent::WindowClosed);
+    let resurrected_close = stack.apply(PopupEvent::SyncOpen {
+        id: ephemeral,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(!stack.is_open(ephemeral));
+    assert!(resurrected_close.is_empty());
+}

@@ -1108,10 +1108,14 @@ impl MenuInner {
             })
         };
         let Some(reason) = preview_reason else {
-            if matches!(
-                event,
-                PopupEvent::WindowHidden | PopupEvent::WindowClosed | PopupEvent::AnchorLost { .. }
-            ) {
+            if !self.is_open()
+                && matches!(
+                    event,
+                    PopupEvent::WindowHidden
+                        | PopupEvent::WindowClosed
+                        | PopupEvent::AnchorLost { .. }
+                )
+            {
                 self.pending_open_end.set(false);
                 self.pending_async_close.set(false);
             }
