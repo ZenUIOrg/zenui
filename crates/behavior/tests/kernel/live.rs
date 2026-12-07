@@ -296,3 +296,45 @@ fn live_prop_drops_bindings_outside_borrow_and_reflects_disposed_in_is_active() 
     });
     assert!(!b.is_active());
 }
+
+#[test]
+fn reentrant_set_stops_stale_outer_fanout_and_release_runs_even_if_dropped_while_borrowed() {
+    // 1. 绑定 A 收到 `1` 时重入写入 `2`：内层扇出先向 B 交付 `2`，外层必须立即终止，
+    //    绝不能再把过期的 `1` 回写给 B。
+    let prop = LiveProp::new(0_i32);
+    let b_seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let _a = prop.bind({
+        let prop = prop.clone();
+        move |v| {
+            if *v == 1 {
+                prop.set(2);
+            }
+        }
+    });
+    let _b = prop.bind({
+        let seen = Rc::clone(&b_seen);
+        move |v| seen.borrow_mut().push(*v)
+    });
+    assert_eq!(*b_seen.borrow(), vec![0]);
+    assert!(prop.set(1));
+    assert_eq!(prop.get(), 2);
+    assert_eq!(
+        *b_seen.borrow(),
+        vec![0, 2],
+        "outer fanout must not deliver stale value 1 after re-entrant set(2)"
+    );
+
+    // 2. 在 `prop.with(...)` 持借用期间释放 `LiveBinding`：
+    //    `on_release` 仍恰好执行一次，且 `LiveTarget` 通道属性立即清理。
+    let released = Rc::new(Cell::new(0usize));
+    let binding = Some(prop.bind_with_release(|_| {}, {
+        let released = Rc::clone(&released);
+        move || released.set(released.get() + 1)
+    }));
+    prop.with(|_| {
+        drop(binding);
+    });
+    assert_eq!(released.get(), 1);
+    prop.dispose();
+    assert_eq!(released.get(), 1, "on_release must run at most once");
+}

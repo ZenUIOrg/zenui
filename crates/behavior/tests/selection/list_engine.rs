@@ -292,3 +292,60 @@ fn list_engine_unanchored_shift_extend_additive_and_blocked_select_all_clear_pre
         "Clear with blocked active must preserve active"
     );
 }
+
+#[test]
+fn list_engine_blocked_unanchored_extend_replace_pinned_select_all_and_is_last_visible() {
+    // 1. active 停在被阻塞未选中项 "c" 且 anchor == None 时，Extend("a") 必须以 "c" 为锚点
+    //    只选 ["a", "b"]，绝不能因内部重定位把 "d" 误选进来。
+    let mut engine = ListEngine::new(
+        ListEngineConfig::default().mode(SelectionMode::Multiple),
+        vec![
+            ListEngineItem::new("a", "Alpha"),
+            ListEngineItem::new("b", "Beta"),
+            ListEngineItem::new("c", "Gamma"),
+            ListEngineItem::new("d", "Delta"),
+        ],
+    );
+    engine.set_blocked(|key| *key == "c");
+    assert!(engine.set_active(&"c"));
+    assert_eq!(engine.anchor(), None);
+    let ext = engine.apply_selection(SelectionEvent::Extend {
+        key: "a",
+        additive: false,
+    });
+    assert_eq!(ext.outcome(), SelectionOutcome::Applied);
+    assert_eq!(engine.selected(), &["a", "b"]);
+    assert_eq!(engine.anchor().copied(), Some("c"));
+    assert_eq!(engine.active().copied(), Some("a"));
+
+    // 2. active 停在被阻塞未选中项 "c" 而 selected = ["a"] 时，Replace("a") 把 active 从 "c"
+    //    移回 "a"，outcome 必须报告 Applied 而不是 Unchanged。
+    let _ = engine.apply_selection(SelectionEvent::Replace("a"));
+    assert!(engine.set_active(&"c"));
+    let rep = engine.apply_selection(SelectionEvent::Replace("a"));
+    assert_eq!(rep.outcome(), SelectionOutcome::Applied);
+    assert_eq!(engine.active().copied(), Some("a"));
+
+    // 3. SelectAll 必须排除 `pinned` 固定动作项，同时保留当前高亮与末尾可达判定。
+    let mut pinned_engine = ListEngine::new(
+        ListEngineConfig::default()
+            .mode(SelectionMode::Multiple)
+            .skip_disabled(true),
+        vec![
+            ListEngineItem::new("a", "Alpha"),
+            ListEngineItem::new("create", "Create new").pinned(true),
+            ListEngineItem::new("tail_disabled", "Disabled tail").disabled(true),
+        ],
+    );
+    let all = pinned_engine.apply_selection(SelectionEvent::SelectAll);
+    assert!(all.selection_changed());
+    assert_eq!(
+        pinned_engine.selected(),
+        &["a"],
+        "SelectAll must exclude pinned action items"
+    );
+
+    // 4. `is_last_visible` 在 skip_disabled(true) 下跳过末尾禁用项，识别最后可达项 "create"。
+    assert!(pinned_engine.is_last_visible(&"create"));
+    assert!(!pinned_engine.is_last_visible(&"tail_disabled"));
+}

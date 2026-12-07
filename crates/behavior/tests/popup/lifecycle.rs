@@ -279,3 +279,54 @@ fn controlled_open_requests_do_not_commit_without_the_parent() {
     assert_eq!(committed.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);
 }
+
+#[test]
+fn passive_reopen_after_lifecycle_close_clears_invalidated_for_future_dismiss_proposals() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+    let _ = set_open(&mut stack, id, true);
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    // 生命周期强制关闭后记录失效记忆；随后经 SyncOpen(false) -> SyncOpen(true) 被动重开。
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    assert_phase(&stack, id, PopupPhase::Closed);
+    let _ = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: false,
+        reason: ChangeReason::Imperative,
+    });
+    let reopened = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(reopened.changes(), &[opened(id)]);
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    // 重开后按 Escape 产生关闭提案；父级通过 SyncOpen(true) 拒绝关闭时必须清除 pending_close_reason，
+    // 使下一次 Escape 能再次发出关闭提案。
+    let esc1 = stack.apply(PopupEvent::Escape);
+    assert_eq!(
+        esc1.changes(),
+        &[crate::support::dismiss_requested(
+            id,
+            ChangeReason::EscapeKey
+        )]
+    );
+    let _ = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    let esc2 = stack.apply(PopupEvent::Escape);
+    assert_eq!(
+        esc2.changes(),
+        &[crate::support::dismiss_requested(
+            id,
+            ChangeReason::EscapeKey
+        )]
+    );
+}

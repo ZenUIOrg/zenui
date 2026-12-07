@@ -376,7 +376,7 @@ impl<T> PopupConfig<T> {
         self
     }
 
-    /// 设置窗口失焦时是否关闭；默认关闭，被拒绝时始终静默。
+    /// 设置窗口失焦时是否关闭；默认不关闭，被拒绝时始终静默。
     #[must_use]
     pub fn with_window_blur_dismiss(mut self, dismiss: bool) -> Self {
         self.dismiss_on_window_blur = dismiss;

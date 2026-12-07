@@ -224,3 +224,69 @@ fn installing_override_cancels_previously_scheduled_region_writes() {
     assert_eq!(announcer.text(AnnouncePriority::Polite), "");
     assert_eq!(announcer.text(AnnouncePriority::Assertive), "");
 }
+
+#[test]
+fn reentrant_announce_during_poll_cancels_stale_pending_write_on_other_slot() {
+    use std::cell::Cell;
+    use zenui_behavior::announce::{AnnouncementEvent, AnnouncementSink};
+
+    struct ReentrantSink {
+        announcer: Announcer<FakeClock>,
+        events: Rc<RefCell<Vec<AnnouncementEvent>>>,
+        triggered: Cell<bool>,
+    }
+    impl AnnouncementSink for ReentrantSink {
+        fn on_event(&self, event: AnnouncementEvent) {
+            let is_polite_write = matches!(
+                &event,
+                AnnouncementEvent::Write {
+                    priority: AnnouncePriority::Polite,
+                    text,
+                } if text == "Polite old"
+            );
+            self.events.borrow_mut().push(event);
+            if is_polite_write && !self.triggered.replace(true) {
+                self.announcer.announce_assertive("Assertive new");
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+    let announcer = Announcer::new(clock.clone());
+    let events = Rc::new(RefCell::new(Vec::<AnnouncementEvent>::new()));
+    announcer.set_sink(ReentrantSink {
+        announcer: announcer.clone(),
+        events: Rc::clone(&events),
+        triggered: Cell::new(false),
+    });
+
+    assert!(announcer.announce_polite("Polite old"));
+    assert!(announcer.announce_assertive("Assertive stale"));
+    events.borrow_mut().clear();
+
+    clock.advance(DEFAULT_ANNOUNCE_DELAY);
+    let delivered = announcer.poll();
+    assert_eq!(
+        delivered,
+        vec![(AnnouncePriority::Polite, "Polite old".to_owned())],
+        "superseded assertive write must not be delivered after re-entrant announce"
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            AnnouncementEvent::Write {
+                priority: AnnouncePriority::Polite,
+                text: "Polite old".to_owned(),
+            },
+            AnnouncementEvent::Clear(AnnouncePriority::Assertive),
+        ],
+        "stale Assertive Write must never appear after the newer Clear"
+    );
+    assert_eq!(announcer.text(AnnouncePriority::Assertive), "");
+
+    clock.advance(DEFAULT_ANNOUNCE_DELAY);
+    assert_eq!(
+        announcer.poll(),
+        vec![(AnnouncePriority::Assertive, "Assertive new".to_owned())]
+    );
+}

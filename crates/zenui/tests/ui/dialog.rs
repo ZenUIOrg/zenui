@@ -721,4 +721,70 @@ fn controlled_dialog_external_close_sync_in_escape_notifies_subscribers() {
         hits.get() >= 1,
         "sync_from_source closing controlled Dialog inside escape() must notify subscribers"
     );
+
+    // 非受控 Dialog 在 `on_open_change(true)` 回调内重入调用 `close()`：内层取代外层，最终保持关闭；
+    // 回调内同值重入调用 `open()` 时去重不递归，最终正常打开。
+    let re_slot: Rc<RefCell<Option<DialogController>>> = Rc::new(RefCell::new(None));
+    let close_inside = Rc::new(Cell::new(true));
+    let cb_count = Rc::new(Cell::new(0usize));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let re_slot = Rc::clone(&re_slot);
+        let close_inside = Rc::clone(&close_inside);
+        let cb_count = Rc::clone(&cb_count);
+        move || {
+            let holder = Rc::clone(&re_slot);
+            let ctrl = DialogController::new(DialogOptions::default().on_open_change(
+                move |open, _details| {
+                    cb_count.set(cb_count.get() + 1);
+                    if open && let Some(c) = holder.borrow().as_ref() {
+                        if close_inside.get() {
+                            c.close();
+                        } else {
+                            c.open();
+                        }
+                    }
+                },
+            ))?;
+            *re_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Dialog title="Reentrant" description="" controller={ctrl}>
+                    <text>"Body"</text>
+                </Dialog>
+            }
+        }
+    })
+    .expect("mount reentrant dialog");
+
+    let re_ctrl = re_slot.borrow().clone().expect("reentrant dialog");
+    let scope2 = rt2.task_scope();
+    let t1 = rt2.spawn_task(scope2, |_| ()).expect("spawn 1");
+    let c1 = re_ctrl.clone();
+    rt2.task_done(t1, move |_| {
+        c1.open();
+        Ok(())
+    })
+    .expect("task 1");
+    rt2.settle_tasks().expect("settle 1");
+    assert!(
+        !re_ctrl.is_open(),
+        "re-entrant close() inside Dialog on_open_change(true) must supersede outer open()"
+    );
+
+    close_inside.set(false);
+    cb_count.set(0);
+    let t2 = rt2.spawn_task(scope2, |_| ()).expect("spawn 2");
+    let c2 = re_ctrl.clone();
+    rt2.task_done(t2, move |_| {
+        c2.open();
+        Ok(())
+    })
+    .expect("task 2");
+    rt2.settle_tasks().expect("settle 2");
+    assert!(re_ctrl.is_open());
+    assert_eq!(
+        cb_count.get(),
+        1,
+        "same-value re-entrant open() must deduplicate"
+    );
 }

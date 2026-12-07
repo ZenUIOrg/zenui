@@ -293,6 +293,7 @@ struct PaletteCore {
     query_controlled: bool,
     /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
     initializing: bool,
+    open_gate: crate::overlay_shell::OpenChangeGate,
 }
 
 impl CommandPaletteController {
@@ -355,6 +356,7 @@ impl CommandPaletteController {
             query_signal,
             query_controlled,
             initializing: true,
+            open_gate: crate::overlay_shell::OpenChangeGate::new(),
         };
         core.commit_initial_open();
         core.initializing = false;
@@ -437,14 +439,12 @@ impl CommandPaletteController {
         let (reason, source) = options.resolve(ChangeReason::Imperative);
         self.controller.write("open", |core_rc| {
             let event = {
-                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                let Ok(core) = core_rc.try_borrow() else {
                     return;
                 };
-                if core.open_signal.is_some() {
-                    core.sync_from_source();
-                    if core.stack.is_open(core.id) {
-                        return;
-                    }
+                if core.open_signal.is_some() && core.stack.is_open(core.id) {
+                    core.open_gate.note_noop_target(true);
+                    return;
                 }
                 PopupEvent::RequestOpen {
                     id: core.id,
@@ -485,33 +485,23 @@ impl CommandPaletteController {
             self.controller.write("close", |_| {});
             return;
         };
-        let (event, query_callback) = {
+        let event = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
-            let mut query_callback = None;
-            if core.open_signal.is_some() {
-                let (_, cb) = core.sync_from_source();
-                query_callback = cb;
-            }
             if !core.stack.is_open(core.id) {
+                core.open_gate.note_noop_target(false);
                 if core.open_signal.is_none() {
                     core.request_observation();
                 }
-                (None, query_callback)
+                None
             } else {
-                (
-                    Some(PopupEvent::RequestClose {
-                        id: core.id,
-                        reason,
-                    }),
-                    query_callback,
-                )
+                Some(PopupEvent::RequestClose {
+                    id: core.id,
+                    reason,
+                })
             }
         };
-        if let Some((handler, text)) = query_callback {
-            handler.call(text);
-        }
         if let Some(event) = event {
             self.dispatch_change(event, source, false);
         }
@@ -647,7 +637,7 @@ impl CommandPaletteController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (preview, controlled, on_open_change, pre_changed, pre_query_cb) = {
+        let (preview, controlled, on_open_change, pre_changed, pre_query_cb, gate) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
@@ -658,8 +648,11 @@ impl CommandPaletteController {
             };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
-            if preview.is_none() && controlled {
-                core.request_observation();
+            if preview.is_none() {
+                core.open_gate.note_noop_event(event);
+                if controlled {
+                    core.request_observation();
+                }
             }
             (
                 preview,
@@ -667,6 +660,7 @@ impl CommandPaletteController {
                 core.options.on_open_change.clone(),
                 pre_changed,
                 pre_query_cb,
+                core.open_gate.clone(),
             )
         };
         if let Some((handler, text)) = pre_query_cb {
@@ -678,10 +672,18 @@ impl CommandPaletteController {
         let Some((target_open, reason)) = preview else {
             return;
         };
+        let Some(scope) = gate.enter(target_open) else {
+            return;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = on_open_change {
             handler.call(target_open, details.clone());
+        }
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
         }
         if details.is_canceled() {
             if controlled {

@@ -355,9 +355,17 @@ impl ShortcutSpec {
     }
 }
 
+fn lowercase_char(ch: char) -> char {
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) => single,
+        _ => ch.to_ascii_lowercase(),
+    }
+}
+
 fn normalize_key(key: Key) -> Key {
     match key {
-        Key::Character(ch) => Key::Character(ch.to_ascii_lowercase()),
+        Key::Character(ch) => Key::Character(lowercase_char(ch)),
         other => other,
     }
 }
@@ -420,7 +428,7 @@ fn parse_key(text: &str) -> Option<Key> {
     let mut chars = text.chars();
     let ch = chars.next()?;
     if chars.next().is_none() && !ch.is_control() {
-        return Some(Key::Character(ch.to_ascii_lowercase()));
+        return Some(Key::Character(lowercase_char(ch)));
     }
     None
 }
@@ -442,7 +450,7 @@ fn format_key_hint(key: Key) -> String {
         Key::End => String::from("End"),
         Key::PageUp => String::from("PageUp"),
         Key::PageDown => String::from("PageDown"),
-        Key::Character(ch) => ch.to_ascii_uppercase().to_string(),
+        Key::Character(ch) => ch.to_uppercase().collect(),
         Key::Function(n) => format!("F{n}"),
         Key::Other => String::from("Unknown"),
     }

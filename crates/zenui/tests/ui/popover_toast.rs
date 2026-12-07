@@ -761,4 +761,174 @@ fn modal_focus_popover_escape_stays_closed_and_subsequent_user_focus_reopens() {
             (true, ChangeReason::TriggerFocus, ChangeSource::Keyboard),
         ]
     );
+
+    // 4. 先关闭步骤 3 打开的模态浮层，再把焦点移到无关控件并程序化打开/关闭：
+    //    焦点恢复到 "Before" 而非触发器，随后程序化 `focus_node(trigger_id)` 不应被过期的抑制标记吞掉。
+    let focused_step3 = rt
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("focused inside step 3 modal");
+    rt.keydown_node(focused_step3, Key::Escape)
+        .expect("escape closes step 3 modal");
+    assert!(!ctrl.is_open());
+    rt.focus_node(before).expect("focus before");
+    let scope = rt.task_scope();
+    let t_open = rt.spawn_task(scope, |_| ()).expect("spawn open");
+    let c_open = ctrl.clone();
+    rt.task_done(t_open, move |_| {
+        c_open.open();
+        Ok(())
+    })
+    .expect("task open programmatically");
+    rt.settle_tasks().expect("settle open");
+    assert!(ctrl.is_open());
+    let focused_prog = rt
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("modal focus");
+    rt.keydown_node(focused_prog, Key::Escape)
+        .expect("escape closes programmatically opened modal popover");
+    assert!(!ctrl.is_open());
+    rt.focus_node(trigger_id)
+        .expect("subsequent programmatic focus on trigger must open");
+    assert!(
+        ctrl.is_open(),
+        "programmatic open/close away from trigger must not leave stale focus suppression"
+    );
+}
+
+#[test]
+fn controlled_popover_sync_notifies_and_cascades_children_and_reentrant_close_supersedes_open() {
+    // 1. 受控父子 Popover 同时打开：同回合写入 parent_open = false 后立即调用 parent.close()，
+    //    `subscribe()` 必须收到通知且子 Popover 必须收到 `ParentClose` 级联关闭。
+    let parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let child_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let parent_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let child_reasons: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let parent_slot = Rc::clone(&parent_slot);
+        let child_slot = Rc::clone(&child_slot);
+        let parent_sig_slot = Rc::clone(&parent_sig_slot);
+        let child_reasons = Rc::clone(&child_reasons);
+        move || {
+            let parent_open = signal(true);
+            *parent_sig_slot.borrow_mut() = Some(parent_open);
+            let parent = PopoverController::new(
+                PopoverOptions::default().open(PopoverOpen::Controlled(parent_open)),
+            )?;
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        child_reasons.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *parent_slot.borrow_mut() = Some(parent.clone());
+            *child_slot.borrow_mut() = Some(child.clone());
+            view! {
+                <Popover
+                    label="Outer"
+                    trigger_label="Outer trigger"
+                    controller={parent}
+                    trigger={trigger("Outer")}
+                >
+                    <Popover
+                        label="Inner"
+                        trigger_label="Inner trigger"
+                        controller={child}
+                        trigger={trigger("Inner")}
+                    >
+                        <text>"Inner body"</text>
+                    </Popover>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount controlled parent and child popover");
+
+    let parent = parent_slot.borrow().clone().expect("parent");
+    let child = child_slot.borrow().clone().expect("child");
+    let parent_sig = parent_sig_slot.borrow().expect("parent signal");
+    assert!(parent.is_open());
+    assert!(child.is_open());
+
+    let parent_sub_hits = Rc::new(Cell::new(0usize));
+    let _sub = parent.subscribe({
+        let hits = Rc::clone(&parent_sub_hits);
+        move || hits.set(hits.get() + 1)
+    });
+
+    let scope = rt.task_scope();
+    let t = rt.spawn_task(scope, |_| ()).expect("spawn");
+    let p = parent.clone();
+    rt.task_done(t, move |_| {
+        parent_sig.set(false);
+        p.close();
+        Ok(())
+    })
+    .expect("task");
+    rt.settle_tasks().expect("settle");
+
+    assert!(!parent.is_open());
+    assert!(
+        parent_sub_hits.get() >= 1,
+        "controlled Popover sync close must notify subscribers"
+    );
+    assert!(
+        !child.is_open(),
+        "controlled Popover sync close must cascade ParentClose to nested children"
+    );
+    assert_eq!(
+        *child_reasons.borrow(),
+        vec![(false, ChangeReason::ParentClose)]
+    );
+
+    // 2. 非受控 Popover 的 `on_open_change(true)` 回调内重入调用 `close()`：
+    //    内层请求必须取代外层 `open()`，最终保持关闭。
+    let re_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let re_slot = Rc::clone(&re_slot);
+        move || {
+            let holder = Rc::clone(&re_slot);
+            let ctrl = PopoverController::new(PopoverOptions::default().on_open_change(
+                move |open, _details| {
+                    if open && let Some(c) = holder.borrow().as_ref() {
+                        c.close();
+                    }
+                },
+            ))?;
+            *re_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <Popover
+                    label="Reentrant"
+                    trigger_label="Reentrant trigger"
+                    controller={ctrl}
+                    trigger={trigger("Reentrant")}
+                >
+                    <text>"Body"</text>
+                </Popover>
+            }
+        }
+    })
+    .expect("mount reentrant popover");
+
+    let re_ctrl = re_slot.borrow().clone().expect("reentrant controller");
+    let scope2 = rt2.task_scope();
+    let t2 = rt2.spawn_task(scope2, |_| ()).expect("spawn 2");
+    let c2 = re_ctrl.clone();
+    rt2.task_done(t2, move |_| {
+        c2.open();
+        Ok(())
+    })
+    .expect("task 2");
+    rt2.settle_tasks().expect("settle 2");
+    assert!(
+        !re_ctrl.is_open(),
+        "re-entrant close() inside on_open_change(true) must supersede outer open()"
+    );
 }

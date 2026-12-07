@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use zenui_behavior::kernel::{
     BehaviorHost, BehaviorKey, ChangeOptions, ChangeReason, ChangeSource, Command, Controller,
-    ControllerDiagnostic, ControllerSubscription, RuntimeClock, TimerTicket, resolve_source,
+    ControllerDiagnostic, ControllerSubscription, ControllerToken, RuntimeClock, TimerTicket,
+    resolve_source,
 };
 use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
@@ -209,17 +210,25 @@ struct ToastContent {
     action_label: Option<String>,
 }
 
-/// 挂载期暂存队列：允许 `<OverlayHost>` 附着监听器在 `Signal` 建好前安全入队
-/// 并返回真实 [`ToastId`]，不触发 `Phase::Setup`/`Phase::Binding` 信号写入拒绝。
+/// 单个 `<OverlayHost>` 拥有的 lane signal 与可见性 memo，由该宿主自身 owner 托管寿命。
 #[derive(Clone)]
-pub(crate) struct StagedToastQueue {
-    core: Rc<RefCell<ToastCore>>,
+pub(crate) struct ToastHostSignals {
+    lanes: Vec<Signal<Option<ToastSlot>>>,
+    any_visible: Memo<bool>,
 }
 
-impl StagedToastQueue {
-    pub(crate) fn new(cx: &mut MountCx<'_>, options: ToastOptions) -> MountResult<Self> {
-        let clock = cx.clock()?;
-        let mut host = BehaviorHost::mount(cx, clock)?;
+/// 跨 `<OverlayHost>` 共享的 toast 队列核心：挂载暂存期即可安全入队/关闭并记录关闭历史，
+/// 主宿主卸载交接给备用宿主时保留全部存活 toast、`ToastId`、剩余计时、动作与关闭记录。
+#[derive(Clone)]
+pub(crate) struct SharedToastCore {
+    core: Rc<RefCell<ToastCore>>,
+    controller: Controller<RefCell<ToastCore>>,
+    token: ControllerToken,
+}
+
+impl SharedToastCore {
+    pub(crate) fn new(clock: RuntimeClock, options: ToastOptions) -> MountResult<Self> {
+        let mut host = BehaviorHost::new(clock);
         let key = host
             .start(ToastBehavior::new(options.queue_config()))
             .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
@@ -235,15 +244,54 @@ impl StagedToastQueue {
             closed: Vec::new(),
             registration: None,
         }));
-        Ok(Self { core })
+        let controller = Controller::new("ToastQueue");
+        let token = controller.attach(&core);
+        Ok(Self {
+            core,
+            controller,
+            token,
+        })
+    }
+
+    pub(crate) fn queue_handle(&self) -> ToastQueue {
+        ToastQueue {
+            controller: self.controller.clone(),
+        }
     }
 
     pub(crate) fn push(&self, request: ToastRequest) -> Option<ToastId> {
-        self.core.try_borrow_mut().ok()?.push(request)
+        let pushed = self.core.try_borrow_mut().ok()?.push(request);
+        if pushed.is_some() {
+            self.controller.notify();
+        }
+        pushed
     }
 
-    pub(crate) fn finalize(self, cx: &mut MountCx<'_>) -> MountResult<ToastQueue> {
-        let initial_slots = self.core.borrow().initial_lane_slots();
+    pub(crate) fn dismiss(&self, id: ToastId) {
+        let changed = self
+            .core
+            .try_borrow_mut()
+            .is_ok_and(|mut core| core.dismiss(id, ChangeReason::Imperative, None));
+        if changed {
+            self.controller.notify();
+        }
+    }
+
+    /// 为当前正在挂载的 `<OverlayHost>` 构造由该宿主 owner 拥有的 lane signal；
+    /// `populate_current` 为真时直接以当前可见快照初始化（不调用 `Signal::set`）。
+    pub(crate) fn create_signals(
+        &self,
+        cx: &mut MountCx<'_>,
+        populate_current: bool,
+    ) -> MountResult<ToastHostSignals> {
+        let initial_slots = {
+            let core = self.core.borrow();
+            if populate_current {
+                core.initial_lane_slots()
+            } else {
+                vec![None; core.options.max_visible()]
+            }
+        };
         let mut lanes = Vec::with_capacity(initial_slots.len());
         for slot in initial_slots {
             lanes.push(cx.signal(slot)?);
@@ -252,20 +300,39 @@ impl StagedToastQueue {
             let lanes = lanes.clone();
             cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
         };
-        {
-            let mut core = self.core.borrow_mut();
-            core.lanes = lanes;
-            core.any_visible = Some(any_visible);
+        Ok(ToastHostSignals { lanes, any_visible })
+    }
+
+    /// 把活动宿主的 lane signal 绑定到共享队列；`reconcile_now` 为真时（合法 Event turn 交接）
+    /// 立即将所有存活可见 toast 投影到新主宿主的 lane 中。
+    pub(crate) fn attach_signals(&self, signals: &ToastHostSignals, reconcile_now: bool) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.lanes = signals.lanes.clone();
+            core.any_visible = Some(signals.any_visible);
+            if reconcile_now {
+                core.reconcile(false, None);
+            }
         }
-        let controller = Controller::new("ToastQueue");
-        let token = controller.attach(&self.core);
-        let detach_ctrl = controller.clone();
-        let keep_core = Rc::clone(&self.core);
-        cx.on_cleanup(move || {
-            detach_ctrl.detach(token);
-            drop(keep_core);
-        })?;
-        Ok(ToastQueue { controller })
+    }
+
+    /// 卸载旧主宿主时仅解绑其 signal 与计时器登记，不调用 `Signal::set`（安全运行于 `on_cleanup`）。
+    pub(crate) fn detach_signals(&self) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.lanes.clear();
+            core.any_visible = None;
+            core.registration = None;
+        }
+    }
+
+    /// 最后一个宿主卸载时停止行为宿主并解绑控制器句柄，避免残留计时器与悬空状态。
+    pub(crate) fn stop_and_detach(&self) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.lanes.clear();
+            core.any_visible = None;
+            core.registration = None;
+            core.host.stop_all();
+        }
+        let _ = self.controller.detach(self.token);
     }
 }
 
@@ -278,7 +345,40 @@ impl ToastQueue {
     /// 挂载错误。
     pub fn new(options: ToastOptions) -> MountResult<Self> {
         let mut cx = mount_cx()?;
-        StagedToastQueue::new(&mut cx, options)?.finalize(&mut cx)
+        let clock = cx.clock()?;
+        let mut host = BehaviorHost::mount(&mut cx, clock)?;
+        let key = host
+            .start(ToastBehavior::new(options.queue_config()))
+            .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
+        let mut lanes = Vec::with_capacity(options.max_visible());
+        for _ in 0..options.max_visible() {
+            lanes.push(cx.signal(None)?);
+        }
+        let any_visible = {
+            let lanes = lanes.clone();
+            cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
+        };
+        let core = Rc::new(RefCell::new(ToastCore {
+            host,
+            key,
+            options,
+            lanes,
+            any_visible: Some(any_visible),
+            contents: HashMap::new(),
+            actions: HashMap::new(),
+            next_key: 1,
+            closed: Vec::new(),
+            registration: None,
+        }));
+        let controller = Controller::new("ToastQueue");
+        let token = controller.attach(&core);
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self { controller })
     }
 
     /// 当前是否绑定到存活的挂载 owner。
@@ -750,67 +850,67 @@ impl ToastCore {
     ///
     /// 存活 lane 不移动：消失的条目清空 lane，新晋升条目占用第一个空 lane。
     /// 可见条目的内容快照每次都对账，同键替换因此原地更新文本而不重建节点。
+    /// 即使在挂载暂存期或主备宿主交接窗口内（`lanes` 为空），仍记录关闭历史并清理失效内容。
     fn reconcile(&mut self, state_changed: bool, source: Option<ChangeSource>) {
-        if self.lanes.is_empty() {
-            return;
-        }
         let Some(state) = self.host.state(&self.key) else {
             return;
         };
-        let mut desired: HashMap<ToastId, ToastSlot> = HashMap::new();
-        let mut order: Vec<ToastId> = Vec::new();
-        for (id, config) in state.entries() {
-            if !state.is_visible(id) {
-                continue;
-            }
-            let target = *config.target();
-            let Some(content) = self.contents.get(&target) else {
-                continue;
-            };
-            desired.insert(
-                id,
-                ToastSlot {
+        if !self.lanes.is_empty() {
+            let mut desired: HashMap<ToastId, ToastSlot> = HashMap::new();
+            let mut order: Vec<ToastId> = Vec::new();
+            for (id, config) in state.entries() {
+                if !state.is_visible(id) {
+                    continue;
+                }
+                let target = *config.target();
+                let Some(content) = self.contents.get(&target) else {
+                    continue;
+                };
+                desired.insert(
                     id,
-                    title: content.title.clone(),
-                    description: content.description.clone(),
-                    variant: content.variant,
-                    politeness: content.politeness,
-                    action_label: content.action_label.clone(),
-                },
-            );
-            order.push(id);
-        }
-        let alive: HashSet<ToastId> = order.iter().copied().collect();
-        for lane in &self.lanes {
-            if let Some(slot) = lane.get()
-                && !alive.contains(&slot.id)
-            {
-                lane.set(None);
+                    ToastSlot {
+                        id,
+                        title: content.title.clone(),
+                        description: content.description.clone(),
+                        variant: content.variant,
+                        politeness: content.politeness,
+                        action_label: content.action_label.clone(),
+                    },
+                );
+                order.push(id);
             }
-        }
-        for lane in &self.lanes {
-            if let Some(slot) = lane.get()
-                && let Some(next) = desired.get(&slot.id)
-                && *next != slot
-            {
-                lane.set(Some(next.clone()));
+            let alive: HashSet<ToastId> = order.iter().copied().collect();
+            for lane in &self.lanes {
+                if let Some(slot) = lane.get()
+                    && !alive.contains(&slot.id)
+                {
+                    lane.set(None);
+                }
             }
-        }
-        let mut assigned: HashSet<ToastId> = self
-            .lanes
-            .iter()
-            .filter_map(|lane| lane.get().map(|slot| slot.id))
-            .collect();
-        for id in order {
-            if assigned.contains(&id) {
-                continue;
+            for lane in &self.lanes {
+                if let Some(slot) = lane.get()
+                    && let Some(next) = desired.get(&slot.id)
+                    && *next != slot
+                {
+                    lane.set(Some(next.clone()));
+                }
             }
-            let Some(slot) = desired.get(&id).cloned() else {
-                continue;
-            };
-            if let Some(lane) = self.lanes.iter().find(|lane| lane.get().is_none()) {
-                lane.set(Some(slot));
-                assigned.insert(id);
+            let mut assigned: HashSet<ToastId> = self
+                .lanes
+                .iter()
+                .filter_map(|lane| lane.get().map(|slot| slot.id))
+                .collect();
+            for id in order {
+                if assigned.contains(&id) {
+                    continue;
+                }
+                let Some(slot) = desired.get(&id).cloned() else {
+                    continue;
+                };
+                if let Some(lane) = self.lanes.iter().find(|lane| lane.get().is_none()) {
+                    lane.set(Some(slot));
+                    assigned.insert(id);
+                }
             }
         }
         // 关闭记录来自最近一次状态替换；只在状态确实替换时消费，避免把

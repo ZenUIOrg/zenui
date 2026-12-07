@@ -414,7 +414,47 @@ impl RovingScope {
                             inner.wrap,
                         )?,
                         None => {
-                            if delta >= 0 {
+                            // 若当前焦点位于“禁用但仍可聚焦”的成员上，按其原始成员序向请求方向
+                            // 寻找相邻的启用成员，而不是直接跳回首位。
+                            if let Some(raw_pos) = inner
+                                .members
+                                .iter()
+                                .position(|item| item.member.key == from_key)
+                            {
+                                if delta > 0 {
+                                    let first_after = eligible
+                                        .iter()
+                                        .position(|&member_idx| member_idx > raw_pos)
+                                        .or_else(|| inner.wrap.then_some(0))?;
+                                    if delta == 1 {
+                                        first_after
+                                    } else {
+                                        move_index(
+                                            first_after,
+                                            CollectionStep::Delta(delta - 1),
+                                            eligible.len(),
+                                            inner.wrap,
+                                        )?
+                                    }
+                                } else if delta < 0 {
+                                    let first_before = eligible
+                                        .iter()
+                                        .rposition(|&member_idx| member_idx < raw_pos)
+                                        .or_else(|| inner.wrap.then_some(eligible.len() - 1))?;
+                                    if delta == -1 {
+                                        first_before
+                                    } else {
+                                        move_index(
+                                            first_before,
+                                            CollectionStep::Delta(delta + 1),
+                                            eligible.len(),
+                                            inner.wrap,
+                                        )?
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            } else if delta >= 0 {
                                 0
                             } else {
                                 eligible.len() - 1

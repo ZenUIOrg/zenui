@@ -600,4 +600,27 @@ fn shortcut_unregister_and_clear_drop_handlers_outside_borrow() {
         .expect("register c");
     registry.clear();
     assert_eq!(dropped.get(), 2);
+
+    // 非 ASCII Unicode 字母大小写不敏感匹配（`É` <-> `'é'`）。
+    let unicode = ShortcutSpec::parse("mod+É").expect("parse mod+É");
+    assert!(
+        unicode
+            .matched_with_code(
+                Key::Character('é'),
+                None,
+                mods(false, true, false, false),
+                ShortcutPlatform::Standard,
+            )
+            .is_some()
+    );
+    assert!(
+        unicode
+            .matched_with_code(
+                Key::Character('É'),
+                None,
+                mods(false, true, false, false),
+                ShortcutPlatform::Standard,
+            )
+            .is_some()
+    );
 }

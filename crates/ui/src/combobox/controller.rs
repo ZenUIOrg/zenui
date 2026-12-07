@@ -126,6 +126,7 @@ pub(crate) struct ComboboxInner {
     initializing: Cell<bool>,
     observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<ComboboxOpenChange>,
+    open_gate: crate::overlay_shell::OpenChangeGate,
     disabled_read: Read<bool>,
     read_only_read: Read<bool>,
 }
@@ -509,6 +510,7 @@ pub(crate) fn mount(
         initializing: Cell::new(true),
         observation: RefCell::new(None),
         on_open_change: options.on_open_change,
+        open_gate: crate::overlay_shell::OpenChangeGate::new(),
         disabled_read: context.disabled(),
         read_only_read: context.read_only(),
     });
@@ -700,14 +702,23 @@ impl ComboboxInner {
         let preview = self.preview_change(event);
         let controlled = self.open_source.controlled().is_some();
         let Some((target_open, reason)) = preview else {
+            self.open_gate.note_noop_event(event);
             if controlled {
                 self.request_observation();
             }
             return false;
         };
+        let Some(scope) = self.open_gate.enter(target_open) else {
+            return false;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return false;
+        }
         if details.is_canceled() {
             if controlled {
                 self.sync_open();
@@ -871,11 +882,13 @@ impl ComboboxInner {
             } else if self.is_open() {
                 self.dispatch_change(PopupEvent::RequestClose { id, reason }, source)
             } else {
+                self.open_gate.note_noop_target(false);
                 self.request_observation();
                 false
             }
         } else {
             if open == self.is_open() {
+                self.open_gate.note_noop_target(open);
                 return false;
             }
             if open {

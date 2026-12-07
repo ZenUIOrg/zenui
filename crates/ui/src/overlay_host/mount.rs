@@ -15,7 +15,7 @@ use zenui_runtime::{MountPlan, MountResult, mount_cx};
 use zenui_view::{ChildrenFactory, show, styled_element};
 
 use crate::dialog::{AlertDialog, DialogController, DialogOpen, DialogOptions};
-use crate::toast::{StagedToastQueue, ToastHost};
+use crate::toast::ToastHost;
 
 use super::registry::{HostSlots, OverlayHostDeadlineSource, OverlayRegistry};
 
@@ -27,14 +27,15 @@ use super::registry::{HostSlots, OverlayHostDeadlineSource, OverlayRegistry};
 #[component(root = ::zenui_runtime)]
 pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
     let mut cx = mount_cx()?;
+    let clock = cx.clock()?;
     let host_token = registry.allocate_host_token();
     let deadline =
         cx.register_deadline_source(OverlayHostDeadlineSource::new(registry.clone(), host_token))?;
-    let staged_queue = StagedToastQueue::new(&mut cx, registry.toast_options())?;
 
-    // 先登记宿主与清理钩子，再通知附着订阅者，最后按含回调结果的最新状态初始化
-    // Signal 与 ToastQueue，避免订阅者重入 `confirm`/`toast` 丢条目或触发挂载期写信号故障。
-    let attach_listeners = registry.begin_host_mount(host_token, staged_queue.clone(), deadline);
+    // 先原子登记宿主与清理钩子，再通知附着订阅者，最后按含回调结果的最新状态初始化
+    // Signal；清理钩子登记后若后续创建失败，runtime 的 owner 清理会幂等地调用 `unmount_host`。
+    let (shared_toast, attach_listeners) =
+        registry.begin_host_mount(host_token, clock, deadline)?;
     let cleanup_registry = registry.clone();
     if let Err(err) = cx.on_cleanup(move || {
         cleanup_registry.unmount_host(host_token);
@@ -44,20 +45,12 @@ pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
     }
     registry.notify_host_attached(attach_listeners);
 
-    let (toaster_mounted, slot_a_open, slot_b_open, toast_queue) = match (|| -> MountResult<_> {
-        let (init_toaster, init_a, init_b) = registry.initial_slot_flags_for(host_token);
-        let toaster_mounted = cx.signal(init_toaster)?;
-        let slot_a_open = cx.signal(init_a)?;
-        let slot_b_open = cx.signal(init_b)?;
-        let toast_queue = staged_queue.finalize(&mut cx)?;
-        Ok((toaster_mounted, slot_a_open, slot_b_open, toast_queue))
-    })() {
-        Ok(slots) => slots,
-        Err(err) => {
-            registry.unmount_host(host_token);
-            return Err(err);
-        }
-    };
+    let (is_primary, init_toaster, init_a, init_b) = registry.initial_slot_flags_for(host_token);
+    let toaster_mounted = cx.signal(init_toaster)?;
+    let slot_a_open = cx.signal(init_a)?;
+    let slot_b_open = cx.signal(init_b)?;
+    let toast_signals = shared_toast.create_signals(&mut cx, is_primary)?;
+    let toast_queue = shared_toast.queue_handle();
 
     registry.finish_host_mount(
         host_token,
@@ -65,7 +58,7 @@ pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
             toaster_mounted,
             slot_a_open,
             slot_b_open,
-            toast_queue: toast_queue.clone(),
+            toast_signals,
         },
     );
 

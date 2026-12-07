@@ -217,8 +217,9 @@ pub fn move_index(
         CollectionStep::First => Some(0),
         CollectionStep::Last => Some(count - 1),
         CollectionStep::Delta(delta) => {
-            let count_i = count as isize;
-            let next = index as isize + delta;
+            let count_i = i128::try_from(count).unwrap_or(i128::MAX);
+            let index_i = i128::try_from(index).unwrap_or(i128::MAX);
+            let next = index_i.saturating_add(delta as i128);
             if loop_wrap {
                 Some(next.rem_euclid(count_i) as usize)
             } else {

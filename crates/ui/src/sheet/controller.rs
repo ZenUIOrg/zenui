@@ -20,6 +20,8 @@ use zenui_behavior::popup::{
 use zenui_runtime::{ElementRef, MountResult, OpenObservation, Read, Signal, mount_cx};
 use zenui_style::Length;
 
+use crate::overlay_shell::OpenChangeGate;
+
 use super::options::{SheetOpen, SheetOptions, SheetSide};
 
 /// 弹层栈里的命令目标；边缘面板只渲染一个窗口框架。
@@ -58,6 +60,7 @@ struct SheetCore {
     panel: Option<ElementRef>,
     /// 最近一次挂载的令牌。
     attachment: u64,
+    open_gate: OpenChangeGate,
 }
 
 impl SheetController {
@@ -121,6 +124,7 @@ impl SheetController {
             trigger: None,
             panel: None,
             attachment: 0,
+            open_gate: OpenChangeGate::new(),
         };
         core.commit_initial_open();
         let mut initial_closes = Vec::new();
@@ -422,7 +426,7 @@ impl SheetController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (synced, preview, controlled, on_open_change, on_close, pre_closes) = {
+        let (synced, preview, controlled, on_open_change, on_close, pre_closes, gate) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
@@ -434,8 +438,11 @@ impl SheetController {
             };
             let preview = core.preview_change(event);
             let controlled = core.open_signal.is_none();
-            if preview.is_none() && controlled {
-                core.request_observation();
+            if preview.is_none() {
+                core.open_gate.note_noop_event(event);
+                if controlled {
+                    core.request_observation();
+                }
             }
             (
                 synced,
@@ -444,6 +451,7 @@ impl SheetController {
                 core.options.on_open_change.clone(),
                 core.options.on_close.clone(),
                 pre_closes,
+                core.open_gate.clone(),
             )
         };
         if synced {
@@ -457,10 +465,18 @@ impl SheetController {
         let Some((target_open, reason)) = preview else {
             return;
         };
+        let Some(scope) = gate.enter(target_open) else {
+            return;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = on_open_change {
             handler.call(target_open, details.clone());
+        }
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
         }
         if details.is_canceled() {
             if controlled {

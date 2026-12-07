@@ -703,9 +703,10 @@ impl<T: Clone> PopupStack<T> {
             if entry.anchor_visible == Some(false) {
                 return;
             }
-            if explicit {
-                self.entries[index].invalidated = false;
-            }
+            // 走到此处意味着要么是显式权威同步、要么被动同步已满足重开条件
+            //（交付过 `false` 或存在新打开意图）：解除失效记忆，防止重开后后续
+            // `SyncOpen(true)` 被过期的 `invalidated` 拦截而无法清除 `pending_close_reason`。
+            self.entries[index].invalidated = false;
             self.entries[index].observed_false = false;
             self.entries[index].reopen_intent = false;
             if self.entries[index].phase.is_open() {

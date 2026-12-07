@@ -649,22 +649,36 @@ fn overlay_host_mount_attach_reentry_handoff_live_confirm_toast_and_nested_subsc
 
     let scope = rt.task_scope();
     let live_answer: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let initial_toast_id: Rc<Cell<Option<zenui::ui::behavior::toast::ToastId>>> =
+        Rc::new(Cell::new(None));
     let t_open = rt.spawn_task(scope, |_| ()).expect("spawn open");
     rt.task_done(t_open, {
         let reg = handoff_reg.clone();
         let ans = Rc::clone(&live_answer);
+        let tid_slot = Rc::clone(&initial_toast_id);
         move |_| {
             *ans.borrow_mut() =
                 Some(reg.confirm(ConfirmRequest::new("Survives Handoff?", "Still live")));
-            assert!(reg.toast(ToastRequest::new("Initial toast")).is_some());
+            let tid = reg.toast(ToastRequest::new("Initial toast").persistent());
+            assert!(tid.is_some());
+            tid_slot.set(tid);
+            assert!(
+                reg.toast(ToastRequest::new("Timed handoff toast").timeout(Duration::from_secs(2)))
+                    .is_some()
+            );
             Ok(())
         }
     })
     .expect("task open");
     rt.settle_tasks().expect("settle open");
     assert!(rt.texts().iter().any(|t| t == "Survives Handoff?"));
+    assert!(rt.texts().iter().any(|t| t == "Initial toast"));
+    assert!(rt.texts().iter().any(|t| t == "Timed handoff toast"));
+    rt.fake_clock()
+        .expect("clock")
+        .advance(Duration::from_secs(1));
 
-    // 在 confirm 仍打开期间直接卸载主宿主。
+    // 在 confirm 与 toast 仍存活期间直接卸载主宿主。
     let show_primary = show_primary_slot.borrow().expect("show_primary");
     let t_drop = rt.spawn_task(scope, |_| ()).expect("spawn drop");
     rt.task_done(t_drop, move |_| {
@@ -701,21 +715,40 @@ fn overlay_host_mount_attach_reentry_handoff_live_confirm_toast_and_nested_subsc
         rt.texts().iter().any(|t| t == "Survives Handoff?"),
         "secondary host must render the handed-off confirm"
     );
+    assert!(
+        rt.texts().iter().any(|t| t == "Initial toast"),
+        "live persistent toast must survive primary-to-secondary handoff"
+    );
+    assert!(
+        rt.texts().iter().any(|t| t == "Timed handoff toast"),
+        "live timed toast must survive primary-to-secondary handoff"
+    );
 
-    // 交接完成后继续发送 toast，次宿主必须懒挂载并展示。
+    // 交接完成后：用原始 ToastId 仍可关闭存活 toast，且剩余 1s 计时器在次宿主上按时到期。
+    let orig_tid = initial_toast_id.get().expect("initial toast id");
     let t_toast = rt
         .spawn_task(scope, |_| ())
         .expect("spawn post-handoff toast");
     rt.task_done(t_toast, {
         let reg = handoff_reg.clone();
         move |_| {
+            reg.dismiss_toast(orig_tid);
             assert!(reg.toast(ToastRequest::new("Post handoff toast")).is_some());
             Ok(())
         }
     })
     .expect("task toast");
     rt.settle_tasks().expect("settle toast");
+    assert!(!rt.texts().iter().any(|t| t == "Initial toast"));
     assert!(rt.texts().iter().any(|t| t == "Post handoff toast"));
+    rt.fake_clock()
+        .expect("clock")
+        .advance(Duration::from_secs(1));
+    rt.dispatch_tick().expect("expire timed handoff toast");
+    assert!(
+        !rt.texts().iter().any(|t| t == "Timed handoff toast"),
+        "handed-off toast timer must continue ticking and auto-dismiss on secondary host"
+    );
 
     // 3. 嵌套退订：一个 OverlaySubscription 的监听闭包捕获的 Drop 守卫在释放时退订另一个订阅，不得借用冲突。
     struct NestedDrop {
@@ -752,4 +785,124 @@ fn overlay_host_mount_attach_reentry_handoff_live_confirm_toast_and_nested_subsc
     assert!(dropped.get());
     let _host = nested_reg.attach_host();
     assert_eq!(other_hits.get(), 0);
+}
+
+#[test]
+fn overlay_host_attach_dismiss_staged_overflow_and_first_toast_subscriber_order() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::toast::ToastPriority;
+    use zenui::ui::{ToastOptions, ToastPlacement};
+
+    // 1. 附着订阅者内依次入队并淘汰（max_visible = 1，高优先级淘汰普通优先级），再调用 dismiss_toast：
+    //    暂存期的淘汰与显式关闭记录均不得丢失，且被淘汰/取消的 toast 挂载后均不得出现。
+    let reg = OverlayRegistry::with_toast_options(ToastOptions::new(1, ToastPlacement::default()));
+    let fired = Rc::new(Cell::new(false));
+    let _sub = reg.subscribe({
+        let reg = reg.clone();
+        let fired = Rc::clone(&fired);
+        move || {
+            if reg.has_host() && !fired.replace(true) {
+                let _evicted = reg.toast(ToastRequest::new("Staged A").persistent());
+                let to_dismiss = reg
+                    .toast(
+                        ToastRequest::new("Staged B")
+                            .priority(ToastPriority::High)
+                            .persistent(),
+                    )
+                    .expect("staged B id");
+                reg.dismiss_toast(to_dismiss);
+            }
+        }
+    });
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let reg = reg.clone();
+        move || view! { <OverlayHost registry={reg} /> }
+    })
+    .expect("mount staged dismiss host");
+    assert!(
+        !rt.texts()
+            .iter()
+            .any(|t| t == "Staged A" || t == "Staged B"),
+        "evicted and dismissed staged toasts must not appear after mount: {:?}",
+        rt.texts()
+    );
+    let closed_reasons: Vec<ChangeReason> = reg
+        .toast_queue()
+        .expect("queue ready")
+        .take_closed()
+        .into_iter()
+        .map(|entry| entry.reason())
+        .collect();
+    assert_eq!(
+        closed_reasons,
+        vec![ChangeReason::Overflow, ChangeReason::Imperative],
+        "staged overflow and dismiss close records must both be preserved"
+    );
+
+    // 2. 首次 toast 懒挂载触发订阅者重入调用 `toast(B)` 时：外层 `toast(A)` 必须先于 `B` 入队；
+    //    空白标题 toast 返回 `None` 且不挂载 `"Toaster"` 条目。
+    let order_reg =
+        OverlayRegistry::with_toast_options(ToastOptions::new(1, ToastPlacement::default()));
+    let mut order_rt = Runtime::with_clock(FakeClock::new());
+    order_rt
+        .mount({
+            let reg = order_reg.clone();
+            move || view! { <OverlayHost registry={reg} /> }
+        })
+        .expect("mount order host");
+
+    let scope = order_rt.task_scope();
+    let t_blank = order_rt.spawn_task(scope, |_| ()).expect("spawn blank");
+    order_rt
+        .task_done(t_blank, {
+            let reg = order_reg.clone();
+            move |_| {
+                assert!(reg.toast(ToastRequest::new("   ")).is_none());
+                Ok(())
+            }
+        })
+        .expect("task blank");
+    order_rt.settle_tasks().expect("settle blank");
+    assert!(
+        order_reg.entries().is_empty(),
+        "blank toast must roll back lazy toaster entry"
+    );
+
+    let reentered = Rc::new(Cell::new(false));
+    let _order_sub = order_reg.subscribe({
+        let reg = order_reg.clone();
+        let reentered = Rc::clone(&reentered);
+        move || {
+            if reg
+                .entries()
+                .iter()
+                .any(|e| e.kind == OverlayEntryKind::Toaster)
+                && !reentered.replace(true)
+            {
+                let _ = reg.toast(ToastRequest::new("Subscriber B").persistent());
+            }
+        }
+    });
+    let first_id = Rc::new(Cell::new(None));
+    let t_first = order_rt.spawn_task(scope, |_| ()).expect("spawn first");
+    order_rt
+        .task_done(t_first, {
+            let reg = order_reg.clone();
+            let first_id = Rc::clone(&first_id);
+            move |_| {
+                first_id.set(reg.toast(ToastRequest::new("Outer A").persistent()));
+                Ok(())
+            }
+        })
+        .expect("task first");
+    order_rt.settle_tasks().expect("settle first");
+    assert!(reentered.get());
+    let visible = order_reg.toast_queue().expect("queue").visible();
+    assert_eq!(
+        visible,
+        vec![first_id.get().expect("outer A id")],
+        "outer toast(A) must be enqueued before subscriber-triggered toast(B)"
+    );
+    assert!(order_rt.texts().iter().any(|t| t == "Outer A"));
 }

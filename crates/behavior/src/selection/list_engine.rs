@@ -312,10 +312,15 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
     }
 
     /// 指定键是否为当前可见列表的最后一项（供无限加载/分页触发使用）。
+    ///
+    /// 在 `skip_disabled(true)` 下跳过末尾不可达的禁用项，与 UI SDK `onLastReached` 一致。
     pub fn is_last_visible(&self, key: &K) -> bool {
         self.visible_indices
-            .last()
-            .is_some_and(|&idx| &self.items[idx].key == key)
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| self.is_navigable(&self.items[idx]))
+            .is_some_and(|idx| &self.items[idx].key == key)
     }
 
     /// 借用底层选择模型做只读查询。
@@ -638,29 +643,62 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         event: SelectionEvent<K>,
     ) -> SelectionUpdate<K> {
         let preserves_active = matches!(event, SelectionEvent::SelectAll | SelectionEvent::Clear);
-        if self.blocked.is_none() {
+        let is_select_all = matches!(event, SelectionEvent::SelectAll);
+        let is_extend = match &event {
+            SelectionEvent::Extend { .. } => true,
+            SelectionEvent::Pointer { modifiers, .. }
+            | SelectionEvent::Keyboard { modifiers, .. } => modifiers.shift(),
+            _ => false,
+        };
+        let saved_before_active = self.active.clone();
+        let saved_before_anchor = self.selection.anchor().cloned();
+        let unanchored_active = (is_extend && saved_before_anchor.is_none())
+            .then(|| self.active.clone())
+            .flatten()
+            .filter(|key| self.find_visible(key).is_some());
+        let has_pinned_for_select_all = is_select_all
+            && self
+                .visible_indices
+                .iter()
+                .any(|&idx| self.items[idx].pinned);
+
+        if self.blocked.is_none() && !has_pinned_for_select_all {
+            if let Some(anchor_key) = unanchored_active {
+                self.selection.set_anchor(Some(anchor_key));
+            }
             let update = self.selection.apply(event);
-            if !preserves_active
-                && update.outcome() != SelectionOutcome::Ignored
-                && let Some(active) = self.selection.active()
-            {
+            if update.outcome() == SelectionOutcome::Ignored {
+                self.selection.set_anchor(saved_before_anchor);
+                return update;
+            }
+            if !preserves_active && let Some(active) = self.selection.active() {
                 self.active = Some(active.clone());
+            }
+            if !preserves_active
+                && saved_before_active != self.active
+                && update.outcome() == SelectionOutcome::Unchanged
+            {
+                return SelectionUpdate::new(
+                    update.selection().to_vec(),
+                    SelectionOutcome::Applied,
+                    update.selection_changed(),
+                );
             }
             return update;
         }
-        // 把“被阻塞且尚未选中”的项临时标为不可选，使 Replace / Toggle / Extend /
-        // SelectAll / Shift 指针与键盘事件全部遵守 blocked，同时保留已选中阻塞项的
-        // 取消选择能力；在克隆上试跑避免 Ignored 路径误改既有 active/anchor。
-        let saved_before_active = self.active.clone();
+        // 把“被阻塞且尚未选中”的项（以及 `SelectAll` 下的 `pinned` 固定动作项）临时标为
+        // 不可选，使 Replace / Toggle / Extend / SelectAll / Shift 指针与键盘事件全部遵守约束，
+        // 同时保留已选中阻塞项的取消选择能力；在克隆上试跑避免 Ignored 路径误改既有 active/anchor。
         let saved_before_selection_active = self.selection.active().cloned();
-        let saved_before_anchor = self.selection.anchor().cloned();
         let mut trial = self.selection.clone();
         let masked_items: Vec<SelectionItem<K>> = self
             .visible_indices
             .iter()
             .map(|&idx| {
                 let item = &self.items[idx];
+                let pinned_excluded = is_select_all && item.pinned;
                 let unselectable = item.disabled
+                    || pinned_excluded
                     || (self.is_blocked_key(&item.key) && !trial.is_selected(&item.key));
                 if unselectable {
                     SelectionItem::disabled(item.key.clone())
@@ -670,10 +708,10 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             })
             .collect();
         trial.set_items(masked_items);
-        // `set_items` 在 `anchor` 为 `None` 时会以重定位后的 `active` 补齐 `anchor`；
-        // 这里还原试跑前的 `anchor`，确保 `SelectAll`/`Clear` 不篡改锚点、
-        // `Extend` 按真实锚点扩展。
-        trial.set_anchor(saved_before_anchor.clone());
+        // `set_items` 在被掩码的 `active` 处会重定位 `trial.active` 并在 `anchor == None` 时
+        // 以重定位后的键补齐 `anchor`；这里按试跑前的真实 `anchor`（或无锚点 `Extend` 的真实
+        // `self.active`）显式恢复 `trial.anchor`，避免把无关相邻项误选入范围。
+        trial.set_anchor(unanchored_active.or_else(|| saved_before_anchor.clone()));
         let update = trial.apply(event);
         if update.outcome() == SelectionOutcome::Ignored {
             return update;
@@ -712,8 +750,18 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         self.selection = trial;
         if preserves_active {
             self.active = saved_before_active;
-        } else if let Some(active) = self.selection.active() {
-            self.active = Some(active.clone());
+        } else {
+            if let Some(active) = self.selection.active() {
+                self.active = Some(active.clone());
+            }
+            if saved_before_active != self.active && update.outcome() == SelectionOutcome::Unchanged
+            {
+                return SelectionUpdate::new(
+                    update.selection().to_vec(),
+                    SelectionOutcome::Applied,
+                    update.selection_changed(),
+                );
+            }
         }
         update
     }

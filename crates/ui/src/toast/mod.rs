@@ -16,7 +16,7 @@ mod options;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use controller::StagedToastQueue;
+pub(crate) use controller::{SharedToastCore, ToastHostSignals};
 pub use controller::{ToastClosed, ToastQueue, ToastSlot};
 pub use mount::ToastHost;
 pub use options::{ToastAction, ToastOptions, ToastPlacement, ToastRequest, ToastVariant};

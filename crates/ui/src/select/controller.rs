@@ -48,6 +48,7 @@ pub(crate) struct SelectInner {
     open_snapshot: Cell<bool>,
     observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<SelectOpenChange>,
+    open_gate: crate::overlay_shell::OpenChangeGate,
     close_on_select: bool,
     pub(crate) clearable: bool,
     pub(crate) direction: zenui_behavior::roving::RovingDirection,
@@ -262,6 +263,7 @@ pub(crate) fn mount(
         open_snapshot,
         observation: RefCell::new(None),
         on_open_change: options.on_open_change,
+        open_gate: crate::overlay_shell::OpenChangeGate::new(),
         close_on_select,
         clearable: options.clearable,
         direction: options.direction,
@@ -425,14 +427,23 @@ impl SelectInner {
     pub(crate) fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>) {
         let controlled = self.open_source.controlled().is_some();
         let Some((target_open, reason)) = self.preview_change(event) else {
+            self.open_gate.note_noop_event(event);
             if controlled {
                 self.request_observation();
             }
             return;
         };
+        let Some(scope) = self.open_gate.enter(target_open) else {
+            return;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         self.notify_change(target_open, details.clone());
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
+        }
         if details.is_canceled() {
             if controlled {
                 self.sync_open();

@@ -270,4 +270,36 @@ fn roving_scope_and_collection_edge_cases_cover_grid_wrap_in_order_claim_and_sta
     assert!(dropped.get());
     claim_scope.set_disabled(true);
     assert_eq!(other_hits.get(), 0);
+
+    // 9. `RovingScope::handle_key` 从“禁用但仍可聚焦”的成员 B 出发：按原始顺序向左右导航到 C / A。
+    let disabled_focus_scope =
+        RovingScope::new(RovingAxis::Horizontal, RovingDirection::Ltr, false);
+    let _ga = disabled_focus_scope.register(RovingMember::new("a"));
+    let _gb = disabled_focus_scope.register(RovingMember::new("b").disabled(true).focusable(true));
+    let _gc = disabled_focus_scope.register(RovingMember::new("c"));
+    assert!(disabled_focus_scope.focus("b"));
+    assert_eq!(
+        disabled_focus_scope
+            .handle_key(Key::ArrowRight, "b")
+            .as_deref(),
+        Some("c")
+    );
+    assert!(disabled_focus_scope.focus("b"));
+    assert_eq!(
+        disabled_focus_scope
+            .handle_key(Key::ArrowLeft, "b")
+            .as_deref(),
+        Some("a")
+    );
+
+    // 10. `move_index` 遇到极端 `isize::MAX` / `isize::MIN` 步进不溢出不 panic。
+    assert!(move_index(1, CollectionStep::Delta(isize::MAX), 4, true).is_some());
+    assert_eq!(
+        move_index(1, CollectionStep::Delta(isize::MAX), 4, false),
+        Some(3)
+    );
+    assert_eq!(
+        move_index(1, CollectionStep::Delta(isize::MIN), 4, false),
+        Some(0)
+    );
 }

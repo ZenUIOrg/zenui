@@ -370,41 +370,53 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
             .map(|deadline| deadline.saturating_sub(now))
     }
 
-    /// 按注入时钟当前读数结算所有已到期的待写入播报，并按 `(deadline, sequence)` 顺序投递。
+    /// 按注入时钟当前读数逐条结算所有已到期的待写入播报，并按 `(deadline, sequence)` 顺序投递。
+    ///
+    /// 每条写入前重验最新槽状态与 `cutoff_seq`：若前一条 sink 回调重入发起了新的播报（清空或
+    /// 覆盖了另一优先级的待写入项），后续已过时的旧写入不会在新的 `Clear` 之后回放。
     pub fn poll(&self) -> Vec<(AnnouncePriority, String)> {
-        let (delivered, sink) = {
-            let mut inner = self.inner.borrow_mut();
+        let (now, cutoff_seq) = {
+            let inner = self.inner.borrow();
             if inner.disposed {
                 return Vec::new();
             }
-            let now = inner.clock.now();
-            let mut due: Vec<(Duration, u64, AnnouncePriority, String)> = Vec::new();
-            for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
-                let slot = &mut inner.slots[priority.index()];
-                if slot
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.deadline <= now)
-                    && let Some(pending) = slot.pending.take()
-                {
-                    slot.text = pending.text.clone();
-                    due.push((pending.deadline, pending.sequence, priority, pending.text));
-                }
-            }
-            due.sort_by_key(|(deadline, seq, _, _)| (*deadline, *seq));
-            let delivered = due
-                .into_iter()
-                .map(|(_, _, priority, text)| (priority, text))
-                .collect::<Vec<_>>();
-            (delivered, inner.sink.clone())
+            (inner.clock.now(), inner.next_sequence)
         };
-        if let Some(sink) = sink {
-            for (priority, text) in &delivered {
+        let mut delivered = Vec::new();
+        loop {
+            let next =
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    if inner.disposed {
+                        break;
+                    }
+                    let pick =
+                        [AnnouncePriority::Polite, AnnouncePriority::Assertive]
+                            .into_iter()
+                            .filter_map(|priority| {
+                                let pending = inner.slots[priority.index()].pending.as_ref()?;
+                                (pending.deadline <= now && pending.sequence < cutoff_seq)
+                                    .then_some((pending.deadline, pending.sequence, priority))
+                            })
+                            .min_by_key(|(deadline, seq, _)| (*deadline, *seq));
+                    let Some((_, _, priority)) = pick else {
+                        break;
+                    };
+                    let slot = &mut inner.slots[priority.index()];
+                    let Some(pending) = slot.pending.take() else {
+                        break;
+                    };
+                    slot.text = pending.text.clone();
+                    (priority, pending.text, inner.sink.clone())
+                };
+            let (priority, text, sink) = next;
+            if let Some(sink) = sink {
                 sink.on_event(AnnouncementEvent::Write {
-                    priority: *priority,
+                    priority,
                     text: text.clone(),
                 });
             }
+            delivered.push((priority, text));
         }
         delivered
     }

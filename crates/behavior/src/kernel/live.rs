@@ -170,7 +170,7 @@ impl<T: 'static> LiveProp<T> {
 
     /// 无条件替换当前值并通知所有活动绑定；通道已释放时静默返回 `false`。
     pub fn set_unchecked(&self, value: T) -> bool {
-        let (_old_value, value_snapshot, bindings_snapshot) = {
+        let (_old_value, version, value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return false;
@@ -178,31 +178,35 @@ impl<T: 'static> LiveProp<T> {
             let next = Rc::new(value);
             let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
             inner.version = inner.version.saturating_add(1);
+            let version = inner.version;
             let bindings = inner
                 .bindings
                 .iter()
                 .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (old_value, next, bindings)
+            (old_value, version, next, bindings)
         };
         drop(_old_value);
-        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
+        self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
         true
     }
 
-    fn deliver_to_bindings(&self, value: &Rc<T>, bindings: Vec<(u64, WriteFn<T>)>) {
-        // 投递前释放内部借用，并逐条重验绑定仍存活，确保：
+    fn deliver_to_bindings(&self, version: u64, value: &Rc<T>, bindings: Vec<(u64, WriteFn<T>)>) {
+        // 投递前释放内部借用，并逐条重验通道版本与绑定存活，确保：
         // 1. 回调可安全重入 `set`/`bind`/`dispose` 或释放自身 `LiveBinding` 而绝不 panic；
-        // 2. 前一条回调解绑了后续绑定时，后续已解绑的目标立即跳过、不再接收写入。
+        // 2. 若前一条回调重入写入了更新版本，内层扇出已完成投递，外层立即终止而不把旧值回写给后续绑定；
+        // 3. 前一条回调解绑了后续绑定时，后续已解绑的目标立即跳过、不再接收写入。
         for (id, write) in bindings {
             let still_active = {
                 let inner = self.inner.borrow();
-                inner.alive
-                    && inner
-                        .bindings
-                        .iter()
-                        .any(|entry| entry.id == id && entry.active.get())
+                if !inner.alive || inner.version != version {
+                    return;
+                }
+                inner
+                    .bindings
+                    .iter()
+                    .any(|entry| entry.id == id && entry.active.get())
             };
             if still_active {
                 write(value);
@@ -253,17 +257,14 @@ impl<T: 'static> LiveProp<T> {
         // 再执行释放钩子与析构 `write`，防止 `write` 捕获值的 `Drop` 重入触发借用冲突。
         let weak = Rc::downgrade(&self.inner);
         let unbind_active = Rc::clone(&active);
+        let fallback_release = release;
         let binding = LiveBinding {
             active,
             unbind: Some(Box::new(move || {
                 unbind_active.set(false);
-                let Some(inner_rc) = weak.upgrade() else {
-                    return;
-                };
-                let removed = {
-                    let Ok(mut inner) = inner_rc.try_borrow_mut() else {
-                        return;
-                    };
+                let removed = if let Some(inner_rc) = weak.upgrade()
+                    && let Ok(mut inner) = inner_rc.try_borrow_mut()
+                {
                     let mut removed = Vec::new();
                     let mut idx = 0;
                     while idx < inner.bindings.len() {
@@ -276,6 +277,8 @@ impl<T: 'static> LiveProp<T> {
                         }
                     }
                     removed
+                } else {
+                    Vec::new()
                 };
                 for entry in &removed {
                     if let Some(slot) = &entry.release
@@ -283,6 +286,13 @@ impl<T: 'static> LiveProp<T> {
                     {
                         callback();
                     }
+                }
+                // 即使在通道被外层只读/可变借用期间释放 `LiveBinding`（`try_borrow_mut` 返回 Err），
+                // 仍保证本绑定的 `on_release` 恰好执行一次（由 `Option::take` 保证不重复）。
+                if let Some(slot) = fallback_release
+                    && let Some(callback) = slot.borrow_mut().take()
+                {
+                    callback();
                 }
                 drop(removed);
             })),
@@ -324,7 +334,7 @@ impl<T: Clone + 'static> LiveProp<T> {
 
     /// 原地修改当前值；只有闭包返回 `true` 时才推进本地版本并通知活动绑定。
     pub fn update(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
-        let (value_snapshot, bindings_snapshot) = {
+        let (version, value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return false;
@@ -333,15 +343,16 @@ impl<T: Clone + 'static> LiveProp<T> {
                 return false;
             }
             inner.version = inner.version.saturating_add(1);
+            let version = inner.version;
             let bindings = inner
                 .bindings
                 .iter()
                 .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (Rc::clone(&inner.value), bindings)
+            (version, Rc::clone(&inner.value), bindings)
         };
-        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
+        self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
         true
     }
 }
@@ -349,7 +360,7 @@ impl<T: Clone + 'static> LiveProp<T> {
 impl<T: PartialEq + 'static> LiveProp<T> {
     /// 写入新值；与当前值相等或通道已释放时静默返回 `false`，不通知绑定也不递增版本。
     pub fn set(&self, value: T) -> bool {
-        let (_old_value, value_snapshot, bindings_snapshot) = {
+        let (_old_value, version, value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive || *inner.value == value {
                 return false;
@@ -357,16 +368,17 @@ impl<T: PartialEq + 'static> LiveProp<T> {
             let next = Rc::new(value);
             let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
             inner.version = inner.version.saturating_add(1);
+            let version = inner.version;
             let bindings = inner
                 .bindings
                 .iter()
                 .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (old_value, next, bindings)
+            (old_value, version, next, bindings)
         };
         drop(_old_value);
-        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
+        self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
         true
     }
 }

@@ -385,6 +385,7 @@ pub(crate) struct MenuInner {
     on_dismiss: Option<MenuDismiss>,
     popup: Option<PopupWiring>,
     observation: RefCell<Option<OpenObservation>>,
+    open_gate: crate::overlay_shell::OpenChangeGate,
 }
 
 /// 菜单句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
@@ -627,6 +628,7 @@ pub(crate) fn mount_menu(
         on_dismiss: options.on_dismiss.clone(),
         popup: None,
         observation: RefCell::new(None),
+        open_gate: crate::overlay_shell::OpenChangeGate::new(),
     });
     handle.wire(&inner)?;
     Ok(inner)
@@ -706,6 +708,7 @@ pub(crate) fn mount_dropdown(
             id,
         }),
         observation: RefCell::new(None),
+        open_gate: crate::overlay_shell::OpenChangeGate::new(),
     });
     handle.wire(&inner)?;
     if initial_open {
@@ -898,12 +901,21 @@ impl MenuInner {
     ) {
         let controlled = self.open.controlled().is_some();
         if !controlled && open == self.is_open() {
+            self.open_gate.note_noop_target(open);
             return;
         }
+        let Some(scope) = self.open_gate.enter(open) else {
+            return;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
             handler.call(open, details.clone());
+        }
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
         }
         if details.is_canceled() {
             // 清除行为层的 `pending_open`，避免下一次相同请求被去重吞掉。
@@ -971,6 +983,7 @@ impl MenuInner {
             })
         };
         let Some(reason) = preview_reason else {
+            self.open_gate.note_noop_event(event);
             let update = popup.stack.borrow_mut().apply(event);
             self.apply_popup_commands(update);
             return;
@@ -999,10 +1012,18 @@ impl MenuInner {
             return;
         }
         let controlled = self.open.controlled().is_some();
+        let Some(scope) = self.open_gate.enter(false) else {
+            return;
+        };
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
             handler.call(false, details.clone());
+        }
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
         }
         if details.is_canceled() {
             if controlled {
