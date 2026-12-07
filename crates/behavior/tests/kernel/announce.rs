@@ -290,3 +290,60 @@ fn reentrant_announce_during_poll_cancels_stale_pending_write_on_other_slot() {
         vec![(AnnouncePriority::Assertive, "Assertive new".to_owned())]
     );
 }
+
+#[test]
+fn announcer_prepare_reentrant_sink_does_not_duplicate_prepare() {
+    use std::cell::Cell;
+    use zenui_behavior::announce::{AnnouncementEvent, AnnouncementSink};
+
+    struct PrepareReentrantSink {
+        announcer: Announcer<FakeClock>,
+        events: Rc<RefCell<Vec<AnnouncementEvent>>>,
+        triggered: Cell<bool>,
+    }
+    impl AnnouncementSink for PrepareReentrantSink {
+        fn on_event(&self, event: AnnouncementEvent) {
+            let is_polite_prepare = matches!(
+                event,
+                AnnouncementEvent::Prepare {
+                    priority: AnnouncePriority::Polite,
+                    ..
+                }
+            );
+            self.events.borrow_mut().push(event);
+            if is_polite_prepare && !self.triggered.replace(true) {
+                self.announcer.announce_assertive("Urgent");
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+    let announcer = Announcer::new(clock);
+    let events = Rc::new(RefCell::new(Vec::<AnnouncementEvent>::new()));
+    announcer.set_sink(PrepareReentrantSink {
+        announcer: announcer.clone(),
+        events: Rc::clone(&events),
+        triggered: Cell::new(false),
+    });
+
+    announcer.prepare();
+    let assertive_prepares = events
+        .borrow()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AnnouncementEvent::Prepare {
+                    priority: AnnouncePriority::Assertive,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        assertive_prepares,
+        1,
+        "Assertive Prepare must be emitted exactly once even under re-entrant sink: {:?}",
+        events.borrow()
+    );
+}

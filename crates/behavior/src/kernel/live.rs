@@ -281,18 +281,22 @@ impl<T: 'static> LiveProp<T> {
                     Vec::new()
                 };
                 for entry in &removed {
-                    if let Some(slot) = &entry.release
-                        && let Some(callback) = slot.borrow_mut().take()
-                    {
-                        callback();
+                    if let Some(slot) = &entry.release {
+                        // 先取出回调并释放 `RefMut`，防止 `on_release` 重入 drop 同一 `LiveBinding`
+                        // 触发 `RefCell` 二次借用 panic。
+                        let callback = slot.borrow_mut().take();
+                        if let Some(callback) = callback {
+                            callback();
+                        }
                     }
                 }
                 // 即使在通道被外层只读/可变借用期间释放 `LiveBinding`（`try_borrow_mut` 返回 Err），
                 // 仍保证本绑定的 `on_release` 恰好执行一次（由 `Option::take` 保证不重复）。
-                if let Some(slot) = fallback_release
-                    && let Some(callback) = slot.borrow_mut().take()
-                {
-                    callback();
+                if let Some(slot) = fallback_release {
+                    let callback = slot.borrow_mut().take();
+                    if let Some(callback) = callback {
+                        callback();
+                    }
                 }
                 drop(removed);
             })),
@@ -316,10 +320,12 @@ impl<T: 'static> LiveProp<T> {
             drained
         };
         for entry in &drained {
-            if let Some(slot) = &entry.release
-                && let Some(callback) = slot.borrow_mut().take()
-            {
-                callback();
+            if let Some(slot) = &entry.release {
+                // 先取出回调并释放 `RefMut`，防止 `on_release` 释放对应 `LiveBinding` 时二次借用同一槽。
+                let callback = slot.borrow_mut().take();
+                if let Some(callback) = callback {
+                    callback();
+                }
             }
         }
         drop(drained);

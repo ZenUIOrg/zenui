@@ -338,3 +338,32 @@ fn reentrant_set_stops_stale_outer_fanout_and_release_runs_even_if_dropped_while
     prop.dispose();
     assert_eq!(released.get(), 1, "on_release must run at most once");
 }
+
+#[test]
+fn live_prop_on_release_dropping_binding_does_not_reenter_refcell() {
+    let prop = LiveProp::new(10_i32);
+    let binding_slot: Rc<RefCell<Option<zenui_behavior::kernel::LiveBinding>>> =
+        Rc::new(RefCell::new(None));
+    let releases = Rc::new(Cell::new(0usize));
+
+    // `on_release` 回调内主动释放同一 `LiveBinding`：外层 `dispose()` 已释放 `RefMut`，
+    // 不得触发同一释放槽的 `RefCell` 二次借用 panic，且回调恰好执行一次。
+    let b = prop.bind_with_release(|_| {}, {
+        let slot = Rc::clone(&binding_slot);
+        let releases = Rc::clone(&releases);
+        move || {
+            releases.set(releases.get() + 1);
+            drop(slot.borrow_mut().take());
+        }
+    });
+    *binding_slot.borrow_mut() = Some(b);
+    let second_releases = Rc::new(Cell::new(0usize));
+    let _b2 = prop.bind_with_release(|_| {}, {
+        let second_releases = Rc::clone(&second_releases);
+        move || second_releases.set(second_releases.get() + 1)
+    });
+
+    prop.dispose();
+    assert_eq!(releases.get(), 1);
+    assert_eq!(second_releases.get(), 1);
+}

@@ -358,3 +358,47 @@ fn window_closed_clears_stale_pending_open_reason() {
     );
     assert_eq!(opened_update.changes(), &[opened(id)]);
 }
+
+#[test]
+fn window_hidden_clears_stale_pending_open_and_reason() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+
+    // 关闭态受控弹层先收到 TriggerPress 打开提案，随后窗口隐藏：
+    // 隐藏边界必须清除未落地的 pending_open 与 pending_open_reason。
+    let first = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        first.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+    let _ = stack.apply(PopupEvent::WindowHidden);
+
+    // 窗口重新显示后，再次 TriggerPress 不得被隐藏前提案去重，必须发出新的 OpenRequested。
+    let second = stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        second.changes(),
+        &[zenui_behavior::popup::PopupChange::OpenRequested { id }]
+    );
+
+    // 再次隐藏后直接 SetOpen(true, Imperative)：不得消费过期 TriggerPress。
+    let _ = stack.apply(PopupEvent::WindowHidden);
+    let opened_update = stack.apply(PopupEvent::SetOpen {
+        id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert_eq!(
+        opened_update.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
+    assert_eq!(opened_update.changes(), &[opened(id)]);
+}

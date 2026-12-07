@@ -834,3 +834,59 @@ fn combobox_reentrant_focus_left_inside_open_change_supersedes_outer_open() {
         "re-entrant focus_left() inside on_open_change(true) must supersede outer open()"
     );
 }
+
+#[test]
+fn controlled_combobox_toggle_keeps_draft_when_parent_ignores_close() {
+    let handle = ComboboxHandle::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let handle = handle.clone();
+            move || {
+                // 父级保持 open_sig = true（忽略关闭提案）。
+                let open_sig = signal(true);
+                view! {
+                    <Combobox
+                        label="ControlledToggle"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().open(open_sig)}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount controlled toggle combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("ControlledToggle")
+        .expect("input")
+        .id();
+    runtime.focus_node(input).expect("focus");
+    runtime.insert_text_node(input, "ban").expect("type draft");
+
+    // 点击展开/收起按钮：父级忽略关闭，弹层保持打开，草稿文本不得被清掉。
+    let chevron = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Hide options")
+        .expect("chevron")
+        .id();
+    press_pointer(&mut runtime, chevron, PointerType::Mouse);
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox toggle must not revert pending draft when parent keeps popup open"
+    );
+}

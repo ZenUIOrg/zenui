@@ -900,6 +900,13 @@ impl MenuInner {
         source: Option<ChangeSource>,
     ) {
         let controlled = self.open.controlled().is_some();
+        if !open && !self.is_open() {
+            self.open_gate.note_noop_target(false);
+            if controlled {
+                self.request_observation();
+            }
+            return;
+        }
         if !controlled && open == self.is_open() {
             self.open_gate.note_noop_target(open);
             return;
@@ -1004,11 +1011,12 @@ impl MenuInner {
         if lifecycle {
             let update = popup.stack.borrow_mut().apply(event);
             self.apply_popup_commands(update);
+            // 先提交菜单关闭态再通知生命周期回调，确保回调内 `is_open()` 已反映关闭且重入打开不会被旧状态覆盖。
+            self.apply_menu_open(false);
             let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
             if let Some(handler) = &self.on_open_change {
                 handler.call(false, details);
             }
-            self.apply_menu_open(false);
             return;
         }
         let controlled = self.open.controlled().is_some();

@@ -282,3 +282,26 @@ fn controller_unsubscribe_drops_listener_outside_borrow() {
     ctrl.notify();
     assert_eq!(other_hits.get(), 0);
 }
+
+#[test]
+fn controller_attach_panic_rolls_back_binding() {
+    let ctrl = Controller::<Widget>::new("PanicAttachController");
+    let first = Widget::new(1);
+    let first_token = ctrl.attach(&first);
+    assert!(ctrl.is_attached());
+
+    let sub = ctrl.subscribe(|| {
+        panic!("attach listener panic");
+    });
+    let second = Widget::new(2);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ctrl.attach(&second);
+    }));
+    assert!(panicked.is_err());
+    sub.unsubscribe();
+
+    // 失败的第二次 attach 必须回滚到之前的绑定，不泄漏无法释放的令牌。
+    assert_eq!(ctrl.read(|w| w.id), Some(1));
+    assert!(ctrl.detach(first_token));
+    assert!(!ctrl.is_attached());
+}

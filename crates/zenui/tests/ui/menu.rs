@@ -650,3 +650,122 @@ fn controlled_dropdown_menu_ignored_escape_keeps_menu_open_and_focus_inside_with
     rt.settle_observations().expect("settle close");
     assert!(!handle.is_open());
 }
+
+#[test]
+fn controlled_menu_noop_close_and_lifecycle_callback_ordering() {
+    // 1. 受控下拉菜单已处于关闭态：调用 `close()` 不得触发 `on_open_change(false)`；
+    //    在 `on_open_change(true)` 内重入调用 `close()` 也不得再次触发回调，且必须取代外层打开提案。
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let reenter_close = Rc::new(Cell::new(false));
+    let handle = MenuHandle::new();
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let seen = Rc::clone(&seen);
+        let reenter_close = Rc::clone(&reenter_close);
+        let handle = handle.clone();
+        move || {
+            let open_sig = signal(false);
+            let re_handle = handle.clone();
+            view! {
+                <DropdownMenu
+                    trigger="Actions"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("Actions")
+                        .open(open_sig)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            seen.borrow_mut().push((open, details.reason()));
+                            if open && reenter_close.get() {
+                                re_handle.close();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount closed controlled dropdown");
+
+    let scope = rt.task_scope();
+    let t_close = rt.spawn_task(scope, |_| ()).expect("spawn noop close");
+    rt.task_done(t_close, {
+        let handle = handle.clone();
+        move |_| {
+            handle.close();
+            Ok(())
+        }
+    })
+    .expect("task noop close");
+    rt.settle_tasks().expect("settle noop close");
+    assert!(
+        seen.borrow().is_empty(),
+        "idempotent close on closed controlled menu must not fire on_open_change: {:?}",
+        seen.borrow()
+    );
+
+    reenter_close.set(true);
+    let t_re = rt.spawn_task(scope, |_| ()).expect("spawn reenter");
+    rt.task_done(t_re, {
+        let handle = handle.clone();
+        move |_| {
+            handle.open();
+            Ok(())
+        }
+    })
+    .expect("task reenter");
+    rt.settle_tasks().expect("settle reenter");
+    assert_eq!(
+        *seen.borrow(),
+        vec![(true, ChangeReason::Imperative)],
+        "re-entrant close inside on_open_change(true) on closed controlled menu must not fire second callback"
+    );
+
+    // 2. 生命周期强制关闭（WindowHidden）：`on_open_change(false)` 回调内 `handle.is_open()` 必须已是 `false`。
+    let is_open_inside_cb = Rc::new(Cell::new(None));
+    let handle2 = MenuHandle::new();
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let is_open_inside_cb = Rc::clone(&is_open_inside_cb);
+        let handle = handle2.clone();
+        move || {
+            let check_handle = handle.clone();
+            view! {
+                <DropdownMenu
+                    trigger="LifecycleMenu"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("LifecycleMenu")
+                        .open(true)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            if !open && details.reason() == ChangeReason::WindowHidden {
+                                is_open_inside_cb.set(Some(check_handle.is_open()));
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount lifecycle menu");
+    assert!(handle2.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t_hide = rt2.spawn_task(scope2, |_| ()).expect("spawn hide");
+    rt2.task_done(t_hide, {
+        let handle = handle2.clone();
+        move |_| {
+            handle.window_hidden();
+            Ok(())
+        }
+    })
+    .expect("task hide");
+    rt2.settle_tasks().expect("settle hide");
+    assert_eq!(
+        is_open_inside_cb.get(),
+        Some(false),
+        "MenuHandle::is_open() must already be false inside lifecycle on_open_change(false)"
+    );
+    assert!(!handle2.is_open());
+}

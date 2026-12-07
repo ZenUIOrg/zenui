@@ -993,7 +993,8 @@ impl PopoverController {
             let mut ignored = Vec::new();
             let (mut changed, mut children) = core.apply_event(event, &mut ignored);
             if controlled {
-                let (sync_changed, sync_children) = core.sync_from_source_collect();
+                let (sync_changed, sync_children) =
+                    core.sync_from_source_with_cause(open_cause.unwrap_or(OpenCause::User));
                 changed |= sync_changed;
                 children.extend(sync_children);
                 core.request_observation();
@@ -1160,6 +1161,10 @@ impl PopoverCore {
     }
 
     fn sync_from_source_collect(&mut self) -> (bool, Vec<PopoverController>) {
+        self.sync_from_source_with_cause(OpenCause::User)
+    }
+
+    fn sync_from_source_with_cause(&mut self, cause: OpenCause) -> (bool, Vec<PopoverController>) {
         if self.open_signal.is_some() {
             return (false, Vec::new());
         }
@@ -1168,7 +1173,7 @@ impl PopoverCore {
             return (false, Vec::new());
         };
         let id = self.id;
-        self.cause = OpenCause::User;
+        self.cause = cause;
         let mut ignored = Vec::new();
         self.apply_event(
             PopupEvent::SyncOpen {

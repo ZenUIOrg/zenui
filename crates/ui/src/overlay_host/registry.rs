@@ -651,7 +651,13 @@ impl OverlayRegistry {
         }
     }
 
-    /// 附着一个渲染本注册表的宿主，返回释放时自动解除附着的守卫。
+    /// 附着一个自定义或无头宿主生命周期守卫，返回释放时自动解除附着的守卫。
+    ///
+    /// 自定义宿主经 [`entries`](Self::entries)、[`subscribe`](Self::subscribe) 与
+    /// [`unmount`](Self::unmount) 驱动并结算自身浮层；内建 `<AlertDialog>` 与 `<ToastHost>`
+    /// 渲染由挂载 [`OverlayHost`](super::OverlayHost) 提供（仅持有本守卫而未挂载
+    /// `<OverlayHost>` 时调用 [`toast`](Self::toast) 会记录
+    /// [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`）。
     ///
     /// 当最后一个宿主解除附着且存在未完成的 `confirm` 时，会记录
     /// [`OverlayDiagnosticKind::HostUnmountedDuringConfirm`] 并将活动与排队中的
@@ -662,7 +668,52 @@ impl OverlayRegistry {
             state.hosts += 1;
             Self::snapshot_listeners(&state)
         };
+        // 若监听器 panic，守卫不会返回给调用方；栈展开时静默回滚计数并结算遗留确认，避免宿主计数泄漏。
+        struct AttachHostRollback {
+            registry: OverlayRegistry,
+            armed: bool,
+        }
+        impl Drop for AttachHostRollback {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let stopped = if let Ok(mut state) = self.registry.state.try_borrow_mut() {
+                    state.hosts = state.hosts.saturating_sub(1);
+                    if state.hosts == 0 {
+                        let outcome = ConfirmOutcome {
+                            confirmed: false,
+                            reason: ChangeReason::Unmount,
+                            source: ChangeSource::Programmatic,
+                        };
+                        if let Some(active) = state.active_confirm.take() {
+                            state.entries.retain(|entry| entry.id != active.entry_id);
+                            let _ = active.answer.settle(outcome);
+                        }
+                        while let Some(queued) = state.confirm_queue.pop_front() {
+                            let _ = queued.answer.settle(outcome);
+                        }
+                        if let Some(toaster_id) = state.toaster_entry.take() {
+                            state.entries.retain(|entry| entry.id != toaster_id);
+                        }
+                        state.shared_toast.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(shared) = stopped {
+                    shared.stop_and_detach();
+                }
+            }
+        }
+        let mut rollback = AttachHostRollback {
+            registry: self.clone(),
+            armed: true,
+        };
         self.invoke_listeners(listeners);
+        rollback.armed = false;
         let registry = self.clone();
         OverlayHostGuard {
             release: Some(Box::new(move || {
@@ -671,7 +722,7 @@ impl OverlayRegistry {
         }
     }
 
-    /// 当前是否有至少一个已挂载的 `<OverlayHost>` 渲染本注册表。
+    /// 当前是否有至少一个已附着的宿主（`<OverlayHost>` 或自定义宿主守卫）。
     pub fn has_host(&self) -> bool {
         self.state.borrow().hosts > 0
     }
@@ -751,19 +802,22 @@ impl OverlayRegistry {
 
     /// 代码打开一条 toast 通知；首次使用时懒挂载 `"toaster"` 条目到宿主。
     ///
-    /// 若当前没有已挂载宿主，记录 [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`。
+    /// 若当前没有已挂载的 `<OverlayHost>`（含仅持无头 [`attach_host`](Self::attach_host) 守卫的情况），
+    /// 记录 [`OverlayDiagnosticKind::NoHostMounted`] 并返回 `None`。
     pub fn toast(&self, request: ToastRequest) -> Option<ToastId> {
         let (shared, mounted_now, toaster_id, pre_deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
-            if state.hosts == 0 {
+            let Some(shared) = (state.hosts > 0)
+                .then(|| state.shared_toast.clone())
+                .flatten()
+            else {
                 Self::push_diagnostic(
                     &mut state,
                     OverlayDiagnosticKind::NoHostMounted,
                     OverlayEntryKind::Toaster.as_str(),
                 );
                 return None;
-            }
-            let shared = state.shared_toast.clone()?;
+            };
             let pre_deferred_reg = if state.handoff_pending {
                 Self::sync_host_signals(&mut state)
             } else {

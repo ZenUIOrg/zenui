@@ -266,21 +266,19 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
     ///
     /// 若已安装直接投递覆盖或实例已停止，则静默无操作。
     pub fn prepare(&self) {
-        let (events, sink) = {
-            let mut inner = self.inner.borrow_mut();
-            if inner.disposed || inner.override_fn.is_some() {
-                return;
-            }
-            let mut events = Vec::new();
-            for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
-                if let Some(event) = inner.ensure_prepared(priority) {
-                    events.push(event);
+        // 逐槽位检查并交付：若重入的 sink 回调触发了另一槽位的 `announce` / `dispose` / `set_override`，
+        // 后续槽位在重新借用时会看到最新状态，避免重复发送同一礼貌级别的 `Prepare`。
+        for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
+            let delivery = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.disposed || inner.override_fn.is_some() {
+                    return;
                 }
-            }
-            (events, inner.sink.clone())
-        };
-        if let Some(sink) = sink {
-            for event in events {
+                inner
+                    .ensure_prepared(priority)
+                    .map(|event| (event, inner.sink.clone()))
+            };
+            if let Some((event, Some(sink))) = delivery {
                 sink.on_event(event);
             }
         }

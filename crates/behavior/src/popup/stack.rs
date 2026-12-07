@@ -628,11 +628,15 @@ impl<T: Clone> PopupStack<T> {
                     self.dismiss_at(index, ChangeReason::WindowHidden, true, &mut update);
                 }
                 // 隐藏窗口不再调度帧，退出动画没有完成事件；逻辑关闭已经
-                // 提交，阶段直接收尾，避免重新显示后停留在 Closing。
+                // 提交，阶段直接收尾，同时清除隐藏前未落地的受控提案，避免
+                // 重新显示后重复去重或消费过期的打开原因。
                 for entry in &mut self.entries {
                     if entry.phase == PopupPhase::Closing {
                         entry.phase = PopupPhase::Closed;
                     }
+                    entry.pending_open = false;
+                    entry.pending_open_reason = None;
+                    entry.pending_close_reason = None;
                 }
             }
             PopupEvent::WindowClosed => self.window_closed(&mut update),

@@ -987,3 +987,57 @@ fn controlled_popover_toggle_syncs_source_before_branching() {
         "toggle() must sync controlled source=true first and propose close(false)"
     );
 }
+
+#[test]
+fn controlled_hover_popover_sync_open_does_not_steal_focus() {
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        move || {
+            let open_sig = signal(false);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .triggers(PopoverTrigger::HOVER)
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, _details: ChangeDetails| {
+                        open_sig.set(open);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="Outside button">"Outside"</button>
+                    <Popover
+                        label="Hover panel"
+                        trigger_label="Hover trigger"
+                        controller={ctrl}
+                        trigger={trigger("Hover me")}
+                    >
+                        <button aria:label="Inside hover panel">"Inside"</button>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount controlled hover popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let outside = label_id(&rt, "Outside button");
+    let hover_trigger = label_id(&rt, "Hover trigger");
+    rt.focus_node(outside).expect("focus outside");
+
+    // 悬停触发打开（受控回调同步写回 open_sig = true）：面板打开但不得夺取焦点。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(hover_trigger),
+    );
+    assert!(ctrl.is_open());
+    assert_eq!(
+        rt.presentation().expect("snapshot").focus(),
+        Some(outside),
+        "controlled hover-open Popover must not steal focus into the panel"
+    );
+}

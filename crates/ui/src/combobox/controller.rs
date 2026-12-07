@@ -901,7 +901,7 @@ impl ComboboxInner {
 
     pub(crate) fn toggle(&self, source: Option<ChangeSource>) {
         if self.is_open() {
-            if self.request_open(false, ChangeReason::TriggerPress, source) {
+            if self.request_open(false, ChangeReason::TriggerPress, source) && !self.is_open() {
                 self.cancel_pending();
             }
         } else {

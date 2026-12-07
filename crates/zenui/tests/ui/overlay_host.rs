@@ -1155,3 +1155,36 @@ fn overlay_host_invalid_confirm_does_not_wedge_queue_and_subscriber_mutations_de
         "existing live toast must also survive handoff alongside cleanup-requested toast"
     );
 }
+
+#[test]
+fn attach_host_without_overlay_host_reports_no_host_for_toast_and_rolls_back_on_panic() {
+    // 1. 仅持有无头 `attach_host()` 守卫而未挂载 `<OverlayHost>` 时，`toast()` 必须记录
+    //    `NoHostMounted` 并返回 `None`，不得静默丢弃。
+    let reg = OverlayRegistry::new();
+    let guard = reg.attach_host();
+    assert!(reg.has_host());
+    assert!(reg.toast(ToastRequest::new("Headless toast")).is_none());
+    assert_eq!(
+        reg.take_diagnostics(),
+        vec![OverlayDiagnostic {
+            kind: OverlayDiagnosticKind::NoHostMounted,
+            entry_kind: "toaster",
+        }]
+    );
+    guard.detach();
+    assert!(!reg.has_host());
+
+    // 2. `attach_host()` 的订阅回调发生 panic 时，必须回滚宿主计数（不得泄漏 `has_host() == true`）。
+    let panic_reg = OverlayRegistry::new();
+    let _sub = panic_reg.subscribe(|| {
+        panic!("attach_host listener panic");
+    });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = panic_reg.attach_host();
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !panic_reg.has_host(),
+        "panicking attach_host listener must roll back host count"
+    );
+}

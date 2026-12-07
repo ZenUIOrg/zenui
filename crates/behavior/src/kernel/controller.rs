@@ -230,19 +230,52 @@ impl<T: 'static> Controller<T> {
     ///
     /// 若之前已绑定其他实例，新绑定直接取代旧绑定并推进代际；随后通知全部监听器。
     pub fn attach(&self, target: &Rc<T>) -> ControllerToken {
-        let (token, listeners) = {
+        let (token, prev_current, prev_has_attached, listeners) = {
             let mut state = self.state.borrow_mut();
             state.generation = state.generation.wrapping_add(1).max(1);
             let token = ControllerToken(state.generation);
-            state.current = Some(Attached {
+            let prev_current = state.current.replace(Attached {
                 token,
                 target: Rc::downgrade(target),
             });
+            let prev_has_attached = state.has_attached;
             state.has_attached = true;
             let listeners = Self::snapshot_listeners(&state);
-            (token, listeners)
+            (token, prev_current, prev_has_attached, listeners)
+        };
+        // 若附着监听器 panic，令牌不会返回给调用方；栈展开时回滚本次绑定，避免残留无法清理的句柄。
+        struct AttachRollback<T: 'static> {
+            state: Rc<RefCell<ControllerState<T>>>,
+            token: ControllerToken,
+            prev_current: Option<Attached<T>>,
+            prev_has_attached: bool,
+            armed: bool,
+        }
+        impl<T: 'static> Drop for AttachRollback<T> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut state) = self.state.try_borrow_mut()
+                    && state
+                        .current
+                        .as_ref()
+                        .is_some_and(|attached| attached.token == self.token)
+                {
+                    state.current = self.prev_current.take();
+                    state.has_attached = self.prev_has_attached;
+                }
+            }
+        }
+        let mut rollback = AttachRollback {
+            state: Rc::clone(&self.state),
+            token,
+            prev_current,
+            prev_has_attached,
+            armed: true,
         };
         self.invoke_listeners(listeners);
+        rollback.armed = false;
         token
     }
 
