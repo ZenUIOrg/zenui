@@ -31,7 +31,7 @@ struct BindingEntry<T> {
 }
 
 struct LivePropInner<T> {
-    value: T,
+    value: Rc<T>,
     version: u64,
     alive: bool,
     next_binding_id: u64,
@@ -111,7 +111,7 @@ impl<T: 'static> LiveProp<T> {
     pub fn new(initial: T) -> Self {
         Self {
             inner: Rc::new(RefCell::new(LivePropInner {
-                value: initial,
+                value: Rc::new(initial),
                 version: 0,
                 alive: true,
                 next_binding_id: 1,
@@ -159,55 +159,38 @@ impl<T: 'static> LiveProp<T> {
 
     /// 无条件替换当前值并通知所有活动绑定；通道已释放时静默返回 `false`。
     pub fn set_unchecked(&self, value: T) -> bool {
-        let snapshot = {
+        let (value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return false;
             }
-            inner.value = value;
+            let next = Rc::new(value);
+            inner.value = Rc::clone(&next);
             inner.version = inner.version.saturating_add(1);
-            inner
+            let bindings = inner
                 .bindings
                 .iter()
-                .map(|entry| Rc::clone(&entry.write))
-                .collect::<Vec<_>>()
+                .map(|entry| (entry.id, Rc::clone(&entry.write)))
+                .collect::<Vec<_>>();
+            (next, bindings)
         };
-        for write in snapshot {
-            let inner = self.inner.borrow();
-            if !inner.alive {
-                break;
-            }
-            // 在不可变借用期间读值，允许回调按需再读（不可变借用可重入）。
-            write(&inner.value);
-        }
+        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
         true
     }
 
-    /// 原地修改当前值；只有闭包返回 `true` 时才推进本地版本并通知活动绑定。
-    pub fn update(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
-        let snapshot = {
-            let mut inner = self.inner.borrow_mut();
-            if !inner.alive {
-                return false;
+    fn deliver_to_bindings(&self, value: &Rc<T>, bindings: Vec<(u64, WriteFn<T>)>) {
+        // 投递前释放内部借用，并逐条重验绑定仍存活，确保：
+        // 1. 回调可安全重入 `set`/`bind`/`dispose` 或释放自身 `LiveBinding` 而绝不 panic；
+        // 2. 前一条回调解绑了后续绑定时，后续已解绑的目标立即跳过、不再接收写入。
+        for (id, write) in bindings {
+            let still_active = {
+                let inner = self.inner.borrow();
+                inner.alive && inner.bindings.iter().any(|entry| entry.id == id)
+            };
+            if still_active {
+                write(value);
             }
-            if !f(&mut inner.value) {
-                return false;
-            }
-            inner.version = inner.version.saturating_add(1);
-            inner
-                .bindings
-                .iter()
-                .map(|entry| Rc::clone(&entry.write))
-                .collect::<Vec<_>>()
-        };
-        for write in snapshot {
-            let inner = self.inner.borrow();
-            if !inner.alive {
-                break;
-            }
-            write(&inner.value);
         }
-        true
     }
 
     /// 绑定一个目标写入器：立即同步一次当前值，并在后续每次有效写入时同步。
@@ -231,7 +214,7 @@ impl<T: 'static> LiveProp<T> {
     }
 
     fn bind_inner(&self, write: WriteFn<T>, release: Option<ReleaseFn>) -> LiveBinding {
-        let id = {
+        let (id, initial_value) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
                 return LiveBinding::inactive();
@@ -243,17 +226,12 @@ impl<T: 'static> LiveProp<T> {
                 write: Rc::clone(&write),
                 release: release.clone(),
             });
-            id
+            (id, Rc::clone(&inner.value))
         };
-        // 首次附着立即写入当前值，与 UI SDK `live.attach` 一致。
-        {
-            let inner = self.inner.borrow();
-            if inner.alive {
-                write(&inner.value);
-            }
-        }
+        // 先构造 `LiveBinding` 守卫再执行首次同步：若首次写入 panic，栈展开会自动
+        // 清理已登记的绑定条目，避免泄漏；且此时不持有 `RefCell` 借用，允许重入。
         let weak = Rc::downgrade(&self.inner);
-        LiveBinding {
+        let binding = LiveBinding {
             unbind: Some(Box::new(move || {
                 let Some(inner_rc) = weak.upgrade() else {
                     return;
@@ -273,7 +251,9 @@ impl<T: 'static> LiveProp<T> {
                     callback();
                 }
             })),
-        }
+        };
+        write(&initial_value);
+        binding
     }
 
     /// 终止通道、解除全部活动绑定并执行它们的释放钩子；之后的写入一律忽略。
@@ -301,33 +281,51 @@ impl<T: 'static> LiveProp<T> {
 impl<T: Clone + 'static> LiveProp<T> {
     /// 按需克隆当前值，不建立响应式依赖。
     pub fn get(&self) -> T {
-        self.inner.borrow().value.clone()
+        (*self.inner.borrow().value).clone()
+    }
+
+    /// 原地修改当前值；只有闭包返回 `true` 时才推进本地版本并通知活动绑定。
+    pub fn update(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
+        let (value_snapshot, bindings_snapshot) = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive {
+                return false;
+            }
+            if !f(Rc::make_mut(&mut inner.value)) {
+                return false;
+            }
+            inner.version = inner.version.saturating_add(1);
+            let bindings = inner
+                .bindings
+                .iter()
+                .map(|entry| (entry.id, Rc::clone(&entry.write)))
+                .collect::<Vec<_>>();
+            (Rc::clone(&inner.value), bindings)
+        };
+        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
+        true
     }
 }
 
 impl<T: PartialEq + 'static> LiveProp<T> {
     /// 写入新值；与当前值相等或通道已释放时静默返回 `false`，不通知绑定也不递增版本。
     pub fn set(&self, value: T) -> bool {
-        let snapshot = {
+        let (value_snapshot, bindings_snapshot) = {
             let mut inner = self.inner.borrow_mut();
-            if !inner.alive || inner.value == value {
+            if !inner.alive || *inner.value == value {
                 return false;
             }
-            inner.value = value;
+            let next = Rc::new(value);
+            inner.value = Rc::clone(&next);
             inner.version = inner.version.saturating_add(1);
-            inner
+            let bindings = inner
                 .bindings
                 .iter()
-                .map(|entry| Rc::clone(&entry.write))
-                .collect::<Vec<_>>()
+                .map(|entry| (entry.id, Rc::clone(&entry.write)))
+                .collect::<Vec<_>>();
+            (next, bindings)
         };
-        for write in snapshot {
-            let inner = self.inner.borrow();
-            if !inner.alive {
-                break;
-            }
-            write(&inner.value);
-        }
+        self.deliver_to_bindings(&value_snapshot, bindings_snapshot);
         true
     }
 }
@@ -426,6 +424,9 @@ impl LiveTarget {
     ///
     /// 解绑或源通道 owner 清理时自动移除该通道写入的全部属性，不影响其它通道与基准属性。
     pub fn attach(&self, prop: &LiveProp<LiveAttrMap>) -> LiveBinding {
+        if !prop.is_alive() {
+            return LiveBinding::inactive();
+        }
         let channel_id = {
             let mut inner = self.inner.borrow_mut();
             let id = inner.next_channel;

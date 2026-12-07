@@ -129,13 +129,13 @@ impl Runtime {
             && let Some(old) = settlement.old
         {
             with_state(|state| state.set_focused_in(key, None));
-            panicked = self.fire_blur(old, FocusCause::Settlement);
+            panicked = self.fire_blur(old, FocusCause::Settlement, FocusOrigin::Programmatic);
         }
         match (keep_target, settlement.target) {
             (true, Some(target)) => {
                 with_state(|state| state.set_focused_in(key, Some(target)));
                 if !panicked {
-                    self.fire_focus(target, FocusCause::Settlement);
+                    self.fire_focus(target, FocusCause::Settlement, FocusOrigin::Programmatic);
                 }
             }
             _ => with_state(|state| state.set_focused_in(key, None)),
@@ -194,6 +194,15 @@ impl Runtime {
     /// 焦点移动收尾 flush 的失败（factory、绑定、焦点结算）进入返回的报告，
     /// 不再变成 [`DispatchError::Command`]。
     pub fn focus_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
+        self.focus_node_with_origin(node, FocusOrigin::Programmatic)
+    }
+
+    /// 按 Node ID 与显式输入来源移动焦点（如辅助技术 `SetFocus` 或测试验证）。
+    pub fn focus_node_with_origin(
+        &mut self,
+        node: NodeId,
+        origin: FocusOrigin,
+    ) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
@@ -215,7 +224,7 @@ impl Runtime {
             // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行；失败的
             // 刷新仍可能先提交焦点所在的树、再报错。错误留在报告里，不升级
             // 成 `DispatchError::Command` 结束宿主会话。
-            let result = self.move_focus(tree, Some(element));
+            let result = self.move_focus(tree, Some(element), origin);
             self.finish_focus_turn(&mut report, result, baseline);
             // 目标已经是焦点时 move_focus 不派发 handler、不移动焦点，但收尾
             // flush 仍可能发布早先失败 turn 保留的帧。changed 取已提交影子
@@ -258,7 +267,7 @@ impl Runtime {
             let mut report = TurnReport::default();
             // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
             // 变成命令派发错误。
-            let result = self.move_focus(tree, None);
+            let result = self.move_focus(tree, None, FocusOrigin::Programmatic);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
             if diff.moved {
@@ -288,7 +297,7 @@ impl Runtime {
             // 帧同样是呈现变化。
             let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
-            let result = self.move_focus(tree, None);
+            let result = self.move_focus(tree, None, FocusOrigin::Programmatic);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
             if diff.moved {
@@ -349,7 +358,7 @@ impl Runtime {
             let mut report = TurnReport::default();
             // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
             // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
-            let result = self.move_focus(tree, None);
+            let result = self.move_focus(tree, None, FocusOrigin::Programmatic);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
             if diff.moved {
@@ -459,7 +468,7 @@ impl Runtime {
         let mut report = TurnReport::default();
         // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
         // 只把报告错误转成诊断，不再当成 target 失效吞掉。
-        let result = self.move_focus(tree, Some(order[index]));
+        let result = self.move_focus(tree, Some(order[index]), FocusOrigin::Keyboard);
         self.finish_focus_turn(&mut report, result, baseline);
         let diff = frames.diff_since(Some(tree));
         // changed 取已提交影子的差异：焦点真的换了，或收尾 flush 发布了
@@ -477,6 +486,7 @@ impl Runtime {
         &mut self,
         tree: TreeSlot,
         target: Option<usize>,
+        origin: FocusOrigin,
     ) -> Result<(), FocusFlushError> {
         if let TreeSlot::Window(key) = tree {
             with_state(|state| state.focused_window = Some(key));
@@ -494,13 +504,13 @@ impl Runtime {
         if let Some(old) = current {
             with_state(|state| state.set_focused_in(tree, None));
             if with_state(|state| state.element_is_mounted(old)) {
-                panicked = self.fire_blur(old, FocusCause::Command);
+                panicked = self.fire_blur(old, FocusCause::Command, origin);
             }
         }
         if let Some(target) = target {
             with_state(|state| state.set_focused_in(tree, Some(target)));
             if !panicked {
-                self.fire_focus(target, FocusCause::Command);
+                self.fire_focus(target, FocusCause::Command, origin);
             }
         }
         with_state(|state| state.phase = Phase::Idle);
@@ -516,14 +526,19 @@ impl Runtime {
     ///
     /// 焦点结算发生在 flush 内，没有独立报告可写，因此结果由外层 turn 的
     /// `finish_turn*` 统一并入 `TurnReport.errors`。
-    pub(super) fn fire_blur(&mut self, element: usize, cause: FocusCause) -> bool {
+    pub(super) fn fire_blur(
+        &mut self,
+        element: usize,
+        cause: FocusCause,
+        origin: FocusOrigin,
+    ) -> bool {
         let Some((id, mut event)) =
             with_state(|state| state.take_element_event(element, EventKind::Blur))
         else {
             return false;
         };
         let node = with_state(|state| state.elements[element].id);
-        let mut payload = BlurEvent::new(node, cause);
+        let mut payload = BlurEvent::with_origin(node, cause, origin);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
         } else {
@@ -536,14 +551,19 @@ impl Runtime {
         self.record_pending_handler(outcome)
     }
 
-    pub(super) fn fire_focus(&mut self, element: usize, cause: FocusCause) -> bool {
+    pub(super) fn fire_focus(
+        &mut self,
+        element: usize,
+        cause: FocusCause,
+        origin: FocusOrigin,
+    ) -> bool {
         let Some((id, mut event)) =
             with_state(|state| state.take_element_event(element, EventKind::Focus))
         else {
             return false;
         };
         let node = with_state(|state| state.elements[element].id);
-        let mut payload = FocusEvent::new(node, cause);
+        let mut payload = FocusEvent::with_origin(node, cause, origin);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
         } else {

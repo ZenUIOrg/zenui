@@ -25,7 +25,7 @@ mod host;
 pub mod live;
 
 pub use action::{
-    ActionConfig, ActionDetails, ActionRunner, ActionTaskError, ActionToken,
+    ActionConfig, ActionDetails, ActionRunner, ActionTask, ActionTaskError, ActionToken,
     DEFAULT_PENDING_ANNOUNCE_DELAY, DEFAULT_PENDING_ANNOUNCEMENT, SyncActionOutcome,
 };
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};

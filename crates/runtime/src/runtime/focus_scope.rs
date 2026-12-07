@@ -233,18 +233,22 @@ impl State {
                 next_stack.push(entry.clone());
                 continue;
             }
-            // 焦点已经在新作用域里时不保存恢复目标：关闭时它多半与作用域
-            // 一起消失，恢复只会产生无意义的失效诊断。
+            // 同一轮替换模态作用域时优先交接最外层已移除作用域保存的恢复目标（只要该目标
+            // 不在新作用域内部），避免新作用域因为焦点已落入自身而丢弃原始触发按钮。
             let inside = current.is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot));
-            let saved_focus = if inside {
-                None
-            } else if !removed.is_empty() {
+            let saved_focus = if !removed.is_empty() {
                 if !handed_off {
                     handed_off = true;
-                    inherited_focus
+                    inherited_focus.filter(|node| {
+                        !self
+                            .restore_slot(key, *node)
+                            .is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot))
+                    })
                 } else {
                     None
                 }
+            } else if inside {
+                None
             } else {
                 saved_id
             };

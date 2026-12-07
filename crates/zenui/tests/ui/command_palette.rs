@@ -565,3 +565,69 @@ fn command_palette_open_change_details_item_execute_sources_and_cancel() {
         vec![(true, ChangeReason::Imperative, ChangeSource::Programmatic)]
     );
 }
+
+#[test]
+fn command_palette_on_query_change_supports_reentrant_reads_and_notifies_subscribers() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let seen_open_in_cb = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let seen = Rc::clone(&seen_open_in_cb);
+        move || {
+            let holder = Rc::clone(&ctrl_slot);
+            let controller = CommandPaletteController::new(
+                CommandPaletteOptions::default().on_query_change(move |q: String| {
+                    // 在 on_query_change 内重入调用 controller 读取与查询方法，不能触发 RefCell borrow panic。
+                    let is_open = holder
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(CommandPaletteController::is_open);
+                    seen.borrow_mut().push((q, is_open));
+                }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(controller.clone());
+            let open_ctrl = controller.clone();
+            let query_ctrl = controller.clone();
+            let close_ctrl = controller.clone();
+            view! {
+                <view>
+                    <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                    <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    <button aria:label="Set query" on:click={move || query_ctrl.set_query("open")}>"Query"</button>
+                    <button aria:label="Close palette" on:click={move || close_ctrl.close()}>"Close"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let sub_hits = Rc::new(Cell::new(0usize));
+    let _sub = ctrl.subscribe({
+        let hits = Rc::clone(&sub_hits);
+        move || hits.set(hits.get() + 1)
+    });
+
+    rt.click_label("Open palette").expect("open");
+    // 在模态打开期间通过任务回调驱动控制器写入，验证重入读取与订阅通知。
+    let scope = rt.task_scope();
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn");
+    let c1 = ctrl.clone();
+    rt.task_done(t1, move |_| {
+        c1.set_query("open");
+        c1.close();
+        Ok(())
+    })
+    .expect("task_done");
+    rt.settle_tasks().expect("settle");
+
+    assert_eq!(*seen_open_in_cb.borrow(), vec![("open".to_owned(), true)]);
+    assert!(
+        sub_hits.get() >= 3,
+        "CommandPaletteController::subscribe must fire on open, set_query, and close"
+    );
+}

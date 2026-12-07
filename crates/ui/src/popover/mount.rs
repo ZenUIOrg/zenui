@@ -208,7 +208,16 @@ fn build_trigger(
         }),
         on_focus({
             let controller = controller.clone();
-            move |_event: &mut FocusEvent| controller.trigger_focused()
+            move |event: &mut FocusEvent| {
+                let source = ChangeSource::of_focus_origin(event.origin());
+                controller.trigger_focused_with_source(Some(source));
+            }
+        }),
+        on_blur({
+            let controller = controller.clone();
+            move |_event: &mut BlurEvent| {
+                controller.trigger_blurred();
+            }
         }),
         on_keydown({
             let controller = controller.clone();

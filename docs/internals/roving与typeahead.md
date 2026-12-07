@@ -125,7 +125,7 @@ assert_eq!(report.commands(), &[Command::Focus("tab-a")]);
   - `field_keeps_key`：工具栏等复合容器内嵌文本字段何时保留光标键；
   - `move_index` / `move_grid`：一维与二维网格的边界截断/循环下标计算；
   - `in_order` / `scroll_to_show`：按文档序归整选中值与带前后留白的单轴最小滚动目标。
-- `roving::scope::RovingScope`：按实例持有的跨原语焦点作用域（例如 `ToggleGroup` / `Toolbar` 协调独立渲染的 `ToggleButton`、`Button`），支持 `register`（返回 `RovingMemberGuard`）、`update_member`、`claim`、`focus`、`handle_key`、`set_disabled` 与选择性订阅 `follow(key, listener)`（仅在组级状态改变或 tab stop 移入/移出该键时唤醒，不唤醒无关成员）。
+- `roving::scope::RovingScope`：按实例持有的跨原语焦点作用域（`Toolbar` 已直接基于它协调 `Button`/`IconButton`/`ToggleButton`，自定义复合焦点组亦可复用），支持带代际令牌的 `register`（返回 `RovingMemberGuard`）、`update_member`、注册前独占锁存的 `claim`、`focus`、`handle_key`、`set_disabled` 与选择性订阅 `follow(key, listener)`（纯 stop 移动时仅唤醒旧/新 stop 成员，组级禁用或成员元数据变更时通知全部关注者）。
 
 ## 测试与验证
 

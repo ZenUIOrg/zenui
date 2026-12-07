@@ -779,3 +779,60 @@ fn tabs_change_details_report_reason_source_and_honour_cancel() {
         Some(true)
     );
 }
+
+#[test]
+fn tabs_automatic_activation_focus_origin_distinguishes_keyboard_a11y_and_programmatic() {
+    type DetailLog = Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>>;
+    let seen: DetailLog = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let seen = Rc::clone(&seen);
+        move || {
+            view! {
+                <view>
+                    <button aria:label="Before">"Before"</button>
+                    <Tabs
+                        tabs={vec![
+                            TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                view! { <text>"alpha"</text> }
+                            }),
+                            TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                view! { <text>"beta"</text> }
+                            }),
+                        ]}
+                        selected={TabsSelection::from(0usize)}
+                        on_change={move |index: usize, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((index, details.reason(), details.source()));
+                        }}
+                        options={TabsOptions::default()}
+                    />
+                </view>
+            }
+        }
+    })
+    .expect("mount tabs");
+
+    let alpha = label_id(&rt, "Alpha");
+    let beta = label_id(&rt, "Beta");
+
+    // 1. 辅助技术直接聚焦到 Beta -> FocusOrigin::Accessibility -> Virtual。
+    rt.focus_node_with_origin(beta, FocusOrigin::Accessibility)
+        .expect("a11y focus beta");
+
+    // 2. 程序化直接聚焦到 Alpha -> FocusOrigin::Programmatic -> Programmatic。
+    rt.focus_node(alpha).expect("programmatic focus alpha");
+
+    // 3. 键盘方向键（触发键盘焦点转移）-> Keyboard。
+    rt.keydown_node(alpha, Key::ArrowRight)
+        .expect("arrow right to beta");
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (1, ChangeReason::FocusIn, ChangeSource::Virtual),
+            (0, ChangeReason::FocusIn, ChangeSource::Programmatic),
+            (1, ChangeReason::ListNavigation, ChangeSource::Keyboard),
+        ]
+    );
+}

@@ -15,8 +15,8 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeOptions, ChangeReason, Command, Controller,
-    ControllerDiagnostic, ControllerSubscription, RuntimeClock, TimerTicket,
+    BehaviorHost, BehaviorKey, ChangeOptions, ChangeReason, ChangeSource, Command, Controller,
+    ControllerDiagnostic, ControllerSubscription, RuntimeClock, TimerTicket, resolve_source,
 };
 use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
@@ -83,6 +83,7 @@ impl ToastSlot {
 pub struct ToastClosed {
     id: ToastId,
     reason: ChangeReason,
+    source: ChangeSource,
 }
 
 impl ToastClosed {
@@ -95,6 +96,11 @@ impl ToastClosed {
     /// 生命周期原因。
     pub const fn reason(self) -> ChangeReason {
         self.reason
+    }
+
+    /// 触发这次关闭的来源（鼠标、触摸、键盘、程序化或代理）。
+    pub const fn source(self) -> ChangeSource {
+        self.source
     }
 }
 
@@ -132,6 +138,7 @@ struct ToastCore {
 /// 重验，暂停/恢复/替换都表现为冻结项 stale 或新的下一截止。
 struct ToastDeadlineSource {
     core: Weak<RefCell<ToastCore>>,
+    controller: Controller<RefCell<ToastCore>>,
     frozen: VecDeque<TimerTicket>,
 }
 
@@ -177,13 +184,18 @@ impl DeadlineSource for ToastDeadlineSource {
         let Some(core) = self.core.upgrade() else {
             return Err(DeadlineSourceError::Stopped);
         };
-        let mut core = core.try_borrow_mut().map_err(|_| {
-            DeadlineSourceError::failed(
-                "execute toast timer",
-                "the toast queue is already borrowed",
-            )
-        })?;
-        core.fire_timer(ticket)?;
+        let changed = {
+            let mut core = core.try_borrow_mut().map_err(|_| {
+                DeadlineSourceError::failed(
+                    "execute toast timer",
+                    "the toast queue is already borrowed",
+                )
+            })?;
+            core.fire_timer(ticket)?
+        };
+        if changed {
+            self.controller.notify();
+        }
         Ok(!self.frozen.is_empty())
     }
 }
@@ -262,9 +274,14 @@ impl ToastQueue {
     /// 标题为空、控制器正在被重入、标识空间耗尽、已卸载或行为宿主已停止时
     /// 返回 `None`。
     pub fn push(&self, request: ToastRequest) -> Option<ToastId> {
-        self.controller
+        let id = self
+            .controller
             .write("push", |core| core.try_borrow_mut().ok()?.push(request))
-            .flatten()
+            .flatten();
+        if id.is_some() {
+            self.controller.notify();
+        }
+        id
     }
 
     /// 程序化关闭一条 toast；排队中的条目直接丢弃。
@@ -274,21 +291,36 @@ impl ToastQueue {
 
     /// 按显式原因与来源关闭一条 toast；未指定原因时默认 [`ChangeReason::Imperative`]。
     pub fn dismiss_with_options(&self, id: ToastId, options: ChangeOptions) {
-        let (reason, _source) = options.resolve(ChangeReason::Imperative);
-        self.controller.write("dismiss", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                core.dismiss(id, reason);
-            }
-        });
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        let changed = self
+            .controller
+            .write("dismiss", |core| {
+                core.try_borrow_mut()
+                    .is_ok_and(|mut core| core.dismiss(id, reason, Some(source)))
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 内置关闭按钮按下时关闭一条 toast。
     pub fn dismiss_pressed(&self, id: ToastId) {
-        self.controller.write("dismiss_pressed", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                core.dismiss(id, ChangeReason::ClosePress);
-            }
-        });
+        self.dismiss_pressed_with_source(id, None);
+    }
+
+    /// 内置关闭按钮按下时关闭一条 toast 并携带路由输入来源。
+    pub fn dismiss_pressed_with_source(&self, id: ToastId, source: Option<ChangeSource>) {
+        let changed = self
+            .controller
+            .write("dismiss_pressed", |core| {
+                core.try_borrow_mut()
+                    .is_ok_and(|mut core| core.dismiss(id, ChangeReason::ClosePress, source))
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 指针进入/离开一条可见 toast。
@@ -311,26 +343,40 @@ impl ToastQueue {
 
     /// 窗口隐藏：关闭全部可见 toast、丢弃排队项并取消计时器。
     pub fn window_hidden(&self) {
-        self.controller.write("window_hidden", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                let core = &mut *core;
-                let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
-                core.schedule_tracked(report.timers_changed());
-                core.reconcile(report.state_changed());
-            }
-        });
+        let changed = self
+            .controller
+            .write("window_hidden", |core| {
+                core.try_borrow_mut().is_ok_and(|mut core| {
+                    let core = &mut *core;
+                    let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
+                    core.schedule_tracked(report.timers_changed());
+                    core.reconcile(report.state_changed(), None);
+                    report.state_changed()
+                })
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 窗口关闭：原因记为 `WindowClosed`，其余同隐藏。
     pub fn window_closed(&self) {
-        self.controller.write("window_closed", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                let core = &mut *core;
-                let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
-                core.schedule_tracked(report.timers_changed());
-                core.reconcile(report.state_changed());
-            }
-        });
+        let changed = self
+            .controller
+            .write("window_closed", |core| {
+                core.try_borrow_mut().is_ok_and(|mut core| {
+                    let core = &mut *core;
+                    let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
+                    core.schedule_tracked(report.timers_changed());
+                    core.reconcile(report.state_changed(), None);
+                    report.state_changed()
+                })
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// `ToastHost` 挂载时登记本队列的截止来源。
@@ -345,6 +391,7 @@ impl ToastQueue {
             .ok_or(zenui_runtime::MountError::Component("ToastHost"))?;
         let source = ToastDeadlineSource {
             core: Rc::downgrade(&core_rc),
+            controller: self.controller.clone(),
             frozen: VecDeque::new(),
         };
         let registration = cx.register_deadline_source(source)?;
@@ -534,7 +581,7 @@ impl ToastCore {
                 }
             }
             let changed = self.enqueue_config(target, &request, politeness, now);
-            self.reconcile(changed);
+            self.reconcile(changed, None);
             return Some(id);
         }
         if self.next_key == 0 {
@@ -549,7 +596,7 @@ impl ToastCore {
             self.actions.remove(&target);
         }
         let changed = self.enqueue_config(target, &request, politeness, now);
-        self.reconcile(changed);
+        self.reconcile(changed, None);
         self.host.state(&self.key).and_then(|state| {
             state
                 .entries()
@@ -582,13 +629,14 @@ impl ToastCore {
         report.state_changed()
     }
 
-    fn dismiss(&mut self, id: ToastId, reason: ChangeReason) {
+    fn dismiss(&mut self, id: ToastId, reason: ChangeReason, source: Option<ChangeSource>) -> bool {
         let now = self.host.now();
         let report = self
             .host
             .dispatch(&self.key, ToastEvent::Close { id, reason, now });
         self.schedule_tracked(report.timers_changed());
-        self.reconcile(report.state_changed());
+        self.reconcile(report.state_changed(), source);
+        report.state_changed()
     }
 
     fn pause(&mut self, id: ToastId, entered: bool, source: Pause) {
@@ -607,16 +655,16 @@ impl ToastCore {
     /// 按冻结身份派发一条到期计时器；返回该 ticket 是否被消费。
     ///
     /// 已被取消、替换或暂停的 ticket 是 stale：不关闭条目，也不重放旧事件。
-    fn fire_timer(&mut self, ticket: TimerTicket) -> Result<(), DeadlineSourceError> {
+    fn fire_timer(&mut self, ticket: TimerTicket) -> Result<bool, DeadlineSourceError> {
         let report = match self.host.fire_timer(ticket) {
             Ok(Some(report)) => report,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(_) => return Err(DeadlineSourceError::Stopped),
         };
         self.schedule_tracked(report.timers_changed());
         // 被取消、已关闭或暂停的条目不会触发关闭；队列状态仍是唯一事实。
-        self.reconcile(report.state_changed());
-        Ok(())
+        self.reconcile(report.state_changed(), None);
+        Ok(report.state_changed())
     }
 
     fn mark_schedule(&self) {
@@ -646,7 +694,7 @@ impl ToastCore {
     ///
     /// 存活 lane 不移动：消失的条目清空 lane，新晋升条目占用第一个空 lane。
     /// 可见条目的内容快照每次都对账，同键替换因此原地更新文本而不重建节点。
-    fn reconcile(&mut self, state_changed: bool) {
+    fn reconcile(&mut self, state_changed: bool, source: Option<ChangeSource>) {
         let Some(state) = self.host.state(&self.key) else {
             return;
         };
@@ -709,10 +757,13 @@ impl ToastCore {
         // 关闭记录来自最近一次状态替换；只在状态确实替换时消费，避免把
         // 上一次的关闭重复报告。
         if state_changed {
+            let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
             for close in state.closed() {
+                let reason = close.reason();
                 self.closed.push(ToastClosed {
                     id: close.id(),
-                    reason: close.reason(),
+                    reason,
+                    source: resolve_source(reason, source, cause),
                 });
             }
             if self.closed.len() > RETAINED_CLOSES {

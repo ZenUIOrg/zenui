@@ -34,7 +34,7 @@ pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
     let toast_queue = ToastQueue::new(registry.toast_options())?;
 
     let guard = registry.attach_host();
-    registry.bind_host(HostBinding {
+    let host_token = registry.bind_host(HostBinding {
         toaster_mounted,
         slot_a_open,
         slot_b_open,
@@ -43,7 +43,7 @@ pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
 
     let cleanup_registry = registry.clone();
     cx.on_cleanup(move || {
-        cleanup_registry.unbind_host();
+        cleanup_registry.unbind_host(host_token);
         guard.detach();
     })?;
 

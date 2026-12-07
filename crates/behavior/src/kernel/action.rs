@@ -16,9 +16,12 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use zenui_runtime::{MountCx, MountResult, Task, TaskError, TaskScope, TaskToken};
+
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::announce::Announcer;
 
@@ -112,9 +115,10 @@ impl ActionConfig {
     }
 }
 
-/// 一次进行中的异步动作令牌，用于结算时校验代际与保留触发来源。
+/// 一次进行中的异步动作令牌，绑定所属 [`ActionRunner`] 身份、代际与触发来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ActionToken {
+    runner_id: u64,
     generation: u64,
     source: ChangeSource,
 }
@@ -123,6 +127,46 @@ impl ActionToken {
     /// 启动该异步动作时的输入来源。
     pub const fn source(self) -> ChangeSource {
         self.source
+    }
+}
+
+/// [`ActionRunner::run_task`] 返回的受管异步任务句柄。
+///
+/// 通过 [`cancel`](Self::cancel) 取消时会同时取消底层 runtime 任务并立即结算
+/// [`ActionRunner`] 的 `pending` 状态；[`task`](Self::task) 供只读查询
+/// `Runtime::task_status`。即使底层任务因窗口关闭或外部取消被 runtime 丢弃，
+/// continuation 携带的析构守卫也会自动解除 `pending`，防止运行器永久卡在等待态。
+pub struct ActionTask<T, E, Clk> {
+    task: Task<Result<T, E>>,
+    runner: ActionRunner<E, Clk>,
+    token: ActionToken,
+}
+
+impl<T, E, Clk> fmt::Debug for ActionTask<T, E, Clk> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionTask")
+            .field("task", &self.task)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+impl<T, E: 'static, Clk: Clock + 'static> ActionTask<T, E, Clk> {
+    /// 底层 runtime 任务句柄（供 `Runtime::task_status` 查询）。
+    pub const fn task(&self) -> Task<Result<T, E>> {
+        self.task
+    }
+
+    /// 本次任务对应的动作令牌。
+    pub const fn token(&self) -> ActionToken {
+        self.token
+    }
+
+    /// 取消本次任务并立即结算运行器的 `pending` 状态。
+    pub fn cancel(self) -> Result<(), TaskError> {
+        let res = self.task.cancel();
+        self.runner.cancel_token(self.token);
+        res
     }
 }
 
@@ -151,6 +195,7 @@ pub enum ActionTaskError {
 type CancelHook = Box<dyn FnOnce()>;
 
 struct ActionInner<E, Clk> {
+    runner_id: u64,
     clock: Clk,
     config: ActionConfig,
     announcer: Option<Announcer<Clk>>,
@@ -202,8 +247,10 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
 
     /// 以显式配置创建异步 action 运行器。
     pub fn with_config(clock: Clk, config: ActionConfig) -> Self {
+        let runner_id = NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             inner: Rc::new(RefCell::new(ActionInner {
+                runner_id,
                 clock,
                 config,
                 announcer: None,
@@ -284,6 +331,9 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         let details = ActionDetails::new(source);
         match action(details) {
             Ok(true) => {
+                if self.is_disposed() {
+                    return SyncActionOutcome::Rejected;
+                }
                 on_done(details);
                 SyncActionOutcome::Completed
             }
@@ -307,6 +357,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         if inner.disposed || inner.active_generation.is_some() {
             return None;
         }
+        let runner_id = inner.runner_id;
         let generation = inner.next_generation;
         inner.next_generation = inner.next_generation.saturating_add(1);
         let now = inner.clock.now();
@@ -315,22 +366,35 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         inner.active_source = Some(source);
         inner.announce_deadline = Some(now.saturating_add(delay));
         inner.announced = false;
-        inner.cancel_hook = None;
+        let _old_hook = inner.cancel_hook.take();
         inner.error = None;
-        Some(ActionToken { generation, source })
+        drop(inner);
+        Some(ActionToken {
+            runner_id,
+            generation,
+            source,
+        })
     }
 
     /// 为当前活动异步动作登记取消钩子；当动作取消或组件卸载时调用一次。
+    ///
+    /// 令牌属于其它 [`ActionRunner`] 实例或已过时时静默忽略。
     pub fn set_cancel_hook(&self, token: ActionToken, hook: impl FnOnce() + 'static) {
-        let mut inner = self.inner.borrow_mut();
-        if !inner.disposed && inner.active_generation == Some(token.generation) {
-            inner.cancel_hook = Some(Box::new(hook));
+        let mut _old_hook = None;
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.disposed
+                && inner.runner_id == token.runner_id
+                && inner.active_generation == Some(token.generation)
+            {
+                _old_hook = inner.cancel_hook.replace(Box::new(hook));
+            }
         }
     }
 
     /// 结算一次异步动作。
     ///
-    /// 若令牌已因取消或组件卸载而失效，则直接忽略迟到结果并返回 `false`：
+    /// 若令牌来自其它运行器或已因取消、卸载而失效，直接忽略迟到结果并返回 `false`：
     /// 不修改 `pending`/`error`，也不调用 `on_done`。
     pub fn complete(
         &self,
@@ -338,24 +402,29 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         result: Result<(), E>,
         on_done: impl FnOnce(ActionDetails),
     ) -> bool {
-        let details = {
+        let (details, _old_hook) = {
             let mut inner = self.inner.borrow_mut();
-            if inner.disposed || inner.active_generation != Some(token.generation) {
+            if inner.disposed
+                || inner.runner_id != token.runner_id
+                || inner.active_generation != Some(token.generation)
+            {
                 return false;
             }
             inner.active_generation = None;
             inner.active_source = None;
             inner.announce_deadline = None;
             inner.announced = false;
-            inner.cancel_hook = None;
-            match result {
+            let old_hook = inner.cancel_hook.take();
+            let details = match result {
                 Ok(()) => Some(ActionDetails::new(token.source)),
                 Err(err) => {
                     inner.error = Some(err);
                     None
                 }
-            }
+            };
+            (details, old_hook)
         };
+        drop(_old_hook);
         if let Some(details) = details {
             on_done(details);
         }
@@ -370,7 +439,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         source: ChangeSource,
         job: Job,
         on_done: Done,
-    ) -> Result<Task<Result<T, E>>, ActionTaskError>
+    ) -> Result<ActionTask<T, E, Clk>, ActionTaskError>
     where
         T: Send + 'static,
         E: Send + 'static,
@@ -383,15 +452,38 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         let task = match scope.spawn(job) {
             Ok(task) => task,
             Err(err) => {
-                self.cancel_active();
+                self.cancel_token(token);
                 return Err(ActionTaskError::Task(err));
             }
         };
         self.set_cancel_hook(token, move || {
             let _ = task.cancel();
         });
+
+        // 无论任务是正常交付，还是因外部 `Task::cancel()`、窗口关闭或 worker panic 被
+        // runtime 丢弃 continuation，都保证 `pending` 状态一定被清理而不会永久卡死。
+        struct PendingTaskGuard<E: 'static, Clk: Clock + 'static> {
+            runner: ActionRunner<E, Clk>,
+            token: ActionToken,
+            settled: bool,
+        }
+        impl<E: 'static, Clk: Clock + 'static> Drop for PendingTaskGuard<E, Clk> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    self.runner.cancel_token(self.token);
+                }
+            }
+        }
+        let pending_guard = PendingTaskGuard {
+            runner: self.clone(),
+            token,
+            settled: false,
+        };
         let runner = self.clone();
         if let Err(err) = task.on_done(move |result| {
+            // 整块移动 `pending_guard` 进闭包，确保外部取消丢弃 continuation 时触发 `Drop`。
+            let mut guard = pending_guard;
+            guard.settled = true;
             match result {
                 Ok(value) => {
                     let mut payload = Some(value);
@@ -409,10 +501,34 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             Ok(())
         }) {
             let _ = task.cancel();
-            self.cancel_active();
+            self.cancel_token(token);
             return Err(ActionTaskError::Task(err));
         }
-        Ok(task)
+        Ok(ActionTask {
+            task,
+            runner: self.clone(),
+            token,
+        })
+    }
+
+    fn cancel_token(&self, token: ActionToken) -> bool {
+        let hook = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.runner_id != token.runner_id
+                || inner.active_generation != Some(token.generation)
+            {
+                return false;
+            }
+            inner.active_generation = None;
+            inner.active_source = None;
+            inner.announce_deadline = None;
+            inner.announced = false;
+            inner.cancel_hook.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        true
     }
 
     /// 取消当前进行中的异步动作，触发取消钩子并失效活动令牌。
@@ -450,24 +566,23 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         }
     }
 
-    /// 距礼貌等待播报触发（以及所接 [`Announcer`] 写入定时）的最近剩余时长。
+    /// 距礼貌等待播报触发的剩余时长；未接入 [`Announcer`]、非等待或已播报时返回 `None`。
+    ///
+    /// 共享 [`Announcer`] 的写入定时由播报器自身的 `next_timeout`/`poll` 驱动，
+    /// 不混入本方法，避免宿主调度器对 `ActionRunner::poll()` 产生 0 ms 空转。
     pub fn next_timeout(&self) -> Option<Duration> {
         let inner = self.inner.borrow();
-        if inner.disposed {
+        if inner.disposed
+            || inner.announcer.is_none()
+            || inner.announced
+            || inner.active_generation.is_none()
+        {
             return None;
         }
         let now = inner.clock.now();
-        let own = inner
+        inner
             .announce_deadline
-            .filter(|_| !inner.announced && inner.active_generation.is_some())
-            .map(|deadline| deadline.saturating_sub(now));
-        let announcer = inner.announcer.as_ref().and_then(Announcer::next_timeout);
-        match (own, announcer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+            .map(|deadline| deadline.saturating_sub(now))
     }
 
     /// 按注入时钟轮询等待播报阈值；达到阈值时经由所接 [`Announcer`] 发出礼貌播报并返回 `true`。

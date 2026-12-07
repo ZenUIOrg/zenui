@@ -243,40 +243,59 @@ pub fn move_grid(
     if count == 0 || columns == 0 {
         return None;
     }
-    let cols = columns as isize;
-    let step = match key {
-        Key::ArrowRight => CollectionStep::Delta(if rtl { -1 } else { 1 }),
-        Key::ArrowLeft => CollectionStep::Delta(if rtl { 1 } else { -1 }),
-        Key::ArrowDown => CollectionStep::Delta(cols),
-        Key::ArrowUp => CollectionStep::Delta(-cols),
-        Key::Home => CollectionStep::First,
-        Key::End => CollectionStep::Last,
-        _ => return None,
-    };
-    match step {
-        CollectionStep::First | CollectionStep::Last => move_index(index, step, count, loop_wrap),
-        CollectionStep::Delta(delta) => {
-            if !loop_wrap {
-                let next = index as isize + delta;
-                if next < 0 || next >= count as isize {
-                    // 网格垂直移动越界时停在当前位置，而不是跳到不同列。
-                    return Some(index.min(count - 1));
-                }
-                return Some(next as usize);
+    let clamped = index.min(count - 1);
+    match key {
+        Key::ArrowRight => move_index(
+            clamped,
+            CollectionStep::Delta(if rtl { -1 } else { 1 }),
+            count,
+            loop_wrap,
+        ),
+        Key::ArrowLeft => move_index(
+            clamped,
+            CollectionStep::Delta(if rtl { 1 } else { -1 }),
+            count,
+            loop_wrap,
+        ),
+        Key::ArrowDown => {
+            if let Some(next) = clamped.checked_add(columns)
+                && next < count
+            {
+                return Some(next);
             }
-            move_index(index, step, count, true)
+            if loop_wrap {
+                // 在同一列内回绕到首行，避免锯齿尾行跳入其它列。
+                Some(clamped % columns)
+            } else {
+                Some(clamped)
+            }
         }
+        Key::ArrowUp => {
+            if clamped >= columns {
+                return Some(clamped - columns);
+            }
+            if loop_wrap {
+                // 在同一列内回绕到包含该列的最后一行。
+                let col = clamped % columns;
+                let last_row = (count - 1 - col) / columns;
+                Some(col + last_row * columns)
+            } else {
+                Some(clamped)
+            }
+        }
+        Key::Home => move_index(clamped, CollectionStep::First, count, loop_wrap),
+        Key::End => move_index(clamped, CollectionStep::Last, count, loop_wrap),
+        _ => None,
     }
 }
 
-/// 按 `order` 中出现的位置稳定排序 `values`；未出现在 `order` 中的值保持原有相对
-/// 顺序排在末尾。
+/// 按 `order` 中出现的位置稳定排序 `values`；`order` 含重复键时保留首次出现的位置，
+/// 未出现在 `order` 中的值保持原有相对顺序排在末尾。
 pub fn in_order<K: Clone + Eq + Hash>(values: &[K], order: &[K]) -> Vec<K> {
-    let rank: HashMap<&K, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(index, value)| (value, index))
-        .collect();
+    let mut rank: HashMap<&K, usize> = HashMap::with_capacity(order.len());
+    for (index, value) in order.iter().enumerate() {
+        rank.entry(value).or_insert(index);
+    }
     let mut sorted: Vec<(usize, usize, K)> = values
         .iter()
         .enumerate()

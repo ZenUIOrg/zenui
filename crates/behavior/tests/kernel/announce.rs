@@ -1,4 +1,4 @@
-//! A10-7 共享实时区域播报器（`Announcer`）测试。
+//! 共享实时区域播报器（`Announcer`）测试。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -196,4 +196,31 @@ fn replaceable_delivery_override_and_owner_cleanup_work_deterministically() {
     assert_eq!(announcer.next_timeout(), None);
     assert!(announcer.poll().is_empty());
     assert!(!announcer.announce_polite("After unmount"));
+}
+
+#[test]
+fn installing_override_cancels_previously_scheduled_region_writes() {
+    let clock = FakeClock::new();
+    let sink = RecordingAnnouncementSink::new();
+    let announcer = Announcer::new(clock.clone());
+    announcer.set_sink(sink.clone());
+
+    assert!(announcer.announce_polite("Stale polite"));
+    assert!(announcer.announce_assertive("Stale assertive"));
+    assert_eq!(announcer.next_timeout(), Some(DEFAULT_ANNOUNCE_DELAY));
+    let _ = sink.take_events();
+
+    let intercepted = Rc::new(RefCell::new(Vec::<String>::new()));
+    announcer.set_override({
+        let intercepted = Rc::clone(&intercepted);
+        move |text, _| intercepted.borrow_mut().push(text.to_owned())
+    });
+    assert_eq!(announcer.next_timeout(), None);
+
+    // 推进时钟后旧的待写入不得再写入区域或穿透到 sink。
+    clock.advance(DEFAULT_ANNOUNCE_DELAY * 2);
+    assert!(announcer.poll().is_empty());
+    assert!(sink.take_events().is_empty());
+    assert_eq!(announcer.text(AnnouncePriority::Polite), "");
+    assert_eq!(announcer.text(AnnouncePriority::Assertive), "");
 }

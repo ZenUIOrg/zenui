@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
 use zenui_behavior::kernel::{
-    ChangeDetails, ChangeOptions, ChangeReason, Controller, ControllerDiagnostic,
+    ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Controller, ControllerDiagnostic,
     ControllerSubscription,
 };
 use zenui_behavior::roving::RovingDirection;
@@ -299,12 +299,22 @@ impl AutocompleteHandle {
 
     /// 指针按下落在输入框与弹层之外。
     pub fn outside_press(&self) {
-        crate::combobox::controller::handle_outside_press(&self.slot);
+        crate::combobox::controller::handle_outside_press(&self.slot, None);
+    }
+
+    /// 指针按下落在输入框与弹层之外并携带输入来源。
+    pub fn outside_press_with_source(&self, source: ChangeSource) {
+        crate::combobox::controller::handle_outside_press(&self.slot, Some(source));
     }
 
     /// 焦点移动到输入框与弹层之外。
     pub fn focus_left(&self) {
-        crate::combobox::controller::handle_focus_left(&self.slot);
+        crate::combobox::controller::handle_focus_left(&self.slot, None);
+    }
+
+    /// 焦点移动到输入框与弹层之外并携带焦点移动来源。
+    pub fn focus_left_with_source(&self, source: ChangeSource) {
+        crate::combobox::controller::handle_focus_left(&self.slot, Some(source));
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。

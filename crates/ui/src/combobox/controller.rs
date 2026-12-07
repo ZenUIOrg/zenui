@@ -83,6 +83,7 @@ impl ComboboxView {
 
 /// 组合框实例的组合根。
 pub(crate) struct ComboboxInner {
+    controller: HandleSlot,
     pub(crate) input: ElementRef,
     pub(crate) panel: ElementRef,
     pub(crate) options: Vec<OptionSlot>,
@@ -138,16 +139,16 @@ pub(crate) fn with_inner<R>(slot: &HandleSlot, run: impl FnOnce(&ComboboxInner) 
 }
 
 /// 外点关闭；自动完成句柄与组合框句柄共用同一条弹层路径。
-pub(crate) fn handle_outside_press(slot: &HandleSlot) {
+pub(crate) fn handle_outside_press(slot: &HandleSlot, source: Option<ChangeSource>) {
     slot.write("outside_press", |inner| {
-        let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
+        let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, source);
     });
 }
 
 /// 焦点离开关闭。
-pub(crate) fn handle_focus_left(slot: &HandleSlot) {
+pub(crate) fn handle_focus_left(slot: &HandleSlot, source: Option<ChangeSource>) {
     slot.write("focus_left", |inner| {
-        let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
+        let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, source);
     });
 }
 
@@ -467,6 +468,7 @@ pub(crate) fn mount(
     let initial_open = options.open.initial();
     let open = signal(initial_open);
     let inner = Rc::new(ComboboxInner {
+        controller: handle.clone(),
         input,
         panel,
         options: slots,
@@ -590,10 +592,18 @@ impl ComboboxInner {
             selected: selection_flags(&model, &self.options),
         };
         drop(model);
-        let mut snapshot = self.snapshot.borrow_mut();
-        if *snapshot != next {
-            *snapshot = next.clone();
-            self.view.set(next);
+        let changed = {
+            let mut snapshot = self.snapshot.borrow_mut();
+            if *snapshot != next {
+                *snapshot = next.clone();
+                self.view.set(next);
+                true
+            } else {
+                false
+            }
+        };
+        if changed && !self.initializing.get() {
+            self.controller.notify();
         }
     }
 
@@ -749,8 +759,10 @@ impl ComboboxInner {
         }
         let (commands, changes) = update.into_parts();
         let open = self.stack.borrow().is_open(self.id);
+        let mut state_changed = false;
         if self.open_snapshot.replace(open) != open {
             self.open.set(open);
+            state_changed = true;
         }
         for command in commands {
             if let Command::Focus(Zone::Input) = command {
@@ -761,6 +773,7 @@ impl ComboboxInner {
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
+                    state_changed = true;
                     if !self.initializing.get() {
                         // 初始查询在挂载期已由文本与选择派生；Setup 阶段不写
                         // 信号。
@@ -770,6 +783,7 @@ impl ComboboxInner {
                     self.reveal_active();
                 }
                 PopupChange::Closed { reason, .. } => {
+                    state_changed = true;
                     if collect_closes {
                         closes.push(reason);
                     }
@@ -780,6 +794,9 @@ impl ComboboxInner {
                 }
                 _ => {}
             }
+        }
+        if state_changed && !self.initializing.get() {
+            self.controller.notify();
         }
         closes
     }
@@ -1403,12 +1420,22 @@ impl ComboboxHandle {
 
     /// 指针按下落在输入框与弹层之外。
     pub fn outside_press(&self) {
-        handle_outside_press(&self.slot);
+        handle_outside_press(&self.slot, None);
+    }
+
+    /// 指针按下落在输入框与弹层之外并携带输入来源。
+    pub fn outside_press_with_source(&self, source: ChangeSource) {
+        handle_outside_press(&self.slot, Some(source));
     }
 
     /// 焦点移动到输入框与弹层之外。
     pub fn focus_left(&self) {
-        handle_focus_left(&self.slot);
+        handle_focus_left(&self.slot, None);
+    }
+
+    /// 焦点移动到输入框与弹层之外并携带焦点移动来源。
+    pub fn focus_left_with_source(&self, source: ChangeSource) {
+        handle_focus_left(&self.slot, Some(source));
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。

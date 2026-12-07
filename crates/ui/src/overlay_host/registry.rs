@@ -285,6 +285,7 @@ impl fmt::Debug for OverlayHostGuard {
 #[derive(Clone)]
 pub(crate) struct ActiveConfirm {
     pub(crate) entry_id: OverlayEntryId,
+    pub(crate) slot_even: bool,
     pub(crate) request: ConfirmRequest,
     pub(crate) answer: ConfirmAnswer,
     pub(crate) confirmed_flag: Rc<Cell<bool>>,
@@ -316,8 +317,10 @@ struct RegistryState {
     toast_options: ToastOptions,
     toaster_entry: Option<OverlayEntryId>,
     active_confirm: Option<ActiveConfirm>,
+    next_confirm_slot_even: bool,
     confirm_queue: VecDeque<QueuedConfirm>,
-    host_binding: Option<HostBinding>,
+    next_host_token: u64,
+    host_bindings: Vec<(u64, HostBinding)>,
 }
 
 /// 应用内 overlay 宿主注册表。
@@ -367,8 +370,10 @@ impl OverlayRegistry {
                 toast_options,
                 toaster_entry: None,
                 active_confirm: None,
+                next_confirm_slot_even: false,
                 confirm_queue: VecDeque::new(),
-                host_binding: None,
+                next_host_token: 1,
+                host_bindings: Vec::new(),
             })),
         }
     }
@@ -378,7 +383,13 @@ impl OverlayRegistry {
         self.state.borrow().toast_options
     }
 
-    /// 登记一条由宿主渲染的 overlay，返回稳定标识。
+    /// 登记一条由注册表追踪的 overlay 条目，返回稳定标识。
+    ///
+    /// 内建 `confirm` 与 `toast` 应通过 [`confirm`](Self::confirm) 和
+    /// [`toast`](Self::toast) 发起；若以 [`OverlayEntryKind::Toaster`] 调用本方法
+    /// 且尚无已挂载的 toaster，则同时启用宿主内的 `ToastHost`。[`OverlayEntryKind::Custom`]
+    /// 条目作为宿主可观察的元数据条目，供调用方经 [`entries`](Self::entries) 与
+    /// [`subscribe`](Self::subscribe) 同步自定义浮层。
     ///
     /// 若当前没有已挂载宿主，会记录一条 [`OverlayDiagnosticKind::NoHostMounted`] 诊断。
     pub fn mount(&self, kind: OverlayEntryKind, label: impl Into<String>) -> OverlayEntryId {
@@ -390,6 +401,10 @@ impl OverlayRegistry {
                 kind,
                 label: label.into(),
             });
+            if kind == OverlayEntryKind::Toaster && state.toaster_entry.is_none() {
+                state.toaster_entry = Some(id);
+                Self::sync_host_signals(&state);
+            }
             if state.hosts == 0 {
                 Self::push_diagnostic(
                     &mut state,
@@ -399,29 +414,59 @@ impl OverlayRegistry {
             }
             (id, Self::snapshot_listeners(&state))
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         id
     }
 
     /// 移除一条已登记的 overlay；未知或已移除返回 `false`。
+    ///
+    /// 若移除的是活动中的 `confirm` 条目，会以 `(false, Imperative, Programmatic)`
+    /// 结算其 [`ConfirmAnswer`] 并推进队列中的下一题；若移除的是 `toaster` 条目，
+    /// 会同步卸载宿主内的 `ToastHost`。
     pub fn unmount(&self, id: OverlayEntryId) -> bool {
-        let (removed, listeners) = {
+        let (removed, settled_cb, listeners) = {
             let mut state = self.state.borrow_mut();
             let before = state.entries.len();
             state.entries.retain(|entry| entry.id != id);
+            let removed = state.entries.len() != before;
+            let mut settled_cb = None;
+            let mut needs_sync = false;
             if state.toaster_entry == Some(id) {
                 state.toaster_entry = None;
+                needs_sync = true;
             }
-            let removed = state.entries.len() != before;
+            if state
+                .active_confirm
+                .as_ref()
+                .is_some_and(|active| active.entry_id == id)
+                && let Some(active) = state.active_confirm.take()
+            {
+                let outcome = ConfirmOutcome {
+                    confirmed: false,
+                    reason: ChangeReason::Imperative,
+                    source: ChangeSource::Programmatic,
+                };
+                if active.answer.settle(outcome) {
+                    settled_cb = active.request.take_callback().map(|cb| (cb, outcome));
+                }
+                Self::promote_next_confirm(&mut state);
+                needs_sync = false;
+            }
+            if needs_sync {
+                Self::sync_host_signals(&state);
+            }
             let listeners = if removed {
                 Self::snapshot_listeners(&state)
             } else {
                 Vec::new()
             };
-            (removed, listeners)
+            (removed, settled_cb, listeners)
         };
+        if let Some((cb, outcome)) = settled_cb {
+            cb(outcome);
+        }
         if removed {
-            Self::invoke_listeners(listeners);
+            self.invoke_listeners(listeners);
         }
         removed
     }
@@ -463,7 +508,7 @@ impl OverlayRegistry {
             state.hosts += 1;
             Self::snapshot_listeners(&state)
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         let registry = self.clone();
         OverlayHostGuard {
             release: Some(Box::new(move || {
@@ -526,7 +571,7 @@ impl OverlayRegistry {
         if let Some((cb, outcome)) = no_host_cb {
             cb(outcome);
         }
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         answer
     }
 
@@ -555,12 +600,13 @@ impl OverlayRegistry {
                 state.toaster_entry = Some(id);
                 mounted_now = true;
             }
-            let queue = state.host_binding.as_ref().map(|b| {
-                if mounted_now {
-                    b.toaster_mounted.set(true);
-                }
-                b.toast_queue.clone()
-            });
+            if mounted_now {
+                Self::sync_host_signals(&state);
+            }
+            let queue = state
+                .host_bindings
+                .first()
+                .map(|(_, binding)| binding.toast_queue.clone());
             let listeners = if mounted_now {
                 Self::snapshot_listeners(&state)
             } else {
@@ -568,7 +614,7 @@ impl OverlayRegistry {
             };
             (queue, listeners)
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         queue?.push(request)
     }
 
@@ -580,41 +626,56 @@ impl OverlayRegistry {
         }
     }
 
-    /// 取回当前宿主绑定的内建 [`ToastQueue`]；尚未挂载宿主时返回 `None`。
+    /// 取回当前主宿主绑定的内建 [`ToastQueue`]；尚未挂载宿主时返回 `None`。
     pub fn toast_queue(&self) -> Option<ToastQueue> {
         self.state
             .borrow()
-            .host_binding
-            .as_ref()
-            .map(|binding| binding.toast_queue.clone())
+            .host_bindings
+            .first()
+            .map(|(_, binding)| binding.toast_queue.clone())
     }
 
     pub(crate) fn initial_slot_flags(&self) -> (bool, bool, bool) {
         let state = self.state.borrow();
+        // 若已有主宿主在渲染，后挂载的备用宿主初始化为全关，避免同时渲染两份对话框；
+        // 主宿主卸载后备用宿主立即接管并同步信号。
+        if !state.host_bindings.is_empty() {
+            return (false, false, false);
+        }
         let toaster = state.toaster_entry.is_some();
         let (a, b) = match &state.active_confirm {
-            Some(active) if active.entry_id.value().is_multiple_of(2) => (true, false),
+            Some(active) if active.slot_even => (true, false),
             Some(_) => (false, true),
             None => (false, false),
         };
         (toaster, a, b)
     }
 
-    pub(crate) fn bind_host(&self, binding: HostBinding) {
+    pub(crate) fn bind_host(&self, binding: HostBinding) -> u64 {
         let mut state = self.state.borrow_mut();
-        state.host_binding = Some(binding);
+        let token = state.next_host_token;
+        state.next_host_token = token.wrapping_add(1).max(1);
+        state.host_bindings.push((token, binding));
+        token
     }
 
-    pub(crate) fn unbind_host(&self) {
+    pub(crate) fn unbind_host(&self, token: u64) {
         let mut state = self.state.borrow_mut();
-        state.host_binding = None;
+        let was_primary = state
+            .host_bindings
+            .first()
+            .is_some_and(|(id, _)| *id == token);
+        state.host_bindings.retain(|(id, _)| *id != token);
+        // 若卸载的是主宿主且仍有存活备用宿主，立即将当前活动条目同步给新主宿主。
+        if was_primary && !state.host_bindings.is_empty() {
+            Self::sync_host_signals(&state);
+        }
     }
 
     pub(crate) fn active_confirm_for_slot(&self, even_slot: bool) -> Option<ActiveConfirm> {
         let state = self.state.borrow();
         let active = state.active_confirm.as_ref()?;
-        let is_even = active.entry_id.value().is_multiple_of(2);
-        (is_even == even_slot).then(|| active.clone())
+        (active.slot_even == even_slot).then(|| active.clone())
     }
 
     pub(crate) fn settle_active_confirm(
@@ -654,7 +715,7 @@ impl OverlayRegistry {
         if let Some(cb) = callback {
             cb(outcome);
         }
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
     }
 
     fn detach_host_one(&self) {
@@ -702,12 +763,16 @@ impl OverlayRegistry {
         for (cb, outcome) in settled_callbacks {
             cb(outcome);
         }
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
     }
 
     fn promote_next_confirm(state: &mut RegistryState) {
         if let Some(next) = state.confirm_queue.pop_front() {
             let entry_id = Self::alloc_id(state);
+            // 独立的双槽交替位，与 toast/custom 条目的全局 ID 彻底解耦，确保连续两题
+            // 始终落到相反槽位，绝不因中间分配了其他条目 ID 而同槽撞车。
+            let slot_even = state.next_confirm_slot_even;
+            state.next_confirm_slot_even = !state.next_confirm_slot_even;
             state.entries.push(OverlayEntry {
                 id: entry_id,
                 kind: OverlayEntryKind::Confirm,
@@ -715,6 +780,7 @@ impl OverlayRegistry {
             });
             state.active_confirm = Some(ActiveConfirm {
                 entry_id,
+                slot_even,
                 request: next.request,
                 answer: next.answer,
                 confirmed_flag: Rc::new(Cell::new(false)),
@@ -724,7 +790,7 @@ impl OverlayRegistry {
     }
 
     fn sync_host_signals(state: &RegistryState) {
-        let Some(binding) = &state.host_binding else {
+        let Some((_, binding)) = state.host_bindings.first() else {
             return;
         };
         let toaster_on = state.toaster_entry.is_some();
@@ -732,7 +798,7 @@ impl OverlayRegistry {
             binding.toaster_mounted.set(toaster_on);
         }
         let (a_on, b_on) = match &state.active_confirm {
-            Some(active) if active.entry_id.value().is_multiple_of(2) => (true, false),
+            Some(active) if active.slot_even => (true, false),
             Some(_) => (false, true),
             None => (false, false),
         };
@@ -763,17 +829,25 @@ impl OverlayRegistry {
             .push_back(OverlayDiagnostic { kind, entry_kind });
     }
 
-    fn snapshot_listeners(state: &RegistryState) -> Vec<ListenerFn> {
+    fn snapshot_listeners(state: &RegistryState) -> Vec<(u64, ListenerFn)> {
         state
             .listeners
             .iter()
-            .map(|(_, listener)| Rc::clone(listener))
+            .map(|(id, listener)| (*id, Rc::clone(listener)))
             .collect()
     }
 
-    fn invoke_listeners(listeners: Vec<ListenerFn>) {
-        for listener in listeners {
-            listener();
+    fn invoke_listeners(&self, listeners: Vec<(u64, ListenerFn)>) {
+        for (id, listener) in listeners {
+            let alive = self
+                .state
+                .borrow()
+                .listeners
+                .iter()
+                .any(|(entry_id, _)| *entry_id == id);
+            if alive {
+                listener();
+            }
         }
     }
 }

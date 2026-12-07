@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use zenui_view::{Key, Modifiers};
+use zenui_view::{Code, Key, Modifiers};
 
 /// 解析 `mod`（与 `$mod`）以及格式化提示所依据的平台约定。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -64,12 +64,18 @@ impl ShortcutChord {
         if trimmed.is_empty() {
             return Err(ShortcutParseError::new(text, "the shortcut is empty"));
         }
-        // 支持把 `+` 本身作为主键，例如 `mod++` 或 `+`。
+        // 支持把 `+` 本身作为主键，例如 `mod++` 或 `+`；拒绝前导 `+`（如 `+k`、`++`）。
         let (mods_str, key_str) = if trimmed == "+" {
             ("", "+")
         } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            if prefix.trim().is_empty() {
+                return Err(ShortcutParseError::new(text, "empty modifier token"));
+            }
             (prefix, "+")
         } else if let Some((mods, key)) = trimmed.rsplit_once('+') {
+            if mods.trim().is_empty() {
+                return Err(ShortcutParseError::new(text, "empty modifier token"));
+            }
             (mods, key)
         } else {
             ("", trimmed)
@@ -160,13 +166,44 @@ impl ShortcutChord {
         m.control() || m.alt() || m.meta()
     }
 
-    /// 这次按键与修饰键是否精确匹配本组合。
+    /// 这次按键与修饰键是否匹配本组合（不含物理键回落；非字母数字且未声明
+    /// `shift` 的符号组合允许宿主按布局附带 `Shift`，例如美式键盘上的 `?`）。
     pub fn matches(self, key: Key, modifiers: Modifiers, platform: ShortcutPlatform) -> bool {
+        self.matches_with_code(key, None, modifiers, platform)
+    }
+
+    /// 按逻辑键、可选物理键与修饰键匹配本组合。
+    ///
+    /// - 对 `a..=z` / `0..=9`：逻辑键直接命中即匹配；若逻辑键是另一个拉丁字母或数字
+    ///   （表示不同键盘布局的另一个键位），则拒绝；否则（如 Apple `Option+N` 产生死键
+    ///   字符或非拉丁布局）回落到物理键 [`Code`] 匹配。
+    /// - 对未显式要求 `Shift` 的单字符符号组合（如 `?`、`+`）：允许布局输入该符号时
+    ///   附带的 `Shift`，同时仍严格匹配 Control/Alt/Meta。
+    pub fn matches_with_code(
+        self,
+        key: Key,
+        code: Option<Code>,
+        modifiers: Modifiers,
+        platform: ShortcutPlatform,
+    ) -> bool {
         let expected_mods = self.resolved_modifiers(platform);
-        if expected_mods != modifiers {
+        if modifiers.meta() != expected_mods.meta()
+            || modifiers.control() != expected_mods.control()
+            || modifiers.alt() != expected_mods.alt()
+        {
             return false;
         }
-        normalize_key(key) == self.key
+        let is_unshifted_symbol = !self.shift
+            && matches!(
+                self.key,
+                Key::Character(ch)
+                    if !ch.is_ascii_digit()
+                        && ch.to_lowercase().eq(ch.to_uppercase())
+            );
+        if !is_unshifted_symbol && modifiers.shift() != expected_mods.shift() {
+            return false;
+        }
+        matches_key(key, code, self.key)
     }
 
     /// 面向帮助面板的平台提示文本（如 `Ctrl+K`、`⌘K`）。
@@ -232,9 +269,9 @@ impl ShortcutChord {
         parts.join("+")
     }
 
-    /// 平台无关的规范键（用于重复绑定诊断）。
-    pub(crate) fn canonical(self) -> String {
-        self.aria_keyshortcuts(ShortcutPlatform::Standard)
+    /// 按指定平台解析后的规范键（用于同平台重复绑定诊断）。
+    pub(crate) fn canonical_for(self, platform: ShortcutPlatform) -> String {
+        self.aria_keyshortcuts(platform)
     }
 }
 
@@ -283,10 +320,21 @@ impl ShortcutSpec {
         modifiers: Modifiers,
         platform: ShortcutPlatform,
     ) -> Option<ShortcutChord> {
+        self.matched_with_code(key, None, modifiers, platform)
+    }
+
+    /// 返回第一条匹配给定逻辑键、可选物理键与修饰键的组合。
+    pub fn matched_with_code(
+        &self,
+        key: Key,
+        code: Option<Code>,
+        modifiers: Modifiers,
+        platform: ShortcutPlatform,
+    ) -> Option<ShortcutChord> {
         self.chords
             .iter()
             .copied()
-            .find(|chord| chord.matches(key, modifiers, platform))
+            .find(|chord| chord.matches_with_code(key, code, modifiers, platform))
     }
 
     /// 面向帮助面板的提示文本（按首条组合展示，与 UI SDK 一致）。
@@ -312,6 +360,31 @@ fn normalize_key(key: Key) -> Key {
         Key::Character(ch) => Key::Character(ch.to_ascii_lowercase()),
         other => other,
     }
+}
+
+fn matches_key(key: Key, code: Option<Code>, target: Key) -> bool {
+    let typed = normalize_key(key);
+    if let Key::Character(ch) = target
+        && (ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    {
+        if typed == target {
+            return true;
+        }
+        if matches!(
+            typed,
+            Key::Character(typed_ch) if typed_ch.is_ascii_lowercase() || typed_ch.is_ascii_digit()
+        ) {
+            return false;
+        }
+        return match code {
+            Some(Code::Key(physical)) if ch.is_ascii_lowercase() => {
+                physical.to_ascii_lowercase() == ch
+            }
+            Some(Code::Digit(digit)) if ch.is_ascii_digit() => digit == (ch as u8 - b'0'),
+            _ => false,
+        };
+    }
+    typed == target
 }
 
 fn parse_key(text: &str) -> Option<Key> {

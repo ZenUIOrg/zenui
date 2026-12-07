@@ -676,3 +676,58 @@ fn a_scope_without_focusable_content_clears_the_background_focus() {
         "focus does not stay on the inert background when the scope has no stop"
     );
 }
+
+#[test]
+fn same_turn_modal_handoff_preserves_original_trigger_even_when_focus_enters_new_modal() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let step = signal(0u8);
+        let modal_b_btn = element_ref();
+        let show_a = memo(move || step.get() == 1);
+        let show_b = memo(move || step.get() == 2);
+        view! {
+            <view>
+                <button aria:label="trigger" on:click={move || step.set(1)}>"Trigger"</button>
+                <overlay open={show_a}>
+                    <view role="dialog" modal={true} aria:label="modal-a">
+                        <button
+                            aria:label="handoff"
+                            on:click={move || {
+                                // 同轮从 modal-a 切换到 modal-b，并在结算前显式聚焦到 modal-b 内部按钮。
+                                step.set(2);
+                                let _ = modal_b_btn.focus();
+                            }}
+                        >"Handoff"</button>
+                    </view>
+                </overlay>
+                <overlay open={show_b}>
+                    <view role="dialog" modal={true} aria:label="modal-b">
+                        <button
+                            ref={modal_b_btn}
+                            aria:label="close-b"
+                            on:click={move || step.set(0)}
+                        >"Close B"</button>
+                    </view>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount modal handoff");
+
+    let trigger = label_id(&app, "trigger");
+    app.focus_node(trigger).expect("focus trigger");
+    enter(&mut app, trigger);
+    assert_eq!(focused_label(&app).as_deref(), Some("handoff"));
+
+    let handoff = label_id(&app, "handoff");
+    enter(&mut app, handoff);
+    assert_eq!(focused_label(&app).as_deref(), Some("close-b"));
+
+    let close_b = label_id(&app, "close-b");
+    enter(&mut app, close_b);
+    assert_eq!(
+        focused_label(&app).as_deref(),
+        Some("trigger"),
+        "modal-b must inherit trigger from modal-a even when focus was already inside modal-b"
+    );
+}

@@ -1,4 +1,4 @@
-//! A10-3 跨层 dismissal 所有权、拒绝语义、阻塞层、持久层与 `bind_layer` 测试。
+//! 跨层 dismissal 所有权、拒绝语义、阻塞层、持久层与 `bind_layer` 测试。
 
 use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
@@ -353,4 +353,52 @@ fn bind_layer_joins_shared_stack_for_escape_outside_press_and_window_blur() {
 
     // 清理未绑定残余。
     let _ = request_close(&mut stack, closed_parent);
+}
+
+#[test]
+fn request_dismiss_honors_per_reason_policies_and_silent_escape_does_not_claim_escape() {
+    let mut stack = stack();
+    let silent_esc = register(
+        &mut stack,
+        panel("silent-esc")
+            .with_escape_policy(DismissPolicy::Refuse(DismissRefusal::Silent))
+            .with_focus_loss_dismiss(false)
+            .with_window_blur_dismiss(false),
+    );
+    request_open(&mut stack, silent_esc);
+
+    // `RequestDismiss` 携带关闭原因时必须走完整策略判定，不绕过单原因静默拒绝或 focus_loss_dismiss(false)。
+    assert!(
+        stack
+            .apply(PopupEvent::RequestDismiss {
+                id: silent_esc,
+                reason: ChangeReason::EscapeKey,
+            })
+            .is_empty()
+    );
+    assert!(
+        stack
+            .apply(PopupEvent::RequestDismiss {
+                id: silent_esc,
+                reason: ChangeReason::FocusOut,
+            })
+            .is_empty()
+    );
+    assert!(
+        stack
+            .apply(PopupEvent::RequestDismiss {
+                id: silent_esc,
+                reason: ChangeReason::WindowBlur,
+            })
+            .is_empty()
+    );
+    assert_phase(&stack, silent_esc, PopupPhase::Open);
+
+    // 顶层对 Escape 为 Silent 拒绝时，不应抢占低层的 Escape 快捷键。
+    assert!(!stack.topmost_takes_escape_above(LayerOrder::Page));
+
+    // 对 Escape 为 Attempt 拒绝（如 `dismissible = false`）时，仍消费 Escape 以报告尝试。
+    let attempt_esc = register(&mut stack, panel("attempt-esc").with_dismissible(false));
+    request_open(&mut stack, attempt_esc);
+    assert!(stack.topmost_takes_escape_above(LayerOrder::Page));
 }

@@ -596,11 +596,14 @@ pub(super) fn place(
             padding,
         );
         if current_overflow > 0.0 {
-            let fits_inside = if side.is_vertical() {
-                content_height > 0.0 && anchor.height >= content_height
-            } else {
-                content_width > 0.0 && anchor.width >= content_width
-            };
+            // 仅在 `CollisionPolicy::Flip` 下允许落入锚点内部兜底；`Clamp` 保留
+            // 请求边并在该侧剩余空间内压缩/夹取。
+            let fits_inside = spec.collision == CollisionPolicy::Flip
+                && if side.is_vertical() {
+                    content_height > 0.0 && anchor.height >= content_height
+                } else {
+                    content_width > 0.0 && anchor.width >= content_width
+                };
             if fits_inside {
                 inside = true;
             } else {

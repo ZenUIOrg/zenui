@@ -189,7 +189,7 @@ impl TabsAdapter {
         self.project();
     }
 
-    fn focus(&mut self, index: usize) {
+    fn focus(&mut self, index: usize, source: Option<ChangeSource>) {
         self.focused = Some(index);
         if self.suppressed_focus.take() == Some(index) {
             return;
@@ -197,18 +197,18 @@ impl TabsAdapter {
         self.sync_controlled();
         let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::Focus(index));
-        self.apply(commands, previous, None);
+        self.apply(commands, previous, source);
         self.project();
     }
 
-    fn focus_lost(&mut self) {
+    fn focus_lost(&mut self, source: Option<ChangeSource>) {
         // blur 与组件自己发起的 focus 是同一次焦点移动的两个事件：这里
         // 不能清掉 `suppressed_focus`，否则紧随其后的焦点事件会把同一次
         // 手势变成第二次选择提案。
         self.focused = None;
         let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::FocusLost);
-        self.apply(commands, previous, None);
+        self.apply(commands, previous, source);
         self.project();
     }
 
@@ -278,18 +278,20 @@ fn focus_handler(
     index: usize,
 ) -> impl FnMut(&mut FocusEvent) + 'static {
     let slot = Rc::clone(slot);
-    move |_event| {
+    move |event: &mut FocusEvent| {
+        let source = Some(ChangeSource::of_focus_origin(event.origin()));
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.focus(index);
+            adapter.focus(index, source);
         }
     }
 }
 
 fn blur_handler(slot: &Rc<RefCell<TabsAdapter>>) -> impl FnMut(&mut BlurEvent) + 'static {
     let slot = Rc::clone(slot);
-    move |_event| {
+    move |event: &mut BlurEvent| {
+        let source = Some(ChangeSource::of_focus_origin(event.origin()));
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.focus_lost();
+            adapter.focus_lost(source);
         }
     }
 }

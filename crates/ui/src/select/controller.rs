@@ -38,6 +38,7 @@ pub(crate) enum SelectZone {
 /// select 实例的组合根。
 pub(crate) struct SelectInner {
     pub(crate) list: Rc<ListboxInner>,
+    controller: Controller<SelectInner>,
     trigger: ElementRef,
     pub(crate) panel: ElementRef,
     stack: RefCell<PopupStack<SelectZone>>,
@@ -142,10 +143,24 @@ impl SelectHandle {
         });
     }
 
+    /// 指针按下落在 trigger 与弹层之外并携带输入来源。
+    pub fn outside_press_with_source(&self, source: ChangeSource) {
+        self.controller.write("outside_press", |inner| {
+            inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, Some(source));
+        });
+    }
+
     /// 焦点移动到 trigger 与弹层之外。
     pub fn focus_left(&self) {
         self.controller.write("focus_left", |inner| {
             inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
+        });
+    }
+
+    /// 焦点移动到 trigger 与弹层之外并携带焦点移动来源。
+    pub fn focus_left_with_source(&self, source: ChangeSource) {
+        self.controller.write("focus_left", |inner| {
+            inner.dispatch_change(PopupEvent::FocusChanged { to: None }, Some(source));
         });
     }
 
@@ -237,6 +252,7 @@ pub(crate) fn mount(
     let close_on_select = options.close_on_select.unwrap_or(!options.multiple);
     let inner = Rc::new(SelectInner {
         list,
+        controller: handle.controller.clone(),
         trigger,
         panel,
         stack: RefCell::new(stack),
@@ -308,10 +324,12 @@ impl SelectInner {
             }) as Rc<dyn Fn(Option<ChangeSource>)>
         };
         let activate = Rc::new(move |source: Option<ChangeSource>| {
-            if let Some(inner) = weak.upgrade()
-                && inner.close_on_select
-            {
-                inner.request_open(false, ChangeReason::ItemPress, source);
+            if let Some(inner) = weak.upgrade() {
+                if inner.close_on_select {
+                    inner.request_open(false, ChangeReason::ItemPress, source);
+                } else {
+                    inner.controller.notify();
+                }
             }
         }) as Rc<dyn Fn(Option<ChangeSource>)>;
         inner.list.set_hooks(Hooks {
@@ -457,8 +475,10 @@ impl SelectInner {
         }
         let (commands, changes) = update.into_parts();
         let open = self.stack.borrow().is_open(self.id);
+        let mut state_changed = false;
         if self.open_snapshot.replace(open) != open {
             self.open.set(open);
+            state_changed = true;
         }
         for command in commands {
             if let Command::Focus(SelectZone::Trigger) = command {
@@ -468,16 +488,22 @@ impl SelectInner {
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
+                    state_changed = true;
                     self.list.focus_active();
                 }
-                PopupChange::Closed { reason, .. }
-                    if notify_lifecycle && lifecycle_close(reason) =>
-                {
-                    let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
-                    self.notify_change(false, details);
+                PopupChange::Closed { reason, .. } => {
+                    state_changed = true;
+                    if notify_lifecycle && lifecycle_close(reason) {
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, None, None));
+                        self.notify_change(false, details);
+                    }
                 }
                 _ => {}
             }
+        }
+        if state_changed {
+            self.controller.notify();
         }
     }
 
@@ -537,6 +563,7 @@ impl SelectInner {
 
     pub(crate) fn clear_selection(&self, source: Option<ChangeSource>) {
         self.list.clear(source);
+        self.controller.notify();
     }
 
     pub(crate) fn trigger_click(&self, event: &mut ClickEvent) {

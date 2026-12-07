@@ -1,4 +1,4 @@
-//! A10-6 live props（不推进快照 revision 的写入通道）测试。
+//! live props（不推进快照 revision 的写入通道）测试。
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -183,4 +183,55 @@ fn live_target_isolates_channels_and_restores_base_attrs_on_release() {
     b1.unbind();
     assert_eq!(target.attr("data-highlighted"), None);
     assert_eq!(target.attr("data-state").as_deref(), Some("idle"));
+}
+
+#[test]
+fn unbinding_self_or_sibling_during_fanout_never_panics_and_skips_unbound_sibling() {
+    let prop = LiveProp::new(0_i32);
+    let self_binding: Rc<RefCell<Option<zenui_behavior::kernel::LiveBinding>>> =
+        Rc::new(RefCell::new(None));
+    let sibling_binding: Rc<RefCell<Option<zenui_behavior::kernel::LiveBinding>>> =
+        Rc::new(RefCell::new(None));
+    let sibling_seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+
+    // 绑定 A 在写入值 == 1 时同时解绑自身与兄弟绑定 B。
+    let a = prop.bind({
+        let self_binding = Rc::clone(&self_binding);
+        let sibling_binding = Rc::clone(&sibling_binding);
+        move |val| {
+            if *val == 1 {
+                if let Some(b) = sibling_binding.borrow_mut().take() {
+                    b.unbind();
+                }
+                if let Some(a) = self_binding.borrow_mut().take() {
+                    a.unbind();
+                }
+            }
+        }
+    });
+    *self_binding.borrow_mut() = Some(a);
+
+    let b = prop.bind({
+        let sibling_seen = Rc::clone(&sibling_seen);
+        move |val| sibling_seen.borrow_mut().push(*val)
+    });
+    *sibling_binding.borrow_mut() = Some(b);
+    assert_eq!(*sibling_seen.borrow(), vec![0]);
+
+    // 写入 1：A 回调内解绑 B 与自身不触发 RefCell 借用冲突，且 B 本轮不得再收到 1。
+    assert!(prop.set(1));
+    assert_eq!(*sibling_seen.borrow(), vec![0]);
+    assert_eq!(prop.binding_count(), 0);
+
+    // 已释放通道附着到 LiveTarget 返回非活动绑定且不覆写/泄漏目标属性。
+    let dead = LiveProp::new(BTreeMap::from([(
+        "data-x".to_owned(),
+        Some("1".to_owned()),
+    )]));
+    dead.dispose();
+    let target = LiveTarget::new();
+    target.set_base_attr("data-x", Some("base".to_owned()));
+    let binding = target.attach(&dead);
+    assert!(!binding.is_active());
+    assert_eq!(target.attr("data-x").as_deref(), Some("base"));
 }

@@ -236,7 +236,7 @@ impl<T: 'static> Controller<T> {
             let listeners = Self::snapshot_listeners(&state);
             (token, listeners)
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         token
     }
 
@@ -256,7 +256,7 @@ impl<T: 'static> Controller<T> {
             state.current = None;
             Self::snapshot_listeners(&state)
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
         true
     }
 
@@ -365,7 +365,7 @@ impl<T: 'static> Controller<T> {
             let state = self.state.borrow();
             Self::snapshot_listeners(&state)
         };
-        Self::invoke_listeners(listeners);
+        self.invoke_listeners(listeners);
     }
 
     /// 查看当前缓存的全部诊断记录（不清空）。
@@ -380,7 +380,8 @@ impl<T: 'static> Controller<T> {
 
     /// 安装或移除诊断接收回调（用于测试或开发期诊断汇聚）。
     pub fn set_diagnostic_sink(&self, sink: Option<Rc<dyn Fn(ControllerDiagnostic)>>) {
-        self.state.borrow_mut().diagnostic_sink = sink;
+        // 先把旧回调移出可变借用再释放，防止其 `Drop` 重入同一 `RefCell`。
+        let _old = std::mem::replace(&mut self.state.borrow_mut().diagnostic_sink, sink);
     }
 
     fn is_attached_inner(&self, state: &ControllerState<T>) -> bool {
@@ -390,17 +391,25 @@ impl<T: 'static> Controller<T> {
             .is_some_and(|attached| attached.target.strong_count() > 0)
     }
 
-    fn snapshot_listeners(state: &ControllerState<T>) -> Vec<ListenerFn> {
+    fn snapshot_listeners(state: &ControllerState<T>) -> Vec<(u64, ListenerFn)> {
         state
             .listeners
             .iter()
-            .map(|(_, listener)| Rc::clone(listener))
+            .map(|(id, listener)| (*id, Rc::clone(listener)))
             .collect()
     }
 
-    fn invoke_listeners(listeners: Vec<ListenerFn>) {
-        for listener in listeners {
-            listener();
+    fn invoke_listeners(&self, listeners: Vec<(u64, ListenerFn)>) {
+        for (id, listener) in listeners {
+            let alive = self
+                .state
+                .borrow()
+                .listeners
+                .iter()
+                .any(|(entry_id, _)| *entry_id == id);
+            if alive {
+                listener();
+            }
         }
     }
 

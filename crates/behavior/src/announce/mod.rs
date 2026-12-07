@@ -236,23 +236,30 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
 
     /// 安装或替换底层实时区域事件接收器。
     pub fn set_sink(&self, sink: impl AnnouncementSink + 'static) {
-        self.inner.borrow_mut().sink = Some(Rc::new(sink));
+        // 先把旧接收器移出借用再释放，防止其 `Drop` 重入同一 `RefCell`。
+        let _old = self.inner.borrow_mut().sink.replace(Rc::new(sink));
     }
 
     /// 移除自定义区域事件接收器。
     pub fn clear_sink(&self) {
-        self.inner.borrow_mut().sink = None;
+        let _old = self.inner.borrow_mut().sink.take();
     }
 
     /// 安装直接投递覆盖（对应 UI SDK `setAnnouncer(fn)`）；安装后播报直接交给
-    /// 该闭包，不再建立或修改区域定时器。
+    /// 该闭包，同时取消两个区域上尚未写入的旧定时。
     pub fn set_override(&self, handler: impl Fn(&str, AnnouncePriority) + 'static) {
-        self.inner.borrow_mut().override_fn = Some(Rc::new(handler));
+        let _old = {
+            let mut inner = self.inner.borrow_mut();
+            for slot in &mut inner.slots {
+                slot.pending = None;
+            }
+            inner.override_fn.replace(Rc::new(handler))
+        };
     }
 
     /// 取消直接投递覆盖，恢复由实时区域与延迟定时驱动的默认路径。
     pub fn clear_override(&self) {
-        self.inner.borrow_mut().override_fn = None;
+        let _old = self.inner.borrow_mut().override_fn.take();
     }
 
     /// 提前建立 `Polite` 与 `Assertive` 两个实时区域（幂等）。

@@ -1,4 +1,4 @@
-//! A10-12 roving `collection` 纯函数与跨原语 `RovingScope` 测试。
+//! roving `collection` 纯函数与跨原语 `RovingScope` 测试。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -178,4 +178,51 @@ fn roving_scope_coordinates_cross_primitive_members_and_notifies_selectively() {
     g_bold.unregister();
     assert_eq!(scope.member_count(), 2);
     assert_eq!(scope.stop().as_deref(), Some("underline"));
+}
+
+#[test]
+fn roving_scope_and_collection_edge_cases_cover_grid_wrap_in_order_claim_and_stale_guard() {
+    // 1. 不齐尾行 2D 网格（3 列 5 项）：第 3 列仅下标 2，按 ArrowDown / ArrowUp 在同列回环到 2，
+    //    第 1 列（0, 3）按 ArrowUp 从 0 回环到 3、按 ArrowDown 从 3 回环到 0。
+    assert_eq!(move_grid(2, Key::ArrowDown, 3, 5, false, true), Some(2));
+    assert_eq!(move_grid(2, Key::ArrowUp, 3, 5, false, true), Some(2));
+    assert_eq!(move_grid(0, Key::ArrowUp, 3, 5, false, true), Some(3));
+    assert_eq!(move_grid(3, Key::ArrowDown, 3, 5, false, true), Some(0));
+
+    // 2. `in_order` 遇到重复参考键时保留首次出现的位次。
+    assert_eq!(in_order(&["b", "a"], &["a", "b", "a"]), vec!["a", "b"]);
+
+    // 3. `claim` 对首个合格未注册成员锁存互斥资格，后续竞争者返回 false。
+    let scope = RovingScope::new(RovingAxis::Horizontal, RovingDirection::Ltr, true);
+    let a = RovingMember::new("a");
+    let b = RovingMember::new("b");
+    assert!(scope.claim(&a));
+    assert!(scope.claim(&a));
+    assert!(!scope.claim(&b));
+
+    // 4. 同键重新注册后，旧守卫释放不会误删新注册的成员。
+    let g_a_old = scope.register(a.clone());
+    let _g_a_new = scope.register(a);
+    g_a_old.unregister();
+    assert_eq!(scope.member_count(), 1);
+    assert_eq!(scope.stop().as_deref(), Some("a"));
+
+    // 5. `update_member` 修改成员元数据（即使 tab stop 键未变）也会通知关注者。
+    let _g_b = scope.register(b);
+    let b_hits = Rc::new(Cell::new(0usize));
+    let _sub_b = scope.follow("b", {
+        let hits = Rc::clone(&b_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    scope.update_member(RovingMember::new("b").disabled(true));
+    assert_eq!(b_hits.get(), 1);
+
+    // 6. 关注者在注册通知期间 panic 时，成员守卫不会泄露（已创建后才通知）。
+    let panic_scope = RovingScope::new(RovingAxis::Horizontal, RovingDirection::Ltr, true);
+    let _sub_panic = panic_scope.follow("x", || panic!("follower boom"));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = panic_scope.register(RovingMember::new("x"));
+    }));
+    assert!(caught.is_err());
+    assert_eq!(panic_scope.member_count(), 0);
 }

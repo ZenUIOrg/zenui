@@ -1,4 +1,4 @@
-//! A10-10 async action 契约测试：自有 `pending`、跨异步边界 `source` 保留、
+//! 异步 action 契约测试：自有 `pending`、跨异步边界 `source` 保留、
 //! 失败进入 error 状态、卸载取消迟到结果与超时礼貌播报。
 
 use std::cell::{Cell, RefCell};
@@ -204,12 +204,12 @@ fn run_task_integrates_with_runtime_task_scope_and_preserves_source_and_cancel()
         .expect("mount");
 
     runtime.click_label("Save").expect("click save");
-    let task = task_slot.borrow().expect("spawned task");
+    let task = task_slot.borrow_mut().take().expect("spawned task");
     assert!(runner.is_pending());
     tx.send(()).expect("release worker");
 
     for _ in 0..200 {
-        if runtime.task_status(task) == Some(TaskStatus::Completed) {
+        if runtime.task_status(task.task()) == Some(TaskStatus::Completed) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -247,13 +247,120 @@ fn pending_past_threshold_announces_politely_while_fast_or_canceled_stays_silent
     assert_eq!(runner.next_timeout(), Some(DEFAULT_PENDING_ANNOUNCE_DELAY));
     clock.advance(DEFAULT_PENDING_ANNOUNCE_DELAY);
     assert!(runner.poll());
-    // 只播报一次，不重复触发。
+    // 只播报一次，不重复触发；播报完成后自身不再返回非空超时（避免 0ms 忙等），
+    // 播报器自己的延迟由 `announcer.next_timeout()` 驱动。
     assert!(!runner.poll());
-    assert_eq!(runner.next_timeout(), Some(DEFAULT_ANNOUNCE_DELAY));
+    assert_eq!(runner.next_timeout(), None);
+    assert_eq!(announcer.next_timeout(), Some(DEFAULT_ANNOUNCE_DELAY));
     clock.advance(DEFAULT_ANNOUNCE_DELAY);
     assert_eq!(
         announcer.poll(),
         vec![(AnnouncePriority::Polite, "Saving".to_owned())]
     );
     assert!(runner.complete(slow, Ok(()), |_| {}));
+
+    // 3. 未挂载播报器时 `next_timeout()` 始终为 `None`，防止宿主白白唤醒。
+    let silent_runner: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+    let silent_token = silent_runner.start(ChangeSource::Mouse).expect("start");
+    assert_eq!(silent_runner.next_timeout(), None);
+    assert!(silent_runner.complete(silent_token, Ok(()), |_| {}));
+}
+
+#[test]
+fn foreign_runner_token_disposed_run_sync_and_external_task_cancel_are_safe() {
+    let clock = FakeClock::new();
+    let runner_a: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+    let runner_b: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+
+    let token_a = runner_a.start(ChangeSource::Mouse).expect("start a");
+    let token_b = runner_b.start(ChangeSource::Keyboard).expect("start b");
+    // 跨 runner 的同代令牌不能结算彼此的动作。
+    assert!(!runner_a.complete(token_b, Ok(()), |_| {
+        unreachable!("foreign token must be rejected");
+    }));
+    assert!(!runner_b.complete(token_a, Err("wrong runner"), |_| {}));
+    assert!(runner_a.is_pending());
+    assert!(runner_b.is_pending());
+    assert!(runner_a.complete(token_a, Ok(()), |_| {}));
+    assert!(runner_b.complete(token_b, Ok(()), |_| {}));
+
+    // 同步回调内 dispose 后，后续 `on_done` 不再触发。
+    let done_called = Rc::new(Cell::new(false));
+    let outcome = runner_a.run_sync(
+        ChangeSource::Mouse,
+        {
+            let runner = runner_a.clone();
+            move |_| {
+                runner.dispose();
+                Ok(true)
+            }
+        },
+        {
+            let done_called = Rc::clone(&done_called);
+            move |_| done_called.set(true)
+        },
+    );
+    assert_eq!(outcome, SyncActionOutcome::Rejected);
+    assert!(!done_called.get());
+
+    // 通过底层 `Runtime::cancel_task` 外部取消任务时，RAII 守卫自动清除 `is_pending()`。
+    let runner_c: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock);
+    let (tx, rx) = mpsc::channel::<()>();
+    let rx_slot = Rc::new(RefCell::new(Some(rx)));
+    let task_slot = Rc::new(RefCell::new(None));
+    let mut runtime = Runtime::new();
+    let scope = runtime.task_scope();
+    runtime
+        .mount({
+            let runner_c = runner_c.clone();
+            let rx_slot = Rc::clone(&rx_slot);
+            let task_slot = Rc::clone(&task_slot);
+            move || {
+                let mut cx = mount_cx()?;
+                runner_c.bind_owner(&mut cx)?;
+                let click_runner = runner_c.clone();
+                view! {
+                    root = ::zenui_runtime;
+                    <button
+                        aria:label="Start Cancelable"
+                        on:click={move || {
+                            let rx = rx_slot.borrow_mut().take().expect("rx");
+                            let action_task = click_runner
+                                .run_task(
+                                    scope,
+                                    ChangeSource::Keyboard,
+                                    move |_cancel| {
+                                        let _ = rx.recv();
+                                        Ok(7_i32)
+                                    },
+                                    |_val, _details| {
+                                        unreachable!("cancelled task must not invoke on_done")
+                                    },
+                                )
+                                .expect("spawn task");
+                            *task_slot.borrow_mut() = Some(action_task);
+                        }}
+                    >"Start"</button>
+                }
+            }
+        })
+        .expect("mount");
+    runtime.click_label("Start Cancelable").expect("start task");
+    let action_task = task_slot.borrow_mut().take().expect("spawned task");
+    assert!(runner_c.is_pending());
+    runtime
+        .cancel_task(action_task.task())
+        .expect("cancel task");
+    let _ = tx.send(());
+    for _ in 0..200 {
+        if matches!(
+            runtime.task_status(action_task.task()),
+            Some(TaskStatus::Cancelled | TaskStatus::Completed)
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = runtime.drive_tasks().expect("drive tasks");
+    assert!(!runner_c.is_pending());
 }

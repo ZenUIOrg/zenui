@@ -157,7 +157,16 @@ fn dialog_open_change_delivers_reason_and_source_across_inputs() {
                         <button aria:label="Open" on:click={move || open_btn.open()}>"Open"</button>
                         <Dialog title="Rename" description="" controller={controller}>
                             <button aria:label="Close" on:click={move || close_btn.close()}>"Close"</button>
-                            <button aria:label="Dismiss part" on:click={move || close_part.close_pressed()}>"X"</button>
+                            <button
+                                aria:label="Dismiss part"
+                                on:click={move |event: &mut ClickEvent| {
+                                    let source = ChangeSource::of_input(
+                                        event.source(),
+                                        event.pointer_type(),
+                                    );
+                                    close_part.close_pressed_with_source(Some(source));
+                                }}
+                            >"X"</button>
                         </Dialog>
                     </view>
                 }
@@ -186,7 +195,28 @@ fn dialog_open_change_delivers_reason_and_source_across_inputs() {
             .expect("escape");
 
         runtime.click_label("Open").expect("reopen");
-        runtime.click_label("Dismiss part").expect("close press");
+        let dismiss_part = runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Dismiss part")
+            .expect("dismiss part")
+            .id();
+        let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+        let path = HitPath::new(vec![HitLevel::new(dismiss_part, rect)]);
+        for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+            runtime
+                .dispatch_pointer(
+                    PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                        .with_button(Some(MouseButton::Primary))
+                        .with_buttons(if kind == PointerEventKind::Down {
+                            PointerButtons::new(true, false, false)
+                        } else {
+                            PointerButtons::NONE
+                        })
+                        .with_hit_path(Some(path.clone())),
+                )
+                .expect("pointer click dismiss part");
+        }
 
         assert_eq!(
             *seen.borrow(),
@@ -196,7 +226,7 @@ fn dialog_open_change_delivers_reason_and_source_across_inputs() {
                 (true, ChangeReason::Imperative, ChangeSource::Programmatic),
                 (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
                 (true, ChangeReason::Imperative, ChangeSource::Programmatic),
-                (false, ChangeReason::ClosePress, ChangeSource::Programmatic),
+                (false, ChangeReason::ClosePress, expected_pointer),
             ]
         );
     }
@@ -555,6 +585,19 @@ fn unified_controller_handles_report_detached_diagnostics_and_forward_change_opt
         .expect("mount");
 
     assert!(handle.is_attached());
+    let select_sub_hits = Rc::new(Cell::new(0usize));
+    let _select_sub = handle.subscribe({
+        let hits = Rc::clone(&select_sub_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let dialog_ctrl = dialog_slot.borrow().clone().expect("dialog controller");
+    assert!(dialog_ctrl.is_attached());
+    let dialog_sub_hits = Rc::new(Cell::new(0usize));
+    let _dialog_sub = dialog_ctrl.subscribe({
+        let hits = Rc::clone(&dialog_sub_hits);
+        move || hits.set(hits.get() + 1)
+    });
+
     runtime
         .click_label("Open Select Shortcut")
         .expect("open select via shortcut options");
@@ -567,6 +610,10 @@ fn unified_controller_handles_report_detached_diagnostics_and_forward_change_opt
             (true, ChangeReason::Shortcut, ChangeSource::Keyboard),
             (false, ChangeReason::Imperative, ChangeSource::Agent),
         ]
+    );
+    assert!(
+        select_sub_hits.get() >= 2,
+        "SelectHandle::subscribe must fire on committed open/close transitions"
     );
 
     runtime
@@ -581,6 +628,10 @@ fn unified_controller_handles_report_detached_diagnostics_and_forward_change_opt
             (true, ChangeReason::Shortcut, ChangeSource::Keyboard),
             (false, ChangeReason::Imperative, ChangeSource::Agent),
         ]
+    );
+    assert!(
+        dialog_sub_hits.get() >= 2,
+        "DialogController::subscribe must fire on committed open/close transitions"
     );
 
     // 卸载 Select 子树后句柄自动解绑：写入无副作用并记录 AfterDetach，读取静默。
@@ -601,8 +652,6 @@ fn unified_controller_handles_report_detached_diagnostics_and_forward_change_opt
     );
 
     // 直接释放 runtime 不再执行 cleanup：弱引用失效后 DialogController 报告 StaleTarget。
-    let dialog_ctrl = dialog_slot.borrow().clone().expect("dialog controller");
-    assert!(dialog_ctrl.is_attached());
     drop(runtime);
     assert!(!dialog_ctrl.is_attached());
     assert!(!dialog_ctrl.is_open());

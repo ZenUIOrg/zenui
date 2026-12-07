@@ -1,4 +1,4 @@
-//! A10-5 受控/非受控收敛与 dev 诊断测试。
+//! 受控/非受控收敛与 dev 诊断测试。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -351,4 +351,78 @@ fn controlled_list_preserves_rc_identity_while_items_are_unchanged() {
     let stable_again = list.sync_owned(vec!["beta".to_owned(), "alpha".to_owned()]);
     assert!(Rc::ptr_eq(&reordered, &stable_again));
     assert_eq!(list.revision(), 1);
+}
+
+#[test]
+fn synchronous_sync_inside_on_change_preserves_source_and_callback_panic_restores_reentrancy_guard()
+{
+    let clock = FakeClock::new();
+    let open = ControlledValue::controlled("Dialog", "open", false);
+
+    // 受控父级在 on_change 回调里同步回写 sync(true)，应保留本次请求的输入来源。
+    let observed_sync = Rc::new(Cell::new(None));
+    let outcome = open.request(
+        true,
+        ChangeReason::TriggerPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        {
+            let open = open.clone();
+            let observed_sync = Rc::clone(&observed_sync);
+            move |next, _details| {
+                observed_sync.set(Some(open.sync(*next)));
+            }
+        },
+    );
+    assert_eq!(
+        outcome,
+        ControlledOutcome::Requested {
+            source: ChangeSource::Mouse,
+        }
+    );
+    assert_eq!(
+        observed_sync.get(),
+        Some(ControlledSync {
+            changed: true,
+            source: Some(ChangeSource::Mouse),
+        })
+    );
+    assert!(!open.has_pending_writeback());
+
+    // 回调 panic 后 ChangingGuard 必须恢复 changing 标记，后续相同值的请求不得误判为重入去重。
+    let value = ControlledValue::uncontrolled("Tabs", "value", "a".to_owned());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = value.request(
+            "b".to_owned(),
+            ChangeReason::ItemPress,
+            Some(ChangeSource::Keyboard),
+            None,
+            clock.now(),
+            |_next, _details| panic!("boom in callback"),
+        );
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(value.value(), "a");
+
+    let calls = Rc::new(Cell::new(0usize));
+    let after = value.request(
+        "b".to_owned(),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        {
+            let calls = Rc::clone(&calls);
+            move |_next, _details| calls.set(calls.get() + 1)
+        },
+    );
+    assert_eq!(
+        after,
+        ControlledOutcome::Committed {
+            source: ChangeSource::Keyboard,
+        }
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(value.value(), "b");
 }

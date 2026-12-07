@@ -492,3 +492,196 @@ fn popover_change_details_sources_cascade_and_cancel_semantics() {
         ]
     );
 }
+
+#[test]
+fn popover_focus_origin_distinguishes_keyboard_pointer_accessibility_and_programmatic() {
+    let focus_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let log = Rc::clone(&focus_log);
+        move || {
+            let controller = PopoverController::new(
+                PopoverOptions::default()
+                    .triggers(PopoverTrigger::FOCUS)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        log.borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            let close = controller.clone();
+            view! {
+                <view>
+                    <button aria:label="Before">"Before"</button>
+                    <Popover
+                        label="Focus panel"
+                        trigger_label="Focus trigger"
+                        controller={controller}
+                        trigger={trigger("Focus trigger")}
+                    >
+                        <text>"Focused body"</text>
+                    </Popover>
+                    <button aria:label="Close popover" on:click={move || close.close()}>"Close"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount focus popover");
+
+    let before = label_id(&rt, "Before");
+    let trigger_id = label_id(&rt, "Focus trigger");
+
+    // 1. 键盘 Tab 聚焦 -> TriggerFocus + Keyboard。
+    rt.focus_node(before).expect("focus before");
+    rt.focus_next().expect("tab to trigger");
+    rt.click_label("Close popover").expect("close");
+
+    // 2. 鼠标按下聚焦（宿主 Press Intent）-> TriggerFocus + Mouse。
+    rt.focus_node(before).expect("focus before");
+    rt.dispatch_intent(Intent::press_with_pointer(
+        trigger_id,
+        TextPressHint::default(),
+        Modifiers::default(),
+        Some(PointerType::Mouse),
+    ))
+    .expect("mouse press focus trigger");
+    rt.click_label("Close popover").expect("close");
+
+    // 3. 触控按下聚焦（宿主 Press Intent）-> TriggerFocus + Touch。
+    rt.focus_node(before).expect("focus before");
+    rt.dispatch_intent(Intent::press_with_pointer(
+        trigger_id,
+        TextPressHint::default(),
+        Modifiers::default(),
+        Some(PointerType::Touch),
+    ))
+    .expect("touch press focus trigger");
+    rt.click_label("Close popover").expect("close");
+
+    // 4. 辅助技术聚焦 -> TriggerFocus + Virtual。
+    rt.focus_node(before).expect("focus before");
+    rt.focus_node_with_origin(trigger_id, FocusOrigin::Accessibility)
+        .expect("a11y focus trigger");
+    rt.click_label("Close popover").expect("close");
+
+    // 5. 程序化聚焦 -> TriggerFocus + Programmatic。
+    rt.focus_node(before).expect("focus before");
+    rt.focus_node(trigger_id).expect("programmatic focus");
+
+    let opens: Vec<(ChangeReason, ChangeSource)> = focus_log
+        .borrow()
+        .iter()
+        .filter(|(open, _, _)| *open)
+        .map(|(_, reason, source)| (*reason, *source))
+        .collect();
+    assert_eq!(
+        opens,
+        vec![
+            (ChangeReason::TriggerFocus, ChangeSource::Keyboard),
+            (ChangeReason::TriggerFocus, ChangeSource::Mouse),
+            (ChangeReason::TriggerFocus, ChangeSource::Touch),
+            (ChangeReason::TriggerFocus, ChangeSource::Virtual),
+            (ChangeReason::TriggerFocus, ChangeSource::Programmatic),
+        ]
+    );
+}
+
+#[test]
+fn toast_queue_subscribe_and_closed_source_preserve_real_trigger_source() {
+    use zenui::ui::behavior::kernel::ChangeOptions;
+
+    let queue_slot: Rc<RefCell<Option<ToastQueue>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let slot = Rc::clone(&queue_slot);
+        move || {
+            let queue = ToastQueue::new(ToastOptions::default())?;
+            *slot.borrow_mut() = Some(queue.clone());
+            let q1 = queue.clone();
+            let q2 = queue.clone();
+            let q3 = queue.clone();
+            view! {
+                <view>
+                    <button
+                        aria:label="Push Mouse"
+                        on:click={move || {
+                            let _ = q1.push(ToastRequest::new("Mouse dismiss"));
+                        }}
+                    >"Push Mouse"</button>
+                    <button
+                        aria:label="Push And Agent Dismiss"
+                        on:click={move || {
+                            let id = q2.push(ToastRequest::new("Agent dismiss")).expect("push 2");
+                            q2.dismiss_with_options(
+                                id,
+                                ChangeOptions::new().with_source(ChangeSource::Agent),
+                            );
+                        }}
+                    >"Push Agent"</button>
+                    <button
+                        aria:label="Push Timeout"
+                        on:click={move || {
+                            let _ = q3.push(
+                                ToastRequest::new("Timeout dismiss")
+                                    .timeout(std::time::Duration::from_secs(2)),
+                            );
+                        }}
+                    >"Push Timeout"</button>
+                    <ToastHost controller={queue} />
+                </view>
+            }
+        }
+    })
+    .expect("mount toast host");
+
+    let queue = queue_slot.borrow().clone().expect("toast queue");
+    let hits = Rc::new(Cell::new(0usize));
+    let _sub = queue.subscribe({
+        let hits = Rc::clone(&hits);
+        move || hits.set(hits.get() + 1)
+    });
+
+    // 1. 鼠标点击内置关闭按钮 -> ClosePress + Mouse。
+    rt.click_label("Push Mouse").expect("push 1");
+    let dismiss_btn = label_id(&rt, "Dismiss notification");
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Down,
+        PointerType::Mouse,
+        Some(dismiss_btn),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Up,
+        PointerType::Mouse,
+        Some(dismiss_btn),
+    );
+
+    // 2. 代理显式关闭 -> Imperative + Agent。
+    rt.click_label("Push And Agent Dismiss")
+        .expect("push and agent dismiss");
+
+    // 3. 计时器到期 -> Timeout + Programmatic。
+    rt.click_label("Push Timeout").expect("push 3");
+    rt.fake_clock()
+        .expect("clock")
+        .advance(std::time::Duration::from_secs(2));
+    rt.dispatch_tick().expect("tick expire");
+
+    let closed: Vec<(ChangeReason, ChangeSource)> = queue
+        .take_closed()
+        .into_iter()
+        .map(|entry| (entry.reason(), entry.source()))
+        .collect();
+    assert_eq!(
+        closed,
+        vec![
+            (ChangeReason::ClosePress, ChangeSource::Mouse),
+            (ChangeReason::Imperative, ChangeSource::Agent),
+            (ChangeReason::Timeout, ChangeSource::Programmatic),
+        ]
+    );
+    assert!(
+        hits.get() >= 6,
+        "ToastQueue::subscribe must notify on push, dismiss, and timeout expiry"
+    );
+}

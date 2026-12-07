@@ -126,20 +126,23 @@ impl SheetController {
         let mut initial_closes = Vec::new();
         core.sync_from_source(&mut initial_closes);
         let core = Rc::new(RefCell::new(core));
+        let controller = Controller::new("SheetController");
+        let token = controller.attach(&core);
         if controlled {
             let weak = Rc::downgrade(&core);
             let read = core.borrow().source_read.clone();
+            let notify_ctrl = controller.clone();
             let observation = cx.observe_open(read, move |open| {
                 let Some(core_rc) = weak.upgrade() else {
                     return;
                 };
-                let (on_close, closes) = {
+                let (changed, on_close, closes) = {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
                     let id = core.id;
                     let mut closes = Vec::new();
-                    core.apply_event(
+                    let changed = core.apply_event(
                         PopupEvent::SyncOpen {
                             id,
                             open,
@@ -147,8 +150,11 @@ impl SheetController {
                         },
                         &mut closes,
                     );
-                    (core.options.on_close.clone(), closes)
+                    (changed, core.options.on_close.clone(), closes)
                 };
+                if changed {
+                    notify_ctrl.notify();
+                }
                 if let Some(handler) = on_close {
                     for reason in closes {
                         handler.call(reason);
@@ -157,8 +163,6 @@ impl SheetController {
             })?;
             core.borrow_mut().observation = Some(observation);
         }
-        let controller = Controller::new("SheetController");
-        let token = controller.attach(&core);
         let detach_ctrl = controller.clone();
         let keep_core = Rc::clone(&core);
         cx.on_cleanup(move || {
@@ -218,8 +222,13 @@ impl SheetController {
 
     /// Close 部件按下时关闭；受控模式只产生提案。
     pub fn close_pressed(&self) {
+        self.close_pressed_with_source(None);
+    }
+
+    /// Close 部件按下时关闭并携带路由输入来源；受控模式只产生提案。
+    pub fn close_pressed_with_source(&self, source: Option<ChangeSource>) {
         self.controller.write("close_pressed", |_| {
-            self.close_with(ChangeReason::ClosePress, None);
+            self.close_with(ChangeReason::ClosePress, source);
         });
     }
 
@@ -284,7 +293,11 @@ impl SheetController {
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
     pub fn sync(&self) {
-        self.with_core(SheetCore::request_observation);
+        self.controller.write("sync", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.request_observation();
+            }
+        });
     }
 
     /// 背板或 dismiss 层按下；外点关闭关闭时是静默无操作。
@@ -293,7 +306,7 @@ impl SheetController {
     }
 
     /// 背板或 dismiss 层按下并携带指针来源；外点关闭关闭时是静默无操作。
-    pub(crate) fn outside_press_with_source(&self, source: Option<ChangeSource>) {
+    pub fn outside_press_with_source(&self, source: Option<ChangeSource>) {
         self.controller.write("outside_press", |core| {
             let allowed = core
                 .try_borrow()
@@ -312,7 +325,7 @@ impl SheetController {
     }
 
     /// Escape 并携带键盘来源；只有逻辑打开时消费。返回是否消费这次按键。
-    pub(crate) fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
+    pub fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
         let Some(core_rc) = self.controller.target() else {
             self.controller.write("escape", |_| {});
             return false;
@@ -350,17 +363,21 @@ impl SheetController {
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
     pub fn enter_finished(&self) {
-        self.dispatch_plain(|core| {
-            let id = core.id;
-            PopupEvent::EnterFinished { id }
+        self.controller.write("enter_finished", |_| {
+            self.dispatch_plain(|core| {
+                let id = core.id;
+                PopupEvent::EnterFinished { id }
+            });
         });
     }
 
     /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
     pub fn exit_finished(&self) {
-        self.dispatch_plain(|core| {
-            let id = core.id;
-            PopupEvent::ExitFinished { id }
+        self.controller.write("exit_finished", |_| {
+            self.dispatch_plain(|core| {
+                let id = core.id;
+                PopupEvent::ExitFinished { id }
+            });
         });
     }
 
@@ -375,16 +392,19 @@ impl SheetController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (on_close, closes) = {
+        let (changed, on_close, closes) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
-            core.sync_from_source(&mut closes);
+            let mut changed = core.sync_from_source(&mut closes);
             let event = make_event(&core);
-            core.apply_event(event, &mut closes);
-            (core.options.on_close.clone(), closes)
+            changed |= core.apply_event(event, &mut closes);
+            (changed, core.options.on_close.clone(), closes)
         };
+        if changed {
+            self.controller.notify();
+        }
         if let Some(handler) = on_close {
             for reason in closes {
                 handler.call(reason);
@@ -434,15 +454,18 @@ impl SheetController {
         }
         if details.is_canceled() {
             if controlled {
-                let (on_close, closes) = {
+                let (changed, on_close, closes) = {
                     let Ok(mut core) = core_rc.try_borrow_mut() else {
                         return;
                     };
                     let mut closes = Vec::new();
-                    core.sync_from_source(&mut closes);
+                    let changed = core.sync_from_source(&mut closes);
                     core.request_observation();
-                    (core.options.on_close.clone(), closes)
+                    (changed, core.options.on_close.clone(), closes)
                 };
+                if changed {
+                    self.controller.notify();
+                }
                 if let Some(handler) = on_close {
                     for reason in closes {
                         handler.call(reason);
@@ -451,18 +474,21 @@ impl SheetController {
             }
             return;
         }
-        let (on_close, closes) = {
+        let (changed, on_close, closes) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
-            core.apply_event(event, &mut closes);
+            let mut changed = core.apply_event(event, &mut closes);
             if controlled {
-                core.sync_from_source(&mut closes);
+                changed |= core.sync_from_source(&mut closes);
                 core.request_observation();
             }
-            (core.options.on_close.clone(), closes)
+            (changed, core.options.on_close.clone(), closes)
         };
+        if changed {
+            self.controller.notify();
+        }
         if let Some(handler) = on_close {
             for reason in closes {
                 handler.call(reason);
@@ -475,18 +501,22 @@ impl SheetController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let (on_open_change, on_close, closes) = {
+        let (changed, on_open_change, on_close, closes) = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
             let mut closes = Vec::new();
-            core.apply_event(event, &mut closes);
+            let changed = core.apply_event(event, &mut closes);
             (
+                changed,
                 core.options.on_open_change.clone(),
                 core.options.on_close.clone(),
                 closes,
             )
         };
+        if changed {
+            self.controller.notify();
+        }
         for reason in closes {
             if let Some(handler) = &on_open_change {
                 let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
@@ -547,18 +577,6 @@ impl SheetController {
             })
             .unwrap_or(Read::Static(false))
     }
-
-    fn with_core<R>(&self, f: impl FnOnce(&mut SheetCore) -> R) -> R
-    where
-        R: Default,
-    {
-        self.controller
-            .read(|core| match core.try_borrow_mut() {
-                Ok(mut core) => f(&mut core),
-                Err(_) => R::default(),
-            })
-            .unwrap_or_default()
-    }
 }
 
 impl Clone for SheetController {
@@ -607,13 +625,13 @@ impl SheetCore {
         );
     }
 
-    fn sync_from_source(&mut self, closes: &mut Vec<ChangeReason>) {
+    fn sync_from_source(&mut self, closes: &mut Vec<ChangeReason>) -> bool {
         if self.open_signal.is_some() {
-            return;
+            return false;
         }
         let Ok(desired) = self.source_read.clone().read_once() else {
             // 读源失效时保留弹层栈的已提交状态，不把故障当作关闭意图。
-            return;
+            return false;
         };
         let id = self.id;
         self.apply_event(
@@ -623,7 +641,7 @@ impl SheetCore {
                 reason: ChangeReason::Imperative,
             },
             closes,
-        );
+        )
     }
 
     /// 在克隆栈上试跑一次事件，确认它是否会产生一次可取消的打开/关闭变化。
@@ -649,19 +667,25 @@ impl SheetCore {
         None
     }
 
-    fn apply_event(&mut self, event: PopupEvent, closes: &mut Vec<ChangeReason>) {
+    fn apply_event(&mut self, event: PopupEvent, closes: &mut Vec<ChangeReason>) -> bool {
         let update = self.stack.apply(event);
-        self.after_update(update, closes);
+        self.after_update(update, closes)
     }
 
-    fn after_update(&mut self, update: PopupUpdate<SheetTarget>, closes: &mut Vec<ChangeReason>) {
+    fn after_update(
+        &mut self,
+        update: PopupUpdate<SheetTarget>,
+        closes: &mut Vec<ChangeReason>,
+    ) -> bool {
         if update.is_empty() {
-            return;
+            return false;
         }
         let (commands, changes) = update.into_parts();
         let open = self.stack.is_open(self.id);
+        let mut changed = false;
         if self.view_open.get() != open {
             self.view_open.set(open);
+            changed = true;
         }
         for command in commands {
             if let Command::Focus(SheetTarget::Trigger) = command {
@@ -671,6 +695,7 @@ impl SheetCore {
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
+                    changed = true;
                     // 有 trigger 的非模态面板是打开它的控件的延续：焦点移进
                     // 面板，关闭时再还给 trigger。没有 trigger 时保持工具窗口
                     // 语义，不移动焦点。
@@ -679,11 +704,13 @@ impl SheetCore {
                     }
                 }
                 PopupChange::Closed { reason, .. } => {
+                    changed = true;
                     closes.push(reason);
                 }
                 _ => {}
             }
         }
+        changed
     }
 
     fn focus_panel(&self) {

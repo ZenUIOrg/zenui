@@ -184,9 +184,12 @@ impl Host {
         if focus {
             // 按下与 headless 共用 Press Intent：最近可聚焦祖先获得焦点，
             // text-input 使用场景算出的字符偏移放置 caret；禁用目标不会走到这里。
-            let press =
-                self.runtime
-                    .dispatch_intent(Intent::press_hinted(node, hint, pointer_modifiers()));
+            let press = self.runtime.dispatch_intent(Intent::press_with_pointer(
+                node,
+                hint,
+                pointer_modifiers(),
+                Some(sample.pointer_type),
+            ));
             let press_reveal = press
                 .as_ref()
                 .is_ok_and(|report| report.reveal().needs_reveal());

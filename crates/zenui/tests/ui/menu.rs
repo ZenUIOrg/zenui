@@ -580,3 +580,73 @@ fn dropdown_menu_open_change_details_item_press_sources_and_cancel() {
         vec![(true, ChangeReason::TriggerPress, ChangeSource::Pen)]
     );
 }
+
+#[test]
+fn controlled_dropdown_menu_ignored_escape_keeps_menu_open_and_focus_inside_without_bounce() {
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let handle = MenuHandle::new();
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let seen = Rc::clone(&seen);
+        let handle = handle.clone();
+        move || {
+            let open_sig = signal(true);
+            let close_sig = open_sig;
+            view! {
+                <view>
+                    <DropdownMenu
+                        trigger="Actions"
+                        items={entries()}
+                        on_select={move |_selection: MenuSelection| {}}
+                        options={DropdownMenuOptions::new()
+                            .label("Actions menu")
+                            .open(open_sig)
+                            .on_open_change(move |open: bool, details: ChangeDetails| {
+                                // 受控父级既不 cancel 也不修改 signal（模拟拒绝/忽略关闭请求）。
+                                seen.borrow_mut().push((
+                                    open,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                            })}
+                        handle={handle}
+                    />
+                    <button aria:label="Close parent" on:click={move || close_sig.set(false)}>"Close"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount controlled menu");
+
+    assert!(handle.is_open());
+    let new_item = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("New")
+        .expect("New")
+        .id();
+    rt.focus_node(new_item).expect("focus New");
+
+    // 第一次按 Escape：父级忽略，菜单必须维持打开，且焦点留在菜单项 New 上（不弹回触发器）。
+    rt.keydown_node(new_item, Key::Escape)
+        .expect("escape ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(rt.presentation().expect("snapshot").focus(), Some(new_item));
+    assert_eq!(
+        *seen.borrow(),
+        vec![(false, ChangeReason::EscapeKey, ChangeSource::Keyboard)]
+    );
+
+    // 第二次按 Escape：仍可再次收到关闭提案（未卡死）。
+    rt.keydown_node(new_item, Key::Escape)
+        .expect("second escape");
+    assert!(handle.is_open());
+    assert_eq!(rt.presentation().expect("snapshot").focus(), Some(new_item));
+    assert_eq!(seen.borrow().len(), 2);
+
+    // 父级最终同意关闭：菜单关闭。
+    rt.click_label("Close parent").expect("parent closes");
+    rt.settle_observations().expect("settle close");
+    assert!(!handle.is_open());
+}

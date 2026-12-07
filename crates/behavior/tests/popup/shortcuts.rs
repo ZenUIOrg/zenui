@@ -1,7 +1,7 @@
-//! A10-8 分层快捷键测试：键与修饰键解析、命名 scope、层序与 LIFO、阻塞暂停、
-//! 输入焦点门、重复按键门与 Escape 让位。
+//! 分层快捷键测试：键与修饰键解析、命名 scope、层序与 LIFO、阻塞暂停、
+//! 输入焦点门、重复按键门、物理键回落、动态声明与 Escape 让位。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zenui_behavior::popup::PopupEvent;
@@ -9,7 +9,7 @@ use zenui_behavior::shortcuts::{
     AllowInInput, ShortcutInput, ShortcutLayer, ShortcutOptions, ShortcutPlatform,
     ShortcutRegistry, ShortcutSpec,
 };
-use zenui_view::{Key, Modifiers};
+use zenui_view::{Code, Key, Modifiers};
 
 use crate::support::{panel, register, request_close, request_open, stack};
 
@@ -61,9 +61,13 @@ fn chord_parsing_resolves_platform_mod_multi_chords_and_rejects_invalid() {
     );
 
     assert!(ShortcutSpec::parse("").is_err());
+    assert!(ShortcutSpec::parse("+k").is_err());
+    assert!(ShortcutSpec::parse("++").is_err());
     assert!(ShortcutSpec::parse("ctrl+ctrl+k").is_err());
     assert!(ShortcutSpec::parse("hyper+k").is_err());
     assert!(ShortcutSpec::parse("mod+unknownkey").is_err());
+    assert!(ShortcutSpec::parse("+").is_ok());
+    assert!(ShortcutSpec::parse("mod++").is_ok());
 }
 
 #[test]
@@ -396,4 +400,149 @@ fn input_focus_gate_repeat_gate_scopes_composing_and_escape_yielding() {
             "page-esc",
         ]
     );
+}
+
+#[test]
+fn physical_code_fallback_symbol_shift_ctrl_escape_reentrant_when_platform_dup_and_dynamic_keys() {
+    let mut stack = stack();
+
+    // 1. Apple Option+N（`Key::Character('˜')` + `Code::Key('n')`）通过物理键匹配 `alt+n`；
+    //    而不同键盘布局的另一个拉丁字母（`Key::Character('b')` + `Code::Key('n')`）不误匹配。
+    let alt_n = ShortcutSpec::parse("alt+n").expect("alt+n");
+    assert!(
+        alt_n
+            .matched_with_code(
+                Key::Character('˜'),
+                Some(Code::Key('n')),
+                mods(false, false, true, false),
+                ShortcutPlatform::Apple,
+            )
+            .is_some()
+    );
+    assert!(
+        alt_n
+            .matched_with_code(
+                Key::Character('b'),
+                Some(Code::Key('n')),
+                mods(false, false, true, false),
+                ShortcutPlatform::Apple,
+            )
+            .is_none()
+    );
+
+    // 2. 未显式声明 Shift 的符号快捷键（如 `?`）允许布局输入该符号附带的 Shift。
+    let help = ShortcutSpec::parse("?").expect("?");
+    assert!(
+        help.matched_with_code(
+            Key::Character('?'),
+            None,
+            mods(true, false, false, false),
+            ShortcutPlatform::Standard,
+        )
+        .is_some()
+    );
+    assert!(
+        help.matched_with_code(
+            Key::Character('?'),
+            None,
+            mods(true, true, false, false),
+            ShortcutPlatform::Standard,
+        )
+        .is_none()
+    );
+
+    // 3. `Ctrl+Escape` 不是裸 Escape，不被打开的弹层抢占。
+    let reg = ShortcutRegistry::new();
+    let hit_ctrl_esc = Rc::new(Cell::new(false));
+    reg.register("ctrl+escape", ShortcutOptions::new(), {
+        let hit = Rc::clone(&hit_ctrl_esc);
+        move |_| hit.set(true)
+    })
+    .expect("ctrl+escape");
+    let tip = register(&mut stack, panel("tip"));
+    request_open(&mut stack, tip);
+    assert!(
+        reg.dispatch(
+            &ShortcutInput::new(Key::Escape, mods(false, true, false, false)),
+            &stack
+        )
+        .is_some()
+    );
+    assert!(hit_ctrl_esc.get());
+
+    // 4. `when()` 守卫内部重入读取注册表不触发 RefCell borrow panic。
+    let reg_for_when = reg.clone();
+    let reentrant_hits = Rc::new(Cell::new(0usize));
+    reg.register(
+        "mod+j",
+        ShortcutOptions::new().with_when(move || {
+            let _ = reg_for_when.is_scope_active("any");
+            true
+        }),
+        {
+            let hits = Rc::clone(&reentrant_hits);
+            move |_| hits.set(hits.get() + 1)
+        },
+    )
+    .expect("reentrant");
+    assert!(
+        reg.dispatch(
+            &ShortcutInput::new(Key::Character('j'), mods(false, true, false, false)),
+            &stack
+        )
+        .is_some()
+    );
+    assert_eq!(reentrant_hits.get(), 1);
+
+    // 5. Apple 平台上 `mod+k` 与 `meta+k` 冲突记录诊断，而 `mod+k` 与 `ctrl+k` 不冲突。
+    let apple = ShortcutRegistry::for_platform(ShortcutPlatform::Apple);
+    apple
+        .register("mod+k", ShortcutOptions::new(), |_| {})
+        .expect("mod+k");
+    apple
+        .register("ctrl+k", ShortcutOptions::new(), |_| {})
+        .expect("ctrl+k");
+    assert!(apple.take_diagnostics().is_empty());
+    apple
+        .register("meta+k", ShortcutOptions::new(), |_| {})
+        .expect("meta+k");
+    assert_eq!(apple.take_diagnostics().len(), 1);
+
+    // 6. 动态按键声明（`register_dynamic`）在每次 `dispatch()` / `list()` 时动态求值。
+    let active_key = Rc::new(RefCell::new(Some("mod+p".to_owned())));
+    let dyn_hits = Rc::new(Cell::new(0usize));
+    reg.register_dynamic(
+        {
+            let active_key = Rc::clone(&active_key);
+            move || active_key.borrow().clone()
+        },
+        ShortcutOptions::new(),
+        {
+            let hits = Rc::clone(&dyn_hits);
+            move |_| hits.set(hits.get() + 1)
+        },
+    );
+    assert!(
+        reg.dispatch(
+            &ShortcutInput::new(Key::Character('p'), mods(false, true, false, false)),
+            &stack
+        )
+        .is_some()
+    );
+    *active_key.borrow_mut() = Some("mod+o".to_owned());
+    assert!(
+        reg.dispatch(
+            &ShortcutInput::new(Key::Character('p'), mods(false, true, false, false)),
+            &stack
+        )
+        .is_none()
+    );
+    assert!(
+        reg.dispatch(
+            &ShortcutInput::new(Key::Character('o'), mods(false, true, false, false)),
+            &stack
+        )
+        .is_some()
+    );
+    assert_eq!(dyn_hits.get(), 2);
 }

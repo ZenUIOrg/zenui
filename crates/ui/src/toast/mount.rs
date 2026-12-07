@@ -7,18 +7,20 @@
 
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{
-    FocusEvent, Memo, MountPlan, MountResult, PointerEvent, Read, Signal, element_ref, memo,
+    ClickEvent, FocusEvent, Memo, MountPlan, MountResult, PointerEvent, Read, Signal, element_ref,
+    memo,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_blur,
+    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_blur, on_click,
     on_click0, on_focus, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
     semantic_label, semantic_relation, semantic_role, show, style_background, style_width,
     styled_element, styled_element_with_ref,
@@ -322,11 +324,12 @@ fn action_button(
 fn close_button(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode {
     let attrs = vec![
         semantic_label(Read::Static(String::from("Dismiss notification"))),
-        on_click0({
+        on_click({
             let queue = queue.clone();
-            move || {
+            move |event: &mut ClickEvent| {
                 if let Some(slot) = lane.get() {
-                    queue.dismiss_pressed(slot.id());
+                    let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                    queue.dismiss_pressed_with_source(slot.id(), Some(source));
                 }
             }
         }),

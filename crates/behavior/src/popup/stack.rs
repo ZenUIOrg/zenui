@@ -379,11 +379,22 @@ impl<T: Clone> PopupStack<T> {
 
     /// `order` 之上是否存在会接管 Escape 的最上层打开项。
     ///
-    /// 快捷键注册表用它让 Escape 优先交由更高层处理。
+    /// 快捷键注册表用它让 Escape 优先交由更高层处理；若最上层项对 Escape 采取
+    /// 静默拒绝（不消费 Escape），则返回 `false` 让下层快捷键继续生效。
     pub fn topmost_takes_escape_above(&self, order: LayerOrder) -> bool {
-        self.topmost()
-            .and_then(|top| self.layer_order(top))
-            .is_some_and(|top_order| top_order > order)
+        let Some(top) = self.topmost() else {
+            return false;
+        };
+        let Some(top_order) = self.layer_order(top) else {
+            return false;
+        };
+        if top_order <= order {
+            return false;
+        }
+        let Some(top_index) = self.index_of(top) else {
+            return false;
+        };
+        self.decide_dismissal(top_index, ChangeReason::EscapeKey) != Some(DismissRefusal::Silent)
     }
 
     /// 项是否是当前生效的持久层。
@@ -481,8 +492,8 @@ impl<T: Clone> PopupStack<T> {
                     && !self.entries[index].config.persistent
                     && self.entries[index].phase.is_open()
                 {
-                    if reason.is_dismissal() && !self.entries[index].config.dismissible {
-                        self.emit_dismiss_refusal(id, reason, DismissRefusal::Attempt, &mut update);
+                    if reason.is_dismissal() {
+                        self.attempt_dismiss_at(index, reason, &mut update);
                     } else {
                         self.dismiss_at(index, reason, false, &mut update);
                     }

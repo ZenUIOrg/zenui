@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_view::{Key, Modifiers};
+use zenui_view::{Code, Key, Modifiers};
 
 use crate::popup::{LayerOrder, PopupId, PopupStack};
 
@@ -155,6 +155,8 @@ impl ShortcutOptions {
 pub struct ShortcutInput {
     /// 逻辑按键。
     pub key: Key,
+    /// 可选物理键；用于 `Option+字母` 或非拉丁键盘布局下的字母/数字匹配回落。
+    pub code: Option<Code>,
     /// 当前按下的修饰键。
     pub modifiers: Modifiers,
     /// 是否是按键长按重复事件。
@@ -172,12 +174,20 @@ impl ShortcutInput {
     pub const fn new(key: Key, modifiers: Modifiers) -> Self {
         Self {
             key,
+            code: None,
             modifiers,
             repeat: false,
             composing: false,
             default_prevented: false,
             typing_in_input: false,
         }
+    }
+
+    /// 附带物理键编码（供跨键盘布局与 Apple `Option+字母` 匹配）。
+    #[must_use]
+    pub const fn with_code(mut self, code: Code) -> Self {
+        self.code = Some(code);
+        self
     }
 
     /// 标记为按键长按重复事件。
@@ -249,10 +259,37 @@ pub struct ShortcutDiagnostic {
 }
 
 type ShortcutHandler = Rc<dyn Fn(ShortcutInput)>;
+type DynamicKeysProvider = Rc<dyn Fn() -> Option<String>>;
 
+#[derive(Clone)]
+enum EntryKeys {
+    Static(ShortcutSpec),
+    Dynamic(DynamicKeysProvider),
+}
+
+impl EntryKeys {
+    fn resolve(&self) -> Option<ShortcutSpec> {
+        match self {
+            Self::Static(spec) => Some(spec.clone()),
+            Self::Dynamic(provider) => {
+                let raw = provider()?;
+                ShortcutSpec::parse(&raw).ok()
+            }
+        }
+    }
+
+    fn static_spec(&self) -> Option<&ShortcutSpec> {
+        match self {
+            Self::Static(spec) => Some(spec),
+            Self::Dynamic(_) => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
     id: ShortcutId,
-    spec: ShortcutSpec,
+    keys: EntryKeys,
     options: ShortcutOptions,
     handler: ShortcutHandler,
 }
@@ -326,17 +363,23 @@ impl ShortcutRegistry {
     ) -> Result<ShortcutId, ShortcutParseError> {
         let spec = ShortcutSpec::parse(keys)?;
         let mut inner = self.inner.borrow_mut();
+        let platform = inner.platform;
         if options.when.is_none() {
-            let new_canon: Vec<String> = spec.chords().iter().map(|c| c.canonical()).collect();
+            let new_canon: Vec<String> = spec
+                .chords()
+                .iter()
+                .map(|c| c.canonical_for(platform))
+                .collect();
             let duplicate = inner.entries.iter().any(|existing| {
                 existing.options.when.is_none()
                     && existing.options.scope == options.scope
                     && existing.options.layer == options.layer
-                    && existing
-                        .spec
-                        .chords()
-                        .iter()
-                        .any(|c| new_canon.contains(&c.canonical()))
+                    && existing.keys.static_spec().is_some_and(|existing_spec| {
+                        existing_spec
+                            .chords()
+                            .iter()
+                            .any(|c| new_canon.contains(&c.canonical_for(platform)))
+                    })
             });
             if duplicate {
                 if inner.diagnostics.len() >= MAX_DIAGNOSTICS {
@@ -353,11 +396,33 @@ impl ShortcutRegistry {
         inner.next_id = inner.next_id.wrapping_add(1).max(1);
         inner.entries.push(Entry {
             id,
-            spec,
+            keys: EntryKeys::Static(spec),
             options,
             handler: Rc::new(handler),
         });
         Ok(id)
+    }
+
+    /// 注册一条按键声明可动态变化的快捷键。
+    ///
+    /// 每次 `list()`、`resolve()` 或 `dispatch()` 都在释放内部借用之后调用 `keys`；
+    /// 返回 `None`、空串或无效声明时该条本轮不参与匹配。
+    pub fn register_dynamic(
+        &self,
+        keys: impl Fn() -> Option<String> + 'static,
+        options: ShortcutOptions,
+        handler: impl Fn(ShortcutInput) + 'static,
+    ) -> ShortcutId {
+        let mut inner = self.inner.borrow_mut();
+        let id = ShortcutId(inner.next_id);
+        inner.next_id = inner.next_id.wrapping_add(1).max(1);
+        inner.entries.push(Entry {
+            id,
+            keys: EntryKeys::Dynamic(Rc::new(keys)),
+            options,
+            handler: Rc::new(handler),
+        });
+        id
     }
 
     /// 注销一条快捷键；未知或已注销返回 `false`。
@@ -396,22 +461,31 @@ impl ShortcutRegistry {
     }
 
     /// 列出在当前弹层栈与 scope 状态下可运行的全部快捷键（按注册先后顺序）。
+    ///
+    /// `when` 守卫与动态按键提供者在释放内部借用之后求值，避免回调重入导致借用冲突。
     pub fn list<T: Clone>(&self, stack: &PopupStack<T>) -> Vec<ShortcutInfo> {
-        let inner = self.inner.borrow();
-        let platform = inner.platform;
-        inner
-            .entries
-            .iter()
-            .filter(|entry| Self::runnable_order(entry, &inner.scopes, stack).is_some())
-            .map(|entry| ShortcutInfo {
+        let (platform, entries) = {
+            let inner = self.inner.borrow();
+            (inner.platform, inner.entries.clone())
+        };
+        let mut out = Vec::new();
+        for entry in &entries {
+            if self.runnable_order(entry, stack).is_none() {
+                continue;
+            }
+            let Some(spec) = entry.keys.resolve() else {
+                continue;
+            };
+            out.push(ShortcutInfo {
                 id: entry.id,
-                keys: entry.spec.raw().to_owned(),
-                hint: entry.spec.hint(platform),
-                aria_keyshortcuts: entry.spec.aria_keyshortcuts(platform),
+                keys: spec.raw().to_owned(),
+                hint: spec.hint(platform),
+                aria_keyshortcuts: spec.aria_keyshortcuts(platform),
                 description: entry.options.description.clone(),
                 scope: entry.options.scope.clone(),
-            })
-            .collect()
+            });
+        }
+        out
     }
 
     /// 按当前弹层栈与输入事实解析胜出的快捷键标识，不调用处理器。
@@ -453,11 +527,18 @@ impl ShortcutRegistry {
         if input.default_prevented || input.composing {
             return None;
         }
-        let inner = self.inner.borrow();
-        let platform = inner.platform;
-        let mut best: Option<(&Entry, LayerOrder)> = None;
-        for entry in &inner.entries {
-            let Some(chord) = entry.spec.matched(input.key, input.modifiers, platform) else {
+        let (platform, entries) = {
+            let inner = self.inner.borrow();
+            (inner.platform, inner.entries.clone())
+        };
+        let mut best: Option<(Entry, LayerOrder)> = None;
+        for entry in entries {
+            let Some(spec) = entry.keys.resolve() else {
+                continue;
+            };
+            let Some(chord) =
+                spec.matched_with_code(input.key, input.code, input.modifiers, platform)
+            else {
                 continue;
             };
             if input.typing_in_input {
@@ -470,13 +551,13 @@ impl ShortcutRegistry {
                     continue;
                 }
             }
-            let Some(order) = Self::runnable_order(entry, &inner.scopes, stack) else {
+            let Some(order) = self.runnable_order(&entry, stack) else {
                 continue;
             };
-            let beats = match best {
+            let beats = match &best {
                 None => true,
                 Some((prev, prev_order)) => {
-                    order > prev_order || (order == prev_order && entry.id > prev.id)
+                    order > *prev_order || (order == *prev_order && entry.id > prev.id)
                 }
             };
             if beats {
@@ -487,21 +568,21 @@ impl ShortcutRegistry {
         if input.repeat && !winner.options.repeat {
             return None;
         }
-        if input.key == Key::Escape && stack.topmost_takes_escape_above(winner_order) {
-            return None;
-        }
-        Some((winner.id, Rc::clone(&winner.handler)))
-    }
-
-    fn runnable_order<T: Clone>(
-        entry: &Entry,
-        scopes: &HashSet<String>,
-        stack: &PopupStack<T>,
-    ) -> Option<LayerOrder> {
-        if let Some(scope) = &entry.options.scope
-            && !scopes.contains(scope)
+        if input.key == Key::Escape
+            && input.modifiers == Modifiers::default()
+            && stack.topmost_takes_escape_above(winner_order)
         {
             return None;
+        }
+        Some((winner.id, winner.handler))
+    }
+
+    fn runnable_order<T: Clone>(&self, entry: &Entry, stack: &PopupStack<T>) -> Option<LayerOrder> {
+        if let Some(scope) = &entry.options.scope {
+            let active = self.inner.borrow().scopes.contains(scope);
+            if !active {
+                return None;
+            }
         }
         if let Some(when) = &entry.options.when
             && !when()

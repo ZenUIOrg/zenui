@@ -1,9 +1,9 @@
-//! listbox 适配器：选择模型、roving 行为与视图事件的唯一组合点。
+//! listbox 适配器：共享列表引擎（[`ListEngine`]）与视图事件的唯一组合点。
 //!
-//! 选择值、active 与 anchor 只属于 C04 的 `SelectionModel`；组内唯一 tab
-//! stop 与 typeahead 只属于 C03 的 `RovingBehavior`。适配器把指针、键盘与
-//! 辅助技术输入翻译成两类行为事件，把焦点、显露与业务回调落到元素引用，
-//! 并在事件边界收敛受控值。它不渲染，也不读取几何。
+//! 选择值、active、anchor、已知标签缓存与注入时钟 typeahead 均由行为层
+//! [`ListEngine`] 拥有；适配器把指针、键盘与辅助技术输入翻译成列表引擎过渡，
+//! 把焦点、显露与业务回调落到元素引用，并在事件边界收敛受控值。它不渲染，
+//! 也不读取几何。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,14 +11,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
-    resolve_source,
+    ChangeDetails, ChangeReason, ChangeSource, RuntimeClock, resolve_source,
 };
-use zenui_behavior::roving::{
-    RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState,
-};
+use zenui_behavior::roving::CollectionStep;
 use zenui_behavior::selection::{
-    SelectionEvent, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome, SelectionUpdate,
+    ListEngine, ListEngineConfig, ListEngineItem, SelectionEvent, SelectionMode, SelectionModel,
+    SelectionMove, SelectionOutcome, SelectionOwnership, SelectionUpdate,
 };
 use zenui_runtime::{
     ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, Read, Signal, element_ref,
@@ -76,13 +74,12 @@ pub(crate) struct Hooks {
     pub(crate) focus_move: Option<Rc<dyn Fn(Option<ChangeSource>)>>,
 }
 
-/// 选择模型的归属与 roving 宿主的组合根。
+/// 共享列表引擎的归属与组件组合根。
 pub(crate) struct ListboxInner {
     pub(crate) view: Signal<ListboxView>,
     snapshot: RefCell<ListboxView>,
-    model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
-    key: BehaviorKey<RovingBehavior<usize>>,
+    engine: RefCell<ListEngine<String>>,
+    clock: RuntimeClock,
     pub(crate) options: Vec<OptionSlot>,
     pub(crate) render: Vec<RenderEntry>,
     key_index: HashMap<String, usize>,
@@ -193,61 +190,49 @@ pub(crate) fn mount(
                 .filter(|index| !built.options[*index].disabled)
         })
         .or_else(|| built.options.iter().position(|slot| !slot.disabled));
-    let behavior = RovingBehavior::new(
-        RovingConfig {
-            preferred: active,
-            wrap: options.wrap,
-            typeahead_timeout: options.typeahead_timeout,
-            ..RovingConfig::with_axis(RovingAxis::Vertical)
-        },
-        built.options.iter().enumerate().map(|(index, slot)| {
-            RovingItem::with_disabled(index, slot.label.clone(), slot.disabled)
-        }),
-    );
-    let mut cx = mount_cx()?;
+    let cx = mount_cx()?;
     let clock = cx.clock()?;
-    let mut host = BehaviorHost::mount(&mut cx, clock)?;
-    let key = host
-        .start(behavior)
-        .map_err(|_| MountError::Setup("listbox behavior host is stopped or exhausted"))?;
     let mode = if options.multiple {
         SelectionMode::Multiple
     } else {
         SelectionMode::Single
     };
-    let mut model = match selected.controlled() {
-        Some(_) => SelectionModel::controlled(mode),
-        None => SelectionModel::new(mode),
+    let ownership = if selected.controlled().is_some() {
+        SelectionOwnership::Controlled
+    } else {
+        SelectionOwnership::Uncontrolled
     };
-    model.set_items(built.options.iter().map(|slot| {
-        zenui_behavior::selection::SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
-    }));
-    let update = model.set_selected(initial);
+    let config = ListEngineConfig::default()
+        .mode(mode)
+        .ownership(ownership)
+        .loop_navigation(options.wrap)
+        .typeahead_timeout(options.typeahead_timeout);
+    let items = built.options.iter().map(|slot| {
+        ListEngineItem::new(slot.key.clone(), slot.label.clone()).disabled(slot.disabled)
+    });
+    let mut engine = ListEngine::new(config, items);
+    let update = engine.sync_selected(initial);
     if update.outcome() == SelectionOutcome::Unsupported {
         return Err(MountError::Setup(
             "a single-select listbox accepts at most one selected key",
         ));
     }
     if let Some(index) = active {
-        model.set_active(built.options[index].key.clone());
+        engine.set_active(&built.options[index].key);
     }
-    let roving = host
-        .state(&key)
-        .ok_or(MountError::Setup("listbox roving state is missing"))?;
     let captured = ListboxView {
         active,
-        tab_stop: roving.tab_stop(),
-        selected_keys: model.selected().to_vec(),
-        selected: selection_flags(&model, &built.options),
+        tab_stop: active,
+        selected_keys: engine.selected().to_vec(),
+        selected: selection_flags(engine.selection(), &built.options),
     };
     let view = signal(captured.clone());
     let refs = built.options.iter().map(|_| element_ref()).collect();
     Ok(Rc::new(ListboxInner {
         view,
         snapshot: RefCell::new(captured),
-        model: RefCell::new(model),
-        host: RefCell::new(host),
-        key,
+        engine: RefCell::new(engine),
+        clock,
         options: built.options,
         render: built.render,
         key_index: built.keys,
@@ -287,16 +272,17 @@ impl ListboxInner {
     }
 
     pub(crate) fn selected_keys(&self) -> Vec<String> {
-        self.model.borrow().selected().to_vec()
+        self.engine.borrow().selected().to_vec()
     }
 
     pub(crate) fn selected_labels(&self, view: &ListboxView) -> Vec<String> {
+        let engine = self.engine.borrow();
         view.selected_keys
             .iter()
             .map(|key| {
-                self.key_index
-                    .get(key)
-                    .map_or_else(|| key.clone(), |index| self.options[*index].label.clone())
+                engine
+                    .known_label(key)
+                    .map_or_else(|| key.clone(), str::to_owned)
             })
             .collect()
     }
@@ -317,24 +303,19 @@ impl ListboxInner {
         self.read_only.as_read()
     }
 
-    fn state(&self) -> Option<RovingState<usize>> {
-        self.host.borrow().state(&self.key).cloned()
-    }
-
     fn refresh(&self) {
-        let Some(roving) = self.state() else {
-            return;
-        };
-        let model = self.model.borrow();
+        let engine = self.engine.borrow();
+        let active = engine
+            .active()
+            .and_then(|key| self.key_index.get(key).copied());
+        let tab_stop = active.or_else(|| self.options.iter().position(|slot| !slot.disabled));
         let next = ListboxView {
-            active: model
-                .active()
-                .and_then(|key| self.key_index.get(key).copied()),
-            tab_stop: roving.tab_stop(),
-            selected_keys: model.selected().to_vec(),
-            selected: selection_flags(&model, &self.options),
+            active,
+            tab_stop,
+            selected_keys: engine.selected().to_vec(),
+            selected: selection_flags(engine.selection(), &self.options),
         };
-        drop(model);
+        drop(engine);
         let mut snapshot = self.snapshot.borrow_mut();
         if *snapshot != next {
             *snapshot = next.clone();
@@ -343,18 +324,10 @@ impl ListboxInner {
     }
 
     fn active_index(&self) -> Option<usize> {
-        let model = self.model.borrow();
-        model
+        let engine = self.engine.borrow();
+        engine
             .active()
             .and_then(|key| self.key_index.get(key).copied())
-    }
-
-    fn remember_active(&self) {
-        if let Some(index) = self.active_index() {
-            self.host
-                .borrow_mut()
-                .dispatch(&self.key, RovingEvent::Focus(index));
-        }
     }
 
     fn focus_index(&self, index: usize) {
@@ -371,7 +344,7 @@ impl ListboxInner {
     }
 
     fn now(&self) -> Duration {
-        self.host.borrow().now()
+        self.clock.now()
     }
 
     fn fire_activate(&self, source: Option<ChangeSource>) {
@@ -399,10 +372,10 @@ impl ListboxInner {
         let Some(signal) = self.selected_source.controlled() else {
             return;
         };
-        let mut model = self.model.borrow_mut();
-        let update = model.set_selected(signal.get());
+        let mut engine = self.engine.borrow_mut();
+        let update = engine.sync_selected(signal.get());
         let changed = update.changed();
-        drop(model);
+        drop(engine);
         if changed {
             self.refresh();
         }
@@ -433,14 +406,14 @@ impl ListboxInner {
                 return false;
             }
         }
-        *self.model.borrow_mut() = next_model;
+        self.engine.borrow_mut().commit_selection(next_model);
         if selection_changed && self.selected_source.controlled().is_some() {
             self.sync_controlled();
         }
         true
     }
 
-    /// 完成一次模型过渡：先运行回调并检查取消，再同步视图、记住 active 并移动焦点。
+    /// 完成一次模型过渡：先运行回调并检查取消，再同步视图与移动焦点。
     ///
     /// `force_focus` 是显式激活的目标；即使 active 没有移动也要把焦点落到
     /// 它上面，指针点击因此不会被当成纯键盘移动。
@@ -458,7 +431,6 @@ impl ListboxInner {
         if !self.commit_or_cancel(next_model, selection_changed, proposal, reason, source) {
             return false;
         }
-        self.remember_active();
         self.refresh();
         let focus = force_focus.or_else(|| {
             let after = self.active_index();
@@ -481,11 +453,7 @@ impl ListboxInner {
         if slot.disabled || self.is_disabled() {
             return;
         }
-        let key = slot.key.clone();
-        self.host
-            .borrow_mut()
-            .dispatch(&self.key, RovingEvent::Focus(index));
-        self.model.borrow_mut().set_active(key);
+        self.engine.borrow_mut().set_active(&slot.key);
         self.refresh();
     }
 
@@ -529,7 +497,7 @@ impl ListboxInner {
         let before_active = self.active_index();
         let mut selection_changed = false;
         let mut proposal = Vec::new();
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         for _ in 0..steps {
             let before = next_model.active().cloned();
             let update = next_model.apply(SelectionEvent::MoveActive { motion, modifiers });
@@ -567,7 +535,7 @@ impl ListboxInner {
         ) {
             return;
         }
-        self.remember_active();
+        self.engine.borrow_mut().clear_typeahead();
         self.refresh();
         let after = self.active_index();
         if after != before_active
@@ -577,42 +545,27 @@ impl ListboxInner {
         }
     }
 
-    /// 只读导航：移动 active 但不改变选择；C03 仍是移动与禁用跳过的所有者。
+    /// 只读导航：移动 active 但不改变选择；共享 [`ListEngine`] 拥有移动与禁用跳过。
     fn move_read_only(&self, motion: SelectionMove, steps: usize) {
-        if let Some(index) = self.active_index() {
-            self.host
-                .borrow_mut()
-                .dispatch(&self.key, RovingEvent::Focus(index));
-        }
-        let key = match motion {
-            SelectionMove::First => Key::Home,
-            SelectionMove::Last => Key::End,
-            SelectionMove::Next => Key::ArrowDown,
-            SelectionMove::Previous => Key::ArrowUp,
+        let step = match motion {
+            SelectionMove::First => CollectionStep::First,
+            SelectionMove::Last => CollectionStep::Last,
+            SelectionMove::Next => CollectionStep::Delta(1),
+            SelectionMove::Previous => CollectionStep::Delta(-1),
             _ => return,
         };
         let before = self.active_index();
-        let mut target = before;
-        for _ in 0..steps {
-            let commands = {
-                let mut host = self.host.borrow_mut();
-                let report = host.dispatch(&self.key, RovingEvent::Key(key));
-                report.into_commands()
-            };
-            for command in commands {
-                if let Command::Focus(index) = command {
-                    target = Some(index);
-                }
+        {
+            let mut engine = self.engine.borrow_mut();
+            for _ in 0..steps {
+                let _ = engine.move_active(step);
             }
         }
-        let Some(index) = target else {
-            return;
-        };
-        if let Some(slot) = self.options.get(index) {
-            self.model.borrow_mut().set_active(slot.key.clone());
-        }
+        let target = self.active_index();
         self.refresh();
-        if target != before {
+        if let Some(index) = target
+            && target != before
+        {
             self.focus_index(index);
         }
     }
@@ -627,7 +580,7 @@ impl ListboxInner {
         };
         let key = self.options[index].key.clone();
         let before = self.active_index();
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         let update = next_model.apply(SelectionEvent::Keyboard { key, modifiers });
         self.settle(
             next_model,
@@ -645,7 +598,7 @@ impl ListboxInner {
         }
         self.sync_controlled();
         let before = self.active_index();
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         let update = next_model.select_all();
         self.settle(
             next_model,
@@ -667,7 +620,7 @@ impl ListboxInner {
             return;
         }
         let before = self.active_index();
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         let update = next_model.apply(SelectionEvent::Clear);
         self.settle(
             next_model,
@@ -684,29 +637,19 @@ impl ListboxInner {
             return;
         }
         self.sync_controlled();
-        let commands = {
-            let mut host = self.host.borrow_mut();
-            let report = host.dispatch(&self.key, RovingEvent::Text { text, now });
-            report.into_commands()
-        };
-        let target = commands.into_iter().find_map(|command| match command {
-            Command::Focus(index) => Some(index),
-            _ => None,
-        });
-        let Some(index) = target else {
-            return;
-        };
-        let Some(slot) = self.options.get(index) else {
-            return;
-        };
-        let key = slot.key.clone();
         let before = self.active_index();
+        let matched_key = self.engine.borrow_mut().typeahead(&text, now).cloned();
+        let Some(key) = matched_key else {
+            return;
+        };
+        let Some(&index) = self.key_index.get(&key) else {
+            return;
+        };
         if self.multiple || self.is_read_only() {
-            self.model.borrow_mut().set_active(key);
             self.refresh();
             self.focus_index(index);
         } else {
-            let mut next_model = self.model.borrow().clone();
+            let mut next_model = self.engine.borrow().clone_selection();
             let update = next_model.replace(key);
             if self.settle(
                 next_model,
@@ -782,7 +725,7 @@ impl ListboxInner {
         let key = slot.key.clone();
         let before = self.active_index();
         let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         let update = next_model.apply(SelectionEvent::Pointer {
             key,
             modifiers: event.modifiers(),
@@ -808,7 +751,7 @@ impl ListboxInner {
         }
         let proposed = event.proposed();
         let key = slot.key.clone();
-        let selected = self.model.borrow().is_selected(&key);
+        let selected = self.engine.borrow().selection().is_selected(&key);
         if proposed == selected {
             return;
         }
@@ -817,7 +760,7 @@ impl ListboxInner {
         }
         let before = self.active_index();
         let source = Some(ChangeSource::of_input(event.source(), None));
-        let mut next_model = self.model.borrow().clone();
+        let mut next_model = self.engine.borrow().clone_selection();
         let update = next_model.apply(SelectionEvent::Toggle(key));
         self.settle(
             next_model,

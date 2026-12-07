@@ -18,7 +18,8 @@ use zenui_behavior::menu::{
     RadioGroup,
 };
 use zenui_behavior::popup::{
-    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupStack, PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
 };
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{
@@ -364,6 +365,7 @@ pub(crate) struct PopupWiring {
 
 /// 菜单实例的组合根。
 pub(crate) struct MenuInner {
+    controller: Controller<MenuInner>,
     pub(crate) view: Signal<MenuView>,
     /// 事件阶段之外的查询镜像；信号只能在安装 runtime 时读取。
     snapshot: RefCell<MenuView>,
@@ -478,10 +480,24 @@ impl MenuHandle {
         });
     }
 
+    /// 指针按下落在所有菜单表面之外并携带输入来源。
+    pub fn outside_press_with_source(&self, source: ChangeSource) {
+        self.controller.write("outside_press", |inner| {
+            inner.dismiss_with_source(PopupEvent::OutsidePress { hit: None }, Some(source));
+        });
+    }
+
     /// 焦点移动到菜单子树之外。
     pub fn focus_left(&self) {
         self.controller.write("focus_left", |inner| {
             inner.dismiss_with_source(PopupEvent::FocusChanged { to: None }, None);
+        });
+    }
+
+    /// 焦点移动到菜单子树之外并携带焦点移动来源。
+    pub fn focus_left_with_source(&self, source: ChangeSource) {
+        self.controller.write("focus_left", |inner| {
+            inner.dismiss_with_source(PopupEvent::FocusChanged { to: None }, Some(source));
         });
     }
 
@@ -592,6 +608,7 @@ pub(crate) fn mount_menu(
     let captured = MenuView::capture(state, &builder.slots);
     let view = signal(captured.clone());
     let inner = Rc::new(MenuInner {
+        controller: handle.controller.clone(),
         view,
         snapshot: RefCell::new(captured),
         host: RefCell::new(host),
@@ -652,15 +669,22 @@ pub(crate) fn mount_dropdown(
     let view = signal(captured.clone());
     let trigger = element_ref();
     let panel = element_ref();
+    let ownership = if options.open.controlled().is_some() {
+        PopupOwnership::Controlled
+    } else {
+        PopupOwnership::Uncontrolled
+    };
     let mut stack = PopupStack::new();
     let id = stack
         .register(
             PopupConfig::new(panel)
                 .with_trigger(trigger)
+                .with_ownership(ownership)
                 .with_focus_restore(FocusRestore::Trigger),
         )
         .map_err(|_| MountError::Setup("the dropdown popup registration is exhausted"))?;
     let inner = Rc::new(MenuInner {
+        controller: handle.controller.clone(),
         view,
         snapshot: RefCell::new(captured),
         host: RefCell::new(host),
@@ -736,8 +760,16 @@ impl MenuInner {
             return;
         };
         let view = MenuView::capture(&state, &self.slots);
-        *self.snapshot.borrow_mut() = view.clone();
+        let changed = {
+            let mut snapshot = self.snapshot.borrow_mut();
+            let changed = *snapshot != view;
+            *snapshot = view.clone();
+            changed
+        };
         self.view.set(view);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 派发一个行为事件，并按需收敛受控值。
@@ -933,7 +965,8 @@ impl MenuInner {
             let mut dry = popup.stack.borrow().clone();
             let (_, changes) = dry.apply(event).into_parts();
             changes.into_iter().find_map(|change| match change {
-                PopupChange::Closed { reason, .. } => Some(reason),
+                PopupChange::Closed { reason, .. }
+                | PopupChange::DismissRequested { reason, .. } => Some(reason),
                 _ => None,
             })
         };
@@ -965,13 +998,14 @@ impl MenuInner {
             self.apply_menu_open(false);
             return;
         }
+        let controlled = self.open.controlled().is_some();
         let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
         if let Some(handler) = &self.on_open_change {
             handler.call(false, details.clone());
         }
         if details.is_canceled() {
-            if self.open.controlled().is_some() {
+            if controlled {
                 self.sync_open();
                 self.request_observation();
             }
@@ -979,18 +1013,15 @@ impl MenuInner {
         }
         let update = popup.stack.borrow_mut().apply(event);
         self.apply_popup_commands(update);
-        let desired = match self.open.controlled() {
-            Some(signal) => signal.get(),
-            None => false,
-        };
-        if !desired {
-            self.apply_menu_open(false);
+        if let Some(signal) = self.open.controlled() {
+            // 受控弹层只记录了关闭提案，尚未关闭也未归还焦点；按父级权威值
+            // 收敛：父级写 `false` 才提交关闭与焦点恢复，保持 `true` 则清除提案
+            // 且不产生关闭/重开或焦点回弹。
+            let desired = signal.get();
+            self.sync_menu_open(desired, reason);
+            self.request_observation();
         } else {
-            // 受控父级拒绝关闭：同一 gesture 内重新提交打开，并把焦点带回
-            // 活动项；弹层的 Escape 还焦点命令已经执行。
-            self.sync_popup(true, ChangeReason::Imperative);
-            self.apply_menu_open(true);
-            self.focus_active();
+            self.apply_menu_open(false);
         }
     }
 
@@ -1071,18 +1102,6 @@ impl MenuInner {
             if let Command::Focus(target) = command {
                 let _ = target.focus();
             }
-        }
-    }
-
-    fn focus_active(&self) {
-        let view = self.current_view();
-        let Some(active) = view.active else {
-            return;
-        };
-        if let Some(slots) = self.slots_at_level(&view.path)
-            && let Some(slot) = slots.get(active)
-        {
-            let _ = slot.element.focus();
         }
     }
 

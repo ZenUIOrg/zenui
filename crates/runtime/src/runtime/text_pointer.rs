@@ -140,6 +140,7 @@ impl Runtime {
         &mut self,
         target: EventTarget,
         hint: TextPressHint,
+        pointer_type: Option<zenui_view::PointerType>,
         modifiers: Modifiers,
     ) -> Result<TurnReport, DispatchError> {
         let EventTarget::Node(node) = target else {
@@ -183,7 +184,7 @@ impl Runtime {
             let mut caret_eligible = true;
             let mut finalize = None;
             if moved {
-                let result = self.move_focus(tree, focusable);
+                let result = self.move_focus(tree, focusable, FocusOrigin::Pointer(pointer_type));
                 caret_eligible = result.is_ok();
                 finalize = Some(result);
             }

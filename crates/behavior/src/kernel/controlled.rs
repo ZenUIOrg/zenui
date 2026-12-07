@@ -94,6 +94,7 @@ pub struct ControlledSync {
 type DiagnosticSink = Rc<dyn Fn(ControlledDiagnostic)>;
 
 struct PendingRequest<T> {
+    ask: u64,
     before: T,
     expected: T,
     reason: ChangeReason,
@@ -253,7 +254,12 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
 
     /// 安装显式诊断接收器；每条诊断在写入缓冲的同时也会通知该接收器。
     pub fn set_diagnostic_sink(&self, sink: impl Fn(ControlledDiagnostic) + 'static) {
-        self.inner.borrow_mut().diagnostic_sink = Some(Rc::new(sink));
+        // 先把旧闭包移出借用再释放，防止其 `Drop` 重入同一 `RefCell`。
+        let _old = self
+            .inner
+            .borrow_mut()
+            .diagnostic_sink
+            .replace(Rc::new(sink));
     }
 
     /// 取出并清空迄今记录的全部显式诊断。
@@ -276,7 +282,7 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         now: Duration,
         on_change: impl FnOnce(&T, ChangeDetails),
     ) -> ControlledOutcome {
-        let (my_ask, outer_changing, mode, before, details) = {
+        let (my_ask, outer_changing, mode, details) = {
             let mut inner = self.inner.borrow_mut();
             if inner.changing.as_ref() == Some(&next) {
                 return ControlledOutcome::Deduplicated;
@@ -289,13 +295,21 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             let source = resolve_source(reason, event_source, cause);
             let details = ChangeDetails::new(reason, source);
             let outer_changing = inner.changing.replace(next.clone());
-            (
-                my_ask,
-                outer_changing,
-                inner.mode,
-                inner.committed.clone(),
-                details,
-            )
+            // 在执行 `on_change` 之前先登记本次待回写请求，确保父级在回调内同步调用
+            // `sync()` 时也能匹配到本次请求的 `ChangeSource`。
+            if inner.mode == ControlledMode::Controlled && !inner.disposed {
+                let before = inner.committed.clone();
+                inner.pending = Some(PendingRequest {
+                    ask: my_ask,
+                    before,
+                    expected: next.clone(),
+                    reason,
+                    source,
+                    requested_at: now,
+                    awaiting_writeback: true,
+                });
+            }
+            (my_ask, outer_changing, inner.mode, details)
         };
 
         // 即使回调 panic 也必须还原外层 `changing`，避免后续请求被永久误判为重入同值。
@@ -321,6 +335,13 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             return ControlledOutcome::Superseded;
         }
         if details.is_canceled() {
+            if inner
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.ask == my_ask)
+            {
+                inner.pending = None;
+            }
             return ControlledOutcome::Canceled;
         }
         let source = details.source();
@@ -330,18 +351,13 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                 ControlledOutcome::Committed { source }
             }
             ControlledMode::Controlled => {
-                // 如果回调内部已经同步调用了 `sync` 并把父级值写成了目标值，
-                // 不再挂起未回写检查。
-                let already_synced = inner.committed != before;
-                if !already_synced && !inner.disposed {
-                    inner.pending = Some(PendingRequest {
-                        before,
-                        expected: next,
-                        reason,
-                        source,
-                        requested_at: now,
-                        awaiting_writeback: true,
-                    });
+                if inner.disposed
+                    && inner
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.ask == my_ask)
+                {
+                    inner.pending = None;
                 }
                 ControlledOutcome::Requested { source }
             }

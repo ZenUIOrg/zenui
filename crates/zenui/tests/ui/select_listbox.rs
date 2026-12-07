@@ -225,7 +225,14 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
                             })}
                             handle={handle}
                         />
-                        <button aria:label="Outside" on:click={move || outside.outside_press()}>"Outside"</button>
+                        <button
+                            aria:label="Outside"
+                            on:click={move |event: &mut ClickEvent| {
+                                let source =
+                                    ChangeSource::of_input(event.source(), event.pointer_type());
+                                outside.outside_press_with_source(source);
+                            }}
+                        >"Outside"</button>
                     </view>
                 }
             }
@@ -251,12 +258,13 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
         .expect("focused row");
     runtime.keydown_node(focused, Key::Escape).expect("escape");
 
-    // UIA ExpandCollapse 打开 + 控制器外部关闭。
+    // UIA ExpandCollapse 打开 + 真实鼠标外点关闭。
     let trigger = label_id(&runtime, "Choice");
     runtime
         .change_node_with_subject(trigger, true, ChangeSubject::Expanded)
         .expect("UIA expand");
-    runtime.click_label("Outside").expect("outside press");
+    let outside = label_id(&runtime, "Outside");
+    press_pointer(&mut runtime, outside, PointerType::Mouse);
 
     // 键盘 Delete 清空已选项（`clear-press` 暂映射到 `Press`，保留键盘来源）。
     let trigger = label_id(&runtime, "Choice");
@@ -273,11 +281,7 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
             (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
             (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
             (true, ChangeReason::TriggerPress, ChangeSource::Virtual),
-            (
-                false,
-                ChangeReason::OutsidePress,
-                ChangeSource::Programmatic
-            ),
+            (false, ChangeReason::OutsidePress, ChangeSource::Mouse),
         ]
     );
     assert_eq!(

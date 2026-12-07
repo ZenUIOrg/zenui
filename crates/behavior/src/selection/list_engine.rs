@@ -9,8 +9,8 @@
 //! - 内置 `Contains` / `StartsWith` / `None` 三种过滤策略、关键词匹配、可选相关度
 //!   打分排序与 `pinned` 永不过滤项（例如“新建条目”动作）；
 //! - 组合 [`SelectionModel`]、[`move_index`](crate::roving::move_index) 与
-//!   [`Typeahead`](zenui_runtime::Typeahead)，在跳过禁用项与外部 `blocked` 项的前提下
-//!   提供统一的高亮导航、typeahead 与选择过渡。
+//!   [`Typeahead`](zenui_runtime::Typeahead)，在按配置跳过禁用项的前提下提供统一的
+//!   高亮导航与 typeahead，并对外部 `blocked` 项仅拦截新增选择（保留高亮与取消选择）。
 //!
 //! 多层级联子菜单（`Menu`）、层级折叠树（`Tree`）与窗口化二维数据网格
 //! （`Table`/`DataGrid`）保持各自的专用结构与数据源，只按需复用 [`SelectionModel`]
@@ -26,7 +26,7 @@ use zenui_runtime::{Typeahead, TypeaheadItem};
 use crate::roving::{CollectionStep, move_index};
 
 use super::{
-    SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionOutcome,
+    SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
     SelectionOwnership, SelectionUpdate,
 };
 
@@ -105,6 +105,9 @@ pub struct ListEngineConfig {
     /// 查询过滤模式。
     pub filter: ListFilterMode,
     /// 非空查询时是否按匹配度（完全匹配 > 前缀匹配 > 子串匹配 > 关键词匹配）排序。
+    ///
+    /// 默认 `false`（匹配项保持原始顺序，与 UI SDK 默认布尔过滤一致）；设为 `true`
+    /// 时启用 ZenUI 扩展的四级相关度排序。
     pub rank_matches: bool,
     /// typeahead 累积超时时长，默认 500 ms。
     pub typeahead_timeout: Duration,
@@ -184,6 +187,8 @@ pub struct ListEngine<K> {
     visible_indices: Vec<usize>,
     known_labels: HashMap<K, String>,
     query: String,
+    /// 当前高亮/活动键，独立保存以支持 `skip_disabled(false)` 停留在禁用项上。
+    active: Option<K>,
     selection: SelectionModel<K>,
     typeahead: Typeahead,
     blocked: Option<BlockedPredicate<K>>,
@@ -215,6 +220,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             visible_indices: Vec::new(),
             known_labels: HashMap::new(),
             query: String::new(),
+            active: None,
             blocked: None,
         };
         engine.set_items(items);
@@ -292,7 +298,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
 
     /// 当前高亮/活动键。
     pub fn active(&self) -> Option<&K> {
-        self.selection.active()
+        self.active.as_ref()
     }
 
     /// 当前范围选择锚点键。
@@ -317,24 +323,129 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         &self.selection
     }
 
-    /// 显式设置高亮键；禁用项（在 `skip_disabled` 下）、外部阻塞项或不可见键返回 `false`。
-    pub fn set_active(&mut self, key: &K) -> bool {
-        let Some(item) = self.find_visible(key) else {
-            return false;
-        };
-        if !self.is_navigable(item) {
-            return false;
-        }
-        let update = self.selection.apply(SelectionEvent::SetActive(key.clone()));
-        matches!(
-            update.outcome(),
-            SelectionOutcome::Applied | SelectionOutcome::Unchanged
-        )
+    /// 克隆底层选择模型供组件适配层做可取消预览。
+    pub fn clone_selection(&self) -> SelectionModel<K> {
+        self.selection.clone()
     }
 
-    /// 按集合步进移动高亮键，自动跳过禁用项与外部阻塞项；移动成功时返回新的高亮键。
+    /// 用已通过取消检查的选择模型替换底层选择状态并同步活动键。
+    pub fn commit_selection(&mut self, selection: SelectionModel<K>) {
+        self.selection = selection;
+        if let Some(active) = self.selection.active() {
+            self.active = Some(active.clone());
+        } else if self.active.as_ref().is_some_and(|key| {
+            self.find_visible(key)
+                .is_none_or(|item| !self.is_navigable(item))
+        }) {
+            self.active = None;
+        }
+    }
+
+    /// 显式设置高亮键；不可见或在 `skip_disabled(true)` 下被禁用的键返回 `false`。
+    ///
+    /// 外部 `blocked` 项仍保持键盘可达，只拦截选择变更，不阻止高亮落焦。
+    pub fn set_active(&mut self, key: &K) -> bool {
+        let Some(disabled) = self
+            .find_visible(key)
+            .filter(|item| self.is_navigable(item))
+            .map(|item| item.disabled)
+        else {
+            return false;
+        };
+        self.active = Some(key.clone());
+        if !disabled {
+            let _ = self.selection.apply(SelectionEvent::SetActive(key.clone()));
+        }
+        true
+    }
+
+    /// 按集合步进移动高亮键；遵循 `skip_disabled`，并保持外部 `blocked` 项可达。
     pub fn move_active(&mut self, step: CollectionStep) -> Option<&K> {
         self.typeahead.reset();
+        let target_key = self.resolve_step(step, self.config.loop_navigation)?;
+        let _ = self.set_active(&target_key);
+        self.active.as_ref()
+    }
+
+    /// 在注入时钟读数 `now` 下执行 typeahead 字符查找并把高亮移到匹配项。
+    ///
+    /// 固定项（`pinned`）不参与 typeahead；外部 `blocked` 项仍可通过 typeahead 高亮。
+    pub fn typeahead(&mut self, text: &str, now: Duration) -> Option<&K> {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        let current_visible_pos = self.active.as_ref().and_then(|active| {
+            self.visible_indices
+                .iter()
+                .position(|&idx| &self.items[idx].key == active)
+        });
+        let skip_disabled = self.config.skip_disabled;
+        let candidates: Vec<TypeaheadItem<'_>> = self
+            .visible_indices
+            .iter()
+            .map(|&idx| {
+                let item = &self.items[idx];
+                let eligible = !item.pinned && (!skip_disabled || !item.disabled);
+                TypeaheadItem::new(&item.label, eligible)
+            })
+            .collect();
+        let matched_pos = self
+            .typeahead
+            .select(text, now, &candidates, current_visible_pos)?;
+        let matched_key = self.items[self.visible_indices[matched_pos]].key.clone();
+        let _ = self.set_active(&matched_key);
+        self.active.as_ref()
+    }
+
+    /// 清空 typeahead 累积缓冲。
+    pub fn clear_typeahead(&mut self) {
+        self.typeahead.reset();
+    }
+
+    /// 对底层 [`SelectionModel`] 应用一次选择事件。
+    ///
+    /// - 外部 `blocked` 谓词会拦截所有未选中被阻塞项的新增选择（含单选、切换、
+    ///   范围扩展、Shift 指针/键盘与 `SelectAll`），但仍允许取消已选中的阻塞项；
+    /// - 导航类事件（`SetActive`、无选择伴随的 `MoveActive`）保持对阻塞项及
+    ///   `skip_disabled(false)` 禁用项的可达性。
+    pub fn apply_selection(&mut self, event: SelectionEvent<K>) -> SelectionUpdate<K> {
+        match event {
+            SelectionEvent::SetActive(key) => {
+                let previous = self.active.clone();
+                if self.set_active(&key) {
+                    let outcome = if previous.as_ref() == Some(&key) {
+                        SelectionOutcome::Unchanged
+                    } else {
+                        SelectionOutcome::Applied
+                    };
+                    SelectionUpdate::new(self.selection.selected().to_vec(), outcome, false)
+                } else {
+                    SelectionUpdate::new(
+                        self.selection.selected().to_vec(),
+                        SelectionOutcome::Ignored,
+                        false,
+                    )
+                }
+            }
+            SelectionEvent::MoveActive { motion, modifiers } => {
+                self.apply_move_active(motion, modifiers)
+            }
+            other => self.apply_selection_with_blocked_mask(other),
+        }
+    }
+
+    /// 受控模式下由父级同步最终选择值。
+    pub fn sync_selected(&mut self, selected: impl IntoIterator<Item = K>) -> SelectionUpdate<K> {
+        let update = self.selection.set_selected(selected);
+        if self.active.is_none()
+            && let Some(active) = self.selection.active()
+        {
+            self.active = Some(active.clone());
+        }
+        update
+    }
+
+    fn resolve_step(&self, step: CollectionStep, loop_wrap: bool) -> Option<K> {
         let navigable: Vec<usize> = self
             .visible_indices
             .iter()
@@ -348,7 +459,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             CollectionStep::First => navigable[0],
             CollectionStep::Last => *navigable.last().expect("non-empty navigable"),
             CollectionStep::Delta(delta) => {
-                let current_pos = self.selection.active().and_then(|active| {
+                let current_pos = self.active.as_ref().and_then(|active| {
                     navigable
                         .iter()
                         .position(|&idx| &self.items[idx].key == active)
@@ -358,7 +469,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                         pos,
                         CollectionStep::Delta(delta),
                         navigable.len(),
-                        self.config.loop_navigation,
+                        loop_wrap,
                     )?,
                     None => {
                         if delta >= 0 {
@@ -371,65 +482,177 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                 navigable[next_pos]
             }
         };
-        let target_key = self.items[target_item_idx].key.clone();
-        let _ = self.selection.apply(SelectionEvent::SetActive(target_key));
-        self.selection.active()
+        Some(self.items[target_item_idx].key.clone())
     }
 
-    /// 在注入时钟读数 `now` 下执行 typeahead 字符查找并把高亮移到匹配项。
-    pub fn typeahead(&mut self, text: &str, now: Duration) -> Option<&K> {
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return None;
-        }
-        let current_visible_pos = self.selection.active().and_then(|active| {
-            self.visible_indices
-                .iter()
-                .position(|&idx| &self.items[idx].key == active)
-        });
-        let skip_disabled = self.config.skip_disabled;
-        let blocked = self.blocked.as_deref();
-        let candidates: Vec<TypeaheadItem<'_>> = self
-            .visible_indices
-            .iter()
-            .map(|&idx| {
-                let item = &self.items[idx];
-                let navigable =
-                    (!skip_disabled || !item.disabled) && !blocked.is_some_and(|p| p(&item.key));
-                TypeaheadItem::new(&item.label, navigable)
-            })
-            .collect();
-        let matched_pos = self
-            .typeahead
-            .select(text, now, &candidates, current_visible_pos)?;
-        let matched_key = self.items[self.visible_indices[matched_pos]].key.clone();
-        let _ = self.selection.apply(SelectionEvent::SetActive(matched_key));
-        self.selection.active()
-    }
-
-    /// 清空 typeahead 累积缓冲。
-    pub fn clear_typeahead(&mut self) {
-        self.typeahead.reset();
-    }
-
-    /// 对底层 [`SelectionModel`] 应用一次选择事件；若目标项被外部 `blocked` 谓词拦截
-    /// 且当前尚未被选中，则返回 `Ignored`。
-    pub fn apply_selection(&mut self, event: SelectionEvent<K>) -> SelectionUpdate<K> {
-        if let Some(target_key) = selection_target_key(&event)
-            && self.is_blocked_key(target_key)
-            && !self.selection.is_selected(target_key)
-        {
+    fn apply_move_active(
+        &mut self,
+        motion: SelectionMove,
+        modifiers: zenui_view::Modifiers,
+    ) -> SelectionUpdate<K> {
+        let step = match motion {
+            SelectionMove::First => CollectionStep::First,
+            SelectionMove::Last => CollectionStep::Last,
+            SelectionMove::Next => CollectionStep::Delta(1),
+            SelectionMove::Previous => CollectionStep::Delta(-1),
+        };
+        // Shift 范围扩展不首尾循环，避免选区跨越锚点断开。
+        let loop_wrap = self.config.loop_navigation && !modifiers.shift();
+        let Some(target) = self.resolve_step(step, loop_wrap) else {
             return SelectionUpdate::new(
                 self.selection.selected().to_vec(),
                 SelectionOutcome::Ignored,
                 false,
             );
+        };
+        let previous_active = self.active.clone();
+        let _ = self.set_active(&target);
+        let target_disabled = self.find_visible(&target).is_some_and(|item| item.disabled);
+        let target_blocked = self.is_blocked_key(&target) && !self.selection.is_selected(&target);
+
+        if self.config.mode == SelectionMode::Single && !modifiers.control() && !modifiers.meta() {
+            if target_disabled || target_blocked {
+                let outcome = if previous_active.as_ref() == Some(&target) {
+                    SelectionOutcome::Unchanged
+                } else {
+                    SelectionOutcome::Applied
+                };
+                return SelectionUpdate::new(self.selection.selected().to_vec(), outcome, false);
+            }
+            return self.apply_selection_with_blocked_mask(SelectionEvent::Replace(target));
         }
-        self.selection.apply(event)
+
+        if self.config.mode == SelectionMode::Multiple && modifiers.shift() {
+            let anchor_key = self
+                .selection
+                .anchor()
+                .cloned()
+                .or(previous_active.clone())
+                .unwrap_or_else(|| target.clone());
+            if !target_disabled && !target_blocked {
+                return self.apply_selection_with_blocked_mask(SelectionEvent::Extend {
+                    key: target,
+                    additive: false,
+                });
+            }
+            // 目标项本身被禁用或阻塞：仍对锚点到目标之间的非禁用非阻塞项执行范围选择。
+            let anchor_pos = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.items[idx].key == anchor_key);
+            let target_pos = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.items[idx].key == target);
+            if let (Some(a), Some(t)) = (anchor_pos, target_pos) {
+                let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
+                let range_keys: Vec<K> = self.visible_indices[lo..=hi]
+                    .iter()
+                    .map(|&idx| &self.items[idx])
+                    .filter(|item| {
+                        !item.disabled
+                            && (!self.is_blocked_key(&item.key)
+                                || self.selection.is_selected(&item.key))
+                    })
+                    .map(|item| item.key.clone())
+                    .collect();
+                let changed = range_keys.as_slice() != self.selection.selected();
+                if self.config.ownership.is_controlled() {
+                    let outcome = if changed || previous_active.as_ref() != Some(&target) {
+                        SelectionOutcome::Applied
+                    } else {
+                        SelectionOutcome::Unchanged
+                    };
+                    return SelectionUpdate::new(range_keys, outcome, changed);
+                }
+                if changed {
+                    return self.selection.set_selected(range_keys);
+                }
+            }
+        }
+
+        let outcome = if previous_active.as_ref() == Some(&target) {
+            SelectionOutcome::Unchanged
+        } else {
+            SelectionOutcome::Applied
+        };
+        SelectionUpdate::new(self.selection.selected().to_vec(), outcome, false)
     }
 
-    /// 受控模式下由父级同步最终选择值。
-    pub fn sync_selected(&mut self, selected: impl IntoIterator<Item = K>) -> SelectionUpdate<K> {
-        self.selection.set_selected(selected)
+    fn apply_selection_with_blocked_mask(
+        &mut self,
+        event: SelectionEvent<K>,
+    ) -> SelectionUpdate<K> {
+        if self.blocked.is_none() {
+            let update = self.selection.apply(event);
+            if update.outcome() != SelectionOutcome::Ignored
+                && let Some(active) = self.selection.active()
+            {
+                self.active = Some(active.clone());
+            }
+            return update;
+        }
+        // 把“被阻塞且尚未选中”的项临时标为不可选，使 Replace / Toggle / Extend /
+        // SelectAll / Shift 指针与键盘事件全部遵守 blocked，同时保留已选中阻塞项的
+        // 取消选择能力；在克隆上试跑避免 Ignored 路径误改既有 active/anchor。
+        let mut trial = self.selection.clone();
+        let masked_items: Vec<SelectionItem<K>> = self
+            .visible_indices
+            .iter()
+            .map(|&idx| {
+                let item = &self.items[idx];
+                let unselectable = item.disabled
+                    || (self.is_blocked_key(&item.key) && !trial.is_selected(&item.key));
+                if unselectable {
+                    SelectionItem::disabled(item.key.clone())
+                } else {
+                    SelectionItem::new(item.key.clone())
+                }
+            })
+            .collect();
+        trial.set_items(masked_items);
+        let update = trial.apply(event);
+        if update.outcome() == SelectionOutcome::Ignored {
+            return update;
+        }
+        let saved_trial_active = trial.active().cloned();
+        let real_items: Vec<SelectionItem<K>> = self
+            .visible_indices
+            .iter()
+            .map(|&idx| {
+                let item = &self.items[idx];
+                if item.disabled {
+                    SelectionItem::disabled(item.key.clone())
+                } else {
+                    SelectionItem::new(item.key.clone())
+                }
+            })
+            .collect();
+        trial.set_items(real_items);
+        if let Some(active) = saved_trial_active {
+            trial.set_active(active);
+        }
+        self.selection = trial;
+        if let Some(active) = self.selection.active() {
+            self.active = Some(active.clone());
+        }
+        update
+    }
+
+    fn sync_selection_items(&mut self) {
+        let selection_items: Vec<SelectionItem<K>> = self
+            .visible_indices
+            .iter()
+            .map(|&idx| {
+                let item = &self.items[idx];
+                if item.disabled {
+                    SelectionItem::disabled(item.key.clone())
+                } else {
+                    SelectionItem::new(item.key.clone())
+                }
+            })
+            .collect();
+        self.selection.set_items(selection_items);
     }
 
     fn find_visible(&self, key: &K) -> Option<&ListEngineItem<K>> {
@@ -446,10 +669,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
     }
 
     fn is_navigable(&self, item: &ListEngineItem<K>) -> bool {
-        if self.config.skip_disabled && item.disabled {
-            return false;
-        }
-        !self.is_blocked_key(&item.key)
+        !(self.config.skip_disabled && item.disabled)
     }
 
     fn recompute_visible(&mut self) {
@@ -479,32 +699,13 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             });
         }
         self.visible_indices = matched.into_iter().map(|(_, idx)| idx).collect();
-        let selection_items: Vec<SelectionItem<K>> = self
-            .visible_indices
-            .iter()
-            .map(|&idx| {
-                let item = &self.items[idx];
-                if item.disabled {
-                    SelectionItem::disabled(item.key.clone())
-                } else {
-                    SelectionItem::new(item.key.clone())
-                }
-            })
-            .collect();
-        self.selection.set_items(selection_items);
-    }
-}
-
-fn selection_target_key<K>(event: &SelectionEvent<K>) -> Option<&K> {
-    match event {
-        SelectionEvent::Replace(k)
-        | SelectionEvent::Toggle(k)
-        | SelectionEvent::Extend { key: k, .. }
-        | SelectionEvent::SetActive(k)
-        | SelectionEvent::Pointer { key: k, .. }
-        | SelectionEvent::Keyboard { key: k, .. } => Some(k),
-        SelectionEvent::SelectAll | SelectionEvent::Clear | SelectionEvent::MoveActive { .. } => {
-            None
+        self.sync_selection_items();
+        let active_still_valid = self.active.as_ref().is_some_and(|key| {
+            self.find_visible(key)
+                .is_some_and(|item| self.is_navigable(item))
+        });
+        if !active_still_valid {
+            self.active = self.selection.active().cloned();
         }
     }
 }

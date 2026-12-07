@@ -1,5 +1,5 @@
-//! A10-9 overlay host 公共边界验收：注册表、串行 `confirm`、宿主缺失/提前卸载诊断、
-//! 关闭原因与焦点归属，以及首次使用时懒挂载的 `toast`。
+//! overlay host 公共边界验收：注册表、串行 `confirm`、宿主缺失/提前卸载诊断、
+//! 多宿主交接、确认与 toast 交错、关闭原因与焦点归属，以及首次使用时懒挂载的 `toast`。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -346,4 +346,218 @@ fn programmatic_toast_mounts_toaster_entry_lazily_on_first_use_and_auto_dismisse
     assert!(!runtime.texts().iter().any(|t| t == "Saved"));
     assert!(runtime.texts().iter().any(|t| t == "Synced"));
     assert!(registry.take_diagnostics().is_empty());
+}
+
+#[test]
+fn confirm_toast_interleaving_on_settled_reentry_multi_host_and_explicit_unmount_work() {
+    let clock = FakeClock::new();
+    let registry = OverlayRegistry::new();
+    let answers: Rc<RefCell<Vec<ConfirmAnswer>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(clock);
+    runtime
+        .mount({
+            let registry = registry.clone();
+            let answers = Rc::clone(&answers);
+            move || {
+                let show_primary = signal(true);
+                let show_secondary = signal(true);
+                let reg_p = registry.clone();
+                let reg_s = registry.clone();
+                let reg_btn = registry.clone();
+                let ans_btn = Rc::clone(&answers);
+                let primary_branch = {
+                    let reg = reg_p.clone();
+                    move || {
+                        let reg = reg.clone();
+                        zenui::view::ChildrenFactory::from(move || {
+                            let reg = reg.clone();
+                            view! { <OverlayHost registry={reg} /> }
+                        })
+                    }
+                };
+                let secondary_branch = {
+                    let reg = reg_s.clone();
+                    move || {
+                        let reg = reg.clone();
+                        zenui::view::ChildrenFactory::from(move || {
+                            let reg = reg.clone();
+                            view! { <OverlayHost registry={reg} /> }
+                        })
+                    }
+                };
+                view! {
+                    <view>
+                        <button
+                            aria:label="Interleave"
+                            on:click={move || {
+                                let reg_cb = reg_btn.clone();
+                                let ans_cb = Rc::clone(&ans_btn);
+                                let q1 = reg_btn.confirm(
+                                    ConfirmRequest::new("First Q?", "Step 1")
+                                        .confirm_label("Yes 1")
+                                        .on_settled(move |_outcome| {
+                                            // `on_settled` 同步触发 toast + 新 confirm 不触发重入冲突。
+                                            let _ = reg_cb.toast(ToastRequest::new("From settled"));
+                                            let q3 = reg_cb.confirm(
+                                                ConfirmRequest::new("Third Q?", "Step 3")
+                                                    .confirm_label("Yes 3"),
+                                            );
+                                            ans_cb.borrow_mut().push(q3);
+                                        }),
+                                );
+                                // 在 q1 和 q2 之间插入 toast，消耗一个 registry id：验证 confirm 槽位奇偶不死锁。
+                                let _ = reg_btn.toast(ToastRequest::new("Middle toast"));
+                                let q2 = reg_btn.confirm(
+                                    ConfirmRequest::new("Second Q?", "Step 2")
+                                        .confirm_label("Yes 2"),
+                                );
+                                ans_btn.borrow_mut().push(q1);
+                                ans_btn.borrow_mut().push(q2);
+                            }}
+                        >"Interleave"</button>
+                        <button
+                            aria:label="Drop Primary"
+                            on:click={move || show_primary.set(false)}
+                        >"Drop Primary"</button>
+                        <button
+                            aria:label="Drop Secondary"
+                            on:click={move || show_secondary.set(false)}
+                        >"Drop Secondary"</button>
+                        <Show when={show_primary}>{primary_branch()}</Show>
+                        <Show when={show_secondary}>{secondary_branch()}</Show>
+                    </view>
+                }
+            }
+        })
+        .expect("mount dual hosts");
+
+    // 触发 confirm(q1) -> toast -> confirm(q2)。
+    runtime.click_label("Interleave").expect("interleave");
+    assert!(runtime.texts().iter().any(|t| t == "First Q?"));
+    assert!(runtime.texts().iter().any(|t| t == "Middle toast"));
+
+    // 点击确认 q1：q1 的 on_settled 追加 toast("From settled") 与 q3；q2 必须立刻挂载并可见。
+    let yes1 = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Yes 1")
+        .expect("Yes 1")
+        .id();
+    press_pointer(&mut runtime, yes1, PointerType::Mouse);
+    assert!(runtime.texts().iter().any(|t| t == "Second Q?"));
+    assert!(runtime.texts().iter().any(|t| t == "From settled"));
+    assert_eq!(answers.borrow().len(), 3);
+    assert_eq!(answers.borrow()[0].confirmed(), Some(true));
+    assert!(!answers.borrow()[1].is_settled());
+    assert!(!answers.borrow()[2].is_settled());
+
+    // 显式 `registry.unmount(active_confirm)`（经 runtime 任务回调在合法 turn 内执行）
+    // 结算 q2 并立即晋升 q3。
+    let scope = runtime.task_scope();
+    let q2_entry_id = registry
+        .entries()
+        .into_iter()
+        .find(|entry| entry.kind == OverlayEntryKind::Confirm)
+        .expect("active confirm entry")
+        .id;
+    let unmount_q2 = runtime.spawn_task(scope, |_| ()).expect("spawn unmount q2");
+    let reg_u1 = registry.clone();
+    runtime
+        .task_done(unmount_q2, move |_| {
+            assert!(reg_u1.unmount(q2_entry_id));
+            Ok(())
+        })
+        .expect("done unmount q2");
+    runtime.settle_tasks().expect("settle unmount q2");
+    assert_eq!(
+        answers.borrow()[1].outcome(),
+        Some(ConfirmOutcome {
+            confirmed: false,
+            reason: ChangeReason::Imperative,
+            source: ChangeSource::Programmatic,
+        })
+    );
+    assert!(runtime.texts().iter().any(|t| t == "Third Q?"));
+    assert!(!answers.borrow()[2].is_settled());
+
+    // 显式 `registry.unmount(toaster)` 关闭 ToastHost；随后再次 toast 可重新懒挂载。
+    let toaster_id = registry
+        .entries()
+        .into_iter()
+        .find(|entry| entry.kind == OverlayEntryKind::Toaster)
+        .expect("toaster entry")
+        .id;
+    let unmount_toast = runtime
+        .spawn_task(scope, |_| ())
+        .expect("spawn unmount toaster");
+    let reg_u2 = registry.clone();
+    runtime
+        .task_done(unmount_toast, move |_| {
+            assert!(reg_u2.unmount(toaster_id));
+            Ok(())
+        })
+        .expect("done unmount toaster");
+    runtime.settle_tasks().expect("settle unmount toaster");
+    assert!(
+        !registry
+            .entries()
+            .iter()
+            .any(|entry| entry.kind == OverlayEntryKind::Toaster)
+    );
+    let reborn_toast = runtime
+        .spawn_task(scope, |_| ())
+        .expect("spawn reborn toast");
+    let reg_u3 = registry.clone();
+    runtime
+        .task_done(reborn_toast, move |_| {
+            assert!(reg_u3.toast(ToastRequest::new("Reborn toast")).is_some());
+            Ok(())
+        })
+        .expect("done reborn toast");
+    runtime.settle_tasks().expect("settle reborn toast");
+    assert!(runtime.texts().iter().any(|t| t == "Reborn toast"));
+
+    // 确认 q3 完成以退出模态层，再验证双宿主热交接（主宿主先卸载时次宿主接管）。
+    let yes3 = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Yes 3")
+        .expect("Yes 3")
+        .id();
+    press_pointer(&mut runtime, yes3, PointerType::Mouse);
+    assert_eq!(answers.borrow()[2].confirmed(), Some(true));
+
+    // 多宿主交接：先卸载主宿主，次宿主仍保持 `has_host() == true` 且可继续承载 confirm。
+    runtime.click_label("Drop Primary").expect("drop primary");
+    assert!(registry.has_host());
+    let handoff_slot: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let ask_handoff = runtime
+        .spawn_task(scope, |_| ())
+        .expect("spawn handoff confirm");
+    let reg_u4 = registry.clone();
+    let slot_u4 = Rc::clone(&handoff_slot);
+    runtime
+        .task_done(ask_handoff, move |_| {
+            *slot_u4.borrow_mut() =
+                Some(reg_u4.confirm(ConfirmRequest::new("Handoff Q?", "Handled by secondary")));
+            Ok(())
+        })
+        .expect("done handoff confirm");
+    runtime.settle_tasks().expect("settle handoff confirm");
+    let handoff_q = handoff_slot.borrow().clone().expect("handoff answer");
+    assert!(!handoff_q.is_settled());
+    assert!(runtime.texts().iter().any(|t| t == "Handoff Q?"));
+    // 完成 handoff_q 并卸载次宿主后，注册表才进入无宿主状态。
+    let cancel_id = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Cancel")
+        .expect("Cancel")
+        .id();
+    press_pointer(&mut runtime, cancel_id, PointerType::Mouse);
+    assert_eq!(handoff_q.confirmed(), Some(false));
+    runtime
+        .click_label("Drop Secondary")
+        .expect("drop secondary");
+    assert!(!registry.has_host());
 }

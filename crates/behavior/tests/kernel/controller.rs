@@ -1,4 +1,4 @@
-//! A10-4 统一控制器内核测试：attach/detach、代际 stale、未挂载诊断、跨实例监听与 `ChangeOptions`。
+//! 统一控制器内核测试：attach/detach、代际 stale、未挂载诊断、跨实例监听与 `ChangeOptions`。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -166,6 +166,25 @@ fn listeners_survive_remount_and_support_reentrant_reads_and_unsubscribe() {
     sub.unsubscribe();
     assert!(ctrl.detach(token2));
     assert_eq!(observed.borrow().len(), 5);
+
+    // 监听器 A 在通知批内退订监听器 B，B 本轮不得再运行。
+    let sub_b: Rc<RefCell<Option<zenui_behavior::kernel::ControllerSubscription>>> =
+        Rc::new(RefCell::new(None));
+    let b_hits = Rc::new(Cell::new(0usize));
+    let _sub_a = ctrl.subscribe({
+        let sub_b = Rc::clone(&sub_b);
+        move || {
+            if let Some(b) = sub_b.borrow_mut().take() {
+                b.unsubscribe();
+            }
+        }
+    });
+    *sub_b.borrow_mut() = Some(ctrl.subscribe({
+        let b_hits = Rc::clone(&b_hits);
+        move || b_hits.set(b_hits.get() + 1)
+    }));
+    ctrl.notify();
+    assert_eq!(b_hits.get(), 0);
 }
 
 #[test]

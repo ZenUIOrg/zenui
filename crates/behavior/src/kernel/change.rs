@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use zenui_view::{EventSource, PointerType};
+use zenui_view::{EventSource, FocusOrigin, PointerType};
 
 /// 一次变化是怎么被引起的。
 ///
@@ -33,8 +33,9 @@ pub enum ChangeSource {
     Programmatic,
     /// 代理（AI agent）的调用，以及它引起的变化。
     ///
-    /// 今天没有生产产生者：所有 `resolve_source` 调用点都传 `cause: None`，
-    /// 也没有来源作用域 API。内核规则已实现，接线留给后续批次。
+    /// 由显式来源（例如 [`ChangeOptions::with_source`](crate::kernel::ChangeOptions::with_source)
+    /// 或 [`ActionDetails::new`](crate::kernel::ActionDetails::new)）
+    /// 传入，并在 [`resolve_source`] 中优先于具体输入事件沿整条因果链传递。
     Agent,
 }
 
@@ -58,6 +59,18 @@ impl ChangeSource {
             | EventSource::Menu
             | EventSource::Tray
             | EventSource::Window => Self::Virtual,
+        }
+    }
+
+    /// 从焦点事件的输入来源读出变化来源。
+    pub const fn of_focus_origin(origin: FocusOrigin) -> Self {
+        match origin {
+            FocusOrigin::Programmatic => Self::Programmatic,
+            FocusOrigin::Keyboard => Self::Keyboard,
+            FocusOrigin::Pointer(Some(PointerType::Mouse)) => Self::Mouse,
+            FocusOrigin::Pointer(Some(PointerType::Touch)) => Self::Touch,
+            FocusOrigin::Pointer(Some(PointerType::Pen)) => Self::Pen,
+            FocusOrigin::Pointer(None) | FocusOrigin::Accessibility => Self::Virtual,
         }
     }
 

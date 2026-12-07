@@ -1677,6 +1677,28 @@ fn inside_anchor_fallback_places_overlay_inside_tall_anchor_when_neither_side_fi
     assert_eq!(rect.height, 80.0);
     assert!(rect.y >= anchor.y && rect.bottom() <= anchor.bottom());
     assert!(rect.y >= 8.0 && rect.bottom() <= 300.0 - 8.0);
+
+    // `collision="clamp"` 不允许走 inside-anchor 回退，保持请求侧并仅在安全边距内夹紧。
+    let mut clamp_attrs = placement_attrs("bottom", "start", 4.0);
+    clamp_attrs.push(text_attr("collision", "clamp"));
+    let clamp_snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-pad", "", 100.0, 10.0, Vec::new()),
+            boxed(2, "canvas", "", 200.0, 280.0, Vec::new()),
+            overlay(3, Some(2), clamp_attrs, vec![panel(4, 100.0, 80.0)]),
+        ],
+    )]);
+    let clamp_scene = build(&clamp_snap);
+    let clamp_placement = placement_of(&clamp_scene, 3);
+    assert!(!clamp_placement.inside());
+    assert!(!clamp_placement.flipped());
+    assert_eq!(clamp_placement.side(), PlacementSide::Bottom);
 }
 
 #[test]
