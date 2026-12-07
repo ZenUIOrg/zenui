@@ -1,0 +1,354 @@
+//! A10-5 受控/非受控收敛与 dev 诊断测试。
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use zenui_behavior::kernel::{
+    ChangeReason, ChangeSource, ControlledDiagnostic, ControlledDiagnosticKind, ControlledList,
+    ControlledOutcome, ControlledSync, ControlledValue, DEFAULT_WRITEBACK_GRACE, FakeClock,
+};
+use zenui_macro::view;
+use zenui_runtime::{Runtime, mount_cx};
+
+#[test]
+fn missing_writeback_produces_explicit_diagnostic_after_grace_window() {
+    let clock = FakeClock::new();
+    let seen_sink = Rc::new(RefCell::new(Vec::<ControlledDiagnostic>::new()));
+    let open = ControlledValue::controlled("Dialog", "open", false);
+    open.set_diagnostic_sink({
+        let seen_sink = Rc::clone(&seen_sink);
+        move |diag| seen_sink.borrow_mut().push(diag)
+    });
+
+    // 父级回调既不写回也不取消，受控值停在 false。
+    let outcome = open.request(
+        true,
+        ChangeReason::TriggerPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        |_next, _details| {},
+    );
+    assert_eq!(
+        outcome,
+        ControlledOutcome::Requested {
+            source: ChangeSource::Mouse,
+        }
+    );
+    assert!(open.has_pending_writeback());
+    assert_eq!(
+        open.next_writeback_deadline(),
+        Some(DEFAULT_WRITEBACK_GRACE)
+    );
+
+    // 宽限未满前不告警。
+    clock.advance(DEFAULT_WRITEBACK_GRACE - Duration::from_millis(1));
+    assert!(open.poll_writeback(clock.now()).is_none());
+    assert!(open.take_diagnostics().is_empty());
+
+    // 到达宽限后产出显式诊断且只报告一次。
+    clock.advance(Duration::from_millis(1));
+    let expected = ControlledDiagnostic {
+        component: "Dialog",
+        key: "open",
+        reason: ChangeReason::TriggerPress,
+        source: ChangeSource::Mouse,
+        kind: ControlledDiagnosticKind::MissingWriteback,
+    };
+    assert_eq!(open.poll_writeback(clock.now()), Some(expected.clone()));
+    assert_eq!(open.take_diagnostics(), vec![expected.clone()]);
+    assert_eq!(*seen_sink.borrow(), vec![expected]);
+    assert!(!open.has_pending_writeback());
+    assert!(open.poll_writeback(clock.now()).is_none());
+}
+
+#[test]
+fn canceled_or_synced_controlled_request_produces_no_diagnostic_and_preserves_source() {
+    let clock = FakeClock::new();
+    let open = ControlledValue::controlled("Popover", "open", false);
+
+    // 取消的请求合法拒绝变更，不期待父级回写。
+    let canceled = open.request(
+        true,
+        ChangeReason::TriggerPress,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        |_next, details| details.cancel(),
+    );
+    assert_eq!(canceled, ControlledOutcome::Canceled);
+    assert!(!open.has_pending_writeback());
+    assert!(open.check_writeback_now().is_none());
+
+    // 父级在宽限内回写目标值：解除告警并沿用请求的输入来源。
+    let requested = open.request(
+        true,
+        ChangeReason::TriggerPress,
+        Some(ChangeSource::Touch),
+        None,
+        clock.now(),
+        |_next, _details| {},
+    );
+    assert_eq!(
+        requested,
+        ControlledOutcome::Requested {
+            source: ChangeSource::Touch,
+        }
+    );
+    clock.advance(Duration::from_millis(50));
+    let synced = open.sync(true);
+    assert_eq!(
+        synced,
+        ControlledSync {
+            changed: true,
+            source: Some(ChangeSource::Touch),
+        }
+    );
+    assert!(!open.has_pending_writeback());
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(open.poll_writeback(clock.now()).is_none());
+    assert!(open.take_diagnostics().is_empty());
+
+    // 父级若打开后又立即关回旧值，只要期间离开过旧值就不误报。
+    let _ = open.request(
+        false,
+        ChangeReason::EscapeKey,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        |_next, _details| {},
+    );
+    let _ = open.sync(false);
+    let _ = open.sync(true);
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(open.poll_writeback(clock.now()).is_none());
+}
+
+#[test]
+fn request_inside_callback_supersedes_outer_request() {
+    let clock = FakeClock::new();
+
+    // 非受控模式：外层请求 25，回调内 clamp 到 20，最终提交必须是 20。
+    let value = ControlledValue::uncontrolled("Slider", "value", 10_i32);
+    let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let inner_outcome = Rc::new(Cell::new(None));
+    let outer_outcome = value.request(
+        25,
+        ChangeReason::TrackPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        {
+            let value = value.clone();
+            let seen = Rc::clone(&seen);
+            let inner_outcome = Rc::clone(&inner_outcome);
+            let now = clock.now();
+            move |next, _details| {
+                seen.borrow_mut().push(*next);
+                if *next > 20 {
+                    let res = value.request(
+                        20,
+                        ChangeReason::Imperative,
+                        None,
+                        None,
+                        now,
+                        |clamped, _d| {
+                            seen.borrow_mut().push(*clamped);
+                        },
+                    );
+                    inner_outcome.set(Some(res));
+                }
+            }
+        },
+    );
+    assert_eq!(
+        inner_outcome.get(),
+        Some(ControlledOutcome::Committed {
+            source: ChangeSource::Programmatic,
+        })
+    );
+    assert_eq!(outer_outcome, ControlledOutcome::Superseded);
+    assert_eq!(value.value(), 20);
+    assert_eq!(*seen.borrow(), vec![25, 20]);
+
+    // 受控模式：内层 clamp 请求占先，父级回写 20 时沿用内层来源而不报外层未回写。
+    let controlled = ControlledValue::controlled("Slider", "value", 10_i32);
+    let controlled_outer = controlled.request(
+        25,
+        ChangeReason::TrackPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        {
+            let controlled = controlled.clone();
+            let now = clock.now();
+            move |next, _details| {
+                if *next > 20 {
+                    let res = controlled.request(
+                        20,
+                        ChangeReason::Shortcut,
+                        Some(ChangeSource::Keyboard),
+                        None,
+                        now,
+                        |_clamped, _d| {},
+                    );
+                    assert_eq!(
+                        res,
+                        ControlledOutcome::Requested {
+                            source: ChangeSource::Keyboard,
+                        }
+                    );
+                }
+            }
+        },
+    );
+    assert_eq!(controlled_outer, ControlledOutcome::Superseded);
+    assert_eq!(
+        controlled.sync(20),
+        ControlledSync {
+            changed: true,
+            source: Some(ChangeSource::Keyboard),
+        }
+    );
+    assert!(controlled.check_writeback_now().is_none());
+}
+
+#[test]
+fn same_value_reentrant_request_is_deduplicated_and_respects_outer_commit_or_cancel() {
+    let clock = FakeClock::new();
+
+    // 外层提交：回调内以相同目标值再次请求被去重，不重入回调，由外层提交。
+    let value = ControlledValue::uncontrolled("Tabs", "value", "a".to_owned());
+    let calls = Rc::new(Cell::new(0usize));
+    let nested_outcome = Rc::new(Cell::new(None));
+    let outer = value.request(
+        "b".to_owned(),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Mouse),
+        None,
+        clock.now(),
+        {
+            let value = value.clone();
+            let calls = Rc::clone(&calls);
+            let nested_outcome = Rc::clone(&nested_outcome);
+            let now = clock.now();
+            move |next, _details| {
+                calls.set(calls.get() + 1);
+                let res = value.request(
+                    next.clone(),
+                    ChangeReason::Imperative,
+                    None,
+                    None,
+                    now,
+                    |_n, _d| {
+                        calls.set(calls.get() + 1);
+                    },
+                );
+                nested_outcome.set(Some(res));
+            }
+        },
+    );
+    assert_eq!(nested_outcome.get(), Some(ControlledOutcome::Deduplicated));
+    assert_eq!(
+        outer,
+        ControlledOutcome::Committed {
+            source: ChangeSource::Mouse,
+        }
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(value.value(), "b");
+
+    // 外层取消：回调内以相同目标值重入同样被去重，最终随外层一起取消、保留旧值。
+    let cancel_nested = Rc::new(Cell::new(None));
+    let canceled = value.request(
+        "c".to_owned(),
+        ChangeReason::ItemPress,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        {
+            let value = value.clone();
+            let cancel_nested = Rc::clone(&cancel_nested);
+            let now = clock.now();
+            move |next, details| {
+                let res = value.request(
+                    next.clone(),
+                    ChangeReason::Imperative,
+                    None,
+                    None,
+                    now,
+                    |_n, _d| unreachable!("deduplicated request must not invoke callback"),
+                );
+                cancel_nested.set(Some(res));
+                details.cancel();
+            }
+        },
+    );
+    assert_eq!(cancel_nested.get(), Some(ControlledOutcome::Deduplicated));
+    assert_eq!(canceled, ControlledOutcome::Canceled);
+    assert_eq!(value.value(), "b");
+}
+
+#[test]
+fn owner_cleanup_forgets_pending_controlled_writeback() {
+    let clock = FakeClock::new();
+    let controlled = ControlledValue::controlled("Select", "open", false);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount({
+            let controlled = controlled.clone();
+            let clock = clock.clone();
+            move || {
+                let mut cx = mount_cx()?;
+                controlled.bind_owner(&mut cx)?;
+                let _ = controlled.request(
+                    true,
+                    ChangeReason::TriggerPress,
+                    Some(ChangeSource::Mouse),
+                    None,
+                    clock.now(),
+                    |_next, _details| {},
+                );
+                view! {
+                    root = ::zenui_runtime;
+                    <text>"mounted"</text>
+                }
+            }
+        })
+        .expect("mount");
+    assert!(controlled.has_pending_writeback());
+
+    runtime.quit().expect("quit runs owner cleanup");
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(!controlled.has_pending_writeback());
+    assert!(controlled.poll_writeback(clock.now()).is_none());
+    assert!(controlled.take_diagnostics().is_empty());
+}
+
+#[test]
+fn controlled_list_preserves_rc_identity_while_items_are_unchanged() {
+    let mut list = ControlledList::new(vec!["alpha".to_owned(), "beta".to_owned()]);
+    let initial = list.current();
+    assert_eq!(list.revision(), 0);
+
+    // 传入新分配的 Vec / 切片，内容一致时保持完全相同的 Rc 指针身份。
+    let same_slice = list.sync(&["alpha".to_owned(), "beta".to_owned()]);
+    assert!(Rc::ptr_eq(&initial, &same_slice));
+    assert_eq!(list.revision(), 0);
+
+    let same_owned = list.sync_owned(vec!["alpha".to_owned(), "beta".to_owned()]);
+    assert!(Rc::ptr_eq(&initial, &same_owned));
+    assert_eq!(list.revision(), 0);
+
+    // 顺序或元素发生变化时发布新身份并推进修订号。
+    let reordered = list.sync(&["beta".to_owned(), "alpha".to_owned()]);
+    assert!(!Rc::ptr_eq(&initial, &reordered));
+    assert_eq!(list.revision(), 1);
+    assert_eq!(list.as_slice(), &["beta".to_owned(), "alpha".to_owned()]);
+
+    // 之后再次传入新顺序的等价切片，继续复用新快照身份。
+    let stable_again = list.sync_owned(vec!["beta".to_owned(), "alpha".to_owned()]);
+    assert!(Rc::ptr_eq(&reordered, &stable_again));
+    assert_eq!(list.revision(), 1);
+}

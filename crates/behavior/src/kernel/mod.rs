@@ -18,6 +18,7 @@ pub mod change;
 mod clock;
 mod command;
 mod context;
+pub mod controlled;
 pub mod controller;
 mod host;
 
@@ -30,6 +31,10 @@ pub use change::{
 pub use clock::{Clock, FakeClock, HostClock};
 pub use command::{Command, CommandError, CommandKind, CommandTarget};
 pub use context::BehaviorCx;
+pub use controlled::{
+    ControlledDiagnostic, ControlledDiagnosticKind, ControlledList, ControlledMode,
+    ControlledOutcome, ControlledSync, ControlledValue, DEFAULT_WRITEBACK_GRACE,
+};
 pub use controller::{
     ChangeOptions, Controller, ControllerDiagnostic, ControllerDiagnosticKind,
     ControllerSubscription, ControllerToken,

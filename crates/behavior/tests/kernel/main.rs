@@ -6,6 +6,7 @@
 #![allow(unused_braces)]
 
 mod clock;
+mod controlled;
 mod controller;
 mod field;
 mod host;
