@@ -187,8 +187,9 @@ impl<T: 'static> LiveProp<T> {
                 .collect::<Vec<_>>();
             (old_value, version, next, bindings)
         };
-        drop(_old_value);
+        // 先完成扇出交付，再释放旧值：即使旧值 `T::Drop` 发生 panic，全部活动绑定也已同步到新值。
         self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
+        drop(_old_value);
         true
     }
 
@@ -354,19 +355,34 @@ fn run_release_slots(slots: impl IntoIterator<Item = ReleaseFn>) {
 impl<T: Clone + 'static> LiveProp<T> {
     /// 按需克隆当前值，不建立响应式依赖。
     pub fn get(&self) -> T {
-        (*self.inner.borrow().value).clone()
+        let current = Rc::clone(&self.inner.borrow().value);
+        (*current).clone()
     }
 
     /// 原地修改当前值；只有闭包返回 `true` 时才推进本地版本并通知活动绑定。
+    ///
+    /// 修改在借用外的暂存副本上执行：若闭包 panic、重入写入更新版本或释放通道，
+    /// 不会污染已提交值与绑定视图的一致性。
     pub fn update(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
-        let (version, value_snapshot, bindings_snapshot) = {
-            let mut inner = self.inner.borrow_mut();
+        let (before_version, current) = {
+            let inner = self.inner.borrow();
             if !inner.alive {
                 return false;
             }
-            if !f(Rc::make_mut(&mut inner.value)) {
+            (inner.version, Rc::clone(&inner.value))
+        };
+        let mut candidate = (*current).clone();
+        drop(current);
+        if !f(&mut candidate) {
+            return false;
+        }
+        let (old_value, version, value_snapshot, bindings_snapshot) = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.alive || inner.version != before_version {
                 return false;
             }
+            let next = Rc::new(candidate);
+            let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
             inner.version = inner.version.saturating_add(1);
             let version = inner.version;
             let bindings = inner
@@ -375,9 +391,10 @@ impl<T: Clone + 'static> LiveProp<T> {
                 .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (version, Rc::clone(&inner.value), bindings)
+            (old_value, version, next, bindings)
         };
         self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
+        drop(old_value);
         true
     }
 }
@@ -402,8 +419,9 @@ impl<T: PartialEq + 'static> LiveProp<T> {
                 .collect::<Vec<_>>();
             (old_value, version, next, bindings)
         };
-        drop(_old_value);
+        // 先完成扇出交付，再释放旧值：即使旧值 `T::Drop` 发生 panic，全部活动绑定也已同步到新值。
         self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
+        drop(_old_value);
         true
     }
 }

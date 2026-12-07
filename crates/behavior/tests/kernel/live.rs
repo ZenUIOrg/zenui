@@ -395,3 +395,67 @@ fn live_prop_on_release_dropping_binding_does_not_reenter_refcell() {
     inactive.unbind();
     assert_eq!(disposed_release.get(), 1);
 }
+
+#[test]
+fn live_prop_update_panic_and_old_value_drop_panic_keep_bindings_consistent() {
+    // 1. `update` 闭包在修改副本后 panic：已提交值、版本号与绑定视图均不得被半变更污染。
+    let prop = LiveProp::new(10_i32);
+    let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let _b = prop.bind({
+        let seen = Rc::clone(&seen);
+        move |v| seen.borrow_mut().push(*v)
+    });
+    let v_before = prop.version();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = prop.update(|v| {
+            *v = 99;
+            panic!("boom inside update");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(prop.get(), 10);
+    assert_eq!(prop.version(), v_before);
+    assert_eq!(*seen.borrow(), vec![10]);
+    assert!(prop.set(99));
+    assert_eq!(*seen.borrow(), vec![10, 99]);
+
+    // 2. `set` / `set_unchecked` 替换旧值时旧值 `Drop` panic：全部活动绑定仍先收到新值，不会跳过扇出。
+    struct PanicDropVal {
+        id: i32,
+        should_panic: bool,
+    }
+    impl PartialEq for PanicDropVal {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Drop for PanicDropVal {
+        fn drop(&mut self) {
+            if self.should_panic {
+                panic!("boom in old value drop");
+            }
+        }
+    }
+
+    let prop2 = LiveProp::new(PanicDropVal {
+        id: 1,
+        should_panic: true,
+    });
+    let seen2 = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let _b2 = prop2.bind({
+        let seen2 = Rc::clone(&seen2);
+        move |v| seen2.borrow_mut().push(v.id)
+    });
+    let set_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = prop2.set(PanicDropVal {
+            id: 2,
+            should_panic: false,
+        });
+    }));
+    assert!(set_panicked.is_err());
+    assert_eq!(
+        *seen2.borrow(),
+        vec![1, 2],
+        "fanout to bindings must complete before dropping the old value"
+    );
+}

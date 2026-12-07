@@ -1314,3 +1314,70 @@ fn attach_host_without_overlay_host_reports_no_host_for_toast_and_rolls_back_on_
         "second confirm on_settled callback must still run when first panics"
     );
 }
+
+#[test]
+fn hosted_confirm_settles_with_window_hidden_when_host_window_hides() {
+    let reg = OverlayRegistry::new();
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.declare_windows({
+        let reg = reg.clone();
+        move |catalog| {
+            let reg = reg.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let reg = reg.clone();
+                view! { <OverlayHost registry={reg} /> }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare overlay host window");
+    let window = rt.show("main").expect("show overlay host window");
+
+    let settled_outcome: Rc<RefCell<Option<ConfirmOutcome>>> = Rc::new(RefCell::new(None));
+    let answer_slot: Rc<RefCell<Option<ConfirmAnswer>>> = Rc::new(RefCell::new(None));
+    let scope = rt.task_scope();
+    let t = rt.spawn_task(scope, |_| ()).expect("spawn confirm");
+    rt.task_done(t, {
+        let reg = reg.clone();
+        let settled_outcome = Rc::clone(&settled_outcome);
+        let answer_slot = Rc::clone(&answer_slot);
+        move |_| {
+            let out = Rc::clone(&settled_outcome);
+            let answer = reg.confirm(
+                ConfirmRequest::new("Hide Window?", "Pending confirmation").on_settled(
+                    move |outcome| {
+                        *out.borrow_mut() = Some(outcome);
+                    },
+                ),
+            );
+            *answer_slot.borrow_mut() = Some(answer);
+            Ok(())
+        }
+    })
+    .expect("task confirm");
+    rt.settle_tasks().expect("settle confirm");
+    assert!(
+        answer_slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| !a.is_settled()),
+        "confirm must stay active while window is visible"
+    );
+
+    rt.hide(window).expect("hide overlay host window");
+
+    let expected = ConfirmOutcome {
+        confirmed: false,
+        reason: ChangeReason::WindowHidden,
+        source: ChangeSource::Programmatic,
+    };
+    assert_eq!(
+        answer_slot.borrow().as_ref().and_then(|a| a.outcome()),
+        Some(expected)
+    );
+    assert_eq!(*settled_outcome.borrow(), Some(expected));
+    assert!(
+        reg.entries().is_empty(),
+        "confirm entry must be removed after WindowHidden settlement"
+    );
+}

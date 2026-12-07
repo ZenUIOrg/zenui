@@ -8,7 +8,7 @@
 //!
 //! 嵌套 popover 由父控制器级联关闭：子控制器注册在父控制器上，父项提交
 //! 关闭后子项以 `ParentClose` 强制关闭，受控子项也随父项消失并补一次
-//! `on_open_change(false)`。每个控制器仍持有自己的弹层栈；跨控制器的模态
+//! `on_open_change(false, details)`。每个控制器仍持有自己的弹层栈；跨控制器的模态
 //! 屏障不在本层模拟。
 
 use std::cell::RefCell;
@@ -987,8 +987,6 @@ impl PopoverController {
             if let Some(open_cause) = open_cause {
                 core.cause = open_cause;
                 core.hover_open = open_cause == OpenCause::Hover;
-            } else if !target_open {
-                core.hover_open = false;
             }
             let mut ignored = Vec::new();
             let (mut changed, mut children) = core.apply_event(event, &mut ignored);

@@ -579,3 +579,111 @@ fn controlled_value_drop_reentry_does_not_borrow_conflict() {
     assert!(drop_reads.get() > before);
     *owner.borrow_mut() = None;
 }
+
+#[test]
+fn controlled_value_clone_panic_and_replaced_pending_drop_stay_consistent() {
+    #[derive(Debug)]
+    struct FallibleVal {
+        id: u32,
+        panic_on_clone: Rc<Cell<bool>>,
+        owner: Rc<RefCell<Option<ControlledValue<FallibleVal>>>>,
+        reenter_dispose_on_drop: Rc<Cell<bool>>,
+    }
+
+    impl PartialEq for FallibleVal {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Clone for FallibleVal {
+        fn clone(&self) -> Self {
+            if self.panic_on_clone.get() {
+                panic!("boom in T::clone");
+            }
+            Self {
+                id: self.id,
+                panic_on_clone: Rc::clone(&self.panic_on_clone),
+                owner: Rc::clone(&self.owner),
+                reenter_dispose_on_drop: Rc::clone(&self.reenter_dispose_on_drop),
+            }
+        }
+    }
+
+    impl Drop for FallibleVal {
+        fn drop(&mut self) {
+            if self.reenter_dispose_on_drop.replace(false)
+                && let Some(cv) = self.owner.borrow().as_ref()
+            {
+                cv.dispose();
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+    let panic_on_clone = Rc::new(Cell::new(false));
+    let owner: Rc<RefCell<Option<ControlledValue<FallibleVal>>>> = Rc::new(RefCell::new(None));
+    let reenter_dispose = Rc::new(Cell::new(false));
+    let mk = |id: u32| FallibleVal {
+        id,
+        panic_on_clone: Rc::clone(&panic_on_clone),
+        owner: Rc::clone(&owner),
+        reenter_dispose_on_drop: Rc::clone(&reenter_dispose),
+    };
+
+    // 1. `T::clone` 发生 panic 时不得残留 `changing` 或脏 `pending`；随后相同值的请求必须正常运行。
+    let cv = ControlledValue::controlled("Input", "value", mk(1));
+    *owner.borrow_mut() = Some(cv.clone());
+    panic_on_clone.set(true);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = cv.request(
+            mk(2),
+            ChangeReason::InputChange,
+            Some(ChangeSource::Keyboard),
+            None,
+            clock.now(),
+            |_, _| unreachable!("callback must not run if clone panics"),
+        );
+    }));
+    assert!(panicked.is_err());
+    panic_on_clone.set(false);
+    assert!(!cv.has_pending_writeback());
+
+    let callback_ran = Rc::new(Cell::new(false));
+    let outcome = cv.request(
+        mk(2),
+        ChangeReason::InputChange,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        {
+            let ran = Rc::clone(&callback_ran);
+            move |_, _| ran.set(true)
+        },
+    );
+    assert!(callback_ran.get());
+    assert_eq!(
+        outcome,
+        ControlledOutcome::Requested {
+            source: ChangeSource::Keyboard,
+        }
+    );
+
+    // 2. 第二次请求替换旧 `pending` 时，旧 `pending` 延后到外层请求完成后才析构，
+    //    不会在 `on_change` 之前重入 `dispose()` 干扰本轮回调。
+    reenter_dispose.set(true);
+    let second_ran = Rc::new(Cell::new(false));
+    let _ = cv.request(
+        mk(3),
+        ChangeReason::InputChange,
+        Some(ChangeSource::Keyboard),
+        None,
+        clock.now(),
+        {
+            let ran = Rc::clone(&second_ran);
+            move |_, _| ran.set(true)
+        },
+    );
+    assert!(second_ran.get());
+    *owner.borrow_mut() = None;
+}

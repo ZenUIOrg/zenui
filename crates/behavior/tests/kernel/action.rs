@@ -429,3 +429,94 @@ fn action_runner_drops_hooks_and_errors_outside_borrow() {
     runner.clear_error();
     assert_eq!(err_drops.get(), 1);
 }
+
+#[test]
+fn action_runner_error_drop_reentry_and_panic_do_not_corrupt_state() {
+    struct DisposeOnDrop {
+        runner: ActionRunner<DisposeOnDrop, FakeClock>,
+        should_dispose: bool,
+        should_panic: bool,
+    }
+    impl Drop for DisposeOnDrop {
+        fn drop(&mut self) {
+            if self.should_dispose {
+                self.runner.dispose();
+            }
+            if self.should_panic {
+                panic!("boom in E::Drop");
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+
+    // 1. `run_sync` 释放旧错误时 `E::Drop` 重入 `dispose()`：用户动作绝不能再被执行。
+    let r1: ActionRunner<DisposeOnDrop, FakeClock> = ActionRunner::new(clock.clone());
+    let _ = r1.run_sync(
+        ChangeSource::Mouse,
+        |_| {
+            Err(DisposeOnDrop {
+                runner: r1.clone(),
+                should_dispose: true,
+                should_panic: false,
+            })
+        },
+        |_| {},
+    );
+    let ran = Rc::new(Cell::new(false));
+    let out = r1.run_sync(
+        ChangeSource::Mouse,
+        {
+            let ran = Rc::clone(&ran);
+            move |_| {
+                ran.set(true);
+                Ok(true)
+            }
+        },
+        |_| {},
+    );
+    assert_eq!(out, SyncActionOutcome::Rejected);
+    assert!(!ran.get());
+
+    // 2. `start` 释放旧错误时 `E::Drop` 重入 `dispose()`：必须返回 `None`，不发放失效令牌。
+    let r2: ActionRunner<DisposeOnDrop, FakeClock> = ActionRunner::new(clock.clone());
+    let _ = r2.run_sync(
+        ChangeSource::Mouse,
+        |_| {
+            Err(DisposeOnDrop {
+                runner: r2.clone(),
+                should_dispose: true,
+                should_panic: false,
+            })
+        },
+        |_| {},
+    );
+    assert!(r2.start(ChangeSource::Keyboard).is_none());
+    assert!(!r2.is_pending());
+
+    // 3. `start` 释放旧错误时 `E::Drop` 发生 panic：运行器不得卡死在 `is_pending() == true`。
+    let r3: ActionRunner<DisposeOnDrop, FakeClock> = ActionRunner::new(clock);
+    let _ = r3.run_sync(
+        ChangeSource::Mouse,
+        |_| {
+            Err(DisposeOnDrop {
+                runner: r3.clone(),
+                should_dispose: false,
+                should_panic: true,
+            })
+        },
+        |_| {},
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = r3.start(ChangeSource::Mouse);
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !r3.is_pending(),
+        "panicking old error drop during start must not wedge ActionRunner pending"
+    );
+    let tok = r3
+        .start(ChangeSource::Mouse)
+        .expect("can still start cleanly");
+    assert!(r3.complete(tok, Ok(()), |_| {}));
+}

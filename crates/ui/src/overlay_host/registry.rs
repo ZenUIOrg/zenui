@@ -187,7 +187,7 @@ impl ConfirmRequest {
 pub struct ConfirmOutcome {
     /// 用户是否点击确认；取消、Escape、无宿主或宿主提前卸载均为 `false`。
     pub confirmed: bool,
-    /// 关闭该确认对话框的原因（`ClosePress`、`EscapeKey`、`Unmount` 或 `Imperative`）。
+    /// 关闭该确认对话框的原因（`ClosePress`、`EscapeKey`、`WindowHidden`、`WindowClosed`、`Unmount` 或 `Imperative`）。
     pub reason: ChangeReason,
     /// 引起该结果的来源。
     pub source: ChangeSource,

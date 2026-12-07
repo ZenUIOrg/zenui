@@ -286,29 +286,28 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         now: Duration,
         on_change: impl FnOnce(&T, ChangeDetails),
     ) -> ControlledOutcome {
-        let (my_ask, outer_changing, mode, details, old_pending) = {
+        let (my_ask, outer_changing, mode, details, replaced_pending) = {
             let mut inner = self.inner.borrow_mut();
             if inner.changing.as_ref() == Some(&next) {
                 drop(inner);
                 return ControlledOutcome::Deduplicated;
             }
-            inner.asked = inner.asked.saturating_add(1);
-            let my_ask = inner.asked;
             if inner.committed == next {
+                inner.asked = inner.asked.saturating_add(1);
                 drop(inner);
                 return ControlledOutcome::Unchanged;
             }
+            // 先完成全部可能 panic 的 `T::clone`，再做不可失败的原子字段替换，避免半变更态。
+            let next_changing = next.clone();
             let source = resolve_source(reason, event_source, cause);
-            let details = ChangeDetails::new(reason, source);
-            let outer_changing = inner.changing.replace(next.clone());
-            // 在执行 `on_change` 之前先登记本次待回写请求，确保父级在回调内同步调用
-            // `sync()` 时也能匹配到本次请求的 `ChangeSource`。
-            let old_pending = if inner.mode == ControlledMode::Controlled && !inner.disposed {
+            let next_ask = inner.asked.saturating_add(1);
+            let pending_entry = if inner.mode == ControlledMode::Controlled && !inner.disposed {
                 let before = inner.committed.clone();
-                inner.pending.replace(PendingRequest {
-                    ask: my_ask,
+                let expected = next.clone();
+                Some(PendingRequest {
+                    ask: next_ask,
                     before,
-                    expected: next.clone(),
+                    expected,
                     reason,
                     source,
                     requested_at: now,
@@ -317,12 +316,26 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             } else {
                 None
             };
-            (my_ask, outer_changing, inner.mode, details, old_pending)
+            inner.asked = next_ask;
+            let details = ChangeDetails::new(reason, source);
+            let outer_changing = inner.changing.replace(next_changing);
+            // 在执行 `on_change` 之前先登记本次待回写请求，确保父级在回调内同步调用
+            // `sync()` 时也能匹配到本次请求的 `ChangeSource`。
+            let replaced_pending = match pending_entry {
+                Some(entry) => inner.pending.replace(entry),
+                None => None,
+            };
+            (
+                next_ask,
+                outer_changing,
+                inner.mode,
+                details,
+                replaced_pending,
+            )
         };
-        drop(old_pending);
 
-        // 即使回调 panic 也必须还原外层 `changing`，并清掉本次尚未结算的 `pending`，
-        // 避免后续请求被误判为重入同值或留下永不回写的幽灵诊断。
+        // 紧接借用释放立即挂载 `ChangingGuard`（延后至本次请求结算完毕再释放 `replaced_pending`），
+        // 避免旧待确认值的 `Drop` 在 `on_change` 前重入破坏本轮状态，且回调 panic 时必能干净还原。
         struct ChangingGuard<T> {
             inner: Rc<RefCell<ControlledInner<T>>>,
             outer: Option<T>,
@@ -331,14 +344,16 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
         }
         impl<T> Drop for ChangingGuard<T> {
             fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
                 let (old_changing, old_pending) = {
                     let mut inner = self.inner.borrow_mut();
                     let old_changing = std::mem::replace(&mut inner.changing, self.outer.take());
-                    let old_pending = if !self.completed
-                        && inner
-                            .pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.ask == self.ask)
+                    let old_pending = if inner
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.ask == self.ask)
                     {
                         inner.pending.take()
                     } else {
@@ -357,11 +372,11 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
             completed: false,
         };
         on_change(&next, details.clone());
-        guard.completed = true;
-        drop(guard);
 
-        let (outcome, old_committed, old_pending) = {
+        let (outcome, old_changing, old_committed, old_pending) = {
             let mut inner = self.inner.borrow_mut();
+            let old_changing = std::mem::replace(&mut inner.changing, guard.outer.take());
+            guard.completed = true;
             let asked_inside = inner.asked != my_ask;
             if asked_inside {
                 // 若内层请求直接命中 `committed` 返回 `Unchanged` 而未覆盖 `pending`，
@@ -375,7 +390,12 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                 } else {
                     None
                 };
-                (ControlledOutcome::Superseded, None, old_pending)
+                (
+                    ControlledOutcome::Superseded,
+                    old_changing,
+                    None,
+                    old_pending,
+                )
             } else if details.is_canceled() {
                 let old_pending = if inner
                     .pending
@@ -386,7 +406,7 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                 } else {
                     None
                 };
-                (ControlledOutcome::Canceled, None, old_pending)
+                (ControlledOutcome::Canceled, old_changing, None, old_pending)
             } else {
                 let source = details.source();
                 match mode {
@@ -394,6 +414,7 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                         let old_committed = std::mem::replace(&mut inner.committed, next);
                         (
                             ControlledOutcome::Committed { source },
+                            old_changing,
                             Some(old_committed),
                             None,
                         )
@@ -409,13 +430,21 @@ impl<T: Clone + PartialEq + 'static> ControlledValue<T> {
                         } else {
                             None
                         };
-                        (ControlledOutcome::Requested { source }, None, old_pending)
+                        (
+                            ControlledOutcome::Requested { source },
+                            old_changing,
+                            None,
+                            old_pending,
+                        )
                     }
                 }
             }
         };
+        drop(guard);
+        drop(old_changing);
         drop(old_committed);
         drop(old_pending);
+        drop(replaced_pending);
         outcome
     }
 

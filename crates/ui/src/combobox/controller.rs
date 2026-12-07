@@ -536,14 +536,6 @@ pub(crate) fn mount(
     Ok(inner)
 }
 
-/// 用户取消语义的关闭来源；组合框据此恢复未提交文本。
-fn cancels_text(reason: ChangeReason) -> bool {
-    matches!(
-        reason,
-        ChangeReason::EscapeKey | ChangeReason::OutsidePress | ChangeReason::FocusOut
-    )
-}
-
 impl ComboboxInner {
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled_read.clone().read_once().unwrap_or(true)
@@ -799,7 +791,9 @@ impl ComboboxInner {
                         closes.push(reason);
                     }
                     let _ = self.input.clear_active_descendant();
-                    if cancels_text(reason) {
+                    // 在已提交关闭的唯一出口还原未提交草稿（含受控延迟写回关闭）；
+                    // 仅项提交关闭保留刚选中的文案。
+                    if !self.initializing.get() && reason != ChangeReason::ItemPress {
                         self.cancel_pending();
                     }
                 }
@@ -872,7 +866,8 @@ impl ComboboxInner {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
-        if self.is_disabled() {
+        // 禁用仅阻止打开；已打开的组合框在被禁用后仍必须允许关闭。
+        if open && self.is_disabled() {
             return false;
         }
         let id = self.id;
@@ -901,9 +896,7 @@ impl ComboboxInner {
 
     pub(crate) fn toggle(&self, source: Option<ChangeSource>) {
         if self.is_open() {
-            if self.request_open(false, ChangeReason::TriggerPress, source) && !self.is_open() {
-                self.cancel_pending();
-            }
+            let _ = self.request_open(false, ChangeReason::TriggerPress, source);
         } else {
             let _ = self.request_open(true, ChangeReason::TriggerPress, source);
         }
@@ -999,27 +992,41 @@ impl ComboboxInner {
             return;
         }
         event.consume();
-        if self.is_disabled() {
+        let proposed = event.proposed();
+        if proposed && self.is_disabled() {
             return;
         }
-        let proposed = event.proposed();
         let source = Some(ChangeSource::of_input(event.source(), None));
         self.sync_open();
         if proposed != self.is_open() {
-            let proceeded = self.request_open(proposed, ChangeReason::TriggerPress, source);
-            if proceeded && !proposed && !self.is_open() {
-                self.cancel_pending();
-            }
+            let _ = self.request_open(proposed, ChangeReason::TriggerPress, source);
         }
     }
 
     pub(crate) fn input_key(&self, event: &mut KeyEvent) {
-        if self.is_disabled() {
-            return;
-        }
         let modifiers = event.modifiers();
         let repeat = event.repeat();
         if modifiers.control() || modifiers.meta() {
+            return;
+        }
+        if self.is_disabled() {
+            // 禁用后阻止打开与编辑，但已打开弹层仍接受 Escape 与 Alt+ArrowUp 关闭。
+            if self.is_open() {
+                if modifiers.alt() && event.key() == Key::ArrowUp {
+                    event.consume();
+                    let _ = self.request_open(
+                        false,
+                        ChangeReason::EscapeKey,
+                        Some(ChangeSource::Keyboard),
+                    );
+                } else if !modifiers.alt() && event.key() == Key::Escape {
+                    event.consume();
+                    if !repeat {
+                        let _ =
+                            self.dispatch_change(PopupEvent::Escape, Some(ChangeSource::Keyboard));
+                    }
+                }
+            }
             return;
         }
         if modifiers.alt() {
@@ -1037,15 +1044,12 @@ impl ComboboxInner {
                 // Alt+ArrowUp 是组合框的关闭键，与 Escape 同义。
                 Key::ArrowUp => {
                     event.consume();
-                    if self.is_open()
-                        && self.request_open(
+                    if self.is_open() {
+                        let _ = self.request_open(
                             false,
                             ChangeReason::EscapeKey,
                             Some(ChangeSource::Keyboard),
-                        )
-                        && !self.is_open()
-                    {
-                        self.cancel_pending();
+                        );
                     }
                 }
                 _ => {}
@@ -1288,9 +1292,7 @@ impl ComboboxInner {
                 }
             }
             CommitPolicy::Selection => {
-                if self.request_open(false, ChangeReason::InputCommit, source) && !self.is_open() {
-                    self.cancel_pending();
-                }
+                let _ = self.request_open(false, ChangeReason::InputCommit, source);
             }
             CommitPolicy::Text => {
                 let _ = self.request_open(false, ChangeReason::InputCommit, source);

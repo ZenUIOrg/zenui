@@ -948,3 +948,239 @@ fn controlled_combobox_toggle_keeps_draft_when_parent_ignores_close() {
         "controlled combobox Enter with no match must not revert draft when parent keeps popup open"
     );
 }
+
+#[test]
+fn combobox_deferred_controlled_close_cancels_draft_and_disabled_combobox_allows_close() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. 受控 Combobox 的延迟写回关闭：经 toggle / UIA collapse / 无匹配 Enter 提议关闭，
+    //    父级不在本回合同步写回、而在后续回合把 `open_sig` 置 `false` 时，提交关闭必须还原未提交草稿。
+    for mode in ["toggle", "uia_collapse", "enter_no_match"] {
+        let handle = ComboboxHandle::new();
+        let open_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount({
+            let handle = handle.clone();
+            let open_sig_slot = Rc::clone(&open_sig_slot);
+            move || {
+                let open_sig = signal(true);
+                *open_sig_slot.borrow_mut() = Some(open_sig);
+                view! {
+                    <Combobox
+                        label="DeferredClose"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().open(open_sig)}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount deferred close combobox");
+
+        let input = rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("DeferredClose")
+            .expect("input")
+            .id();
+        rt.focus_node(input).expect("focus");
+        rt.insert_text_node(input, "zzz")
+            .expect("type unmatched draft");
+
+        match mode {
+            "toggle" => {
+                let chevron = rt
+                    .presentation()
+                    .expect("snapshot")
+                    .find_label("Hide options")
+                    .expect("chevron")
+                    .id();
+                press_pointer(&mut rt, chevron, PointerType::Mouse);
+            }
+            "uia_collapse" => {
+                rt.change_node_with_subject(input, false, ChangeSubject::Expanded)
+                    .expect("uia collapse");
+            }
+            "enter_no_match" => {
+                rt.keydown_node(input, Key::Enter).expect("enter");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            handle.is_open(),
+            "{mode}: still open before parent writeback"
+        );
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some("zzz"),
+            "{mode}: draft kept while popup remains open"
+        );
+
+        // 父级在后续独立回合写回 open = false。
+        let open_sig = open_sig_slot.borrow().expect("open_sig");
+        let scope = rt.task_scope();
+        let t = rt.spawn_task(scope, |_| ()).expect("spawn close writeback");
+        rt.task_done(t, move |_| {
+            open_sig.set(false);
+            Ok(())
+        })
+        .expect("task close writeback");
+        rt.settle_tasks().expect("settle writeback");
+        rt.settle_observations().expect("settle observations");
+        assert!(!handle.is_open(), "{mode}: closed after deferred writeback");
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some(""),
+            "{mode}: deferred controlled close must restore uncommitted draft"
+        );
+    }
+
+    // 2. 已打开的 Combobox 随后被禁用：仍必须允许经句柄与浮层 dismiss 路径关闭
+    //    （并还原未提交草稿），而禁止在禁用态重新打开（包括受控模式下的关闭/重开提案）。
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+    for close_way in ["handle_close", "outside_press", "controlled_handle_close"] {
+        let handle = ComboboxHandle::new();
+        let disabled_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let open_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let open_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+        let controlled = close_way == "controlled_handle_close";
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount({
+            let handle = handle.clone();
+            let disabled_slot = Rc::clone(&disabled_slot);
+            let open_slot = Rc::clone(&open_slot);
+            let open_events = Rc::clone(&open_events);
+            move || {
+                let disabled = signal(false);
+                *disabled_slot.borrow_mut() = Some(disabled);
+                let mut options = ComboboxOptions::new().disabled(disabled);
+                if controlled {
+                    let open_sig = signal(true);
+                    *open_slot.borrow_mut() = Some(open_sig);
+                    let events = Rc::clone(&open_events);
+                    options = options.open(open_sig).on_open_change(
+                        move |next: bool, details: ChangeDetails| {
+                            events.borrow_mut().push((next, details.reason()));
+                            open_sig.set(next);
+                        },
+                    );
+                } else {
+                    options = options.open(true);
+                }
+                view! {
+                    <Combobox
+                        label="DisableWhileOpen"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={options}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount disable-while-open combobox");
+
+        let input = rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("DisableWhileOpen")
+            .expect("input")
+            .id();
+        rt.focus_node(input).expect("focus input");
+        rt.input("DisableWhileOpen", "draft-before-disable")
+            .expect("type draft before disable");
+        assert!(handle.is_open());
+
+        let disabled = disabled_slot.borrow().expect("disabled signal");
+        let scope = rt.task_scope();
+        let t_dis = rt.spawn_task(scope, |_| ()).expect("spawn disable");
+        rt.task_done(t_dis, move |_| {
+            disabled.set(true);
+            Ok(())
+        })
+        .expect("task disable");
+        rt.settle_tasks().expect("settle disable");
+        assert!(handle.is_open());
+
+        match close_way {
+            "handle_close" | "controlled_handle_close" => {
+                let t_close = rt.spawn_task(scope, |_| ()).expect("spawn close");
+                let h = handle.clone();
+                rt.task_done(t_close, move |_| {
+                    h.close();
+                    Ok(())
+                })
+                .expect("task close");
+                rt.settle_tasks().expect("settle close");
+            }
+            "outside_press" => {
+                let t_close = rt.spawn_task(scope, |_| ()).expect("spawn outside");
+                let h = handle.clone();
+                rt.task_done(t_close, move |_| {
+                    h.outside_press();
+                    Ok(())
+                })
+                .expect("task outside");
+                rt.settle_tasks().expect("settle outside");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !handle.is_open(),
+            "{close_way}: disabled Combobox must still allow close intents"
+        );
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some(""),
+            "{close_way}: closing disabled Combobox must restore uncommitted draft"
+        );
+        if controlled {
+            assert_eq!(
+                *open_events.borrow(),
+                vec![(false, ChangeReason::Imperative)],
+                "controlled disabled close must deliver on_open_change(false)"
+            );
+        }
+
+        // 禁用态下不得重新打开。
+        let t_open = rt.spawn_task(scope, |_| ()).expect("spawn reopen");
+        let h = handle.clone();
+        rt.task_done(t_open, move |_| {
+            h.open();
+            Ok(())
+        })
+        .expect("task reopen");
+        rt.settle_tasks().expect("settle reopen");
+        assert!(
+            !handle.is_open(),
+            "{close_way}: disabled Combobox must continue blocking open intents"
+        );
+        if controlled {
+            assert_eq!(
+                *open_events.borrow(),
+                vec![(false, ChangeReason::Imperative)],
+                "controlled disabled open must not emit on_open_change(true)"
+            );
+        }
+    }
+}

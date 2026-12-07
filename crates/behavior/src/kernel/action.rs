@@ -321,14 +321,22 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         action: impl FnOnce(ActionDetails) -> Result<bool, E>,
         on_done: impl FnOnce(ActionDetails),
     ) -> SyncActionOutcome {
-        let _old_error = {
+        let old_error = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed || inner.active_generation.is_some() {
                 return SyncActionOutcome::Rejected;
             }
             inner.error.take()
         };
-        drop(_old_error);
+        drop(old_error);
+        // 释放旧错误期间 `E::Drop` 可能重入 `dispose` 或 `start`；执行用户动作前重新校验存活与空闲。
+        let blocked = {
+            let inner = self.inner.borrow();
+            inner.disposed || inner.active_generation.is_some()
+        };
+        if blocked {
+            return SyncActionOutcome::Rejected;
+        }
         let details = ActionDetails::new(source);
         match action(details) {
             Ok(true) => {
@@ -359,35 +367,36 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
     /// 返回的 [`ActionToken`] 携带代际与触发来源，供异步完成后传入
     /// [`complete`](Self::complete)。
     pub fn start(&self, source: ChangeSource) -> Option<ActionToken> {
-        let (token, _old_hook, _old_error) = {
+        // 先取走并释放旧错误与残余取消钩子，再重新校验并提交 `active_generation`：
+        // 若 `E::Drop` 重入 `dispose`/`start` 或发生 panic，绝不留下无令牌的永久 pending 状态。
+        let (old_hook, old_error) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed || inner.active_generation.is_some() {
                 return None;
             }
-            let runner_id = inner.runner_id;
-            let generation = inner.next_generation;
-            inner.next_generation = inner.next_generation.saturating_add(1);
-            let now = inner.clock.now();
-            let delay = inner.config.announce_delay;
-            inner.active_generation = Some(generation);
-            inner.active_source = Some(source);
-            inner.announce_deadline = Some(now.saturating_add(delay));
-            inner.announced = false;
-            let old_hook = inner.cancel_hook.take();
-            let old_error = inner.error.take();
-            (
-                ActionToken {
-                    runner_id,
-                    generation,
-                    source,
-                },
-                old_hook,
-                old_error,
-            )
+            (inner.cancel_hook.take(), inner.error.take())
         };
-        drop(_old_hook);
-        drop(_old_error);
-        Some(token)
+        drop(old_hook);
+        drop(old_error);
+
+        let mut inner = self.inner.borrow_mut();
+        if inner.disposed || inner.active_generation.is_some() {
+            return None;
+        }
+        let runner_id = inner.runner_id;
+        let generation = inner.next_generation;
+        inner.next_generation = inner.next_generation.saturating_add(1);
+        let now = inner.clock.now();
+        let delay = inner.config.announce_delay;
+        inner.active_generation = Some(generation);
+        inner.active_source = Some(source);
+        inner.announce_deadline = Some(now.saturating_add(delay));
+        inner.announced = false;
+        Some(ActionToken {
+            runner_id,
+            generation,
+            source,
+        })
     }
 
     /// 为当前活动异步动作登记取消钩子；当动作取消或组件卸载时调用一次。

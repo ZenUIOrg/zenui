@@ -1041,3 +1041,88 @@ fn controlled_hover_popover_sync_open_does_not_steal_focus() {
         "controlled hover-open Popover must not steal focus into the panel"
     );
 }
+
+#[test]
+fn controlled_hover_popover_retains_hover_close_when_parent_ignores_close_proposal() {
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let log: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let log = Rc::clone(&log);
+        move || {
+            let open_sig = signal(false);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .triggers(PopoverTrigger::HOVER)
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        log.borrow_mut().push((open, details.reason()));
+                        // 只接受打开，故意忽略关闭提案（保持 open_sig = true）。
+                        if open {
+                            open_sig.set(true);
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="Away">"Away"</button>
+                    <Popover
+                        label="Hover controlled panel"
+                        trigger_label="Hover controlled trigger"
+                        controller={ctrl}
+                        trigger={trigger("Hover controlled")}
+                    >
+                        <text>"Hover body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount controlled hover popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let trigger_id = label_id(&rt, "Hover controlled trigger");
+    let away = label_id(&rt, "Away");
+
+    // 悬停进入打开，移出提出关闭但父级忽略；再次悬停并移出必须仍能发出 TriggerHover 关闭提案。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    assert!(ctrl.is_open());
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(away),
+    );
+    assert!(ctrl.is_open());
+
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(away),
+    );
+    assert!(ctrl.is_open());
+
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerHover),
+            (false, ChangeReason::TriggerHover),
+            (false, ChangeReason::TriggerHover),
+        ],
+        "ignored close proposal must not clear hover_open before close commits"
+    );
+}
