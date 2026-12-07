@@ -573,3 +573,215 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         "canceled autocomplete selection does not overwrite input"
     );
 }
+
+#[test]
+fn combobox_open_change_details_alt_arrow_up_sources_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().on_open_change(
+                            move |open: bool, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((open, details.reason(), details.source()));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            },
+                        )}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    // 1. 触控点击输入框打开 -> TriggerPress + Touch。
+    press_pointer(&mut runtime, input, PointerType::Touch);
+    // 2. 键入草稿后取消 Alt+ArrowUp 关闭 -> 公开回调收到 EscapeKey + Keyboard，取消保留打开与草稿。
+    runtime.focus_node(input).expect("focus");
+    runtime.insert_text_node(input, "app").expect("type draft");
+    cancel_next.set(true);
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("canceled alt+up");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true),
+        "canceled Alt+ArrowUp keeps combobox open"
+    );
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("app"),
+        "canceled Alt+ArrowUp does not wipe pending draft"
+    );
+
+    // 3. 放开 cancel 后再按 Alt+ArrowUp -> EscapeKey + Keyboard 关闭并还原文本。
+    cancel_next.set(false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("alt+up close");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(false)
+    );
+
+    // 4. 键盘 ArrowDown 打开 -> TriggerPress + Keyboard；选项触控点击关闭 -> ItemPress + Touch。
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    press_pointer(&mut runtime, apple, PointerType::Touch);
+
+    // 5. 展开按钮鼠标点击打开 -> TriggerPress + Mouse；Tab 离开关闭 -> FocusOut + Keyboard。
+    let chevron = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Show options")
+        .expect("chevron")
+        .id();
+    press_pointer(&mut runtime, chevron, PointerType::Mouse);
+    runtime.focus_node(input).expect("focus");
+    runtime.keydown_node(input, Key::Tab).expect("tab close");
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::ItemPress, ChangeSource::Touch),
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+            (false, ChangeReason::FocusOut, ChangeSource::Keyboard),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回本次打开提案，外部 signal 写入 + settle_observations 仍可收敛。
+    let controlled_log: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let log = Rc::clone(&controlled_log);
+            move || {
+                let open = signal(false);
+                let write = open;
+                view! {
+                    <view>
+                        <Combobox
+                            label="Fruit"
+                            value={ComboboxText::Uncontrolled(String::new())}
+                            selected={Vec::<String>::new()}
+                            items={items()}
+                            on_input={|_text: String| {}}
+                            on_select={|_key: Option<String>, _| {}}
+                            options={ComboboxOptions::new().open(open).on_open_change(
+                                move |next: bool, details: ChangeDetails| {
+                                    log.borrow_mut().push((
+                                        next,
+                                        details.reason(),
+                                        details.source(),
+                                    ));
+                                    details.cancel();
+                                },
+                            )}
+                            handle={ComboboxHandle::new()}
+                        />
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled combobox");
+    let input = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    press_pointer(&mut controlled_rt, input, PointerType::Pen);
+    assert_eq!(
+        *controlled_log.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Pen)]
+    );
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(false)
+    );
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled open");
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true)
+    );
+}

@@ -141,14 +141,14 @@ pub(crate) fn with_inner<R>(slot: &HandleSlot, run: impl FnOnce(&ComboboxInner) 
 /// 外点关闭；自动完成句柄与组合框句柄共用同一条弹层路径。
 pub(crate) fn handle_outside_press(slot: &HandleSlot) {
     with_inner(slot, |inner| {
-        inner.dispatch(PopupEvent::OutsidePress { hit: None }, true);
+        let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
     });
 }
 
 /// 焦点离开关闭。
 pub(crate) fn handle_focus_left(slot: &HandleSlot) {
     with_inner(slot, |inner| {
-        inner.dispatch(PopupEvent::FocusChanged { to: None }, true);
+        let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
     });
 }
 
@@ -156,21 +156,21 @@ pub(crate) fn handle_focus_left(slot: &HandleSlot) {
 pub(crate) fn handle_anchor_visibility(slot: &HandleSlot, visible: bool) {
     with_inner(slot, |inner| {
         let id = inner.id;
-        inner.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+        inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
     });
 }
 
 /// 窗口隐藏。
 pub(crate) fn handle_window_hidden(slot: &HandleSlot) {
     with_inner(slot, |inner| {
-        inner.dispatch(PopupEvent::WindowHidden, true);
+        inner.dispatch_lifecycle(PopupEvent::WindowHidden);
     });
 }
 
 /// 窗口关闭。
 pub(crate) fn handle_window_closed(slot: &HandleSlot) {
     with_inner(slot, |inner| {
-        inner.dispatch(PopupEvent::WindowClosed, true);
+        inner.dispatch_lifecycle(PopupEvent::WindowClosed);
     });
 }
 
@@ -529,18 +529,6 @@ pub(crate) fn mount(
     Ok(inner)
 }
 
-/// 支撑身份或几何已经失效的关闭原因；它们强制关闭且不等待父级同步。
-fn lifecycle_close(reason: ChangeReason) -> bool {
-    matches!(
-        reason,
-        ChangeReason::TriggerUnmounted
-            | ChangeReason::WindowClosed
-            | ChangeReason::WindowHidden
-            | ChangeReason::AnchorLost
-            | ChangeReason::AnchorHidden
-    )
-}
-
 /// 用户取消语义的关闭来源；组合框据此恢复未提交文本。
 fn cancels_text(reason: ChangeReason) -> bool {
     matches!(
@@ -663,22 +651,83 @@ impl ComboboxInner {
         self.open_snapshot.get()
     }
 
-    fn notify_change(&self, open: bool) {
+    fn notify_change(&self, open: bool, details: ChangeDetails) {
         if let Some(handler) = &self.on_open_change {
-            handler.call(open);
+            handler.call(open, details);
         }
     }
 
-    fn dispatch(&self, event: PopupEvent, notify: bool) {
+    /// 预演一次事件在弹层栈上是否会改变打开状态或产生受控提案，不修改状态。
+    fn preview_change(&self, event: PopupEvent) -> Option<(bool, ChangeReason)> {
+        let mut dry = self.stack.borrow().clone();
+        let (_, changes) = dry.apply(event).into_parts();
+        let open_reason = match event {
+            PopupEvent::RequestOpen { reason, .. }
+            | PopupEvent::SetOpen { reason, .. }
+            | PopupEvent::SyncOpen { reason, .. } => reason,
+            _ => ChangeReason::Imperative,
+        };
+        for change in changes {
+            match change {
+                PopupChange::Opened { .. } | PopupChange::OpenRequested { .. } => {
+                    return Some((true, open_reason));
+                }
+                PopupChange::Closed { reason, .. }
+                | PopupChange::DismissRequested { reason, .. } => return Some((false, reason)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// 可取消的打开/关闭事件：在提交或记录提案前调用 `on_open_change`。
+    ///
+    /// 返回 `true` 表示事件未被取消并已进入状态机。
+    fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>) -> bool {
+        let preview = self.preview_change(event);
+        let controlled = self.open_source.controlled().is_some();
+        let Some((target_open, reason)) = preview else {
+            if controlled {
+                self.request_observation();
+            }
+            return false;
+        };
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.notify_change(target_open, details.clone());
+        if details.is_canceled() {
+            if controlled {
+                self.sync_open();
+                self.request_observation();
+            }
+            return false;
+        }
+        self.dispatch_raw(event, false);
+        if controlled {
+            self.sync_open();
+            self.request_observation();
+        }
+        true
+    }
+
+    /// 生命周期强制关闭事件：先提交关闭，再向 `on_open_change` 交付不可取消通知。
+    fn dispatch_lifecycle(&self, event: PopupEvent) {
+        let closes = self.dispatch_raw(event, true);
+        for reason in closes {
+            let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
+            self.notify_change(false, details);
+        }
+    }
+
+    fn dispatch_raw(&self, event: PopupEvent, collect_closes: bool) -> Vec<ChangeReason> {
         #[cfg(test)]
         crate::test_seam::record_dispatch(event);
         let update = self.stack.borrow_mut().apply(event);
-        self.apply(update, notify);
+        self.apply(update, collect_closes)
     }
 
     fn dispatch_set_open(&self, open: bool) {
         let id = self.id;
-        self.dispatch(
+        let _ = self.dispatch_raw(
             PopupEvent::SetOpen {
                 id,
                 open,
@@ -688,11 +737,11 @@ impl ComboboxInner {
         );
     }
 
-    fn apply(&self, update: PopupUpdate<Zone>, notify: bool) {
+    fn apply(&self, update: PopupUpdate<Zone>, collect_closes: bool) -> Vec<ChangeReason> {
         #[cfg(test)]
         crate::test_seam::record(&update);
         if update.is_empty() {
-            return;
+            return Vec::new();
         }
         let (commands, changes) = update.into_parts();
         let open = self.stack.borrow().is_open(self.id);
@@ -704,12 +753,10 @@ impl ComboboxInner {
                 let _ = self.input.focus();
             }
         }
+        let mut closes = Vec::new();
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
-                    if notify && self.open_source.controlled().is_none() {
-                        self.notify_change(true);
-                    }
                     if !self.initializing.get() {
                         // 初始查询在挂载期已由文本与选择派生；Setup 阶段不写
                         // 信号。
@@ -719,28 +766,18 @@ impl ComboboxInner {
                     self.reveal_active();
                 }
                 PopupChange::Closed { reason, .. } => {
-                    let lifecycle = lifecycle_close(reason);
-                    if notify && (self.open_source.controlled().is_none() || lifecycle) {
-                        self.notify_change(false);
+                    if collect_closes {
+                        closes.push(reason);
                     }
                     let _ = self.input.clear_active_descendant();
                     if cancels_text(reason) {
                         self.cancel_pending();
                     }
                 }
-                PopupChange::OpenRequested { .. } => {
-                    self.notify_change(true);
-                    self.sync_open();
-                    self.request_observation();
-                }
-                PopupChange::DismissRequested { .. } => {
-                    self.notify_change(false);
-                    self.sync_open();
-                    self.request_observation();
-                }
                 _ => {}
             }
         }
+        closes
     }
 
     fn sync_open(&self) {
@@ -749,7 +786,7 @@ impl ComboboxInner {
         };
         let desired = signal.get();
         let id = self.id;
-        self.dispatch(
+        let _ = self.dispatch_raw(
             PopupEvent::SyncOpen {
                 id,
                 open: desired,
@@ -760,21 +797,21 @@ impl ComboboxInner {
     }
 
     pub(crate) fn window_hidden(&self) {
-        self.dispatch(PopupEvent::WindowHidden, true);
+        self.dispatch_lifecycle(PopupEvent::WindowHidden);
     }
 
     pub(crate) fn window_closed(&self) {
-        self.dispatch(PopupEvent::WindowClosed, true);
+        self.dispatch_lifecycle(PopupEvent::WindowClosed);
     }
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        self.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+        self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
     }
 
     pub(crate) fn handle_anchor_lost(&self) {
         let id = self.id;
-        self.dispatch(PopupEvent::AnchorLost { id }, true);
+        self.dispatch_lifecycle(PopupEvent::AnchorLost { id });
     }
 
     fn request_observation(&self) {
@@ -787,7 +824,7 @@ impl ComboboxInner {
 
     fn observed_source(&self, open: bool) {
         let id = self.id;
-        self.dispatch(
+        let _ = self.dispatch_raw(
             PopupEvent::SyncOpen {
                 id,
                 open,
@@ -797,36 +834,45 @@ impl ComboboxInner {
         );
     }
 
-    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
+    pub(crate) fn request_open(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
         if self.is_disabled() {
-            return;
-        }
-        if self.open_source.controlled().is_some() {
-            let id = self.id;
-            if open {
-                self.dispatch(PopupEvent::RequestOpen { id, reason }, false);
-            } else if self.is_open() {
-                self.dispatch(PopupEvent::RequestClose { id, reason }, false);
-            }
-            self.request_observation();
-            return;
-        }
-        if open == self.is_open() {
-            return;
+            return false;
         }
         let id = self.id;
-        if open {
-            self.dispatch(PopupEvent::RequestOpen { id, reason }, true);
+        if self.open_source.controlled().is_some() {
+            if open {
+                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source)
+            } else if self.is_open() {
+                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source)
+            } else {
+                self.request_observation();
+                false
+            }
         } else {
-            self.dispatch(PopupEvent::RequestClose { id, reason }, true);
+            if open == self.is_open() {
+                return false;
+            }
+            if open {
+                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source)
+            } else {
+                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source)
+            }
         }
     }
 
-    pub(crate) fn toggle(&self) {
+    pub(crate) fn toggle(&self, source: Option<ChangeSource>) {
         if self.is_open() {
-            self.cancel_pending();
+            if self.request_open(false, ChangeReason::TriggerPress, source) {
+                self.cancel_pending();
+            }
+        } else {
+            let _ = self.request_open(true, ChangeReason::TriggerPress, source);
         }
-        self.request_open(!self.is_open(), ChangeReason::TriggerPress);
     }
 
     fn sync_controlled_selection(&self) {
@@ -897,7 +943,8 @@ impl ComboboxInner {
             return;
         }
         if !self.is_open() {
-            self.request_open(true, ChangeReason::InputChange);
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            let _ = self.request_open(true, ChangeReason::InputChange, source);
         }
     }
 
@@ -908,7 +955,8 @@ impl ComboboxInner {
         }
         self.sync_open();
         if !self.is_open() {
-            self.request_open(true, ChangeReason::TriggerPress);
+            let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+            let _ = self.request_open(true, ChangeReason::TriggerPress, source);
         }
     }
 
@@ -921,12 +969,13 @@ impl ComboboxInner {
             return;
         }
         let proposed = event.proposed();
+        let source = Some(ChangeSource::of_input(event.source(), None));
         self.sync_open();
         if proposed != self.is_open() {
-            if !proposed {
+            let proceeded = self.request_open(proposed, ChangeReason::TriggerPress, source);
+            if proceeded && !proposed {
                 self.cancel_pending();
             }
-            self.request_open(proposed, ChangeReason::TriggerPress);
         }
     }
 
@@ -944,15 +993,24 @@ impl ComboboxInner {
                 Key::ArrowDown => {
                     event.consume();
                     if !self.is_open() {
-                        self.request_open(true, ChangeReason::TriggerPress);
+                        let _ = self.request_open(
+                            true,
+                            ChangeReason::TriggerPress,
+                            Some(ChangeSource::Keyboard),
+                        );
                     }
                 }
                 // Alt+ArrowUp 是组合框的关闭键，与 Escape 同义。
                 Key::ArrowUp => {
                     event.consume();
-                    if self.is_open() {
+                    if self.is_open()
+                        && self.request_open(
+                            false,
+                            ChangeReason::EscapeKey,
+                            Some(ChangeSource::Keyboard),
+                        )
+                    {
                         self.cancel_pending();
-                        self.request_open(false, ChangeReason::EscapeKey);
                     }
                 }
                 _ => {}
@@ -965,7 +1023,11 @@ impl ComboboxInner {
                 if self.is_open() {
                     self.move_active(SelectionMove::Next, 1);
                 } else {
-                    self.request_open(true, ChangeReason::TriggerPress);
+                    let _ = self.request_open(
+                        true,
+                        ChangeReason::TriggerPress,
+                        Some(ChangeSource::Keyboard),
+                    );
                 }
             }
             Key::ArrowUp => {
@@ -974,7 +1036,11 @@ impl ComboboxInner {
                     self.move_active(SelectionMove::Previous, 1);
                 } else {
                     let had_selection = !self.model.borrow().selected().is_empty();
-                    self.request_open(true, ChangeReason::TriggerPress);
+                    let _ = self.request_open(
+                        true,
+                        ChangeReason::TriggerPress,
+                        Some(ChangeSource::Keyboard),
+                    );
                     if self.is_open() {
                         // 关闭状态下 ArrowUp 打开弹层：有已提交选择时停在它
                         // 前面，否则从末尾开始浏览。
@@ -1017,11 +1083,14 @@ impl ComboboxInner {
             Key::Escape if self.is_open() => {
                 event.consume();
                 if !repeat {
-                    self.dispatch(PopupEvent::Escape, true);
+                    let _ = self.dispatch_change(PopupEvent::Escape, Some(ChangeSource::Keyboard));
                 }
             }
             Key::Tab if self.is_open() => {
-                self.dispatch(PopupEvent::FocusChanged { to: None }, true);
+                let _ = self.dispatch_change(
+                    PopupEvent::FocusChanged { to: None },
+                    Some(ChangeSource::Keyboard),
+                );
             }
             _ => {}
         }
@@ -1150,7 +1219,7 @@ impl ComboboxInner {
                 let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
                 self.query.set(String::new());
                 self.propose_text_if_changed(label);
-                self.request_open(false, ChangeReason::ItemPress);
+                let _ = self.request_open(false, ChangeReason::ItemPress, source);
             }
             CommitPolicy::Text => {
                 let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
@@ -1160,7 +1229,7 @@ impl ComboboxInner {
                 }
                 self.query.set(String::new());
                 self.propose_text_if_changed(slot.label.clone());
-                self.request_open(false, ChangeReason::ItemPress);
+                let _ = self.request_open(false, ChangeReason::ItemPress, source);
             }
         }
     }
@@ -1177,15 +1246,16 @@ impl ComboboxInner {
         match self.policy {
             CommitPolicy::Selection if self.allow_custom => {
                 if self.clear_selection(true, ChangeReason::InputChange, source) {
-                    self.request_open(false, ChangeReason::InputCommit);
+                    let _ = self.request_open(false, ChangeReason::InputCommit, source);
                 }
             }
             CommitPolicy::Selection => {
-                self.cancel_pending();
-                self.request_open(false, ChangeReason::InputCommit);
+                if self.request_open(false, ChangeReason::InputCommit, source) {
+                    self.cancel_pending();
+                }
             }
             CommitPolicy::Text => {
-                self.request_open(false, ChangeReason::InputCommit);
+                let _ = self.request_open(false, ChangeReason::InputCommit, source);
             }
         }
     }
@@ -1272,14 +1342,14 @@ impl ComboboxHandle {
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
         with_inner(&self.slot, |inner| {
-            inner.request_open(true, ChangeReason::Imperative)
+            let _ = inner.request_open(true, ChangeReason::Imperative, None);
         });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
         with_inner(&self.slot, |inner| {
-            inner.request_open(false, ChangeReason::Imperative)
+            let _ = inner.request_open(false, ChangeReason::Imperative, None);
         });
     }
 
@@ -1291,14 +1361,14 @@ impl ComboboxHandle {
     /// 指针按下落在输入框与弹层之外。
     pub fn outside_press(&self) {
         with_inner(&self.slot, |inner| {
-            inner.dispatch(PopupEvent::OutsidePress { hit: None }, true);
+            let _ = inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None);
         });
     }
 
     /// 焦点移动到输入框与弹层之外。
     pub fn focus_left(&self) {
         with_inner(&self.slot, |inner| {
-            inner.dispatch(PopupEvent::FocusChanged { to: None }, true);
+            let _ = inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None);
         });
     }
 
@@ -1306,21 +1376,21 @@ impl ComboboxHandle {
     pub fn anchor_visibility(&self, visible: bool) {
         with_inner(&self.slot, |inner| {
             let id = inner.id;
-            inner.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+            inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
         });
     }
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
         with_inner(&self.slot, |inner| {
-            inner.dispatch(PopupEvent::WindowHidden, true);
+            inner.dispatch_lifecycle(PopupEvent::WindowHidden);
         });
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
         with_inner(&self.slot, |inner| {
-            inner.dispatch(PopupEvent::WindowClosed, true);
+            inner.dispatch_lifecycle(PopupEvent::WindowClosed);
         });
     }
 
@@ -1328,7 +1398,7 @@ impl ComboboxHandle {
     pub fn anchor_lost(&self) {
         with_inner(&self.slot, |inner| {
             let id = inner.id;
-            inner.dispatch(PopupEvent::AnchorLost { id }, true);
+            inner.dispatch_lifecycle(PopupEvent::AnchorLost { id });
         });
     }
 

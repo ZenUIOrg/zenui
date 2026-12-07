@@ -242,14 +242,14 @@ impl AutocompleteHandle {
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
         crate::combobox::controller::with_inner(&self.slot, |inner| {
-            inner.request_open(true, ChangeReason::Imperative)
+            let _ = inner.request_open(true, ChangeReason::Imperative, None);
         });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
         crate::combobox::controller::with_inner(&self.slot, |inner| {
-            inner.request_open(false, ChangeReason::Imperative)
+            let _ = inner.request_open(false, ChangeReason::Imperative, None);
         });
     }
 

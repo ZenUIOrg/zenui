@@ -71,7 +71,7 @@ fn record_input(text: String) {
     INPUTS.with(|log| log.borrow_mut().push(text));
 }
 
-fn record_open(open: bool) {
+fn record_open(open: bool, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     OPENS.with(|log| log.borrow_mut().push(open));
 }
 
@@ -1026,8 +1026,8 @@ fn ControlledOpenProbe(accept: bool) -> MountResult<MountPlan> {
             on_select={record_change}
             options={ComboboxOptions::new()
                 .open(open)
-                .on_open_change(move |value: bool| {
-                    record_open(value);
+                .on_open_change(move |value: bool, details| {
+                    record_open(value, details);
                     if accept {
                         open.set(value);
                     }

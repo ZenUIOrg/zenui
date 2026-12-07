@@ -196,7 +196,9 @@ fn chevron_slot(inner: &Rc<ComboboxInner>) -> PlanNode {
                 move |event: &mut ClickEvent| {
                     event.consume();
                     if !inner.is_disabled() {
-                        inner.toggle();
+                        let source =
+                            Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+                        inner.toggle(source);
                     }
                     let _ = inner.input.focus();
                 }
