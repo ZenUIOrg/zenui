@@ -266,12 +266,20 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
     let outside = label_id(&runtime, "Outside");
     press_pointer(&mut runtime, outside, PointerType::Mouse);
 
-    // 键盘 Delete 清空已选项（`clear-press` 暂映射到 `Press`，保留键盘来源）。
+    // 键盘 Delete 清空已选项，报告 ClearPress + Keyboard。
     let trigger = label_id(&runtime, "Choice");
     runtime.focus_node(trigger).expect("focus trigger");
     runtime
         .keydown_node(trigger, Key::Delete)
         .expect("clear via delete");
+
+    // 再次鼠标选中后，通过清空按钮清空，报告 ClearPress + Mouse。
+    let trigger = label_id(&runtime, "Choice");
+    press_pointer(&mut runtime, trigger, PointerType::Mouse);
+    let delta = label_id(&runtime, "Delta");
+    press_pointer(&mut runtime, delta, PointerType::Mouse);
+    let clear = label_id(&runtime, "Clear selection");
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
 
     assert_eq!(
         *open_log.borrow(),
@@ -282,6 +290,8 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
             (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
             (true, ChangeReason::TriggerPress, ChangeSource::Virtual),
             (false, ChangeReason::OutsidePress, ChangeSource::Mouse),
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+            (false, ChangeReason::ItemPress, ChangeSource::Mouse),
         ]
     );
     assert_eq!(
@@ -292,7 +302,13 @@ fn select_open_and_value_callbacks_report_reason_and_source() {
                 ChangeReason::ItemPress,
                 ChangeSource::Touch
             ),
-            (Vec::new(), ChangeReason::Press, ChangeSource::Keyboard),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Keyboard),
+            (
+                vec!["delta".to_owned()],
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Mouse),
         ]
     );
 }
@@ -350,6 +366,20 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
             .state(SnapshotState::Expanded),
         Some(true),
         "canceling on_open_change keeps the uncontrolled popup open"
+    );
+    // 取消 ClearPress（点击清空按钮）同样保留原选中项。
+    let clear = label_id(&runtime, "Clear selection");
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .attr("value")
+            .and_then(|v| v.as_text()),
+        Some("Alpha"),
+        "canceling ClearPress keeps the previous selection"
     );
 
     // 受控下取消只撤回本次提案，重复请求仍可提出，父级直接写入仍然生效。
@@ -424,6 +454,9 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
     let gamma = label_id(&runtime, "Gamma");
     press_pointer(&mut runtime, gamma, PointerType::Pen);
     press_pointer(&mut runtime, gamma, PointerType::Pen);
+    let clear = label_id(&runtime, "Clear selection");
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
     assert_eq!(
         *value_log.borrow(),
         vec![
@@ -437,6 +470,8 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
                 ChangeReason::ItemPress,
                 ChangeSource::Pen
             ),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Mouse),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Mouse),
         ]
     );
     runtime

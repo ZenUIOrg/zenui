@@ -172,6 +172,58 @@ pub enum ChangeReason {
     AccessibilityAdjust,
     /// 页面被隐藏。UI SDK `page-hide`。
     PageHide,
+    /// 导航菜单内的链接被按下并触发关闭。UI SDK `link-press`。
+    LinkPress,
+    /// 按住打开的浮层在层外释放指针。UI SDK `trigger-release`。
+    TriggerRelease,
+    /// 当前选中项从动态集合中移除，组件据此切换或清空选择。UI SDK `item-removed`。
+    ItemRemoved,
+    /// 用户通过滚轮、触控板、滚动条或显露操作滚动内容。UI SDK `scroll`。
+    Scroll,
+    /// 抽屉手柄被按下以切换到下一停靠点。UI SDK `handle-press`。
+    HandlePress,
+    /// 抽屉手柄上的方向键、Home 或 End 切换停靠点。UI SDK `handle-key`。
+    HandleKey,
+    /// 内容或视口尺寸变化导致抽屉停靠点或轮播页失效并回落到最近有效位置。
+    /// UI SDK `content-resize`。
+    ContentResize,
+    /// 清空部件被按下，或清空快捷键清除当前值/选择。UI SDK `clear-press`。
+    ClearPress,
+    /// 单个标签、选项芯片或附件的移除部件被按下，或 Backspace/Delete 移除条目。
+    /// UI SDK `remove-press`。
+    RemovePress,
+    /// 分栏手柄上的 Enter 或双击折叠/恢复相邻面板。UI SDK `collapse`。
+    Collapse,
+    /// 分栏容器尺寸变化导致固定像素面板重新夹紧到可用边界。UI SDK `resize`。
+    Resize,
+    /// 数字输入的递增按钮被按下或按住。UI SDK `increment-press`。
+    IncrementPress,
+    /// 数字输入的递减按钮被按下或按住。UI SDK `decrement-press`。
+    DecrementPress,
+    /// 聚焦的数字输入收到鼠标滚轮步进。UI SDK `wheel`。
+    Wheel,
+    /// 在数字输入的拖拽区沿指针拖动数值。UI SDK `scrub`。
+    Scrub,
+    /// 文件、文本或令牌被拖放到目标区域。UI SDK `drop`。
+    Drop,
+    /// 从剪贴板粘贴文件、文本或令牌。UI SDK `paste`。
+    Paste,
+    /// 从系统文件选择器选中文件。UI SDK `picker`。
+    Picker,
+    /// 从输入或令牌集合中剪切选区。UI SDK `cut`。
+    Cut,
+    /// 经键盘、菜单或控制器执行撤销。UI SDK `undo`。
+    Undo,
+    /// 经键盘、菜单或控制器执行重做。UI SDK `redo`。
+    Redo,
+    /// 图像加载完成。UI SDK `image-load`。
+    ImageLoad,
+    /// 图像加载失败或缺少有效源。UI SDK `image-error`。
+    ImageError,
+    /// 图像源变更、清空或离开页面，加载状态重新开始。UI SDK `src-change`。
+    SrcChange,
+    /// 切换部件被按下（例如密码显隐开关或轮播自动播放开关）。UI SDK `toggle-press`。
+    TogglePress,
     /// 锚点身份失效：关系不再发布或目标元素已卸载。ZenUI 独有。
     AnchorLost,
     /// 窗口被隐藏。ZenUI 独有。
@@ -192,7 +244,7 @@ impl ChangeReason {
     /// `the_all_table_entries_are_distinct_and_match_the_exhaustive_index`
     /// 只检查它的条目互不相同且与 `variant_index` 一一对应，不检查它是否
     /// 漏掉新变体。
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 67] = [
         Self::TriggerPress,
         Self::TriggerHover,
         Self::TriggerFocus,
@@ -230,6 +282,31 @@ impl ChangeReason {
         Self::FormSubmit,
         Self::AccessibilityAdjust,
         Self::PageHide,
+        Self::LinkPress,
+        Self::TriggerRelease,
+        Self::ItemRemoved,
+        Self::Scroll,
+        Self::HandlePress,
+        Self::HandleKey,
+        Self::ContentResize,
+        Self::ClearPress,
+        Self::RemovePress,
+        Self::Collapse,
+        Self::Resize,
+        Self::IncrementPress,
+        Self::DecrementPress,
+        Self::Wheel,
+        Self::Scrub,
+        Self::Drop,
+        Self::Paste,
+        Self::Picker,
+        Self::Cut,
+        Self::Undo,
+        Self::Redo,
+        Self::ImageLoad,
+        Self::ImageError,
+        Self::SrcChange,
+        Self::TogglePress,
         Self::AnchorLost,
         Self::WindowHidden,
         Self::WindowClosed,
@@ -277,6 +354,31 @@ impl ChangeReason {
             Self::FormSubmit => "form-submit",
             Self::AccessibilityAdjust => "accessibility-adjust",
             Self::PageHide => "page-hide",
+            Self::LinkPress => "link-press",
+            Self::TriggerRelease => "trigger-release",
+            Self::ItemRemoved => "item-removed",
+            Self::Scroll => "scroll",
+            Self::HandlePress => "handle-press",
+            Self::HandleKey => "handle-key",
+            Self::ContentResize => "content-resize",
+            Self::ClearPress => "clear-press",
+            Self::RemovePress => "remove-press",
+            Self::Collapse => "collapse",
+            Self::Resize => "resize",
+            Self::IncrementPress => "increment-press",
+            Self::DecrementPress => "decrement-press",
+            Self::Wheel => "wheel",
+            Self::Scrub => "scrub",
+            Self::Drop => "drop",
+            Self::Paste => "paste",
+            Self::Picker => "picker",
+            Self::Cut => "cut",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::ImageLoad => "image-load",
+            Self::ImageError => "image-error",
+            Self::SrcChange => "src-change",
+            Self::TogglePress => "toggle-press",
             Self::AnchorLost => "anchor-lost",
             Self::WindowHidden => "window-hidden",
             Self::WindowClosed => "window-closed",
@@ -297,6 +399,10 @@ impl ChangeReason {
                 | Self::Reset
                 | Self::Timeout
                 | Self::PageHide
+                | Self::ItemRemoved
+                | Self::Resize
+                | Self::ImageLoad
+                | Self::ImageError
                 | Self::Overflow
                 | Self::AnchorLost
                 | Self::TriggerUnmounted
@@ -503,11 +609,36 @@ mod tests {
             ChangeReason::FormSubmit => 34,
             ChangeReason::AccessibilityAdjust => 35,
             ChangeReason::PageHide => 36,
-            ChangeReason::AnchorLost => 37,
-            ChangeReason::WindowHidden => 38,
-            ChangeReason::WindowClosed => 39,
-            ChangeReason::TriggerUnmounted => 40,
-            ChangeReason::Overflow => 41,
+            ChangeReason::LinkPress => 37,
+            ChangeReason::TriggerRelease => 38,
+            ChangeReason::ItemRemoved => 39,
+            ChangeReason::Scroll => 40,
+            ChangeReason::HandlePress => 41,
+            ChangeReason::HandleKey => 42,
+            ChangeReason::ContentResize => 43,
+            ChangeReason::ClearPress => 44,
+            ChangeReason::RemovePress => 45,
+            ChangeReason::Collapse => 46,
+            ChangeReason::Resize => 47,
+            ChangeReason::IncrementPress => 48,
+            ChangeReason::DecrementPress => 49,
+            ChangeReason::Wheel => 50,
+            ChangeReason::Scrub => 51,
+            ChangeReason::Drop => 52,
+            ChangeReason::Paste => 53,
+            ChangeReason::Picker => 54,
+            ChangeReason::Cut => 55,
+            ChangeReason::Undo => 56,
+            ChangeReason::Redo => 57,
+            ChangeReason::ImageLoad => 58,
+            ChangeReason::ImageError => 59,
+            ChangeReason::SrcChange => 60,
+            ChangeReason::TogglePress => 61,
+            ChangeReason::AnchorLost => 62,
+            ChangeReason::WindowHidden => 63,
+            ChangeReason::WindowClosed => 64,
+            ChangeReason::TriggerUnmounted => 65,
+            ChangeReason::Overflow => 66,
         }
     }
 
@@ -521,8 +652,97 @@ mod tests {
                 reason.label()
             );
         }
-        assert_eq!(seen.len(), 42);
-        assert_eq!(ChangeReason::ALL.len(), 42);
+        assert_eq!(seen.len(), 67);
+        assert_eq!(ChangeReason::ALL.len(), 67);
+    }
+
+    #[test]
+    fn programmatic_and_dismissal_sets_match_the_contract() {
+        let expected_programmatic = [
+            ChangeReason::Imperative,
+            ChangeReason::Unmount,
+            ChangeReason::Reset,
+            ChangeReason::Timeout,
+            ChangeReason::PageHide,
+            ChangeReason::ItemRemoved,
+            ChangeReason::Resize,
+            ChangeReason::ImageLoad,
+            ChangeReason::ImageError,
+            ChangeReason::Overflow,
+            ChangeReason::AnchorLost,
+            ChangeReason::TriggerUnmounted,
+            ChangeReason::WindowHidden,
+            ChangeReason::WindowClosed,
+        ];
+        let expected_dismissals = [
+            ChangeReason::EscapeKey,
+            ChangeReason::OutsidePress,
+            ChangeReason::FocusOut,
+            ChangeReason::WindowBlur,
+            ChangeReason::Back,
+            ChangeReason::Swipe,
+        ];
+        let expected_attempts = [
+            ChangeReason::EscapeKey,
+            ChangeReason::OutsidePress,
+            ChangeReason::Back,
+            ChangeReason::Swipe,
+        ];
+        for reason in ChangeReason::ALL {
+            assert_eq!(
+                reason.is_programmatic(),
+                expected_programmatic.contains(&reason),
+                "is_programmatic mismatch for {}",
+                reason.label()
+            );
+            assert_eq!(
+                reason.is_dismissal(),
+                expected_dismissals.contains(&reason),
+                "is_dismissal mismatch for {}",
+                reason.label()
+            );
+            assert_eq!(
+                reason.is_dismiss_attempt(),
+                expected_attempts.contains(&reason),
+                "is_dismiss_attempt mismatch for {}",
+                reason.label()
+            );
+        }
+    }
+
+    #[test]
+    fn newly_added_desktop_reasons_match_expected_ui_sdk_labels() {
+        let expected = [
+            (ChangeReason::LinkPress, "link-press"),
+            (ChangeReason::TriggerRelease, "trigger-release"),
+            (ChangeReason::ItemRemoved, "item-removed"),
+            (ChangeReason::Scroll, "scroll"),
+            (ChangeReason::HandlePress, "handle-press"),
+            (ChangeReason::HandleKey, "handle-key"),
+            (ChangeReason::ContentResize, "content-resize"),
+            (ChangeReason::ClearPress, "clear-press"),
+            (ChangeReason::RemovePress, "remove-press"),
+            (ChangeReason::Collapse, "collapse"),
+            (ChangeReason::Resize, "resize"),
+            (ChangeReason::IncrementPress, "increment-press"),
+            (ChangeReason::DecrementPress, "decrement-press"),
+            (ChangeReason::Wheel, "wheel"),
+            (ChangeReason::Scrub, "scrub"),
+            (ChangeReason::Drop, "drop"),
+            (ChangeReason::Paste, "paste"),
+            (ChangeReason::Picker, "picker"),
+            (ChangeReason::Cut, "cut"),
+            (ChangeReason::Undo, "undo"),
+            (ChangeReason::Redo, "redo"),
+            (ChangeReason::ImageLoad, "image-load"),
+            (ChangeReason::ImageError, "image-error"),
+            (ChangeReason::SrcChange, "src-change"),
+            (ChangeReason::TogglePress, "toggle-press"),
+        ];
+        assert_eq!(expected.len(), 25);
+        for (reason, label) in expected {
+            assert_eq!(reason.label(), label);
+        }
     }
 
     #[test]

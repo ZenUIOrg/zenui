@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
+superseded_by: [0085]
 ---
 
 # change 的原因与来源词表

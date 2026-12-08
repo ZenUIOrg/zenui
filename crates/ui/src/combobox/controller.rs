@@ -659,7 +659,11 @@ impl ComboboxInner {
             Some(index) => {
                 if let Some(reference) = self.refs.get(index) {
                     let _ = reference.scroll_into_view();
-                    let _ = self.input.set_active_descendant(*reference);
+                    // 新显露的选项行可能尚未在当前 turn 挂载；若绑定失败，清除旧
+                    // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
+                    if self.input.set_active_descendant(*reference).is_err() {
+                        let _ = self.input.clear_active_descendant();
+                    }
                 }
             }
             None => {
@@ -1419,7 +1423,16 @@ impl ComboboxInner {
                 self.commit_index(index, source);
             }
         } else {
-            self.clear_selection(true, ChangeReason::Press, source);
+            let Some(slot) = self.options.get(index) else {
+                return;
+            };
+            if slot.disabled {
+                return;
+            }
+            self.sync_controlled_selection();
+            if self.model.borrow().is_selected(&slot.key) {
+                self.clear_selection(true, ChangeReason::ItemPress, source);
+            }
         }
     }
 
@@ -1509,8 +1522,9 @@ impl ComboboxInner {
 
     /// 清空选择；返回是否允许继续提交（已为空或未被取消时为 `true`）。
     ///
-    /// 内核词表尚未收录 UI SDK 的 `clear-press`，清空按钮与辅助技术取消选中
-    /// 使用 `Press` 并保留真实输入来源，不把用户清空手势伪装成程序化原因。
+    /// 调用方按触发手势传入对应原因（清空按钮为 `ClearPress`、辅助技术取消
+    /// 选项为 `ItemPress`、`allow_custom_value` 回车为 `InputChange`），并保留
+    /// 真实输入来源。
     fn clear_selection(
         &self,
         notify: bool,
@@ -1543,17 +1557,32 @@ impl ComboboxInner {
         true
     }
 
-    /// 清空按钮：同时清空文本与选择，不改变打开值。
+    /// 清空按钮：清空选择与文本，不改变打开值。
     pub(crate) fn clear(&self, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        if !self.clear_selection(true, ChangeReason::Press, source) {
+        if !self.clear_selection(true, ChangeReason::ClearPress, source) {
             return;
         }
         self.pending_item_commit.set(false);
-        self.query.set(String::new());
         self.propose_text_if_changed(String::new());
+        // 受控文本以应用写回的值为准；应用未清空文本时不把过滤查询置空，
+        // 除非显示文本恰好仍是已提交选择标签（与打开时 `adopt_text_query` 约定一致）。
+        let query = if self.text_controlled {
+            self.sync_controlled_selection();
+            let current = self.text.get();
+            if self.selected_label().as_deref() == Some(current.as_str()) {
+                String::new()
+            } else {
+                current
+            }
+        } else {
+            String::new()
+        };
+        self.query.set(query);
+        self.sync_visible();
+        self.reveal_active();
         let _ = self.input.focus();
     }
 

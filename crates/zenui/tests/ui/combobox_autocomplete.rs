@@ -454,7 +454,7 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         .expect("Apple")
         .id();
     press_pointer(&mut runtime, apple, PointerType::Touch);
-    // 清除按钮触发 Press + Mouse。
+    // 清除按钮触发 ClearPress + Mouse。
     let clear = runtime
         .presentation()
         .expect("snapshot")
@@ -462,11 +462,25 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         .expect("Clear value")
         .id();
     press_pointer(&mut runtime, clear, PointerType::Mouse);
-    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 cancel() 阻止二次选择。
+    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 UIA 取消选中选项报告 ItemPress + Virtual。
     runtime.keydown_node(input, Key::ArrowDown).expect("open");
     runtime
         .keydown_node(input, Key::Enter)
         .expect("enter commit");
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple_row = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    runtime
+        .change_node_with_subject(apple_row, false, ChangeSubject::Selected)
+        .expect("uia deselect");
+    // 重新选中 Apple 后，cancel() 阻止二次选择。
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("recommit apple");
     cancel_next.set(true);
     runtime.keydown_node(input, Key::ArrowDown).expect("open");
     let banana = runtime
@@ -484,7 +498,13 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
                 ChangeReason::ItemPress,
                 ChangeSource::Touch
             ),
-            (None, ChangeReason::Press, ChangeSource::Mouse),
+            (None, ChangeReason::ClearPress, ChangeSource::Mouse),
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (None, ChangeReason::ItemPress, ChangeSource::Virtual),
             (
                 Some("apple".into()),
                 ChangeReason::ItemPress,
@@ -506,6 +526,500 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
             .text_value(),
         Some("Apple"),
         "canceled selection keeps Apple"
+    );
+
+    // 取消 ClearPress 时同时保留原选择与输入文本；UIA 取消选中未选中行或禁用行是无操作，
+    // 取消选中的行时支持 cancel()。
+    let guarded_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let guarded_cancel = Rc::new(Cell::new(false));
+    let mut guarded_rt = Runtime::with_clock(FakeClock::new());
+    guarded_rt
+        .mount({
+            let seen = Rc::clone(&guarded_seen);
+            let cancel = Rc::clone(&guarded_cancel);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={vec!["apple".to_owned()]}
+                        items={vec![
+                            ListEntry::option(ListOption::new("apple", "Apple")),
+                            ListEntry::option(ListOption::new("banana", "Banana")),
+                            ListEntry::option(ListOption::new("cherry", "Cherry").disabled(true)),
+                        ]}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount guarded combobox");
+
+    let guarded_input = guarded_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    guarded_rt
+        .keydown_node(guarded_input, Key::ArrowDown)
+        .expect("open guarded");
+    let banana_row = guarded_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Banana")
+        .expect("Banana")
+        .id();
+    let cherry_row = guarded_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Cherry")
+        .expect("Cherry")
+        .id();
+    let apple_row = guarded_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    // 对未选中行与禁用行发送 Selected(false) 不得误清 Apple，也不触发 on_select。
+    guarded_rt
+        .change_node_with_subject(banana_row, false, ChangeSubject::Selected)
+        .expect("deselect unselected banana");
+    guarded_rt
+        .change_node_with_subject(cherry_row, false, ChangeSubject::Selected)
+        .expect("deselect disabled cherry");
+    assert!(
+        guarded_seen.borrow().is_empty(),
+        "deselecting an unselected or disabled row must be a no-op"
+    );
+    // 对已选中行取消选中且回调 cancel() 时保留 Apple 选中态。
+    guarded_cancel.set(true);
+    guarded_rt
+        .change_node_with_subject(apple_row, false, ChangeSubject::Selected)
+        .expect("canceled deselect apple");
+    assert_eq!(
+        guarded_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Apple")
+            .expect("Apple")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "canceled UIA deselect keeps Apple selected"
+    );
+    // 点击清空按钮且回调 cancel() 时同时保留选择与输入框文本。
+    let clear_btn = guarded_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut guarded_rt, clear_btn, PointerType::Mouse);
+    assert_eq!(
+        guarded_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some("Apple"),
+        "canceled ClearPress must keep input text intact"
+    );
+    assert_eq!(
+        *guarded_seen.borrow(),
+        vec![
+            (None, ChangeReason::ItemPress, ChangeSource::Virtual),
+            (None, ChangeReason::ClearPress, ChangeSource::Mouse),
+        ]
+    );
+
+    // 禁用但已选中的行受 runtime 禁用门控拦截（控制器 `slot.disabled` 亦提供纵深防御），
+    // UIA Selected(false) 不触发 on_select 且保留选中态。
+    let disabled_sel_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut disabled_sel_rt = Runtime::with_clock(FakeClock::new());
+    disabled_sel_rt
+        .mount({
+            let seen = Rc::clone(&disabled_sel_seen);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={vec!["cherry".to_owned()]}
+                        items={vec![
+                            ListEntry::option(ListOption::new("apple", "Apple")),
+                            ListEntry::option(ListOption::new("cherry", "Cherry").disabled(true)),
+                        ]}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount disabled-selected combobox");
+    let disabled_sel_input = disabled_sel_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    disabled_sel_rt
+        .keydown_node(disabled_sel_input, Key::ArrowDown)
+        .expect("open disabled-selected");
+    let disabled_cherry = disabled_sel_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Cherry")
+        .expect("Cherry")
+        .id();
+    disabled_sel_rt
+        .change_node_with_subject(disabled_cherry, false, ChangeSubject::Selected)
+        .expect("deselect disabled selected cherry");
+    assert!(
+        disabled_sel_seen.borrow().is_empty(),
+        "deselecting a disabled selected row must be a no-op with zero on_select"
+    );
+
+    // 受控文本模式下父级拒绝清空文本时，过滤查询保持与受控文本一致（不退化成空查询），
+    // 且无已提交选择时纯文本清空不触发 on_select。
+    let ctrl_select_log: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut ctrl_rt = Runtime::with_clock(FakeClock::new());
+    ctrl_rt
+        .mount({
+            let select_log = Rc::clone(&ctrl_select_log);
+            move || {
+                let text = signal("ap".to_owned());
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_next: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            select_log
+                                .borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount controlled text combobox");
+
+    let ctrl_input = ctrl_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    ctrl_rt
+        .keydown_node(ctrl_input, Key::ArrowDown)
+        .expect("open controlled");
+    assert!(
+        ctrl_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Banana")
+            .is_none(),
+        "initial query 'ap' filters out Banana"
+    );
+    let ctrl_clear = ctrl_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut ctrl_rt, ctrl_clear, PointerType::Mouse);
+    let ctrl_snap = ctrl_rt.presentation().expect("snapshot");
+    assert_eq!(
+        ctrl_snap.find_label("Fruit").expect("input").text_value(),
+        Some("ap"),
+        "controlled text rejected clear stays 'ap'"
+    );
+    assert!(
+        ctrl_snap.find_label("Banana").is_none(),
+        "rejected controlled text clear must keep filter query aligned with 'ap'"
+    );
+    assert!(
+        ctrl_select_log.borrow().is_empty(),
+        "text-only clear with no selection must not invoke on_select"
+    );
+
+    // 受控文本模式下父级同步采纳清空时，文本、过滤查询与打开弹层的 active_descendant 同步收敛，
+    // 且无已提交选择时不触发 on_select。
+    let ctrl_accept_select_log: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut ctrl_accept_rt = Runtime::with_clock(FakeClock::new());
+    ctrl_accept_rt
+        .mount({
+            let select_log = Rc::clone(&ctrl_accept_select_log);
+            move || {
+                let text = signal("ap".to_owned());
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={move |next: String| text.set(next)}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            select_log
+                                .borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount controlled-accept combobox");
+
+    let ctrl_accept_input = ctrl_accept_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    ctrl_accept_rt
+        .keydown_node(ctrl_accept_input, Key::ArrowDown)
+        .expect("open controlled accept");
+    ctrl_accept_rt
+        .keydown_node(ctrl_accept_input, Key::ArrowDown)
+        .expect("move active to Apricot");
+    let before_clear_snap = ctrl_accept_rt.presentation().expect("snapshot");
+    let before_clear_active = before_clear_snap
+        .node(ctrl_accept_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| before_clear_snap.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        before_clear_active,
+        Some("Apricot"),
+        "active_descendant moves to Apricot before clear"
+    );
+    assert!(
+        before_clear_snap.find_label("Banana").is_none(),
+        "initial query 'ap' filters out Banana"
+    );
+    let ctrl_accept_clear = before_clear_snap
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut ctrl_accept_rt, ctrl_accept_clear, PointerType::Mouse);
+    let ctrl_accept_snap = ctrl_accept_rt.presentation().expect("snapshot");
+    assert_eq!(
+        ctrl_accept_snap
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some(""),
+        "accepted controlled text clear empties displayed text"
+    );
+    assert!(
+        ctrl_accept_snap.find_label("Banana").is_some(),
+        "accepted controlled text clear resets filter query and restores Banana"
+    );
+    let after_clear_active = ctrl_accept_snap
+        .node(ctrl_accept_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| ctrl_accept_snap.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        after_clear_active,
+        Some("Apple"),
+        "clearing an open filtered combobox must update active_descendant to the newly highlighted row"
+    );
+    assert!(
+        ctrl_accept_select_log.borrow().is_empty(),
+        "text-only clear with no selection must not invoke on_select"
+    );
+
+    // 打开并按 "ban" 过滤（仅 Banana 挂载、Apple 尚未挂载）时清空：Apple 成为高亮行，
+    // 但在同一 turn 挂载前 `set_active_descendant` 返回 Unbound，必须清除旧的
+    // `active_descendant`（不能滞留在未高亮的 Banana 上），随后键盘导航正常指向新行。
+    let mut unmounted_rt = Runtime::with_clock(FakeClock::new());
+    unmounted_rt
+        .mount(move || {
+            let text = signal("ban".to_owned());
+            view! {
+                <Combobox
+                    label="Fruit"
+                    value={ComboboxText::Controlled(text)}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={move |next: String| text.set(next)}
+                    on_select={|_key: Option<String>, _details: ChangeDetails| {}}
+                    options={ComboboxOptions::new().clearable(true)}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount unmounted-target combobox");
+    let unmounted_input = unmounted_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    unmounted_rt
+        .keydown_node(unmounted_input, Key::ArrowDown)
+        .expect("open filtered banana");
+    let banana_before = unmounted_rt.presentation().expect("snapshot");
+    assert!(
+        banana_before.find_label("Apple").is_none(),
+        "Apple must be unmounted under filter 'ban'"
+    );
+    let banana_active_before = banana_before
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_before.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(banana_active_before, Some("Banana"));
+    let banana_clear = banana_before
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut unmounted_rt, banana_clear, PointerType::Mouse);
+    let banana_after = unmounted_rt.presentation().expect("snapshot");
+    assert_eq!(
+        banana_after
+            .find_label("Apple")
+            .expect("Apple mounted after clear")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true),
+        "Apple becomes highlighted after clearing 'ban'"
+    );
+    assert_eq!(
+        banana_after
+            .find_label("Banana")
+            .expect("Banana still mounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(false)
+    );
+    let banana_active_after = banana_after
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_after.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        banana_active_after, None,
+        "stale active_descendant must be cleared instead of pointing at unhighlighted Banana"
+    );
+    unmounted_rt
+        .keydown_node(unmounted_input, Key::ArrowDown)
+        .expect("navigate to Apricot");
+    let banana_nav = unmounted_rt.presentation().expect("snapshot");
+    let banana_active_nav = banana_nav
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_nav.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        banana_active_nav,
+        Some("Apricot"),
+        "subsequent navigation updates active_descendant to Apricot"
+    );
+
+    // 受控选择 × 受控文本：同时采纳清空时报告 ClearPress 并清空文本与选择；
+    // allow_custom_value(true) 下清空同样报告 ClearPress 并清空选择与文本。
+    let dual_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut dual_rt = Runtime::with_clock(FakeClock::new());
+    dual_rt
+        .mount({
+            let seen = Rc::clone(&dual_seen);
+            move || {
+                let text = signal("Apple".to_owned());
+                let selected = signal(vec!["apple".to_owned()]);
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={selected}
+                        items={items()}
+                        on_input={move |next: String| text.set(next)}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key.clone(), details.reason(), details.source()));
+                            selected.set(key.into_iter().collect());
+                        }}
+                        options={ComboboxOptions::new().clearable(true).allow_custom_value(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount dual controlled custom combobox");
+    let dual_clear = dual_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut dual_rt, dual_clear, PointerType::Mouse);
+    assert_eq!(
+        *dual_seen.borrow(),
+        vec![(None, ChangeReason::ClearPress, ChangeSource::Mouse)]
+    );
+    let dual_snap = dual_rt.presentation().expect("snapshot");
+    let dual_input = dual_snap.find_label("Fruit").expect("input").id();
+    assert_eq!(
+        dual_snap.node(dual_input).expect("input").text_value(),
+        Some(""),
+        "dual controlled clear empties text when accepted"
+    );
+    assert!(
+        dual_snap.find_label("Clear value").is_none(),
+        "clear button disappears once both text and selection are empty"
+    );
+    dual_rt
+        .keydown_node(dual_input, Key::ArrowDown)
+        .expect("open dual to inspect selection");
+    assert_eq!(
+        dual_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Apple")
+            .expect("Apple")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "dual controlled clear empties Apple's selected state"
     );
 
     // Autocomplete：选中与 cancel() 行为一致。

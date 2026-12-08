@@ -610,10 +610,9 @@ impl ListboxInner {
         );
     }
 
-    /// 清空选择；Select 的 clear affordance 与 Delete/Backspace 使用。
+    /// 清空选择；Select 的清空按钮与 Delete/Backspace 使用。
     ///
-    /// 内核词表尚未收录 UI SDK 的 `clear-press`，这里以 `Press` 报告并保留
-    /// 真实输入来源，不把用户清空手势伪装成程序化原因。
+    /// 报告 `ClearPress` 并保留真实输入来源，不把用户清空手势伪装成程序化原因。
     pub(crate) fn clear(&self, source: Option<ChangeSource>) {
         self.sync_controlled();
         if self.is_disabled() || self.is_read_only() {
@@ -627,7 +626,7 @@ impl ListboxInner {
             update,
             before,
             None,
-            ChangeReason::Press,
+            ChangeReason::ClearPress,
             source,
         );
     }

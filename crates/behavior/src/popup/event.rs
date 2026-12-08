@@ -22,7 +22,7 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
         ChangeReason::AnchorLost => 6,
         ChangeReason::AnchorHidden => 5,
         ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe => 4,
-        ChangeReason::OutsidePress => 3,
+        ChangeReason::OutsidePress | ChangeReason::TriggerRelease => 3,
         ChangeReason::TriggerHover => 2,
         ChangeReason::FocusOut | ChangeReason::WindowBlur => 1,
         ChangeReason::Timeout | ChangeReason::Overflow => 0,
@@ -32,14 +32,15 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
 
 /// 关闭原因是否触发 `FocusRestore::Trigger`。
 ///
-/// 焦点已经有新归属的原因不恢复：外点、指针离开、焦点离开与窗口失焦已经
-/// 移动了焦点，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除，级联
-/// 关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与 `Swipe`
-/// 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
+/// 焦点已经有新归属的原因不恢复：外点、层外释放、指针离开、焦点离开与窗口失焦
+/// 已经移动或放开了交互归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被
+/// 清除，级联关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与
+/// `Swipe` 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
 pub(crate) const fn close_restores_focus(reason: ChangeReason) -> bool {
     !matches!(
         reason,
         ChangeReason::OutsidePress
+            | ChangeReason::TriggerRelease
             | ChangeReason::TriggerHover
             | ChangeReason::FocusOut
             | ChangeReason::WindowBlur
@@ -102,6 +103,11 @@ mod policy_tests {
             );
         }
         assert_eq!(
+            close_priority(ChangeReason::TriggerRelease),
+            close_priority(ChangeReason::OutsidePress),
+            "press-and-hold release outside the popup shares outside-press tier"
+        );
+        assert_eq!(
             close_priority(ChangeReason::ParentClose),
             close_priority(ChangeReason::WindowClosed)
         );
@@ -127,6 +133,7 @@ mod policy_tests {
         assert!(close_restores_focus(ChangeReason::Back));
         assert!(close_restores_focus(ChangeReason::Swipe));
         assert!(!close_restores_focus(ChangeReason::OutsidePress));
+        assert!(!close_restores_focus(ChangeReason::TriggerRelease));
         assert!(!close_restores_focus(ChangeReason::WindowBlur));
         assert!(!close_restores_focus(ChangeReason::ParentClose));
         assert!(!close_restores_focus(ChangeReason::Timeout));
@@ -134,7 +141,7 @@ mod policy_tests {
 
     /// 参考实现的 dismissal 集合是 `escape-key`、`outside-press`、`focus-out`、
     /// `window-blur`、`back`、`swipe`；它们都不是显式关闭，也不该把焦点还给
-    /// trigger——`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
+    /// trigger——`escape-key`、`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
     #[test]
     fn no_dismissal_reason_falls_into_the_explicit_catch_all() {
         for reason in ChangeReason::ALL {
@@ -158,7 +165,7 @@ mod policy_tests {
 
     #[test]
     fn lifecycle_reasons_are_exactly_the_forced_ones() {
-        for reason in ORDERED {
+        for reason in ChangeReason::ALL {
             assert_eq!(
                 close_is_lifecycle(reason),
                 matches!(
@@ -197,12 +204,14 @@ pub enum PopupEvent {
         /// 这次关闭的原因：Close 部件按下、程序化请求或控制器调用。
         reason: ChangeReason,
     },
-    /// 行为拥有的关闭请求，携带明确的关闭原因。
+    /// 由行为或组件适配器提交的带显式原因关闭请求。
     ///
-    /// tooltip 的指针离开用 [`ChangeReason::TriggerHover`] 走这条路径；它
-    /// 与 [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close`
-    /// 语义。受控模式下它与其他用户原因一样只提案，并按收敛优先级裁决。
-    /// `Timeout`/`Overflow` 只属于 toast 队列，弹层栈不产生它们，但不会
+    /// tooltip 的指针离开用 [`ChangeReason::TriggerHover`]、按住打开菜单在层外
+    /// 释放指针用 [`ChangeReason::TriggerRelease`] 走这条路径；它与
+    /// [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close` 语义。
+    /// 非 dismissal 原因（例如 `TriggerHover`、`TriggerRelease`）不受
+    /// `dismissible` 与外点拒绝策略拦截，受控模式下仍只产生提案并按收敛优先级
+    /// 裁决。`Timeout`/`Overflow` 只属于 toast 队列，弹层栈不产生它们，但不会
     /// 拒绝携带它们的请求。
     RequestDismiss {
         /// 目标项。
