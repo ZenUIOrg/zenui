@@ -2629,3 +2629,719 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         "AT Expanded=true must reopen invalidated controlled Combobox when parent signal still holds stale true"
     );
 }
+
+fn combo_active_descendant_label(runtime: &Runtime, input: NodeId) -> Option<String> {
+    let snapshot = runtime.presentation().expect("snapshot");
+    let target = snapshot
+        .node(input)?
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())?;
+    snapshot.node(target)?.label().map(str::to_owned)
+}
+
+#[test]
+fn combobox_active_descendant_tracks_open_typing_widening_and_boundary_navigation() {
+    // 1. 已打开的 Combobox 键入、退格清空、放宽后边界键恢复与观察结算恢复。
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount(move || {
+        view! {
+            <Combobox
+                label="Fruit"
+                value={ComboboxText::Uncontrolled(String::new())}
+                selected={Vec::<String>::new()}
+                items={items()}
+                on_input={|_text: String| {}}
+                on_select={|_key: Option<String>, _| {}}
+                options={ComboboxOptions::new()}
+                handle={ComboboxHandle::new()}
+            />
+        }
+    })
+    .expect("mount combobox");
+
+    let input = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("open combobox");
+    rt.settle_observations().expect("obs baseline");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple")
+    );
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("move to Apricot");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apricot")
+    );
+
+    rt.type_text_node(input, "ap")
+        .expect("filter to Apple/Apricot while open");
+    let snap_ap = rt.presentation().expect("snapshot");
+    assert_eq!(
+        snap_ap
+            .find_label("Apple")
+            .expect("Apple")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "typing into an open Combobox must update active_descendant to newly highlighted Apple"
+    );
+
+    rt.select_all_node(input).expect("select all");
+    rt.backspace_node(input).expect("backspace to empty");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "backspacing below min_length while Apple is mounted keeps active_descendant aligned"
+    );
+
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("move to Apricot again");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apricot")
+    );
+    rt.type_text_node(input, "ban")
+        .expect("filter to Banana while open");
+    let snap_ban = rt.presentation().expect("snapshot");
+    assert!(snap_ban.find_label("Apple").is_none());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Banana"),
+        "narrowing an open Combobox to already-mounted Banana must update active_descendant"
+    );
+
+    // 刻意不调用 settle_observations，测试放宽后同 turn 清空 + 边界键 Home（visible_changed=false）恢复。
+    rt.select_all_node(input).expect("select all ban");
+    rt.backspace_node(input)
+        .expect("backspace ban to empty below min_length");
+    let snap_widened = rt.presentation().expect("snapshot");
+    assert_eq!(
+        snap_widened
+            .find_label("Apple")
+            .expect("Apple remounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        snap_widened
+            .find_label("Banana")
+            .expect("Banana still mounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(false)
+    );
+    assert_eq!(
+        combo_active_descendant_label(&rt, input),
+        None,
+        "backspacing below min_length to an unmounted row must clear stale Banana active_descendant"
+    );
+    rt.keydown_node(input, Key::Home)
+        .expect("boundary Home after widen");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "boundary Home after widening must restore active_descendant even when visible_changed is false"
+    );
+
+    // 再次收窄并放宽，测试预约的 settle_observations 自动绑定到新挂载的 Apple。
+    rt.type_text_node(input, "ban").expect("narrow again");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Banana")
+    );
+    rt.select_all_node(input).expect("select all ban 2");
+    rt.backspace_node(input).expect("widen 2");
+    assert_eq!(combo_active_descendant_label(&rt, input), None);
+    rt.settle_observations().expect("obs after widen");
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "observation settlement after widening must bind active_descendant to newly mounted Apple"
+    );
+
+    // 2. on_input 内经 handle.open() 抢占打开（open_gate 分支）：active_descendant 必须反映新查询。
+    let gate_handle = ComboboxHandle::new();
+    let mut gate_rt = Runtime::with_clock(FakeClock::new());
+    gate_rt
+        .mount({
+            let handle = gate_handle.clone();
+            let open_in_cb = gate_handle.clone();
+            move || {
+                view! {
+                    <Combobox
+                        label="GateCombo"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={move |_text: String| open_in_cb.open()}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new()}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount open_gate combobox");
+    let gate_input = gate_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("GateCombo")
+        .expect("gate input")
+        .id();
+    gate_rt
+        .type_text_node(gate_input, "ban")
+        .expect("type ban triggering handle.open in on_input");
+    assert_eq!(
+        combo_active_descendant_label(&gate_rt, gate_input).as_deref(),
+        Some("Banana"),
+        "handle.open() inside on_input must still reveal active_descendant for the new query"
+    );
+
+    // 3. 初始 open(true) 的 Combobox：首次观察结算或首次边界键 Home 均可发布 active_descendant。
+    let mut init_obs_rt = Runtime::with_clock(FakeClock::new());
+    init_obs_rt
+        .mount(move || {
+            view! {
+                <Combobox
+                    label="InitOpenObs"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(true)}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount init open obs");
+    let init_obs_input = init_obs_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("InitOpenObs")
+        .expect("input")
+        .id();
+    init_obs_rt.settle_observations().expect("init obs");
+    assert_eq!(
+        combo_active_descendant_label(&init_obs_rt, init_obs_input).as_deref(),
+        Some("Apple")
+    );
+
+    let mut init_key_rt = Runtime::with_clock(FakeClock::new());
+    init_key_rt
+        .mount(move || {
+            view! {
+                <Combobox
+                    label="InitOpenKey"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(true)}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount init open key");
+    let init_key_input = init_key_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("InitOpenKey")
+        .expect("input")
+        .id();
+    init_key_rt
+        .keydown_node(init_key_input, Key::Home)
+        .expect("boundary Home on initial open");
+    assert_eq!(
+        combo_active_descendant_label(&init_key_rt, init_key_input).as_deref(),
+        Some("Apple")
+    );
+}
+
+#[test]
+fn combobox_and_autocomplete_active_descendant_tracks_canceled_close_and_canceled_select() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+    use zenui::ui::combobox::{ComboboxFilter, ComboboxMatches};
+
+    // 1. Combobox 提交选项但 on_open_change 取消关闭：保持打开时同步可见集、roving 与 active_descendant。
+    let cancel_close = Rc::new(Cell::new(true));
+    let mut stay_rt = Runtime::with_clock(FakeClock::new());
+    stay_rt
+        .mount({
+            let cancel_close = Rc::clone(&cancel_close);
+            move || {
+                view! {
+                    <Combobox
+                        label="StayCombo"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().on_open_change(
+                            move |next: bool, details: ChangeDetails| {
+                                if !next && cancel_close.get() {
+                                    details.cancel();
+                                }
+                            },
+                        )}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount stay-open combobox");
+
+    let stay_input = stay_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("StayCombo")
+        .expect("stay input")
+        .id();
+    stay_rt
+        .keydown_node(stay_input, Key::ArrowDown)
+        .expect("open stay combobox");
+    assert_eq!(
+        combo_active_descendant_label(&stay_rt, stay_input).as_deref(),
+        Some("Apple")
+    );
+    let apricot = stay_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apricot")
+        .expect("Apricot")
+        .id();
+    stay_rt
+        .click_node(apricot)
+        .expect("click Apricot with close canceled");
+    let stay_snap = stay_rt.presentation().expect("snapshot");
+    assert_eq!(
+        stay_snap
+            .find_label("Apricot")
+            .expect("Apricot")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        combo_active_descendant_label(&stay_rt, stay_input).as_deref(),
+        Some("Apricot"),
+        "committing Apricot while close is canceled must move active_descendant to Apricot"
+    );
+    stay_rt
+        .keydown_node(stay_input, Key::ArrowDown)
+        .expect("next after committed Apricot");
+    assert_eq!(
+        combo_active_descendant_label(&stay_rt, stay_input).as_deref(),
+        Some("Banana"),
+        "roving cursor stays aligned with Apricot so ArrowDown advances directly to Banana"
+    );
+
+    // 2. Autocomplete（CommitPolicy::Text）：打开过滤态 Enter 提交但取消关闭 + 观察结算升级 + 退格放宽。
+    let mut auto_rt = Runtime::with_clock(FakeClock::new());
+    auto_rt
+        .mount(move || {
+            view! {
+                <Autocomplete
+                    label="StayAuto"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: String, _| {}}
+                    options={AutocompleteOptions::new().on_open_change(
+                        move |next: bool, details: ChangeDetails| {
+                            if !next {
+                                details.cancel();
+                            }
+                        },
+                    )}
+                    handle={AutocompleteHandle::new()}
+                />
+            }
+        })
+        .expect("mount stay-open autocomplete");
+
+    let auto_input = auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("StayAuto")
+        .expect("auto input")
+        .id();
+    auto_rt
+        .type_text_node(auto_input, "ban")
+        .expect("open autocomplete with ban");
+    assert_eq!(
+        combo_active_descendant_label(&auto_rt, auto_input).as_deref(),
+        Some("Banana")
+    );
+    auto_rt
+        .keydown_node(auto_input, Key::Enter)
+        .expect("commit Banana with close canceled");
+    let auto_after_commit = auto_rt.presentation().expect("snapshot");
+    assert_eq!(
+        auto_after_commit
+            .find_label("Apple")
+            .expect("Apple remounted after query reset")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        combo_active_descendant_label(&auto_rt, auto_input),
+        None,
+        "Autocomplete commit that stays open and resets query must clear stale Banana active_descendant"
+    );
+    auto_rt
+        .settle_observations()
+        .expect("obs after autocomplete commit");
+    assert_eq!(
+        combo_active_descendant_label(&auto_rt, auto_input).as_deref(),
+        Some("Apple"),
+        "observation settlement after Autocomplete commit binds active_descendant to Apple"
+    );
+
+    auto_rt.select_all_node(auto_input).expect("select all");
+    auto_rt
+        .type_text_node(auto_input, "ban")
+        .expect("narrow open autocomplete to Banana");
+    assert_eq!(
+        combo_active_descendant_label(&auto_rt, auto_input).as_deref(),
+        Some("Banana")
+    );
+    auto_rt.select_all_node(auto_input).expect("select all");
+    auto_rt
+        .backspace_node(auto_input)
+        .expect("widen open autocomplete back to empty");
+    assert_eq!(
+        combo_active_descendant_label(&auto_rt, auto_input),
+        None,
+        "widening open Autocomplete to unmounted Apple must clear stale Banana active_descendant"
+    );
+
+    // 3. 外部过滤更新 + on_select 取消提交（Combobox 与 Autocomplete 的 Enter / click / UIA），
+    //    以及边界 ArrowDown 与无按键 settle_observations 同步。
+    let matches_slot: Rc<RefCell<Option<Signal<Option<ComboboxMatches>>>>> =
+        Rc::new(RefCell::new(None));
+    let mut ext_rt = Runtime::with_clock(FakeClock::new());
+    ext_rt
+        .mount({
+            let matches_slot = Rc::clone(&matches_slot);
+            move || {
+                let matches = signal(Some(ComboboxMatches::new("fr", ["apple", "apricot"])));
+                *matches_slot.borrow_mut() = Some(matches);
+                view! {
+                    <Combobox
+                        label="ExtCancelCombo"
+                        value={ComboboxText::Uncontrolled(String::from("fr"))}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, details: ChangeDetails| {
+                            details.cancel();
+                        }}
+                        options={ComboboxOptions::new().filter(ComboboxFilter::external(matches))}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount external cancel combobox");
+
+    let ext_input = ext_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("ExtCancelCombo")
+        .expect("ext input")
+        .id();
+    let matches_sig = matches_slot.borrow().expect("matches signal");
+    let ext_scope = ext_rt.task_scope();
+    let set_matches = |rt: &mut Runtime, keys: &'static [&'static str]| {
+        let task = rt.spawn_task(ext_scope, |_| ()).expect("spawn ext");
+        rt.task_done(task, move |_| {
+            matches_sig.set(Some(ComboboxMatches::new("fr", keys.iter().copied())));
+            Ok(())
+        })
+        .expect("set matches");
+        rt.settle_tasks().expect("settle ext");
+    };
+
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("open ext cancel combo");
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("move active to Apricot");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apricot")
+    );
+
+    // 外部过滤扩展为 ["apple", "apricot", "banana"]，不经 settle_observations 直接 Enter（on_select 取消）：
+    // sync_visible 把高亮切回 Apple，取消分支必须刷新 active_descendant 到 Apple。
+    set_matches(&mut ext_rt, &["apple", "apricot", "banana"]);
+    ext_rt
+        .keydown_node(ext_input, Key::Enter)
+        .expect("enter with canceled on_select");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apple"),
+        "Combobox canceled Enter commit after sync_visible must update active_descendant to Apple"
+    );
+
+    // 再次移到 Apricot -> 外部过滤收窄到 ["apple", "apricot"] -> 点击 Apple（on_select 取消）。
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("move to Apricot 2");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apricot")
+    );
+    set_matches(&mut ext_rt, &["apple", "apricot"]);
+    let apple_id = ext_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    ext_rt
+        .click_node(apple_id)
+        .expect("click Apple with canceled on_select");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apple"),
+        "Combobox canceled row_click after sync_visible must update active_descendant to Apple"
+    );
+
+    // 再次移到 Apricot -> 外部过滤扩展 -> UIA Selected 写入（on_select 取消）。
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("move to Apricot 3");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apricot")
+    );
+    set_matches(&mut ext_rt, &["apple", "apricot", "banana"]);
+    let apple_id = ext_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    ext_rt
+        .change_node_with_subject(apple_id, true, zenui_runtime::ChangeSubject::Selected)
+        .expect("uia select Apple with canceled on_select");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apple"),
+        "Combobox canceled UIA row_change after sync_visible must update active_descendant to Apple"
+    );
+
+    // 外部过滤收窄到单项 ["banana"]：不走观察结算时按 ArrowDown 同步，再通过观察结算无按键同步。
+    set_matches(&mut ext_rt, &["banana"]);
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("arrow down on single external match");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Banana"),
+        "boundary ArrowDown on single external match must update active_descendant"
+    );
+    ext_rt.settle_observations().expect("obs baseline ext");
+    set_matches(&mut ext_rt, &["apple", "banana"]);
+    ext_rt
+        .settle_observations()
+        .expect("obs widen external without keypress");
+    assert_eq!(
+        combo_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Apple"),
+        "external match change syncs active_descendant on settle_observations without keypress"
+    );
+
+    // Autocomplete（CommitPolicy::Text）外部过滤 + on_select 取消提交。
+    let auto_matches_slot: Rc<RefCell<Option<Signal<Option<ComboboxMatches>>>>> =
+        Rc::new(RefCell::new(None));
+    let mut ext_auto_rt = Runtime::with_clock(FakeClock::new());
+    ext_auto_rt
+        .mount({
+            let matches_slot = Rc::clone(&auto_matches_slot);
+            move || {
+                let matches = signal(Some(ComboboxMatches::new("fr", ["apple", "apricot"])));
+                *matches_slot.borrow_mut() = Some(matches);
+                view! {
+                    <Autocomplete
+                        label="ExtCancelAuto"
+                        value={ComboboxText::Uncontrolled(String::from("fr"))}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: String, details: ChangeDetails| {
+                            details.cancel();
+                        }}
+                        options={AutocompleteOptions::new().filter(ComboboxFilter::external(matches))}
+                        handle={AutocompleteHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount external cancel autocomplete");
+
+    let ext_auto_input = ext_auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("ExtCancelAuto")
+        .expect("ext auto input")
+        .id();
+    let auto_matches_sig = auto_matches_slot.borrow().expect("auto matches");
+    ext_auto_rt
+        .keydown_node(ext_auto_input, Key::ArrowDown)
+        .expect("open ext auto");
+    ext_auto_rt
+        .keydown_node(ext_auto_input, Key::ArrowDown)
+        .expect("move ext auto to Apricot");
+    assert_eq!(
+        combo_active_descendant_label(&ext_auto_rt, ext_auto_input).as_deref(),
+        Some("Apricot")
+    );
+    let auto_scope = ext_auto_rt.task_scope();
+    let t_auto_ext = ext_auto_rt.spawn_task(auto_scope, |_| ()).expect("spawn");
+    ext_auto_rt
+        .task_done(t_auto_ext, move |_| {
+            auto_matches_sig.set(Some(ComboboxMatches::new(
+                "fr",
+                ["apple", "apricot", "banana"],
+            )));
+            Ok(())
+        })
+        .expect("task");
+    ext_auto_rt.settle_tasks().expect("settle");
+    ext_auto_rt
+        .keydown_node(ext_auto_input, Key::Enter)
+        .expect("enter canceled on_select on autocomplete");
+    assert_eq!(
+        combo_active_descendant_label(&ext_auto_rt, ext_auto_input).as_deref(),
+        Some("Apple"),
+        "Autocomplete canceled Enter commit after sync_visible must update active_descendant to Apple"
+    );
+}
+
+#[test]
+fn combobox_active_descendant_survives_external_round_trips_and_closed_idle() {
+    use std::rc::Rc;
+    use zenui::ui::combobox::{ComboboxFilter, ComboboxMatches};
+
+    // 1. 关闭态初始观察结算必须无错误、无树修订（零闲置副作用）。
+    let mut idle_rt = Runtime::with_clock(FakeClock::new());
+    idle_rt
+        .mount(move || {
+            view! {
+                <Combobox
+                    label="IdleCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new()}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount idle combobox");
+    let idle_report = idle_rt.settle_observations().expect("idle obs");
+    assert!(idle_report.errors().is_empty());
+    assert!(
+        !idle_report.changed(),
+        "closed idle Combobox must not dirty the presentation tree on settle_observations"
+    );
+
+    // 2. 外部匹配 signal 两回合往返（["apple","apricot","banana"] -> ["banana"] -> ["apple","apricot","banana"]
+    //    以及 Some -> None -> Some，中间不调 settle_observations）：Apple 卸载后重挂载为新代际 NodeId，
+    //    随后的 settle_observations 必须重绑到 Apple 且无 TurnError。
+    let matches_slot: Rc<RefCell<Option<Signal<Option<ComboboxMatches>>>>> =
+        Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let matches_slot = Rc::clone(&matches_slot);
+        move || {
+            let matches = signal(Some(ComboboxMatches::new(
+                "fr",
+                ["apple", "apricot", "banana"],
+            )));
+            *matches_slot.borrow_mut() = Some(matches);
+            view! {
+                <Combobox
+                    label="RoundTripCombo"
+                    value={ComboboxText::Uncontrolled(String::from("fr"))}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().filter(ComboboxFilter::external(matches))}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        }
+    })
+    .expect("mount external round-trip combobox");
+
+    let input = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("RoundTripCombo")
+        .expect("input")
+        .id();
+    let matches_sig = matches_slot.borrow().expect("matches_sig");
+    let scope = rt.task_scope();
+    let set_matches = |rt: &mut Runtime, next: Option<&'static [&'static str]>| {
+        let task = rt.spawn_task(scope, |_| ()).expect("spawn");
+        rt.task_done(task, move |_| {
+            matches_sig.set(next.map(|keys| ComboboxMatches::new("fr", keys.iter().copied())));
+            Ok(())
+        })
+        .expect("task_done");
+        rt.settle_tasks().expect("settle_tasks");
+    };
+
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("open round-trip combobox");
+    let base_obs = rt.settle_observations().expect("base obs");
+    assert!(base_obs.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple")
+    );
+
+    set_matches(&mut rt, Some(&["banana"]));
+    set_matches(&mut rt, Some(&["apple", "apricot", "banana"]));
+    let rt_obs1 = rt.settle_observations().expect("round-trip obs 1");
+    assert!(rt_obs1.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "external match round-trip without intermediate settle_observations must rebind remounted Apple"
+    );
+
+    set_matches(&mut rt, None);
+    set_matches(&mut rt, Some(&["apple", "apricot", "banana"]));
+    let rt_obs2 = rt.settle_observations().expect("round-trip obs 2");
+    assert!(rt_obs2.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "external match Some->None->Some bounce must rebind remounted Apple on settle_observations"
+    );
+}
