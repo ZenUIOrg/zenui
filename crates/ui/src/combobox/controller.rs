@@ -25,8 +25,8 @@ use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
 };
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, InputEvent, Key, KeyEvent, Memo, MountError,
-    OpenObservation, Read, Signal, Typeahead, element_ref, memo, mount_cx, signal,
+    ChangeEvent, ClickEvent, ElementRef, ElementRefError, InputEvent, Key, KeyEvent, Memo,
+    MountError, OpenObservation, Read, Signal, Typeahead, element_ref, memo, mount_cx, signal,
 };
 use zenui_style::Length;
 use zenui_view::{ChangeSubject, Modifiers};
@@ -125,6 +125,8 @@ pub(crate) struct ComboboxInner {
     /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
     initializing: Cell<bool>,
     observation: RefCell<Option<OpenObservation>>,
+    active_observation: RefCell<Option<OpenObservation>>,
+    in_active_observation: Cell<bool>,
     on_open_change: Option<ComboboxOpenChange>,
     open_gate: crate::overlay_shell::OpenChangeGate,
     /// 最近一次项提交发起的关闭意图：跨受控延迟回写保留，防止回写关闭误触发 `cancel_pending()`。
@@ -520,6 +522,8 @@ pub(crate) fn mount(
         open_snapshot: Cell::new(initial_open),
         initializing: Cell::new(true),
         observation: RefCell::new(None),
+        active_observation: RefCell::new(None),
+        in_active_observation: Cell::new(false),
         on_open_change: options.on_open_change,
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
         pending_item_commit: Cell::new(false),
@@ -547,6 +551,43 @@ pub(crate) fn mount(
         })?;
         *inner.observation.borrow_mut() = Some(observation);
     }
+    // 观察 `(open, visible)` 的已提交变化：覆盖初始 `open(true)`、过滤放宽后目标行
+    // 挂载完成、以及外部匹配 signal 更新后的活动行与 `active_descendant` 同步。
+    let last_obs = RefCell::new(None::<(bool, Vec<usize>, bool)>);
+    let obs_parity = Cell::new(false);
+    let obs_open = inner.open;
+    let obs_visible = inner.visible;
+    let active_tick = cx.memo(move || {
+        let visible = obs_visible.get();
+        let key = (obs_open.get(), visible.options, visible.pending);
+        let mut last = last_obs.borrow_mut();
+        if last.as_ref() != Some(&key) {
+            *last = Some(key);
+            obs_parity.set(!obs_parity.get());
+        }
+        obs_parity.get()
+    })?;
+    let weak_active = Rc::downgrade(&inner);
+    let active_observation = cx.observe_open(Read::from(active_tick), move |_| {
+        let Some(inner) = weak_active.upgrade() else {
+            return;
+        };
+        if inner.in_active_observation.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&inner.in_active_observation);
+        if inner.is_open() {
+            inner.sync_visible();
+            inner.reveal_active();
+        }
+    })?;
+    *inner.active_observation.borrow_mut() = Some(active_observation);
     Ok(inner)
 }
 
@@ -650,6 +691,14 @@ impl ComboboxInner {
         true
     }
 
+    fn request_active_observation(&self) {
+        if let Ok(slot) = self.active_observation.try_borrow()
+            && let Some(observation) = slot.as_ref()
+        {
+            observation.request();
+        }
+    }
+
     /// 把 active 行显露出来，并让输入框的 active descendant 指向它。
     fn reveal_active(&self) {
         if !self.is_open() {
@@ -659,9 +708,15 @@ impl ComboboxInner {
             Some(reference) => {
                 let _ = reference.scroll_into_view();
                 // 新显露的选项行可能尚未在当前 turn 挂载；若绑定失败，清除旧
-                // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
-                if self.input.set_active_descendant(*reference).is_err() {
+                // `active_descendant`，避免辅助功能继续指向未高亮的旧行。若失败原因是
+                // 目标未绑定，预约下一次观察结算在行挂载后补齐关系。
+                if let Err(error) = self.input.set_active_descendant(*reference) {
                     let _ = self.input.clear_active_descendant();
+                    if matches!(error, ElementRefError::Unbound)
+                        && !self.in_active_observation.get()
+                    {
+                        self.request_active_observation();
+                    }
                 }
             }
             None => {
@@ -1119,6 +1174,7 @@ impl ComboboxInner {
             return;
         }
         if !self.sync_open_unless_preempted() {
+            self.reveal_active();
             return;
         }
         if !self.is_open() {
@@ -1359,7 +1415,7 @@ impl ComboboxInner {
         if self.is_disabled() {
             return;
         }
-        let visible_changed = self.sync_visible();
+        self.sync_visible();
         let key = match motion {
             SelectionMove::Next => Key::ArrowDown,
             SelectionMove::Previous => Key::ArrowUp,
@@ -1380,12 +1436,13 @@ impl ComboboxInner {
             }
         }
         let Some(index) = target else {
-            if visible_changed {
-                self.reveal_active();
-            }
+            // 边界导航即使不移动游标，也同步显露当前活动项，覆盖过滤放宽清空后或
+            // 初始打开场景下的首次边界按键。
+            self.reveal_active();
             return;
         };
         let Some(slot) = self.options.get(index) else {
+            self.reveal_active();
             return;
         };
         self.model.borrow_mut().set_active(slot.key.clone());
@@ -1394,14 +1451,24 @@ impl ComboboxInner {
     }
 
     pub(crate) fn row_focus(&self, index: usize) {
+        let visible_changed = self.sync_visible();
         let visible = self.visible.get();
         if !visible.options.contains(&index) {
+            if visible_changed {
+                self.reveal_active();
+            }
             return;
         }
         let Some(slot) = self.options.get(index) else {
+            if visible_changed {
+                self.reveal_active();
+            }
             return;
         };
         if slot.disabled {
+            if visible_changed {
+                self.reveal_active();
+            }
             return;
         }
         if let Some(position) = visible
@@ -1424,8 +1491,11 @@ impl ComboboxInner {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        self.sync_visible();
+        let visible_changed = self.sync_visible();
         if !self.visible.get().options.contains(&index) {
+            if visible_changed {
+                self.reveal_active();
+            }
             return;
         }
         let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
@@ -1439,9 +1509,11 @@ impl ComboboxInner {
         }
         let source = Some(ChangeSource::of_input(event.source(), None));
         if event.proposed() {
-            self.sync_visible();
+            let visible_changed = self.sync_visible();
             if self.visible.get().options.contains(&index) {
                 self.commit_index(index, source);
+            } else if visible_changed {
+                self.reveal_active();
             }
         } else {
             let Some(slot) = self.options.get(index) else {
@@ -1459,9 +1531,15 @@ impl ComboboxInner {
 
     fn commit_index(&self, index: usize, source: Option<ChangeSource>) {
         let Some(slot) = self.options.get(index) else {
+            if self.is_open() {
+                self.reveal_active();
+            }
             return;
         };
         if slot.disabled {
+            if self.is_open() {
+                self.reveal_active();
+            }
             return;
         }
         let reason = ChangeReason::ItemPress;
@@ -1484,6 +1562,10 @@ impl ComboboxInner {
                             self.sync_controlled_selection();
                         }
                         self.refresh();
+                        if self.is_open() {
+                            self.sync_roving_active();
+                            self.reveal_active();
+                        }
                         return;
                     }
                 }
@@ -1513,6 +1595,9 @@ impl ComboboxInner {
                 let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
                 self.on_select.call(Some(slot.key.clone()), details.clone());
                 if details.is_canceled() {
+                    if self.is_open() {
+                        self.reveal_active();
+                    }
                     return;
                 }
                 self.query.set(String::new());
@@ -1533,7 +1618,7 @@ impl ComboboxInner {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        let visible_changed = self.sync_visible();
+        self.sync_visible();
         if let Some(index) = self.active_index() {
             self.commit_index(index, source);
             return;
@@ -1551,7 +1636,7 @@ impl ComboboxInner {
                 let _ = self.request_open(false, ChangeReason::InputCommit, source);
             }
         }
-        if visible_changed && self.is_open() {
+        if self.is_open() {
             self.reveal_active();
         }
     }

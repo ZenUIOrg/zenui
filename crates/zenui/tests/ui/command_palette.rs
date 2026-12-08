@@ -858,29 +858,28 @@ fn controlled_command_palette_presyncs_before_close_and_aborts_on_preemption() {
     );
 }
 
+fn palette_active_descendant_label(runtime: &Runtime, input: NodeId) -> Option<String> {
+    let snapshot = runtime.presentation().expect("snapshot");
+    let target = snapshot
+        .node(input)?
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())?;
+    snapshot.node(target)?.label().map(str::to_owned)
+}
+
 #[test]
-fn command_palette_active_descendant_tracks_filter_widening_set_query_and_canceled_close() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use zenui::ui::behavior::kernel::ChangeDetails;
-
-    fn active_descendant_label(runtime: &Runtime, input: NodeId) -> Option<String> {
-        let snapshot = runtime.presentation().expect("snapshot");
-        let target = snapshot
-            .node(input)?
-            .semantics()
-            .relations()
-            .and_then(|rel| rel.active_descendant())?;
-        snapshot.node(target)?.label().map(str::to_owned)
-    }
-
+fn command_palette_active_descendant_clears_on_widening_and_recovers_via_observation_or_boundary_key()
+ {
     // 1. 打开态输入放宽过滤（"close" -> ""）：Open file 成为新高亮行但本 turn 尚未挂载，
-    //    必须清除旧 active_descendant（不能滞留在未高亮的 Close file 上），随后方向键正常同步。
+    //    同 turn 清除旧 active_descendant（不滞留 Close file）；随后 settle_observations 自动升级，
+    //    不走观察结算时按边界键（ArrowUp/Home）同样立即补齐。
     let mut rt = mount(CommandPaletteOptions::default());
     open(&mut rt);
+    rt.settle_observations().expect("initial obs");
     let input = input_id(&rt);
     assert_eq!(
-        active_descendant_label(&rt, input).as_deref(),
+        palette_active_descendant_label(&rt, input).as_deref(),
         Some("Open file")
     );
     rt.type_text_node(input, "close").expect("filter close");
@@ -890,17 +889,11 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
         "Open file must unmount under query 'close'"
     );
     assert_eq!(
-        snap.find_label("Close file")
-            .expect("Close file")
-            .semantics()
-            .state(SnapshotState::Highlighted),
-        Some(true)
-    );
-    assert_eq!(
-        active_descendant_label(&rt, input).as_deref(),
+        palette_active_descendant_label(&rt, input).as_deref(),
         Some("Close file")
     );
 
+    // 刻意不在两次编辑间调用 settle_observations，验证 ElementRefError::Unbound 预约的重新观察。
     rt.select_all_node(input).expect("select all");
     rt.backspace_node(input).expect("clear query to widen");
     let after_widen = rt.presentation().expect("snapshot");
@@ -921,21 +914,63 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
         Some(false)
     );
     assert_eq!(
-        active_descendant_label(&rt, input),
+        palette_active_descendant_label(&rt, input),
         None,
         "widening filter to an unmounted row must clear stale active_descendant instead of keeping Close file"
     );
-
-    rt.keydown_node(input, Key::ArrowDown)
-        .expect("navigate to Close file");
+    rt.settle_observations().expect("obs after widen");
     assert_eq!(
-        active_descendant_label(&rt, input).as_deref(),
-        Some("Close file"),
-        "subsequent navigation updates active_descendant to Close file"
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Open file"),
+        "observation settlement after widening must bind active_descendant to newly mounted Open file"
     );
 
-    // 2. 程序化 controller.set_query（非受控与受控查询）：打开态收窄到已挂载行、放宽到未挂载行、
-    //    仅命中禁用行与关闭后都能同步更新或清除 active_descendant。
+    // 再次收窄再放宽，不调用 settle_observations：边界键 ArrowUp/Home 也必须补齐 active_descendant。
+    rt.type_text_node(input, "close")
+        .expect("filter close again");
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Close file")
+    );
+    rt.select_all_node(input).expect("select all 2");
+    rt.backspace_node(input).expect("widen again");
+    assert_eq!(palette_active_descendant_label(&rt, input), None);
+    rt.keydown_node(input, Key::Home)
+        .expect("boundary Home after widen");
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Open file"),
+        "boundary Home after widening must restore active_descendant to mounted Open file"
+    );
+
+    // 2. 初始 open(true) 面板：settle_observations 自动发布，未结算时边界键 Home 也可补齐。
+    let mut init_obs_rt = mount(CommandPaletteOptions::default().open(true));
+    let init_obs_input = input_id(&init_obs_rt);
+    init_obs_rt.settle_observations().expect("initial open obs");
+    assert_eq!(
+        palette_active_descendant_label(&init_obs_rt, init_obs_input).as_deref(),
+        Some("Open file"),
+        "initial open(true) palette publishes active_descendant on first settle_observations"
+    );
+
+    let mut init_key_rt = mount(CommandPaletteOptions::default().open(true));
+    let init_key_input = input_id(&init_key_rt);
+    init_key_rt
+        .keydown_node(init_key_input, Key::Home)
+        .expect("boundary Home on initial open");
+    assert_eq!(
+        palette_active_descendant_label(&init_key_rt, init_key_input).as_deref(),
+        Some("Open file"),
+        "initial open(true) palette publishes active_descendant on boundary Home key"
+    );
+}
+
+#[test]
+fn command_palette_active_descendant_tracks_set_query_and_reactive_host_signals() {
+    use std::rc::Rc;
+    use zenui::ui::{CommandFilter, CommandMatches};
+
+    // 1. 程序化 controller.set_query（非受控与受控查询）：收窄、放宽、禁用项、恢复后再关闭（非重言）。
     for controlled_query in [false, true] {
         let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
         let mut q_rt = Runtime::with_clock(FakeClock::new());
@@ -967,7 +1002,7 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
         let ctrl = ctrl_slot.borrow().clone().expect("controller");
         let scope = q_rt.task_scope();
         assert_eq!(
-            active_descendant_label(&q_rt, q_input).as_deref(),
+            palette_active_descendant_label(&q_rt, q_input).as_deref(),
             Some("Open file")
         );
 
@@ -984,42 +1019,269 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
 
         run_ctrl(&mut q_rt, Box::new(|c| c.set_query("close")));
         assert_eq!(
-            active_descendant_label(&q_rt, q_input).as_deref(),
+            palette_active_descendant_label(&q_rt, q_input).as_deref(),
             Some("Close file"),
             "set_query narrowing to mounted Close file must update active_descendant (controlled={controlled_query})"
         );
 
         run_ctrl(&mut q_rt, Box::new(|c| c.set_query("")));
         assert_eq!(
-            active_descendant_label(&q_rt, q_input),
+            palette_active_descendant_label(&q_rt, q_input),
             None,
             "set_query widening to unmounted Open file must clear stale active_descendant (controlled={controlled_query})"
         );
-
-        q_rt.keydown_node(q_input, Key::ArrowDown)
-            .expect("move down to Close file");
+        q_rt.settle_observations().expect("obs after set_query");
         assert_eq!(
-            active_descendant_label(&q_rt, q_input).as_deref(),
-            Some("Close file")
+            palette_active_descendant_label(&q_rt, q_input).as_deref(),
+            Some("Open file"),
+            "observation settlement upgrades active_descendant after set_query widen (controlled={controlled_query})"
         );
 
         run_ctrl(&mut q_rt, Box::new(|c| c.set_query("history")));
         assert_eq!(
-            active_descendant_label(&q_rt, q_input),
+            palette_active_descendant_label(&q_rt, q_input),
             None,
             "set_query matching only disabled row must clear active_descendant (controlled={controlled_query})"
         );
 
+        // 先恢复一个非空的 active_descendant，再断言 close() 将其清为 None（避免重言）。
+        run_ctrl(&mut q_rt, Box::new(|c| c.set_query("close")));
+        q_rt.settle_observations().expect("obs restore close");
+        assert_eq!(
+            palette_active_descendant_label(&q_rt, q_input).as_deref(),
+            Some("Close file")
+        );
         run_ctrl(&mut q_rt, Box::new(|c| c.close()));
         assert_eq!(
-            active_descendant_label(&q_rt, q_input),
+            palette_active_descendant_label(&q_rt, q_input),
             None,
-            "closing via controller must clear active_descendant (controlled={controlled_query})"
+            "closing via controller must clear live active_descendant (controlled={controlled_query})"
         );
     }
 
-    // 3. 点击执行非活动命令行但 on_open_change 取消关闭：面板保持打开且高亮移到新选中行，
-    //    active_descendant 必须同步更新到该行而不是滞留在 Open file。
+    // 2. 受控查询异步直接写入（如打开重置延迟采纳）+ 拒绝写入保持原 active_descendant。
+    let query_sig_slot: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let direct_ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> =
+        Rc::new(RefCell::new(None));
+    let mut direct_rt = Runtime::with_clock(FakeClock::new());
+    direct_rt
+        .mount({
+            let query_sig_slot = Rc::clone(&query_sig_slot);
+            let direct_ctrl_slot = Rc::clone(&direct_ctrl_slot);
+            move || {
+                let query_sig = signal(String::from("close"));
+                *query_sig_slot.borrow_mut() = Some(query_sig);
+                // 父级在 on_query_change 里不立即写回（模拟异步采纳/拒绝）。
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default()
+                        .query(query_sig)
+                        .on_query_change(|_| {}),
+                )?;
+                *direct_ctrl_slot.borrow_mut() = Some(controller.clone());
+                let open_ctrl = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount direct controlled query palette");
+
+    open(&mut direct_rt);
+    direct_rt.settle_observations().expect("obs direct open");
+    let direct_input = input_id(&direct_rt);
+    let direct_query = query_sig_slot.borrow().expect("query_sig");
+    let direct_ctrl = direct_ctrl_slot.borrow().clone().expect("direct_ctrl");
+    assert_eq!(
+        palette_active_descendant_label(&direct_rt, direct_input).as_deref(),
+        Some("Close file")
+    );
+    let direct_scope = direct_rt.task_scope();
+    let t_reject = direct_rt
+        .spawn_task(direct_scope, |_| ())
+        .expect("spawn reject");
+    direct_rt
+        .task_done(t_reject, move |_| {
+            direct_ctrl.set_query("open");
+            Ok(())
+        })
+        .expect("reject task");
+    direct_rt.settle_tasks().expect("settle reject");
+    assert_eq!(
+        palette_active_descendant_label(&direct_rt, direct_input).as_deref(),
+        Some("Close file"),
+        "rejected controlled set_query must keep active_descendant on Close file"
+    );
+    let t_async = direct_rt
+        .spawn_task(direct_scope, |_| ())
+        .expect("spawn async accept");
+    direct_rt
+        .task_done(t_async, move |_| {
+            direct_query.set(String::new());
+            Ok(())
+        })
+        .expect("async query task");
+    direct_rt.settle_tasks().expect("settle async query");
+    direct_rt
+        .settle_observations()
+        .expect("obs async query write");
+    assert_eq!(
+        palette_active_descendant_label(&direct_rt, direct_input).as_deref(),
+        Some("Open file"),
+        "direct controlled query signal write must sync active_descendant on observation settlement"
+    );
+
+    // 3. 宿主直接写入 CommandRecents::Signal 与 CommandFilter::External（含未结算边界键与观察结算）。
+    let recents_slot: Rc<RefCell<Option<Signal<Vec<String>>>>> = Rc::new(RefCell::new(None));
+    let mut rec_rt = Runtime::with_clock(FakeClock::new());
+    rec_rt
+        .mount({
+            let recents_slot = Rc::clone(&recents_slot);
+            move || {
+                let recents = signal(Vec::<String>::new());
+                *recents_slot.borrow_mut() = Some(recents);
+                let controller =
+                    CommandPaletteController::new(CommandPaletteOptions::default().recents(recents))?;
+                let open_ctrl = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount recents palette");
+
+    open(&mut rec_rt);
+    rec_rt.settle_observations().expect("obs recents open");
+    let rec_input = input_id(&rec_rt);
+    let recents_sig = recents_slot.borrow().expect("recents_sig");
+    assert_eq!(
+        palette_active_descendant_label(&rec_rt, rec_input).as_deref(),
+        Some("Open file")
+    );
+    let rec_scope = rec_rt.task_scope();
+    let t_rec = rec_rt.spawn_task(rec_scope, |_| ()).expect("spawn recents");
+    rec_rt
+        .task_done(t_rec, move |_| {
+            recents_sig.set(vec![String::from("close-file")]);
+            Ok(())
+        })
+        .expect("recents task");
+    rec_rt.settle_tasks().expect("settle recents");
+    rec_rt.settle_observations().expect("obs recents update");
+    assert_eq!(
+        palette_active_descendant_label(&rec_rt, rec_input).as_deref(),
+        Some("Close file"),
+        "direct CommandRecents::Signal write must sync active_descendant on observation settlement"
+    );
+
+    // 外部过滤：单项收窄与放宽（边界键路径 + 观察结算路径）。
+    let matches_slot: Rc<RefCell<Option<Signal<Option<CommandMatches>>>>> =
+        Rc::new(RefCell::new(None));
+    let mut ext_rt = Runtime::with_clock(FakeClock::new());
+    ext_rt
+        .mount({
+            let matches_slot = Rc::clone(&matches_slot);
+            move || {
+                let matches = signal(Some(CommandMatches::new(
+                    "file",
+                    ["open-file", "close-file"],
+                )));
+                *matches_slot.borrow_mut() = Some(matches);
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default()
+                        .query("file")
+                        .reset_query_on_open(false)
+                        .filter(CommandFilter::external(matches)),
+                )?;
+                let open_ctrl = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount external palette");
+
+    open(&mut ext_rt);
+    let ext_input = input_id(&ext_rt);
+    let matches_sig = matches_slot.borrow().expect("matches_sig");
+    assert_eq!(
+        palette_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Open file")
+    );
+    let ext_scope = ext_rt.task_scope();
+    let t_narrow = ext_rt.spawn_task(ext_scope, |_| ()).expect("spawn narrow");
+    ext_rt
+        .task_done(t_narrow, move |_| {
+            matches_sig.set(Some(CommandMatches::new("file", ["close-file"])));
+            Ok(())
+        })
+        .expect("narrow task");
+    ext_rt.settle_tasks().expect("settle narrow");
+    // 不调用 settle_observations：单项边界按 ArrowDown 立即更新到 Close file。
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowDown)
+        .expect("single-item boundary ArrowDown");
+    assert_eq!(
+        palette_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Close file"),
+        "CommandPalette boundary ArrowDown on single external match must update active_descendant"
+    );
+
+    let t_widen = ext_rt.spawn_task(ext_scope, |_| ()).expect("spawn widen");
+    ext_rt
+        .task_done(t_widen, move |_| {
+            matches_sig.set(Some(CommandMatches::new(
+                "file",
+                ["open-file", "close-file"],
+            )));
+            Ok(())
+        })
+        .expect("widen task");
+    ext_rt.settle_tasks().expect("settle widen");
+    // 不调用 settle_observations：放宽后在 index 0 按 ArrowUp（boundary target==None）立即更新到 Open file。
+    ext_rt
+        .keydown_node(ext_input, Key::ArrowUp)
+        .expect("widened boundary ArrowUp");
+    assert_eq!(
+        palette_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Open file"),
+        "CommandPalette boundary ArrowUp after external widening must update active_descendant to Open file"
+    );
+
+    // 不按键，仅靠 settle_observations 同步外部匹配变更。
+    ext_rt.settle_observations().expect("obs baseline");
+    let t_obs = ext_rt.spawn_task(ext_scope, |_| ()).expect("spawn obs");
+    ext_rt
+        .task_done(t_obs, move |_| {
+            matches_sig.set(Some(CommandMatches::new("file", ["close-file"])));
+            Ok(())
+        })
+        .expect("obs narrow task");
+    ext_rt.settle_tasks().expect("settle obs narrow");
+    ext_rt
+        .settle_observations()
+        .expect("obs narrow active sync");
+    assert_eq!(
+        palette_active_descendant_label(&ext_rt, ext_input).as_deref(),
+        Some("Close file"),
+        "external match change syncs active_descendant on settle_observations without keypress"
+    );
+}
+
+#[test]
+fn command_palette_active_descendant_updates_when_execute_close_is_canceled() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
     let cancel_close = Rc::new(Cell::new(true));
     let mut stay_rt = Runtime::with_clock(FakeClock::new());
     stay_rt
@@ -1049,7 +1311,7 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
     open(&mut stay_rt);
     let stay_input = input_id(&stay_rt);
     assert_eq!(
-        active_descendant_label(&stay_rt, stay_input).as_deref(),
+        palette_active_descendant_label(&stay_rt, stay_input).as_deref(),
         Some("Open file")
     );
     let close_row = stay_rt
@@ -1080,7 +1342,7 @@ fn command_palette_active_descendant_tracks_filter_widening_set_query_and_cancel
         Some(false)
     );
     assert_eq!(
-        active_descendant_label(&stay_rt, stay_input).as_deref(),
+        palette_active_descendant_label(&stay_rt, stay_input).as_deref(),
         Some("Close file"),
         "keeping palette open after executing Close file must update active_descendant to Close file"
     );
