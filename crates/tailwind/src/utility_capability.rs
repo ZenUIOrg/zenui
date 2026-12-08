@@ -2,7 +2,7 @@
 
 use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::parser::{RuleCondition, parse_inline_style};
+use zenui_css::parser::{ParsedDeclaration, RuleCondition, parse_inline_style};
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
@@ -12,6 +12,7 @@ use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
 };
 
+use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value};
 use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
@@ -23,18 +24,62 @@ pub(crate) struct VariantCtx {
     pub(crate) in_selector_compound: bool,
 }
 
-/// ASCII 大小写无关剥离 `@supports` 前缀，并要求紧随空白或 `(` 边界（UTF-8 安全）。
-pub(crate) fn strip_at_supports_prefix(trimmed: &str) -> Option<&str> {
-    let prefix = trimmed.get(..9)?;
-    if !prefix.eq_ignore_ascii_case("@supports") {
-        return None;
+/// 判断文本经 CSS 词法化后是否以 `@keyword` 开头（正确处理前导注释与 CSS 转义）。
+fn starts_with_at_keyword(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('@') {
+        return true;
     }
-    let rest = &trimmed[9..];
-    if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
-        Some(rest)
-    } else {
-        None
+    tokenize(trimmed).is_ok_and(|tokens| {
+        matches!(
+            tokens
+                .iter()
+                .find(|t| !matches!(t.token, CssToken::Whitespace))
+                .map(|t| &t.token),
+            Some(CssToken::AtKeyword(_))
+        )
+    })
+}
+
+/// 按 CSS 词法流提取单条 `@keyword ...` 前奏并拒绝 `{`/`}`/`;` 注入。
+///
+/// 词法化自动剥离注释并解码 CSS 转义，使 `[@supports/*x*/(...)]`、`[@sup\70_orts(...)]`
+/// 与普通 `[@supports(...)]` 走完全一致的识别与校验路径。
+fn extract_at_rule_prelude<'a>(
+    raw: &'a str,
+    label: &str,
+    reason: &'static str,
+    suggestion: &'static str,
+) -> Result<(String, &'a str), CapabilityError> {
+    let tokens = tokenize(raw).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    if has_forbidden_prelude_tokens(&tokens) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "at-rule prelude must not contain `{`, `}`, or `;`",
+                suggestion,
+            },
+        ));
     }
+    let Some(first) = tokens
+        .iter()
+        .find(|t| !matches!(t.token, CssToken::Whitespace))
+    else {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    };
+    let CssToken::AtKeyword(kw) = &first.token else {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    };
+    let params = raw[first.span.offset + first.span.len..].trim();
+    Ok((kw.to_ascii_lowercase(), params))
 }
 
 fn is_static_at_rule_variant_name(root: &str, registry: Option<&VariantRegistry>) -> bool {
@@ -78,7 +123,7 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, registry: Option<&VariantRegist
                 "supports" | "min" | "max" | "@" | "@min" | "@max"
             )
         }
-        Variant::Arbitrary { selector, .. } => selector.trim().starts_with('@'),
+        Variant::Arbitrary { selector, .. } => starts_with_at_keyword(selector),
         Variant::Static { root } => is_static_at_rule_variant_name(root, registry),
         Variant::Compound { variant, .. } => variant_wraps_at_rule(variant, registry),
     }
@@ -140,6 +185,24 @@ pub(crate) fn eval_variant_supports(
                     },
                 ));
             };
+            let cond_tokens = tokenize(&cond_str).map_err(|_| {
+                CapabilityError::new(
+                    label.clone(),
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@supports` condition in `supports-*` variant",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                )
+            })?;
+            if has_forbidden_prelude_tokens(&cond_tokens) {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "`supports-*` condition must not contain `{`, `}`, or `;`",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                ));
+            }
             let cond =
                 parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
                     CapabilityError::new(
@@ -154,20 +217,30 @@ pub(crate) fn eval_variant_supports(
         }
         Variant::Arbitrary { selector, .. } => {
             let trimmed = selector.trim();
-            if let Some(rest) = strip_at_supports_prefix(trimmed) {
-                let cond = parse_supports_condition(rest.trim(), SelectorProfile::Restricted)
-                    .map_err(|_| {
-                        CapabilityError::new(
-                            format!("[{selector}]"),
-                            CapabilityStatus::Unsupported {
-                                reason: "invalid `@supports` condition in arbitrary variant",
-                                suggestion: "provide a valid `@supports (...)` query",
-                            },
-                        )
-                    })?;
-                return Ok(Some(matrix.evaluate_supports(&cond)));
+            if !starts_with_at_keyword(trimmed) {
+                return Ok(None);
             }
-            Ok(None)
+            let label = format!("[{selector}]");
+            let (kw, params) = extract_at_rule_prelude(
+                trimmed,
+                &label,
+                "invalid at-rule condition in arbitrary variant",
+                "provide a valid `@media`, `@container`, or `@supports` query",
+            )?;
+            if kw != "supports" {
+                return Ok(None);
+            }
+            let cond =
+                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported {
+                            reason: "invalid `@supports` condition in arbitrary variant",
+                            suggestion: "provide a valid `@supports (...)` query",
+                        },
+                    )
+                })?;
+            Ok(Some(matrix.evaluate_supports(&cond)))
         }
         Variant::Compound { root, variant, .. } => {
             let Some(inner) = eval_variant_supports(variant, matrix)? else {
@@ -318,7 +391,7 @@ pub(crate) fn check_variant_capability_ctx(
             if root == "not"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
-                if selector.trim().starts_with('@') {
+                if starts_with_at_keyword(selector) {
                     if ctx.in_selector_compound {
                         return Err(CapabilityError::new(
                             format!("not-[{selector}]"),
@@ -408,35 +481,8 @@ fn check_single_at_rule_prelude(
     suggestion: &'static str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    let tokens = tokenize(raw).map_err(|_| {
-        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-    })?;
-    if has_forbidden_prelude_tokens(&tokens) {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "at-rule prelude must not contain `{`, `}`, or `;`",
-                suggestion,
-            },
-        ));
-    }
-    let Some(first) = tokens
-        .iter()
-        .find(|t| !matches!(t.token, CssToken::Whitespace))
-    else {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        ));
-    };
-    let CssToken::AtKeyword(kw) = &first.token else {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        ));
-    };
-    let params = raw[first.span.offset + first.span.len..].trim();
-    match kw.to_ascii_lowercase().as_str() {
+    let (kw, params) = extract_at_rule_prelude(raw, label, reason, suggestion)?;
+    match kw.as_str() {
         "starting-style" => {
             if !params.is_empty() {
                 return Err(CapabilityError::new(
@@ -695,6 +741,24 @@ fn check_functional_variant(
                     },
                 ));
             };
+            let cond_tokens = tokenize(&cond_str).map_err(|_| {
+                CapabilityError::new(
+                    label.clone(),
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@supports` condition in `supports-*` variant",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                )
+            })?;
+            if has_forbidden_prelude_tokens(&cond_tokens) {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "`supports-*` condition must not contain `{`, `}`, or `;`",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                ));
+            }
             parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(
                     label,
@@ -762,7 +826,7 @@ fn check_arbitrary_variant(
             },
         ));
     }
-    if trimmed.starts_with('@') {
+    if starts_with_at_keyword(trimmed) {
         return check_single_at_rule_prelude(
             trimmed,
             &format!("[{selector}]"),
@@ -924,17 +988,8 @@ pub(crate) fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                if property == "--tw-skew-x" || property == "--tw-skew-y" {
-                    return Err(CapabilityError::new(
-                        property.clone(),
-                        CapabilityStatus::Deferred {
-                            step: "S03",
-                            reason: "skew transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                            suggestion: Some(
-                                "use 2D `translate-*`, `scale-*`, or `rotate-*` in S01",
-                            ),
-                        },
-                    ));
+                if check_tailwind_internal_prop(property, val, matrix)? {
+                    continue;
                 }
                 // 先按名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表。
                 let status = matrix.property_name_status(property);
@@ -1065,4 +1120,302 @@ pub(crate) fn check_ast_nodes_capability(
         }
     }
     Ok(())
+}
+
+/// 校验 Tailwind 内部 `--tw-*` 组合槽，防止非法任意轴值或延后步骤配套工具借自定义属性绕过 S01 门禁。
+fn check_tailwind_internal_prop(
+    property: &str,
+    val: &str,
+    matrix: CapabilityMatrix,
+) -> Result<bool, CapabilityError> {
+    match property {
+        "--tw-translate-x" | "--tw-translate-y" => {
+            check_single_axis_tw_value(property, "translate", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" => {
+            check_single_axis_tw_value(property, "scale", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-space-x-reverse" | "--tw-space-y-reverse" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S02",
+                reason: "`space-x-*`/`space-y-*` margin spacing utilities land with margins in step S02",
+                suggestion: Some("use `gap` on the parent container in S01"),
+            },
+        )),
+        "--tw-skew-x" | "--tw-skew-y" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "skew transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                suggestion: Some("use 2D `translate-*`, `scale-*`, or `rotate-*` in S01"),
+            },
+        )),
+        "--tw-gradient-from"
+        | "--tw-gradient-via"
+        | "--tw-gradient-to"
+        | "--tw-gradient-stops"
+        | "--tw-gradient-via-stops"
+        | "--tw-gradient-position"
+        | "--tw-gradient-from-position"
+        | "--tw-gradient-via-position"
+        | "--tw-gradient-to-position" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "gradient stops and paint layers land in step S03",
+                suggestion: None,
+            },
+        )),
+        "--tw-shadow"
+        | "--tw-shadow-color"
+        | "--tw-shadow-alpha"
+        | "--tw-inset-shadow"
+        | "--tw-inset-shadow-color"
+        | "--tw-inset-shadow-alpha"
+        | "--tw-text-shadow-color"
+        | "--tw-text-shadow-alpha" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "Tailwind multi-layer, colored, inset, and text shadow tokens land in step S03",
+                suggestion: Some(
+                    "use `[box-shadow:0_2px_4px_#000]` for a single outer shadow in S01",
+                ),
+            },
+        )),
+        "--tw-ring-inset"
+        | "--tw-ring-offset-width"
+        | "--tw-ring-offset-color"
+        | "--tw-ring-offset-shadow"
+        | "--tw-ring-color"
+        | "--tw-ring-shadow"
+        | "--tw-inset-ring-color"
+        | "--tw-inset-ring-shadow" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "ring box-shadow composition lands in step S03",
+                suggestion: Some("use `outline-*` or `border-*` in S01"),
+            },
+        )),
+        "--tw-divide-x-reverse" | "--tw-divide-y-reverse" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "per-side divider borders land in step S03",
+                suggestion: None,
+            },
+        )),
+        "--tw-scroll-snap-strictness" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S06",
+                reason: "scroll-snap behaviors land in step S06",
+                suggestion: None,
+            },
+        )),
+        _ => Ok(false),
+    }
+}
+
+fn check_single_axis_tw_value(
+    tw_prop: &str,
+    target_prop: &str,
+    val: &str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let parsed = parse_value(val).map_err(|_| {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "malformed value in 2D transform axis utility",
+                suggestion: "use a valid single-axis CSS length/percentage or number/percentage",
+            },
+        )
+    })?;
+    if matches!(
+        parsed,
+        zenui_css::value::CssValue::Empty | zenui_css::value::CssValue::List { .. }
+    ) {
+        return Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "single-axis 2D transform utility accepts exactly one scalar component",
+                suggestion: "provide one length/percentage for `translate-*` or one number/percentage for `scale-*`",
+            },
+        ));
+    }
+    let probe = ParsedDeclaration {
+        property: target_prop.to_owned(),
+        value: parsed,
+        raw_value: val.to_owned(),
+        important: false,
+    };
+    matrix.check_declaration(&probe)
+}
+
+/// 校验任意值显式数据类型提示（如 `p-[color:var(--x)]`）是否与展开出的标准属性匹配。
+pub(crate) fn check_utility_data_type_hints(
+    utility: &UtilityCandidate,
+    nodes: &[AstNode],
+) -> Result<(), CapabilityError> {
+    let UtilityCandidate::Utility { stem, .. } = utility else {
+        return Ok(());
+    };
+    let Some(start) = stem.find('[') else {
+        return Ok(());
+    };
+    if !stem.ends_with(']') {
+        return Ok(());
+    }
+    let Some(CandidateValue::Arbitrary {
+        data_type: Some(dt),
+        ..
+    }) = parse_candidate_value(&stem[start..])
+    else {
+        return Ok(());
+    };
+    let mut std_props = Vec::new();
+    collect_standard_props(nodes, &mut std_props);
+    if std_props.is_empty() {
+        return Ok(());
+    }
+    if std_props
+        .iter()
+        .any(|prop| data_type_matches_property(&dt, prop))
+    {
+        return Ok(());
+    }
+    Err(CapabilityError::new(
+        format!("{stem} (`{dt}:` hint)"),
+        CapabilityStatus::Unsupported {
+            reason: "arbitrary value data-type hint does not match the target CSS property",
+            suggestion: "use a data-type hint compatible with the target property (e.g. `length:`, `percentage:`, `number:`, `angle:`, `time:`, `color:`) or omit the hint",
+        },
+    ))
+}
+
+fn collect_standard_props<'a>(nodes: &'a [AstNode], out: &mut Vec<&'a str>) {
+    for node in nodes {
+        match node {
+            AstNode::Declaration {
+                property,
+                value: Some(_),
+                ..
+            } if !property.starts_with("--") => out.push(property.as_str()),
+            AstNode::Rule { nodes, .. }
+            | AstNode::AtRule { nodes, .. }
+            | AstNode::AtRoot { nodes } => collect_standard_props(nodes, out),
+            AstNode::Declaration { .. } => {}
+        }
+    }
+}
+
+fn data_type_matches_property(data_type: &str, property: &str) -> bool {
+    let dt = data_type.to_ascii_lowercase();
+    let prop = property.to_ascii_lowercase();
+    match prop.as_str() {
+        "padding"
+        | "padding-inline"
+        | "padding-block"
+        | "padding-inline-start"
+        | "padding-inline-end"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "margin"
+        | "margin-inline"
+        | "margin-block"
+        | "margin-inline-start"
+        | "margin-inline-end"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "gap"
+        | "column-gap"
+        | "row-gap"
+        | "width"
+        | "min-width"
+        | "max-width"
+        | "height"
+        | "min-height"
+        | "max-height"
+        | "inset"
+        | "inset-inline"
+        | "inset-block"
+        | "inset-inline-start"
+        | "inset-inline-end"
+        | "inset-block-start"
+        | "inset-block-end"
+        | "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "border-radius"
+        | "font-size"
+        | "translate"
+        | "flex-basis"
+        | "text-indent"
+        | "text-decoration-thickness" => matches!(dt.as_str(), "length" | "percentage"),
+        "border-width"
+        | "border-inline-width"
+        | "border-block-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
+        | "border-block-end-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "outline-width" => matches!(dt.as_str(), "length" | "line-width" | "number"),
+        "outline-offset" | "letter-spacing" | "text-underline-offset" => dt == "length",
+        "line-height" | "stroke-width" | "flex" => {
+            matches!(dt.as_str(), "length" | "percentage" | "number")
+        }
+        "transition-duration" | "transition-delay" => dt == "time",
+        "transition-timing-function" => {
+            matches!(dt.as_str(), "easing-function" | "timing-function")
+        }
+        "transition-property" => matches!(dt.as_str(), "custom-ident" | "ident"),
+        "rotate" => dt == "angle",
+        "opacity" | "scale" => matches!(dt.as_str(), "number" | "percentage"),
+        "z-index" | "order" | "grid-column-start" | "grid-column-end" | "grid-row-start"
+        | "grid-row-end" | "grid-column" | "grid-row" => {
+            matches!(dt.as_str(), "integer" | "number" | "custom-ident")
+        }
+        "flex-grow" | "flex-shrink" | "font-weight" => matches!(dt.as_str(), "number" | "integer"),
+        "aspect-ratio" => matches!(dt.as_str(), "ratio" | "number"),
+        "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {
+            matches!(dt.as_str(), "length" | "percentage" | "flex" | "track-list")
+        }
+        "color"
+        | "background-color"
+        | "border-color"
+        | "outline-color"
+        | "caret-color"
+        | "accent-color"
+        | "fill"
+        | "stroke"
+        | "text-decoration-color" => dt == "color",
+        "background-image" => matches!(dt.as_str(), "image" | "url" | "gradient"),
+        "box-shadow" | "text-shadow" => dt == "shadow",
+        "object-position" | "background-position" => {
+            matches!(dt.as_str(), "position" | "length" | "percentage")
+        }
+        "font-family" => matches!(dt.as_str(), "family-name" | "generic-name"),
+        "container-type" | "container-name" => matches!(dt.as_str(), "ident" | "custom-ident"),
+        "content" => matches!(dt.as_str(), "string" | "url" | "image"),
+        "animation" => matches!(dt.as_str(), "custom-ident" | "ident" | "time"),
+        _ => false,
+    }
 }

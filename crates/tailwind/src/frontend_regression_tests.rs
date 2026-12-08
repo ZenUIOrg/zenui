@@ -1273,3 +1273,168 @@ fn round6_at_rule_injection_compound_and_grammar_regressions() {
         );
     }
 }
+
+#[test]
+fn round7_total_order_supports_escape_tw_props_and_data_type_gates() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 断点/容器变体全序排序在有限值 + `NaN` 同桶三元环下绝不触发 `sort_by` panic。
+    let asc_cycle = ["min-[0.5rem]:p-4", "min-[.9rem]:p-4", "min-[.rem]:p-4"];
+    let desc_cycle = ["max-[2rem]:p-4", "max-[.5rem]:p-4", "max-[.rem]:p-4"];
+    let cq_cycle = ["@min-[0.5rem]:p-4", "@min-[.9rem]:p-4", "@min-[.rem]:p-4"];
+    let all_cycle: Vec<&str> = asc_cycle
+        .into_iter()
+        .chain(desc_cycle)
+        .chain(cq_cycle)
+        .collect();
+    let ordered = ds.get_class_order(&all_cycle);
+    assert_eq!(ordered.len(), all_cycle.len());
+    assert!(ordered.iter().all(|(_, rank)| rank.is_some()));
+
+    let mut custom_cycle_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-a", "0.5rem"),
+        ("--breakpoint-b", ".9rem"),
+        ("--breakpoint-c", ".rem"),
+    ]);
+    assert!(custom_cycle_ds.compile_candidate("container").is_some());
+
+    // 2. `@supports` 注释/转义变体走统一词法路径，`{`/`}`/`;` 在静态剪枝前直接拒绝。
+    for pruned_sup in [
+        "[@supports/*x*/(display:bogus)]:p-4",
+        r"[@sup\70_orts(display:bogus)]:p-4",
+        "not-[@supports/*x*/(display:flex)]:p-4",
+        "[@supports/*x*/(backdrop-filter:blur(8px))]:backdrop-blur-md",
+    ] {
+        let compiled = ds
+            .compile_checked(pruned_sup, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{pruned_sup}` should statically prune, got {e}"))
+            .unwrap();
+        assert!(
+            !compiled.supports_active(CapabilityMatrix::CURRENT) && compiled.nodes.is_empty(),
+            "`{pruned_sup}` must be pruned"
+        );
+    }
+    assert!(
+        ds.compile_checked(
+            "[@supports/*x*/(display:flex)]:@container",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_some()
+    );
+    for bad_sup in [
+        "supports-[--a:1{}]:p-4",
+        "[@supports_(display:bogus{})]:p-4",
+        "[@supports_selector(a;b)]:p-4",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_sup, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_sup}` must be rejected as Unsupported"
+        );
+    }
+
+    // 3. `--tw-*` 内部槽校验：单轴 2D 变换拒绝非法值/3D/延后单位，延后步骤配套工具返回明确 Deferred。
+    for bad_tw_axis in [
+        "translate-x-[red]",
+        "translate-y-[10cqw]",
+        "translate-[10px_20px_30px]",
+        "scale-x-[red]",
+        "scale-y-[10px]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_tw_axis, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_tw_axis}` must be rejected as Unsupported in S01"
+        );
+    }
+    // `space-*-reverse` / `divide-*-reverse` 受限于 `:where(& > :not(:last-child))` 组合器（与 `divide-red-500` 同属 `Unsupported`），
+    // 直接写入对应 `--tw-*` 槽位也由内部槽门禁延后。
+    for restricted_reverse in ["space-x-reverse", "space-y-reverse", "divide-x-reverse"] {
+        assert!(matches!(
+            ds.compile_checked(restricted_reverse, CapabilityMatrix::CURRENT)
+                .unwrap_err()
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+    }
+    for (deferred_tw, expected_step) in [
+        ("[--tw-space-x-reverse:1]", "S02"),
+        ("[--tw-space-y-reverse:1]", "S02"),
+        ("from-red-500", "S03"),
+        ("via-blue-500", "S03"),
+        ("to-green-500", "S03"),
+        ("shadow-red-500", "S03"),
+        ("inset-shadow-red-500", "S03"),
+        ("text-shadow-red-500", "S03"),
+        ("ring-red-500", "S03"),
+        ("ring-inset", "S03"),
+        ("ring-offset-2", "S03"),
+        ("ring-offset-[2px]", "S03"),
+        ("ring-offset-white", "S03"),
+        ("[--tw-divide-x-reverse:1]", "S03"),
+        ("snap-mandatory", "S06"),
+        ("snap-proximity", "S06"),
+    ] {
+        let err = ds
+            .compile_checked(deferred_tw, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("`{deferred_tw}` must be deferred in S01"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
+            "`{deferred_tw}` should be Deferred({expected_step}), got {:?}",
+            err.status
+        );
+    }
+    // `ring-offset-[2px]` 归类为宽度而非颜色。
+    let ring_off = ds.compile_candidate("ring-offset-[2px]").unwrap();
+    assert!(ring_off.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "--tw-ring-offset-width" && v == "2px"
+    )));
+
+    // 4. 任意值显式数据类型提示在 CURRENT 下必须与目标属性兼容（FULL_CASCADE 保持 Tailwind 4.3.5 语义）。
+    for mismatched in [
+        "p-[color:var(--x)]",
+        "w-[time:var(--x)]",
+        "duration-[color:var(--x)]",
+        "opacity-[color:var(--x)]",
+        "rotate-[color:var(--x)]",
+        "scale-x-[length:var(--x)]",
+        "translate-x-[color:var(--x)]",
+        "z-[color:var(--x)]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(mismatched, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{mismatched}` must be rejected by data-type check in CURRENT"
+        );
+    }
+    for matched in [
+        "p-[length:var(--x)]",
+        "p-[percentage:var(--x)]",
+        "w-[length:var(--x)]",
+        "duration-[time:var(--x)]",
+        "rotate-[angle:var(--x)]",
+        "border-[length:var(--x)]",
+    ] {
+        assert!(
+            ds.compile_checked(matched, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{matched}` should pass CURRENT"
+        );
+    }
+}

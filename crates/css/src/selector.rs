@@ -1145,11 +1145,11 @@ fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, Pa
 }
 
 fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
-    // 校验 `An+B` 词法边界：系数与 `n` 之间不得有空白（`2 n + 1` 非法，`2n + 1` 合法），
-    // 前导一元正负号与后续项之间同样不得有空白（`+ 3`、`- n` 非法）。
+    // 校验 `An+B` 词法边界：系数与 `n` 之间不得分离（`2 n + 1`、`2/*c*/n` 非法，`2n + 1` 合法），
+    // 不得拼接相邻标识符（`o d d`、`e v e n` 非法），前导一元正负号后不得有空白（`+ 3`、`- n` 非法）。
     let mut text = String::new();
     let mut prev_was_number = false;
-    let mut saw_ws_since_number = false;
+    let mut prev_was_ident = false;
     let mut saw_n = false;
     let mut prev_was_unary_sign = false;
     for tok in tokens {
@@ -1161,19 +1161,16 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
                         tok.span.offset,
                     ));
                 }
-                if prev_was_number {
-                    saw_ws_since_number = true;
-                }
             }
             CssToken::Ident(s) => {
-                if prev_was_number && saw_ws_since_number {
+                if prev_was_number || prev_was_ident {
                     return Err(ParseError::new(
-                        "unexpected whitespace between integer and `n` in `An+B`",
+                        "unexpected token sequence in `An+B`",
                         tok.span.offset,
                     ));
                 }
                 prev_was_number = false;
-                saw_ws_since_number = false;
+                prev_was_ident = true;
                 prev_was_unary_sign = false;
                 let lower = s.to_ascii_lowercase();
                 if lower.contains('n') {
@@ -1191,19 +1188,19 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
                     ));
                 }
                 prev_was_number = true;
-                saw_ws_since_number = false;
+                prev_was_ident = false;
                 prev_was_unary_sign = false;
                 text.push_str(raw);
             }
             CssToken::Dimension { raw, unit, .. } => {
-                if prev_was_number {
+                if prev_was_number || prev_was_ident {
                     return Err(ParseError::new(
-                        "unexpected token after number in `An+B`",
+                        "unexpected token after number or ident in `An+B`",
                         tok.span.offset,
                     ));
                 }
                 prev_was_number = false;
-                saw_ws_since_number = false;
+                prev_was_ident = false;
                 prev_was_unary_sign = false;
                 let lower = unit.to_ascii_lowercase();
                 if lower.contains('n') {
@@ -1214,7 +1211,7 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
             }
             CssToken::Delim(c @ ('+' | '-')) => {
                 prev_was_number = false;
-                saw_ws_since_number = false;
+                prev_was_ident = false;
                 prev_was_unary_sign = !saw_n;
                 text.push(*c);
             }
@@ -1344,6 +1341,8 @@ mod tests {
         assert!(parse_selector_list(".a::before .b", SelectorProfile::FullCascade).is_err());
         assert!(parse_selector_list(".a::after > .b", SelectorProfile::FullCascade).is_err());
         assert!(parse_an_plus_b(&tokenize("2 n + 1").unwrap(), 0).is_err());
+        assert!(parse_an_plus_b(&tokenize("2/*c*/n").unwrap(), 0).is_err());
+        assert!(parse_an_plus_b(&tokenize("o d d").unwrap(), 0).is_err());
         assert!(parse_an_plus_b(&tokenize("+ 3").unwrap(), 0).is_err());
         assert!(parse_an_plus_b(&tokenize("- n").unwrap(), 0).is_err());
         assert!(parse_an_plus_b(&tokenize("2n + 1").unwrap(), 0).is_ok());

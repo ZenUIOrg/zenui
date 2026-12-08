@@ -217,6 +217,7 @@ impl CapabilityMatrix {
                 let Ok(list) = parse_selector_list(sel, sel_profile) else {
                     return false;
                 };
+                // CSS Conditional Rules Level 4：`selector(<complex-selector>)` 仅接受单个复杂选择器（与 Chrome 一致）。
                 list.selectors.len() == 1 && self.check_selector_list(&list).is_ok()
             },
         )
@@ -704,7 +705,13 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "per-corner and per-side border radii land in step S03",
             suggestion: Some("use uniform `border-radius` in S01"),
         },
-        P::BorderTop
+        P::BorderInline
+        | P::BorderBlock
+        | P::BorderInlineStart
+        | P::BorderInlineEnd
+        | P::BorderBlockStart
+        | P::BorderBlockEnd
+        | P::BorderTop
         | P::BorderRight
         | P::BorderBottom
         | P::BorderLeft
@@ -757,6 +764,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         },
         P::TextIndent
         | P::WordSpacing
+        | P::Font
         | P::FontFeatureSettings
         | P::FontVariationSettings
         | P::FontStyle
@@ -908,7 +916,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "CSS multi-column fragmentation is not supported",
             suggestion: "use `display: grid` with explicit columns",
         },
-        P::ListStylePosition | P::ListStyleType | P::ListStyleImage => {
+        P::ListStyle | P::ListStylePosition | P::ListStyleType | P::ListStyleImage => {
             CapabilityStatus::Unsupported {
                 reason: "HTML list marker formatting is not supported",
                 suggestion: "render list markers explicitly inside a flex row",

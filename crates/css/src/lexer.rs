@@ -621,11 +621,11 @@ impl<'a> Lexer<'a> {
             if ch == quote {
                 return Ok(out);
             }
-            if ch == '\n' {
+            if matches!(ch, '\n' | '\r' | '\x0C') {
                 return Err(ParseError::new("unterminated CSS string literal", start));
             }
             if ch == '\\' {
-                if self.peek() == Some('\n') {
+                if matches!(self.peek(), Some('\n' | '\x0C')) {
                     self.bump();
                 } else if self.peek() == Some('\r') {
                     self.bump();

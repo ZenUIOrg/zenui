@@ -118,6 +118,40 @@ pub fn compare_breakpoints(a: &str, z: &str, direction: BreakpointDirection) -> 
     }
 }
 
+/// 用于 Rust `slice::sort_by` 的严格全序断点比较。
+///
+/// 保持 Tailwind 4.3.5 的桶顺序与有限数值顺序，同时在同桶内将有限数值与 `NaN` 明确分区
+/// （有限数值在前、`NaN` 在后），彻底消除 `0.5rem < .9rem < .rem < 0.5rem` 这类混合数值
+/// 与字典序回退造成的非传递三元环，防止 `slice::sort_by` 运行期 panic。
+pub(crate) fn total_cmp_breakpoints(a: &str, z: &str, direction: BreakpointDirection) -> Ordering {
+    if a == z {
+        return Ordering::Equal;
+    }
+    let a_bucket = breakpoint_bucket(a);
+    let z_bucket = breakpoint_bucket(z);
+    let bucket_ord = cmp_js_str(&a_bucket, &z_bucket);
+    if bucket_ord != Ordering::Equal {
+        return bucket_ord;
+    }
+    let a_num = js_parse_float(a);
+    let z_num = js_parse_float(z);
+    match (a_num.is_nan(), z_num.is_nan()) {
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (true, true) => cmp_js_str(a, z),
+        (false, false) => {
+            if a_num == z_num {
+                Ordering::Equal
+            } else {
+                match direction {
+                    BreakpointDirection::Asc => a_num.total_cmp(&z_num),
+                    BreakpointDirection::Desc => z_num.total_cmp(&a_num),
+                }
+            }
+        }
+    }
+}
+
 fn breakpoint_bucket(s: &str) -> String {
     if let Some(paren) = s.find('(') {
         s[..paren].to_owned()
@@ -535,6 +569,128 @@ impl VariantRegistry {
             };
         };
         compare_breakpoints(av, zv, direction)
+    }
+
+    /// 供 `slice::sort_by` 使用的严格弱序变体比较器。
+    ///
+    /// 在保留 Tailwind 4.3.5 变体排序规则的同时，消除 `compare` 在相同值、双 `None`
+    /// 或 `NaN` 断点上的非反对称与非传递环，保证排序在任意输入下都不会触发 panic。
+    pub(crate) fn total_cmp_for_sort(&self, a: Option<&Variant>, z: Option<&Variant>) -> Ordering {
+        match (a, z) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(z)) => {
+                if std::ptr::eq(a, z) {
+                    return Ordering::Equal;
+                }
+                self.total_cmp_non_null(a, z)
+            }
+        }
+    }
+
+    fn total_cmp_non_null(&self, a: &Variant, z: &Variant) -> Ordering {
+        match (a, z) {
+            (Variant::Arbitrary { selector: sa, .. }, Variant::Arbitrary { selector: sz, .. }) => {
+                return cmp_js_str(sa, sz);
+            }
+            (Variant::Arbitrary { .. }, _) => return Ordering::Greater,
+            (_, Variant::Arbitrary { .. }) => return Ordering::Less,
+            _ => {}
+        }
+
+        let a_root = a.root().unwrap_or("");
+        let z_root = z.root().unwrap_or("");
+        let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
+        let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
+        let by_order = a_order.cmp(&z_order);
+        if by_order != Ordering::Equal {
+            return by_order;
+        }
+
+        match (a, z) {
+            (
+                Variant::Compound {
+                    variant: av,
+                    modifier: am,
+                    ..
+                },
+                Variant::Compound {
+                    variant: zv,
+                    modifier: zm,
+                    ..
+                },
+            ) => {
+                let inner = self.total_cmp_for_sort(Some(av.as_ref()), Some(zv.as_ref()));
+                if inner != Ordering::Equal {
+                    return inner;
+                }
+                return match (am, zm) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(am), Some(zm)) => cmp_js_str(&am.value, &zm.value),
+                };
+            }
+            (Variant::Compound { .. }, _) => return Ordering::Less,
+            (_, Variant::Compound { .. }) => return Ordering::Greater,
+            _ => {}
+        }
+
+        if let Some(&group_cmp) = self.group_compare.get(&a_order) {
+            let (direction, a_val, z_val) = match group_cmp {
+                GroupCompare::Breakpoint(dir) => (
+                    dir,
+                    self.resolve_breakpoint_str(a),
+                    self.resolve_breakpoint_str(z),
+                ),
+                GroupCompare::Container(dir) => (
+                    dir,
+                    self.resolve_container_str(a),
+                    self.resolve_container_str(z),
+                ),
+            };
+            return match (a_val, z_val) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => match direction {
+                    BreakpointDirection::Asc => Ordering::Less,
+                    BreakpointDirection::Desc => Ordering::Greater,
+                },
+                (Some(_), None) => match direction {
+                    BreakpointDirection::Asc => Ordering::Greater,
+                    BreakpointDirection::Desc => Ordering::Less,
+                },
+                (Some(av), Some(zv)) => total_cmp_breakpoints(av, zv, direction),
+            };
+        }
+
+        let by_root = cmp_js_str(a_root, z_root);
+        if by_root != Ordering::Equal {
+            return by_root;
+        }
+
+        let a_val = match a {
+            Variant::Functional { value, .. } => value.as_ref(),
+            _ => None,
+        };
+        let z_val = match z {
+            Variant::Functional { value, .. } => value.as_ref(),
+            _ => None,
+        };
+        match (a_val, z_val) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(av), Some(zv)) => {
+                let kind_rank = |k: &VariantValueKind| match k {
+                    VariantValueKind::Named => 0u8,
+                    VariantValueKind::Arbitrary => 1u8,
+                };
+                kind_rank(&av.kind)
+                    .cmp(&kind_rank(&zv.kind))
+                    .then_with(|| cmp_js_str(&av.value, &zv.value))
+            }
+        }
     }
 
     /// 解析断点变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。

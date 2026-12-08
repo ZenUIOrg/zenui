@@ -4,7 +4,6 @@
 //! 前端入口，与 `zenui-style::cascade` 严格解耦：它只产出 CSS AST、排序键与
 //! 能力校验结果，不侵入引擎的级联或求值阶段。
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -20,12 +19,16 @@ use crate::order::{
     compute_property_sort,
 };
 use crate::utility_capability::{
-    VariantCtx, check_ast_nodes_capability, check_variant_capability_ctx, eval_variant_supports,
-    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
+    VariantCtx, check_ast_nodes_capability, check_utility_data_type_hints,
+    check_variant_capability_ctx, eval_variant_supports, prune_inactive_supports_ast,
+    variant_supports_active, variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
 pub const MAX_CACHED_VARIANTS: usize = 65_536;
+
+/// 负向（非法）变体缓存上限，防止大量非法输入挤占合法变体的排位缓存容量。
+const MAX_CACHED_INVALID_VARIANTS: usize = 4_096;
 
 /// 单条解析并展开后的 Tailwind 候选（含变体链、工具声明 AST 与排序键）。
 ///
@@ -101,7 +104,8 @@ impl CompiledCandidate {
         for variant in &self.candidate.variants {
             check_variant_capability_ctx(variant, matrix, VariantCtx::default())?;
         }
-        check_ast_nodes_capability(&self.nodes, matrix, has_dynamic_variant)
+        check_ast_nodes_capability(&self.nodes, matrix, has_dynamic_variant)?;
+        check_utility_data_type_hints(&self.candidate.utility, &self.nodes)
     }
 }
 
@@ -130,6 +134,7 @@ fn variant_compound_depth(v: &Variant) -> usize {
 struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
     index: HashMap<String, usize>,
+    invalid_count: usize,
 }
 
 impl VariantCache {
@@ -137,6 +142,7 @@ impl VariantCache {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            invalid_count: 0,
         }
     }
 
@@ -154,6 +160,7 @@ impl VariantCache {
                 && !raw.contains(&mid)
                 && !raw.starts_with(&format!("{name}/"))
         });
+        self.invalid_count = 0;
         self.index.clear();
         for (i, (k, _)) in self.entries.iter().enumerate() {
             self.index.insert(k.clone(), i);
@@ -194,7 +201,18 @@ impl VariantCache {
             },
         )
         .map(Arc::new);
-        if (parsed.is_some() || depth == 0) && self.entries.len() < MAX_CACHED_VARIANTS {
+        let should_cache = match &parsed {
+            Some(_) => self.entries.len() < MAX_CACHED_VARIANTS,
+            None => {
+                depth == 0
+                    && self.entries.len() < MAX_CACHED_VARIANTS
+                    && self.invalid_count < MAX_CACHED_INVALID_VARIANTS
+            }
+        };
+        if should_cache {
+            if parsed.is_none() {
+                self.invalid_count += 1;
+            }
             let idx = self.entries.len();
             self.entries.push((raw.to_owned(), parsed.clone()));
             self.index.insert(raw.to_owned(), idx);
@@ -205,30 +223,6 @@ impl VariantCache {
     fn get_ref(&self, raw: &str) -> Option<&Variant> {
         let &idx = self.index.get(raw)?;
         self.entries[idx].1.as_deref()
-    }
-}
-
-/// 保证严格弱序的变体比较包装：防止 `Variants.compare` 在同值不同修饰符（如
-/// `group-hover/foo` 与 `group-hover/[foo]`）上的非反对称结果触发 Rust 排序 panic。
-fn strict_weak_variant_cmp(
-    registry: &VariantRegistry,
-    a_raw: &str,
-    a: Option<&Variant>,
-    z_raw: &str,
-    z: Option<&Variant>,
-) -> Ordering {
-    if a_raw == z_raw {
-        return Ordering::Equal;
-    }
-    let fwd = registry.compare(a, z);
-    let rev = registry.compare(z, a);
-    if fwd == -rev {
-        match fwd.cmp(&0) {
-            Ordering::Equal => a_raw.cmp(z_raw),
-            ord => ord,
-        }
-    } else {
-        a_raw.cmp(z_raw)
     }
 }
 
@@ -381,7 +375,9 @@ impl DesignSystem {
                 .collect();
             let registry = &self.variants;
             ptrs.sort_by(|&(a_raw, a), &(z_raw, z)| {
-                strict_weak_variant_cmp(registry, a_raw, a, z_raw, z)
+                registry
+                    .total_cmp_for_sort(a, z)
+                    .then_with(|| a_raw.cmp(z_raw))
             });
 
             let mut order = HashMap::new();

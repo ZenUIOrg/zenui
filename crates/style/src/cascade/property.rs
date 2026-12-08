@@ -57,12 +57,8 @@ impl std::error::Error for PropertyInternError {}
 pub struct CustomPropId(u32);
 
 impl CustomPropId {
-    /// 尝试驻留一个属性名；超过容量上限时返回错误。
-    ///
-    /// # Errors
-    ///
-    /// 当不同名称数量达到 [`MAX_INTERNED_PROPERTIES`] 时返回 [`InternCapacityError`]。
-    pub fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
+    /// 尝试驻留一个自定义属性名（仅 crate 内经 `PropertyId` 校验 `--` 前缀后调用）。
+    pub(crate) fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
         let mut table = prop_interner();
         if let Some(&id) = table.by_name.get(name) {
             return Ok(Self(id));
@@ -327,6 +323,7 @@ define_standard_properties! {
     ScrollbarGutter => ("scrollbar-gutter", inherited: false, shorthand: false, logical: false),
 
     // 列表、外观与分栏
+    ListStyle => ("list-style", inherited: true, shorthand: true, logical: false),
     ListStylePosition => ("list-style-position", inherited: true, shorthand: false, logical: false),
     ListStyleType => ("list-style-type", inherited: true, shorthand: false, logical: false),
     ListStyleImage => ("list-style-image", inherited: true, shorthand: false, logical: false),
@@ -387,6 +384,12 @@ define_standard_properties! {
     BorderBottomRightRadius => ("border-bottom-right-radius", inherited: false, shorthand: false, logical: false),
     BorderBottomLeftRadius => ("border-bottom-left-radius", inherited: false, shorthand: false, logical: false),
     Border => ("border", inherited: false, shorthand: true, logical: false),
+    BorderInline => ("border-inline", inherited: false, shorthand: true, logical: true),
+    BorderBlock => ("border-block", inherited: false, shorthand: true, logical: true),
+    BorderInlineStart => ("border-inline-start", inherited: false, shorthand: true, logical: true),
+    BorderInlineEnd => ("border-inline-end", inherited: false, shorthand: true, logical: true),
+    BorderBlockStart => ("border-block-start", inherited: false, shorthand: true, logical: true),
+    BorderBlockEnd => ("border-block-end", inherited: false, shorthand: true, logical: true),
     BorderTop => ("border-top", inherited: false, shorthand: true, logical: false),
     BorderRight => ("border-right", inherited: false, shorthand: true, logical: false),
     BorderBottom => ("border-bottom", inherited: false, shorthand: true, logical: false),
@@ -474,6 +477,7 @@ define_standard_properties! {
     TextAlign => ("text-align", inherited: true, shorthand: false, logical: false),
     TextIndent => ("text-indent", inherited: true, shorthand: false, logical: false),
     VerticalAlign => ("vertical-align", inherited: false, shorthand: false, logical: false),
+    Font => ("font", inherited: true, shorthand: true, logical: false),
     FontFamily => ("font-family", inherited: true, shorthand: false, logical: false),
     FontFeatureSettings => ("font-feature-settings", inherited: true, shorthand: false, logical: false),
     FontVariationSettings => ("font-variation-settings", inherited: true, shorthand: false, logical: false),

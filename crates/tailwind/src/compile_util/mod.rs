@@ -13,7 +13,7 @@ mod effects;
 mod static_utils;
 mod visual;
 
-use crate::order::{AstNode, BreakpointDirection, compare_breakpoints};
+use crate::order::{AstNode, BreakpointDirection, total_cmp_breakpoints};
 
 use self::effects::compile_effects_and_misc;
 use self::static_utils::compile_static_utility;
@@ -322,7 +322,7 @@ fn mark_important(nodes: &mut [AstNode], important: bool) {
                     mark_important(nodes, important);
                 }
             }
-            AstNode::AtRoot { .. } => {}
+            AstNode::AtRoot { nodes } => mark_important(nodes, important),
         }
     }
 }
@@ -366,8 +366,7 @@ pub(crate) fn compile_utility(
 fn compile_container_component(theme: &ThemeLookup) -> Vec<AstNode> {
     let mut bps: Vec<(String, String)> = theme.breakpoints().into_iter().collect();
     bps.sort_by(|(na, va), (nb, vb)| {
-        let cmp = compare_breakpoints(va, vb, BreakpointDirection::Asc);
-        if cmp != 0 { cmp.cmp(&0) } else { na.cmp(nb) }
+        total_cmp_breakpoints(va, vb, BreakpointDirection::Asc).then_with(|| na.cmp(nb))
     });
     let mut nodes = Vec::with_capacity(2 + bps.len());
     nodes.push(AstNode::decl("--tw-sort", "--tw-container-component"));

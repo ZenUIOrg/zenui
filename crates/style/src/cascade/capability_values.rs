@@ -789,8 +789,13 @@ pub(super) fn check_property_value(
         P::GridAutoColumns | P::GridAutoRows => {
             check_s01_grid_tracks(prop_name, value, raw_value, false)
         }
-        // 其它标准属性均已在 `standard_property_status` 中被显式拒绝或延后。
-        _ => Ok(()),
+        // 所有 S01 `Supported` 标准属性都必须在上方显式校验；此处闭默认拒绝，防止后续步骤遗漏值校验器。
+        _ => Err(unsupported(
+            prop_name,
+            raw_value,
+            "missing S01 value validator for property",
+            "register an explicit value validator in the S01 capability matrix",
+        )),
     }
 }
 
@@ -982,11 +987,12 @@ fn check_s01_text_wrap(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
+    let is_mode_only = prop_name == "text-wrap-mode";
     if let Some(kw) = as_ident_lower(value) {
         if matches!(kw.as_str(), "wrap" | "nowrap") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "balance" | "pretty" | "stable") {
+        if !is_mode_only && matches!(kw.as_str(), "balance" | "pretty" | "stable") {
             return Err(deferred(
                 prop_name,
                 raw_value,
@@ -996,21 +1002,26 @@ fn check_s01_text_wrap(
             ));
         }
     }
-    if let Some(items) = space_items(value)
-        && items.iter().any(|it| {
-            matches!(
-                as_ident_lower(it).as_deref(),
-                Some("balance" | "pretty" | "stable")
-            )
-        })
+    if !is_mode_only
+        && let Some(items) = space_items(value)
+        && items.len() == 2
     {
-        return Err(deferred(
-            prop_name,
-            raw_value,
-            "S08",
-            "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
-            Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
-        ));
+        let k0 = as_ident_lower(&items[0]);
+        let k1 = as_ident_lower(&items[1]);
+        let is_mode = |k: Option<&str>| matches!(k, Some("wrap" | "nowrap"));
+        let is_style =
+            |k: Option<&str>| matches!(k, Some("auto" | "balance" | "pretty" | "stable"));
+        if (is_mode(k0.as_deref()) && is_style(k1.as_deref()))
+            || (is_style(k0.as_deref()) && is_mode(k1.as_deref()))
+        {
+            return Err(deferred(
+                prop_name,
+                raw_value,
+                "S08",
+                "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
+                Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
+            ));
+        }
     }
     Err(unsupported(
         prop_name,

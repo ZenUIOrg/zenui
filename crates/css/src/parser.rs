@@ -272,7 +272,32 @@ fn parse_rule_list(
                     let kf_name = match trim_ws(prelude_tokens) {
                         [
                             SpannedToken {
-                                token: CssToken::Ident(n) | CssToken::String(n),
+                                token: CssToken::Ident(n),
+                                span,
+                            },
+                        ] if !n.is_empty() => {
+                            if matches!(
+                                n.to_ascii_lowercase().as_str(),
+                                "none"
+                                    | "default"
+                                    | "initial"
+                                    | "inherit"
+                                    | "unset"
+                                    | "revert"
+                                    | "revert-layer"
+                            ) {
+                                return Err(ParseError::new(
+                                    format!(
+                                        "reserved keyword `{n}` cannot be used as an unquoted `@keyframes` name"
+                                    ),
+                                    span.offset,
+                                ));
+                            }
+                            n.as_str()
+                        }
+                        [
+                            SpannedToken {
+                                token: CssToken::String(n),
                                 ..
                             },
                         ] if !n.is_empty() => n.as_str(),

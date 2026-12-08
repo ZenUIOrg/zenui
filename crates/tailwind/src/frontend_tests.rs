@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use zenui_css::parser::{ParsedRule, parse_inline_style, parse_stylesheet};
 use zenui_css::selector::SelectorProfile;
-use zenui_style::cascade::{CapabilityMatrix, Decl};
+use zenui_style::cascade::{CapabilityMatrix, Decl, PropertyId};
 
 use crate::digest::sha256_hex;
 use crate::order::{AstNode, Variant, VariantValue, VariantValueKind, natural_compare};
@@ -963,4 +963,17 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
         computed("raw-property-non-inherited-initial", "padding-top"),
         "10px"
     );
+
+    // 所有 ADR-0075 采纳的 preflight 声明都必须能经统一解析器与 `PropertyId`/`Decl` 无损转换。
+    for row in crate::tables::preflight::adopted() {
+        let decl_text = format!("{}: {};", row.property, row.value);
+        let parsed = parse_inline_style(&decl_text)
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to parse: {e}"));
+        assert_eq!(parsed.len(), 1);
+        let prop_id = PropertyId::try_from_css_name(&parsed[0].property)
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` unknown property: {e}"));
+        assert!(matches!(prop_id, PropertyId::Standard(_)));
+        let _ = Decl::try_from_parsed(&parsed[0])
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to intern: {e}"));
+    }
 }

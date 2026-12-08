@@ -289,6 +289,12 @@ pub fn parse_container_query(
             break;
         }
         if expect_and {
+            if negated {
+                return Err(ParseError::new(
+                    "`not (...)` in `@container` cannot be followed by `and` without outer parentheses",
+                    trimmed[pos].span.offset,
+                ));
+            }
             if let Some(SpannedToken {
                 token: CssToken::Ident(kw),
                 ..
@@ -448,6 +454,12 @@ fn parse_single_media_query(
             break;
         }
         if expect_and {
+            if negated && media_type.is_none() {
+                return Err(ParseError::new(
+                    "`not (...)` in `@media` cannot be followed by `and` without outer parentheses",
+                    trimmed[pos].span.offset,
+                ));
+            }
             if let Some(SpannedToken {
                 token: CssToken::Ident(kw),
                 ..

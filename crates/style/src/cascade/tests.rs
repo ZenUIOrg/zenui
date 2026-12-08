@@ -1059,4 +1059,28 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         zenui_css::at_rule::parse_supports_condition("selector(.a)", SelectorProfile::Restricted)
             .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&single_sel_sup));
+
+    // Round-7：标准简写 `font`/`list-style`/`border-inline-start` 可驻留为 `Decl`，且
+    // `text-wrap-mode: balance` / `text-wrap: balance bogus` 闭默认返回 Unsupported。
+    for std_decl in [
+        "font: inherit",
+        "list-style: none",
+        "border-inline-start: 1px solid red",
+    ] {
+        let parsed = &parse_inline_style(std_decl).unwrap()[0];
+        let compact = Decl::try_from_parsed(parsed).unwrap();
+        assert!(matches!(compact.property, PropertyId::Standard(_)));
+    }
+    assert!(matches!(
+        check_decl("text-wrap-mode: balance").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-wrap: balance bogus").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-wrap: wrap balance").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S08", .. }
+    ));
 }

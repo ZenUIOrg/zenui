@@ -339,6 +339,22 @@ pub(super) fn compile_borders_and_rings(
                     ]
                 });
             }
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+                && (matches!(
+                    data_type.as_deref(),
+                    Some("length" | "line-width" | "number")
+                ) || (data_type.is_none() && looks_like_length(&value)))
+            {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::decl("--tw-ring-offset-width", value),
+                        AstNode::decl(
+                            "--tw-ring-offset-shadow",
+                            "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)",
+                        ),
+                    ]
+                });
+            }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("--tw-ring-offset-color", color)]);
             }

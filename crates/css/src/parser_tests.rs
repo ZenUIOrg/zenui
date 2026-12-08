@@ -669,4 +669,72 @@ fn full_cascade_rejects_unrecognized_nested_at_rules() {
         &cond_sheet.rules[1],
         ParsedRule::Property { conditions, .. } if conditions.len() == 1
     ));
+
+    // `@media`/`@container` 拒绝未加括号的 `not (...) and (...)`，`@keyframes` 拒绝未加引号保留关键字，
+    // 字符串字面量拒绝未转义 `\r`/`\x0C`。
+    assert!(
+        parse_stylesheet(
+            "@media not (width >= 48rem) and (prefers-color-scheme: dark) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@media not ((width >= 48rem) and (prefers-color-scheme: dark)) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_stylesheet(
+            "@media not screen and (width >= 48rem) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_stylesheet(
+            "@container not (width >= 30rem) and (width < 60rem) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@container card not (width >= 30rem) and (width < 60rem) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@container card not ((width >= 30rem) and (width < 60rem)) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_stylesheet(
+            "@keyframes none { from { opacity: 0; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@keyframes initial { from { opacity: 0; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@keyframes \"none\" { from { opacity: 0; } }",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+    assert!(parse_inline_style("content: \"a\rb\";").is_err());
+    assert!(parse_inline_style("content: \"a\x0Cb\";").is_err());
 }
