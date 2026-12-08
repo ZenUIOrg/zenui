@@ -9,7 +9,9 @@
 use std::fmt;
 
 use zenui_css::at_rule::SupportsCondition;
-use zenui_css::parser::{ParsedDeclaration, ParsedRule, ParsedSheet, parse_inline_style};
+use zenui_css::parser::{
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
+};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile,
     SimpleSelector, parse_selector_list,
@@ -113,7 +115,8 @@ impl std::error::Error for CapabilityError {}
 /// 能力矩阵档位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityProfile {
-    /// 生产作者面：严格匹配当前 `zenui-render` 场景与布局的实际能力。
+    /// 生产作者面：匹配 S01 引擎核心（现有 `zenui-render` 绘制/布局原语 + S01 resolve
+    /// 的固定 `1rem = 16pt` 与具名 `@container` 查询）的实际能力边界。
     Current,
     /// 完整 CSS 级联档位：放行语料核对所需的全部标准 CSS 属性、值与伪元素。
     FullCascade,
@@ -348,13 +351,37 @@ impl CapabilityMatrix {
         Ok(())
     }
 
+    /// 判断单条规则的全部 `@supports` 条件在当前能力矩阵下是否全部成立。
+    ///
+    /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。S01 展开期与下沉期
+    /// 必须跳过返回 `false` 的规则，确保静态不成立的 `@supports` 分支不会被应用。
+    pub fn rule_supports_active(self, rule: &ParsedRule) -> bool {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return true;
+        }
+        match rule {
+            ParsedRule::Style { conditions, .. } => conditions.iter().all(|cond| match cond {
+                RuleCondition::Supports(sup) => self.evaluate_supports(sup),
+                _ => true,
+            }),
+            ParsedRule::Keyframes(_) | ParsedRule::Property(_) => true,
+        }
+    }
+
     /// 校验单条解析后的规则（选择器 + 声明）。
+    ///
+    /// 若规则带有在当前矩阵下静态求值为 `false` 的 `@supports` 条件，该规则属于
+    /// 展开期应丢弃的死分支，直接返回 `Ok(())`；调用方在编译或下沉样式表时应使用
+    /// [`Self::check_and_prune_sheet`] 或先按 [`Self::rule_supports_active`] 过滤。
     ///
     /// # Errors
     ///
-    /// 规则内任一选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    /// 活动规则内任一条件、选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
     pub fn check_rule(self, rule: &ParsedRule) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return Ok(());
+        }
+        if !self.rule_supports_active(rule) {
             return Ok(());
         }
         match rule {
@@ -385,11 +412,28 @@ impl CapabilityMatrix {
         }
     }
 
-    /// 校验整张样式表。
+    /// 静态裁剪不成立的 `@supports` 规则并校验全部保留规则。
+    ///
+    /// 在 [`CapabilityProfile::Current`] 下会移除 [`Self::rule_supports_active`] 为
+    /// `false` 的规则，再对剩余活动规则逐条执行 [`Self::check_rule`]。
     ///
     /// # Errors
     ///
-    /// 任一规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    pub fn check_and_prune_sheet(self, sheet: &mut ParsedSheet) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return Ok(());
+        }
+        sheet.rules.retain(|rule| self.rule_supports_active(rule));
+        self.check_sheet(sheet)
+    }
+
+    /// 校验整张样式表（不修改表内容；调用方需配合 [`Self::rule_supports_active`] 或
+    /// [`Self::check_and_prune_sheet`] 丢弃不成立的 `@supports` 分支）。
+    ///
+    /// # Errors
+    ///
+    /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
     pub fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
@@ -401,16 +445,15 @@ impl CapabilityMatrix {
     }
 }
 
-/// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 `zenui-render` 实际绘制/布局与 ADR 0073–0079 路线图）。
+/// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 S01 引擎核心与 ADR 0073–0079 路线图）。
 const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
     use StandardProperty as P;
     match prop {
-        // S01 当前渲染器真实支持的属性（均匀圆角、均匀边框色/样式、逐边边框宽度、单阴影、2D 变换等）
-        P::Direction
-        | P::Container
+        // S01 引擎核心支持的属性（均匀圆角、均匀边框色/样式、逐边边框宽度、单阴影、2D 变换、具名容器查询等；
+        // 逐节点 `direction`/`box-sizing` 随 S02 盒模型落地，`pointer-events` 随 S04 命中几何落地）
+        P::Container
         | P::ContainerType
         | P::ContainerName
-        | P::PointerEvents
         | P::Position
         | P::Inset
         | P::InsetInline
@@ -430,7 +473,6 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::GridRow
         | P::GridRowStart
         | P::GridRowEnd
-        | P::BoxSizing
         | P::Display
         | P::AspectRatio
         | P::Height
@@ -522,7 +564,17 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::TransitionDuration
         | P::TransitionTimingFunction => CapabilityStatus::Supported,
 
-        // S02：盒模型与布局词表补齐（margin、visibility、flex-basis、float/clear、order/place-*、字体族与配色方案）
+        // S02：盒模型与布局词表补齐（margin、box-sizing、逐节点 direction、visibility、flex-basis、float/clear、order/place-*、字体族与配色方案）
+        P::Direction => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "per-element `direction` inheritance lands with the S02 box model and logical-property cutover (S01 uses application-level `Direction`)",
+            suggestion: Some("configure layout direction at the application/scene level in S01"),
+        },
+        P::BoxSizing => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "`box-sizing` lands with border-in-layout sizing and CSS defaults in step S02",
+            suggestion: None,
+        },
         P::FontFamily => CapabilityStatus::Deferred {
             step: "S02",
             reason: "per-element `font-family` selection lands with typography defaults in step S02",
@@ -576,7 +628,13 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
-        P::BorderStartStartRadius
+        P::BorderStartRadius
+        | P::BorderEndRadius
+        | P::BorderTopRadius
+        | P::BorderRightRadius
+        | P::BorderBottomRadius
+        | P::BorderLeftRadius
+        | P::BorderStartStartRadius
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
@@ -585,7 +643,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => CapabilityStatus::Deferred {
             step: "S03",
-            reason: "per-corner border radii land in step S03",
+            reason: "per-corner and per-side border radii land in step S03",
             suggestion: Some("use uniform `border-radius` in S01"),
         },
         P::BorderTop
@@ -670,11 +728,16 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             suggestion: None,
         },
 
-        // S04：绘制组、层叠上下文与 clip-path
+        // S04：绘制组、层叠上下文、clip-path 与逐节点命中测试
         P::Isolation | P::ClipPath => CapabilityStatus::Deferred {
             step: "S04",
             reason: "paint groups, stacking isolation, and `clip-path` land in step S04",
             suggestion: Some("use `overflow: hidden` with `border-radius` in S01"),
+        },
+        P::PointerEvents => CapabilityStatus::Deferred {
+            step: "S04",
+            reason: "per-element inherited `pointer-events` hit-testing lands in step S04",
+            suggestion: None,
         },
 
         // S05：滤镜与混合模式

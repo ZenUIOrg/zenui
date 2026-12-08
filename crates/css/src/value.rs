@@ -596,7 +596,9 @@ fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
     &tokens[start..end]
 }
 
-fn split_top_level_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]>, ParseError> {
+pub(crate) fn split_top_level_commas(
+    tokens: &[SpannedToken],
+) -> Result<Vec<&[SpannedToken]>, ParseError> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -629,7 +631,10 @@ fn split_top_level_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]
     Ok(parts)
 }
 
-fn parse_space_list_depth(tokens: &[SpannedToken], depth: usize) -> Result<CssValue, ParseError> {
+pub(crate) fn parse_space_list_depth(
+    tokens: &[SpannedToken],
+    depth: usize,
+) -> Result<CssValue, ParseError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ParseError::new(
             "CSS value nesting exceeds maximum depth",
@@ -670,7 +675,7 @@ fn parse_space_list_depth(tokens: &[SpannedToken], depth: usize) -> Result<CssVa
     }
 }
 
-fn parse_component_depth(
+pub(crate) fn parse_component_depth(
     tokens: &[SpannedToken],
     pos: &mut usize,
     depth: usize,
@@ -863,10 +868,10 @@ fn parse_function_depth(
                 Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
             )))
         }
-        "rgb" | "rgba" => parse_rgb(inner, offset, depth),
-        "hsl" | "hsla" => parse_hsl(inner, offset, depth),
-        "oklch" => parse_oklch(inner, offset, depth),
-        "color-mix" => parse_color_mix(inner, offset, depth),
+        "rgb" | "rgba" => crate::value_color::parse_rgb(inner, offset, depth),
+        "hsl" | "hsla" => crate::value_color::parse_hsl(inner, offset, depth),
+        "oklch" => crate::value_color::parse_oklch(inner, offset, depth),
+        "color-mix" => crate::value_color::parse_color_mix(inner, offset, depth),
         _ => {
             let parts = split_top_level_commas(inner)?;
             let mut args = Vec::new();
@@ -988,255 +993,6 @@ fn parse_var_depth(
         name: name.clone(),
         fallback: Some(Box::new(fallback)),
     })
-}
-
-fn parse_channel_color_args(
-    inner: &[SpannedToken],
-    offset: usize,
-    fn_name: &str,
-    depth: usize,
-) -> Result<(CssValue, CssValue, CssValue, Option<CssValue>), ParseError> {
-    let comma_parts = split_top_level_commas(inner)?;
-    if comma_parts.len() == 3 || comma_parts.len() == 4 {
-        let a = parse_space_list_depth(comma_parts[0], depth)?;
-        let b = parse_space_list_depth(comma_parts[1], depth)?;
-        let c = parse_space_list_depth(comma_parts[2], depth)?;
-        if matches!(a, CssValue::Empty | CssValue::List { .. })
-            || matches!(b, CssValue::Empty | CssValue::List { .. })
-            || matches!(c, CssValue::Empty | CssValue::List { .. })
-        {
-            return Err(ParseError::new(
-                format!("each comma-separated channel in `{fn_name}()` must be a single value"),
-                offset,
-            ));
-        }
-        let alpha = if comma_parts.len() == 4 {
-            let al = parse_space_list_depth(comma_parts[3], depth)?;
-            if matches!(al, CssValue::Empty | CssValue::List { .. }) {
-                return Err(ParseError::new(
-                    format!("alpha channel in `{fn_name}()` must be a single value"),
-                    offset,
-                ));
-            }
-            Some(al)
-        } else {
-            None
-        };
-        return Ok((a, b, c, alpha));
-    }
-    if comma_parts.len() != 1 {
-        return Err(ParseError::new(
-            format!("`{fn_name}()` expects 3 or 4 channel arguments"),
-            offset,
-        ));
-    }
-    let mut items = Vec::new();
-    let mut pos = 0;
-    let slice = comma_parts[0];
-    while pos < slice.len() {
-        if matches!(slice[pos].token, CssToken::Whitespace) {
-            pos += 1;
-            continue;
-        }
-        items.push(parse_component_depth(slice, &mut pos, depth)?);
-    }
-    if items.len() == 3 {
-        if items.iter().any(|v| matches!(v, CssValue::Delim('/'))) {
-            return Err(ParseError::new(
-                format!("unexpected `/` in `{fn_name}()` color channels"),
-                offset,
-            ));
-        }
-        let mut iter = items.into_iter();
-        return Ok((
-            iter.next().unwrap(),
-            iter.next().unwrap(),
-            iter.next().unwrap(),
-            None,
-        ));
-    }
-    if items.len() == 5
-        && matches!(items[3], CssValue::Delim('/'))
-        && !items[..3].iter().any(|v| matches!(v, CssValue::Delim('/')))
-        && !matches!(items[4], CssValue::Delim('/'))
-    {
-        let mut iter = items.into_iter();
-        let a = iter.next().unwrap();
-        let b = iter.next().unwrap();
-        let c = iter.next().unwrap();
-        let _slash = iter.next().unwrap();
-        let alpha = iter.next().unwrap();
-        return Ok((a, b, c, Some(alpha)));
-    }
-    Err(ParseError::new(
-        format!("`{fn_name}()` expects `c1 c2 c3 [/ alpha]`"),
-        offset,
-    ))
-}
-
-fn parse_rgb(inner: &[SpannedToken], offset: usize, depth: usize) -> Result<CssValue, ParseError> {
-    let (r, g, b, alpha) = parse_channel_color_args(inner, offset, "rgb", depth)?;
-    Ok(CssValue::Color(CssColor::Rgb {
-        r: Box::new(r),
-        g: Box::new(g),
-        b: Box::new(b),
-        alpha: alpha.map(Box::new),
-    }))
-}
-
-fn parse_hsl(inner: &[SpannedToken], offset: usize, depth: usize) -> Result<CssValue, ParseError> {
-    let (h, s, l, alpha) = parse_channel_color_args(inner, offset, "hsl", depth)?;
-    Ok(CssValue::Color(CssColor::Hsl {
-        h: Box::new(h),
-        s: Box::new(s),
-        l: Box::new(l),
-        alpha: alpha.map(Box::new),
-    }))
-}
-
-fn parse_oklch(
-    inner: &[SpannedToken],
-    offset: usize,
-    depth: usize,
-) -> Result<CssValue, ParseError> {
-    let (l, c, h, alpha) = parse_channel_color_args(inner, offset, "oklch", depth)?;
-    Ok(CssValue::Color(CssColor::Oklch {
-        l: Box::new(l),
-        c: Box::new(c),
-        h: Box::new(h),
-        alpha: alpha.map(Box::new),
-    }))
-}
-
-fn parse_color_mix(
-    inner: &[SpannedToken],
-    offset: usize,
-    depth: usize,
-) -> Result<CssValue, ParseError> {
-    let parts = split_top_level_commas(inner)?;
-    if parts.len() != 3 {
-        return Err(ParseError::new(
-            "`color-mix()` expects `in <colorspace>, <color1>, <color2>`",
-            offset,
-        ));
-    }
-    let header: Vec<&CssToken> = parts[0]
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    let (space, hue_method) = match header.as_slice() {
-        [CssToken::Ident(in_kw), CssToken::Ident(space_name)]
-            if in_kw.eq_ignore_ascii_case("in") =>
-        {
-            let space = ColorSpace::from_css(space_name).ok_or_else(|| {
-                ParseError::new(
-                    format!("unsupported `color-mix()` color space `{space_name}`"),
-                    offset,
-                )
-            })?;
-            (space, None)
-        }
-        [
-            CssToken::Ident(in_kw),
-            CssToken::Ident(space_name),
-            CssToken::Ident(method_name),
-            CssToken::Ident(hue_kw),
-        ] if in_kw.eq_ignore_ascii_case("in") && hue_kw.eq_ignore_ascii_case("hue") => {
-            let space = ColorSpace::from_css(space_name).ok_or_else(|| {
-                ParseError::new(
-                    format!("unsupported `color-mix()` color space `{space_name}`"),
-                    offset,
-                )
-            })?;
-            if !space.is_polar() {
-                return Err(ParseError::new(
-                    format!(
-                        "hue interpolation method is only valid for polar color spaces, not `{space_name}`"
-                    ),
-                    offset,
-                ));
-            }
-            let method = HueInterpolationMethod::from_css(method_name).ok_or_else(|| {
-                ParseError::new(
-                    format!("unsupported `color-mix()` hue interpolation method `{method_name}`"),
-                    offset,
-                )
-            })?;
-            (space, Some(method))
-        }
-        _ => {
-            return Err(ParseError::new(
-                "`color-mix()` must start with `in <colorspace> [<shorter|longer|increasing|decreasing> hue]`",
-                offset,
-            ));
-        }
-    };
-    let left = parse_color_mix_stop(parts[1], offset, depth)?;
-    let right = parse_color_mix_stop(parts[2], offset, depth)?;
-    Ok(CssValue::Color(CssColor::ColorMix {
-        space,
-        hue_method,
-        left: Box::new(left),
-        right: Box::new(right),
-    }))
-}
-
-fn is_color_mix_color_like(v: &CssValue) -> bool {
-    match v {
-        CssValue::Color(_) | CssValue::Var { .. } => true,
-        CssValue::Function { name, .. } => matches!(
-            name.to_ascii_lowercase().as_str(),
-            "oklab" | "lab" | "lch" | "hwb" | "color" | "light-dark"
-        ),
-        _ => false,
-    }
-}
-
-fn parse_color_mix_stop(
-    tokens: &[SpannedToken],
-    offset: usize,
-    depth: usize,
-) -> Result<ColorMixStop, ParseError> {
-    let value = parse_space_list_depth(tokens, depth)?;
-    let is_pct_like = |v: &CssValue| {
-        matches!(
-            v,
-            CssValue::Percentage(_) | CssValue::Calc(_) | CssValue::Var { .. }
-        )
-    };
-    match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            mut items,
-        } if items.len() == 2 => {
-            let second = items.pop().unwrap();
-            let first = items.pop().unwrap();
-            if is_color_mix_color_like(&first) && is_pct_like(&second) {
-                Ok(ColorMixStop {
-                    color: first,
-                    percentage: Some(second),
-                })
-            } else if is_pct_like(&first) && is_color_mix_color_like(&second) {
-                Ok(ColorMixStop {
-                    color: second,
-                    percentage: Some(first),
-                })
-            } else {
-                Err(ParseError::new("invalid `color-mix()` stop", offset))
-            }
-        }
-        CssValue::List { .. } => Err(ParseError::new(
-            "expected `<color>` or `<color> <percentage>` in `color-mix()` stop",
-            offset,
-        )),
-        CssValue::Empty => Err(ParseError::new("empty `color-mix()` stop", offset)),
-        color if is_color_mix_color_like(&color) => Ok(ColorMixStop {
-            color,
-            percentage: None,
-        }),
-        _ => Err(ParseError::new("invalid `color-mix()` color stop", offset)),
-    }
 }
 
 fn parse_calc_expr_depth(

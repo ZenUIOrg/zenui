@@ -336,6 +336,12 @@ define_standard_properties! {
 
     // 圆角与边框
     BorderRadius => ("border-radius", inherited: false, shorthand: true, logical: false),
+    BorderStartRadius => ("border-start-radius", inherited: false, shorthand: true, logical: true),
+    BorderEndRadius => ("border-end-radius", inherited: false, shorthand: true, logical: true),
+    BorderTopRadius => ("border-top-radius", inherited: false, shorthand: true, logical: false),
+    BorderRightRadius => ("border-right-radius", inherited: false, shorthand: true, logical: false),
+    BorderBottomRadius => ("border-bottom-radius", inherited: false, shorthand: true, logical: false),
+    BorderLeftRadius => ("border-left-radius", inherited: false, shorthand: true, logical: false),
     BorderStartStartRadius => ("border-start-start-radius", inherited: false, shorthand: false, logical: true),
     BorderStartEndRadius => ("border-start-end-radius", inherited: false, shorthand: false, logical: true),
     BorderEndEndRadius => ("border-end-end-radius", inherited: false, shorthand: false, logical: true),

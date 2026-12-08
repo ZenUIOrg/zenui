@@ -223,6 +223,18 @@ impl SimpleSelector {
     }
 }
 
+/// 属性值匹配的大小写敏感度标志（CSS Selectors Level 4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttrCaseSensitivity {
+    /// 未显式声明标志，由宿主语言属性语义决定默认行为。
+    #[default]
+    Default,
+    /// 显式 `i` 标志：ASCII 大小写不敏感匹配。
+    Insensitive,
+    /// 显式 `s` 标志：严格大小写敏感匹配。
+    Sensitive,
+}
+
 /// 属性选择器。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AttributeSelector {
@@ -230,8 +242,8 @@ pub struct AttributeSelector {
     pub name: String,
     /// 可选值匹配器；`None` 表示仅检查属性存在。
     pub matcher: Option<AttrMatcher>,
-    /// 是否携带 `i`（大小写不敏感）标志。
-    pub case_insensitive: bool,
+    /// 大小写敏感度标志（默认、`i` 或 `s`）。
+    pub case_sensitivity: AttrCaseSensitivity,
 }
 
 /// 属性值匹配运算符。
@@ -750,7 +762,7 @@ impl<'a> SelectorParser<'a> {
             return Ok(AttributeSelector {
                 name,
                 matcher: None,
-                case_insensitive: false,
+                case_sensitivity: AttrCaseSensitivity::Default,
             });
         }
         let op_offset = self.current_offset();
@@ -796,16 +808,17 @@ impl<'a> SelectorParser<'a> {
             }
         };
         self.skip_ws();
-        let mut case_insensitive = false;
+        let mut case_sensitivity = AttrCaseSensitivity::Default;
         if let Some(SpannedToken {
             token: CssToken::Ident(flag),
             span,
         }) = self.peek()
         {
             if flag.eq_ignore_ascii_case("i") {
-                case_insensitive = true;
+                case_sensitivity = AttrCaseSensitivity::Insensitive;
                 self.pos += 1;
             } else if flag.eq_ignore_ascii_case("s") {
+                case_sensitivity = AttrCaseSensitivity::Sensitive;
                 self.pos += 1;
             } else {
                 return Err(ParseError::new(
@@ -832,7 +845,7 @@ impl<'a> SelectorParser<'a> {
         Ok(AttributeSelector {
             name,
             matcher,
-            case_insensitive,
+            case_sensitivity,
         })
     }
 
@@ -1241,5 +1254,21 @@ mod tests {
         assert!(odd.matches(1) && !odd.matches(2) && odd.matches(3));
         let first_three = parse_an_plus_b(&tokenize("-n+3").unwrap(), 0).unwrap();
         assert!(first_three.matches(1) && first_three.matches(3) && !first_three.matches(4));
+    }
+
+    #[test]
+    fn attribute_selector_preserves_explicit_i_and_s_flags() {
+        let parse_flag = |sel: &str| {
+            let parsed = parse_complex_selector(sel, SelectorProfile::Restricted).unwrap();
+            match &parsed.head.simples[0] {
+                SimpleSelector::Attribute(a) => a.case_sensitivity,
+                other => panic!("expected attribute selector, got {other:?}"),
+            }
+        };
+        assert_eq!(parse_flag("[data-k=v]"), AttrCaseSensitivity::Default);
+        assert_eq!(parse_flag("[data-k=v i]"), AttrCaseSensitivity::Insensitive);
+        assert_eq!(parse_flag("[data-k=v s]"), AttrCaseSensitivity::Sensitive);
+        assert_eq!(parse_flag("[data-k=v S]"), AttrCaseSensitivity::Sensitive);
+        assert!(parse_complex_selector("[data-k=v x]", SelectorProfile::Restricted).is_err());
     }
 }

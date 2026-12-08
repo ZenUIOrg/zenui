@@ -443,7 +443,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
 
     // S01 当前支持的属性与值应通过 CURRENT 矩阵。
     let ok_decls = parse_inline_style(
-        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); border: 1px solid #ccc; outline: 2px solid #00f; box-shadow: 0 2px 4px #000; animation: var(--animate-spin); animation: initial; transition: opacity 150ms ease; transition-property: color, background-color; text-decoration-line: underline; --custom-token: 4px;",
+        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); border: 1px solid #ccc; outline: 2px solid #00f; box-shadow: 0 2px 4px #000; box-shadow: var(--shadow-color) 0 2px 4px 1px; animation: var(--animate-spin); animation: initial; transition: opacity 150ms ease; transition-property: color, background-color; text-decoration-line: underline; grid-column: 1 / -1; grid-row: 1 / 3; grid-column-start: 2; grid-template-columns: repeat(2, minmax(0, 1fr)); container-name: field; container: canvas / inline-size; transform: translate(8px, 4px) scale(1.1) rotate(45deg); rotate: calc(45deg * -1); color: oklab(0.6 0.1 -0.1 / 50%); --custom-token: 4px;",
     )
     .unwrap();
     for decl in &ok_decls {
@@ -455,6 +455,8 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
     let deferred_cases = [
         ("margin-top: 8px;", "S02"),
+        ("direction: rtl;", "S02"),
+        ("box-sizing: content-box;", "S02"),
         ("position: sticky;", "S02"),
         ("visibility: hidden;", "S02"),
         ("flex-basis: 50%;", "S02"),
@@ -462,6 +464,9 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("display: flow-root;", "S02"),
         ("font-family: sans-serif;", "S02"),
         ("color-scheme: dark;", "S02"),
+        ("border-top-radius: 8px;", "S03"),
+        ("border-start-radius: 8px;", "S03"),
+        ("pointer-events: none;", "S04"),
         ("border-style: dashed;", "S03"),
         ("border: 2px dashed red;", "S03"),
         ("outline-style: dotted;", "S03"),
@@ -549,13 +554,50 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "cursor: move;",
         "cursor: auto;",
         "background: red fixed;",
+        "background: bogus;",
+        "flex: bogus;",
+        "text-decoration: foo bar;",
+        "border-style: foo bar;",
+        "padding: -1px;",
+        "font-size: -1px;",
+        "border-width: -1px;",
+        "border-radius: -4px;",
+        "gap: -2px;",
+        "width: -10px;",
+        "width: 10cqw;",
+        "width: 20ch;",
+        "box-shadow: 0 2px -4px #000;",
+        "color: oklab(bogus);",
+        "color: lab(foo);",
+        "color: hwb(1px 2px 3px);",
+        "color: color(bogus 1 2 3);",
+        "color: light-dark(foo, red);",
         "transform: bogus(10px);",
+        "transform: translate(foo);",
+        "transform: translate(10px, 20px, 30px);",
+        "transform: translateX(1px, 2px);",
+        "transform: scale(1, 2, 3);",
+        "transform: rotate();",
+        "transform: rotate(0, 1, 0, 45deg);",
         "transform: rotateX(45deg);",
         "transform: translate3d(0, 0, 1px);",
         "transform: scale(1), translateZ(1px);",
         "translate: 10px 20px 30px;",
         "scale: 1 1 2;",
         "rotate: x 45deg;",
+        "rotate: calc(1 + 2);",
+        "grid-column: 1.5 / 2;",
+        "grid-column: 0;",
+        "grid-column: span 0;",
+        "grid-column-start: 1 / 3;",
+        "grid-column-start: span 2 / span 2;",
+        "grid-template-columns: repeat(bogus);",
+        "grid-template-columns: repeat(0, 1fr);",
+        "grid-template-columns: none 1fr;",
+        "grid-template-columns: -10px;",
+        "grid-auto-columns: repeat(2, 1fr);",
+        "container-name: none card;",
+        "container-name: and;",
         "columns: 2;",
         "table-layout: fixed;",
         "list-style-type: disc;",
@@ -654,13 +696,19 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         CapabilityStatus::Unsupported { .. }
     ));
 
-    // `@supports` 静态求值复用 CapabilityMatrix::CURRENT。
+    // `@supports` 静态求值与裁剪复用 CapabilityMatrix::CURRENT（含转义 class 选择器往返）。
     let sup_ok = zenui_css::at_rule::parse_supports_condition(
         "(display: grid) and (not (display: bogus))",
         SelectorProfile::Restricted,
     )
     .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&sup_ok));
+    let sup_escaped = zenui_css::at_rule::parse_supports_condition(
+        r"selector(.sm\:flex)",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::CURRENT.evaluate_supports(&sup_escaped));
     let sup_bad = zenui_css::at_rule::parse_supports_condition(
         "(display: bogus)",
         SelectorProfile::Restricted,
@@ -676,6 +724,29 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap()
         )
     );
+
+    let mut pruned = parse_stylesheet(
+        "@supports (display: bogus) { .a { color: red; } } @supports (backdrop-filter: blur(8px)) { .b { backdrop-filter: blur(8px); } } @supports (display: grid) { .c { padding: 8px; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    CapabilityMatrix::CURRENT
+        .check_and_prune_sheet(&mut pruned)
+        .unwrap();
+    assert_eq!(pruned.rules.len(), 1);
+
+    let mut active_bad = parse_stylesheet(
+        "@supports (display: grid) { .c { backdrop-filter: blur(8px); } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(matches!(
+        CapabilityMatrix::CURRENT
+            .check_and_prune_sheet(&mut active_bad)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S09", .. }
+    ));
 
     // 拒绝未知属性不得向全局属性驻留表写入条目（防止拒绝路径耗尽容量）。
     let before = super::property::interned_property_count();

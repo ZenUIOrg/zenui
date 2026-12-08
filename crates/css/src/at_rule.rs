@@ -1222,22 +1222,51 @@ fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]>, ParseEr
     Ok(parts)
 }
 
+fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
+    use std::fmt::Write as _;
+    let first_is_dash = ident.starts_with('-');
+    if escape_leading_digit && ident == "-" {
+        out.push_str("\\-");
+        return;
+    }
+    for (idx, ch) in ident.chars().enumerate() {
+        if ch == '\0' {
+            out.push('\u{FFFD}');
+            continue;
+        }
+        if matches!(ch, '\x01'..='\x1F' | '\x7F')
+            || (escape_leading_digit
+                && ch.is_ascii_digit()
+                && (idx == 0 || (idx == 1 && first_is_dash)))
+        {
+            let _ = write!(out, "\\{:x} ", ch as u32);
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out.push('\\');
+            out.push(ch);
+        }
+    }
+}
+
 fn render_tokens(tokens: &[SpannedToken]) -> String {
     let mut out = String::new();
     for tok in tokens {
         match &tok.token {
-            CssToken::Ident(s) => out.push_str(s),
+            CssToken::Ident(s) => write_css_ident(&mut out, s, true),
             CssToken::Function(s) => {
-                out.push_str(s);
+                write_css_ident(&mut out, s, true);
                 out.push('(');
             }
             CssToken::AtKeyword(s) => {
                 out.push('@');
-                out.push_str(s);
+                write_css_ident(&mut out, s, true);
             }
-            CssToken::Hash { value, .. } => {
+            CssToken::Hash { value, is_id } => {
                 out.push('#');
-                out.push_str(value);
+                write_css_ident(&mut out, value, *is_id);
             }
             CssToken::String(s) => {
                 out.push('"');
@@ -1260,7 +1289,7 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             }
             CssToken::Dimension { raw, unit, .. } => {
                 out.push_str(raw);
-                out.push_str(unit);
+                write_css_ident(&mut out, unit, true);
             }
             CssToken::Delim(c) => out.push(*c),
             CssToken::Colon => out.push(':'),
@@ -1331,5 +1360,25 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" and ");
         assert!(parse_supports_condition(&long_chain, SelectorProfile::Restricted).is_err());
+    }
+
+    #[test]
+    fn supports_selector_preserves_css_escapes_on_round_trip() {
+        for raw in [
+            r"selector(.sm\:flex)",
+            r"selector(.a\ b)",
+            r#"selector(.a\"b)"#,
+            r"selector(.a\\b)",
+            r"selector(.\31 x)",
+        ] {
+            let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
+            let SupportsCondition::Selector(rendered) = cond else {
+                panic!("expected selector condition for `{raw}`");
+            };
+            let reparsed =
+                crate::selector::parse_selector_list(&rendered, SelectorProfile::Restricted)
+                    .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
+            assert_eq!(reparsed.selectors.len(), 1);
+        }
     }
 }

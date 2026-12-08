@@ -9,15 +9,15 @@ use std::collections::HashMap;
 use crate::candidate::{
     CandidateModifier, CandidateValue, UtilityCandidate, parse_candidate_value,
 };
+mod effects;
 mod static_utils;
 mod visual;
 
-use crate::order::AstNode;
+use crate::order::{AstNode, BreakpointDirection, compare_breakpoints};
 
+use self::effects::compile_effects_and_misc;
 use self::static_utils::compile_static_utility;
-use self::visual::{
-    compile_borders_and_rings, compile_color_and_typography, compile_effects_and_misc,
-};
+use self::visual::{compile_borders_and_rings, compile_color_and_typography};
 
 /// 主题变量查找视图（供工具编译按命名空间解析 `--spacing`、`--color-*`、`--text-*` 等）。
 #[derive(Clone, Debug)]
@@ -164,7 +164,7 @@ pub(super) fn resolve_opacity_modifier(
             && num.is_finite()
             && num >= 0.0
         {
-            if (num - 100.0).abs() < 1e-9 {
+            if num == 100.0 {
                 return OpacityModifier::Opaque;
             }
             return OpacityModifier::Percent(format!("{trimmed}%"));
@@ -172,32 +172,54 @@ pub(super) fn resolve_opacity_modifier(
         return OpacityModifier::Invalid;
     }
     if let Some(pct_str) = trimmed.strip_suffix('%') {
-        if let Ok(num) = pct_str.trim().parse::<f64>()
-            && num.is_finite()
-            && (num - 100.0).abs() < 1e-9
-        {
-            return OpacityModifier::Opaque;
+        if let Ok(num) = pct_str.trim().parse::<f64>() {
+            if !num.is_finite() || num < 0.0 {
+                return OpacityModifier::Invalid;
+            }
+            if num == 100.0 {
+                return OpacityModifier::Opaque;
+            }
         }
         return OpacityModifier::Percent(trimmed.to_owned());
     }
-    if let Ok(num) = trimmed.parse::<f64>()
-        && num.is_finite()
-    {
-        let pct = num * 100.0;
-        if (pct - 100.0).abs() < 1e-9 {
+    if let Ok(num) = trimmed.parse::<f64>() {
+        if !num.is_finite() || num < 0.0 {
+            return OpacityModifier::Invalid;
+        }
+        if num == 1.0 {
             return OpacityModifier::Opaque;
         }
-        return OpacityModifier::Percent(format_trimmed_percent(pct));
+        return match scale_decimal_to_percent(trimmed, num) {
+            Some(pct) => OpacityModifier::Percent(pct),
+            None => OpacityModifier::Invalid,
+        };
     }
     OpacityModifier::Percent(trimmed.to_owned())
 }
 
-fn format_trimmed_percent(pct: f64) -> String {
-    // 消除浮点乘 100 带来的微小数噪声（如 `0.31 * 100.0`），最多保留 6 位有效小数。
-    let rounded = (pct * 1_000_000.0).round() / 1_000_000.0;
-    let s = format!("{rounded:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}%")
+fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String> {
+    if !trimmed.contains(['e', 'E']) {
+        let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let (raw_int, raw_frac) = if frac_part.len() >= 2 {
+            (format!("{int_part}{}", &frac_part[..2]), &frac_part[2..])
+        } else {
+            (
+                format!("{int_part}{frac_part}{}", "0".repeat(2 - frac_part.len())),
+                "",
+            )
+        };
+        let norm_int = raw_int.trim_start_matches('0');
+        let norm_int = if norm_int.is_empty() { "0" } else { norm_int };
+        let norm_frac = raw_frac.trim_end_matches('0');
+        return Some(if norm_frac.is_empty() {
+            format!("{norm_int}%")
+        } else {
+            format!("{norm_int}.{norm_frac}%")
+        });
+    }
+    let pct = num * 100.0;
+    pct.is_finite().then(|| format!("{pct}%"))
 }
 
 fn apply_color_modifier(
@@ -326,6 +348,25 @@ pub(crate) fn compile_utility(
     Some(nodes)
 }
 
+fn compile_container_component(theme: &ThemeLookup) -> Vec<AstNode> {
+    let mut bps: Vec<(String, String)> = theme.breakpoints().into_iter().collect();
+    bps.sort_by(|(na, va), (nb, vb)| {
+        let cmp = compare_breakpoints(va, vb, BreakpointDirection::Asc);
+        if cmp != 0 { cmp.cmp(&0) } else { na.cmp(nb) }
+    });
+    let mut nodes = Vec::with_capacity(2 + bps.len());
+    nodes.push(AstNode::decl("--tw-sort", "--tw-container-component"));
+    nodes.push(AstNode::decl("width", "100%"));
+    for (_, val) in bps {
+        nodes.push(AstNode::at_rule(
+            "@media",
+            format!("(width >= {val})"),
+            vec![AstNode::decl("max-width", val)],
+        ));
+    }
+    nodes
+}
+
 fn compile_named_utility(
     theme: &ThemeLookup,
     negative: bool,
@@ -333,11 +374,13 @@ fn compile_named_utility(
     stem: &str,
     modifier: Option<&CandidateModifier>,
 ) -> Option<Vec<AstNode>> {
-    if !negative
-        && modifier.is_none()
-        && let Some(nodes) = compile_static_utility(full)
-    {
-        return Some(nodes);
+    if !negative && modifier.is_none() {
+        if full == "container" {
+            return Some(compile_container_component(theme));
+        }
+        if let Some(nodes) = compile_static_utility(full) {
+            return Some(nodes);
+        }
     }
 
     // 1. 间距与内/外边距（p/m/gap/space/scroll-m/scroll-p）
@@ -444,9 +487,44 @@ fn compile_spacing_utility(
         }
     }
 
-    // space-x / space-y (`--tw-sort: row-gap` / `column-gap`, count = 4)
+    // space-x / space-y (`--tw-sort: row-gap` / `column-gap`, 0 值按 Tailwind 4.3.5 展开为字面 `0`)
+    if !negative && full == "space-x-reverse" {
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "row-gap"),
+                    AstNode::decl("--tw-space-x-reverse", "1"),
+                ],
+            ),
+        ]);
+    }
+    if !negative && full == "space-y-reverse" {
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "column-gap"),
+                    AstNode::decl("--tw-space-y-reverse", "1"),
+                ],
+            ),
+        ]);
+    }
     if let Some(arg) = full.strip_prefix("space-x-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
+        let zero = is_zero_spacing_arg(arg);
+        let start_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * var(--tw-space-x-reverse))")
+        };
+        let end_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))")
+        };
         return Some(vec![
             AstNode::at_root(vec![]),
             AstNode::rule(
@@ -454,20 +532,25 @@ fn compile_spacing_utility(
                 vec![
                     AstNode::decl("--tw-sort", "row-gap"),
                     AstNode::decl("--tw-space-x-reverse", "0"),
-                    AstNode::decl(
-                        "margin-inline-start",
-                        format!("calc({val} * var(--tw-space-x-reverse))"),
-                    ),
-                    AstNode::decl(
-                        "margin-inline-end",
-                        format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))"),
-                    ),
+                    AstNode::decl("margin-inline-start", start_val),
+                    AstNode::decl("margin-inline-end", end_val),
                 ],
             ),
         ]);
     }
     if let Some(arg) = full.strip_prefix("space-y-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
+        let zero = is_zero_spacing_arg(arg);
+        let start_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * var(--tw-space-y-reverse))")
+        };
+        let end_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))")
+        };
         return Some(vec![
             AstNode::at_root(vec![]),
             AstNode::rule(
@@ -475,14 +558,8 @@ fn compile_spacing_utility(
                 vec![
                     AstNode::decl("--tw-sort", "column-gap"),
                     AstNode::decl("--tw-space-y-reverse", "0"),
-                    AstNode::decl(
-                        "margin-block-start",
-                        format!("calc({val} * var(--tw-space-y-reverse))"),
-                    ),
-                    AstNode::decl(
-                        "margin-block-end",
-                        format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))"),
-                    ),
+                    AstNode::decl("margin-block-start", start_val),
+                    AstNode::decl("margin-block-end", end_val),
                 ],
             ),
         ]);
@@ -502,6 +579,33 @@ fn compile_spacing_utility(
     None
 }
 
+fn is_zero_spacing_arg(arg: &str) -> bool {
+    if arg == "0" || arg == "-0" {
+        return true;
+    }
+    if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+        return match zenui_css::value::parse_value(value.trim()) {
+            Ok(zenui_css::value::CssValue::Number(n)) => n == 0.0,
+            Ok(zenui_css::value::CssValue::Percentage(p)) => p == 0.0,
+            Ok(zenui_css::value::CssValue::Dimension { value: v, unit }) => {
+                v == 0.0
+                    && !matches!(
+                        unit,
+                        zenui_css::value::Unit::Deg
+                            | zenui_css::value::Unit::Rad
+                            | zenui_css::value::Unit::Turn
+                            | zenui_css::value::Unit::Grad
+                            | zenui_css::value::Unit::S
+                            | zenui_css::value::Unit::Ms
+                            | zenui_css::value::Unit::Fr
+                    )
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SizingAxis {
     Width,
@@ -519,6 +623,7 @@ fn resolve_sizing_arg(
     match arg {
         "auto" => return Some("auto".to_owned()),
         "full" => return Some("100%".to_owned()),
+        "0" => return Some("0px".to_owned()),
         "screen" => {
             return match axis {
                 SizingAxis::Width => Some("100vw".to_owned()),
@@ -623,6 +728,8 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix(prefix) {
             let val = if arg == "auto" && !negative {
                 "auto".to_owned()
+            } else if arg == "0" && !negative && prefix != "start-" && prefix != "end-" {
+                "0px".to_owned()
             } else if arg == "full" {
                 if negative { "-100%" } else { "100%" }.to_owned()
             } else if let Some(pct) = fraction_to_percent(arg, negative) {
@@ -668,8 +775,51 @@ fn compile_layout_and_sizing(
         return Some(vec![AstNode::decl("order", val)]);
     }
 
-    // Grid templates / spans / columns
-    if !negative {
+    // Grid templates / spans / start-end / flex / object-position / columns
+    if modifier.is_none() {
+        for &(prefix, prop) in &[
+            ("col-start-", "grid-column-start"),
+            ("col-end-", "grid-column-end"),
+            ("row-start-", "grid-row-start"),
+            ("row-end-", "grid-row-end"),
+        ] {
+            if let Some(arg) = stem.strip_prefix(prefix) {
+                let val = if arg == "auto" && !negative {
+                    "auto".to_owned()
+                } else if is_ascii_digits(arg) {
+                    if negative {
+                        format!("-{arg}")
+                    } else {
+                        arg.to_owned()
+                    }
+                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
+                    parse_candidate_value(arg)
+                {
+                    negate_css(&value, negative)
+                } else {
+                    return None;
+                };
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+        }
+    }
+    if !negative && modifier.is_none() {
+        if let Some(arg) = stem.strip_prefix("flex-") {
+            if is_ascii_digits(arg) {
+                return Some(vec![AstNode::decl("flex", arg)]);
+            }
+            if let Some(pct) = fraction_to_percent(arg, false) {
+                return Some(vec![AstNode::decl("flex", pct)]);
+            }
+            if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+                return Some(vec![AstNode::decl("flex", value)]);
+            }
+        }
+        if let Some(arg) = stem.strip_prefix("object-")
+            && let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+        {
+            return Some(vec![AstNode::decl("object-position", value)]);
+        }
         if let Some(arg) = full.strip_prefix("grid-cols-") {
             let val = match parse_candidate_value(arg)? {
                 CandidateValue::Named(n) if n == "none" => "none".to_owned(),

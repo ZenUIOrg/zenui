@@ -416,43 +416,64 @@ fn parse_style_block_with_nesting(
             let lower = name.to_ascii_lowercase();
             pos += 1;
             let (_pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
-            if let Some(at_block) = at_block {
-                let cond = match lower.as_str() {
-                    "media" => Some(RuleCondition::Media(parse_media_query_list(
-                        prelude.trim(),
-                        SelectorProfile::FullCascade,
-                    )?)),
-                    "container" => Some(RuleCondition::Container(parse_container_query(
-                        prelude.trim(),
-                        SelectorProfile::FullCascade,
-                    )?)),
-                    "supports" => Some(RuleCondition::Supports(parse_supports_condition(
-                        prelude.trim(),
-                        SelectorProfile::FullCascade,
-                    )?)),
-                    "starting-style" => Some(RuleCondition::StartingStyle),
-                    _ => None,
-                };
-                if let Some(cond) = cond {
-                    let mut next = conditions.to_vec();
-                    next.push(cond);
-                    let mut sub_sheet = ParsedSheet::default();
-                    parse_style_block_with_nesting(
-                        src,
-                        at_block,
-                        selector.clone(),
-                        &next,
-                        layer,
-                        depth + 1,
-                        &mut sub_sheet,
-                    )?;
-                    merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
-                    if !sub_sheet.rules.is_empty() {
-                        emitted_any = true;
+            let Some(at_block) = at_block else {
+                return Err(ParseError::new(
+                    format!("unsupported nested at-rule `@{lower}` without a block"),
+                    at_offset,
+                )
+                .with_suggestion(
+                    "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, or `@starting-style` with a `{ … }` block",
+                ));
+            };
+            let cond = match lower.as_str() {
+                "media" => RuleCondition::Media(parse_media_query_list(
+                    prelude.trim(),
+                    SelectorProfile::FullCascade,
+                )?),
+                "container" => RuleCondition::Container(parse_container_query(
+                    prelude.trim(),
+                    SelectorProfile::FullCascade,
+                )?),
+                "supports" => RuleCondition::Supports(parse_supports_condition(
+                    prelude.trim(),
+                    SelectorProfile::FullCascade,
+                )?),
+                "starting-style" => {
+                    if !prelude.trim().is_empty() {
+                        return Err(ParseError::new(
+                            "`@starting-style` does not take a prelude",
+                            at_offset,
+                        ));
                     }
-                    sheet.rules.extend(sub_sheet.rules);
+                    RuleCondition::StartingStyle
                 }
+                other => {
+                    return Err(ParseError::new(
+                        format!("unsupported nested at-rule `@{other}`"),
+                        at_offset,
+                    )
+                    .with_suggestion(
+                        "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, or `@starting-style`",
+                    ));
+                }
+            };
+            let mut next = conditions.to_vec();
+            next.push(cond);
+            let mut sub_sheet = ParsedSheet::default();
+            parse_style_block_with_nesting(
+                src,
+                at_block,
+                selector.clone(),
+                &next,
+                layer,
+                depth + 1,
+                &mut sub_sheet,
+            )?;
+            merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
+            if !sub_sheet.rules.is_empty() {
+                emitted_any = true;
             }
+            sheet.rules.extend(sub_sheet.rules);
             continue;
         }
         let item_start = pos;

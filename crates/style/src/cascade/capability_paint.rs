@@ -6,9 +6,10 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_values::{
-    as_ident_lower, deferred, is_angle_unit, is_border_width_token, is_color_value,
-    is_finite_number, is_integer_value, is_length_percentage, is_length_unit, is_length_value,
-    is_time_unit, is_timing_function, space_items, unsupported,
+    as_ident_lower, deferred, is_angle_value, is_border_width_token, is_color_value,
+    is_finite_number, is_length_percentage, is_length_unit, is_length_value,
+    is_non_negative_length_percentage, is_non_negative_length_value, is_time_unit,
+    is_timing_function, space_items, unsupported,
 };
 
 pub(super) fn check_s01_border_color(
@@ -43,7 +44,7 @@ pub(super) fn check_s01_border_radius(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    if is_length_percentage(value) {
+    if is_non_negative_length_percentage(value) {
         return Ok(());
     }
     if let Some(items) = space_items(value)
@@ -51,7 +52,7 @@ pub(super) fn check_s01_border_radius(
     {
         let valid_multi = items
             .iter()
-            .all(|it| is_length_percentage(it) || matches!(it, CssValue::Delim('/')));
+            .all(|it| is_non_negative_length_percentage(it) || matches!(it, CssValue::Delim('/')));
         if valid_multi {
             return Err(deferred(
                 "border-radius",
@@ -65,8 +66,8 @@ pub(super) fn check_s01_border_radius(
     Err(unsupported(
         "border-radius",
         raw_value,
-        "`border-radius` expects a CSS length or percentage",
-        "use a uniform length such as `8px`, `0.5rem`, or `calc(infinity * 1px)`",
+        "`border-radius` expects a non-negative CSS length or percentage",
+        "use a uniform non-negative length such as `8px`, `0.5rem`, or `calc(infinity * 1px)`",
     ))
 }
 
@@ -95,6 +96,24 @@ pub(super) fn check_s01_stroke_style_only(
     if let Some(items) = space_items(value)
         && items.len() > 1
         && items.len() <= 4
+        && items.iter().all(|it| {
+            matches!(it, CssValue::Var { .. })
+                || matches!(
+                    as_ident_lower(it).as_deref(),
+                    Some(
+                        "solid"
+                            | "none"
+                            | "dashed"
+                            | "dotted"
+                            | "double"
+                            | "groove"
+                            | "ridge"
+                            | "inset"
+                            | "outset"
+                            | "hidden"
+                    )
+                )
+        })
     {
         return Err(deferred(
             prop_name,
@@ -235,11 +254,8 @@ pub(super) fn check_s01_background(
             "use a solid `background-color` or position a dedicated background layer explicitly",
         ));
     }
-    // 其余图片层、渐变、多层逗号列表、repeat/position/size/clip/origin 均归入 S03。
-    if matches!(
-        value,
-        CssValue::List { .. } | CssValue::Function { .. } | CssValue::Ident(_)
-    ) {
+    // 仅对合法的 CSS 背景图层/渐变/平铺/定位/尺寸/裁剪/多层简写返回 Deferred(S03)；非法标识符直接报 Unsupported。
+    if is_deferred_s03_background(value) {
         return Err(deferred(
             "background",
             raw_value,
@@ -254,6 +270,63 @@ pub(super) fn check_s01_background(
         "unsupported `background` shorthand value",
         "use a single solid or `color-mix()` `background-color`",
     ))
+}
+
+fn is_deferred_s03_background_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Delim('/') => true,
+        CssValue::Function { name, .. } => {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "url"
+                    | "linear-gradient"
+                    | "radial-gradient"
+                    | "conic-gradient"
+                    | "repeating-linear-gradient"
+                    | "repeating-radial-gradient"
+                    | "repeating-conic-gradient"
+                    | "image-set"
+                    | "cross-fade"
+            ) || is_color_value(v)
+        }
+        CssValue::Ident(kw) => matches!(
+            kw.to_ascii_lowercase().as_str(),
+            "none"
+                | "repeat"
+                | "repeat-x"
+                | "repeat-y"
+                | "no-repeat"
+                | "space"
+                | "round"
+                | "top"
+                | "bottom"
+                | "left"
+                | "right"
+                | "center"
+                | "cover"
+                | "contain"
+                | "auto"
+                | "border-box"
+                | "padding-box"
+                | "content-box"
+                | "text"
+        ),
+        other => is_color_value(other) || is_length_percentage(other),
+    }
+}
+
+fn is_deferred_s03_background(v: &CssValue) -> bool {
+    match v {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => !items.is_empty() && items.iter().all(is_deferred_s03_background),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => !items.is_empty() && items.iter().all(is_deferred_s03_background_token),
+        other => is_deferred_s03_background_token(other),
+    }
 }
 
 fn contains_ident_recursive(v: &CssValue, targets: &[&str]) -> bool {
@@ -298,6 +371,7 @@ pub(super) fn check_s01_box_shadow(
     };
     let mut length_count = 0usize;
     let mut color_count = 0usize;
+    let mut var_count = 0usize;
     for item in items {
         if as_ident_lower(item).as_deref() == Some("inset") {
             return Err(deferred(
@@ -309,15 +383,19 @@ pub(super) fn check_s01_box_shadow(
             ));
         }
         if matches!(item, CssValue::Var { .. }) {
-            // `var(...)` 在解析期既可能代表颜色也可能代表长度，按长度优先或颜色兜底放行。
-            if length_count < 4 {
-                length_count += 1;
-            } else {
-                color_count += 1;
-            }
+            var_count += 1;
             continue;
         }
         if is_length_value(item) {
+            // 第三个长度分量是模糊半径（blur-radius），CSS 禁止负字面量。
+            if length_count == 2 && !is_non_negative_length_value(item) {
+                return Err(unsupported(
+                    "box-shadow",
+                    raw_value,
+                    "`box-shadow` blur radius cannot be negative",
+                    "use a non-negative blur radius such as `4px`",
+                ));
+            }
             length_count += 1;
             continue;
         }
@@ -332,7 +410,12 @@ pub(super) fn check_s01_box_shadow(
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ));
     }
-    if (2..=4).contains(&length_count) && color_count <= 1 {
+    let satisfiable = (0..=var_count).any(|v_len| {
+        let total_lengths = length_count + v_len;
+        let total_colors = color_count + (var_count - v_len);
+        (2..=4).contains(&total_lengths) && total_colors <= 1
+    });
+    if satisfiable {
         Ok(())
     } else {
         Err(unsupported(
@@ -342,6 +425,10 @@ pub(super) fn check_s01_box_shadow(
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ))
     }
+}
+
+fn is_scale_arg(v: &CssValue) -> bool {
+    is_finite_number(v) || matches!(v, CssValue::Percentage(p) if p.is_finite())
 }
 
 pub(super) fn check_s01_transform(
@@ -362,55 +449,139 @@ pub(super) fn check_s01_transform(
     for item in items {
         match item {
             CssValue::Var { .. } => {}
-            CssValue::Function { name, .. } => {
+            CssValue::Function { name, args } => {
                 let lower = name.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "translate"
-                        | "translatex"
-                        | "translatey"
-                        | "scale"
-                        | "scalex"
-                        | "scaley"
-                        | "rotate"
-                        | "rotatez"
-                ) {
-                    continue;
-                }
-                if matches!(
-                    lower.as_str(),
-                    "matrix3d"
-                        | "perspective"
-                        | "rotate3d"
-                        | "rotatex"
-                        | "rotatey"
-                        | "scale3d"
-                        | "scalez"
-                        | "translate3d"
-                        | "translatez"
-                ) {
-                    return Err(unsupported(
+                let err_3d = || {
+                    Err(unsupported(
                         "transform",
                         raw_value,
                         "3D transforms are outside ZenUI's 2D paint transform model",
                         "use 2D `translate`, `scale`, and `rotate`",
-                    ));
+                    ))
+                };
+                match lower.as_str() {
+                    "translate" => {
+                        if args.len() == 3 {
+                            return err_3d();
+                        }
+                        if !(1..=2).contains(&args.len()) || !args.iter().all(is_length_percentage)
+                        {
+                            return Err(unsupported(
+                                "transform",
+                                raw_value,
+                                "`translate()` expects 1 or 2 CSS lengths/percentages",
+                                "use `translate(8px)` or `translate(8px, 4px)`",
+                            ));
+                        }
+                    }
+                    "translatex" | "translatey" => {
+                        if args.len() != 1 || !is_length_percentage(&args[0]) {
+                            return Err(unsupported(
+                                "transform",
+                                raw_value,
+                                "`translateX()`/`translateY()` expects a single CSS length/percentage",
+                                "use `translateX(8px)` or `translateY(50%)`",
+                            ));
+                        }
+                    }
+                    "scale" => {
+                        if args.len() == 3 {
+                            return err_3d();
+                        }
+                        if !(1..=2).contains(&args.len()) || !args.iter().all(is_scale_arg) {
+                            return Err(unsupported(
+                                "transform",
+                                raw_value,
+                                "`scale()` expects 1 or 2 numbers/percentages",
+                                "use `scale(1.05)` or `scale(1, 0.5)`",
+                            ));
+                        }
+                    }
+                    "scalex" | "scaley" => {
+                        if args.len() != 1 || !is_scale_arg(&args[0]) {
+                            return Err(unsupported(
+                                "transform",
+                                raw_value,
+                                "`scaleX()`/`scaleY()` expects a single number/percentage",
+                                "use `scaleX(0.5)` or `scaleY(120%)`",
+                            ));
+                        }
+                    }
+                    "rotate" | "rotatez" => {
+                        if args.len() == 4 {
+                            return err_3d();
+                        }
+                        if args.len() != 1 || !is_angle_value(&args[0]) {
+                            return Err(unsupported(
+                                "transform",
+                                raw_value,
+                                "`rotate()`/`rotateZ()` expects a single 2D angle",
+                                "use `rotate(45deg)` or `rotate(0.5turn)`",
+                            ));
+                        }
+                    }
+                    "matrix3d" | "perspective" | "rotate3d" | "rotatex" | "rotatey" | "scale3d"
+                    | "scalez" | "translate3d" | "translatez" => return err_3d(),
+                    "skew" => {
+                        if (1..=2).contains(&args.len()) && args.iter().all(is_angle_value) {
+                            return Err(deferred(
+                                "transform",
+                                raw_value,
+                                "S03",
+                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                            ));
+                        }
+                        return Err(unsupported(
+                            "transform",
+                            raw_value,
+                            "`skew()` expects 1 or 2 CSS angles",
+                            "use 2D `translate`, `scale`, or `rotate` in S01",
+                        ));
+                    }
+                    "skewx" | "skewy" => {
+                        if args.len() == 1 && is_angle_value(&args[0]) {
+                            return Err(deferred(
+                                "transform",
+                                raw_value,
+                                "S03",
+                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                            ));
+                        }
+                        return Err(unsupported(
+                            "transform",
+                            raw_value,
+                            "`skewX()`/`skewY()` expects a single CSS angle",
+                            "use 2D `translate`, `scale`, or `rotate` in S01",
+                        ));
+                    }
+                    "matrix" => {
+                        if args.len() == 6 && args.iter().all(is_finite_number) {
+                            return Err(deferred(
+                                "transform",
+                                raw_value,
+                                "S03",
+                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                            ));
+                        }
+                        return Err(unsupported(
+                            "transform",
+                            raw_value,
+                            "`matrix()` expects 6 finite numbers",
+                            "use 2D `translate`, `scale`, or `rotate` in S01",
+                        ));
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            "transform",
+                            raw_value,
+                            "unknown or unsupported `transform` function",
+                            "use 2D `translate`, `scale`, or `rotate`",
+                        ));
+                    }
                 }
-                if matches!(lower.as_str(), "skew" | "skewx" | "skewy" | "matrix") {
-                    return Err(deferred(
-                        "transform",
-                        raw_value,
-                        "S03",
-                        "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                        Some("use 2D `translate`, `scale`, or `rotate` in S01"),
-                    ));
-                }
-                return Err(unsupported(
-                    "transform",
-                    raw_value,
-                    "unknown or unsupported `transform` function",
-                    "use 2D `translate`, `scale`, or `rotate`",
-                ));
             }
             _ => {
                 return Err(unsupported(
@@ -509,10 +680,7 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
             "use a single 2D angle such as `rotate: 45deg`",
         ));
     }
-    if matches!(value, CssValue::Dimension { value: v, unit } if v.is_finite() && is_angle_unit(unit))
-        || matches!(value, CssValue::Number(n) if *n == 0.0)
-        || matches!(value, CssValue::Calc(_))
-    {
+    if is_angle_value(value) {
         Ok(())
     } else {
         Err(unsupported(
@@ -776,27 +944,52 @@ pub(super) fn check_s01_animation(
     }
 }
 
+fn is_nonzero_grid_integer(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0)
+        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+}
+
+fn is_positive_grid_integer(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+}
+
 pub(super) fn check_s01_grid_placement(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
+    allow_slash: bool,
 ) -> Result<(), CapabilityError> {
+    // 简写 `grid-column: 1 / -1`、`grid-row: 1 / 3` 在属性无关值解析器中被折叠为 `CssValue::Ratio`。
+    if allow_slash
+        && let CssValue::Ratio {
+            numerator,
+            denominator,
+        } = value
+        && numerator.is_finite()
+        && numerator.fract() == 0.0
+        && *numerator != 0.0
+        && denominator.is_finite()
+        && denominator.fract() == 0.0
+        && *denominator != 0.0
+    {
+        return Ok(());
+    }
     let Some(items) = space_items(value) else {
         return Err(unsupported(
             prop_name,
             raw_value,
             "invalid grid placement value",
-            "use `auto`, an integer, `span <n>`, or `<start> / <end>`",
+            "use `auto`, a non-zero integer, `span <n>`, or `<start> / <end>`",
         ));
     };
     let is_valid_side = |side: &[CssValue]| -> bool {
         match side {
             [CssValue::Var { .. }] => true,
             [v] if as_ident_lower(v).as_deref() == Some("auto") => true,
-            [v] if is_integer_value(v) => true,
+            [v] if is_nonzero_grid_integer(v) => true,
             [a, b]
-                if as_ident_lower(a).as_deref() == Some("span")
-                    && (is_integer_value(b) || matches!(b, CssValue::Var { .. })) =>
+                if as_ident_lower(a).as_deref() == Some("span") && is_positive_grid_integer(b) =>
             {
                 true
             }
@@ -804,10 +997,17 @@ pub(super) fn check_s01_grid_placement(
         }
     };
     if let Some(slash) = items.iter().position(|v| matches!(v, CssValue::Delim('/'))) {
-        let lhs = &items[..slash];
-        let rhs = &items[slash + 1..];
-        if !lhs.is_empty() && !rhs.is_empty() && is_valid_side(lhs) && is_valid_side(rhs) {
-            return Ok(());
+        if allow_slash {
+            let lhs = &items[..slash];
+            let rhs = &items[slash + 1..];
+            if !lhs.is_empty()
+                && !rhs.is_empty()
+                && !rhs.iter().any(|v| matches!(v, CssValue::Delim('/')))
+                && is_valid_side(lhs)
+                && is_valid_side(rhs)
+            {
+                return Ok(());
+            }
         }
     } else if is_valid_side(items) {
         return Ok(());
@@ -816,26 +1016,65 @@ pub(super) fn check_s01_grid_placement(
         prop_name,
         raw_value,
         "invalid grid placement value",
-        "use `auto`, an integer, `span <n>`, or `<start> / <end>`",
+        if allow_slash {
+            "use `auto`, a non-zero integer, `span <n>`, or `<start> / <end>`"
+        } else {
+            "use `auto`, a non-zero integer, or `span <n>` (without `/` on `*-start`/`*-end`)"
+        },
     ))
 }
 
-fn is_grid_track_item(v: &CssValue) -> bool {
+fn is_grid_track_breadth(v: &CssValue, allow_flex: bool) -> bool {
     match v {
         CssValue::Var { .. } | CssValue::Calc(_) => true,
-        CssValue::Ident(kw) => matches!(
-            kw.to_ascii_lowercase().as_str(),
-            "none" | "auto" | "min-content" | "max-content"
-        ),
-        CssValue::Dimension { value, unit } => {
-            value.is_finite() && (is_length_unit(unit) || matches!(unit, Unit::Fr))
+        CssValue::Ident(kw) => {
+            matches!(
+                kw.to_ascii_lowercase().as_str(),
+                "auto" | "min-content" | "max-content"
+            )
         }
-        CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Dimension { value, unit } => {
+            value.is_finite()
+                && *value >= 0.0
+                && (is_length_unit(unit) || (allow_flex && matches!(unit, Unit::Fr)))
+        }
+        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Function { name, .. } => matches!(
-            name.to_ascii_lowercase().as_str(),
-            "minmax" | "repeat" | "fit-content"
-        ),
+        _ => false,
+    }
+}
+
+fn is_grid_track_item(v: &CssValue, allow_repeat: bool) -> bool {
+    if is_grid_track_breadth(v, true) {
+        return true;
+    }
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "minmax" => {
+            args.len() == 2
+                && is_grid_track_breadth(&args[0], false)
+                && is_grid_track_breadth(&args[1], true)
+        }
+        "fit-content" => args.len() == 1 && is_non_negative_length_percentage(&args[0]),
+        "repeat" if allow_repeat => {
+            if args.len() != 2 {
+                return false;
+            }
+            let valid_count = is_positive_grid_integer(&args[0])
+                || matches!(
+                    as_ident_lower(&args[0]).as_deref(),
+                    Some("auto-fill" | "auto-fit")
+                );
+            if !valid_count {
+                return false;
+            }
+            let Some(track_list) = space_items(&args[1]) else {
+                return false;
+            };
+            !track_list.is_empty() && track_list.iter().all(|it| is_grid_track_item(it, false))
+        }
         _ => false,
     }
 }
@@ -844,7 +1083,11 @@ pub(super) fn check_s01_grid_tracks(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
+    is_template: bool,
 ) -> Result<(), CapabilityError> {
+    if is_template && as_ident_lower(value).as_deref() == Some("none") {
+        return Ok(());
+    }
     let Some(items) = space_items(value) else {
         return Err(unsupported(
             prop_name,
@@ -853,14 +1096,14 @@ pub(super) fn check_s01_grid_tracks(
             "use `none`, `auto`, lengths, `fr` tracks, `minmax(...)`, or `repeat(...)`",
         ));
     };
-    if !items.is_empty() && items.iter().all(is_grid_track_item) {
+    if !items.is_empty() && items.iter().all(|it| is_grid_track_item(it, is_template)) {
         Ok(())
     } else {
         Err(unsupported(
             prop_name,
             raw_value,
             "invalid grid track sizing token",
-            "use `none`, `auto`, lengths, `fr` tracks, `minmax(...)`, or `repeat(...)`",
+            "use `none`, `auto`, non-negative lengths/`fr` tracks, `minmax(...)`, or `repeat(...)`",
         ))
     }
 }

@@ -85,3 +85,26 @@ fn rejects_invalid_color_mix_stops_multi_token_channels_and_long_calc_chains() {
     );
     assert!(parse_value(&long_calc).is_err());
 }
+
+#[test]
+fn validates_channel_color_grammars_strictly() {
+    // 合法形式：空格语法、传统 rgb/hsl 逗号语法、none、角度与 calc/var 通道
+    assert!(parse_value("rgb(255, 0, 128)").is_ok());
+    assert!(parse_value("rgba(100%, 0%, 50%, 0.5)").is_ok());
+    assert!(parse_value("rgb(255 0 128 / 50%)").is_ok());
+    assert!(parse_value("rgb(none 0 128 / none)").is_ok());
+    assert!(parse_value("hsl(120deg, 50%, 50%)").is_ok());
+    assert!(parse_value("hsl(120 50 50 / 0.5)").is_ok());
+    assert!(parse_value("oklch(0.7 0.2 145deg / 50%)").is_ok());
+    assert!(parse_value("oklch(70% none 145)").is_ok());
+
+    // CSS Color 4 禁止 oklch() 使用逗号语法，且拒绝非数值/非角度通道
+    assert!(parse_value("oklch(0.5, 0.1, 20)").is_err());
+    assert!(parse_value("oklch(0.5, 0.1, 20, 0.5)").is_err());
+    assert!(parse_value("oklch(red blue green)").is_err());
+    assert!(parse_value("rgb(\"a\", \"b\", \"c\")").is_err());
+    assert!(parse_value("rgb(255, 50%, 0)").is_err());
+    assert!(parse_value("rgb(10px 20px 30px)").is_err());
+    assert!(parse_value("hsl(120, 50, 50)").is_err());
+    assert!(parse_value("hsl(10px 50% 50%)").is_err());
+}

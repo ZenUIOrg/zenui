@@ -27,4 +27,7 @@ pub(crate) mod digest;
 mod corpus;
 
 #[cfg(test)]
+mod frontend_regression_tests;
+
+#[cfg(test)]
 mod frontend_tests;

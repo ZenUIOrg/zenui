@@ -8,11 +8,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zenui_css::parser::{parse_inline_style, parse_stylesheet};
+use zenui_css::at_rule::parse_supports_condition;
+use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::parser::{ParsedRule, RuleCondition, parse_inline_style, parse_stylesheet};
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
 };
+use zenui_css::value::parse_value;
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
 };
@@ -53,18 +56,46 @@ struct VariantCtx {
 }
 
 impl CompiledCandidate {
+    /// 判断本候选上的所有 `@supports` 变体条件在给定能力矩阵下是否均成立。
+    ///
+    /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。在 [`CapabilityProfile::Current`]
+    /// 下静态求值 `supports-*` 与 `[@supports ...]` 变体；返回 `false` 表示该候选在当前渲染器
+    /// 能力下属于应静态裁剪的死分支。
+    pub fn supports_active(&self, matrix: CapabilityMatrix) -> bool {
+        if matrix.profile() == CapabilityProfile::FullCascade {
+            return true;
+        }
+        self.candidate
+            .variants
+            .iter()
+            .all(|v| variant_supports_active(v, matrix))
+    }
+
     /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与声明是否允许进入生产作者面。
     ///
     /// 校验遵循闭默认（fail-closed）原则：任一变体伪元素/任意选择器、嵌套规则选择器或
-    /// 无法解析的声明都会被拒绝并返回结构化的 [`CapabilityError`]。
+    /// 无法解析的声明都会被拒绝并返回结构化的 [`CapabilityError`]。若存在语法合法但
+    /// 在当前能力矩阵下静态求值为 `false` 的 `@supports` 变体，则仅校验 `@supports` 条件
+    /// 语法并跳过死分支主体检查（配合 [`DesignSystem::compile_checked`] 静态裁剪其节点）。
     ///
     /// # Errors
     ///
     /// 变体伪元素（如 `before:`、`after:`、`placeholder:`、`selection:`、`marker:`）、
-    /// 任意变体选择器（如 `[&::before]:`、`[&:visited]:`、`has-[:has(.a)]:`）或展开出的
+    /// 任意变体选择器（如 `[&::before]:`、`[&:visited]:`、`has-[:has(.a)]:`）或活动分支展开出的
     /// 任一 CSS 规则/声明不被能力矩阵接受时返回 [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
+            return Ok(());
+        }
+        // 先校验所有 `@supports` 变体语法并静态求值；若任一 `@supports` 为 false，则整条候选
+        // 属于展开期裁剪的死分支，跳过其被保护的主体检查。
+        let mut all_supports_active = true;
+        for variant in &self.candidate.variants {
+            if !check_variant_supports_syntax_and_eval(variant, matrix)? {
+                all_supports_active = false;
+            }
+        }
+        if !all_supports_active {
             return Ok(());
         }
         for variant in &self.candidate.variants {
@@ -72,6 +103,154 @@ impl CompiledCandidate {
         }
         check_ast_nodes_capability(&self.nodes, matrix)
     }
+}
+
+fn format_supports_variant_condition(val: &VariantValue) -> Option<String> {
+    let trimmed = val.value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if val.kind == VariantValueKind::Named {
+        format!("({trimmed}: var(--tw))")
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with('(')
+            || lower.starts_with("not ")
+            || lower.starts_with("not(")
+            || lower.starts_with("selector(")
+        {
+            trimmed.to_owned()
+        } else if trimmed.contains(':') {
+            format!("({trimmed})")
+        } else {
+            format!("({trimmed}: var(--tw))")
+        }
+    })
+}
+
+fn variant_supports_active(variant: &Variant, matrix: CapabilityMatrix) -> bool {
+    match variant {
+        Variant::Functional {
+            root,
+            value: Some(val),
+            ..
+        } if root == "supports" => {
+            let Some(cond_str) = format_supports_variant_condition(val) else {
+                return false;
+            };
+            parse_supports_condition(&cond_str, SelectorProfile::Restricted)
+                .is_ok_and(|cond| matrix.evaluate_supports(&cond))
+        }
+        Variant::Arbitrary { selector, .. } => {
+            let trimmed = selector.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("@supports")
+                .or_else(|| trimmed.strip_prefix("@SUPPORTS"))
+            {
+                parse_supports_condition(rest.trim(), SelectorProfile::Restricted)
+                    .is_ok_and(|cond| matrix.evaluate_supports(&cond))
+            } else {
+                true
+            }
+        }
+        Variant::Compound { variant, .. } => variant_supports_active(variant, matrix),
+        _ => true,
+    }
+}
+
+fn check_variant_supports_syntax_and_eval(
+    variant: &Variant,
+    matrix: CapabilityMatrix,
+) -> Result<bool, CapabilityError> {
+    match variant {
+        Variant::Functional { root, value, .. } if root == "supports" => {
+            let Some(val) = value else {
+                return Err(CapabilityError::new(
+                    "supports:",
+                    CapabilityStatus::Unsupported {
+                        reason: "functional variant requires a value",
+                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+                    },
+                ));
+            };
+            let label = match val.kind {
+                VariantValueKind::Named => format!("supports-{}", val.value),
+                VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
+            };
+            let Some(cond_str) = format_supports_variant_condition(val) else {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "empty `@supports` condition",
+                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+                    },
+                ));
+            };
+            let cond = parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@supports` condition in `supports-*` variant",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                )
+            })?;
+            Ok(matrix.evaluate_supports(&cond))
+        }
+        Variant::Arbitrary { selector, .. } => {
+            let trimmed = selector.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("@supports")
+                .or_else(|| trimmed.strip_prefix("@SUPPORTS"))
+                && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+            {
+                let cond = parse_supports_condition(rest.trim(), SelectorProfile::Restricted)
+                    .map_err(|_| {
+                        CapabilityError::new(
+                            format!("[{selector}]"),
+                            CapabilityStatus::Unsupported {
+                                reason: "invalid `@supports` condition in arbitrary variant",
+                                suggestion: "provide a valid `@supports (...)` query",
+                            },
+                        )
+                    })?;
+                return Ok(matrix.evaluate_supports(&cond));
+            }
+            Ok(true)
+        }
+        Variant::Compound { variant, .. } => {
+            check_variant_supports_syntax_and_eval(variant, matrix)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: CapabilityMatrix) {
+    nodes.retain_mut(|node| match node {
+        AstNode::AtRule {
+            name,
+            params,
+            nodes: children,
+        } => {
+            if name.eq_ignore_ascii_case("@supports") {
+                let active = parse_supports_condition(params.trim(), SelectorProfile::Restricted)
+                    .is_ok_and(|cond| matrix.evaluate_supports(&cond));
+                if !active {
+                    return false;
+                }
+            }
+            prune_inactive_supports_ast(children, matrix);
+            true
+        }
+        AstNode::Rule {
+            nodes: children, ..
+        }
+        | AstNode::AtRoot { nodes: children } => {
+            prune_inactive_supports_ast(children, matrix);
+            true
+        }
+        AstNode::Declaration { .. } => true,
+    });
 }
 
 fn check_variant_capability_ctx(
@@ -238,6 +417,86 @@ fn check_synthesized_at_rule(
     matrix.check_sheet(&sheet)
 }
 
+fn check_single_length_condition(
+    raw: &str,
+    at_keyword: &str,
+    op: &str,
+    label: &str,
+    reason: &'static str,
+    suggestion: &'static str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    // 先直接解析单个 CSS 值，彻底阻止 `)` / `,` / `and (...)` 括号逃逸注入。
+    let parsed_val = parse_value(raw).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    if matches!(
+        parsed_val,
+        zenui_css::value::CssValue::Empty | zenui_css::value::CssValue::List { .. }
+    ) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    }
+    let synthetic = format!("{at_keyword} (width {op} {raw}) {{ .probe {{ color: red; }} }}");
+    let sheet = parse_stylesheet(&synthetic, SelectorProfile::Restricted).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    let single_feature = matches!(
+        sheet.rules.as_slice(),
+        [ParsedRule::Style { conditions, .. }]
+            if match conditions.as_slice() {
+                [RuleCondition::Media(mq)] => {
+                    mq.queries.len() == 1 && mq.queries[0].features.len() == 1
+                }
+                [RuleCondition::Container(cq)] => {
+                    cq.name.is_none() && cq.features.len() == 1
+                }
+                _ => false,
+            }
+    );
+    if !single_feature {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    }
+    matrix.check_sheet(&sheet)
+}
+
+fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
+    let tokens = tokenize(raw).map_err(|_| {
+        CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid container query name",
+                suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
+            },
+        )
+    })?;
+    let non_ws: Vec<&CssToken> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, CssToken::Whitespace))
+        .collect();
+    if let [CssToken::Ident(name)] = non_ws.as_slice()
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "and" | "or" | "not" | "none"
+        )
+    {
+        return Ok(());
+    }
+    Err(CapabilityError::new(
+        label,
+        CapabilityStatus::Unsupported {
+            reason: "invalid container query name",
+            suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
+        },
+    ))
+}
+
 fn check_functional_variant(
     root: &str,
     value: Option<&VariantValue>,
@@ -287,15 +546,13 @@ fn check_functional_variant(
             }
             if val.kind == VariantValueKind::Arbitrary {
                 let op = if root == "min" { ">=" } else { "<" };
-                let synthetic = format!(
-                    "@media (width {op} {}) {{ .probe {{ color: red; }} }}",
-                    val.value
-                );
-                check_synthesized_at_rule(
-                    &synthetic,
+                check_single_length_condition(
+                    &val.value,
+                    "@media",
+                    op,
                     &label,
                     "invalid breakpoint length in `min-*`/`max-*` variant",
-                    "provide a CSS length such as `min-[40rem]` or `max-[640px]`",
+                    "provide a single CSS length such as `min-[40rem]` or `max-[640px]`",
                     matrix,
                 )?;
             }
@@ -311,39 +568,25 @@ fn check_functional_variant(
                     },
                 ));
             }
-            let name_prefix = modifier
-                .map(|m| format!("{} ", m.value))
-                .unwrap_or_default();
+            if let Some(m) = modifier {
+                check_single_container_name(&m.value, &label)?;
+            }
             if val.kind == VariantValueKind::Arbitrary {
                 let op = if root == "@max" { "<" } else { ">=" };
-                let synthetic = format!(
-                    "@container {name_prefix}(width {op} {}) {{ .probe {{ color: red; }} }}",
-                    val.value
-                );
-                check_synthesized_at_rule(
-                    &synthetic,
+                check_single_length_condition(
+                    &val.value,
+                    "@container",
+                    op,
                     &label,
-                    "invalid container query length or container name",
-                    "provide a CSS length such as `@[30rem]` and a valid container identifier",
-                    matrix,
-                )?;
-            } else if modifier.is_some() {
-                let synthetic = format!(
-                    "@container {name_prefix}(width >= 1px) {{ .probe {{ color: red; }} }}"
-                );
-                check_synthesized_at_rule(
-                    &synthetic,
-                    &label,
-                    "invalid container query name",
-                    "use a valid CSS identifier after `/` such as `@md/card`",
+                    "invalid container query length",
+                    "provide a single CSS length such as `@[30rem]`",
                     matrix,
                 )?;
             }
             Ok(())
         }
         "supports" => {
-            let trimmed = val.value.trim();
-            if trimmed.is_empty() {
+            let Some(cond_str) = format_supports_variant_condition(val) else {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -351,31 +594,17 @@ fn check_functional_variant(
                         suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
                     },
                 ));
-            }
-            let cond = if val.kind == VariantValueKind::Named {
-                format!("({trimmed}: var(--tw))")
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                if trimmed.starts_with('(')
-                    || lower.starts_with("not ")
-                    || lower.starts_with("not(")
-                    || lower.starts_with("selector(")
-                {
-                    trimmed.to_owned()
-                } else if trimmed.contains(':') {
-                    format!("({trimmed})")
-                } else {
-                    format!("({trimmed}: var(--tw))")
-                }
             };
-            let synthetic = format!("@supports {cond} {{ .probe {{ color: red; }} }}");
-            check_synthesized_at_rule(
-                &synthetic,
-                &label,
-                "invalid `@supports` condition in `supports-*` variant",
-                "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                matrix,
-            )
+            parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@supports` condition in `supports-*` variant",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                )
+            })?;
+            Ok(())
         }
         "data" | "aria" => {
             let wrapped = format!("[{root}-{}]", val.value);
@@ -638,6 +867,7 @@ fn check_ast_nodes_capability(
                         )
                     })?;
                 matrix.check_selector_list(&list)?;
+                check_restricted_selector_list(&list, selector, false)?;
                 check_ast_nodes_capability(nodes, matrix)?;
             }
             AstNode::AtRule {
@@ -668,7 +898,21 @@ fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                if matches!(lower.as_str(), "@media" | "@container" | "@supports") {
+                if lower == "@supports" {
+                    let cond = parse_supports_condition(params.trim(), SelectorProfile::Restricted)
+                        .map_err(|_| {
+                            CapabilityError::new(
+                                format!("{name} {params}"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "unsupported `@supports` condition emitted by utility",
+                                    suggestion: "use a valid `@supports` query",
+                                },
+                            )
+                        })?;
+                    if !matrix.evaluate_supports(&cond) {
+                        continue;
+                    }
+                } else if matches!(lower.as_str(), "@media" | "@container") {
                     let synthetic = format!("{name} {params} {{ .probe {{ color: red; }} }}");
                     check_synthesized_at_rule(
                         &synthetic,
@@ -1052,6 +1296,9 @@ impl DesignSystem {
         if nodes.is_empty() {
             return None;
         }
+        // 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 必须在变体注入 `content` 之前计算，
+        // 避免 `before:[--foo:1]` 被注入的 `content` 污染排序键而与 `before:content-['x']` 倒序。
+        let property_sort = compute_property_sort(&nodes);
         if candidate
             .variants
             .iter()
@@ -1064,7 +1311,6 @@ impl DesignSystem {
                 .unwrap_or(nodes.len());
             nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
         }
-        let property_sort = compute_property_sort(&nodes);
         Some(CompiledCandidate {
             raw: raw.to_owned(),
             candidate,
@@ -1075,19 +1321,30 @@ impl DesignSystem {
 
     /// 编译并按 [`CapabilityMatrix`] 校验单条候选类名。
     ///
+    /// 若候选携带在 `matrix` 下静态求值为 `false` 的 `@supports` 变体，返回 `Ok(Some(compiled))`
+    /// 且将其 `nodes` 静态裁剪为空（[`CompiledCandidate::supports_active`] 返回 `false`），
+    /// 与未知类名（`Ok(None)`）及受拒能力（`Err(CapabilityError)`）明确区分。
+    ///
     /// # Errors
     ///
-    /// 候选编译成功但违反能力矩阵（例如 `inline-flex`、`m-4`、`before:content-['']`）时
+    /// 候选编译成功但活动分支违反能力矩阵（例如 `inline-flex`、`m-4`、`before:content-['']`）时
     /// 返回 [`CapabilityError`]；未知类名（如非 Tailwind class hook）返回 `Ok(None)`。
     pub fn compile_checked(
         &mut self,
         raw: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Option<CompiledCandidate>, CapabilityError> {
-        let Some(compiled) = self.compile_candidate(raw) else {
+        let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
         compiled.check_capability(matrix)?;
+        if matrix.profile() == CapabilityProfile::Current {
+            if !compiled.supports_active(matrix) {
+                compiled.nodes.clear();
+            } else {
+                prune_inactive_supports_ast(&mut compiled.nodes, matrix);
+            }
+        }
         Ok(Some(compiled))
     }
 

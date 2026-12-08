@@ -45,37 +45,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "clear-both" => d("clear", "both"),
         "clear-none" => d("clear", "none"),
 
-        // Container component (`--tw-sort: --tw-container-component`, count = 7)
-        "container" => vec![
-            AstNode::decl("--tw-sort", "--tw-container-component"),
-            AstNode::decl("width", "100%"),
-            AstNode::at_rule(
-                "@media",
-                "(width >= 40rem)",
-                vec![AstNode::decl("max-width", "40rem")],
-            ),
-            AstNode::at_rule(
-                "@media",
-                "(width >= 48rem)",
-                vec![AstNode::decl("max-width", "48rem")],
-            ),
-            AstNode::at_rule(
-                "@media",
-                "(width >= 64rem)",
-                vec![AstNode::decl("max-width", "64rem")],
-            ),
-            AstNode::at_rule(
-                "@media",
-                "(width >= 80rem)",
-                vec![AstNode::decl("max-width", "80rem")],
-            ),
-            AstNode::at_rule(
-                "@media",
-                "(width >= 96rem)",
-                vec![AstNode::decl("max-width", "96rem")],
-            ),
-        ],
-
         // Screen reader only
         "sr-only" => vec![
             AstNode::decl("position", "absolute"),
@@ -366,6 +335,141 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "cursor-not-allowed" => d("cursor", "not-allowed"),
         "cursor-grab" => d("cursor", "grab"),
         "cursor-grabbing" => d("cursor", "grabbing"),
+        "cursor-col-resize" => d("cursor", "col-resize"),
+        "cursor-row-resize" => d("cursor", "row-resize"),
+        "object-center" => d("object-position", "center"),
+        "object-top" => d("object-position", "top"),
+        "object-bottom" => d("object-position", "bottom"),
+        "object-left" => d("object-position", "left"),
+        "object-right" => d("object-position", "right"),
+        "object-left-top" | "object-top-left" => d("object-position", "left top"),
+        "object-left-bottom" | "object-bottom-left" => d("object-position", "left bottom"),
+        "object-right-top" | "object-top-right" => d("object-position", "right top"),
+        "object-right-bottom" | "object-bottom-right" => d("object-position", "right bottom"),
+        "bg-none" => d("background-image", "none"),
+        "border-t" => vec![
+            AstNode::decl("border-top-style", "var(--tw-border-style)"),
+            AstNode::decl("border-top-width", "1px"),
+        ],
+        "border-r" => vec![
+            AstNode::decl("border-right-style", "var(--tw-border-style)"),
+            AstNode::decl("border-right-width", "1px"),
+        ],
+        "border-b" => vec![
+            AstNode::decl("border-bottom-style", "var(--tw-border-style)"),
+            AstNode::decl("border-bottom-width", "1px"),
+        ],
+        "border-l" => vec![
+            AstNode::decl("border-left-style", "var(--tw-border-style)"),
+            AstNode::decl("border-left-width", "1px"),
+        ],
+        "border-x" => vec![
+            AstNode::decl("border-inline-style", "var(--tw-border-style)"),
+            AstNode::decl("border-inline-width", "1px"),
+        ],
+        "border-y" => vec![
+            AstNode::decl("border-block-style", "var(--tw-border-style)"),
+            AstNode::decl("border-block-width", "1px"),
+        ],
+        "border-s" => vec![
+            AstNode::decl("border-inline-start-style", "var(--tw-border-style)"),
+            AstNode::decl("border-inline-start-width", "1px"),
+        ],
+        "border-e" => vec![
+            AstNode::decl("border-inline-end-style", "var(--tw-border-style)"),
+            AstNode::decl("border-inline-end-width", "1px"),
+        ],
+        "divide-x" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "divide-x-width"),
+                    AstNode::decl("--tw-divide-x-reverse", "0"),
+                    AstNode::decl("border-inline-style", "var(--tw-border-style)"),
+                    AstNode::decl(
+                        "border-inline-start-width",
+                        "calc(1px * var(--tw-divide-x-reverse))",
+                    ),
+                    AstNode::decl(
+                        "border-inline-end-width",
+                        "calc(1px * calc(1 - var(--tw-divide-x-reverse)))",
+                    ),
+                ],
+            ),
+        ],
+        "divide-y" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "divide-y-width"),
+                    AstNode::decl("--tw-divide-y-reverse", "0"),
+                    AstNode::decl("border-bottom-style", "var(--tw-border-style)"),
+                    AstNode::decl("border-top-style", "var(--tw-border-style)"),
+                    AstNode::decl("border-top-width", "calc(1px * var(--tw-divide-y-reverse))"),
+                    AstNode::decl(
+                        "border-bottom-width",
+                        "calc(1px * calc(1 - var(--tw-divide-y-reverse)))",
+                    ),
+                ],
+            ),
+        ],
+        "divide-x-reverse" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "divide-x-width"),
+                    AstNode::decl("--tw-divide-x-reverse", "1"),
+                ],
+            ),
+        ],
+        "divide-y-reverse" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "divide-y-width"),
+                    AstNode::decl("--tw-divide-y-reverse", "1"),
+                ],
+            ),
+        ],
+        "divide-solid" => vec![AstNode::rule(
+            ":where(& > :not(:last-child))",
+            vec![
+                AstNode::decl("--tw-border-style", "solid"),
+                AstNode::decl("border-style", "solid"),
+            ],
+        )],
+        "divide-dashed" => vec![AstNode::rule(
+            ":where(& > :not(:last-child))",
+            vec![
+                AstNode::decl("--tw-border-style", "dashed"),
+                AstNode::decl("border-style", "dashed"),
+            ],
+        )],
+        "divide-dotted" => vec![AstNode::rule(
+            ":where(& > :not(:last-child))",
+            vec![
+                AstNode::decl("--tw-border-style", "dotted"),
+                AstNode::decl("border-style", "dotted"),
+            ],
+        )],
+        "divide-double" => vec![AstNode::rule(
+            ":where(& > :not(:last-child))",
+            vec![
+                AstNode::decl("--tw-border-style", "double"),
+                AstNode::decl("border-style", "double"),
+            ],
+        )],
+        "divide-none" => vec![AstNode::rule(
+            ":where(& > :not(:last-child))",
+            vec![
+                AstNode::decl("--tw-border-style", "none"),
+                AstNode::decl("border-style", "none"),
+            ],
+        )],
         "pointer-events-none" => d("pointer-events", "none"),
         "pointer-events-auto" => d("pointer-events", "auto"),
         "select-none" => vec![
@@ -436,11 +540,13 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "transform-none" => d("transform", "none"),
         "origin-center" => d("transform-origin", "center"),
         "origin-top" => d("transform-origin", "top"),
-        "origin-top-left" => d("transform-origin", "top left"),
-        "origin-top-right" => d("transform-origin", "top right"),
+        "origin-top-left" => d("transform-origin", "0 0"),
+        "origin-top-right" => d("transform-origin", "100% 0"),
+        "origin-right" => d("transform-origin", "100%"),
         "origin-bottom" => d("transform-origin", "bottom"),
-        "origin-bottom-left" => d("transform-origin", "bottom left"),
-        "origin-bottom-right" => d("transform-origin", "bottom right"),
+        "origin-bottom-left" => d("transform-origin", "0 100%"),
+        "origin-bottom-right" => d("transform-origin", "100% 100%"),
+        "origin-left" => d("transform-origin", "0"),
         "transition" => vec![
             AstNode::decl(
                 "transition-property",

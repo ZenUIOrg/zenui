@@ -601,3 +601,28 @@ fn parse_css_tokens_raw_string_preserves_backslash_before_newline() {
         CssValue::String("foo\\\nbar".to_owned())
     );
 }
+
+#[test]
+fn full_cascade_rejects_unrecognized_nested_at_rules() {
+    assert!(
+        parse_stylesheet(
+            ".a { @unknown { color: red; } }",
+            SelectorProfile::FullCascade
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            ".a { @charset \"utf-8\"; color: red; }",
+            SelectorProfile::FullCascade
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            ".a { @starting-style foo { color: red; } }",
+            SelectorProfile::FullCascade
+        )
+        .is_err()
+    );
+}

@@ -60,19 +60,6 @@ impl std::error::Error for DeclInternError {}
 pub struct F32Bits(u32);
 
 impl F32Bits {
-    /// 从 `f64` 构造；遇到 `NaN` 时返回 `None`。
-    pub fn from_f64(value: f64) -> Option<Self> {
-        if value.is_nan() {
-            return None;
-        }
-        let v = value as f32;
-        if v == 0.0 {
-            Some(Self(0.0_f32.to_bits()))
-        } else {
-            Some(Self(v.to_bits()))
-        }
-    }
-
     /// 仅当 `f64` 可无损且有限地表示为 `f32`（`f64::from(value as f32) == value`）时返回 `Some`。
     /// 无法无损缩窄的有限 `f64`（如 `0.123456789012345` 或超出 `f32` 量程的数值）交由
     /// 驻留池按完整 `f64` 保存，避免解析期发生静默精度截断或溢出。
