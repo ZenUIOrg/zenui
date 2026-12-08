@@ -659,7 +659,11 @@ impl ComboboxInner {
             Some(index) => {
                 if let Some(reference) = self.refs.get(index) {
                     let _ = reference.scroll_into_view();
-                    let _ = self.input.set_active_descendant(*reference);
+                    // 新显露的选项行可能尚未在当前 turn 挂载；若绑定失败，清除旧
+                    // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
+                    if self.input.set_active_descendant(*reference).is_err() {
+                        let _ = self.input.clear_active_descendant();
+                    }
                 }
             }
             None => {

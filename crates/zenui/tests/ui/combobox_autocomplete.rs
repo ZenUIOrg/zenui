@@ -644,7 +644,8 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         ]
     );
 
-    // 禁用但已选中的行同样被 slot.disabled 拦截，UIA Selected(false) 为无操作。
+    // 禁用但已选中的行受 runtime 禁用门控拦截（控制器 `slot.disabled` 亦提供纵深防御），
+    // UIA Selected(false) 不触发 on_select 且保留选中态。
     let disabled_sel_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
     let mut disabled_sel_rt = Runtime::with_clock(FakeClock::new());
     disabled_sel_rt
@@ -692,7 +693,7 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         .expect("deselect disabled selected cherry");
     assert!(
         disabled_sel_seen.borrow().is_empty(),
-        "deselecting a disabled selected row must be blocked by slot.disabled"
+        "deselecting a disabled selected row must be a no-op with zero on_select"
     );
 
     // 受控文本模式下父级拒绝清空文本时，过滤查询保持与受控文本一致（不退化成空查询），
@@ -858,6 +859,103 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         "text-only clear with no selection must not invoke on_select"
     );
 
+    // 打开并按 "ban" 过滤（仅 Banana 挂载、Apple 尚未挂载）时清空：Apple 成为高亮行，
+    // 但在同一 turn 挂载前 `set_active_descendant` 返回 Unbound，必须清除旧的
+    // `active_descendant`（不能滞留在未高亮的 Banana 上），随后键盘导航正常指向新行。
+    let mut unmounted_rt = Runtime::with_clock(FakeClock::new());
+    unmounted_rt
+        .mount(move || {
+            let text = signal("ban".to_owned());
+            view! {
+                <Combobox
+                    label="Fruit"
+                    value={ComboboxText::Controlled(text)}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={move |next: String| text.set(next)}
+                    on_select={|_key: Option<String>, _details: ChangeDetails| {}}
+                    options={ComboboxOptions::new().clearable(true)}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount unmounted-target combobox");
+    let unmounted_input = unmounted_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    unmounted_rt
+        .keydown_node(unmounted_input, Key::ArrowDown)
+        .expect("open filtered banana");
+    let banana_before = unmounted_rt.presentation().expect("snapshot");
+    assert!(
+        banana_before.find_label("Apple").is_none(),
+        "Apple must be unmounted under filter 'ban'"
+    );
+    let banana_active_before = banana_before
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_before.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(banana_active_before, Some("Banana"));
+    let banana_clear = banana_before
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut unmounted_rt, banana_clear, PointerType::Mouse);
+    let banana_after = unmounted_rt.presentation().expect("snapshot");
+    assert_eq!(
+        banana_after
+            .find_label("Apple")
+            .expect("Apple mounted after clear")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true),
+        "Apple becomes highlighted after clearing 'ban'"
+    );
+    assert_eq!(
+        banana_after
+            .find_label("Banana")
+            .expect("Banana still mounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(false)
+    );
+    let banana_active_after = banana_after
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_after.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        banana_active_after, None,
+        "stale active_descendant must be cleared instead of pointing at unhighlighted Banana"
+    );
+    unmounted_rt
+        .keydown_node(unmounted_input, Key::ArrowDown)
+        .expect("navigate to Apricot");
+    let banana_nav = unmounted_rt.presentation().expect("snapshot");
+    let banana_active_nav = banana_nav
+        .node(unmounted_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| banana_nav.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        banana_active_nav,
+        Some("Apricot"),
+        "subsequent navigation updates active_descendant to Apricot"
+    );
+
     // 受控选择 × 受控文本：同时采纳清空时报告 ClearPress 并清空文本与选择；
     // allow_custom_value(true) 下清空同样报告 ClearPress 并清空选择与文本。
     let dual_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
@@ -898,15 +996,30 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         *dual_seen.borrow(),
         vec![(None, ChangeReason::ClearPress, ChangeSource::Mouse)]
     );
+    let dual_snap = dual_rt.presentation().expect("snapshot");
+    let dual_input = dual_snap.find_label("Fruit").expect("input").id();
+    assert_eq!(
+        dual_snap.node(dual_input).expect("input").text_value(),
+        Some(""),
+        "dual controlled clear empties text when accepted"
+    );
+    assert!(
+        dual_snap.find_label("Clear value").is_none(),
+        "clear button disappears once both text and selection are empty"
+    );
+    dual_rt
+        .keydown_node(dual_input, Key::ArrowDown)
+        .expect("open dual to inspect selection");
     assert_eq!(
         dual_rt
             .presentation()
             .expect("snapshot")
-            .find_label("Fruit")
-            .expect("input")
-            .text_value(),
-        Some(""),
-        "dual controlled clear empties text when accepted"
+            .find_label("Apple")
+            .expect("Apple")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "dual controlled clear empties Apple's selected state"
     );
 
     // Autocomplete：选中与 cancel() 行为一致。
