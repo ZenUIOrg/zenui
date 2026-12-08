@@ -31,10 +31,6 @@ pub const FILE_EXCEPTIONS: &[FileException] = &[
         reason: "运行时引擎的状态机核心：绑定、memo 槽、窗口与会话状态共享同一组私有字段，拆分会让事务与释放不变量跨模块；D13 引擎例外，上限 3,000 行。",
     },
     FileException {
-        path: "crates/runtime/src/runtime/mount.rs",
-        reason: "运行时引擎的挂载实现：挂载阶段、复用与清理共用同一份树遍历状态，拆分会让提交顺序不变量跨模块；D13 引擎例外，上限 3,000 行。",
-    },
-    FileException {
         path: "crates/core/src/txn.rs",
         reason: "core 的事务引擎：staging、flush 与 quarantine 共享同一组行集字段，拆分会让提交顺序不变量跨模块；D13 引擎例外，上限 3,000 行。",
     },
