@@ -141,7 +141,7 @@ mod policy_tests {
 
     /// 参考实现的 dismissal 集合是 `escape-key`、`outside-press`、`focus-out`、
     /// `window-blur`、`back`、`swipe`；它们都不是显式关闭，也不该把焦点还给
-    /// trigger——`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
+    /// trigger——`escape-key`、`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
     #[test]
     fn no_dismissal_reason_falls_into_the_explicit_catch_all() {
         for reason in ChangeReason::ALL {
@@ -204,12 +204,14 @@ pub enum PopupEvent {
         /// 这次关闭的原因：Close 部件按下、程序化请求或控制器调用。
         reason: ChangeReason,
     },
-    /// 行为拥有的关闭请求，携带明确的关闭原因。
+    /// 由行为或组件适配器提交的带显式原因关闭请求。
     ///
-    /// tooltip 的指针离开用 [`ChangeReason::TriggerHover`] 走这条路径；它
-    /// 与 [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close`
-    /// 语义。受控模式下它与其他用户原因一样只提案，并按收敛优先级裁决。
-    /// `Timeout`/`Overflow` 只属于 toast 队列，弹层栈不产生它们，但不会
+    /// tooltip 的指针离开用 [`ChangeReason::TriggerHover`]、按住打开菜单在层外
+    /// 释放指针用 [`ChangeReason::TriggerRelease`] 走这条路径；它与
+    /// [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close` 语义。
+    /// 非 dismissal 原因（例如 `TriggerHover`、`TriggerRelease`）不受
+    /// `dismissible` 与外点拒绝策略拦截，受控模式下仍只产生提案并按收敛优先级
+    /// 裁决。`Timeout`/`Overflow` 只属于 toast 队列，弹层栈不产生它们，但不会
     /// 拒绝携带它们的请求。
     RequestDismiss {
         /// 目标项。

@@ -367,6 +367,20 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
         Some(true),
         "canceling on_open_change keeps the uncontrolled popup open"
     );
+    // 取消 ClearPress（点击清空按钮）同样保留原选中项。
+    let clear = label_id(&runtime, "Clear selection");
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .attr("value")
+            .and_then(|v| v.as_text()),
+        Some("Alpha"),
+        "canceling ClearPress keeps the previous selection"
+    );
 
     // 受控下取消只撤回本次提案，重复请求仍可提出，父级直接写入仍然生效。
     let open_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
@@ -440,6 +454,9 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
     let gamma = label_id(&runtime, "Gamma");
     press_pointer(&mut runtime, gamma, PointerType::Pen);
     press_pointer(&mut runtime, gamma, PointerType::Pen);
+    let clear = label_id(&runtime, "Clear selection");
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
     assert_eq!(
         *value_log.borrow(),
         vec![
@@ -453,6 +470,8 @@ fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() 
                 ChangeReason::ItemPress,
                 ChangeSource::Pen
             ),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Mouse),
+            (Vec::new(), ChangeReason::ClearPress, ChangeSource::Mouse),
         ]
     );
     runtime

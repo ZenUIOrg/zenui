@@ -1419,7 +1419,16 @@ impl ComboboxInner {
                 self.commit_index(index, source);
             }
         } else {
-            self.clear_selection(true, ChangeReason::ItemPress, source);
+            let Some(slot) = self.options.get(index) else {
+                return;
+            };
+            if slot.disabled {
+                return;
+            }
+            self.sync_controlled_selection();
+            if self.model.borrow().is_selected(&slot.key) {
+                self.clear_selection(true, ChangeReason::ItemPress, source);
+            }
         }
     }
 
@@ -1544,7 +1553,7 @@ impl ComboboxInner {
         true
     }
 
-    /// 清空按钮：同时清空文本与选择，不改变打开值。
+    /// 清空按钮：清空选择与文本，不改变打开值。
     pub(crate) fn clear(&self, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
@@ -1553,8 +1562,21 @@ impl ComboboxInner {
             return;
         }
         self.pending_item_commit.set(false);
-        self.query.set(String::new());
         self.propose_text_if_changed(String::new());
+        // 受控文本以应用写回的值为准；应用未清空文本时不把过滤查询置空，
+        // 除非显示文本恰好仍是已提交选择标签（与打开时 `adopt_text_query` 约定一致）。
+        let query = if self.text_controlled {
+            let current = self.text.get();
+            if self.selected_label().as_deref() == Some(current.as_str()) {
+                String::new()
+            } else {
+                current
+            }
+        } else {
+            String::new()
+        };
+        self.query.set(query);
+        self.sync_visible();
         let _ = self.input.focus();
     }
 

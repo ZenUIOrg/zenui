@@ -220,7 +220,7 @@ pub enum ChangeReason {
     ImageLoad,
     /// 图像加载失败或缺少有效源。UI SDK `image-error`。
     ImageError,
-    /// 图像源变更或重置，加载状态重新开始。UI SDK `src-change`。
+    /// 图像源变更、清空或离开页面，加载状态重新开始。UI SDK `src-change`。
     SrcChange,
     /// 切换部件被按下（例如密码显隐开关或轮播自动播放开关）。UI SDK `toggle-press`。
     TogglePress,
@@ -657,8 +657,8 @@ mod tests {
     }
 
     #[test]
-    fn programmatic_reasons_match_the_contract() {
-        let expected = [
+    fn programmatic_and_dismissal_sets_match_the_contract() {
+        let expected_programmatic = [
             ChangeReason::Imperative,
             ChangeReason::Unmount,
             ChangeReason::Reset,
@@ -674,37 +674,74 @@ mod tests {
             ChangeReason::WindowHidden,
             ChangeReason::WindowClosed,
         ];
-        let actual: Vec<ChangeReason> = ChangeReason::ALL
-            .iter()
-            .copied()
-            .filter(|reason| reason.is_programmatic())
-            .collect();
-        assert_eq!(actual.len(), expected.len());
-        for reason in expected {
-            assert!(
+        let expected_dismissals = [
+            ChangeReason::EscapeKey,
+            ChangeReason::OutsidePress,
+            ChangeReason::FocusOut,
+            ChangeReason::WindowBlur,
+            ChangeReason::Back,
+            ChangeReason::Swipe,
+        ];
+        let expected_attempts = [
+            ChangeReason::EscapeKey,
+            ChangeReason::OutsidePress,
+            ChangeReason::Back,
+            ChangeReason::Swipe,
+        ];
+        for reason in ChangeReason::ALL {
+            assert_eq!(
                 reason.is_programmatic(),
-                "{} must be programmatic",
+                expected_programmatic.contains(&reason),
+                "is_programmatic mismatch for {}",
+                reason.label()
+            );
+            assert_eq!(
+                reason.is_dismissal(),
+                expected_dismissals.contains(&reason),
+                "is_dismissal mismatch for {}",
+                reason.label()
+            );
+            assert_eq!(
+                reason.is_dismiss_attempt(),
+                expected_attempts.contains(&reason),
+                "is_dismiss_attempt mismatch for {}",
                 reason.label()
             );
         }
-        for reason in [
-            ChangeReason::ClearPress,
-            ChangeReason::RemovePress,
-            ChangeReason::TriggerRelease,
-            ChangeReason::ContentResize,
-            ChangeReason::SrcChange,
-            ChangeReason::LinkPress,
-        ] {
-            assert!(
-                !reason.is_programmatic(),
-                "{} must preserve event or cause source",
-                reason.label()
-            );
-            assert!(
-                !reason.is_dismissal(),
-                "{} must not be classified as a layer dismissal",
-                reason.label()
-            );
+    }
+
+    #[test]
+    fn newly_added_desktop_reasons_match_expected_ui_sdk_labels() {
+        let expected = [
+            (ChangeReason::LinkPress, "link-press"),
+            (ChangeReason::TriggerRelease, "trigger-release"),
+            (ChangeReason::ItemRemoved, "item-removed"),
+            (ChangeReason::Scroll, "scroll"),
+            (ChangeReason::HandlePress, "handle-press"),
+            (ChangeReason::HandleKey, "handle-key"),
+            (ChangeReason::ContentResize, "content-resize"),
+            (ChangeReason::ClearPress, "clear-press"),
+            (ChangeReason::RemovePress, "remove-press"),
+            (ChangeReason::Collapse, "collapse"),
+            (ChangeReason::Resize, "resize"),
+            (ChangeReason::IncrementPress, "increment-press"),
+            (ChangeReason::DecrementPress, "decrement-press"),
+            (ChangeReason::Wheel, "wheel"),
+            (ChangeReason::Scrub, "scrub"),
+            (ChangeReason::Drop, "drop"),
+            (ChangeReason::Paste, "paste"),
+            (ChangeReason::Picker, "picker"),
+            (ChangeReason::Cut, "cut"),
+            (ChangeReason::Undo, "undo"),
+            (ChangeReason::Redo, "redo"),
+            (ChangeReason::ImageLoad, "image-load"),
+            (ChangeReason::ImageError, "image-error"),
+            (ChangeReason::SrcChange, "src-change"),
+            (ChangeReason::TogglePress, "toggle-press"),
+        ];
+        assert_eq!(expected.len(), 25);
+        for (reason, label) in expected {
+            assert_eq!(reason.label(), label);
         }
     }
 

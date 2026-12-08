@@ -738,4 +738,86 @@ fn trigger_release_closes_without_focus_restore_and_shares_outside_press_tier() 
         escape.changes(),
         &[dismiss_requested(controlled_id, ChangeReason::EscapeKey)]
     );
+
+    // 反向同级顺序（先 OutsidePress 后 TriggerRelease）同样互不覆盖，且最终 SetOpen(false) 收敛到最强提案。
+    let mut reverse = stack();
+    let reverse_id = register(
+        &mut reverse,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+    set_open(&mut reverse, reverse_id, true);
+    let outside_first = reverse.apply(PopupEvent::OutsidePress { hit: None });
+    assert_eq!(
+        outside_first.changes(),
+        &[dismiss_requested(reverse_id, ChangeReason::OutsidePress)]
+    );
+    let release_after = reverse.apply(PopupEvent::RequestDismiss {
+        id: reverse_id,
+        reason: ChangeReason::TriggerRelease,
+    });
+    assert!(
+        release_after.is_empty(),
+        "TriggerRelease must not overwrite an existing OutsidePress proposal"
+    );
+
+    // 仅 TriggerRelease 提案经 SetOpen(false) 结算时报告 TriggerRelease，且非生命周期关闭允许被动重开。
+    let mut settle_stack = stack();
+    let settle_id = register(
+        &mut settle_stack,
+        panel("panel")
+            .with_trigger("trigger")
+            .with_focus_restore(FocusRestore::Trigger)
+            .with_ownership(PopupOwnership::Controlled),
+    );
+    set_open(&mut settle_stack, settle_id, true);
+    let proposed = settle_stack.apply(PopupEvent::RequestDismiss {
+        id: settle_id,
+        reason: ChangeReason::TriggerRelease,
+    });
+    assert_eq!(
+        proposed.changes(),
+        &[dismiss_requested(settle_id, ChangeReason::TriggerRelease)]
+    );
+    let closed_update = set_open(&mut settle_stack, settle_id, false);
+    assert_eq!(
+        closed_update.commands(),
+        &[close_command("panel", ChangeReason::TriggerRelease)]
+    );
+    assert_eq!(
+        closed_update.changes(),
+        &[closed(settle_id, ChangeReason::TriggerRelease)]
+    );
+    let reopened = settle_stack.apply(PopupEvent::SyncOpen {
+        id: settle_id,
+        open: true,
+        reason: ChangeReason::Imperative,
+    });
+    assert!(
+        !reopened.is_empty(),
+        "TriggerRelease is not a lifecycle close and must not block passive reopen"
+    );
+
+    // TriggerRelease 不属于 dismissal，不受 dismissible(false) 与外点禁用策略拦截，也不发 DismissAttempted。
+    let mut non_dismissible = stack();
+    let non_dismissible_id = register(
+        &mut non_dismissible,
+        panel("panel")
+            .with_trigger("trigger")
+            .with_focus_restore(FocusRestore::Trigger)
+            .with_dismissible(false)
+            .with_outside_press_dismiss(false),
+    );
+    request_open(&mut non_dismissible, non_dismissible_id);
+    let direct_close = non_dismissible.apply(PopupEvent::RequestDismiss {
+        id: non_dismissible_id,
+        reason: ChangeReason::TriggerRelease,
+    });
+    assert_eq!(
+        direct_close.commands(),
+        &[close_command("panel", ChangeReason::TriggerRelease)]
+    );
+    assert_eq!(
+        direct_close.changes(),
+        &[closed(non_dismissible_id, ChangeReason::TriggerRelease)]
+    );
 }
