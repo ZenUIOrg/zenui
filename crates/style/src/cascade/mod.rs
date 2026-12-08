@@ -19,12 +19,16 @@
 //! 生产渲染器准入」清晰隔开。
 
 pub mod capability;
+mod capability_paint;
+mod capability_values;
 pub mod property;
 pub mod value;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use property::{CustomPropId, InternCapacityError, PropertyId, StandardProperty};
-pub use value::{CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, Value, ValuePoolId};
+pub use value::{
+    CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, NamedColorId, Value, ValuePoolId,
+};
 
 use std::collections::HashMap;
 use std::fmt;

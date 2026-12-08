@@ -131,7 +131,10 @@ async function openBrowser(browser, work) {
       async close() {
         socket.close()
         child.kill()
-        await new Promise((resolve) => child.once('exit', resolve))
+        await new Promise((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve()
+          else child.once('exit', resolve)
+        })
         rmSync(profile, { recursive: true, force: true })
       },
     }

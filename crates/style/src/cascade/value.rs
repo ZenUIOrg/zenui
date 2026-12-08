@@ -246,13 +246,44 @@ impl CompactUnit {
     }
 }
 
+/// 经验证的 CSS Color 4 标准命名色只读表句柄（私有内部下标，防止越界构造）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NamedColorId(u8);
+
+impl NamedColorId {
+    /// 按 ASCII 大小写无关的 CSS 命名色名称构造句柄；未知名称返回 `None`。
+    pub fn from_name(name: &str) -> Option<Self> {
+        lookup_named_color_index(name).map(Self)
+    }
+
+    /// 规范小写命名色字符串。
+    pub fn as_str(self) -> &'static str {
+        named_color_by_index(self.0)
+            .map(|(name, _)| name)
+            .unwrap_or("transparent")
+    }
+
+    /// 对应的 sRGB RGBA8 值。
+    pub fn rgba(self) -> [u8; 4] {
+        named_color_by_index(self.0)
+            .map(|(_, rgba)| rgba)
+            .unwrap_or([0, 0, 0, 0])
+    }
+}
+
+impl fmt::Debug for NamedColorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NamedColorId({:?})", self.as_str())
+    }
+}
+
 /// 可内联存放的颜色值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompactColor {
     /// 十六进制解码得到的 sRGB RGBA8。
     Srgba([u8; 4]),
-    /// CSS Color 4 标准命名色（以只读表下标存储，无损保留原始命名拼写与 RGBA8）。
-    Named(u8),
+    /// CSS Color 4 标准命名色（无损保留原始命名拼写与 RGBA8）。
+    Named(NamedColorId),
     /// `currentColor`（在 resolve 阶段读取元素计算后的 `color`）。
     CurrentColor,
     /// CSS Color 4 系统色（供 `forced-colors` 使用）。
@@ -264,7 +295,7 @@ impl CompactColor {
     pub fn to_srgba(self) -> Option<[u8; 4]> {
         match self {
             Self::Srgba(rgba) => Some(rgba),
-            Self::Named(idx) => named_color_by_index(idx).map(|(_, rgba)| rgba),
+            Self::Named(id) => Some(id.rgba()),
             Self::CurrentColor | Self::System(_) => None,
         }
     }
@@ -367,8 +398,8 @@ impl Value {
             }
             CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
             CssValue::Color(CssColor::Named { name, .. }) => {
-                if let Some(idx) = lookup_named_color_index(name) {
-                    Ok(Self::Color(CompactColor::Named(idx)))
+                if let Some(id) = NamedColorId::from_name(name) {
+                    Ok(Self::Color(CompactColor::Named(id)))
                 } else {
                     Ok(Self::Complex(intern_css_value(css)?))
                 }
@@ -415,11 +446,10 @@ impl Value {
                 unit: u.to_css(),
             },
             Self::Color(CompactColor::Srgba(rgba)) => CssValue::Color(CssColor::Hex(rgba)),
-            Self::Color(CompactColor::Named(idx)) => {
-                let (name, rgba) =
-                    named_color_by_index(idx).expect("CompactColor::Named index is valid");
-                CssValue::Color(CssColor::Named { name, rgba })
-            }
+            Self::Color(CompactColor::Named(id)) => CssValue::Color(CssColor::Named {
+                name: id.as_str(),
+                rgba: id.rgba(),
+            }),
             Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
             Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System(sys)),
             Self::Ratio(n, d) => CssValue::Ratio {

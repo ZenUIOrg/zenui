@@ -92,6 +92,11 @@ fn prop_interner() -> std::sync::MutexGuard<'static, PropInterner> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(test)]
+pub(crate) fn interned_property_count() -> usize {
+    prop_interner().names.len()
+}
+
 /// 声明标准属性枚举及其元数据的内部宏，避免在多处平行维护 250+ 条属性清单。
 macro_rules! define_standard_properties {
     (

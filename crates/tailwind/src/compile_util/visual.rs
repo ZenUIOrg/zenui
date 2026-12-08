@@ -9,9 +9,46 @@ use crate::order::AstNode;
 
 use super::static_utils::{BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE};
 use super::{
-    ThemeLookup, fraction_to_percent, is_ascii_digits, negate_css, normalize_opacity_modifier,
-    resolve_spacing_arg,
+    OpacityModifier, ThemeLookup, fraction_to_percent, is_ascii_digits, negate_css,
+    resolve_opacity_modifier, resolve_spacing_arg,
 };
+
+fn shadow_opacity_modifier(
+    theme: &ThemeLookup,
+    modifier: Option<&CandidateModifier>,
+) -> Option<Option<String>> {
+    let Some(m) = modifier else {
+        return Some(None);
+    };
+    match resolve_opacity_modifier(theme, m) {
+        OpacityModifier::Opaque => Some(None),
+        OpacityModifier::Percent(pct) => Some(Some(pct)),
+        OpacityModifier::Invalid => None,
+    }
+}
+
+fn resolve_text_line_height_modifier(
+    theme: &ThemeLookup,
+    modifier: &CandidateModifier,
+) -> Option<String> {
+    if modifier.arbitrary {
+        let trimmed = modifier.value.trim();
+        return (!trimmed.is_empty()).then(|| modifier.value.clone());
+    }
+    if modifier.value == "none" {
+        return Some("1".to_owned());
+    }
+    if theme.has_prefix("--leading", &modifier.value) {
+        return Some(format!("var(--leading-{})", modifier.value));
+    }
+    theme.spacing_expr(&modifier.value, false)
+}
+
+fn looks_like_font_weight(v: &str) -> bool {
+    v.trim()
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && (1.0..=1000.0).contains(&n))
+}
 
 fn resolve_radius_arg(theme: &ThemeLookup, arg: &str) -> Option<String> {
     match arg {
@@ -410,6 +447,7 @@ pub(super) fn compile_color_and_typography(
                     "--tw-gradient-via-stops",
                     "var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position)",
                 ),
+                AstNode::decl("--tw-gradient-stops", "var(--tw-gradient-via-stops)"),
             ]);
         }
         if let Some(arg) = stem.strip_prefix("to-")
@@ -453,7 +491,7 @@ pub(super) fn compile_color_and_typography(
                 return Some(vec![AstNode::decl("text-shadow", "none")]);
             }
             if let Some(raw_shadow) = theme.get_prefix("--text-shadow", arg) {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = Vec::new();
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-text-shadow-alpha", pct.clone()));
@@ -468,7 +506,7 @@ pub(super) fn compile_color_and_typography(
                 && (data_type.as_deref() == Some("shadow")
                     || (data_type.is_none() && looks_like_shadow(&value)))
             {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = Vec::new();
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-text-shadow-alpha", pct.clone()));
@@ -491,15 +529,7 @@ pub(super) fn compile_color_and_typography(
         if let Some(arg) = stem.strip_prefix("text-") {
             if theme.has_prefix("--text", arg) {
                 let lh = if let Some(m) = modifier {
-                    if theme.has_prefix("--leading", &m.value) {
-                        format!("var(--leading-{})", m.value)
-                    } else if theme.has_spacing(&m.value) {
-                        theme
-                            .spacing_expr(&m.value, false)
-                            .unwrap_or_else(|| m.value.clone())
-                    } else {
-                        m.value.clone()
-                    }
+                    resolve_text_line_height_modifier(theme, m)?
                 } else {
                     format!("var(--tw-leading, var(--text-{arg}--line-height))")
                 };
@@ -515,9 +545,7 @@ pub(super) fn compile_color_and_typography(
                 if is_length {
                     let mut out = vec![AstNode::decl("font-size", value)];
                     if let Some(m) = modifier {
-                        let lh = theme
-                            .spacing_expr(&m.value, false)
-                            .unwrap_or_else(|| m.value.clone());
+                        let lh = resolve_text_line_height_modifier(theme, m)?;
                         out.push(AstNode::decl("line-height", lh));
                     }
                     return Some(out);
@@ -542,8 +570,22 @@ pub(super) fn compile_color_and_typography(
                     format!("var(--font-{arg})"),
                 )]);
             }
-            if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-                return Some(vec![AstNode::decl("font-family", value)]);
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+            {
+                if data_type.as_deref() == Some("number")
+                    || (data_type.is_none() && looks_like_font_weight(&value))
+                {
+                    return Some(vec![
+                        AstNode::decl("--tw-font-weight", value.clone()),
+                        AstNode::decl("font-weight", value),
+                    ]);
+                }
+                if data_type.is_none()
+                    || matches!(data_type.as_deref(), Some("generic-name" | "family-name"))
+                {
+                    return Some(vec![AstNode::decl("font-family", value)]);
+                }
+                return None;
             }
         }
 
@@ -869,7 +911,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(raw_shadow) = theme.get_prefix("--inset-shadow", arg) {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
@@ -885,7 +927,7 @@ pub(super) fn compile_effects_and_misc(
                 && (data_type.as_deref() == Some("shadow")
                     || (data_type.is_none() && looks_like_shadow(&value)))
             {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
@@ -915,7 +957,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(raw_shadow) = theme.get_prefix("--shadow", arg) {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
@@ -931,7 +973,7 @@ pub(super) fn compile_effects_and_misc(
                 && (data_type.as_deref() == Some("shadow")
                     || (data_type.is_none() && looks_like_shadow(&value)))
             {
-                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
@@ -1048,25 +1090,46 @@ pub(super) fn compile_effects_and_misc(
             ]);
         }
         if let Some(arg) = full.strip_prefix("duration-")
-            && is_ascii_digits(arg)
+            && modifier.is_none()
         {
+            let val = if is_ascii_digits(arg) {
+                format!("{arg}ms")
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                value
+            } else {
+                return None;
+            };
             return Some(vec![
-                AstNode::decl("--tw-duration", format!("{arg}ms")),
-                AstNode::decl("transition-duration", format!("{arg}ms")),
+                AstNode::decl("--tw-duration", val.clone()),
+                AstNode::decl("transition-duration", val),
             ]);
         }
         if let Some(arg) = full.strip_prefix("delay-")
-            && is_ascii_digits(arg)
+            && modifier.is_none()
         {
-            return Some(vec![AstNode::decl("transition-delay", format!("{arg}ms"))]);
+            let val = if is_ascii_digits(arg) {
+                format!("{arg}ms")
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                value
+            } else {
+                return None;
+            };
+            return Some(vec![AstNode::decl("transition-delay", val)]);
         }
         if let Some(arg) = full.strip_prefix("ease-")
-            && (arg == "linear" || theme.has_prefix("--ease", arg))
+            && modifier.is_none()
         {
             let val = if arg == "linear" {
                 "linear".to_owned()
-            } else {
+            } else if theme.has_prefix("--ease", arg) {
                 format!("var(--ease-{arg})")
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                value
+            } else {
+                return None;
             };
             return Some(vec![
                 AstNode::decl("--tw-ease", val.clone()),
@@ -1096,9 +1159,11 @@ pub(super) fn compile_effects_and_misc(
         }
     }
 
-    // Transforms (`translate-x-`, `translate-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`)
+    // Transforms (`translate-x-`, `translate-y-`, `scale-x-`, `scale-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`)
     if let Some(arg) = full.strip_prefix("translate-x-") {
-        let val = if let Some(pct) = fraction_to_percent(arg, negative) {
+        let val = if arg == "full" {
+            negate_css("100%", negative)
+        } else if let Some(pct) = fraction_to_percent(arg, negative) {
             pct
         } else {
             resolve_spacing_arg(theme, arg, negative, false)?
@@ -1109,7 +1174,9 @@ pub(super) fn compile_effects_and_misc(
         ]);
     }
     if let Some(arg) = full.strip_prefix("translate-y-") {
-        let val = if let Some(pct) = fraction_to_percent(arg, negative) {
+        let val = if arg == "full" {
+            negate_css("100%", negative)
+        } else if let Some(pct) = fraction_to_percent(arg, negative) {
             pct
         } else {
             resolve_spacing_arg(theme, arg, negative, false)?
@@ -1119,30 +1186,78 @@ pub(super) fn compile_effects_and_misc(
             AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
         ]);
     }
-    if let Some(arg) = full.strip_prefix("scale-")
-        && is_ascii_digits(arg)
+    if let Some(arg) = full.strip_prefix("scale-x-")
+        && modifier.is_none()
     {
-        let val = if negative {
-            format!("-{arg}%")
+        let val = if is_ascii_digits(arg) {
+            if negative {
+                format!("-{arg}%")
+            } else {
+                format!("{arg}%")
+            }
+        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            negate_css(&value, negative)
         } else {
-            format!("{arg}%")
+            return None;
         };
         return Some(vec![
-            AstNode::decl("--tw-scale-x", val.clone()),
-            AstNode::decl("--tw-scale-y", val.clone()),
-            AstNode::decl("--tw-scale-z", val),
+            AstNode::decl("--tw-scale-x", val),
             AstNode::decl("scale", "var(--tw-scale-x) var(--tw-scale-y)"),
         ]);
     }
-    if let Some(arg) = full.strip_prefix("rotate-")
-        && is_ascii_digits(arg)
+    if let Some(arg) = full.strip_prefix("scale-y-")
+        && modifier.is_none()
     {
-        let val = if negative {
-            format!("calc({arg}deg * -1)")
+        let val = if is_ascii_digits(arg) {
+            if negative {
+                format!("-{arg}%")
+            } else {
+                format!("{arg}%")
+            }
+        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            negate_css(&value, negative)
         } else {
-            format!("{arg}deg")
+            return None;
         };
-        return Some(vec![AstNode::decl("rotate", val)]);
+        return Some(vec![
+            AstNode::decl("--tw-scale-y", val),
+            AstNode::decl("scale", "var(--tw-scale-x) var(--tw-scale-y)"),
+        ]);
+    }
+    if let Some(arg) = full.strip_prefix("scale-")
+        && modifier.is_none()
+    {
+        if is_ascii_digits(arg) {
+            let val = if negative {
+                format!("-{arg}%")
+            } else {
+                format!("{arg}%")
+            };
+            return Some(vec![
+                AstNode::decl("--tw-scale-x", val.clone()),
+                AstNode::decl("--tw-scale-y", val.clone()),
+                AstNode::decl("--tw-scale-z", val),
+                AstNode::decl("scale", "var(--tw-scale-x) var(--tw-scale-y)"),
+            ]);
+        }
+        if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            return Some(vec![AstNode::decl("scale", negate_css(&value, negative))]);
+        }
+    }
+    if let Some(arg) = full.strip_prefix("rotate-")
+        && modifier.is_none()
+    {
+        if is_ascii_digits(arg) {
+            let val = if negative {
+                format!("calc({arg}deg * -1)")
+            } else {
+                format!("{arg}deg")
+            };
+            return Some(vec![AstNode::decl("rotate", val)]);
+        }
+        if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            return Some(vec![AstNode::decl("rotate", negate_css(&value, negative))]);
+        }
     }
     if let Some(arg) = full.strip_prefix("skew-x-")
         && is_ascii_digits(arg)

@@ -540,20 +540,6 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                     };
                     let mut actual_props = BTreeSet::new();
                     collect_ast_std_properties(&compiled.nodes, &mut actual_props);
-                    // Tailwind `before:` / `after:` 变体在规则包装阶段注入 `content: var(--tw-content)`，
-                    // 而非工具本体产出；核对 `expected_props` 确实包含 `content` 后再比对工具自身属性。
-                    let has_pseudo_content_variant = compiled.candidate.variants.iter().any(|v| {
-                        matches!(v, Variant::Static { root } if root == "before" || root == "after")
-                    });
-                    if has_pseudo_content_variant {
-                        assert!(
-                            expected_props.contains("content"),
-                            "{id}: `{cls}` with before:/after: expected Tailwind to inject `content`"
-                        );
-                        if !actual_props.contains("content") {
-                            expected_props.remove("content");
-                        }
-                    }
                     if actual_props != expected_props {
                         property_mismatches.push(format!(
                             "{id}: `{cls}` properties mismatch: expected {expected_props:?}, got {actual_props:?}"
@@ -724,6 +710,21 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "supports-[display:flex]:p-4",
         "data-[state=open]:p-4",
         "aria-[sort=ascending]:p-4",
+        "not-md:p-4",
+        "not-dark:p-4",
+        "not-hover:p-4",
+        "not-has-[:checked]:p-4",
+        "duration-[1s]",
+        "ease-[cubic-bezier(0.4,0,0.2,1)]",
+        "rotate-[45deg]",
+        "scale-x-50",
+        "scale-[1.2]",
+        "translate-x-full",
+        "text-lg/none",
+        "text-lg/[1.5]",
+        "text-[2rem]/[1.5]",
+        "font-[700]",
+        "[color:red]/50",
         "[--sheen:oklch(1_0_0/0.35)]",
         "[box-shadow:0_2px_4px_#000]",
     ] {
@@ -736,6 +737,9 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
     let deferred = [
         ("m-4", "S02"),
+        ("block", "S02"),
+        ("w-min", "S02"),
+        ("flex-auto", "S02"),
         ("font-sans", "S02"),
         ("[color-scheme:dark]", "S02"),
         ("shadow-sm", "S03"),
@@ -746,13 +750,20 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         ("skew-y-12", "S03"),
         ("overline", "S03"),
         ("[background:url(https://example.com/a_b.png)]", "S03"),
+        ("[background:red_no-repeat]", "S03"),
+        ("[border-radius:4px_8px]", "S03"),
+        ("[text-decoration:underline_dashed_red]", "S03"),
+        ("[box-shadow:inset_0_2px_4px_#000]", "S03"),
         ("[forced-color-adjust:none]", "S03"),
         ("blur-sm", "S05"),
         ("starting:opacity-0", "S06"),
         ("[@starting-style]:opacity-0", "S06"),
         ("transition-[width]", "S06"),
+        ("[transition:150ms_ease]", "S06"),
         ("delay-100", "S06"),
+        ("delay-[250ms]", "S06"),
         ("text-balance", "S08"),
+        ("text-justify", "S08"),
         ("backdrop-blur-sm", "S09"),
         ("[backdrop-filter:blur(8px]", "S09"),
     ];
@@ -776,10 +787,23 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     // 永久不支持或畸形输入必须闭默认拒绝（fail-closed）并给出建议。
     let unsupported = [
         "inline-flex",
+        "cursor-wait",
+        "cursor-move",
+        "cursor-auto",
         "[&::marker]:p-4",
         "[&:visited]:p-4",
         "[&:popover-open]:p-4",
         "has-[:has(.a)]:p-4",
+        "has-has-[:checked]:p-4",
+        "has-has-checked:p-4",
+        "has-not-has-checked:p-4",
+        "not-group-hover:p-4",
+        "not-peer-checked:p-4",
+        "not-in-focus:p-4",
+        "has-group-hover:p-4",
+        "has-peer-checked:p-4",
+        "has-*:p-4",
+        "not-*:p-4",
         "[&:has(.a_.b)]:p-4",
         "[&:has(view_>_text)]:p-4",
         "not-[.a_.b]:p-4",
@@ -794,6 +818,9 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "inverted-colors:p-4",
         "noscript:p-4",
         "[@media(width>=red)]:p-4",
+        "bg-red-500/[foo]",
+        "[width:red]",
+        "[color:NaNpx]",
         "[color:;]",
         "[color:rgb(1,2]",
         "[color:red;filter:blur(4px)]",
@@ -911,6 +938,15 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
         "size-screen",
         "[_]:p-4",
         "data-[x]::before:p-4",
+        "bg-red-500/bogus",
+        "bg-red-500/[_]",
+        "shadow-sm/bogus",
+        "text-lg/bogus",
+        "text-[2rem]/bogus",
+        "has-checked/foo:p-4",
+        "not-hover/foo:p-4",
+        "in-focus/foo:p-4",
+        "rotate-1.5",
     ] {
         assert!(
             ds.compile_candidate(invalid).is_none(),
@@ -936,11 +972,20 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
     );
     assert!(fresh_ds.compile_candidate("hover:p-4").is_some());
 
-    // 6b. 负向缓存项在 register_static_variant 后应清除，允许后续成功解析。
+    // 6b. 负向与冲突正向缓存项在 register_static_variant 后均应清除，避免返回陈旧变体。
     assert!(fresh_ds.parse_variant("late-variant").is_none());
     fresh_ds.register_static_variant("late-variant", 10);
     assert!(fresh_ds.parse_variant("late-variant").is_some());
     assert!(fresh_ds.compile_candidate("in-late-variant:p-4").is_some());
+    assert!(matches!(
+        fresh_ds.parse_variant("data-foo"),
+        Some(Variant::Functional { root, .. }) if root == "data"
+    ));
+    fresh_ds.register_static_variant("data-foo", 10);
+    assert!(matches!(
+        fresh_ds.parse_variant("data-foo"),
+        Some(Variant::Static { root }) if root == "data-foo"
+    ));
 
     // 6c. 多字节 UTF-8 紧邻 `(` 时解码不得 panic。
     assert_eq!(decode_arbitrary_value("中文(1)"), "中文(1)");
@@ -998,6 +1043,52 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
     );
     assert_eq!(decl_val(&mut ds, "text-[color:0]", "color"), "0");
     assert_eq!(decl_val(&mut ds, "text-[NaNpx]", "color"), "NaNpx");
+    assert_eq!(decl_val(&mut ds, "text-lg/none", "line-height"), "1");
+    assert_eq!(decl_val(&mut ds, "text-lg/[1.5]", "line-height"), "1.5");
+    assert_eq!(decl_val(&mut ds, "text-[2rem]/[1.5]", "line-height"), "1.5");
+    assert_eq!(decl_val(&mut ds, "font-[700]", "font-weight"), "700");
+    assert_eq!(decl_val(&mut ds, "font-[number:700]", "font-weight"), "700");
+    assert_eq!(decl_val(&mut ds, "font-[Inter]", "font-family"), "Inter");
+    assert_eq!(
+        decl_val(&mut ds, "via-blue-500", "--tw-gradient-stops"),
+        "var(--tw-gradient-via-stops)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "[color:red]/50", "color"),
+        "color-mix(in oklab, red 50%, transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "duration-[1s]", "transition-duration"),
+        "1s"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "delay-[250ms]", "transition-delay"),
+        "250ms"
+    );
+    assert_eq!(
+        decl_val(
+            &mut ds,
+            "ease-[cubic-bezier(0.4,0,0.2,1)]",
+            "transition-timing-function"
+        ),
+        "cubic-bezier(0.4,0,0.2,1)"
+    );
+    assert_eq!(decl_val(&mut ds, "rotate-[45deg]", "rotate"), "45deg");
+    assert_eq!(decl_val(&mut ds, "scale-x-50", "--tw-scale-x"), "50%");
+    assert_eq!(decl_val(&mut ds, "scale-[1.2]", "scale"), "1.2");
+    assert_eq!(
+        decl_val(&mut ds, "translate-x-full", "--tw-translate-x"),
+        "100%"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "-translate-y-full", "--tw-translate-y"),
+        "calc(100% * -1)"
+    );
+    // `before:` 自动注入 `content: var(--tw-content)`，使 `before:p-4` 排在 `before:content-['x']` 之前。
+    assert_eq!(
+        class_sign(&mut ds, "before:p-4", "before:content-['x']"),
+        -1
+    );
     assert_eq!(
         decl_val(&mut ds, "text-shadow-[0_2px_4px_#000]", "text-shadow"),
         "0 2px 4px var(--tw-text-shadow-color, #000)"
@@ -1253,10 +1344,10 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             "duplicate raw-css id `{id}`"
         );
         let restricted = entry["restricted_css"].as_bool().unwrap();
-        let profile = if restricted {
-            SelectorProfile::Restricted
+        let (profile, matrix) = if restricted {
+            (SelectorProfile::Restricted, CapabilityMatrix::CURRENT)
         } else {
-            SelectorProfile::FullCascade
+            (SelectorProfile::FullCascade, CapabilityMatrix::FULL_CASCADE)
         };
 
         // 1. 解析并校验所有 CSS 块（properties / base / components / utilities）。
@@ -1265,9 +1356,9 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             if !css.trim().is_empty() {
                 let sheet = parse_stylesheet(css, profile)
                     .unwrap_or_else(|err| panic!("{id}.{field} failed to parse: {err}"));
-                CapabilityMatrix::CURRENT
+                matrix
                     .check_sheet(&sheet)
-                    .unwrap_or_else(|err| panic!("{id}.{field} rejected by CURRENT: {err}"));
+                    .unwrap_or_else(|err| panic!("{id}.{field} rejected: {err}"));
                 for rule in &sheet.rules {
                     if let ParsedRule::Style { declarations, .. } = rule {
                         for decl in declarations {
@@ -1288,7 +1379,7 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             let css = scope.as_str().unwrap();
             let sheet = parse_stylesheet(css, profile)
                 .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] failed to parse: {err}"));
-            CapabilityMatrix::CURRENT
+            matrix
                 .check_sheet(&sheet)
                 .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] rejected: {err}"));
             for rule in &sheet.rules {
@@ -1309,12 +1400,20 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
                 .unwrap_or_else(|err| panic!("{id}.inline_style failed to parse: {err}"));
             assert!(!decls.is_empty(), "{id}.inline_style parsed 0 declarations");
             for decl in &decls {
-                CapabilityMatrix::CURRENT
+                matrix
                     .check_declaration(decl)
                     .unwrap_or_else(|err| panic!("{id}.inline_style rejected: {err}"));
                 Decl::try_from_parsed(decl)
                     .unwrap_or_else(|err| panic!("{id}.inline_style Decl intern failed: {err}"));
             }
+        }
+        let computed_map = entry["computed"].as_object().expect("computed object");
+        assert!(!computed_map.is_empty(), "{id}: computed map is empty");
+        for (prop, val) in computed_map {
+            assert!(
+                val.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{id}.computed.{prop} must be non-empty"
+            );
         }
     }
 
@@ -1368,6 +1467,16 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
     assert_eq!(computed("raw-logical-padding-rtl", "padding-right"), "20px");
     assert_eq!(computed("raw-logical-padding-rtl", "padding-left"), "4px");
     assert_eq!(computed("raw-where-zero-specificity", "padding-top"), "6px");
+    assert_eq!(computed("raw-media-range-match", "padding-top"), "24px");
+    assert_eq!(computed("raw-media-range-miss", "padding-top"), "8px");
+    assert_eq!(
+        computed("raw-container-named-width-query", "padding-top"),
+        "20px"
+    );
+    assert_eq!(
+        computed("raw-supports-compound-condition", "padding-top"),
+        "18px"
+    );
     assert_eq!(
         computed("raw-var-iacvt-reverts-to-inherited", "color"),
         "rgb(10, 20, 30)"

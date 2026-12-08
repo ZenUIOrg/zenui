@@ -490,6 +490,9 @@ pub enum CssValue {
 /// CSS 值表达式允许的最大嵌套深度（括号/函数/`calc()`），防止病态输入引发栈溢出。
 pub const MAX_VALUE_DEPTH: usize = 64;
 
+/// 单个 `calc()` 表达式允许的最大运算符总数，防止长链 `1 + 1 + …` 构造深层左递归栈溢出。
+pub const MAX_CALC_OPS: usize = 64;
+
 /// 解析一条 CSS 声明的值部分（不含末尾 `!important`）。
 ///
 /// # Errors
@@ -902,9 +905,15 @@ fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue,
     for tok in trimmed {
         match &tok.token {
             CssToken::Ident(s) => url.push_str(s),
-            CssToken::Number { raw, .. }
-            | CssToken::Percentage { raw, .. }
-            | CssToken::Dimension { raw, .. } => url.push_str(raw),
+            CssToken::Number { raw, .. } => url.push_str(raw),
+            CssToken::Percentage { raw, .. } => {
+                url.push_str(raw);
+                url.push('%');
+            }
+            CssToken::Dimension { raw, unit, .. } => {
+                url.push_str(raw);
+                url.push_str(unit);
+            }
             CssToken::Hash { value, .. } => {
                 url.push('#');
                 url.push_str(value);
@@ -992,20 +1001,20 @@ fn parse_channel_color_args(
         let a = parse_space_list_depth(comma_parts[0], depth)?;
         let b = parse_space_list_depth(comma_parts[1], depth)?;
         let c = parse_space_list_depth(comma_parts[2], depth)?;
-        if matches!(a, CssValue::Empty)
-            || matches!(b, CssValue::Empty)
-            || matches!(c, CssValue::Empty)
+        if matches!(a, CssValue::Empty | CssValue::List { .. })
+            || matches!(b, CssValue::Empty | CssValue::List { .. })
+            || matches!(c, CssValue::Empty | CssValue::List { .. })
         {
             return Err(ParseError::new(
-                format!("empty color channel in `{fn_name}()`"),
+                format!("each comma-separated channel in `{fn_name}()` must be a single value"),
                 offset,
             ));
         }
         let alpha = if comma_parts.len() == 4 {
             let al = parse_space_list_depth(comma_parts[3], depth)?;
-            if matches!(al, CssValue::Empty) {
+            if matches!(al, CssValue::Empty | CssValue::List { .. }) {
                 return Err(ParseError::new(
-                    format!("empty alpha channel in `{fn_name}()`"),
+                    format!("alpha channel in `{fn_name}()` must be a single value"),
                     offset,
                 ));
             }
@@ -1173,12 +1182,29 @@ fn parse_color_mix(
     }))
 }
 
+fn is_color_mix_color_like(v: &CssValue) -> bool {
+    match v {
+        CssValue::Color(_) | CssValue::Var { .. } => true,
+        CssValue::Function { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "oklab" | "lab" | "lch" | "hwb" | "color" | "light-dark"
+        ),
+        _ => false,
+    }
+}
+
 fn parse_color_mix_stop(
     tokens: &[SpannedToken],
     offset: usize,
     depth: usize,
 ) -> Result<ColorMixStop, ParseError> {
     let value = parse_space_list_depth(tokens, depth)?;
+    let is_pct_like = |v: &CssValue| {
+        matches!(
+            v,
+            CssValue::Percentage(_) | CssValue::Calc(_) | CssValue::Var { .. }
+        )
+    };
     match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -1186,37 +1212,30 @@ fn parse_color_mix_stop(
         } if items.len() == 2 => {
             let second = items.pop().unwrap();
             let first = items.pop().unwrap();
-            let is_pct_like = |v: &CssValue| {
-                matches!(
-                    v,
-                    CssValue::Percentage(_) | CssValue::Calc(_) | CssValue::Var { .. }
-                )
-            };
-            match (&first, &second) {
-                (_, CssValue::Percentage(_)) => Ok(ColorMixStop {
+            if is_color_mix_color_like(&first) && is_pct_like(&second) {
+                Ok(ColorMixStop {
                     color: first,
                     percentage: Some(second),
-                }),
-                (CssValue::Percentage(_), _) => Ok(ColorMixStop {
+                })
+            } else if is_pct_like(&first) && is_color_mix_color_like(&second) {
+                Ok(ColorMixStop {
                     color: second,
                     percentage: Some(first),
-                }),
-                (_, b) if is_pct_like(b) => Ok(ColorMixStop {
-                    color: first,
-                    percentage: Some(second),
-                }),
-                (a, _) if is_pct_like(a) => Ok(ColorMixStop {
-                    color: second,
-                    percentage: Some(first),
-                }),
-                _ => Err(ParseError::new("invalid `color-mix()` stop", offset)),
+                })
+            } else {
+                Err(ParseError::new("invalid `color-mix()` stop", offset))
             }
         }
+        CssValue::List { .. } => Err(ParseError::new(
+            "expected `<color>` or `<color> <percentage>` in `color-mix()` stop",
+            offset,
+        )),
         CssValue::Empty => Err(ParseError::new("empty `color-mix()` stop", offset)),
-        color => Ok(ColorMixStop {
+        color if is_color_mix_color_like(&color) => Ok(ColorMixStop {
             color,
             percentage: None,
         }),
+        _ => Err(ParseError::new("invalid `color-mix()` color stop", offset)),
     }
 }
 
@@ -1235,6 +1254,7 @@ fn parse_calc_expr_depth(
         tokens,
         pos: 0,
         depth,
+        ops: 0,
     };
     let expr = parser.parse_sum(offset)?;
     parser.skip_ws();
@@ -1251,9 +1271,21 @@ struct CalcParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
     depth: usize,
+    ops: usize,
 }
 
 impl<'a> CalcParser<'a> {
+    fn bump_op(&mut self, offset: usize) -> Result<(), ParseError> {
+        self.ops += 1;
+        if self.ops > MAX_CALC_OPS {
+            return Err(ParseError::new(
+                "CSS calc expression exceeds maximum operator count",
+                offset,
+            ));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&'a SpannedToken> {
         self.tokens.get(self.pos)
     }
@@ -1276,11 +1308,13 @@ impl<'a> CalcParser<'a> {
             self.skip_ws();
             match self.peek().map(|t| &t.token) {
                 Some(CssToken::Delim('+')) => {
+                    self.bump_op(offset)?;
                     self.pos += 1;
                     let rhs = self.parse_product(offset)?;
                     lhs = CalcExpr::Add(Box::new(lhs), Box::new(rhs));
                 }
                 Some(CssToken::Delim('-')) => {
+                    self.bump_op(offset)?;
                     self.pos += 1;
                     let rhs = self.parse_product(offset)?;
                     lhs = CalcExpr::Sub(Box::new(lhs), Box::new(rhs));
@@ -1297,11 +1331,13 @@ impl<'a> CalcParser<'a> {
             self.skip_ws();
             match self.peek().map(|t| &t.token) {
                 Some(CssToken::Delim('*')) => {
+                    self.bump_op(offset)?;
                     self.pos += 1;
                     let rhs = self.parse_unary(offset)?;
                     lhs = CalcExpr::Mul(Box::new(lhs), Box::new(rhs));
                 }
                 Some(CssToken::Delim('/')) => {
+                    self.bump_op(offset)?;
                     self.pos += 1;
                     let rhs = self.parse_unary(offset)?;
                     lhs = CalcExpr::Div(Box::new(lhs), Box::new(rhs));
@@ -1448,50 +1484,5 @@ impl<'a> CalcParser<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_color_mix_oklch_var_and_calc() {
-        let mix = parse_value("color-mix(in oklab, var(--color-brand) 12%, transparent)").unwrap();
-        assert!(matches!(
-            mix,
-            CssValue::Color(CssColor::ColorMix {
-                space: ColorSpace::Oklab,
-                ..
-            })
-        ));
-
-        let oklch = parse_value("oklch(0.72 0.19 145 / 0.5)").unwrap();
-        assert!(matches!(
-            oklch,
-            CssValue::Color(CssColor::Oklch { alpha: Some(_), .. })
-        ));
-
-        let calc = parse_value("calc(var(--spacing) * 4)").unwrap();
-        assert!(matches!(calc, CssValue::Calc(CalcExpr::Mul(_, _))));
-
-        let fallback = parse_value("var(--radius, 8px)").unwrap();
-        assert!(matches!(
-            fallback,
-            CssValue::Var {
-                ref name,
-                fallback: Some(_)
-            } if name == "--radius"
-        ));
-    }
-
-    #[test]
-    fn parses_hex_system_and_current_color() {
-        assert_eq!(parse_hex_color("f0a"), Some([255, 0, 170, 255]));
-        assert_eq!(parse_hex_color("11223380"), Some([0x11, 0x22, 0x33, 0x80]));
-        assert_eq!(
-            parse_value("currentColor").unwrap(),
-            CssValue::Color(CssColor::CurrentColor)
-        );
-        assert_eq!(
-            parse_value("CanvasText").unwrap(),
-            CssValue::Color(CssColor::System(SystemColor::CanvasText))
-        );
-    }
-}
+#[path = "value_tests.rs"]
+mod tests;

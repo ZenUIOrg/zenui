@@ -2,14 +2,14 @@
 //!
 //! 本 crate 属于词汇层，不依赖任何 workspace crate。
 //!
-//! - [`syntax`] 提供 `css!` 块的词法单元与展开期块结构扫描（校验块形状并收集
-//!   选择器声明的 class hook）；
+//! - [`syntax`] 保留给当前 `zenui-macro` 的展开期块结构扫描（校验块形状并收集
+//!   选择器声明的 class hook；待 S01 后续 PR 切换 `css!` 到统一解析器与能力矩阵后退役）；
 //! - [`lexer`]、[`selector`]、[`value`]、[`at_rule`] 与 [`parser`] 实现统一的 CSS
-//!   解析器：支持 inline `style="…"` 文本、`css!` 块与样式表文本的词法、受限选择器
-//!   与特异性 `(a, b, c)`、符号保留的值语法（含 `var()`、`currentColor`、`oklch()`、
-//!   `color-mix()`、`calc()`）以及六种受支持 at-rule（`@media`、`@container`、
-//!   `@supports`、`@starting-style`、`@keyframes`、`@property`）。parse 阶段不读取
-//!   主题或环境。
+//!   解析器：提供 `parse_inline_style`、`parse_stylesheet` 与 `parse_css_tokens`
+//!   （`MacroToken` 空白保留重建），涵盖词法、受限/全量选择器与特异性 `(a, b, c)`、
+//!   符号保留的值语法（含 `var()`、`currentColor`、`url()`、`oklch()`、`color-mix()`、
+//!   `calc()`）以及六种受支持 at-rule（`@media`、`@container`、`@supports`、
+//!   `@starting-style`、`@keyframes`、`@property`）。parse 阶段不读取主题或环境。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

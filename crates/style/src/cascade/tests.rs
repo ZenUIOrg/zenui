@@ -493,6 +493,28 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("contain: layout;", "S07"),
         ("text-wrap: balance;", "S08"),
         ("text-wrap-style: pretty;", "S08"),
+        ("display: block;", "S02"),
+        ("display: flow-root;", "S02"),
+        ("width: min-content;", "S02"),
+        ("container-type: normal;", "S02"),
+        ("overflow: clip;", "S02"),
+        ("flex: 1 0 200px;", "S02"),
+        ("flex: auto;", "S02"),
+        ("border-radius: 4px 8px 12px 16px;", "S03"),
+        ("border-radius: 8px / 16px;", "S03"),
+        ("border-color: red blue;", "S03"),
+        ("border-style: solid none;", "S03"),
+        ("text-decoration: underline wavy red 2px;", "S03"),
+        ("text-decoration: underline dashed red;", "S03"),
+        ("text-decoration: underline line-through;", "S03"),
+        ("box-shadow: inset 0 2px 4px #000;", "S03"),
+        ("background: red no-repeat center / cover;", "S03"),
+        ("background: red, blue;", "S03"),
+        ("transition: 150ms ease;", "S06"),
+        ("transition: opacity 1s, color 2s;", "S06"),
+        ("text-wrap: wrap balance;", "S08"),
+        ("text-wrap: wrap pretty;", "S08"),
+        ("text-align: justify;", "S08"),
         ("backdrop-filter: blur(8px);", "S09"),
         ("mask-image: linear-gradient(black, transparent);", "S09"),
     ];
@@ -514,9 +536,20 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     // 永久不支持项在 CURRENT 中必须给出替代建议，但在 FULL_CASCADE 中放行。
     let unsupported_cases = [
         "display: inline-flex;",
+        "display: inline flex;",
+        "display: inline grid;",
+        "display: block flow-root;",
+        "display: 123px;",
         "display: inline;",
         "display: table;",
         "display: contents;",
+        "width: red;",
+        "color: NaNpx;",
+        "cursor: wait;",
+        "cursor: move;",
+        "cursor: auto;",
+        "background: red fixed;",
+        "transform: bogus(10px);",
         "transform: rotateX(45deg);",
         "transform: translate3d(0, 0, 1px);",
         "transform: scale(1), translateZ(1px);",
@@ -597,4 +630,66 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&start_sheet)
         .unwrap();
+
+    // `:host` 与非法 `@media` 特征值在 CURRENT 拒绝。
+    let host_sheet =
+        parse_stylesheet(".a:host { color: red; }", SelectorProfile::FullCascade).unwrap();
+    assert!(matches!(
+        CapabilityMatrix::CURRENT
+            .check_sheet(&host_sheet)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    let bad_media = parse_stylesheet(
+        "@media (prefers-color-scheme: neon) { .a { color: red; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(matches!(
+        CapabilityMatrix::CURRENT
+            .check_sheet(&bad_media)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+
+    // `@supports` 静态求值复用 CapabilityMatrix::CURRENT。
+    let sup_ok = zenui_css::at_rule::parse_supports_condition(
+        "(display: grid) and (not (display: bogus))",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::CURRENT.evaluate_supports(&sup_ok));
+    let sup_bad = zenui_css::at_rule::parse_supports_condition(
+        "(display: bogus)",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(!CapabilityMatrix::CURRENT.evaluate_supports(&sup_bad));
+    assert!(
+        !CapabilityMatrix::CURRENT.evaluate_supports(
+            &zenui_css::at_rule::parse_supports_condition(
+                "(backdrop-filter: blur(8px))",
+                SelectorProfile::Restricted,
+            )
+            .unwrap()
+        )
+    );
+
+    // 拒绝未知属性不得向全局属性驻留表写入条目（防止拒绝路径耗尽容量）。
+    let before = super::property::interned_property_count();
+    for idx in 0..64 {
+        let decl = &parse_inline_style(&format!("unknown-poison-{idx}: 1px;")).unwrap()[0];
+        assert!(CapabilityMatrix::CURRENT.check_declaration(decl).is_err());
+        assert!(matches!(
+            CapabilityMatrix::CURRENT.property_name_status(&decl.property),
+            CapabilityStatus::Unsupported { .. }
+        ));
+    }
+    assert_eq!(
+        super::property::interned_property_count(),
+        before,
+        "rejected unknown properties must not mutate the global property interner"
+    );
 }

@@ -59,13 +59,6 @@ impl ThemeLookup {
         self.get_prefix(prefix, suffix).is_some()
     }
 
-    pub(crate) fn has_spacing(&self, n: &str) -> bool {
-        if self.has_prefix("--spacing", n) {
-            return true;
-        }
-        self.vars.contains_key("--spacing") && is_spacing_number(n)
-    }
-
     pub(crate) fn spacing_expr(&self, n: &str, negative: bool) -> Option<String> {
         if n == "px" {
             return Some(if negative { "-1px" } else { "1px" }.to_owned());
@@ -101,7 +94,7 @@ impl ThemeLookup {
             _ if self.has_prefix("--color", name) => format!("var(--color-{name})"),
             _ => return None,
         };
-        Some(apply_color_modifier(&base, modifier))
+        apply_color_modifier(self, &base, modifier)
     }
 
     pub(crate) fn resolve_color_value(
@@ -117,7 +110,7 @@ impl ThemeLookup {
                 {
                     return None;
                 }
-                Some(apply_color_modifier(&value, modifier))
+                apply_color_modifier(self, &value, modifier)
             }
         }
     }
@@ -143,42 +136,60 @@ impl ThemeLookup {
     }
 }
 
-/// 将 `/modifier` 规范化为 CSS 百分比或表达式；`100` / `100%` / `1` 短路返回 `None`（不包裹 `color-mix()`）。
-pub(super) fn normalize_opacity_modifier(modifier: &CandidateModifier) -> Option<String> {
+/// 透明度 `/modifier` 解析结果（区分短路不透明、合法百分比/变量与非法命名修饰符）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OpacityModifier {
+    /// `100` / `100%` / `1`，短路不包裹 `color-mix()`。
+    Opaque,
+    /// 合法透明度百分比或表达式。
+    Percent(String),
+    /// 非法命名修饰符或空任意修饰符，应拒绝该候选。
+    Invalid,
+}
+
+/// 将 `/modifier` 规范化为 [`OpacityModifier`]；非数值且不在 `--opacity-*` 中的命名修饰符返回 `Invalid`。
+pub(super) fn resolve_opacity_modifier(
+    theme: &ThemeLookup,
+    modifier: &CandidateModifier,
+) -> OpacityModifier {
     let trimmed = modifier.value.trim();
     if trimmed.is_empty() {
-        return None;
+        return OpacityModifier::Invalid;
     }
     if !modifier.arbitrary {
+        if theme.has_prefix("--opacity", trimmed) {
+            return OpacityModifier::Percent(format!("var(--opacity-{trimmed})"));
+        }
         if let Ok(num) = trimmed.parse::<f64>()
             && num.is_finite()
+            && num >= 0.0
         {
             if (num - 100.0).abs() < 1e-9 {
-                return None;
+                return OpacityModifier::Opaque;
             }
-            return Some(format!("{trimmed}%"));
+            return OpacityModifier::Percent(format!("{trimmed}%"));
         }
-        return Some(trimmed.to_owned());
+        return OpacityModifier::Invalid;
     }
     if let Some(pct_str) = trimmed.strip_suffix('%') {
         if let Ok(num) = pct_str.trim().parse::<f64>()
             && num.is_finite()
             && (num - 100.0).abs() < 1e-9
         {
-            return None;
+            return OpacityModifier::Opaque;
         }
-        return Some(trimmed.to_owned());
+        return OpacityModifier::Percent(trimmed.to_owned());
     }
     if let Ok(num) = trimmed.parse::<f64>()
         && num.is_finite()
     {
         let pct = num * 100.0;
         if (pct - 100.0).abs() < 1e-9 {
-            return None;
+            return OpacityModifier::Opaque;
         }
-        return Some(format_trimmed_percent(pct));
+        return OpacityModifier::Percent(format_trimmed_percent(pct));
     }
-    Some(trimmed.to_owned())
+    OpacityModifier::Percent(trimmed.to_owned())
 }
 
 fn format_trimmed_percent(pct: f64) -> String {
@@ -189,14 +200,21 @@ fn format_trimmed_percent(pct: f64) -> String {
     format!("{trimmed}%")
 }
 
-fn apply_color_modifier(base: &str, modifier: Option<&CandidateModifier>) -> String {
+fn apply_color_modifier(
+    theme: &ThemeLookup,
+    base: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<String> {
     let Some(m) = modifier else {
-        return base.to_owned();
+        return Some(base.to_owned());
     };
-    let Some(pct) = normalize_opacity_modifier(m) else {
-        return base.to_owned();
-    };
-    format!("color-mix(in oklab, {base} {pct}, transparent)")
+    match resolve_opacity_modifier(theme, m) {
+        OpacityModifier::Opaque => Some(base.to_owned()),
+        OpacityModifier::Percent(pct) => {
+            Some(format!("color-mix(in oklab, {base} {pct}, transparent)"))
+        }
+        OpacityModifier::Invalid => None,
+    }
 }
 
 /// 判断非空纯 ASCII 数字串（防止空后缀被 `[].iter().all(...)` 误判为合法数字）。
@@ -280,8 +298,13 @@ pub(crate) fn compile_utility(
     important: bool,
 ) -> Option<Vec<AstNode>> {
     let mut nodes = match utility {
-        UtilityCandidate::ArbitraryProperty { property, value } => {
-            vec![AstNode::decl(property.as_str(), value.as_str())]
+        UtilityCandidate::ArbitraryProperty {
+            property,
+            value,
+            modifier,
+        } => {
+            let final_val = apply_color_modifier(theme, value, modifier.as_ref())?;
+            vec![AstNode::decl(property.as_str(), final_val)]
         }
         UtilityCandidate::Utility {
             negative,

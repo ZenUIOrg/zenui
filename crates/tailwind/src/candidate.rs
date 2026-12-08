@@ -46,12 +46,14 @@ pub struct CandidateModifier {
 /// 候选类名的工具部分（去掉变体与 `!` 后）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UtilityCandidate {
-    /// 任意属性声明，例如 `[--foo:1]`、`[color:red]`、`[--sheen:oklch(1_0_0/0.35)]`。
+    /// 任意属性声明，例如 `[--foo:1]`、`[color:red]`、`[color:red]/50`、`[--sheen:oklch(1_0_0/0.35)]`。
     ArbitraryProperty {
         /// CSS 属性名。
         property: String,
         /// 解码后的 CSS 值文本。
         value: String,
+        /// 可选顶层 `/modifier`（如 `[color:red]/50`）。
+        modifier: Option<CandidateModifier>,
     },
     /// 标准或命名工具类（保留原始去掉 `!` 的主体串，方便分数工具如 `w-1/2` 与修饰符并存）。
     Utility {
@@ -547,6 +549,10 @@ where
             if rest.is_empty() {
                 return None;
             }
+            // Tailwind 4.3.5 中仅 `group-*` 与 `peer-*` 允许 `/modifier`（如 `group-hover/sidebar`）。
+            if modifier.is_some() && !matches!(compound_root, "group" | "peer") {
+                return None;
+            }
             let inner = resolve_inner(registry, rest, compound_root == "has", depth + 1)?;
             return Some(Variant::Compound {
                 root: compound_root.to_owned(),
@@ -809,9 +815,19 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         return None;
     }
 
-    // 任意属性 `[prop:val]`
-    if base.starts_with('[') && base.ends_with(']') && is_single_bracket_group(base) {
-        let inner = &base[1..base.len() - 1];
+    // 任意属性 `[prop:val]` 或带透明度修饰符的 `[prop:val]/50`
+    let (arb_base, arb_modifier) = if let Some(slash) = rfind_top_level_slash(base) {
+        let lhs = &base[..slash];
+        if lhs.starts_with('[') && lhs.ends_with(']') && is_single_bracket_group(lhs) {
+            (lhs, Some(parse_candidate_modifier(&base[slash + 1..])?))
+        } else {
+            (base, None)
+        }
+    } else {
+        (base, None)
+    };
+    if arb_base.starts_with('[') && arb_base.ends_with(']') && is_single_bracket_group(arb_base) {
+        let inner = &arb_base[1..arb_base.len() - 1];
         let (prop, val) = inner.split_once(':')?;
         let prop = prop.trim();
         if prop.is_empty() || val.is_empty() {
@@ -821,6 +837,7 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
             UtilityCandidate::ArbitraryProperty {
                 property: prop.to_owned(),
                 value: decode_arbitrary_value(val),
+                modifier: arb_modifier,
             },
             important,
         ));
@@ -837,36 +854,7 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     };
 
     let (stem, modifier) = if let Some(slash) = rfind_top_level_slash(body) {
-        let mod_raw = &body[slash + 1..];
-        if mod_raw.is_empty() {
-            return None;
-        }
-        let m = if mod_raw.starts_with('[')
-            && mod_raw.ends_with(']')
-            && is_single_bracket_group(mod_raw)
-        {
-            CandidateModifier {
-                arbitrary: true,
-                value: decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]),
-            }
-        } else if mod_raw.starts_with('(')
-            && mod_raw.ends_with(')')
-            && is_single_paren_group(mod_raw)
-        {
-            let inner = &mod_raw[1..mod_raw.len() - 1];
-            if !is_valid_custom_prop_ident(inner) {
-                return None;
-            }
-            CandidateModifier {
-                arbitrary: true,
-                value: format!("var({inner})"),
-            }
-        } else {
-            CandidateModifier {
-                arbitrary: false,
-                value: mod_raw.to_owned(),
-            }
-        };
+        let m = parse_candidate_modifier(&body[slash + 1..])?;
         (body[..slash].to_owned(), Some(m))
     } else {
         (body.to_owned(), None)
@@ -881,4 +869,34 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         },
         important,
     ))
+}
+
+fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
+    if mod_raw.is_empty() {
+        return None;
+    }
+    if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
+        let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
+        if value.trim().is_empty() {
+            return None;
+        }
+        Some(CandidateModifier {
+            arbitrary: true,
+            value,
+        })
+    } else if mod_raw.starts_with('(') && mod_raw.ends_with(')') && is_single_paren_group(mod_raw) {
+        let inner = &mod_raw[1..mod_raw.len() - 1];
+        if !is_valid_custom_prop_ident(inner) {
+            return None;
+        }
+        Some(CandidateModifier {
+            arbitrary: true,
+            value: format!("var({inner})"),
+        })
+    } else {
+        Some(CandidateModifier {
+            arbitrary: false,
+            value: mod_raw.to_owned(),
+        })
+    }
 }

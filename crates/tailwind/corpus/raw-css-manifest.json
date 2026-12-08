@@ -11,7 +11,7 @@
       "sha256": "e55ee6ff88c8fb701612be8e372e87fa3acba2182aeef11d54e384be63bf3bc6"
     },
     "generate-raw-css.mjs": {
-      "sha256": "fb110329654e2e00d6a41efbd5491cf40d4a56b1f87e95d8d394825a877e21e2"
+      "sha256": "be5b5650ee276fbcbc3cb9e0fece9c8130e8864331a976cecfb0d00037922d80"
     }
   },
   "command": "node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus"

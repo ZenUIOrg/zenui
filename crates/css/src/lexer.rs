@@ -327,14 +327,23 @@ fn normalize_rust_literal(lit: &str) -> Result<Cow<'_, str>, ParseError> {
                         trailing_backslashes = 0;
                     }
                     '\n' => {
+                        if trailing_backslashes & 1 == 1 {
+                            out.push('\\');
+                        }
                         out.push_str("\\A ");
                         trailing_backslashes = 0;
                     }
                     '\r' => {
+                        if trailing_backslashes & 1 == 1 {
+                            out.push('\\');
+                        }
                         out.push_str("\\D ");
                         trailing_backslashes = 0;
                     }
                     '\x0C' => {
+                        if trailing_backslashes & 1 == 1 {
+                            out.push('\\');
+                        }
                         out.push_str("\\C ");
                         trailing_backslashes = 0;
                     }

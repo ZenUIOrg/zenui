@@ -937,12 +937,15 @@ fn parse_range_feature(
     }
 }
 
+const MAX_SUPPORTS_OPS: usize = 64;
+
 fn parse_supports_or(
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
-    parse_supports_or_depth(tokens, pos, profile, 0)
+    let mut ops = 0usize;
+    parse_supports_or_depth(tokens, pos, profile, 0, &mut ops)
 }
 
 fn parse_supports_or_depth(
@@ -950,6 +953,7 @@ fn parse_supports_or_depth(
     pos: &mut usize,
     profile: SelectorProfile,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<SupportsCondition, ParseError> {
     if depth > MAX_QUERY_DEPTH {
         return Err(ParseError::new(
@@ -957,17 +961,24 @@ fn parse_supports_or_depth(
             tokens.get(*pos).map_or(0, |t| t.span.offset),
         ));
     }
-    let mut lhs = parse_supports_and_depth(tokens, pos, profile, depth)?;
+    let mut lhs = parse_supports_and_depth(tokens, pos, profile, depth, ops)?;
     loop {
         skip_ws(tokens, pos);
         if let Some(SpannedToken {
             token: CssToken::Ident(kw),
-            ..
+            span,
         }) = tokens.get(*pos)
             && kw.eq_ignore_ascii_case("or")
         {
+            *ops += 1;
+            if *ops > MAX_SUPPORTS_OPS {
+                return Err(ParseError::new(
+                    "`@supports` condition exceeds maximum operator count",
+                    span.offset,
+                ));
+            }
             *pos += 1;
-            let rhs = parse_supports_and_depth(tokens, pos, profile, depth)?;
+            let rhs = parse_supports_and_depth(tokens, pos, profile, depth, ops)?;
             lhs = SupportsCondition::Or(Box::new(lhs), Box::new(rhs));
         } else {
             break;
@@ -981,18 +992,26 @@ fn parse_supports_and_depth(
     pos: &mut usize,
     profile: SelectorProfile,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<SupportsCondition, ParseError> {
-    let mut lhs = parse_supports_atom_depth(tokens, pos, profile, depth)?;
+    let mut lhs = parse_supports_atom_depth(tokens, pos, profile, depth, ops)?;
     loop {
         skip_ws(tokens, pos);
         if let Some(SpannedToken {
             token: CssToken::Ident(kw),
-            ..
+            span,
         }) = tokens.get(*pos)
             && kw.eq_ignore_ascii_case("and")
         {
+            *ops += 1;
+            if *ops > MAX_SUPPORTS_OPS {
+                return Err(ParseError::new(
+                    "`@supports` condition exceeds maximum operator count",
+                    span.offset,
+                ));
+            }
             *pos += 1;
-            let rhs = parse_supports_atom_depth(tokens, pos, profile, depth)?;
+            let rhs = parse_supports_atom_depth(tokens, pos, profile, depth, ops)?;
             lhs = SupportsCondition::And(Box::new(lhs), Box::new(rhs));
         } else {
             break;
@@ -1006,6 +1025,7 @@ fn parse_supports_atom_depth(
     pos: &mut usize,
     profile: SelectorProfile,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<SupportsCondition, ParseError> {
     if depth > MAX_QUERY_DEPTH {
         return Err(ParseError::new(
@@ -1020,8 +1040,15 @@ fn parse_supports_atom_depth(
     let offset = tok.span.offset;
     match &tok.token {
         CssToken::Ident(kw) if kw.eq_ignore_ascii_case("not") => {
+            *ops += 1;
+            if *ops > MAX_SUPPORTS_OPS {
+                return Err(ParseError::new(
+                    "`@supports` condition exceeds maximum operator count",
+                    offset,
+                ));
+            }
             *pos += 1;
-            let inner = parse_supports_atom_depth(tokens, pos, profile, depth + 1)?;
+            let inner = parse_supports_atom_depth(tokens, pos, profile, depth + 1, ops)?;
             Ok(SupportsCondition::Not(Box::new(inner)))
         }
         CssToken::Function(name) if name.eq_ignore_ascii_case("selector") => {
@@ -1049,7 +1076,7 @@ fn parse_supports_atom_depth(
                     );
             if is_nested_cond {
                 let mut sub_pos = 0;
-                let cond = parse_supports_or_depth(trimmed, &mut sub_pos, profile, depth + 1)?;
+                let cond = parse_supports_or_depth(trimmed, &mut sub_pos, profile, depth + 1, ops)?;
                 skip_ws(trimmed, &mut sub_pos);
                 if let Some(extra) = trimmed.get(sub_pos) {
                     return Err(ParseError::new(
@@ -1214,7 +1241,16 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             }
             CssToken::String(s) => {
                 out.push('"');
-                out.push_str(s);
+                for ch in s.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        '\n' => out.push_str("\\A "),
+                        '\r' => out.push_str("\\D "),
+                        '\x0C' => out.push_str("\\C "),
+                        c => out.push(c),
+                    }
+                }
                 out.push('"');
             }
             CssToken::Number { raw, .. } => out.push_str(raw),
@@ -1277,5 +1313,23 @@ mod tests {
         .unwrap();
         assert!(sup.evaluate(&|p, _| p == "display", &|_| false));
         assert!(!sup.evaluate(&|_, _| true, &|_| false));
+
+        // `@supports` 中包含转义引号的字符串在序列化后仍可安全复解析。
+        let quoted =
+            parse_supports_condition(r#"(content: "a\"b\\c")"#, SelectorProfile::Restricted)
+                .unwrap();
+        assert_eq!(
+            quoted,
+            SupportsCondition::Declaration {
+                property: "content".to_owned(),
+                value: r#""a\"b\\c""#.to_owned(),
+            }
+        );
+
+        // 超长 `and` 链在操作符上限处被拒绝，防止左深递归栈溢出。
+        let long_chain = std::iter::repeat_n("(display: flex)", 80)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        assert!(parse_supports_condition(&long_chain, SelectorProfile::Restricted).is_err());
     }
 }

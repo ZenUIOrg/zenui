@@ -14,7 +14,7 @@ use zenui_css::selector::{
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
 };
 use zenui_style::cascade::{
-    CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus, PropertyId,
+    CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
 };
 
 use crate::candidate::{
@@ -27,17 +27,29 @@ use crate::order::{
     VariantValue, VariantValueKind, compare_rule_sort, compute_property_sort,
 };
 
-/// 单条编译后的 Tailwind 候选规则。
+/// 单条解析并展开后的 Tailwind 候选（含变体链、工具声明 AST 与排序键）。
+///
+/// S01 PR 1 产出候选的已解析 `candidate`（含变体链与 `!important`）、工具主体 AST `nodes`
+/// （对 `before:`/`after:` 自动补齐 `content: var(--tw-content)` 声明以保证 `property_sort`
+/// 与 `get_class_order` 对齐 Tailwind 4.3.5）与 `property_sort`；将变体链下沉为完整
+/// `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配属于 S01 后续
+/// `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
     pub raw: String,
-    /// 解析后的候选结构。
+    /// 解析后的候选结构（含变体链、工具主体与 `!important`）。
     pub candidate: Candidate,
-    /// 展开出的 CSS AST 节点。
+    /// 展开出的工具主体 CSS AST 节点（含 `before:`/`after:` 注入的 `content` 声明）。
     pub nodes: Vec<AstNode>,
     /// 属性排序键（供 `get_class_order` 与层内排序使用）。
     pub property_sort: PropertySort,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VariantCtx {
+    in_has: bool,
+    in_not: bool,
 }
 
 impl CompiledCandidate {
@@ -56,21 +68,29 @@ impl CompiledCandidate {
             return Ok(());
         }
         for variant in &self.candidate.variants {
-            check_variant_capability(variant, matrix)?;
+            check_variant_capability_ctx(variant, matrix, VariantCtx::default())?;
         }
         check_ast_nodes_capability(&self.nodes, matrix)
     }
 }
 
-fn check_variant_capability(
+fn check_variant_capability_ctx(
     variant: &Variant,
     matrix: CapabilityMatrix,
+    ctx: VariantCtx,
 ) -> Result<(), CapabilityError> {
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
     }
     match variant {
         Variant::Static { root } => match root.as_str() {
+            "*" | "**" if ctx.in_has || ctx.in_not => Err(CapabilityError::new(
+                format!("{root}:"),
+                CapabilityStatus::Unsupported {
+                    reason: "child/descendant `*`/`**` combinator variants are not allowed inside `has-*` or `not-*` in ZenUI",
+                    suggestion: "move `*:` / `**:` outside `has-*` or `not-*`",
+                },
+            )),
             "before" => check_pe(matrix, &PseudoElement::Before, "::before"),
             "after" => check_pe(matrix, &PseudoElement::After, "::after"),
             "placeholder" => check_pe(matrix, &PseudoElement::Placeholder, "::placeholder"),
@@ -107,6 +127,24 @@ fn check_variant_capability(
             _ => Ok(()),
         },
         Variant::Compound { root, variant, .. } => {
+            if root == "has" && ctx.in_has {
+                return Err(CapabilityError::new(
+                    "has-has-*",
+                    CapabilityStatus::Unsupported {
+                        reason: "nested `:has()` variants are not supported in CSS or ZenUI",
+                        suggestion: "flatten the `:has()` condition onto a single ancestor",
+                    },
+                ));
+            }
+            if matches!(root.as_str(), "group" | "peer" | "in") && (ctx.in_has || ctx.in_not) {
+                return Err(CapabilityError::new(
+                    format!("{root}-*"),
+                    CapabilityStatus::Unsupported {
+                        reason: "combinator variants (`group-*`/`peer-*`/`in-*`) cannot appear inside `has-*` or `not-*` in ZenUI's restricted selector profile",
+                        suggestion: "place `group-*`/`peer-*`/`in-*` outside `has-*` or `not-*`",
+                    },
+                ));
+            }
             if root == "has"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
@@ -116,6 +154,7 @@ fn check_variant_capability(
                     "arbitrary `:has()` variant uses an unsupported selector or combinator in ZenUI",
                     "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
                     matrix,
+                    false,
                 );
             }
             if root == "not"
@@ -127,11 +166,18 @@ fn check_variant_capability(
                     "arbitrary `:not()` variant uses an unsupported selector or combinator in ZenUI",
                     "use compound selectors without combinators inside `not-[…]`",
                     matrix,
+                    ctx.in_has,
                 );
             }
-            check_variant_capability(variant, matrix)
+            let next_ctx = VariantCtx {
+                in_has: ctx.in_has || root == "has",
+                in_not: ctx.in_not || root == "not",
+            };
+            check_variant_capability_ctx(variant, matrix, next_ctx)
         }
-        Variant::Arbitrary { selector, .. } => check_arbitrary_variant(selector, matrix),
+        Variant::Arbitrary { selector, .. } => {
+            check_arbitrary_variant(selector, matrix, ctx.in_has)
+        }
         Variant::Functional {
             root,
             value,
@@ -146,6 +192,7 @@ fn check_single_pseudo_selector(
     reason: &'static str,
     suggestion: &'static str,
     matrix: CapabilityMatrix,
+    in_has: bool,
 ) -> Result<(), CapabilityError> {
     let list = parse_selector_list(wrapped, SelectorProfile::Restricted).map_err(|_| {
         CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
@@ -165,7 +212,11 @@ fn check_single_pseudo_selector(
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
     }
-    matrix.check_selector_list(&list)
+    matrix.check_selector_list(&list)?;
+    if in_has {
+        check_restricted_selector_list(&list, label, true)?;
+    }
+    Ok(())
 }
 
 fn check_synthesized_at_rule(
@@ -221,6 +272,7 @@ fn check_functional_variant(
                 "invalid `An+B` syntax in `nth-*` variant",
                 "use `odd`, `even`, an integer, or `An+B` syntax such as `nth-[2n+1]`",
                 matrix,
+                false,
             )
         }
         "min" | "max" => {
@@ -369,6 +421,7 @@ fn check_functional_variant(
 fn check_arbitrary_variant(
     selector: &str,
     matrix: CapabilityMatrix,
+    in_has: bool,
 ) -> Result<(), CapabilityError> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
@@ -401,15 +454,16 @@ fn check_arbitrary_variant(
         )
     })?;
     matrix.check_selector_list(&list)?;
-    check_restricted_selector_list(&list, selector)
+    check_restricted_selector_list(&list, selector, in_has)
 }
 
 fn check_restricted_selector_list(
     list: &SelectorList,
     raw_label: &str,
+    in_has: bool,
 ) -> Result<(), CapabilityError> {
     for sel in &list.selectors {
-        check_restricted_complex(sel, raw_label, false)?;
+        check_restricted_complex(sel, raw_label, in_has)?;
     }
     Ok(())
 }
@@ -541,17 +595,8 @@ fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                // 先检查属性本身准入状态，确保不支持/延后属性即便带残缺语法也给出准确诊断。
-                let prop_id = PropertyId::try_from_css_name(property).map_err(|_| {
-                    CapabilityError::new(
-                        property.clone(),
-                        CapabilityStatus::Unsupported {
-                            reason: "property interner capacity reached",
-                            suggestion: "reduce the number of distinct dynamic property names",
-                        },
-                    )
-                })?;
-                let status = matrix.property_status(prop_id);
+                // 先按名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表。
+                let status = matrix.property_name_status(property);
                 if !status.is_supported() {
                     return Err(CapabilityError::new(property.clone(), status));
                 }
@@ -595,7 +640,11 @@ fn check_ast_nodes_capability(
                 matrix.check_selector_list(&list)?;
                 check_ast_nodes_capability(nodes, matrix)?;
             }
-            AstNode::AtRule { name, nodes, .. } => {
+            AstNode::AtRule {
+                name,
+                params,
+                nodes,
+            } => {
                 let lower = name.to_ascii_lowercase();
                 if lower == "@keyframes" {
                     return Err(CapabilityError::new(
@@ -619,10 +668,16 @@ fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                if !matches!(
-                    lower.as_str(),
-                    "@media" | "@container" | "@supports" | "@property"
-                ) {
+                if matches!(lower.as_str(), "@media" | "@container" | "@supports") {
+                    let synthetic = format!("{name} {params} {{ .probe {{ color: red; }} }}");
+                    check_synthesized_at_rule(
+                        &synthetic,
+                        &format!("{name} {params}"),
+                        "unsupported at-rule condition emitted by utility",
+                        "use supported `@media`, `@container`, or `@supports` queries",
+                        matrix,
+                    )?;
+                } else if lower != "@property" {
                     return Err(CapabilityError::new(
                         name.clone(),
                         CapabilityStatus::Unsupported {
@@ -646,6 +701,20 @@ fn check_ast_nodes_capability(
         }
     }
     Ok(())
+}
+
+fn ast_declares_property(nodes: &[AstNode], target: &str) -> bool {
+    nodes.iter().any(|n| match n {
+        AstNode::Declaration {
+            property,
+            value: Some(_),
+            ..
+        } => property == target,
+        AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } | AstNode::AtRoot { nodes } => {
+            ast_declares_property(nodes, target)
+        }
+        AstNode::Declaration { value: None, .. } => false,
+    })
 }
 
 fn variant_compound_depth(v: &Variant) -> usize {
@@ -673,8 +742,16 @@ impl VariantCache {
         self.entries.len()
     }
 
-    fn clear_negative_entries(&mut self) {
-        self.entries.retain(|(_, v)| v.is_some());
+    fn invalidate_for_static_variant(&mut self, name: &str) {
+        let suffix = format!("-{name}");
+        let mid = format!("-{name}/");
+        self.entries.retain(|(raw, v)| {
+            v.is_some()
+                && raw != name
+                && !raw.ends_with(&suffix)
+                && !raw.contains(&mid)
+                && !raw.starts_with(&format!("{name}/"))
+        });
         self.index.clear();
         for (i, (k, _)) in self.entries.iter().enumerate() {
             self.index.insert(k.clone(), i);
@@ -830,8 +907,9 @@ impl DesignSystem {
 
     /// 注册额外静态变体到指定 `order`（供参考向量测试注册 `zz-alpha`/`zz-beta`）。
     pub fn register_static_variant(&mut self, name: impl Into<String>, order: u16) {
-        self.variants.register_static(name, order);
-        self.variant_cache.clear_negative_entries();
+        let name = name.into();
+        self.variants.register_static(name.clone(), order);
+        self.variant_cache.invalidate_for_static_variant(&name);
         self.cached_variant_order = None;
     }
 
@@ -950,9 +1028,12 @@ impl DesignSystem {
         }
     }
 
-    /// 编译单条候选类名为 [`CompiledCandidate`]。
+    /// 解析并展开单条候选类名为 [`CompiledCandidate`]。
     ///
     /// 非法变体、未知工具或缺失主题断点（如 `min-foo:p-1`）返回 `None`。
+    /// 若变体链含 `before:` 或 `after:` 且工具自身未声明 `content`，按 Tailwind 4.3.5
+    /// 语义前置 `content: var(--tw-content)`，以保证 `property_sort` 与 `get_class_order`
+    /// 与上游一致。
     pub fn compile_candidate(&mut self, raw: &str) -> Option<CompiledCandidate> {
         let candidate = self.parse_candidate(raw)?;
         if !candidate
@@ -962,7 +1043,7 @@ impl DesignSystem {
         {
             return None;
         }
-        let nodes = compile_utility(
+        let mut nodes = compile_utility(
             &self.theme,
             &self.custom_utilities,
             &candidate.utility,
@@ -970,6 +1051,18 @@ impl DesignSystem {
         )?;
         if nodes.is_empty() {
             return None;
+        }
+        if candidate
+            .variants
+            .iter()
+            .any(|v| matches!(v, Variant::Static { root } if root == "before" || root == "after"))
+            && !ast_declares_property(&nodes, "content")
+        {
+            let insert_at = nodes
+                .iter()
+                .position(|n| !matches!(n, AstNode::AtRoot { .. }))
+                .unwrap_or(nodes.len());
+            nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
         }
         let property_sort = compute_property_sort(&nodes);
         Some(CompiledCandidate {
