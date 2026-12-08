@@ -7,6 +7,7 @@ use zenui_css::parser::{ParsedRule, parse_inline_style, parse_stylesheet};
 use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{CapabilityMatrix, CapabilityStatus, Decl};
 
+use crate::candidate::decode_arbitrary_value;
 use crate::digest::sha256_hex;
 
 use crate::order::{
@@ -372,6 +373,7 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
     let mut specificity_mismatches = Vec::new();
     let mut parse_failures = Vec::new();
     let mut property_mismatches = Vec::new();
+    let mut compiled_decl_failures = Vec::new();
 
     for entry in entries {
         let id = entry["id"].as_str().unwrap();
@@ -557,6 +559,11 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                             "{id}: `{cls}` properties mismatch: expected {expected_props:?}, got {actual_props:?}"
                         ));
                     }
+                    check_ast_decls_parseable(
+                        &compiled.nodes,
+                        &format!("{id} `{cls}`"),
+                        &mut compiled_decl_failures,
+                    );
                 }
             }
         }
@@ -606,6 +613,17 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
             .collect::<Vec<_>>()
             .join("\n")
     );
+    assert!(
+        compiled_decl_failures.is_empty(),
+        "{} compiled declarations failed to parse via zenui-css:\n{}",
+        compiled_decl_failures.len(),
+        compiled_decl_failures
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 
     // 验证 TW_PROPERTIES 表按名字严格有序且每条都能转成 PropertyRule。
     for pair in TW_PROPERTIES.windows(2) {
@@ -643,6 +661,35 @@ fn collect_ast_std_properties(nodes: &[AstNode], out: &mut BTreeSet<String>) {
     }
 }
 
+fn check_ast_decls_parseable(nodes: &[AstNode], ctx: &str, failures: &mut Vec<String>) {
+    for node in nodes {
+        match node {
+            AstNode::Declaration {
+                property,
+                value: Some(val),
+                ..
+            } => {
+                if property == "--tw-sort" {
+                    continue;
+                }
+                let text = format!("{property}: {val}");
+                match parse_inline_style(&text) {
+                    Ok(parsed) if parsed.len() == 1 => {}
+                    Ok(parsed) => failures.push(format!(
+                        "{ctx}: `{text}` parsed into {} declarations",
+                        parsed.len()
+                    )),
+                    Err(err) => failures.push(format!("{ctx}: `{text}` parse error: {err}")),
+                }
+            }
+            AstNode::Rule { nodes, .. }
+            | AstNode::AtRule { nodes, .. }
+            | AstNode::AtRoot { nodes } => check_ast_decls_parseable(nodes, ctx, failures),
+            AstNode::Declaration { value: None, .. } => {}
+        }
+    }
+}
+
 #[test]
 fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     let mut ds = DesignSystem::new();
@@ -665,9 +712,18 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "opacity-50",
         "@container",
         "@container/card",
+        "@container-size",
         "transition-transform",
         "transition-shadow",
         "has-[:checked]:text-blue-500",
+        "h-[calc(100%-1rem)]",
+        "w-[min(100%-1rem,40rem)]",
+        "nth-[2n+1]:p-4",
+        "min-[40rem]:p-4",
+        "@[30rem]/card:p-4",
+        "supports-[display:flex]:p-4",
+        "data-[state=open]:p-4",
+        "aria-[sort=ascending]:p-4",
         "[--sheen:oklch(1_0_0/0.35)]",
         "[box-shadow:0_2px_4px_#000]",
     ] {
@@ -680,11 +736,22 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
     let deferred = [
         ("m-4", "S02"),
+        ("font-sans", "S02"),
+        ("[color-scheme:dark]", "S02"),
         ("shadow-sm", "S03"),
         ("before:content-['x']", "S03"),
         ("placeholder-red-500", "S03"),
         ("[&::before]:p-4", "S03"),
+        ("skew-x-6", "S03"),
+        ("skew-y-12", "S03"),
+        ("overline", "S03"),
+        ("[background:url(https://example.com/a_b.png)]", "S03"),
+        ("[forced-color-adjust:none]", "S03"),
         ("blur-sm", "S05"),
+        ("starting:opacity-0", "S06"),
+        ("[@starting-style]:opacity-0", "S06"),
+        ("transition-[width]", "S06"),
+        ("delay-100", "S06"),
         ("text-balance", "S08"),
         ("backdrop-blur-sm", "S09"),
         ("[backdrop-filter:blur(8px]", "S09"),
@@ -711,7 +778,22 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "inline-flex",
         "[&::marker]:p-4",
         "[&:visited]:p-4",
+        "[&:popover-open]:p-4",
         "has-[:has(.a)]:p-4",
+        "[&:has(.a_.b)]:p-4",
+        "[&:has(view_>_text)]:p-4",
+        "not-[.a_.b]:p-4",
+        "nth-[bogus]:p-4",
+        "nth-[2n_1]:p-4",
+        "nth-[2n+1):hover]:p-4",
+        "min-[red]:p-4",
+        "@[red]:p-4",
+        "supports-[display:]:p-4",
+        "data-[a|=b]:p-4",
+        "data-[x][y]:p-4",
+        "inverted-colors:p-4",
+        "noscript:p-4",
+        "[@media(width>=red)]:p-4",
         "[color:;]",
         "[color:rgb(1,2]",
         "[color:red;filter:blur(4px)]",
@@ -813,9 +895,22 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
         "stroke-",
         "mix-blend-bogus",
         "bg-blend-bogus",
+        "bg-blend-plus-darker",
+        "bg-blend-plus-lighter",
+        "bg-[linear-gradient(red,blue)]/50",
+        "bg-[url(foo.png)]/50",
+        "border-[2px]/50",
+        "outline-[2px]/50",
+        "ring-[2px]/50",
+        "stroke-[2px]/50",
+        "decoration-[3px]/50",
+        "w-1/00",
+        "p-(--)",
+        "p-(--a)(--b)",
         "w-none",
         "size-screen",
         "[_]:p-4",
+        "data-[x]::before:p-4",
     ] {
         assert!(
             ds.compile_candidate(invalid).is_none(),
@@ -823,11 +918,34 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
         );
     }
 
-    // 6. 变体栈深度与复合嵌套深度上限防止病态输入。
+    // 6. 变体栈深度与复合嵌套深度上限防止病态输入（且缓存命中与失败均不绕过/污染深度限制）。
     let too_many_variants = format!("{}p-4", "hover:".repeat(65));
     assert!(ds.compile_candidate(&too_many_variants).is_none());
-    let too_deep_compound = format!("{}hover:p-4", "in-".repeat(20));
-    assert!(ds.compile_candidate(&too_deep_compound).is_none());
+    let max_compound = format!("{}hover:p-4", "in-".repeat(16));
+    let over_compound = format!("{}hover:p-4", "in-".repeat(17));
+    assert!(ds.compile_candidate(&max_compound).is_some());
+    assert!(
+        ds.compile_candidate(&over_compound).is_none(),
+        "cached inner compound variant must not defeat MAX_COMPOUND_DEPTH"
+    );
+    let mut fresh_ds = DesignSystem::new();
+    assert!(fresh_ds.compile_candidate(&over_compound).is_none());
+    assert!(
+        fresh_ds.compile_candidate(&max_compound).is_some(),
+        "failed deep compound parse must not poison inner variant cache"
+    );
+    assert!(fresh_ds.compile_candidate("hover:p-4").is_some());
+
+    // 6b. 负向缓存项在 register_static_variant 后应清除，允许后续成功解析。
+    assert!(fresh_ds.parse_variant("late-variant").is_none());
+    fresh_ds.register_static_variant("late-variant", 10);
+    assert!(fresh_ds.parse_variant("late-variant").is_some());
+    assert!(fresh_ds.compile_candidate("in-late-variant:p-4").is_some());
+
+    // 6c. 多字节 UTF-8 紧邻 `(` 时解码不得 panic。
+    assert_eq!(decode_arbitrary_value("中文(1)"), "中文(1)");
+    assert!(ds.compile_candidate("content-[中文(1)]").is_some());
+    assert!(ds.compile_candidate("[--label:中文(x)]").is_some());
 
     // 7. 尺寸轴向、数据类型提示、下划线解码、透明度与阴影/渐变精确展开。
     let decl_val = |ds: &mut DesignSystem, cls: &str, prop: &str| -> String {
@@ -874,6 +992,44 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
     assert_eq!(decl_val(&mut ds, "border-[3px]", "border-width"), "3px");
     assert_eq!(decl_val(&mut ds, "outline-[3px]", "outline-width"), "3px");
     assert_eq!(decl_val(&mut ds, "stroke-[3px]", "stroke-width"), "3px");
+    assert_eq!(
+        decl_val(&mut ds, "decoration-[3px]", "text-decoration-thickness"),
+        "3px"
+    );
+    assert_eq!(decl_val(&mut ds, "text-[color:0]", "color"), "0");
+    assert_eq!(decl_val(&mut ds, "text-[NaNpx]", "color"), "NaNpx");
+    assert_eq!(
+        decl_val(&mut ds, "text-shadow-[0_2px_4px_#000]", "text-shadow"),
+        "0 2px 4px var(--tw-text-shadow-color, #000)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "@container-size", "container-type"),
+        "size"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "h-[calc(100%-1rem)]", "height"),
+        "calc(100% - 1rem)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "w-[calc(100%+1rem)]", "width"),
+        "calc(100% + 1rem)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "w-[calc(-1rem+2px)]", "width"),
+        "calc(-1rem + 2px)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "w-[calc(1e-3+2px)]", "width"),
+        "calc(1e-3 + 2px)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "w-[calc(100%-var(--x))]", "width"),
+        "calc(100% - var(--x))"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "w-[min(100%-1rem,40rem)]", "width"),
+        "min(100% - 1rem, 40rem)"
+    );
     assert!(
         decl_val(&mut ds, "ring-[3px]", "--tw-ring-shadow").contains("calc(3px + "),
         "ring-[3px] should emit ring width"
@@ -1048,6 +1204,24 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
 
     assert_eq!(manifest["schema"].as_u64(), Some(1));
     assert_eq!(corpus["schema"].as_u64(), Some(1));
+    assert!(
+        manifest["browser"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "raw-css-manifest.json must pin a non-empty browser version"
+    );
+    assert!(
+        manifest["node"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "raw-css-manifest.json must pin a non-empty node version"
+    );
+    assert!(
+        manifest["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "raw-css-manifest.json must record the regeneration command"
+    );
     assert_eq!(
         manifest["files"]["raw-css.json"]["sha256"].as_str(),
         Some(sha256_hex(raw_json.as_bytes()).as_str()),

@@ -18,13 +18,13 @@ use zenui_style::cascade::{
 };
 
 use crate::candidate::{
-    Candidate, MAX_VARIANT_STACK, parse_candidate_utility, parse_variant_uncached,
-    parse_variant_with_resolver, split_top_level,
+    Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, parse_candidate_utility,
+    parse_variant_uncached, parse_variant_with_resolver, split_top_level,
 };
 use crate::compile_util::{ThemeLookup, compile_utility};
 use crate::order::{
-    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantRegistry, compare_rule_sort,
-    compute_property_sort,
+    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantModifier, VariantRegistry,
+    VariantValue, VariantValueKind, compare_rule_sort, compute_property_sort,
 };
 
 /// 单条编译后的 Tailwind 候选规则。
@@ -89,30 +89,280 @@ fn check_variant_capability(
                     suggestion: "use `data-*` attributes or supported state variants",
                 },
             )),
+            "starting" => Err(CapabilityError::new(
+                "starting:",
+                CapabilityStatus::Deferred {
+                    step: "S06",
+                    reason: "`@starting-style` entry transitions land in step S06",
+                    suggestion: None,
+                },
+            )),
+            "inverted-colors" | "noscript" | "scripting" => Err(CapabilityError::new(
+                format!("{root}:"),
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported `@media` feature in ZenUI",
+                    suggestion: "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
+                },
+            )),
             _ => Ok(()),
         },
         Variant::Compound { root, variant, .. } => {
             if root == "has"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
-                let wrapped = format!(":has({selector})");
-                let list = parse_selector_list(&wrapped, SelectorProfile::Restricted).map_err(
-                    |_| {
-                        CapabilityError::new(
-                            format!("has-[{selector}]"),
-                            CapabilityStatus::Unsupported {
-                                reason: "arbitrary `:has()` variant uses an unsupported selector or combinator in ZenUI",
-                                suggestion: "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
-                            },
-                        )
-                    },
-                )?;
-                return matrix.check_selector_list(&list);
+                return check_single_pseudo_selector(
+                    &format!(":has({selector})"),
+                    &format!("has-[{selector}]"),
+                    "arbitrary `:has()` variant uses an unsupported selector or combinator in ZenUI",
+                    "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
+                    matrix,
+                );
+            }
+            if root == "not"
+                && let Variant::Arbitrary { selector, .. } = variant.as_ref()
+            {
+                return check_single_pseudo_selector(
+                    &format!(":not({selector})"),
+                    &format!("not-[{selector}]"),
+                    "arbitrary `:not()` variant uses an unsupported selector or combinator in ZenUI",
+                    "use compound selectors without combinators inside `not-[…]`",
+                    matrix,
+                );
             }
             check_variant_capability(variant, matrix)
         }
         Variant::Arbitrary { selector, .. } => check_arbitrary_variant(selector, matrix),
-        Variant::Functional { .. } => Ok(()),
+        Variant::Functional {
+            root,
+            value,
+            modifier,
+        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix),
+    }
+}
+
+fn check_single_pseudo_selector(
+    wrapped: &str,
+    label: &str,
+    reason: &'static str,
+    suggestion: &'static str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let list = parse_selector_list(wrapped, SelectorProfile::Restricted).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    let single_pseudo = list.selectors.len() == 1
+        && list.selectors[0].tail.is_empty()
+        && list.selectors[0].head.element.is_none()
+        && list.selectors[0].head.pseudo_element.is_none()
+        && list.selectors[0].head.simples.len() == 1
+        && matches!(
+            list.selectors[0].head.simples[0],
+            SimpleSelector::PseudoClass(_)
+        );
+    if !single_pseudo {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    }
+    matrix.check_selector_list(&list)
+}
+
+fn check_synthesized_at_rule(
+    synthetic: &str,
+    label: &str,
+    reason: &'static str,
+    suggestion: &'static str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let sheet = parse_stylesheet(synthetic, SelectorProfile::Restricted).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    if sheet.rules.len() != 1 {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    }
+    matrix.check_sheet(&sheet)
+}
+
+fn check_functional_variant(
+    root: &str,
+    value: Option<&VariantValue>,
+    modifier: Option<&VariantModifier>,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    let Some(val) = value else {
+        return Err(CapabilityError::new(
+            format!("{root}:"),
+            CapabilityStatus::Unsupported {
+                reason: "functional variant requires a value",
+                suggestion: "provide a valid named or arbitrary value",
+            },
+        ));
+    };
+    let label = match val.kind {
+        VariantValueKind::Named => format!("{root}-{}", val.value),
+        VariantValueKind::Arbitrary => format!("{root}-[{}] ", val.value).trim_end().to_owned(),
+    };
+    match root {
+        "nth" | "nth-last" | "nth-of-type" | "nth-last-of-type" => {
+            let pseudo = match root {
+                "nth" => "nth-child",
+                "nth-last" => "nth-last-child",
+                "nth-of-type" => "nth-of-type",
+                "nth-last-of-type" => "nth-last-of-type",
+                _ => unreachable!(),
+            };
+            check_single_pseudo_selector(
+                &format!(":{pseudo}({})", val.value),
+                &label,
+                "invalid `An+B` syntax in `nth-*` variant",
+                "use `odd`, `even`, an integer, or `An+B` syntax such as `nth-[2n+1]`",
+                matrix,
+            )
+        }
+        "min" | "max" => {
+            if val.value.trim().is_empty() {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "empty breakpoint value",
+                        suggestion: "provide a named breakpoint or CSS length such as `min-[40rem]`",
+                    },
+                ));
+            }
+            if val.kind == VariantValueKind::Arbitrary {
+                let op = if root == "min" { ">=" } else { "<" };
+                let synthetic = format!(
+                    "@media (width {op} {}) {{ .probe {{ color: red; }} }}",
+                    val.value
+                );
+                check_synthesized_at_rule(
+                    &synthetic,
+                    &label,
+                    "invalid breakpoint length in `min-*`/`max-*` variant",
+                    "provide a CSS length such as `min-[40rem]` or `max-[640px]`",
+                    matrix,
+                )?;
+            }
+            Ok(())
+        }
+        "@" | "@min" | "@max" => {
+            if val.value.trim().is_empty() {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "empty container query value",
+                        suggestion: "provide a named container size or CSS length such as `@[30rem]`",
+                    },
+                ));
+            }
+            let name_prefix = modifier
+                .map(|m| format!("{} ", m.value))
+                .unwrap_or_default();
+            if val.kind == VariantValueKind::Arbitrary {
+                let op = if root == "@max" { "<" } else { ">=" };
+                let synthetic = format!(
+                    "@container {name_prefix}(width {op} {}) {{ .probe {{ color: red; }} }}",
+                    val.value
+                );
+                check_synthesized_at_rule(
+                    &synthetic,
+                    &label,
+                    "invalid container query length or container name",
+                    "provide a CSS length such as `@[30rem]` and a valid container identifier",
+                    matrix,
+                )?;
+            } else if modifier.is_some() {
+                let synthetic = format!(
+                    "@container {name_prefix}(width >= 1px) {{ .probe {{ color: red; }} }}"
+                );
+                check_synthesized_at_rule(
+                    &synthetic,
+                    &label,
+                    "invalid container query name",
+                    "use a valid CSS identifier after `/` such as `@md/card`",
+                    matrix,
+                )?;
+            }
+            Ok(())
+        }
+        "supports" => {
+            let trimmed = val.value.trim();
+            if trimmed.is_empty() {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "empty `@supports` condition",
+                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+                    },
+                ));
+            }
+            let cond = if val.kind == VariantValueKind::Named {
+                format!("({trimmed}: var(--tw))")
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if trimmed.starts_with('(')
+                    || lower.starts_with("not ")
+                    || lower.starts_with("not(")
+                    || lower.starts_with("selector(")
+                {
+                    trimmed.to_owned()
+                } else if trimmed.contains(':') {
+                    format!("({trimmed})")
+                } else {
+                    format!("({trimmed}: var(--tw))")
+                }
+            };
+            let synthetic = format!("@supports {cond} {{ .probe {{ color: red; }} }}");
+            check_synthesized_at_rule(
+                &synthetic,
+                &label,
+                "invalid `@supports` condition in `supports-*` variant",
+                "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                matrix,
+            )
+        }
+        "data" | "aria" => {
+            let wrapped = format!("[{root}-{}]", val.value);
+            let list = parse_selector_list(&wrapped, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(
+                    label.clone(),
+                    CapabilityStatus::Unsupported {
+                        reason: "unsupported attribute selector in `data-*`/`aria-*` variant",
+                        suggestion: "use presence `[data-open]` or `=`, `~=`, `^=`, `$=`, `*=` matchers",
+                    },
+                )
+            })?;
+            let single_attr = list.selectors.len() == 1
+                && list.selectors[0].tail.is_empty()
+                && list.selectors[0].head.element.is_none()
+                && list.selectors[0].head.pseudo_element.is_none()
+                && list.selectors[0].head.simples.len() == 1
+                && matches!(
+                    list.selectors[0].head.simples[0],
+                    SimpleSelector::Attribute(_)
+                );
+            if !single_attr {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "unsupported attribute selector in `data-*`/`aria-*` variant",
+                        suggestion: "provide a single attribute name or `name=value` condition",
+                    },
+                ));
+            }
+            matrix.check_selector_list(&list)
+        }
+        _ => Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "unsupported functional variant in ZenUI",
+                suggestion: "use supported state, data/aria, nth, supports, breakpoint, or container variants",
+            },
+        )),
     }
 }
 
@@ -131,17 +381,14 @@ fn check_arbitrary_variant(
         ));
     }
     if trimmed.starts_with('@') {
-        let synthetic = format!("{trimmed} {{}}");
-        let sheet = parse_stylesheet(&synthetic, SelectorProfile::Restricted).map_err(|_| {
-            CapabilityError::new(
-                format!("[{selector}]"),
-                CapabilityStatus::Unsupported {
-                    reason: "arbitrary at-rule variant is not supported in ZenUI",
-                    suggestion: "use `@media`, `@container`, `@supports`, or `@starting-style`",
-                },
-            )
-        })?;
-        return matrix.check_sheet(&sheet);
+        let synthetic = format!("{trimmed} {{ .probe {{ color: red; }} }}");
+        return check_synthesized_at_rule(
+            &synthetic,
+            &format!("[{selector}]"),
+            "arbitrary at-rule variant is not supported in ZenUI",
+            "use supported `@media`, `@container`, or `@supports` queries",
+            matrix,
+        );
     }
 
     let list = parse_selector_list(trimmed, SelectorProfile::FullCascade).map_err(|_| {
@@ -232,6 +479,15 @@ fn check_restricted_compound(
                                 },
                             ));
                         }
+                        if !rel.selector.tail.is_empty() {
+                            return Err(CapabilityError::new(
+                                format!("[{raw_label}]"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`:has()` only accepts a single compound selector, `> compound`, or `+ compound` in ZenUI",
+                                    suggestion: "simplify the `:has()` argument to one compound selector",
+                                },
+                            ));
+                        }
                         check_restricted_complex(&rel.selector, raw_label, true)?;
                     }
                 }
@@ -272,6 +528,18 @@ fn check_ast_nodes_capability(
                 };
                 if property == "--tw-sort" {
                     continue;
+                }
+                if property == "--tw-skew-x" || property == "--tw-skew-y" {
+                    return Err(CapabilityError::new(
+                        property.clone(),
+                        CapabilityStatus::Deferred {
+                            step: "S03",
+                            reason: "skew transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                            suggestion: Some(
+                                "use 2D `translate-*`, `scale-*`, or `rotate-*` in S01",
+                            ),
+                        },
+                    ));
                 }
                 // 先检查属性本身准入状态，确保不支持/延后属性即便带残缺语法也给出准确诊断。
                 let prop_id = PropertyId::try_from_css_name(property).map_err(|_| {
@@ -341,9 +609,19 @@ fn check_ast_nodes_capability(
                         },
                     ));
                 }
+                if lower == "@starting-style" {
+                    return Err(CapabilityError::new(
+                        "@starting-style",
+                        CapabilityStatus::Deferred {
+                            step: "S06",
+                            reason: "`@starting-style` entry transitions land in step S06",
+                            suggestion: None,
+                        },
+                    ));
+                }
                 if !matches!(
                     lower.as_str(),
-                    "@media" | "@container" | "@supports" | "@starting-style" | "@property"
+                    "@media" | "@container" | "@supports" | "@property"
                 ) {
                     return Err(CapabilityError::new(
                         name.clone(),
@@ -370,6 +648,13 @@ fn check_ast_nodes_capability(
     Ok(())
 }
 
+fn variant_compound_depth(v: &Variant) -> usize {
+    match v {
+        Variant::Compound { variant, .. } => 1 + variant_compound_depth(variant),
+        _ => 0,
+    }
+}
+
 /// 保持插入顺序的变体解析缓存（既避免 `HashMap` 遍历非确定性，又维护 `Arc` 对象身份）。
 struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
@@ -388,6 +673,14 @@ impl VariantCache {
         self.entries.len()
     }
 
+    fn clear_negative_entries(&mut self) {
+        self.entries.retain(|(_, v)| v.is_some());
+        self.index.clear();
+        for (i, (k, _)) in self.entries.iter().enumerate() {
+            self.index.insert(k.clone(), i);
+        }
+    }
+
     fn parse(&mut self, registry: &VariantRegistry, raw: &str) -> Option<Arc<Variant>> {
         self.parse_depth(registry, raw, 0)
     }
@@ -398,8 +691,15 @@ impl VariantCache {
         raw: &str,
         depth: usize,
     ) -> Option<Arc<Variant>> {
+        if depth > MAX_COMPOUND_DEPTH {
+            return None;
+        }
         if let Some(&idx) = self.index.get(raw) {
-            return self.entries[idx].1.clone();
+            let cached = self.entries[idx].1.as_ref()?;
+            if depth + variant_compound_depth(cached) > MAX_COMPOUND_DEPTH {
+                return None;
+            }
+            return Some(Arc::clone(cached));
         }
         let parsed = parse_variant_with_resolver(
             registry,
@@ -415,9 +715,11 @@ impl VariantCache {
             },
         )
         .map(Arc::new);
-        let idx = self.entries.len();
-        self.entries.push((raw.to_owned(), parsed.clone()));
-        self.index.insert(raw.to_owned(), idx);
+        if parsed.is_some() || depth == 0 {
+            let idx = self.entries.len();
+            self.entries.push((raw.to_owned(), parsed.clone()));
+            self.index.insert(raw.to_owned(), idx);
+        }
         parsed
     }
 
@@ -529,6 +831,7 @@ impl DesignSystem {
     /// 注册额外静态变体到指定 `order`（供参考向量测试注册 `zz-alpha`/`zz-beta`）。
     pub fn register_static_variant(&mut self, name: impl Into<String>, order: u16) {
         self.variants.register_static(name, order);
+        self.variant_cache.clear_negative_entries();
         self.cached_variant_order = None;
     }
 

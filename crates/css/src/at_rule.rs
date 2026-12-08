@@ -479,11 +479,29 @@ fn parse_single_media_query(
     })
 }
 
+/// 条件查询（`@media`/`@container`/`@supports`）允许的最大递归嵌套深度。
+pub const MAX_QUERY_DEPTH: usize = 32;
+
 fn parse_media_paren(
     inner: &[SpannedToken],
     profile: SelectorProfile,
     out: &mut Vec<MediaFeature>,
 ) -> Result<(), ParseError> {
+    parse_media_paren_depth(inner, profile, out, 0)
+}
+
+fn parse_media_paren_depth(
+    inner: &[SpannedToken],
+    profile: SelectorProfile,
+    out: &mut Vec<MediaFeature>,
+    depth: usize,
+) -> Result<(), ParseError> {
+    if depth > MAX_QUERY_DEPTH {
+        return Err(ParseError::new(
+            "`@media` condition nesting exceeds maximum depth",
+            inner.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let trimmed = trim_ws(inner);
     if trimmed.is_empty() {
         return Err(ParseError::new("empty `()` in `@media`", 0));
@@ -491,31 +509,49 @@ fn parse_media_paren(
     // 支持嵌套 `((width >= 40rem) and (width < 64rem))`
     if matches!(trimmed[0].token, CssToken::LeftParen) {
         let mut pos = 0;
+        let mut expect_and = false;
+        let mut trailing_and = false;
         while pos < trimmed.len() {
             skip_ws(trimmed, &mut pos);
             if pos >= trimmed.len() {
                 break;
             }
-            if let Some(SpannedToken {
-                token: CssToken::Ident(kw),
-                ..
-            }) = trimmed.get(pos)
-                && kw.eq_ignore_ascii_case("and")
-            {
-                pos += 1;
-                continue;
+            if expect_and {
+                if let Some(SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                }) = trimmed.get(pos)
+                    && kw.eq_ignore_ascii_case("and")
+                {
+                    pos += 1;
+                    expect_and = false;
+                    trailing_and = true;
+                    continue;
+                }
+                return Err(ParseError::new(
+                    "expected `and` inside nested `@media` group",
+                    trimmed[pos].span.offset,
+                ));
             }
             if matches!(trimmed[pos].token, CssToken::LeftParen) {
                 let open = trimmed[pos].span.offset;
                 pos += 1;
                 let sub = take_paren(trimmed, &mut pos, open)?;
-                parse_media_paren(sub, profile, out)?;
+                parse_media_paren_depth(sub, profile, out, depth + 1)?;
+                expect_and = true;
+                trailing_and = false;
             } else {
                 return Err(ParseError::new(
                     "unexpected token inside nested `@media` group",
                     trimmed[pos].span.offset,
                 ));
             }
+        }
+        if trailing_and {
+            return Err(ParseError::new(
+                "trailing `and` inside nested `@media` group",
+                trimmed.last().map_or(0, |t| t.span.offset),
+            ));
         }
         return Ok(());
     }
@@ -539,6 +575,12 @@ fn parse_media_paren(
                 0,
             ));
         };
+        if right.is_empty() {
+            return Err(ParseError::new(
+                format!("missing value for `@media` feature `{name}`"),
+                span.offset,
+            ));
+        }
         let lower = name.to_ascii_lowercase();
         let val = parse_value_tokens(right)?;
         let feat = match lower.as_str() {
@@ -619,6 +661,20 @@ fn parse_container_paren(
     inner: &[SpannedToken],
     out: &mut Vec<ContainerFeature>,
 ) -> Result<(), ParseError> {
+    parse_container_paren_depth(inner, out, 0)
+}
+
+fn parse_container_paren_depth(
+    inner: &[SpannedToken],
+    out: &mut Vec<ContainerFeature>,
+    depth: usize,
+) -> Result<(), ParseError> {
+    if depth > MAX_QUERY_DEPTH {
+        return Err(ParseError::new(
+            "`@container` condition nesting exceeds maximum depth",
+            inner.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let trimmed = trim_ws(inner);
     if trimmed.is_empty() {
         return Err(ParseError::new("empty `()` in `@container`", 0));
@@ -626,6 +682,7 @@ fn parse_container_paren(
     if matches!(trimmed[0].token, CssToken::LeftParen) {
         let mut pos = 0;
         let mut expect_and = false;
+        let mut trailing_and = false;
         while pos < trimmed.len() {
             skip_ws(trimmed, &mut pos);
             if pos >= trimmed.len() {
@@ -640,6 +697,7 @@ fn parse_container_paren(
                 {
                     pos += 1;
                     expect_and = false;
+                    trailing_and = true;
                     continue;
                 }
                 return Err(ParseError::new(
@@ -651,14 +709,21 @@ fn parse_container_paren(
                 let open = trimmed[pos].span.offset;
                 pos += 1;
                 let sub = take_paren(trimmed, &mut pos, open)?;
-                parse_container_paren(sub, out)?;
+                parse_container_paren_depth(sub, out, depth + 1)?;
                 expect_and = true;
+                trailing_and = false;
             } else {
                 return Err(ParseError::new(
                     "unexpected token inside nested `@container` group",
                     trimmed[pos].span.offset,
                 ));
             }
+        }
+        if trailing_and {
+            return Err(ParseError::new(
+                "trailing `and` inside nested `@container` group",
+                trimmed.last().map_or(0, |t| t.span.offset),
+            ));
         }
         return Ok(());
     }
@@ -680,6 +745,12 @@ fn parse_container_paren(
                 0,
             ));
         };
+        if right.is_empty() {
+            return Err(ParseError::new(
+                format!("missing value for `@container` feature `{name}`"),
+                span.offset,
+            ));
+        }
         let val = parse_value_tokens(right)?;
         let feat = match name.to_ascii_lowercase().as_str() {
             "min-width" | "min-inline-size" => ContainerFeature::InlineSize {
@@ -790,6 +861,12 @@ fn parse_range_feature(
                 },
             ] = lhs
             {
+                if rhs.is_empty() {
+                    return Err(ParseError::new(
+                        format!("missing comparison value for `{axis}`"),
+                        span.offset,
+                    ));
+                }
                 let val = parse_value_tokens(rhs)?;
                 emit(&axis.to_ascii_lowercase(), *op, val, span.offset)
             } else if let [
@@ -799,6 +876,12 @@ fn parse_range_feature(
                 },
             ] = rhs
             {
+                if lhs.is_empty() {
+                    return Err(ParseError::new(
+                        format!("missing comparison value for `{axis}`"),
+                        span.offset,
+                    ));
+                }
                 let val = parse_value_tokens(lhs)?;
                 emit(&axis.to_ascii_lowercase(), flip(*op), val, span.offset)
             } else {
@@ -835,6 +918,12 @@ fn parse_range_feature(
                     tokens.first().map_or(0, |t| t.span.offset),
                 ));
             };
+            if left.is_empty() || right.is_empty() {
+                return Err(ParseError::new(
+                    format!("missing bound in double-ended range query for `{axis}`"),
+                    span.offset,
+                ));
+            }
             let lower_axis = axis.to_ascii_lowercase();
             let v1 = parse_value_tokens(left)?;
             let v2 = parse_value_tokens(right)?;
@@ -853,7 +942,22 @@ fn parse_supports_or(
     pos: &mut usize,
     profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
-    let mut lhs = parse_supports_and(tokens, pos, profile)?;
+    parse_supports_or_depth(tokens, pos, profile, 0)
+}
+
+fn parse_supports_or_depth(
+    tokens: &[SpannedToken],
+    pos: &mut usize,
+    profile: SelectorProfile,
+    depth: usize,
+) -> Result<SupportsCondition, ParseError> {
+    if depth > MAX_QUERY_DEPTH {
+        return Err(ParseError::new(
+            "`@supports` condition nesting exceeds maximum depth",
+            tokens.get(*pos).map_or(0, |t| t.span.offset),
+        ));
+    }
+    let mut lhs = parse_supports_and_depth(tokens, pos, profile, depth)?;
     loop {
         skip_ws(tokens, pos);
         if let Some(SpannedToken {
@@ -863,7 +967,7 @@ fn parse_supports_or(
             && kw.eq_ignore_ascii_case("or")
         {
             *pos += 1;
-            let rhs = parse_supports_and(tokens, pos, profile)?;
+            let rhs = parse_supports_and_depth(tokens, pos, profile, depth)?;
             lhs = SupportsCondition::Or(Box::new(lhs), Box::new(rhs));
         } else {
             break;
@@ -872,12 +976,13 @@ fn parse_supports_or(
     Ok(lhs)
 }
 
-fn parse_supports_and(
+fn parse_supports_and_depth(
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
+    depth: usize,
 ) -> Result<SupportsCondition, ParseError> {
-    let mut lhs = parse_supports_atom(tokens, pos, profile)?;
+    let mut lhs = parse_supports_atom_depth(tokens, pos, profile, depth)?;
     loop {
         skip_ws(tokens, pos);
         if let Some(SpannedToken {
@@ -887,7 +992,7 @@ fn parse_supports_and(
             && kw.eq_ignore_ascii_case("and")
         {
             *pos += 1;
-            let rhs = parse_supports_atom(tokens, pos, profile)?;
+            let rhs = parse_supports_atom_depth(tokens, pos, profile, depth)?;
             lhs = SupportsCondition::And(Box::new(lhs), Box::new(rhs));
         } else {
             break;
@@ -896,11 +1001,18 @@ fn parse_supports_and(
     Ok(lhs)
 }
 
-fn parse_supports_atom(
+fn parse_supports_atom_depth(
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
+    depth: usize,
 ) -> Result<SupportsCondition, ParseError> {
+    if depth > MAX_QUERY_DEPTH {
+        return Err(ParseError::new(
+            "`@supports` condition nesting exceeds maximum depth",
+            tokens.get(*pos).map_or(0, |t| t.span.offset),
+        ));
+    }
     skip_ws(tokens, pos);
     let Some(tok) = tokens.get(*pos) else {
         return Err(ParseError::new("expected `@supports` condition", 0));
@@ -909,7 +1021,7 @@ fn parse_supports_atom(
     match &tok.token {
         CssToken::Ident(kw) if kw.eq_ignore_ascii_case("not") => {
             *pos += 1;
-            let inner = parse_supports_atom(tokens, pos, profile)?;
+            let inner = parse_supports_atom_depth(tokens, pos, profile, depth + 1)?;
             Ok(SupportsCondition::Not(Box::new(inner)))
         }
         CssToken::Function(name) if name.eq_ignore_ascii_case("selector") => {
@@ -937,7 +1049,7 @@ fn parse_supports_atom(
                     );
             if is_nested_cond {
                 let mut sub_pos = 0;
-                let cond = parse_supports_or(trimmed, &mut sub_pos, profile)?;
+                let cond = parse_supports_or_depth(trimmed, &mut sub_pos, profile, depth + 1)?;
                 skip_ws(trimmed, &mut sub_pos);
                 if let Some(extra) = trimmed.get(sub_pos) {
                     return Err(ParseError::new(
@@ -968,6 +1080,12 @@ fn parse_supports_atom(
                         offset,
                     ));
                 };
+                if right.is_empty() && !prop.starts_with("--") {
+                    return Err(ParseError::new(
+                        format!("missing value for `{prop}` in `@supports`"),
+                        offset,
+                    ));
+                }
                 return Ok(SupportsCondition::Declaration {
                     property: prop.clone(),
                     value: render_tokens(right),

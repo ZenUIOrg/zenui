@@ -8,13 +8,15 @@ use crate::at_rule::{
     ContainerQuery, KeyframeStop, KeyframesRule, MediaQueryList, PropertyRule, SupportsCondition,
     parse_container_query, parse_media_query_list, parse_supports_condition,
 };
-use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize, tokens_to_css};
+use crate::lexer::{CssToken, MacroToken, ParseError, SpannedToken, tokenize, tokens_to_css};
 use crate::selector::{
     Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
     SelectorProfile, SimpleSelector, parse_selector_list,
 };
-use crate::syntax::Token as SyntaxToken;
 use crate::value::{CssValue, parse_value_tokens};
+
+/// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
+pub const MAX_BLOCK_DEPTH: usize = 32;
 
 /// 附着在样式规则上的外层条件（`@media`、`@container`、`@supports`、`@starting-style`）。
 #[derive(Clone, Debug, PartialEq)]
@@ -96,23 +98,24 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
     let tokens = tokenize(input)?;
     let mut sheet = ParsedSheet::default();
     let mut pos = 0;
-    parse_rule_list(input, &tokens, &mut pos, profile, &[], None, &mut sheet)?;
+    parse_rule_list(input, &tokens, &mut pos, profile, &[], None, 0, &mut sheet)?;
     Ok(sheet)
 }
 
-/// 直接解析 `css!` 宏收集到的 [`crate::syntax::Token`] 序列。
+/// 直接解析 `css!` 宏收集到的保留空白边界的 [`MacroToken`] 序列。
 ///
 /// # Errors
 ///
-/// 同 [`parse_stylesheet`]。
+/// 词法重建失败或解析失败时返回 [`ParseError`]（同 [`parse_stylesheet`]）。
 pub fn parse_css_tokens(
-    tokens: &[SyntaxToken],
+    tokens: &[MacroToken],
     profile: SelectorProfile,
 ) -> Result<ParsedSheet, ParseError> {
-    let text = tokens_to_css(tokens);
+    let text = tokens_to_css(tokens)?;
     parse_stylesheet(&text, profile)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_rule_list(
     src: &str,
     tokens: &[SpannedToken],
@@ -120,8 +123,15 @@ fn parse_rule_list(
     profile: SelectorProfile,
     conditions: &[RuleCondition],
     layer: Option<&str>,
+    depth: usize,
     sheet: &mut ParsedSheet,
 ) -> Result<(), ParseError> {
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(ParseError::new(
+            "stylesheet block nesting exceeds maximum depth",
+            tokens.get(*pos).map_or(0, |t| t.span.offset),
+        ));
+    }
     while *pos < tokens.len() {
         skip_ws_and_semis(tokens, pos);
         if *pos >= tokens.len() {
@@ -145,7 +155,16 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
+                    parse_rule_list(
+                        src,
+                        block,
+                        &mut sub_pos,
+                        profile,
+                        &next,
+                        layer,
+                        depth + 1,
+                        sheet,
+                    )?;
                 }
                 "container" => {
                     let Some(block) = block else {
@@ -158,7 +177,16 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Container(cq));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
+                    parse_rule_list(
+                        src,
+                        block,
+                        &mut sub_pos,
+                        profile,
+                        &next,
+                        layer,
+                        depth + 1,
+                        sheet,
+                    )?;
                 }
                 "supports" => {
                     let Some(block) = block else {
@@ -171,7 +199,16 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
+                    parse_rule_list(
+                        src,
+                        block,
+                        &mut sub_pos,
+                        profile,
+                        &next,
+                        layer,
+                        depth + 1,
+                        sheet,
+                    )?;
                 }
                 "starting-style" => {
                     let Some(block) = block else {
@@ -189,7 +226,16 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::StartingStyle);
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
+                    parse_rule_list(
+                        src,
+                        block,
+                        &mut sub_pos,
+                        profile,
+                        &next,
+                        layer,
+                        depth + 1,
+                        sheet,
+                    )?;
                 }
                 "keyframes" => {
                     let Some(block) = block else {
@@ -256,6 +302,7 @@ fn parse_rule_list(
                             profile,
                             conditions,
                             next_layer,
+                            depth + 1,
                             sheet,
                         )?;
                     } else {
@@ -292,7 +339,15 @@ fn parse_rule_list(
         let selector = parse_selector_list(selector_text.trim(), profile)?;
         selector.collect_class_hooks(&mut sheet.hooks);
         if profile == SelectorProfile::FullCascade {
-            parse_style_block_with_nesting(src, block, selector, conditions, layer, sheet)?;
+            parse_style_block_with_nesting(
+                src,
+                block,
+                selector,
+                conditions,
+                layer,
+                depth + 1,
+                sheet,
+            )?;
         } else {
             let declarations = parse_declaration_list(src, block, true)?;
             sheet.rules.push(ParsedRule::Style {
@@ -313,8 +368,15 @@ fn parse_style_block_with_nesting(
     selector: SelectorList,
     conditions: &[RuleCondition],
     layer: Option<&str>,
+    depth: usize,
     sheet: &mut ParsedSheet,
 ) -> Result<(), ParseError> {
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(ParseError::new(
+            "nested style rule exceeds maximum depth",
+            block.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let mut own_decl_tokens = Vec::new();
     let mut nested_rules: Vec<ParsedRule> = Vec::new();
     let mut pos = 0;
@@ -357,6 +419,7 @@ fn parse_style_block_with_nesting(
                         selector.clone(),
                         &next,
                         layer,
+                        depth + 1,
                         &mut sub_sheet,
                     )?;
                     merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
@@ -401,6 +464,7 @@ fn parse_style_block_with_nesting(
                     composed_sel,
                     conditions,
                     layer,
+                    depth + 1,
                     &mut sub_sheet,
                 )?;
                 merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
@@ -963,156 +1027,243 @@ mod tests {
     }
 
     #[test]
-    fn parse_css_tokens_handles_proc_macro_spacing_rules() {
-        use crate::syntax::{Delimiter, Spacing, Token};
+    fn parse_css_tokens_preserves_exact_whitespace_and_rust_string_escapes() {
+        use crate::lexer::MacroToken as Mt;
+        use crate::syntax::Delimiter;
 
-        // 模拟 proc_macro2 规则：仅连续 Punct 之间标 Joint，其余均为 Alone。
-        let p = |ch: char| Token::Punct {
-            ch,
-            spacing: Spacing::Alone,
-        };
-        let pj = |ch: char| Token::Punct {
-            ch,
-            spacing: Spacing::Joint,
-        };
-        let id = |s: &str| Token::Ident(s.to_owned());
-        let lit = |s: &str| Token::Literal(s.to_owned());
+        let id = |s: &str, sp: bool| Mt::ident(s, sp);
+        let p = |ch: char, sp: bool| Mt::punct(ch, sp);
+        let lit = |s: &str, sp: bool| Mt::literal(s, sp);
 
+        // 1. 复合选择器 vs 后代选择器、连续负值与普通/原始 Rust 字符串转义全部保真还原。
         let tokens = vec![
-            // .my-card:hover { background-color: var(--accent); width: calc(100% - 8px); opacity: 50% !important; }
-            p('.'),
-            id("my"),
-            p('-'),
-            id("card"),
-            p(':'),
-            id("hover"),
-            Token::Group {
-                delimiter: Delimiter::Brace,
-                tokens: vec![
-                    id("background"),
-                    p('-'),
-                    id("color"),
-                    p(':'),
-                    id("var"),
-                    Token::Group {
-                        delimiter: Delimiter::Parenthesis,
-                        tokens: vec![pj('-'), p('-'), id("accent")],
-                    },
-                    p(';'),
-                    id("width"),
-                    p(':'),
-                    id("calc"),
-                    Token::Group {
-                        delimiter: Delimiter::Parenthesis,
-                        tokens: vec![lit("100"), p('%'), p('-'), lit("8px")],
-                    },
-                    p(';'),
-                    id("opacity"),
-                    p(':'),
-                    lit("50"),
-                    p('%'),
-                    p('!'),
-                    id("important"),
-                    p(';'),
+            // .a.b { translate: -10px -20px; box-shadow: inset -2px -4px 6px <hex black>; }
+            p('.', false),
+            id("a", false),
+            p('.', false),
+            id("b", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("translate", true),
+                    p(':', false),
+                    p('-', true),
+                    lit("10px", false),
+                    p('-', true),
+                    lit("20px", false),
+                    p(';', false),
+                    id("box", true),
+                    p('-', false),
+                    id("shadow", false),
+                    p(':', false),
+                    id("inset", true),
+                    p('-', true),
+                    lit("2px", false),
+                    p('-', true),
+                    lit("4px", false),
+                    lit("6px", true),
+                    p('#', true),
+                    lit("000", false),
+                    p(';', false),
                 ],
-            },
-            // @supports (color: oklch(0.6 0.1 200)) and (not (display: grid)) { .card[data-state="open"] { color: #ff0000; } }
-            p('@'),
-            id("supports"),
-            Token::Group {
-                delimiter: Delimiter::Parenthesis,
-                tokens: vec![
-                    id("color"),
-                    p(':'),
-                    id("oklch"),
-                    Token::Group {
-                        delimiter: Delimiter::Parenthesis,
-                        tokens: vec![lit("0.6"), lit("0.1"), lit("200")],
-                    },
+                true,
+            ),
+            // .a .b { color: red; }
+            p('.', true),
+            id("a", false),
+            p('.', true),
+            id("b", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("color", true),
+                    p(':', false),
+                    id("red", true),
+                    p(';', false),
                 ],
-            },
-            id("and"),
-            Token::Group {
-                delimiter: Delimiter::Parenthesis,
-                tokens: vec![
-                    id("not"),
-                    Token::Group {
-                        delimiter: Delimiter::Parenthesis,
-                        tokens: vec![id("display"), p(':'), id("grid")],
-                    },
+                true,
+            ),
+            // button.primary:hover { content: "a\nb"; }
+            id("button", true),
+            p('.', false),
+            id("primary", false),
+            p(':', false),
+            id("hover", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("content", true),
+                    p(':', false),
+                    lit(r#""a\nb""#, true),
+                    p(';', false),
                 ],
-            },
-            Token::Group {
-                delimiter: Delimiter::Brace,
-                tokens: vec![
-                    p('.'),
-                    id("card"),
-                    Token::Group {
-                        delimiter: Delimiter::Bracket,
-                        tokens: vec![id("data"), p('-'), id("state"), p('='), lit("\"open\"")],
-                    },
-                    Token::Group {
-                        delimiter: Delimiter::Brace,
-                        tokens: vec![id("color"), p(':'), p('#'), id("ff0000"), p(';')],
-                    },
+                true,
+            ),
+            // .card :hover { content: r"\201C"; }
+            p('.', true),
+            id("card", false),
+            p(':', true),
+            id("hover", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("content", true),
+                    p(':', false),
+                    lit(r#"r"\201C""#, true),
+                    p(';', false),
                 ],
-            },
+                true,
+            ),
+            // [data-open].on { width: calc(100% - 8px); }
+            Mt::group(
+                Delimiter::Bracket,
+                vec![id("data", false), p('-', false), id("open", false)],
+                true,
+            ),
+            p('.', false),
+            id("on", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("width", true),
+                    p(':', false),
+                    id("calc", true),
+                    Mt::group(
+                        Delimiter::Parenthesis,
+                        vec![
+                            lit("100", false),
+                            p('%', false),
+                            p('-', true),
+                            lit("8px", true),
+                        ],
+                        false,
+                    ),
+                    p(';', false),
+                ],
+                true,
+            ),
         ];
 
         let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
-        assert_eq!(sheet.hooks, vec!["my-card", "card"]);
-        assert_eq!(sheet.rules.len(), 2);
-        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
-            panic!("expected style rule");
+        assert_eq!(sheet.rules.len(), 5);
+        assert_eq!(sheet.hooks, vec!["a", "b", "primary", "card", "on"]);
+
+        // .a.b 是单个复合选择器（无 tail）；.a .b 有 Descendant tail。
+        let ParsedRule::Style {
+            selector: s0,
+            declarations: d0,
+            ..
+        } = &sheet.rules[0]
+        else {
+            panic!("expected rule 0");
         };
-        assert_eq!(declarations.len(), 3);
-        assert_eq!(declarations[0].property, "background-color");
-        assert_eq!(declarations[1].property, "width");
-        assert!(matches!(declarations[1].value, CssValue::Calc(_)));
-        assert_eq!(declarations[2].property, "opacity");
-        assert!(declarations[2].important);
+        assert!(s0.selectors[0].tail.is_empty());
+        assert_eq!(d0[0].property, "translate");
+        assert!(matches!(
+            &d0[0].value,
+            CssValue::List { items, .. } if items.len() == 2
+        ));
+        assert_eq!(d0[1].property, "box-shadow");
+        assert!(matches!(
+            &d0[1].value,
+            CssValue::List { items, .. } if items.len() == 5
+        ));
+
+        let ParsedRule::Style { selector: s1, .. } = &sheet.rules[1] else {
+            panic!("expected rule 1");
+        };
+        assert_eq!(s1.selectors[0].tail.len(), 1);
+        assert_eq!(s1.selectors[0].tail[0].0, Combinator::Descendant);
+
+        // "a\nb" 按 Rust 转义解码为真实换行；r"\201C" 保留 CSS 转义为 U+201C。
+        let ParsedRule::Style {
+            selector: s2,
+            declarations: d2,
+            ..
+        } = &sheet.rules[2]
+        else {
+            panic!("expected rule 2");
+        };
+        assert!(s2.selectors[0].tail.is_empty());
+        assert_eq!(d2[0].value, CssValue::String("a\nb".to_owned()));
+
+        let ParsedRule::Style {
+            selector: s3,
+            declarations: d3,
+            ..
+        } = &sheet.rules[3]
+        else {
+            panic!("expected rule 3");
+        };
+        assert_eq!(s3.selectors[0].tail.len(), 1);
+        assert_eq!(d3[0].value, CssValue::String("\u{201C}".to_owned()));
+
+        // [data-open].on 为单复合选择器且 calc(100% - 8px) 解析成功。
+        let ParsedRule::Style {
+            selector: s4,
+            declarations: d4,
+            ..
+        } = &sheet.rules[4]
+        else {
+            panic!("expected rule 4");
+        };
+        assert!(s4.selectors[0].tail.is_empty());
+        assert!(matches!(d4[0].value, CssValue::Calc(_)));
+
+        // 字节串字面量拒绝。
+        let bad = vec![
+            p('.', false),
+            id("x", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("content", true),
+                    p(':', false),
+                    lit(r#"b"abc""#, true),
+                    p(';', false),
+                ],
+                true,
+            ),
+        ];
+        assert!(parse_css_tokens(&bad, SelectorProfile::Restricted).is_err());
     }
 
     #[test]
     fn parse_css_tokens_handles_property_at_rule_and_raw_strings() {
-        use crate::syntax::{Delimiter, Spacing, Token};
-        let p = |ch: char| Token::Punct {
-            ch,
-            spacing: Spacing::Alone,
-        };
-        let pj = |ch: char| Token::Punct {
-            ch,
-            spacing: Spacing::Joint,
-        };
-        let id = |s: &str| Token::Ident(s.to_owned());
-        let lit = |s: &str| Token::Literal(s.to_owned());
+        use crate::lexer::MacroToken as Mt;
+        use crate::syntax::Delimiter;
+
+        let id = |s: &str, sp: bool| Mt::ident(s, sp);
+        let p = |ch: char, sp: bool| Mt::punct(ch, sp);
+        let lit = |s: &str, sp: bool| Mt::literal(s, sp);
 
         let tokens = vec![
             // @property --sheen { syntax: r#"<color>"#; inherits: false; initial-value: transparent; }
-            p('@'),
-            id("property"),
-            pj('-'),
-            p('-'),
-            id("sheen"),
-            Token::Group {
-                delimiter: Delimiter::Brace,
-                tokens: vec![
-                    id("syntax"),
-                    p(':'),
-                    lit(r##"r#"<color>"#"##),
-                    p(';'),
-                    id("inherits"),
-                    p(':'),
-                    id("false"),
-                    p(';'),
-                    id("initial"),
-                    p('-'),
-                    id("value"),
-                    p(':'),
-                    id("transparent"),
-                    p(';'),
+            p('@', false),
+            id("property", false),
+            p('-', true),
+            p('-', false),
+            id("sheen", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    id("syntax", true),
+                    p(':', false),
+                    lit(r##"r#"<color>"#"##, true),
+                    p(';', false),
+                    id("inherits", true),
+                    p(':', false),
+                    id("false", true),
+                    p(';', false),
+                    id("initial", true),
+                    p('-', false),
+                    id("value", false),
+                    p(':', false),
+                    id("transparent", true),
+                    p(';', false),
                 ],
-            },
+                true,
+            ),
         ];
         let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
         assert_eq!(sheet.rules.len(), 1);
@@ -1254,8 +1405,78 @@ mod tests {
             })
         ));
 
-        // Selector An+B missing sign and pseudo-element inside :not() rejected.
+        // Selector An+B missing sign and pseudo-element inside :not()/:has() rejected.
         assert!(parse_selector_list(".a:nth-child(2n 1)", SelectorProfile::Restricted).is_err());
         assert!(parse_selector_list(".a:not(::before)", SelectorProfile::FullCascade).is_err());
+        assert!(parse_selector_list(".a:has(::before)", SelectorProfile::FullCascade).is_err());
+
+        // url(...) unquoted URLs, #id hashes, and nested query/recursion bounds.
+        assert_eq!(
+            parse_value("url(https://example.com/a.png)").unwrap(),
+            CssValue::Function {
+                name: "url".to_owned(),
+                args: vec![CssValue::String("https://example.com/a.png".to_owned())],
+            }
+        );
+        assert_eq!(
+            parse_value("url(#icon)").unwrap(),
+            CssValue::Function {
+                name: "url".to_owned(),
+                args: vec![CssValue::String("#icon".to_owned())],
+            }
+        );
+        assert_eq!(
+            parse_value("url(data:image/png;base64,AAA=)").unwrap(),
+            CssValue::Function {
+                name: "url".to_owned(),
+                args: vec![CssValue::String("data:image/png;base64,AAA=".to_owned())],
+            }
+        );
+        assert_eq!(
+            parse_value("#clip-1").unwrap(),
+            CssValue::Hash("clip-1".to_owned())
+        );
+        assert!(parse_value("url()").is_err());
+        assert!(parse_value("url(a b.png)").is_err());
+        assert!(
+            parse_stylesheet(
+                "@media ((width >= 40rem) (width < 64rem)) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@media ((width >= 30rem) and) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@media (width >= ) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@container (min-width: ) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@supports (display: ) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+
+        let deep_parens = format!("{}1{}", "(".repeat(80), ")".repeat(80));
+        assert!(parse_value(&deep_parens).is_err());
+        let deep_is = format!("{}.a{}", ":is(".repeat(40), ")".repeat(40));
+        assert!(parse_selector_list(&deep_is, SelectorProfile::FullCascade).is_err());
     }
 }

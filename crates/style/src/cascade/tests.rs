@@ -405,6 +405,35 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
     }))
     .unwrap();
     assert_ne!(mix_short, mix_long);
+
+    // 高精度与超 f32 量程的有限 f64 经值池无损往返，邻近值不会错误相等。
+    let fine_a = Value::try_from_css(&CssValue::Number(0.123_456_789_012_345)).unwrap();
+    let fine_b = Value::try_from_css(&CssValue::Number(0.123_456_789_012_346)).unwrap();
+    assert_ne!(fine_a, fine_b);
+    assert_eq!(
+        fine_a.to_css_value(),
+        CssValue::Number(0.123_456_789_012_345)
+    );
+    let huge = Value::try_from_css(&CssValue::Number(1e100)).unwrap();
+    assert_eq!(huge.to_css_value(), CssValue::Number(1e100));
+
+    // 标准命名色（如 `font-family: red`）保留原始拼写，不与 `#ff0000` 混淆。
+    let named_red =
+        Decl::try_from_parsed(&parse_inline_style("font-family: red;").unwrap()[0]).unwrap();
+    let hex_red =
+        Decl::try_from_parsed(&parse_inline_style("font-family: #ff0000;").unwrap()[0]).unwrap();
+    assert_ne!(named_red.value, hex_red.value);
+    assert_eq!(
+        named_red.value.to_css_value(),
+        CssValue::Color(CssColor::Named {
+            name: "red",
+            rgba: [255, 0, 0, 255],
+        })
+    );
+    assert_eq!(
+        hex_red.value.to_css_value(),
+        CssValue::Color(CssColor::Hex([255, 0, 0, 255]))
+    );
 }
 
 #[test]
@@ -414,7 +443,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
 
     // S01 当前支持的属性与值应通过 CURRENT 矩阵。
     let ok_decls = parse_inline_style(
-        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); border: 1px solid #ccc; outline: 2px solid #00f; box-shadow: 0 2px 4px #000; animation: var(--animate-spin); --custom-token: 4px;",
+        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); border: 1px solid #ccc; outline: 2px solid #00f; box-shadow: 0 2px 4px #000; animation: var(--animate-spin); animation: initial; transition: opacity 150ms ease; transition-property: color, background-color; text-decoration-line: underline; --custom-token: 4px;",
     )
     .unwrap();
     for decl in &ok_decls {
@@ -431,6 +460,8 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("flex-basis: 50%;", "S02"),
         ("float: left;", "S02"),
         ("display: flow-root;", "S02"),
+        ("font-family: sans-serif;", "S02"),
+        ("color-scheme: dark;", "S02"),
         ("border-style: dashed;", "S03"),
         ("border: 2px dashed red;", "S03"),
         ("outline-style: dotted;", "S03"),
@@ -440,8 +471,11 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("box-shadow: 0 1px 2px #000, 0 2px 4px #111;", "S03"),
         ("background-image: linear-gradient(red, blue);", "S03"),
         ("background: linear-gradient(red, blue);", "S03"),
-        ("background: url(foo.png);", "S03"),
+        ("background: url(https://example.com/a.png);", "S03"),
         ("transform-origin: center;", "S03"),
+        ("transform: skewX(10deg);", "S03"),
+        ("text-decoration-line: overline;", "S03"),
+        ("forced-color-adjust: none;", "S03"),
         ("fill: currentColor;", "S03"),
         ("image-rendering: pixelated;", "S03"),
         ("isolation: isolate;", "S04"),
@@ -450,6 +484,10 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("mix-blend-mode: multiply;", "S05"),
         ("animation: spin 1s linear infinite;", "S06"),
         ("animation-duration: 1s;", "S06"),
+        ("transition-property: width;", "S06"),
+        ("transition: width 1s;", "S06"),
+        ("transition: opacity 150ms 50ms;", "S06"),
+        ("transition-delay: 100ms;", "S06"),
         ("scroll-margin-top: 8px;", "S06"),
         ("will-change: transform;", "S07"),
         ("contain: layout;", "S07"),
@@ -481,6 +519,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "display: contents;",
         "transform: rotateX(45deg);",
         "transform: translate3d(0, 0, 1px);",
+        "transform: scale(1), translateZ(1px);",
         "translate: 10px 20px 30px;",
         "scale: 1 1 2;",
         "rotate: x 45deg;",
@@ -540,5 +579,22 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     ));
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&kf_sheet)
+        .unwrap();
+
+    // `@starting-style` 延后到 S06，CURRENT 拒绝、FULL_CASCADE 放行。
+    let start_sheet = parse_stylesheet(
+        "@starting-style { .card { opacity: 0; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    let err = CapabilityMatrix::CURRENT
+        .check_sheet(&start_sheet)
+        .expect_err("expected @starting-style to be deferred in S01");
+    assert!(matches!(
+        err.status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    CapabilityMatrix::FULL_CASCADE
+        .check_sheet(&start_sheet)
         .unwrap();
 }

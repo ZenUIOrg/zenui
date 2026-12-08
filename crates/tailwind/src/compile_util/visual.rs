@@ -1,4 +1,8 @@
 //! 边框、圆角、环、颜色、排版、阴影、滤镜、变换与动画类 Tailwind 工具展开。
+//!
+//! 阴影、滤镜、分割线等依赖 `@property` 的工具会前置一个空 `AstNode::at_root(vec![])`
+//! 节点：Tailwind 的 `@property` 登记是全局表项而非逐规则重复展开，保留空 `AtRoot`
+//! 既不重复序列化注册表，又能让 `property-sort` 的 BFS 遍历形态与上游完全一致。
 
 use crate::candidate::{CandidateModifier, CandidateValue, parse_candidate_value, split_top_level};
 use crate::order::AstNode;
@@ -144,24 +148,27 @@ pub(super) fn compile_borders_and_rings(
         ];
         for &(prefix, style_p, width_p, color_p) in BORDER_SIDES {
             if let Some(arg) = stem.strip_prefix(prefix) {
-                if modifier.is_none() && is_ascii_digits(arg) {
-                    return Some(vec![
-                        AstNode::decl(style_p, "var(--tw-border-style)"),
-                        AstNode::decl(width_p, format!("{arg}px")),
-                    ]);
+                if is_ascii_digits(arg) {
+                    return modifier.is_none().then(|| {
+                        vec![
+                            AstNode::decl(style_p, "var(--tw-border-style)"),
+                            AstNode::decl(width_p, format!("{arg}px")),
+                        ]
+                    });
                 }
-                if modifier.is_none()
-                    && let Some(CandidateValue::Arbitrary { value, data_type }) =
-                        parse_candidate_value(arg)
+                if let Some(CandidateValue::Arbitrary { value, data_type }) =
+                    parse_candidate_value(arg)
                     && (matches!(
                         data_type.as_deref(),
                         Some("length" | "line-width" | "number")
                     ) || (data_type.is_none() && looks_like_length(&value)))
                 {
-                    return Some(vec![
-                        AstNode::decl(style_p, "var(--tw-border-style)"),
-                        AstNode::decl(width_p, value),
-                    ]);
+                    return modifier.is_none().then(|| {
+                        vec![
+                            AstNode::decl(style_p, "var(--tw-border-style)"),
+                            AstNode::decl(width_p, value),
+                        ]
+                    });
                 }
                 if let Some(color) = theme.resolve_color_value(arg, modifier) {
                     return Some(vec![AstNode::decl(color_p, color)]);
@@ -246,23 +253,26 @@ pub(super) fn compile_borders_and_rings(
         return Some(vec![AstNode::decl("outline-offset", val)]);
     }
     if !negative && let Some(arg) = stem.strip_prefix("outline-") {
-        if modifier.is_none() && is_ascii_digits(arg) {
-            return Some(vec![
-                AstNode::decl("outline-style", "var(--tw-outline-style)"),
-                AstNode::decl("outline-width", format!("{arg}px")),
-            ]);
+        if is_ascii_digits(arg) {
+            return modifier.is_none().then(|| {
+                vec![
+                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
+                    AstNode::decl("outline-width", format!("{arg}px")),
+                ]
+            });
         }
-        if modifier.is_none()
-            && let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+        if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             && (matches!(
                 data_type.as_deref(),
                 Some("length" | "line-width" | "number")
             ) || (data_type.is_none() && looks_like_length(&value)))
         {
-            return Some(vec![
-                AstNode::decl("outline-style", "var(--tw-outline-style)"),
-                AstNode::decl("outline-width", value),
-            ]);
+            return modifier.is_none().then(|| {
+                vec![
+                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
+                    AstNode::decl("outline-width", value),
+                ]
+            });
         }
         if let Some(color) = theme.resolve_color_value(arg, modifier) {
             return Some(vec![AstNode::decl("outline-color", color)]);
@@ -272,48 +282,52 @@ pub(super) fn compile_borders_and_rings(
     // Ring width / offset / color
     if !negative {
         if let Some(arg) = stem.strip_prefix("ring-offset-") {
-            if modifier.is_none() && is_ascii_digits(arg) {
-                return Some(vec![
-                    AstNode::decl("--tw-ring-offset-width", format!("{arg}px")),
-                    AstNode::decl(
-                        "--tw-ring-offset-shadow",
-                        "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)",
-                    ),
-                ]);
+            if is_ascii_digits(arg) {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::decl("--tw-ring-offset-width", format!("{arg}px")),
+                        AstNode::decl(
+                            "--tw-ring-offset-shadow",
+                            "var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)",
+                        ),
+                    ]
+                });
             }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("--tw-ring-offset-color", color)]);
             }
         }
         if let Some(arg) = stem.strip_prefix("ring-") {
-            if modifier.is_none() && is_ascii_digits(arg) {
-                return Some(vec![
-                    AstNode::decl(
-                        "--tw-ring-shadow",
-                        format!(
-                            "var(--tw-ring-inset,) 0 0 0 calc({arg}px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
+            if is_ascii_digits(arg) {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::decl(
+                            "--tw-ring-shadow",
+                            format!(
+                                "var(--tw-ring-inset,) 0 0 0 calc({arg}px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
+                            ),
                         ),
-                    ),
-                    AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                ]);
+                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+                    ]
+                });
             }
-            if modifier.is_none()
-                && let Some(CandidateValue::Arbitrary { value, data_type }) =
-                    parse_candidate_value(arg)
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (matches!(
                     data_type.as_deref(),
                     Some("length" | "line-width" | "number")
                 ) || (data_type.is_none() && looks_like_length(&value)))
             {
-                return Some(vec![
-                    AstNode::decl(
-                        "--tw-ring-shadow",
-                        format!(
-                            "var(--tw-ring-inset,) 0 0 0 calc({value} + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::decl(
+                            "--tw-ring-shadow",
+                            format!(
+                                "var(--tw-ring-inset,) 0 0 0 calc({value} + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
+                            ),
                         ),
-                    ),
-                    AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                ]);
+                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+                    ]
+                });
             }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("--tw-ring-color", color)]);
@@ -415,18 +429,18 @@ pub(super) fn compile_color_and_typography(
         // Background color / image / blend
         if let Some(arg) = stem.strip_prefix("bg-blend-")
             && modifier.is_none()
-            && is_blend_mode(arg)
+            && is_background_blend_mode(arg)
         {
             return Some(vec![AstNode::decl("background-blend-mode", arg)]);
         }
         if let Some(arg) = stem.strip_prefix("bg-") {
-            if modifier.is_none()
-                && let Some(CandidateValue::Arbitrary { value, data_type }) =
-                    parse_candidate_value(arg)
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (matches!(data_type.as_deref(), Some("image" | "url"))
                     || (data_type.is_none() && looks_like_image(&value)))
             {
-                return Some(vec![AstNode::decl("background-image", value)]);
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("background-image", value)]);
             }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("background-color", color)]);
@@ -447,6 +461,21 @@ pub(super) fn compile_color_and_typography(
                 nodes.push(AstNode::decl(
                     "text-shadow",
                     replace_shadow_colors(raw_shadow, "--tw-text-shadow-color", alpha.as_deref()),
+                ));
+                return Some(nodes);
+            }
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+                && (data_type.as_deref() == Some("shadow")
+                    || (data_type.is_none() && looks_like_shadow(&value)))
+            {
+                let alpha = modifier.and_then(normalize_opacity_modifier);
+                let mut nodes = Vec::new();
+                if let Some(ref pct) = alpha {
+                    nodes.push(AstNode::decl("--tw-text-shadow-alpha", pct.clone()));
+                }
+                nodes.push(AstNode::decl(
+                    "text-shadow",
+                    replace_shadow_colors(&value, "--tw-text-shadow-color", alpha.as_deref()),
                 ));
                 return Some(nodes);
             }
@@ -481,7 +510,8 @@ pub(super) fn compile_color_and_typography(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             {
-                let is_length = data_type.as_deref() == Some("length") || looks_like_length(&value);
+                let is_length = data_type.as_deref() == Some("length")
+                    || (data_type.is_none() && looks_like_length(&value));
                 if is_length {
                     let mut out = vec![AstNode::decl("font-size", value)];
                     if let Some(m) = modifier {
@@ -542,11 +572,21 @@ pub(super) fn compile_color_and_typography(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("decoration-") {
-            if modifier.is_none() && is_ascii_digits(arg) {
-                return Some(vec![AstNode::decl(
-                    "text-decoration-thickness",
-                    format!("{arg}px"),
-                )]);
+            if is_ascii_digits(arg) {
+                return modifier.is_none().then(|| {
+                    vec![AstNode::decl(
+                        "text-decoration-thickness",
+                        format!("{arg}px"),
+                    )]
+                });
+            }
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+                && (matches!(data_type.as_deref(), Some("length" | "percentage"))
+                    || (data_type.is_none() && looks_like_length(&value)))
+            {
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("text-decoration-thickness", value)]);
             }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("text-decoration-color", color)]);
@@ -590,21 +630,25 @@ pub(super) fn compile_color_and_typography(
             }
         }
         if let Some(arg) = stem.strip_prefix("stroke-") {
-            if modifier.is_none() && arg == "none" {
-                return Some(vec![AstNode::decl("stroke", "none")]);
+            if arg == "none" {
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("stroke", "none")]);
             }
-            if modifier.is_none() && is_ascii_digits(arg) {
-                return Some(vec![AstNode::decl("stroke-width", arg)]);
+            if is_ascii_digits(arg) {
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("stroke-width", arg)]);
             }
-            if modifier.is_none()
-                && let Some(CandidateValue::Arbitrary { value, data_type }) =
-                    parse_candidate_value(arg)
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (matches!(
                     data_type.as_deref(),
                     Some("length" | "number" | "percentage")
                 ) || (data_type.is_none() && looks_like_length(&value)))
             {
-                return Some(vec![AstNode::decl("stroke-width", value)]);
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("stroke-width", value)]);
             }
             if let Some(color) = theme.resolve_color_value(arg, modifier) {
                 return Some(vec![AstNode::decl("stroke", color)]);
@@ -630,7 +674,7 @@ pub(super) fn compile_color_and_typography(
     None
 }
 
-fn is_blend_mode(s: &str) -> bool {
+fn is_background_blend_mode(s: &str) -> bool {
     matches!(
         s,
         "normal"
@@ -649,9 +693,11 @@ fn is_blend_mode(s: &str) -> bool {
             | "saturation"
             | "color"
             | "luminosity"
-            | "plus-darker"
-            | "plus-lighter"
     )
+}
+
+fn is_mix_blend_mode(s: &str) -> bool {
+    is_background_blend_mode(s) || matches!(s, "plus-darker" | "plus-lighter")
 }
 
 fn looks_like_length(v: &str) -> bool {
@@ -674,7 +720,7 @@ fn looks_like_length(v: &str) -> bool {
     for unit in LENGTH_UNITS {
         if let Some(num) = lower.strip_suffix(unit)
             && !num.is_empty()
-            && num.parse::<f64>().is_ok()
+            && num.parse::<f64>().is_ok_and(f64::is_finite)
         {
             return true;
         }
@@ -980,7 +1026,7 @@ pub(super) fn compile_effects_and_misc(
 
         // Mix blend
         if let Some(arg) = full.strip_prefix("mix-blend-")
-            && is_blend_mode(arg)
+            && is_mix_blend_mode(arg)
         {
             return Some(vec![AstNode::decl("mix-blend-mode", arg)]);
         }

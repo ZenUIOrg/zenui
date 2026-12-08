@@ -439,17 +439,20 @@ pub const ZENUI_ELEMENTS: &[&str] = &[
     "form",
 ];
 
+/// 函数式伪类（`:not`/`:is`/`:where`/`:has`）允许的最大递归嵌套深度。
+pub const MAX_SELECTOR_DEPTH: usize = 32;
+
 /// 解析逗号分隔的选择器列表。
 ///
 /// # Errors
 ///
-/// 语法非法或命中当前 [`SelectorProfile`] 拒绝的选择器形式时返回 [`ParseError`]。
+/// 语法非法、嵌套超限或命中当前 [`SelectorProfile`] 拒绝的选择器形式时返回 [`ParseError`]。
 pub fn parse_selector_list(
     input: &str,
     profile: SelectorProfile,
 ) -> Result<SelectorList, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = SelectorParser::new(&tokens, profile, false);
+    let mut parser = SelectorParser::new(&tokens, profile, false, 0);
     let list = parser.parse_list()?;
     parser.skip_ws();
     if let Some(tok) = parser.peek() {
@@ -482,15 +485,22 @@ struct SelectorParser<'a> {
     pos: usize,
     profile: SelectorProfile,
     in_has: bool,
+    depth: usize,
 }
 
 impl<'a> SelectorParser<'a> {
-    fn new(tokens: &'a [SpannedToken], profile: SelectorProfile, in_has: bool) -> Self {
+    fn new(
+        tokens: &'a [SpannedToken],
+        profile: SelectorProfile,
+        in_has: bool,
+        depth: usize,
+    ) -> Self {
         Self {
             tokens,
             pos: 0,
             profile,
             in_has,
+            depth,
         }
     }
 
@@ -918,7 +928,14 @@ impl<'a> SelectorParser<'a> {
                 let inner = self.take_balanced_parens(offset)?;
                 match lower.as_str() {
                     "not" | "is" | "where" => {
-                        let mut sub = SelectorParser::new(inner, self.profile, self.in_has);
+                        if self.depth >= MAX_SELECTOR_DEPTH {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                offset,
+                            ));
+                        }
+                        let mut sub =
+                            SelectorParser::new(inner, self.profile, self.in_has, self.depth + 1);
                         let list = sub.parse_list()?;
                         sub.skip_ws();
                         if let Some(extra) = sub.peek() {
@@ -956,7 +973,14 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = SelectorParser::new(inner, self.profile, true);
+                        if self.depth >= MAX_SELECTOR_DEPTH {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                offset,
+                            ));
+                        }
+                        let mut sub =
+                            SelectorParser::new(inner, self.profile, true, self.depth + 1);
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
@@ -1020,6 +1044,12 @@ impl<'a> SelectorParser<'a> {
                 _ => None,
             };
             let selector = self.parse_complex()?;
+            if selector_contains_pseudo_element(&selector) {
+                return Err(ParseError::new(
+                    "pseudo-elements are not allowed inside `:has(…)`",
+                    has_offset,
+                ));
+            }
             if self.profile == SelectorProfile::Restricted && !selector.tail.is_empty() {
                 return Err(ParseError::new(
                     "`:has(…)` only accepts a compound selector, `> compound`, or `+ compound`",

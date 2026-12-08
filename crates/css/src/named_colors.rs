@@ -154,9 +154,17 @@ const NAMED_COLORS: &[(&str, [u8; 4])] = &[
 ];
 
 pub(crate) fn lookup_named_color(name: &str) -> Option<(&'static str, [u8; 4])> {
+    lookup_named_color_index(name).map(|idx| NAMED_COLORS[usize::from(idx)])
+}
+
+pub(crate) fn lookup_named_color_index(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
     NAMED_COLORS
         .binary_search_by_key(&lower.as_str(), |&(k, _)| k)
         .ok()
-        .map(|idx| NAMED_COLORS[idx])
+        .map(|idx| idx as u8)
+}
+
+pub(crate) fn named_color_by_index(idx: u8) -> Option<(&'static str, [u8; 4])> {
+    NAMED_COLORS.get(usize::from(idx)).copied()
 }

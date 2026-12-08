@@ -198,8 +198,10 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
         }
         if ch == '(' {
             let ident_start = out
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-                .map_or(0, |pos| pos + 1);
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .map_or(0, |(pos, c)| pos + c.len_utf8());
             let fn_name = &out[ident_start..];
             let ctx = if fn_name.eq_ignore_ascii_case("url") {
                 DecodeFnCtx::Url
@@ -243,7 +245,176 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
         }
         i += 1;
     }
+    normalize_math_operators(&out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MathFnCtx {
+    /// `calc()` / `min()` / `max()` / `clamp()` 或其内部的纯分组 `(...)`。
+    Math,
+    /// `url()` / `var()` / `theme()` / `env()` 内部不做运算符空白插值。
+    Opaque,
+    /// 其它普通 CSS 函数（如 `oklch()` / `rgb()`）。
+    Other,
+}
+
+/// 对应 Tailwind `addWhitespaceAroundMathOperators`：在 `calc()`/`min()`/`max()`/`clamp()`
+/// 内部为紧贴操作数的二元 `+`/`-`/`*`/`/` 补齐空白（如 `calc(100%-1rem)` -> `calc(100% - 1rem)`），
+/// 同时保留一元负号（`calc(-1rem + 2px)`）、科学计数法（`1e-3`）以及 `var(--x)`/`url(...)` 内部。
+fn normalize_math_operators(input: &str) -> String {
+    let lower_has_math = input.as_bytes().windows(4).any(|w| {
+        w.eq_ignore_ascii_case(b"calc")
+            || w.eq_ignore_ascii_case(b"min(")
+            || w.eq_ignore_ascii_case(b"max(")
+            || w.eq_ignore_ascii_case(b"clam")
+    });
+    if !lower_has_math {
+        return input.to_owned();
+    }
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut quote: Option<char> = None;
+    let mut stack: Vec<MathFnCtx> = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            let ident_start = out
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .map_or(0, |(pos, c)| pos + c.len_utf8());
+            let fn_name = &out[ident_start..];
+            let ctx = if fn_name.is_empty() {
+                // 纯分组括号继承外层数学上下文（`calc((100%-2px)/2)`）。
+                if matches!(stack.last(), Some(MathFnCtx::Math)) {
+                    MathFnCtx::Math
+                } else {
+                    MathFnCtx::Other
+                }
+            } else if fn_name.eq_ignore_ascii_case("calc")
+                || fn_name.eq_ignore_ascii_case("min")
+                || fn_name.eq_ignore_ascii_case("max")
+                || fn_name.eq_ignore_ascii_case("clamp")
+            {
+                MathFnCtx::Math
+            } else if fn_name.eq_ignore_ascii_case("url")
+                || fn_name.eq_ignore_ascii_case("var")
+                || fn_name.eq_ignore_ascii_case("theme")
+                || fn_name.eq_ignore_ascii_case("env")
+            {
+                MathFnCtx::Opaque
+            } else {
+                MathFnCtx::Other
+            };
+            stack.push(ctx);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            stack.pop();
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        let in_math = matches!(stack.last(), Some(MathFnCtx::Math));
+        if in_math && ch == ',' {
+            out.push(',');
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] != ')' {
+                out.push(' ');
+            }
+            continue;
+        }
+        if in_math
+            && matches!(ch, '+' | '-' | '*' | '/')
+            && is_binary_math_operator(&out, ch, chars.get(i + 1).copied())
+        {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push(ch);
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] != ')' {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
     out
+}
+
+/// 判断数学上下文中的运算符是否紧接前一个操作数结尾（而非一元符号或科学计数法指数）。
+fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
+    let trimmed = before.trim_end();
+    let Some(last) = trimmed.chars().last() else {
+        return false;
+    };
+    if matches!(last, '(' | ',' | '+' | '-' | '*' | '/') {
+        return false;
+    }
+    // 科学计数法指数（如 `1e-3`、`2.5E+4`）：紧接在无空格的 `[0-9][eE]` 后且后跟数字。
+    if matches!(op, '+' | '-')
+        && before.len() == trimmed.len()
+        && matches!(last, 'e' | 'E')
+        && next.is_some_and(|c| c.is_ascii_digit())
+    {
+        let prefix = &trimmed[..trimmed.len() - 1];
+        if prefix.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if matches!(last, ')' | '%') || last.is_ascii_digit() {
+        return true;
+    }
+    // 紧接带单位的数值（如 `1rem`、`10px`）或 `pi`/`e`/`infinity` 等数学常量。
+    let tok_start = trimmed
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
+        .map_or(0, |(pos, c)| pos + c.len_utf8());
+    let prev_tok = &trimmed[tok_start..];
+    let unsigned = prev_tok
+        .strip_prefix('-')
+        .or_else(|| prev_tok.strip_prefix('+'))
+        .unwrap_or(prev_tok);
+    unsigned
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+        || unsigned.eq_ignore_ascii_case("pi")
+        || unsigned.eq_ignore_ascii_case("e")
+        || unsigned.eq_ignore_ascii_case("infinity")
 }
 
 /// 解析一条 Tailwind 变体（对应 `DesignSystem.parseVariant`）。
@@ -480,6 +651,51 @@ pub(crate) fn is_single_bracket_group(s: &str) -> bool {
     depth == 0
 }
 
+/// 判断 `(...)` 是否恰好是一个完整的配对圆括号块（防止 `(--a)(--b)` 被误判为单个块）。
+pub(crate) fn is_single_paren_group(s: &str) -> bool {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + 1 < s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn is_valid_custom_prop_ident(s: &str) -> bool {
+    s.starts_with("--")
+        && s.len() >= 3
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'(' || b == b')')
+}
+
 /// Tailwind 4 任意值方括号内合法的显式 CSS 数据类型前缀（按字典序排列供二分查找）。
 const BRACKET_DATA_TYPES: &[&str] = &[
     "absolute-size",
@@ -530,9 +746,9 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
             data_type: None,
         });
     }
-    if raw.starts_with('(') && raw.ends_with(')') {
+    if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
         let inner = &raw[1..raw.len() - 1];
-        if inner.starts_with("--") {
+        if is_valid_custom_prop_ident(inner) {
             return Some(CandidateValue::Arbitrary {
                 value: format!("var({inner})"),
                 data_type: None,
@@ -540,7 +756,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         }
         if let Some((dtype, var_name)) = inner.split_once(':')
             && !dtype.is_empty()
-            && var_name.starts_with("--")
+            && is_valid_custom_prop_ident(var_name)
         {
             return Some(CandidateValue::Arbitrary {
                 value: format!("var({var_name})"),
@@ -633,9 +849,12 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
                 arbitrary: true,
                 value: decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]),
             }
-        } else if mod_raw.starts_with('(') && mod_raw.ends_with(')') {
+        } else if mod_raw.starts_with('(')
+            && mod_raw.ends_with(')')
+            && is_single_paren_group(mod_raw)
+        {
             let inner = &mod_raw[1..mod_raw.len() - 1];
-            if !inner.starts_with("--") {
+            if !is_valid_custom_prop_ident(inner) {
                 return None;
             }
             CandidateModifier {

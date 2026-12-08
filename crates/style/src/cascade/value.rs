@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use zenui_css::parser::ParsedDeclaration;
 use zenui_css::value::{
     CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, CssWideKeyword, ListSeparator,
-    SystemColor, Unit,
+    SystemColor, Unit, lookup_named_color_index, named_color_by_index,
 };
 
 use super::property::{InternCapacityError, PropertyId};
@@ -70,6 +70,24 @@ impl F32Bits {
             Some(Self(0.0_f32.to_bits()))
         } else {
             Some(Self(v.to_bits()))
+        }
+    }
+
+    /// 仅当 `f64` 可无损且有限地表示为 `f32`（`f64::from(value as f32) == value`）时返回 `Some`。
+    /// 无法无损缩窄的有限 `f64`（如 `0.123456789012345` 或超出 `f32` 量程的数值）交由
+    /// 驻留池按完整 `f64` 保存，避免解析期发生静默精度截断或溢出。
+    pub fn from_f64_exact(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        if value == 0.0 {
+            return Some(Self(0.0_f32.to_bits()));
+        }
+        let v = value as f32;
+        if v.is_finite() && f64::from(v) == value {
+            Some(Self(v.to_bits()))
+        } else {
+            None
         }
     }
 
@@ -231,12 +249,25 @@ impl CompactUnit {
 /// 可内联存放的颜色值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompactColor {
-    /// 直接解码的 sRGB RGBA8（十六进制与命名色）。
+    /// 十六进制解码得到的 sRGB RGBA8。
     Srgba([u8; 4]),
+    /// CSS Color 4 标准命名色（以只读表下标存储，无损保留原始命名拼写与 RGBA8）。
+    Named(u8),
     /// `currentColor`（在 resolve 阶段读取元素计算后的 `color`）。
     CurrentColor,
     /// CSS Color 4 系统色（供 `forced-colors` 使用）。
     System(SystemColor),
+}
+
+impl CompactColor {
+    /// 若为直接可解码的 sRGB 颜色（十六进制或标准命名色），返回其 RGBA8。
+    pub fn to_srgba(self) -> Option<[u8; 4]> {
+        match self {
+            Self::Srgba(rgba) => Some(rgba),
+            Self::Named(idx) => named_color_by_index(idx).map(|(_, rgba)| rgba),
+            Self::CurrentColor | Self::System(_) => None,
+        }
+    }
 }
 
 /// 驻留池中的复杂 CSS 值句柄。
@@ -302,23 +333,45 @@ impl Value {
         match css {
             CssValue::Empty => Ok(Self::Empty),
             CssValue::Wide(kw) => Ok(Self::Wide(*kw)),
-            CssValue::Number(v) => Ok(Self::Number(
-                F32Bits::from_f64(*v).ok_or(DeclInternError::NonFiniteNumber)?,
-            )),
-            CssValue::Percentage(v) => Ok(Self::Percentage(
-                F32Bits::from_f64(*v).ok_or(DeclInternError::NonFiniteNumber)?,
-            )),
+            CssValue::Number(v) => {
+                if v.is_nan() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let Some(bits) = F32Bits::from_f64_exact(*v) {
+                    Ok(Self::Number(bits))
+                } else {
+                    Ok(Self::Complex(intern_css_value(css)?))
+                }
+            }
+            CssValue::Percentage(v) => {
+                if v.is_nan() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let Some(bits) = F32Bits::from_f64_exact(*v) {
+                    Ok(Self::Percentage(bits))
+                } else {
+                    Ok(Self::Complex(intern_css_value(css)?))
+                }
+            }
             CssValue::Dimension { value, unit } => {
-                if let Some(compact) = CompactUnit::from_css(unit) {
-                    let bits = F32Bits::from_f64(*value).ok_or(DeclInternError::NonFiniteNumber)?;
+                if value.is_nan() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let (Some(compact), Some(bits)) =
+                    (CompactUnit::from_css(unit), F32Bits::from_f64_exact(*value))
+                {
                     Ok(Self::Dimension(bits, compact))
                 } else {
                     Ok(Self::Complex(intern_css_value(css)?))
                 }
             }
             CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
-            CssValue::Color(CssColor::Named { rgba, .. }) => {
-                Ok(Self::Color(CompactColor::Srgba(*rgba)))
+            CssValue::Color(CssColor::Named { name, .. }) => {
+                if let Some(idx) = lookup_named_color_index(name) {
+                    Ok(Self::Color(CompactColor::Named(idx)))
+                } else {
+                    Ok(Self::Complex(intern_css_value(css)?))
+                }
             }
             CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
             CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(*sys))),
@@ -326,17 +379,27 @@ impl Value {
             CssValue::Ratio {
                 numerator,
                 denominator,
-            } => Ok(Self::Ratio(
-                F32Bits::from_f64(*numerator).ok_or(DeclInternError::NonFiniteNumber)?,
-                F32Bits::from_f64(*denominator).ok_or(DeclInternError::NonFiniteNumber)?,
-            )),
+            } => {
+                if numerator.is_nan() || denominator.is_nan() {
+                    return Err(DeclInternError::NonFiniteNumber);
+                }
+                if let (Some(n), Some(d)) = (
+                    F32Bits::from_f64_exact(*numerator),
+                    F32Bits::from_f64_exact(*denominator),
+                ) {
+                    Ok(Self::Ratio(n, d))
+                } else {
+                    Ok(Self::Complex(intern_css_value(css)?))
+                }
+            }
             CssValue::Ident(_) => Ok(Self::Ident(intern_css_value(css)?)),
             CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css)?)),
             CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css)?)),
             CssValue::String(_)
             | CssValue::Function { .. }
             | CssValue::List { .. }
-            | CssValue::Delim(_) => Ok(Self::Complex(intern_css_value(css)?)),
+            | CssValue::Delim(_)
+            | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css)?)),
         }
     }
 
@@ -352,6 +415,11 @@ impl Value {
                 unit: u.to_css(),
             },
             Self::Color(CompactColor::Srgba(rgba)) => CssValue::Color(CssColor::Hex(rgba)),
+            Self::Color(CompactColor::Named(idx)) => {
+                let (name, rgba) =
+                    named_color_by_index(idx).expect("CompactColor::Named index is valid");
+                CssValue::Color(CssColor::Named { name, rgba })
+            }
             Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
             Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System(sys)),
             Self::Ratio(n, d) => CssValue::Ratio {
@@ -531,6 +599,9 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
         CssValue::Delim(ch) => {
             let _ = write!(out, "X{ch};");
         }
+        CssValue::Hash(h) => {
+            let _ = write!(out, "H{}:{h};", h.len());
+        }
     }
     Ok(())
 }
@@ -538,12 +609,15 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
 fn encode_color(color: &CssColor, out: &mut String) -> Result<(), DeclInternError> {
     use std::fmt::Write;
     match color {
-        CssColor::Hex(rgba) | CssColor::Named { rgba, .. } => {
+        CssColor::Hex(rgba) => {
             let _ = write!(
                 out,
                 "KH{:02x}{:02x}{:02x}{:02x};",
                 rgba[0], rgba[1], rgba[2], rgba[3]
             );
+        }
+        CssColor::Named { name, .. } => {
+            let _ = write!(out, "KN{}:{name};", name.len());
         }
         CssColor::CurrentColor => out.push_str("KC;"),
         CssColor::System(sys) => {

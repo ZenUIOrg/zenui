@@ -8,11 +8,12 @@
 
 use std::fmt;
 
-use zenui_css::parser::{ParsedDeclaration, ParsedRule, ParsedSheet};
+use zenui_css::at_rule::{ContainerFeature, MediaFeature};
+use zenui_css::parser::{ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
 };
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::property::{PropertyId, StandardProperty};
 
@@ -272,6 +273,15 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
+                    PseudoClass::PopoverOpen => {
+                        return Err(CapabilityError::new(
+                            ":popover-open",
+                            CapabilityStatus::Unsupported {
+                                reason: "HTML `:popover-open` is outside ZenUI's selector model",
+                                suggestion: "use `data-[state=open]` on overlay/popover roots",
+                            },
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -292,8 +302,12 @@ impl CapabilityMatrix {
             ParsedRule::Style {
                 selector,
                 declarations,
+                conditions,
                 ..
             } => {
+                for cond in conditions {
+                    check_rule_condition(cond)?;
+                }
                 self.check_selector_list(selector)?;
                 for decl in declarations {
                     self.check_declaration(decl)?;
@@ -424,7 +438,6 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::PaddingBottom
         | P::PaddingLeft
         | P::TextAlign
-        | P::FontFamily
         | P::FontSize
         | P::LineHeight
         | P::FontWeight
@@ -438,7 +451,6 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::TextDecoration
         | P::TextDecorationLine
         | P::WebkitLineClamp
-        | P::ColorScheme
         | P::Opacity
         | P::BoxShadow
         | P::Outline
@@ -448,12 +460,20 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::OutlineColor
         | P::Transition
         | P::TransitionProperty
-        | P::TransitionDelay
         | P::TransitionDuration
-        | P::TransitionTimingFunction
-        | P::ForcedColorAdjust => CapabilityStatus::Supported,
+        | P::TransitionTimingFunction => CapabilityStatus::Supported,
 
-        // S02：盒模型与布局词表补齐（margin、visibility、flex-basis、float/clear、order/place-*）
+        // S02：盒模型与布局词表补齐（margin、visibility、flex-basis、float/clear、order/place-*、字体族与配色方案）
+        P::FontFamily => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "per-element `font-family` selection lands with typography defaults in step S02",
+            suggestion: None,
+        },
+        P::ColorScheme => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "per-element `color-scheme` resolution lands in step S02",
+            suggestion: Some("configure light/dark mode at the application theme level in S01"),
+        },
         P::Margin
         | P::MarginInline
         | P::MarginBlock
@@ -584,9 +604,10 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::UserSelect
         | P::WebkitUserSelect
         | P::CaretColor
-        | P::AccentColor => CapabilityStatus::Deferred {
+        | P::AccentColor
+        | P::ForcedColorAdjust => CapabilityStatus::Deferred {
             step: "S03",
-            reason: "extended typography and text-input styling land in step S03",
+            reason: "extended typography, forced-colors painting, and text-input styling land in step S03",
             suggestion: None,
         },
 
@@ -606,6 +627,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
 
         // S06：计算值动效、`@keyframes` 与滚动扩展
         P::TransitionBehavior
+        | P::TransitionDelay
         | P::AnimationName
         | P::AnimationDuration
         | P::AnimationTimingFunction
@@ -821,11 +843,20 @@ fn check_property_value(
                 ));
             }
         }
+        StandardProperty::TextDecoration | StandardProperty::TextDecorationLine => {
+            check_s01_text_decoration(prop.css_name(), value)?;
+        }
+        StandardProperty::TransitionProperty => {
+            check_s01_transition_property(value, raw_value)?;
+        }
+        StandardProperty::Transition => {
+            check_s01_transition_shorthand(value, raw_value)?;
+        }
         StandardProperty::Animation => {
             check_s01_animation(value, raw_value)?;
         }
         StandardProperty::Transform => {
-            check_no_3d_transform(value, raw_value)?;
+            check_s01_transform(value, raw_value)?;
         }
         StandardProperty::Translate => {
             if matches!(
@@ -945,8 +976,171 @@ fn check_stroke_style_tokens(prop_name: &str, value: &CssValue) -> Result<(), Ca
     Ok(())
 }
 
+fn check_s01_text_decoration(prop_name: &str, value: &CssValue) -> Result<(), CapabilityError> {
+    match value {
+        CssValue::Ident(kw) => {
+            let lower = kw.to_ascii_lowercase();
+            if matches!(lower.as_str(), "overline" | "blink") {
+                return Err(CapabilityError::new(
+                    format!("{prop_name}: {kw}"),
+                    CapabilityStatus::Deferred {
+                        step: "S03",
+                        reason: "`overline` and `blink` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
+                        suggestion: Some("use `underline`, `line-through`, or `none` in S01"),
+                    },
+                ));
+            }
+        }
+        CssValue::List { items, .. } => {
+            for item in items {
+                check_s01_text_decoration(prop_name, item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标。
+fn is_s01_paint_transition_target(name: &str) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "none"
+            | "color"
+            | "background-color"
+            | "border-color"
+            | "outline-color"
+            | "text-decoration-color"
+            | "fill"
+            | "stroke"
+            | "opacity"
+            | "border-radius"
+            | "box-shadow"
+            | "transform"
+            | "translate"
+            | "scale"
+            | "rotate"
+    )
+}
+
+fn check_s01_transition_property(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+    match value {
+        CssValue::Wide(_) => Ok(()),
+        CssValue::Ident(kw) if is_s01_paint_transition_target(kw) => Ok(()),
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => {
+            for item in items {
+                check_s01_transition_property(item, raw_value)?;
+            }
+            Ok(())
+        }
+        _ => Err(CapabilityError::new(
+            format!("transition-property: {raw_value}"),
+            CapabilityStatus::Deferred {
+                step: "S06",
+                reason: "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
+                suggestion: Some(
+                    "use `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, or `transition-none` in S01",
+                ),
+            },
+        )),
+    }
+}
+
+fn check_s01_transition_shorthand(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    if matches!(value, CssValue::Wide(_)) {
+        return Ok(());
+    }
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items,
+        other => std::slice::from_ref(other),
+    };
+    for layer in layers {
+        let items: &[CssValue] = match layer {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items,
+            other => std::slice::from_ref(other),
+        };
+        let mut time_count = 0usize;
+        for item in items {
+            match item {
+                CssValue::Dimension {
+                    unit: Unit::S | Unit::Ms,
+                    ..
+                } => {
+                    time_count += 1;
+                    if time_count >= 2 {
+                        return Err(CapabilityError::new(
+                            format!("transition: {raw_value}"),
+                            CapabilityStatus::Deferred {
+                                step: "S06",
+                                reason: "`transition-delay` scheduling lands with extended transitions in step S06",
+                                suggestion: Some("omit the delay term in S01"),
+                            },
+                        ));
+                    }
+                }
+                CssValue::Ident(kw) => {
+                    let lower = kw.to_ascii_lowercase();
+                    if lower == "allow-discrete" {
+                        return Err(CapabilityError::new(
+                            format!("transition: {raw_value}"),
+                            CapabilityStatus::Deferred {
+                                step: "S06",
+                                reason: "discrete transitions (`allow-discrete`) land in step S06",
+                                suggestion: None,
+                            },
+                        ));
+                    }
+                    if matches!(
+                        lower.as_str(),
+                        "ease"
+                            | "linear"
+                            | "ease-in"
+                            | "ease-out"
+                            | "ease-in-out"
+                            | "step-start"
+                            | "step-end"
+                            | "normal"
+                    ) {
+                        continue;
+                    }
+                    if !is_s01_paint_transition_target(kw) {
+                        return Err(CapabilityError::new(
+                            format!("transition: {raw_value}"),
+                            CapabilityStatus::Deferred {
+                                step: "S06",
+                                reason: "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
+                                suggestion: Some(
+                                    "transition paint properties (`color`, `background-color`, `opacity`, `transform`, etc.) in S01",
+                                ),
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_s01_animation(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     match value {
+        CssValue::Wide(_) => Ok(()),
         CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Ok(()),
         CssValue::Var { name, .. } if name == "--animate-spin" || name == "--animate-pulse" => {
             Ok(())
@@ -964,7 +1158,7 @@ fn check_s01_animation(value: &CssValue, raw_value: &str) -> Result<(), Capabili
     }
 }
 
-fn check_no_3d_transform(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+fn check_s01_transform(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     match value {
         CssValue::Function { name, .. } => {
             let lower = name.to_ascii_lowercase();
@@ -988,16 +1182,152 @@ fn check_no_3d_transform(value: &CssValue, raw_value: &str) -> Result<(), Capabi
                     },
                 ));
             }
+            if matches!(lower.as_str(), "skew" | "skewx" | "skewy" | "matrix") {
+                return Err(CapabilityError::new(
+                    format!("transform: {raw_value}"),
+                    CapabilityStatus::Deferred {
+                        step: "S03",
+                        reason: "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                        suggestion: Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                    },
+                ));
+            }
         }
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => {
+        CssValue::List { items, .. } => {
             for item in items {
-                check_no_3d_transform(item, raw_value)?;
+                check_s01_transform(item, raw_value)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
+    match cond {
+        RuleCondition::StartingStyle => Err(CapabilityError::new(
+            "@starting-style",
+            CapabilityStatus::Deferred {
+                step: "S06",
+                reason: "`@starting-style` entry transitions land in step S06",
+                suggestion: None,
+            },
+        )),
+        RuleCondition::Media(list) => {
+            for query in &list.queries {
+                for feat in &query.features {
+                    match feat {
+                        MediaFeature::Width { value, .. } | MediaFeature::Height { value, .. } => {
+                            if !is_query_length_value(value) {
+                                return Err(CapabilityError::new(
+                                    "@media",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`@media` width/height conditions require a CSS length",
+                                        suggestion: "use a length such as `48rem`, `640px`, or `calc(...)`",
+                                    },
+                                ));
+                            }
+                        }
+                        MediaFeature::Other { name, .. } => {
+                            return Err(CapabilityError::new(
+                                format!("@media ({name})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "unsupported `@media` feature in ZenUI",
+                                    suggestion: "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries",
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        RuleCondition::Container(cq) => {
+            for feat in &cq.features {
+                match feat {
+                    ContainerFeature::InlineSize { value, .. }
+                    | ContainerFeature::BlockSize { value, .. } => {
+                        if !is_query_length_value(value) {
+                            return Err(CapabilityError::new(
+                                "@container",
+                                CapabilityStatus::Unsupported {
+                                    reason: "`@container` size conditions require a CSS length",
+                                    suggestion: "use a length such as `30rem`, `480px`, or `calc(...)`",
+                                },
+                            ));
+                        }
+                    }
+                    ContainerFeature::Other(name) => {
+                        return Err(CapabilityError::new(
+                            format!("@container {name}(…)"),
+                            CapabilityStatus::Unsupported {
+                                reason: "unsupported `@container` query function in ZenUI",
+                                suggestion: "use inline-size or block-size range conditions",
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        RuleCondition::Supports(_) => Ok(()),
+    }
+}
+
+fn is_query_length_value(val: &CssValue) -> bool {
+    match val {
+        CssValue::Dimension { unit, .. } => {
+            matches!(
+                unit,
+                Unit::Px
+                    | Unit::Pt
+                    | Unit::Rem
+                    | Unit::Em
+                    | Unit::Vw
+                    | Unit::Vh
+                    | Unit::Dvw
+                    | Unit::Dvh
+                    | Unit::Svw
+                    | Unit::Svh
+                    | Unit::Lvw
+                    | Unit::Lvh
+                    | Unit::Ch
+                    | Unit::Ex
+                    | Unit::Cap
+                    | Unit::Ic
+                    | Unit::Lh
+                    | Unit::Rlh
+                    | Unit::Cqw
+                    | Unit::Cqh
+                    | Unit::Cqi
+                    | Unit::Cqb
+                    | Unit::Cqmin
+                    | Unit::Cqmax
+            ) || matches!(
+                unit,
+                Unit::Other(u)
+                    if matches!(
+                        u.as_str(),
+                        "cm" | "mm"
+                            | "q"
+                            | "in"
+                            | "pc"
+                            | "vmin"
+                            | "vmax"
+                            | "svmin"
+                            | "svmax"
+                            | "lvmin"
+                            | "lvmax"
+                            | "dvmin"
+                            | "dvmax"
+                            | "vi"
+                            | "vb"
+                    )
+            )
+        }
+        CssValue::Number(n) => *n == 0.0,
+        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        _ => false,
+    }
 }

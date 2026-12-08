@@ -230,7 +230,7 @@ fn is_fraction(s: &str) -> bool {
         && !den.is_empty()
         && num.bytes().all(|b| b.is_ascii_digit())
         && den.bytes().all(|b| b.is_ascii_digit())
-        && den != "0"
+        && den.bytes().any(|b| b != b'0')
 }
 
 pub(super) fn fraction_to_percent(s: &str, negative: bool) -> Option<String> {
@@ -529,16 +529,16 @@ fn compile_layout_and_sizing(
     stem: &str,
     modifier: Option<&CandidateModifier>,
 ) -> Option<Vec<AstNode>> {
-    // Container queries (`@container`, `@container/<name>`, `@container-normal`)
-    if !negative && (stem == "@container" || stem == "@container-normal") {
-        let mut nodes = vec![AstNode::decl(
-            "container-type",
-            if stem == "@container" {
-                "inline-size"
-            } else {
-                "normal"
-            },
-        )];
+    // Container queries (`@container`, `@container/<name>`, `@container-normal`, `@container-size`)
+    if !negative
+        && let Some(ctype) = match stem {
+            "@container" => Some("inline-size"),
+            "@container-normal" => Some("normal"),
+            "@container-size" => Some("size"),
+            _ => None,
+        }
+    {
+        let mut nodes = vec![AstNode::decl("container-type", ctype)];
         if let Some(m) = modifier {
             nodes.push(AstNode::decl("container-name", m.value.clone()));
         }

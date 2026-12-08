@@ -59,66 +59,95 @@ async function openBrowser(browser, work) {
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   )
-  const wsUrl = await new Promise((resolve, reject) => {
-    let buffer = ''
-    const timer = setTimeout(() => reject(new Error(`浏览器没有在 30 秒内就绪：${buffer}`)), 30000)
-    child.stderr.on('data', (chunk) => {
-      buffer += chunk
-      const match = buffer.match(/DevTools listening on (ws:\/\/\S+)/)
-      if (match) {
+  let socket = null
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let buffer = ''
+      const timer = setTimeout(
+        () => reject(new Error(`浏览器没有在 30 秒内就绪：${buffer}`)),
+        30000,
+      )
+      child.stderr.on('data', (chunk) => {
+        buffer += chunk
+        const match = buffer.match(/DevTools listening on (ws:\/\/\S+)/)
+        if (match) {
+          clearTimeout(timer)
+          resolve(match[1])
+        }
+      })
+      child.on('exit', (code) => {
         clearTimeout(timer)
-        resolve(match[1])
-      }
+        reject(new Error(`浏览器提前退出（${code}）：${buffer}`))
+      })
     })
-    child.on('exit', (code) => reject(new Error(`浏览器提前退出（${code}）：${buffer}`)))
-  })
-  const port = new URL(wsUrl).port
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-  const page = targets.find((target) => target.type === 'page')
-  const socket = new WebSocket(page.webSocketDebuggerUrl)
-  await new Promise((resolve, reject) => {
-    socket.onopen = resolve
-    socket.onerror = reject
-  })
-  let nextId = 1
-  const pending = new Map()
-  socket.onmessage = (event) => {
-    const message = JSON.parse(event.data)
-    if (!message.id || !pending.has(message.id)) return
-    const { resolve, reject } = pending.get(message.id)
-    pending.delete(message.id)
-    if (message.error) reject(new Error(`${message.error.message}（${message.error.code}）`))
-    else resolve(message.result)
-  }
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = nextId++
-      pending.set(id, { resolve, reject })
-      socket.send(JSON.stringify({ id, method, params }))
+    const port = new URL(wsUrl).port
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+    const page = targets.find((target) => target.type === 'page')
+    if (!page) throw new Error('未找到可用的 DevTools page 目标')
+    socket = new WebSocket(page.webSocketDebuggerUrl)
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve
+      socket.onerror = reject
     })
-  const evaluate = async (expression) => {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
-    if (result.exceptionDetails) {
-      throw new Error(`页面脚本失败：${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`)
+    let nextId = 1
+    const pending = new Map()
+    socket.onmessage = (event) => {
+      const message = JSON.parse(event.data)
+      if (!message.id || !pending.has(message.id)) return
+      const { resolve, reject } = pending.get(message.id)
+      pending.delete(message.id)
+      if (message.error) reject(new Error(`${message.error.message}（${message.error.code}）`))
+      else resolve(message.result)
     }
-    return result.result.value
-  }
-  await send('Page.enable')
-  await send('DOM.enable')
-  await send('CSS.enable')
-  await send('Runtime.enable')
-  const version = (await send('Browser.getVersion')).product
-  await evaluate(`document.head.innerHTML = '<style id="sheet"></style>'`)
-  return {
-    version,
-    send,
-    evaluate,
-    async close() {
-      socket.close()
-      child.kill()
-      await new Promise((resolve) => child.once('exit', resolve))
-      rmSync(profile, { recursive: true, force: true })
-    },
+    const send = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++
+        pending.set(id, { resolve, reject })
+        socket.send(JSON.stringify({ id, method, params }))
+      })
+    const evaluate = async (expression) => {
+      const result = await send('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      })
+      if (result.exceptionDetails) {
+        throw new Error(
+          `页面脚本失败：${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`,
+        )
+      }
+      return result.result.value
+    }
+    await send('Page.enable')
+    await send('DOM.enable')
+    await send('CSS.enable')
+    await send('Runtime.enable')
+    const version = (await send('Browser.getVersion')).product
+    await evaluate(`document.head.innerHTML = '<style id="sheet"></style>'`)
+    return {
+      version,
+      send,
+      evaluate,
+      async close() {
+        socket.close()
+        child.kill()
+        await new Promise((resolve) => child.once('exit', resolve))
+        rmSync(profile, { recursive: true, force: true })
+      },
+    }
+  } catch (err) {
+    try {
+      socket?.close()
+    } catch {
+      // 忽略关闭阶段二次错误
+    }
+    child.kill()
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve()
+      else child.once('exit', resolve)
+    })
+    rmSync(profile, { recursive: true, force: true })
+    throw err
   }
 }
 
@@ -141,6 +170,7 @@ async function runEntry(session, entry) {
   const width = state.width ?? DEFAULT_VIEWPORT.width
   const media = { ...BASE_MEDIA, ...(state.media ?? {}) }
 
+  const mediaType = state.media_type ?? 'screen'
   await session.send('Emulation.setDeviceMetricsOverride', {
     width,
     height: DEFAULT_VIEWPORT.height,
@@ -148,7 +178,7 @@ async function runEntry(session, entry) {
     mobile: false,
   })
   await session.send('Emulation.setEmulatedMedia', {
-    media: state.media_type ?? 'screen',
+    media: mediaType,
     features: Object.entries(media).map(([name, value]) => ({ name, value })),
   })
 
@@ -156,6 +186,10 @@ async function runEntry(session, entry) {
     const expectedWidth = ${JSON.stringify(width)}
     if (window.innerWidth !== expectedWidth) {
       return 'innerWidth=' + window.innerWidth + ' != ' + expectedWidth
+    }
+    const expectedMedia = ${JSON.stringify(mediaType)}
+    if (!window.matchMedia(expectedMedia).matches) {
+      return 'matchMedia(' + expectedMedia + ') did not match'
     }
     for (const [name, value] of ${JSON.stringify(Object.entries(media))}) {
       const query = '(' + name + ': ' + value + ')'
@@ -205,7 +239,11 @@ async function runEntry(session, entry) {
     const cs = getComputedStyle(probe)
     const out = {}
     for (const prop of ${JSON.stringify(entry.properties_to_check)}) {
-      out[prop] = cs.getPropertyValue(prop)
+      const val = cs.getPropertyValue(prop)
+      if (!val || val.trim() === '') {
+        throw new Error(${JSON.stringify(entry.id)} + ': empty computed value for ' + prop)
+      }
+      out[prop] = val
     }
     return out
   })()`)

@@ -1,17 +1,15 @@
-//! CSS 文本词法分析与 `css!` token 流重建。
+//! CSS 文本词法分析与 `css!` 过程宏 token 流重建。
 //!
 //! 本模块把原始 CSS 文本（`style="…"` 或样式表正文）切成结构化词法单元，同时
-//! 提供把 [`crate::syntax::Token`] 还原成 CSS 文本的入口，保证 `css!` 宏、
-//! inline `style` 文本与样式表共用同一个解析器，不维护第二套词法路径。
-//!
-//! 注意：[`crate::syntax::Token`] 当前不携带字符偏移（空白已被过程宏词法器丢弃），
-//! 因此 [`tokens_to_css`] 依据 CSS 词法规则重建空格（例如把 `.card` + `:` + `hover`
-//! 拼成 `.card:hover`，把 `@property` + `--sheen` 保持空格分隔）；需要区分后代
-//! `.a :hover` 与复合 `.a:hover` 的场景由调用方保留源文本。
+//! 提供把保留前导源码空白边界的 [`MacroToken`] 序列还原成 CSS 文本的 [`tokens_to_css`]
+//! 入口，保证 `css!` 宏、inline `style` 文本与样式表共用同一个解析器，且无需依靠
+//! 启发式猜测来区分复合选择器（`.a.b`、`.card:hover`、`button.primary`）与后代选择器
+//! （`.a .b`、`.card :hover`、`button .primary`）。
 
+use std::borrow::Cow;
 use std::fmt;
 
-use crate::syntax::{Delimiter, Spacing, Token};
+use crate::syntax::Delimiter;
 
 /// 源文本中的字节位置区间。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -168,233 +166,298 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, ParseError> {
     lexer.tokenize_all()
 }
 
-/// 把 [`crate::syntax::Token`] 序列还原为 CSS 文本。
+/// 保留前导源码空白边界的 `css!` 过程宏词法单元。
 ///
-/// Rust 过程宏只在连续标点之间标记 [`Spacing::Joint`]，把 `font-size`、`50%`、
-/// `.card:hover`、`var(--accent)` 拆成独立 token。这里按 CSS 词法规则把它们重新
-/// 拼回单套解析器可消费的文本，保证 `css!` 宏与原始 CSS 文本走同一解析路径。
-pub fn tokens_to_css(tokens: &[Token]) -> String {
-    let mut out = String::new();
-    write_syntax_tokens(tokens, &mut out, false, false);
-    out
+/// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对
+/// 相邻 token 的 `Span::end()` / `Span::start()` 写入 `spaced_before`，使
+/// [`tokens_to_css`] 能无歧义、无猜测地还原选择器组合符、连续负值与字符串字面量。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroToken {
+    /// 与前一兄弟 token 之间是否存在源码空白。
+    pub spaced_before: bool,
+    /// 词法单元载荷。
+    pub kind: MacroTokenKind,
 }
 
-fn write_syntax_tokens(tokens: &[Token], out: &mut String, in_math: bool, in_at_prelude: bool) {
-    let mut at_prelude = in_at_prelude;
-    for (idx, token) in tokens.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| &tokens[i]);
-        let prev2 = idx.checked_sub(2).map(|i| &tokens[i]);
-
-        if matches!(token, Token::Punct { ch: '@', .. }) {
-            at_prelude = true;
-        } else if matches!(
-            token,
-            Token::Group {
-                delimiter: Delimiter::Brace,
-                ..
-            } | Token::Punct { ch: ';', .. }
-        ) {
-            at_prelude = false;
+impl MacroToken {
+    /// 构造标识符 token。
+    pub fn ident(name: impl Into<String>, spaced_before: bool) -> Self {
+        Self {
+            spaced_before,
+            kind: MacroTokenKind::Ident(name.into()),
         }
+    }
 
-        if idx > 0 && needs_space_between(prev, prev2, token, in_math, at_prelude) {
+    /// 构造标点 token。
+    pub const fn punct(ch: char, spaced_before: bool) -> Self {
+        Self {
+            spaced_before,
+            kind: MacroTokenKind::Punct(ch),
+        }
+    }
+
+    /// 构造字面量 token（数字、带单位后缀或 Rust 字符串/原始字符串字面量）。
+    pub fn literal(raw: impl Into<String>, spaced_before: bool) -> Self {
+        Self {
+            spaced_before,
+            kind: MacroTokenKind::Literal(raw.into()),
+        }
+    }
+
+    /// 构造括号组 token。
+    pub const fn group(delimiter: Delimiter, tokens: Vec<Self>, spaced_before: bool) -> Self {
+        Self {
+            spaced_before,
+            kind: MacroTokenKind::Group { delimiter, tokens },
+        }
+    }
+}
+
+/// [`MacroToken`] 的载荷种类。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MacroTokenKind {
+    /// 标识符或关键字。
+    Ident(String),
+    /// 标点符号。
+    Punct(char),
+    /// 字面量（数字、带单位后缀或 Rust 字符串字面量）。
+    Literal(String),
+    /// 括号组。
+    Group {
+        /// 括号种类。
+        delimiter: Delimiter,
+        /// 组内保留空白边界的词法单元。
+        tokens: Vec<MacroToken>,
+    },
+}
+
+const MAX_MACRO_GROUP_DEPTH: usize = 64;
+
+/// 把保留前导空白边界的 [`MacroToken`] 序列无损还原为 CSS 文本。
+///
+/// 空白完全由每个 token 的 `spaced_before` 决定；普通 Rust 字符串字面量按 Rust
+/// 转义规则解码后再按 CSS 字符串语法重新转义，原始字符串 `r"..."`/`r#"..."#` 保留
+/// 内部 CSS 反斜杠转义（仅转义引号与换行），字节串/C 串字面量返回 [`ParseError`]。
+///
+/// # Errors
+///
+/// 遇到非法 Rust 字符串转义、字节串/C 串字面量或括号嵌套过深时返回 [`ParseError`]。
+pub fn tokens_to_css(tokens: &[MacroToken]) -> Result<String, ParseError> {
+    let mut out = String::new();
+    write_macro_tokens(tokens, &mut out, 0)?;
+    Ok(out)
+}
+
+fn write_macro_tokens(
+    tokens: &[MacroToken],
+    out: &mut String,
+    depth: usize,
+) -> Result<(), ParseError> {
+    if depth > MAX_MACRO_GROUP_DEPTH {
+        return Err(ParseError::new(
+            "macro token group nesting exceeds maximum depth",
+            0,
+        ));
+    }
+    for (idx, token) in tokens.iter().enumerate() {
+        if token.spaced_before && (idx > 0 || depth > 0) {
             out.push(' ');
         }
-
-        match token {
-            Token::Ident(ident) => out.push_str(ident),
-            Token::Literal(lit) => out.push_str(&normalize_rust_literal(lit)),
-            Token::Punct { ch, .. } => out.push(*ch),
-            Token::Group { delimiter, tokens } => {
+        match &token.kind {
+            MacroTokenKind::Ident(ident) => out.push_str(ident),
+            MacroTokenKind::Punct(ch) => out.push(*ch),
+            MacroTokenKind::Literal(lit) => out.push_str(&normalize_rust_literal(lit)?),
+            MacroTokenKind::Group { delimiter, tokens } => {
                 let (open, close) = match delimiter {
                     Delimiter::Parenthesis => ('(', ')'),
                     Delimiter::Bracket => ('[', ']'),
                     Delimiter::Brace => ('{', '}'),
                 };
-                let (child_math, child_at_prelude) = match delimiter {
-                    Delimiter::Parenthesis => {
-                        let fn_name = match prev {
-                            Some(Token::Ident(name)) => Some(name.as_str()),
-                            _ => None,
-                        };
-                        let next_math = match fn_name {
-                            Some(n)
-                                if n.eq_ignore_ascii_case("calc")
-                                    || n.eq_ignore_ascii_case("min")
-                                    || n.eq_ignore_ascii_case("max")
-                                    || n.eq_ignore_ascii_case("clamp") =>
-                            {
-                                true
-                            }
-                            Some(n) if n.eq_ignore_ascii_case("var") => false,
-                            _ => in_math,
-                        };
-                        // 括号内的 `and`/`or`/`not (...)` 由 `is_logic_kw` 处理；
-                        // 关闭 `at_prelude`，避免 `@supports (color: oklch(...))` 在函数名与 `(` 间插空白。
-                        (next_math, false)
-                    }
-                    Delimiter::Bracket | Delimiter::Brace => (false, false),
-                };
                 out.push(open);
-                write_syntax_tokens(tokens, out, child_math, child_at_prelude);
+                write_macro_tokens(tokens, out, depth + 1)?;
                 out.push(close);
             }
         }
     }
+    Ok(())
 }
 
-fn needs_space_between(
-    prev: Option<&Token>,
-    prev2: Option<&Token>,
-    curr: &Token,
-    in_math: bool,
-    at_prelude: bool,
-) -> bool {
-    let Some(prev) = prev else {
-        return false;
-    };
-    if matches!(
-        prev,
-        Token::Punct {
-            spacing: Spacing::Joint,
-            ..
-        }
-    ) {
-        return false;
-    }
-    // `;`、`,`、`:`、`%` 不在前置插空白（例如 `50%`、`.card:hover`、`color:red;`）。
-    if matches!(
-        curr,
-        Token::Punct {
-            ch: ';' | ',' | ':' | '%',
-            ..
-        }
-    ) {
-        return false;
-    }
-    // `@`、`.`、`#`、`!`、`:` 紧接标识符、字面量或连字符（`@media`、`.card`、`#fff`、`!important`、`:hover`）。
-    if matches!(
-        prev,
-        Token::Punct {
-            ch: '@' | '.' | '#' | '!' | ':',
-            ..
-        }
-    ) && !matches!(
-        curr,
-        Token::Group {
-            delimiter: Delimiter::Brace,
-            ..
-        }
-    ) {
-        return false;
-    }
-    // 复合属性选择器 `.card[data-open]` / `[a][b]` 不插空白。
-    if matches!(
-        curr,
-        Token::Group {
-            delimiter: Delimiter::Bracket,
-            ..
-        }
-    ) && matches!(
-        prev,
-        Token::Ident(_)
-            | Token::Literal(_)
-            | Token::Group {
-                delimiter: Delimiter::Bracket,
-                ..
-            }
-    ) {
-        return false;
-    }
-    // 函数调用 `var(...)`、`oklch(...)`、`:not(...)` 紧接 `(`；at-rule 条件关键字除外。
-    if matches!(
-        curr,
-        Token::Group {
-            delimiter: Delimiter::Parenthesis,
-            ..
-        }
-    ) && let Token::Ident(name) = prev
+/// 将 Rust 字面量规范化为 CSS 文本：
+/// - 字节串 `b"..."`/`br"..."` 与 C 串 `c"..."`/`cr"..."` 拒绝；
+/// - 原始字符串 `r"..."`/`r#"..."#` 保留内部 CSS 反斜杠转义（如 `r"\201C"` -> `"\201C"`），仅转义 `"`、换行与尾部奇反斜杠；
+/// - 普通 Rust 字符串 `"..."` 先按 Rust 字符串语法解码转义（如 `"a\nb"`），再按 CSS 字符串语法转义；
+/// - 其余数字/带单位字面量（如 `0.25rem`、`8px`）原样透传。
+fn normalize_rust_literal(lit: &str) -> Result<Cow<'_, str>, ParseError> {
+    if lit.starts_with("b\"")
+        || lit.starts_with("br\"")
+        || lit.starts_with("br#")
+        || lit.starts_with("c\"")
+        || lit.starts_with("cr\"")
+        || lit.starts_with("cr#")
     {
-        let preceded_by_colon = matches!(prev2, Some(Token::Punct { ch: ':', .. }));
-        let is_logic_kw = name.eq_ignore_ascii_case("and")
-            || name.eq_ignore_ascii_case("or")
-            || name.eq_ignore_ascii_case("only")
-            || (name.eq_ignore_ascii_case("not") && !preceded_by_colon);
-        let is_selector_fn = name.eq_ignore_ascii_case("selector");
-        return is_logic_kw || (at_prelude && !is_selector_fn && !preceded_by_colon);
+        return Err(ParseError::new(
+            format!("byte/C string literal `{lit}` is not a valid CSS string"),
+            0,
+        ));
     }
-    // 连字符拼接：非数学上下文里的 `foo-bar` / `my-2xl-card` / `--accent` / `-4px`，
-    // 以及数学表达式里的一元负号 `calc(-1 * 8px)`。
-    // 注意 `@property --name` / `@keyframes -name` 处不能把 at-rule 名和后续 `-` 粘连。
-    if matches!(curr, Token::Punct { ch: '-', .. }) {
-        if !in_math {
-            let is_at_keyword = matches!(prev2, Some(Token::Punct { ch: '@', .. }))
-                && matches!(
-                    prev,
-                    Token::Ident(kw)
-                        if kw.eq_ignore_ascii_case("property")
-                            || kw.eq_ignore_ascii_case("keyframes")
-                            || kw.eq_ignore_ascii_case("media")
-                            || kw.eq_ignore_ascii_case("container")
-                            || kw.eq_ignore_ascii_case("supports")
-                );
-            if is_at_keyword {
-                return true;
+
+    // 原始 Rust 字符串：`r"..."` / `r#"..."#`
+    if let Some(rest) = lit.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after = &rest[hashes..];
+        if let Some(body) = after.strip_prefix('"') {
+            let suffix = format!("\"{}", "#".repeat(hashes));
+            let Some(inner) = body.strip_suffix(&suffix) else {
+                return Err(ParseError::new("unterminated raw string literal", 0));
+            };
+            let mut out = String::with_capacity(inner.len() + 2);
+            out.push('"');
+            let mut trailing_backslashes = 0usize;
+            for ch in inner.chars() {
+                match ch {
+                    '\\' => {
+                        trailing_backslashes += 1;
+                        out.push('\\');
+                    }
+                    '"' => {
+                        if trailing_backslashes & 1 == 0 {
+                            out.push('\\');
+                        }
+                        out.push('"');
+                        trailing_backslashes = 0;
+                    }
+                    '\n' => {
+                        out.push_str("\\A ");
+                        trailing_backslashes = 0;
+                    }
+                    '\r' => {
+                        out.push_str("\\D ");
+                        trailing_backslashes = 0;
+                    }
+                    '\x0C' => {
+                        out.push_str("\\C ");
+                        trailing_backslashes = 0;
+                    }
+                    c => {
+                        out.push(c);
+                        trailing_backslashes = 0;
+                    }
+                }
             }
-            let prev_is_ident = matches!(prev, Token::Ident(_));
-            let prev_is_dashed_lit = matches!(prev, Token::Literal(_))
-                && matches!(prev2, Some(Token::Punct { ch: '-', .. }));
-            if prev_is_ident || prev_is_dashed_lit {
-                return false;
+            if trailing_backslashes & 1 == 1 {
+                out.push('\\');
+            }
+            out.push('"');
+            return Ok(Cow::Owned(out));
+        }
+    }
+
+    // 普通 Rust 字符串：`"..."`
+    if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let decoded = decode_rust_string_body(inner)?;
+        let mut out = String::with_capacity(decoded.len() + 2);
+        out.push('"');
+        for ch in decoded.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\A "),
+                '\r' => out.push_str("\\D "),
+                '\x0C' => out.push_str("\\C "),
+                '\0' => out.push_str("\\0 "),
+                c => out.push(c),
             }
         }
-        return true;
+        out.push('"');
+        return Ok(Cow::Owned(out));
     }
-    if matches!(prev, Token::Punct { ch: '-', .. }) {
-        if !in_math {
-            return !matches!(curr, Token::Ident(_) | Token::Literal(_));
-        }
-        // `calc(...)` 里仅当前一个是运算符或开头时视为一元负号。
-        let unary = prev2.is_none()
-            || matches!(
-                prev2,
-                Some(Token::Punct {
-                    ch: '+' | '-' | '*' | '/' | ',',
-                    ..
-                })
-            );
-        return !unary;
-    }
-    true
+
+    Ok(Cow::Borrowed(lit))
 }
 
-/// 把 Rust 原始字符串字面量（如 `r"foo"` / `r#"a"b"#`）规范化为标准 CSS 双引号字符串；
-/// 其余字面量（数字、带单位后缀如 `0.25rem`/`8px`、普通字符串）原样返回。
-fn normalize_rust_literal(lit: &str) -> std::borrow::Cow<'_, str> {
-    let Some(rest) = lit.strip_prefix('r') else {
-        return std::borrow::Cow::Borrowed(lit);
-    };
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    let after = &rest[hashes..];
-    let Some(body) = after.strip_prefix('"') else {
-        return std::borrow::Cow::Borrowed(lit);
-    };
-    let suffix = format!("\"{}", "#".repeat(hashes));
-    let Some(inner) = body.strip_suffix(&suffix) else {
-        return std::borrow::Cow::Borrowed(lit);
-    };
-    let mut escaped = String::with_capacity(inner.len() + 2);
-    escaped.push('"');
-    for ch in inner.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\A "),
-            c => escaped.push(c),
+fn decode_rust_string_body(inner: &str) -> Result<String, ParseError> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err(ParseError::new("unterminated escape in string literal", 0));
+        };
+        match esc {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            '0' => out.push('\0'),
+            '\n' => {
+                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let Some(h1) = chars.next() else {
+                    return Err(ParseError::new("incomplete `\\x` escape in string", 0));
+                };
+                let Some(h2) = chars.next() else {
+                    return Err(ParseError::new("incomplete `\\x` escape in string", 0));
+                };
+                let hex = format!("{h1}{h2}");
+                let val = u8::from_str_radix(&hex, 16)
+                    .map_err(|_| ParseError::new(format!("invalid `\\x{hex}` escape"), 0))?;
+                if val > 0x7f {
+                    return Err(ParseError::new(
+                        format!("non-ASCII `\\x{hex}` escape in Rust string"),
+                        0,
+                    ));
+                }
+                out.push(char::from(val));
+            }
+            'u' => {
+                if chars.next() != Some('{') {
+                    return Err(ParseError::new("expected `{` after `\\u` in string", 0));
+                }
+                let mut hex = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if c != '_' {
+                        hex.push(c);
+                    }
+                }
+                if !closed || hex.is_empty() || hex.len() > 6 {
+                    return Err(ParseError::new("invalid `\\u{...}` escape in string", 0));
+                }
+                let cp = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| ParseError::new(format!("invalid `\\u{{{hex}}}` escape"), 0))?;
+                let decoded = char::from_u32(cp)
+                    .ok_or_else(|| ParseError::new("invalid Unicode scalar in `\\u{...}`", 0))?;
+                out.push(decoded);
+            }
+            other => {
+                return Err(ParseError::new(
+                    format!("unsupported Rust string escape `\\{other}`"),
+                    0,
+                ));
+            }
         }
     }
-    escaped.push('"');
-    std::borrow::Cow::Owned(escaped)
+    Ok(out)
 }
 
 struct Lexer<'a> {

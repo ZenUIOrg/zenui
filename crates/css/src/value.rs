@@ -483,13 +483,18 @@ pub enum CssValue {
     },
     /// 单个未归类的标点（例如 `/` 分隔符用于 `font-size/line-height` 或 `grid-column: 1 / 3`）。
     Delim(char),
+    /// 非十六进制颜色的 `#name` 哈希记号（如 `url(#icon)` 或自定义属性中的符号引用）。
+    Hash(String),
 }
+
+/// CSS 值表达式允许的最大嵌套深度（括号/函数/`calc()`），防止病态输入引发栈溢出。
+pub const MAX_VALUE_DEPTH: usize = 64;
 
 /// 解析一条 CSS 声明的值部分（不含末尾 `!important`）。
 ///
 /// # Errors
 ///
-/// 词法非法、括号未闭合或 `var()` / `oklch()` / `color-mix()` / `calc()` 参数格式错误时
+/// 词法非法、括号未闭合、嵌套超限或 `var()` / `oklch()` / `color-mix()` / `calc()` 参数格式错误时
 /// 返回 [`ParseError`]。
 pub fn parse_value(input: &str) -> Result<CssValue, ParseError> {
     let tokens = tokenize(input)?;
@@ -502,6 +507,16 @@ pub fn parse_value(input: &str) -> Result<CssValue, ParseError> {
 ///
 /// 同 [`parse_value`]。
 pub fn parse_value_tokens(tokens: &[SpannedToken]) -> Result<CssValue, ParseError> {
+    parse_value_tokens_depth(tokens, 0)
+}
+
+fn parse_value_tokens_depth(tokens: &[SpannedToken], depth: usize) -> Result<CssValue, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS value nesting exceeds maximum depth",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let trimmed = trim_ws(tokens);
     if trimmed.is_empty() {
         return Ok(CssValue::Empty);
@@ -510,14 +525,14 @@ pub fn parse_value_tokens(tokens: &[SpannedToken]) -> Result<CssValue, ParseErro
     if comma_groups.len() > 1 {
         let mut items = Vec::with_capacity(comma_groups.len());
         for group in comma_groups {
-            items.push(parse_space_list(group)?);
+            items.push(parse_space_list_depth(group, depth)?);
         }
         return Ok(CssValue::List {
             separator: ListSeparator::Comma,
             items,
         });
     }
-    parse_space_list(comma_groups[0])
+    parse_space_list_depth(comma_groups[0], depth)
 }
 
 /// 尝试将十六进制字符串（不含 `#`）解码为 sRGB RGBA8。
@@ -554,6 +569,16 @@ pub fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
 /// 按 CSS Color 4 匹配全部 148 个标准命名色与 `transparent`。
 pub fn lookup_named_color(name: &str) -> Option<(&'static str, [u8; 4])> {
     crate::named_colors::lookup_named_color(name)
+}
+
+/// 按规范名查找标准命名色在只读表中的紧凑下标（供紧凑声明无损保留命名色拼写）。
+pub fn lookup_named_color_index(name: &str) -> Option<u8> {
+    crate::named_colors::lookup_named_color_index(name)
+}
+
+/// 按紧凑下标取回标准命名色的规范名与 sRGB RGBA8。
+pub fn named_color_by_index(index: u8) -> Option<(&'static str, [u8; 4])> {
+    crate::named_colors::named_color_by_index(index)
 }
 
 fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
@@ -601,7 +626,13 @@ fn split_top_level_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]
     Ok(parts)
 }
 
-fn parse_space_list(tokens: &[SpannedToken]) -> Result<CssValue, ParseError> {
+fn parse_space_list_depth(tokens: &[SpannedToken], depth: usize) -> Result<CssValue, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS value nesting exceeds maximum depth",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let tokens = trim_ws(tokens);
     if tokens.is_empty() {
         return Ok(CssValue::Empty);
@@ -613,7 +644,7 @@ fn parse_space_list(tokens: &[SpannedToken]) -> Result<CssValue, ParseError> {
             pos += 1;
             continue;
         }
-        let item = parse_component(tokens, &mut pos)?;
+        let item = parse_component_depth(tokens, &mut pos, depth)?;
         items.push(item);
     }
     // 识别 `number / number` 比例语法（例如 `aspect-ratio: 16 / 9`）。
@@ -636,7 +667,11 @@ fn parse_space_list(tokens: &[SpannedToken]) -> Result<CssValue, ParseError> {
     }
 }
 
-fn parse_component(tokens: &[SpannedToken], pos: &mut usize) -> Result<CssValue, ParseError> {
+fn parse_component_depth(
+    tokens: &[SpannedToken],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
     let tok = &tokens[*pos];
     match &tok.token {
         CssToken::Ident(name) => {
@@ -667,10 +702,7 @@ fn parse_component(tokens: &[SpannedToken], pos: &mut usize) -> Result<CssValue,
             if let Some(rgba) = parse_hex_color(value) {
                 Ok(CssValue::Color(CssColor::Hex(rgba)))
             } else {
-                Err(ParseError::new(
-                    format!("invalid hex color `#{value}`"),
-                    tok.span.offset,
-                ))
+                Ok(CssValue::Hash(value.clone()))
             }
         }
         CssToken::Function(name) => {
@@ -678,7 +710,7 @@ fn parse_component(tokens: &[SpannedToken], pos: &mut usize) -> Result<CssValue,
             let lower = name.to_ascii_lowercase();
             *pos += 1;
             let inner = take_paren_slice(tokens, pos, fn_offset)?;
-            parse_function(&lower, inner, fn_offset)
+            parse_function_depth(&lower, inner, fn_offset, depth + 1)
         }
         CssToken::Delim(ch) => {
             *pos += 1;
@@ -688,13 +720,13 @@ fn parse_component(tokens: &[SpannedToken], pos: &mut usize) -> Result<CssValue,
             let offset = tok.span.offset;
             *pos += 1;
             let inner = take_paren_slice(tokens, pos, offset)?;
-            parse_value_tokens(inner)
+            parse_value_tokens_depth(inner, depth + 1)
         }
         CssToken::LeftBracket => {
             let offset = tok.span.offset;
             *pos += 1;
             let inner = take_bracket_slice(tokens, pos, offset)?;
-            parse_value_tokens(inner)
+            parse_value_tokens_depth(inner, depth + 1)
         }
         other => Err(ParseError::new(
             format!("unexpected token `{other:?}` in CSS value"),
@@ -782,19 +814,27 @@ fn take_bracket_slice<'a>(
     ))
 }
 
-fn parse_function(
+fn parse_function_depth(
     name: &str,
     inner: &[SpannedToken],
     offset: usize,
+    depth: usize,
 ) -> Result<CssValue, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS value nesting exceeds maximum depth",
+            offset,
+        ));
+    }
     match name {
-        "var" => parse_var(inner, offset),
-        "calc" => Ok(CssValue::Calc(parse_calc_expr(inner, offset)?)),
+        "url" => parse_url_function(inner, offset),
+        "var" => parse_var_depth(inner, offset, depth),
+        "calc" => Ok(CssValue::Calc(parse_calc_expr_depth(inner, offset, depth)?)),
         "min" => {
             let parts = split_top_level_commas(inner)?;
             let mut exprs = Vec::with_capacity(parts.len());
             for part in parts {
-                exprs.push(parse_calc_expr(part, offset)?);
+                exprs.push(parse_calc_expr_depth(part, offset, depth)?);
             }
             Ok(CssValue::Calc(CalcExpr::Min(exprs)))
         }
@@ -802,7 +842,7 @@ fn parse_function(
             let parts = split_top_level_commas(inner)?;
             let mut exprs = Vec::with_capacity(parts.len());
             for part in parts {
-                exprs.push(parse_calc_expr(part, offset)?);
+                exprs.push(parse_calc_expr_depth(part, offset, depth)?);
             }
             Ok(CssValue::Calc(CalcExpr::Max(exprs)))
         }
@@ -815,21 +855,21 @@ fn parse_function(
                 ));
             }
             Ok(CssValue::Calc(CalcExpr::Clamp(
-                Box::new(parse_calc_expr(parts[0], offset)?),
-                Box::new(parse_calc_expr(parts[1], offset)?),
-                Box::new(parse_calc_expr(parts[2], offset)?),
+                Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
+                Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
+                Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
             )))
         }
-        "rgb" | "rgba" => parse_rgb(inner, offset),
-        "hsl" | "hsla" => parse_hsl(inner, offset),
-        "oklch" => parse_oklch(inner, offset),
-        "color-mix" => parse_color_mix(inner, offset),
+        "rgb" | "rgba" => parse_rgb(inner, offset, depth),
+        "hsl" | "hsla" => parse_hsl(inner, offset, depth),
+        "oklch" => parse_oklch(inner, offset, depth),
+        "color-mix" => parse_color_mix(inner, offset, depth),
         _ => {
             let parts = split_top_level_commas(inner)?;
             let mut args = Vec::new();
             for part in parts {
                 if !trim_ws(part).is_empty() {
-                    args.push(parse_space_list(part)?);
+                    args.push(parse_space_list_depth(part, depth)?);
                 }
             }
             Ok(CssValue::Function {
@@ -840,7 +880,70 @@ fn parse_function(
     }
 }
 
-fn parse_var(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
+/// 解析 `url("...")` 与未加引号的 `url(https://...)` / `url(#icon)` / `url(data:...)`。
+fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
+    let trimmed = trim_ws(inner);
+    if trimmed.is_empty() {
+        return Err(ParseError::new("empty `url()` argument", offset));
+    }
+    if let [
+        SpannedToken {
+            token: CssToken::String(s),
+            ..
+        },
+    ] = trimmed
+    {
+        return Ok(CssValue::Function {
+            name: "url".to_owned(),
+            args: vec![CssValue::String(s.clone())],
+        });
+    }
+    let mut url = String::new();
+    for tok in trimmed {
+        match &tok.token {
+            CssToken::Ident(s) => url.push_str(s),
+            CssToken::Number { raw, .. }
+            | CssToken::Percentage { raw, .. }
+            | CssToken::Dimension { raw, .. } => url.push_str(raw),
+            CssToken::Hash { value, .. } => {
+                url.push('#');
+                url.push_str(value);
+            }
+            CssToken::AtKeyword(s) => {
+                url.push('@');
+                url.push_str(s);
+            }
+            CssToken::Colon => url.push(':'),
+            CssToken::Semicolon => url.push(';'),
+            CssToken::Comma => url.push(','),
+            CssToken::LeftBracket => url.push('['),
+            CssToken::RightBracket => url.push(']'),
+            CssToken::Delim(c) => url.push(*c),
+            CssToken::Whitespace
+            | CssToken::String(_)
+            | CssToken::LeftParen
+            | CssToken::RightParen
+            | CssToken::LeftBrace
+            | CssToken::RightBrace
+            | CssToken::Function(_) => {
+                return Err(ParseError::new(
+                    "invalid unquoted `url()` token (quote the URL if it contains spaces or parentheses)",
+                    tok.span.offset,
+                ));
+            }
+        }
+    }
+    Ok(CssValue::Function {
+        name: "url".to_owned(),
+        args: vec![CssValue::String(url)],
+    })
+}
+
+fn parse_var_depth(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
     let trimmed = trim_ws(inner);
     let Some(SpannedToken {
         token: CssToken::Ident(name),
@@ -871,7 +974,7 @@ fn parse_var(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseErr
             rest[0].span.offset,
         ));
     }
-    let fallback = parse_value_tokens(&rest[1..])?;
+    let fallback = parse_value_tokens_depth(&rest[1..], depth + 1)?;
     Ok(CssValue::Var {
         name: name.clone(),
         fallback: Some(Box::new(fallback)),
@@ -882,12 +985,13 @@ fn parse_channel_color_args(
     inner: &[SpannedToken],
     offset: usize,
     fn_name: &str,
+    depth: usize,
 ) -> Result<(CssValue, CssValue, CssValue, Option<CssValue>), ParseError> {
     let comma_parts = split_top_level_commas(inner)?;
     if comma_parts.len() == 3 || comma_parts.len() == 4 {
-        let a = parse_space_list(comma_parts[0])?;
-        let b = parse_space_list(comma_parts[1])?;
-        let c = parse_space_list(comma_parts[2])?;
+        let a = parse_space_list_depth(comma_parts[0], depth)?;
+        let b = parse_space_list_depth(comma_parts[1], depth)?;
+        let c = parse_space_list_depth(comma_parts[2], depth)?;
         if matches!(a, CssValue::Empty)
             || matches!(b, CssValue::Empty)
             || matches!(c, CssValue::Empty)
@@ -898,7 +1002,7 @@ fn parse_channel_color_args(
             ));
         }
         let alpha = if comma_parts.len() == 4 {
-            let al = parse_space_list(comma_parts[3])?;
+            let al = parse_space_list_depth(comma_parts[3], depth)?;
             if matches!(al, CssValue::Empty) {
                 return Err(ParseError::new(
                     format!("empty alpha channel in `{fn_name}()`"),
@@ -925,7 +1029,7 @@ fn parse_channel_color_args(
             pos += 1;
             continue;
         }
-        items.push(parse_component(slice, &mut pos)?);
+        items.push(parse_component_depth(slice, &mut pos, depth)?);
     }
     if items.len() == 3 {
         if items.iter().any(|v| matches!(v, CssValue::Delim('/'))) {
@@ -961,8 +1065,8 @@ fn parse_channel_color_args(
     ))
 }
 
-fn parse_rgb(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
-    let (r, g, b, alpha) = parse_channel_color_args(inner, offset, "rgb")?;
+fn parse_rgb(inner: &[SpannedToken], offset: usize, depth: usize) -> Result<CssValue, ParseError> {
+    let (r, g, b, alpha) = parse_channel_color_args(inner, offset, "rgb", depth)?;
     Ok(CssValue::Color(CssColor::Rgb {
         r: Box::new(r),
         g: Box::new(g),
@@ -971,8 +1075,8 @@ fn parse_rgb(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseErr
     }))
 }
 
-fn parse_hsl(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
-    let (h, s, l, alpha) = parse_channel_color_args(inner, offset, "hsl")?;
+fn parse_hsl(inner: &[SpannedToken], offset: usize, depth: usize) -> Result<CssValue, ParseError> {
+    let (h, s, l, alpha) = parse_channel_color_args(inner, offset, "hsl", depth)?;
     Ok(CssValue::Color(CssColor::Hsl {
         h: Box::new(h),
         s: Box::new(s),
@@ -981,8 +1085,12 @@ fn parse_hsl(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseErr
     }))
 }
 
-fn parse_oklch(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
-    let (l, c, h, alpha) = parse_channel_color_args(inner, offset, "oklch")?;
+fn parse_oklch(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    let (l, c, h, alpha) = parse_channel_color_args(inner, offset, "oklch", depth)?;
     Ok(CssValue::Color(CssColor::Oklch {
         l: Box::new(l),
         c: Box::new(c),
@@ -991,7 +1099,11 @@ fn parse_oklch(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseE
     }))
 }
 
-fn parse_color_mix(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
+fn parse_color_mix(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
     let parts = split_top_level_commas(inner)?;
     if parts.len() != 3 {
         return Err(ParseError::new(
@@ -1051,8 +1163,8 @@ fn parse_color_mix(inner: &[SpannedToken], offset: usize) -> Result<CssValue, Pa
             ));
         }
     };
-    let left = parse_color_mix_stop(parts[1], offset)?;
-    let right = parse_color_mix_stop(parts[2], offset)?;
+    let left = parse_color_mix_stop(parts[1], offset, depth)?;
+    let right = parse_color_mix_stop(parts[2], offset, depth)?;
     Ok(CssValue::Color(CssColor::ColorMix {
         space,
         hue_method,
@@ -1064,8 +1176,9 @@ fn parse_color_mix(inner: &[SpannedToken], offset: usize) -> Result<CssValue, Pa
 fn parse_color_mix_stop(
     tokens: &[SpannedToken],
     offset: usize,
+    depth: usize,
 ) -> Result<ColorMixStop, ParseError> {
-    let value = parse_space_list(tokens)?;
+    let value = parse_space_list_depth(tokens, depth)?;
     match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -1107,8 +1220,22 @@ fn parse_color_mix_stop(
     }
 }
 
-fn parse_calc_expr(tokens: &[SpannedToken], offset: usize) -> Result<CalcExpr, ParseError> {
-    let mut parser = CalcParser { tokens, pos: 0 };
+fn parse_calc_expr_depth(
+    tokens: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CalcExpr, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS calc nesting exceeds maximum depth",
+            offset,
+        ));
+    }
+    let mut parser = CalcParser {
+        tokens,
+        pos: 0,
+        depth,
+    };
     let expr = parser.parse_sum(offset)?;
     parser.skip_ws();
     if let Some(tok) = parser.peek() {
@@ -1123,6 +1250,7 @@ fn parse_calc_expr(tokens: &[SpannedToken], offset: usize) -> Result<CalcExpr, P
 struct CalcParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> CalcParser<'a> {
@@ -1189,11 +1317,29 @@ impl<'a> CalcParser<'a> {
         match self.peek().map(|t| &t.token) {
             Some(CssToken::Delim('+')) => {
                 self.pos += 1;
-                self.parse_unary(offset)
+                if self.depth >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS calc nesting exceeds maximum depth",
+                        offset,
+                    ));
+                }
+                self.depth += 1;
+                let expr = self.parse_unary(offset);
+                self.depth -= 1;
+                expr
             }
             Some(CssToken::Delim('-')) => {
                 self.pos += 1;
-                Ok(CalcExpr::Neg(Box::new(self.parse_unary(offset)?)))
+                if self.depth >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS calc nesting exceeds maximum depth",
+                        offset,
+                    ));
+                }
+                self.depth += 1;
+                let expr = self.parse_unary(offset);
+                self.depth -= 1;
+                Ok(CalcExpr::Neg(Box::new(expr?)))
             }
             _ => self.parse_atom(offset),
         }
@@ -1245,15 +1391,15 @@ impl<'a> CalcParser<'a> {
             CssToken::LeftParen => {
                 self.pos += 1;
                 let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
-                parse_calc_expr(inner, tok_offset)
+                parse_calc_expr_depth(inner, tok_offset, self.depth + 1)
             }
             CssToken::Function(name) => {
                 let lower = name.to_ascii_lowercase();
                 self.pos += 1;
                 let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
                 match lower.as_str() {
-                    "calc" => parse_calc_expr(inner, tok_offset),
-                    "var" => match parse_var(inner, tok_offset)? {
+                    "calc" => parse_calc_expr_depth(inner, tok_offset, self.depth + 1),
+                    "var" => match parse_var_depth(inner, tok_offset, self.depth + 1)? {
                         CssValue::Var { name, fallback } => Ok(CalcExpr::Var { name, fallback }),
                         _ => unreachable!(),
                     },
@@ -1261,7 +1407,7 @@ impl<'a> CalcParser<'a> {
                         let parts = split_top_level_commas(inner)?;
                         let mut exprs = Vec::with_capacity(parts.len());
                         for part in parts {
-                            exprs.push(parse_calc_expr(part, tok_offset)?);
+                            exprs.push(parse_calc_expr_depth(part, tok_offset, self.depth + 1)?);
                         }
                         Ok(CalcExpr::Min(exprs))
                     }
@@ -1269,7 +1415,7 @@ impl<'a> CalcParser<'a> {
                         let parts = split_top_level_commas(inner)?;
                         let mut exprs = Vec::with_capacity(parts.len());
                         for part in parts {
-                            exprs.push(parse_calc_expr(part, tok_offset)?);
+                            exprs.push(parse_calc_expr_depth(part, tok_offset, self.depth + 1)?);
                         }
                         Ok(CalcExpr::Max(exprs))
                     }
@@ -1282,9 +1428,9 @@ impl<'a> CalcParser<'a> {
                             ));
                         }
                         Ok(CalcExpr::Clamp(
-                            Box::new(parse_calc_expr(parts[0], tok_offset)?),
-                            Box::new(parse_calc_expr(parts[1], tok_offset)?),
-                            Box::new(parse_calc_expr(parts[2], tok_offset)?),
+                            Box::new(parse_calc_expr_depth(parts[0], tok_offset, self.depth + 1)?),
+                            Box::new(parse_calc_expr_depth(parts[1], tok_offset, self.depth + 1)?),
+                            Box::new(parse_calc_expr_depth(parts[2], tok_offset, self.depth + 1)?),
                         ))
                     }
                     other => Err(ParseError::new(

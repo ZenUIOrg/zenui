@@ -23,7 +23,7 @@ pub mod selector;
 pub mod syntax;
 pub mod value;
 
-pub use lexer::{ParseError, Span};
+pub use lexer::{MacroToken, MacroTokenKind, ParseError, Span};
 pub use parser::{
     ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
     parse_inline_style, parse_stylesheet,
