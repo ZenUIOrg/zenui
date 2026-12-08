@@ -9,7 +9,10 @@ use crate::at_rule::{
     parse_container_query, parse_media_query_list, parse_supports_condition,
 };
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize, tokens_to_css};
-use crate::selector::{SelectorList, SelectorProfile, parse_selector_list};
+use crate::selector::{
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
+    SelectorProfile, SimpleSelector, parse_selector_list,
+};
 use crate::syntax::Token as SyntaxToken;
 use crate::value::{CssValue, parse_value_tokens};
 
@@ -42,7 +45,7 @@ pub struct ParsedDeclaration {
 /// 样式表中的一条顶层或展开后的规则。
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParsedRule {
-    /// 样式规则：选择器 + 声明列表 + 生效所需外层条件。
+    /// 样式规则：选择器 + 声明列表 + 生效所需外层条件（以及 `FullCascade` 的可选 `@layer` 名）。
     Style {
         /// 选择器列表。
         selector: SelectorList,
@@ -50,6 +53,8 @@ pub enum ParsedRule {
         declarations: Vec<ParsedDeclaration>,
         /// 包围本规则的条件链（由外到内）。
         conditions: Vec<RuleCondition>,
+        /// 若规则位于 `@layer <name> { … }` 中（仅 `FullCascade`），记录层名。
+        layer: Option<String>,
     },
     /// `@keyframes` 关键帧定义。
     Keyframes(KeyframesRule),
@@ -64,6 +69,8 @@ pub struct ParsedSheet {
     pub rules: Vec<ParsedRule>,
     /// 样式规则选择器声明的 class hook（按首次出现去重）。
     pub hooks: Vec<String>,
+    /// `FullCascade` 下 `@layer a, b, c;` 或 `@layer name { … }` 声明的层顺序。
+    pub layer_order: Vec<String>,
 }
 
 /// 解析 inline `style="…"` 声明列表。
@@ -89,7 +96,7 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
     let tokens = tokenize(input)?;
     let mut sheet = ParsedSheet::default();
     let mut pos = 0;
-    parse_rule_list(input, &tokens, &mut pos, profile, &[], &mut sheet)?;
+    parse_rule_list(input, &tokens, &mut pos, profile, &[], None, &mut sheet)?;
     Ok(sheet)
 }
 
@@ -112,6 +119,7 @@ fn parse_rule_list(
     pos: &mut usize,
     profile: SelectorProfile,
     conditions: &[RuleCondition],
+    layer: Option<&str>,
     sheet: &mut ParsedSheet,
 ) -> Result<(), ParseError> {
     while *pos < tokens.len() {
@@ -123,7 +131,8 @@ fn parse_rule_list(
             let at_offset = tokens[*pos].span.offset;
             let lower = name.to_ascii_lowercase();
             *pos += 1;
-            let (prelude, block) = take_prelude_and_block(src, tokens, pos, at_offset)?;
+            let (prelude_tokens, prelude, block) =
+                take_prelude_and_block(src, tokens, pos, at_offset)?;
             match lower.as_str() {
                 "media" => {
                     let Some(block) = block else {
@@ -136,7 +145,7 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, sheet)?;
+                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
                 }
                 "container" => {
                     let Some(block) = block else {
@@ -149,7 +158,7 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Container(cq));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, sheet)?;
+                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
                 }
                 "supports" => {
                     let Some(block) = block else {
@@ -162,7 +171,7 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, sheet)?;
+                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
                 }
                 "starting-style" => {
                     let Some(block) = block else {
@@ -171,7 +180,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    if !prelude.trim().is_empty() {
+                    if !trim_ws(prelude_tokens).is_empty() {
                         return Err(ParseError::new(
                             "`@starting-style` does not take a prelude",
                             at_offset,
@@ -180,7 +189,7 @@ fn parse_rule_list(
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::StartingStyle);
                     let mut sub_pos = 0;
-                    parse_rule_list(src, block, &mut sub_pos, profile, &next, sheet)?;
+                    parse_rule_list(src, block, &mut sub_pos, profile, &next, layer, sheet)?;
                 }
                 "keyframes" => {
                     let Some(block) = block else {
@@ -189,10 +198,20 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let kf_name = prelude.trim();
-                    if kf_name.is_empty() {
-                        return Err(ParseError::new("`@keyframes` requires a name", at_offset));
-                    }
+                    let kf_name = match trim_ws(prelude_tokens) {
+                        [
+                            SpannedToken {
+                                token: CssToken::Ident(n) | CssToken::String(n),
+                                ..
+                            },
+                        ] if !n.is_empty() => n.as_str(),
+                        _ => {
+                            return Err(ParseError::new(
+                                "`@keyframes` requires a single identifier or string name",
+                                at_offset,
+                            ));
+                        }
+                    };
                     let kf = parse_keyframes_block(src, kf_name, block, at_offset)?;
                     sheet.rules.push(ParsedRule::Keyframes(kf));
                 }
@@ -203,20 +222,48 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let prop_name = prelude.trim();
-                    if !prop_name.starts_with("--") || prop_name.len() < 3 {
-                        return Err(ParseError::new(
-                            format!("`@property` name `{prop_name}` must start with `--`"),
-                            at_offset,
-                        ));
-                    }
+                    let prop_name = match trim_ws(prelude_tokens) {
+                        [
+                            SpannedToken {
+                                token: CssToken::Ident(n),
+                                ..
+                            },
+                        ] if n.starts_with("--") && n.len() >= 3 => n.as_str(),
+                        _ => {
+                            return Err(ParseError::new(
+                                "`@property` requires a single `--custom-property` identifier",
+                                at_offset,
+                            ));
+                        }
+                    };
                     let rule = parse_property_block(src, prop_name, block, at_offset)?;
                     sheet.rules.push(ParsedRule::Property(rule));
                 }
                 "layer" if profile == SelectorProfile::FullCascade => {
+                    let names = parse_layer_names(prelude_tokens);
                     if let Some(block) = block {
+                        let next_layer = names.first().map(String::as_str).or(layer);
+                        if let Some(ln) = next_layer
+                            && !sheet.layer_order.iter().any(|existing| existing == ln)
+                        {
+                            sheet.layer_order.push(ln.to_owned());
+                        }
                         let mut sub_pos = 0;
-                        parse_rule_list(src, block, &mut sub_pos, profile, conditions, sheet)?;
+                        parse_rule_list(
+                            src,
+                            block,
+                            &mut sub_pos,
+                            profile,
+                            conditions,
+                            next_layer,
+                            sheet,
+                        )?;
+                    } else {
+                        for ln in names {
+                            if !sheet.layer_order.iter().any(|existing| existing == &ln) {
+                                sheet.layer_order.push(ln);
+                            }
+                        }
                     }
                 }
                 other => {
@@ -234,7 +281,8 @@ fn parse_rule_list(
         }
 
         let rule_start = tokens[*pos].span.offset;
-        let (selector_text, block) = take_prelude_and_block(src, tokens, pos, rule_start)?;
+        let (_sel_tokens, selector_text, block) =
+            take_prelude_and_block(src, tokens, pos, rule_start)?;
         let Some(block) = block else {
             return Err(ParseError::new(
                 "expected `{ … }` declaration block after selector",
@@ -244,25 +292,27 @@ fn parse_rule_list(
         let selector = parse_selector_list(selector_text.trim(), profile)?;
         selector.collect_class_hooks(&mut sheet.hooks);
         if profile == SelectorProfile::FullCascade {
-            parse_style_block_with_nesting(src, block, selector, conditions, sheet)?;
+            parse_style_block_with_nesting(src, block, selector, conditions, layer, sheet)?;
         } else {
             let declarations = parse_declaration_list(src, block, true)?;
             sheet.rules.push(ParsedRule::Style {
                 selector,
                 declarations,
                 conditions: conditions.to_vec(),
+                layer: layer.map(str::to_owned),
             });
         }
     }
     Ok(())
 }
 
-/// 在 `FullCascade` 下解析可能含嵌套 at-rule / 嵌套选择器的样式规则体（如 Tailwind 生成输出）。
+/// 在 `FullCascade` 下解析可能含嵌套 at-rule / 嵌套选择器的样式规则体（按 CSS Nesting Level 1 展开）。
 fn parse_style_block_with_nesting(
     src: &str,
     block: &[SpannedToken],
     selector: SelectorList,
     conditions: &[RuleCondition],
+    layer: Option<&str>,
     sheet: &mut ParsedSheet,
 ) -> Result<(), ParseError> {
     let mut own_decl_tokens = Vec::new();
@@ -279,7 +329,7 @@ fn parse_style_block_with_nesting(
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
-            let (prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
+            let (_pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
             if let Some(at_block) = at_block {
                 let cond = match lower.as_str() {
                     "media" => Some(RuleCondition::Media(parse_media_query_list(
@@ -306,8 +356,10 @@ fn parse_style_block_with_nesting(
                         at_block,
                         selector.clone(),
                         &next,
+                        layer,
                         &mut sub_sheet,
                     )?;
+                    merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
                     nested_rules.extend(sub_sheet.rules);
                 }
             }
@@ -334,20 +386,24 @@ fn parse_style_block_with_nesting(
         }
         if saw_brace {
             let mut nested_pos = item_start;
-            let (nested_sel_text, nested_block) =
+            let (_pt, nested_sel_text, nested_block) =
                 take_prelude_and_block(src, block, &mut nested_pos, block[item_start].span.offset)?;
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
-                let nested_sel =
+                let raw_nested_sel =
                     parse_selector_list(nested_sel_text.trim(), SelectorProfile::FullCascade)?;
+                let composed_sel = desugar_nested_selector_list(&selector, &raw_nested_sel);
+                composed_sel.collect_class_hooks(&mut sheet.hooks);
                 let mut sub_sheet = ParsedSheet::default();
                 parse_style_block_with_nesting(
                     src,
                     nested_block,
-                    nested_sel,
+                    composed_sel,
                     conditions,
+                    layer,
                     &mut sub_sheet,
                 )?;
+                merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
                 nested_rules.extend(sub_sheet.rules);
             }
         } else {
@@ -360,6 +416,7 @@ fn parse_style_block_with_nesting(
             selector,
             declarations,
             conditions: conditions.to_vec(),
+            layer: layer.map(str::to_owned),
         });
     }
     sheet.rules.extend(nested_rules);
@@ -413,6 +470,12 @@ fn parse_property_block(
             }
         }
     }
+    if rule.syntax.is_none() || rule.inherits.is_none() {
+        return Err(ParseError::new(
+            "`@property` requires both `syntax` and `inherits` descriptors",
+            offset,
+        ));
+    }
     Ok(rule)
 }
 
@@ -430,32 +493,15 @@ fn parse_keyframes_block(
             break;
         }
         let stop_offset = block[pos].span.offset;
-        let (sel_text, stop_block) = take_prelude_and_block(src, block, &mut pos, stop_offset)?;
+        let (stop_tokens, _sel_text, stop_block) =
+            take_prelude_and_block(src, block, &mut pos, stop_offset)?;
         let Some(stop_block) = stop_block else {
             return Err(ParseError::new(
                 "expected `{ … }` block after keyframe stop selector",
                 stop_offset,
             ));
         };
-        let mut offsets = Vec::new();
-        for part in sel_text.split(',') {
-            let part = part.trim();
-            if part.eq_ignore_ascii_case("from") {
-                offsets.push(0.0);
-            } else if part.eq_ignore_ascii_case("to") {
-                offsets.push(100.0);
-            } else if let Some(num) = part.strip_suffix('%') {
-                let pct: f64 = num.trim().parse().map_err(|_| {
-                    ParseError::new(format!("invalid keyframe stop `{part}`"), stop_offset)
-                })?;
-                offsets.push(pct);
-            } else {
-                return Err(ParseError::new(
-                    format!("invalid keyframe stop `{part}`"),
-                    stop_offset,
-                ));
-            }
-        }
+        let offsets = parse_keyframe_offsets(stop_tokens, stop_offset)?;
         if offsets.is_empty() {
             return Err(ParseError::new("empty keyframe stop", at_offset));
         }
@@ -474,6 +520,175 @@ fn parse_keyframes_block(
         name: name.to_owned(),
         stops,
     })
+}
+
+fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<f64>, ParseError> {
+    let mut offsets = Vec::new();
+    for segment in tokens.split(|t| matches!(t.token, CssToken::Comma)) {
+        let trimmed = trim_ws(segment);
+        match trimmed {
+            [
+                SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                },
+            ] if kw.eq_ignore_ascii_case("from") => offsets.push(0.0),
+            [
+                SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                },
+            ] if kw.eq_ignore_ascii_case("to") => offsets.push(100.0),
+            [
+                SpannedToken {
+                    token: CssToken::Percentage { value, .. },
+                    span,
+                },
+            ] => {
+                if !value.is_finite() || !(0.0..=100.0).contains(value) {
+                    return Err(ParseError::new(
+                        format!("keyframe stop `{value}%` must be within `0%..=100%`"),
+                        span.offset,
+                    ));
+                }
+                offsets.push(*value);
+            }
+            _ => {
+                return Err(ParseError::new(
+                    "invalid keyframe stop: expected `from`, `to`, or a `0%..=100%` percentage",
+                    trimmed.first().map_or(offset, |t| t.span.offset),
+                ));
+            }
+        }
+    }
+    Ok(offsets)
+}
+
+fn parse_layer_names(tokens: &[SpannedToken]) -> Vec<String> {
+    let mut names = Vec::new();
+    for seg in tokens.split(|t| matches!(t.token, CssToken::Comma)) {
+        let mut name = String::new();
+        for tok in trim_ws(seg) {
+            match &tok.token {
+                CssToken::Ident(s) => name.push_str(s),
+                CssToken::Delim('.') => name.push('.'),
+                _ => {}
+            }
+        }
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn merge_hooks(dst: &mut Vec<String>, src: &[String]) {
+    for h in src {
+        if !dst.iter().any(|existing| existing == h) {
+            dst.push(h.clone());
+        }
+    }
+}
+
+/// 按 CSS Nesting Level 1 把嵌套选择器相对父选择器展开：
+/// - 若子选择器含 `&`，每处 `&` 替换为 `:is(<parent>)`（保留最大特异性）；
+/// - 若子选择器不含 `&`，作为隐式后代选择器前置 `:is(<parent>) `。
+fn desugar_nested_selector_list(parent: &SelectorList, nested: &SelectorList) -> SelectorList {
+    let selectors = nested
+        .selectors
+        .iter()
+        .map(|sel| {
+            let mut replaced = false;
+            let desugared = replace_nesting_in_complex(sel, parent, &mut replaced);
+            if replaced {
+                desugared
+            } else {
+                let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
+                tail.push((Combinator::Descendant, desugared.head));
+                tail.extend(desugared.tail);
+                ComplexSelector {
+                    head: CompoundSelector {
+                        element: None,
+                        simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(
+                            parent.selectors.clone(),
+                        ))],
+                        pseudo_element: None,
+                    },
+                    tail,
+                }
+            }
+        })
+        .collect();
+    SelectorList { selectors }
+}
+
+fn replace_nesting_in_complex(
+    sel: &ComplexSelector,
+    parent: &SelectorList,
+    replaced: &mut bool,
+) -> ComplexSelector {
+    ComplexSelector {
+        head: replace_nesting_in_compound(&sel.head, parent, replaced),
+        tail: sel
+            .tail
+            .iter()
+            .map(|(comb, comp)| (*comb, replace_nesting_in_compound(comp, parent, replaced)))
+            .collect(),
+    }
+}
+
+fn replace_nesting_in_compound(
+    comp: &CompoundSelector,
+    parent: &SelectorList,
+    replaced: &mut bool,
+) -> CompoundSelector {
+    let simples = comp
+        .simples
+        .iter()
+        .map(|s| match s {
+            SimpleSelector::Nesting => {
+                *replaced = true;
+                SimpleSelector::PseudoClass(PseudoClass::Is(parent.selectors.clone()))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Is(list)) => {
+                SimpleSelector::PseudoClass(PseudoClass::Is(
+                    list.iter()
+                        .map(|c| replace_nesting_in_complex(c, parent, replaced))
+                        .collect(),
+                ))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Where(list)) => {
+                SimpleSelector::PseudoClass(PseudoClass::Where(
+                    list.iter()
+                        .map(|c| replace_nesting_in_complex(c, parent, replaced))
+                        .collect(),
+                ))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
+                SimpleSelector::PseudoClass(PseudoClass::Not(
+                    list.iter()
+                        .map(|c| replace_nesting_in_complex(c, parent, replaced))
+                        .collect(),
+                ))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
+                SimpleSelector::PseudoClass(PseudoClass::Has(
+                    list.iter()
+                        .map(|rel| RelativeSelector {
+                            leading: rel.leading,
+                            selector: replace_nesting_in_complex(&rel.selector, parent, replaced),
+                        })
+                        .collect(),
+                ))
+            }
+            other => other.clone(),
+        })
+        .collect();
+    CompoundSelector {
+        element: comp.element.clone(),
+        simples,
+        pseudo_element: comp.pseudo_element.clone(),
+    }
 }
 
 fn parse_declaration_list(
@@ -562,6 +777,12 @@ fn parse_single_declaration(
             }
         }
     }
+    if value_tokens.is_empty() && !property.starts_with("--") {
+        return Err(ParseError::new(
+            format!("missing value for property `{property}`"),
+            prop_span.offset,
+        ));
+    }
     let raw_value = slice_source(src, value_tokens);
     let value = parse_value_tokens(value_tokens)?;
     Ok(ParsedDeclaration {
@@ -572,12 +793,14 @@ fn parse_single_declaration(
     })
 }
 
+type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);
+
 fn take_prelude_and_block<'a>(
     src: &'a str,
     tokens: &'a [SpannedToken],
     pos: &mut usize,
     start_offset: usize,
-) -> Result<(&'a str, Option<&'a [SpannedToken]>), ParseError> {
+) -> Result<PreludeAndBlock<'a>, ParseError> {
     let prelude_start = *pos;
     let mut depth = 0usize;
     while *pos < tokens.len() {
@@ -585,12 +808,14 @@ fn take_prelude_and_block<'a>(
             CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
             CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
             CssToken::Semicolon if depth == 0 => {
-                let prelude = slice_source_ref(src, &tokens[prelude_start..*pos]);
+                let prelude_tokens = &tokens[prelude_start..*pos];
+                let prelude = slice_source_ref(src, prelude_tokens);
                 *pos += 1;
-                return Ok((prelude, None));
+                return Ok((prelude_tokens, prelude, None));
             }
             CssToken::LeftBrace if depth == 0 => {
-                let prelude = slice_source_ref(src, &tokens[prelude_start..*pos]);
+                let prelude_tokens = &tokens[prelude_start..*pos];
+                let prelude = slice_source_ref(src, prelude_tokens);
                 let brace_offset = tokens[*pos].span.offset;
                 *pos += 1;
                 let body_start = *pos;
@@ -603,7 +828,7 @@ fn take_prelude_and_block<'a>(
                             if brace_depth == 0 {
                                 let block = &tokens[body_start..*pos];
                                 *pos += 1;
-                                return Ok((prelude, Some(block)));
+                                return Ok((prelude_tokens, prelude, Some(block)));
                             }
                         }
                         _ => {}
@@ -846,5 +1071,191 @@ mod tests {
         assert!(matches!(declarations[1].value, CssValue::Calc(_)));
         assert_eq!(declarations[2].property, "opacity");
         assert!(declarations[2].important);
+    }
+
+    #[test]
+    fn parse_css_tokens_handles_property_at_rule_and_raw_strings() {
+        use crate::syntax::{Delimiter, Spacing, Token};
+        let p = |ch: char| Token::Punct {
+            ch,
+            spacing: Spacing::Alone,
+        };
+        let pj = |ch: char| Token::Punct {
+            ch,
+            spacing: Spacing::Joint,
+        };
+        let id = |s: &str| Token::Ident(s.to_owned());
+        let lit = |s: &str| Token::Literal(s.to_owned());
+
+        let tokens = vec![
+            // @property --sheen { syntax: r#"<color>"#; inherits: false; initial-value: transparent; }
+            p('@'),
+            id("property"),
+            pj('-'),
+            p('-'),
+            id("sheen"),
+            Token::Group {
+                delimiter: Delimiter::Brace,
+                tokens: vec![
+                    id("syntax"),
+                    p(':'),
+                    lit(r##"r#"<color>"#"##),
+                    p(';'),
+                    id("inherits"),
+                    p(':'),
+                    id("false"),
+                    p(';'),
+                    id("initial"),
+                    p('-'),
+                    id("value"),
+                    p(':'),
+                    id("transparent"),
+                    p(';'),
+                ],
+            },
+        ];
+        let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
+        assert_eq!(sheet.rules.len(), 1);
+        let ParsedRule::Property(prop) = &sheet.rules[0] else {
+            panic!("expected @property rule");
+        };
+        assert_eq!(prop.name, "--sheen");
+        assert_eq!(prop.syntax.as_deref(), Some("<color>"));
+        assert_eq!(prop.inherits, Some(false));
+        assert_eq!(prop.initial_value.as_deref(), Some("transparent"));
+    }
+
+    #[test]
+    fn full_cascade_desugars_nested_selectors_specificity_hooks_and_layers() {
+        let css = r#"
+            @layer base, utilities;
+            @layer utilities {
+                #hero { &:hover { color: red; } }
+                .a.b { .c { padding: 4px; } }
+            }
+        "#;
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        assert_eq!(sheet.layer_order, vec!["base", "utilities"]);
+        assert_eq!(sheet.hooks, vec!["a", "b", "c"]);
+        assert_eq!(sheet.rules.len(), 2);
+
+        let ParsedRule::Style {
+            selector: s0,
+            layer: l0,
+            ..
+        } = &sheet.rules[0]
+        else {
+            panic!("expected style rule 0");
+        };
+        assert_eq!(l0.as_deref(), Some("utilities"));
+        assert_eq!(s0.max_specificity().as_array(), [1, 1, 0]);
+
+        let ParsedRule::Style {
+            selector: s1,
+            layer: l1,
+            ..
+        } = &sheet.rules[1]
+        else {
+            panic!("expected style rule 1");
+        };
+        assert_eq!(l1.as_deref(), Some("utilities"));
+        assert_eq!(s1.max_specificity().as_array(), [0, 3, 0]);
+    }
+
+    #[test]
+    fn rejects_invalid_at_rules_colors_and_selectors() {
+        use crate::selector::parse_selector_list;
+        use crate::value::{HueInterpolationMethod, parse_value};
+
+        // At-rules with comments in preludes still succeed; invalid preludes/descriptors fail.
+        assert!(
+            parse_stylesheet(
+                "@starting-style /* comment */ { .a { opacity: 0; } }",
+                SelectorProfile::Restricted
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_stylesheet(
+                "@keyframes /* spin */ spin { from /* 0 */ { opacity: 0; } to { opacity: 1; } }",
+                SelectorProfile::Restricted
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_stylesheet(
+                "@media not { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@media (40rem <= width > 64rem) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@property --bad name { syntax: \"*\"; inherits: false; }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@property --missing-desc { syntax: \"*\"; }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@keyframes k { 120% { opacity: 0; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@keyframes k { NaN% { opacity: 0; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stylesheet(
+                "@supports ((display: flex) extra) { .a { color: red; } }",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+
+        // Color channels & color-mix hue interpolation validation.
+        assert!(parse_value("rgb(var(--ch) / 0.5)").is_err());
+        assert!(parse_value("oklch(0.5 / 0.2)").is_err());
+        assert!(parse_value("rgb(255, , 0)").is_err());
+        assert!(parse_value("color-mix(in oklab garbage, red, blue)").is_err());
+        assert!(parse_value("color-mix(in oklab longer hue, red, blue)").is_err());
+        assert!(matches!(
+            parse_value("color-mix(in oklch longer hue, red, blue)").unwrap(),
+            CssValue::Color(CssColor::ColorMix {
+                space: ColorSpace::Oklch,
+                hue_method: Some(HueInterpolationMethod::Longer),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_value("dodgerblue").unwrap(),
+            CssValue::Color(CssColor::Named {
+                name: "dodgerblue",
+                ..
+            })
+        ));
+
+        // Selector An+B missing sign and pseudo-element inside :not() rejected.
+        assert!(parse_selector_list(".a:nth-child(2n 1)", SelectorProfile::Restricted).is_err());
+        assert!(parse_selector_list(".a:not(::before)", SelectorProfile::FullCascade).is_err());
     }
 }

@@ -5,10 +5,13 @@
   "entry_count": 29,
   "files": {
     "raw-css.json": {
-      "sha256": "61e660ca2a199d1d837c7362baaeac751cccfac51d2ba0b2bc64fdb25b345759"
+      "sha256": "5c8169714de15b73b3a6d8ca6f2a975dc188fa34b3fc2534d1aa705be3ff0996"
     },
     "raw-css-spec.mjs": {
-      "sha256": "bf759f6e55b16fba86141c1324aa1b65329c3bf760b14b6e222f8e47850782c3"
+      "sha256": "e55ee6ff88c8fb701612be8e372e87fa3acba2182aeef11d54e384be63bf3bc6"
+    },
+    "generate-raw-css.mjs": {
+      "sha256": "cdc6706964ec4472c3fa8c973c14a7ac4ded636130324aae96c36cec747500c9"
     }
   },
   "command": "node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus"

@@ -1,7 +1,7 @@
 //! Tailwind CSS 4.3.5 Rust 比较器、前端与 614 条语料全量交叉验证测试。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use zenui_css::parser::{ParsedRule, parse_inline_style, parse_stylesheet};
 use zenui_css::selector::SelectorProfile;
@@ -9,7 +9,9 @@ use zenui_style::cascade::{CapabilityMatrix, CapabilityStatus, Decl};
 
 use crate::digest::sha256_hex;
 
-use crate::order::{AstNode, Variant, VariantValue, VariantValueKind, natural_compare};
+use crate::order::{
+    AstNode, Variant, VariantMask, VariantValue, VariantValueKind, natural_compare,
+};
 use crate::properties::{TW_PROPERTIES, get_tw_property};
 use crate::tables::vectors;
 use crate::utility::DesignSystem;
@@ -369,6 +371,7 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
     let mut order_mismatches = Vec::new();
     let mut specificity_mismatches = Vec::new();
     let mut parse_failures = Vec::new();
+    let mut property_mismatches = Vec::new();
 
     for entry in entries {
         let id = entry["id"].as_str().unwrap();
@@ -489,9 +492,69 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                             }
                         }
                     }
-                    if !found_specs.contains(&expected) {
+                    let max_spec = found_specs.iter().copied().max();
+                    if max_spec != Some(expected) {
                         specificity_mismatches.push(format!(
-                            "{id}: `{cls}` expected specificity {expected:?}, parsed {found_specs:?}"
+                            "{id}: `{cls}` expected max specificity {expected:?}, parsed {found_specs:?}"
+                        ));
+                    }
+                }
+            }
+
+            // 5. 验证每条有效候选通过 `DesignSystem::compile_candidate` 产出的标准 CSS 属性名集合
+            //    与 `corpus.json` 真实 Tailwind 4.3.5 产出的标准属性名集合一致。
+            if let Some(class_order_obj) = entry["class_order"].as_object() {
+                let mut ds = DesignSystem::new();
+                for (cls, rank) in class_order_obj {
+                    if rank.is_null() {
+                        continue;
+                    }
+                    let mut expected_props = BTreeSet::new();
+                    for rule in &sheet.rules {
+                        if let ParsedRule::Style {
+                            selector,
+                            declarations,
+                            ..
+                        } = rule
+                        {
+                            let mut hooks = Vec::new();
+                            selector.collect_class_hooks(&mut hooks);
+                            if hooks.iter().any(|h| h == cls) {
+                                for decl in declarations {
+                                    if !decl.property.starts_with("--") {
+                                        expected_props.insert(decl.property.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if expected_props.is_empty() {
+                        continue;
+                    }
+                    let Some(compiled) = ds.compile_candidate(cls) else {
+                        property_mismatches
+                            .push(format!("{id}: `{cls}` failed to compile in DesignSystem"));
+                        continue;
+                    };
+                    let mut actual_props = BTreeSet::new();
+                    collect_ast_std_properties(&compiled.nodes, &mut actual_props);
+                    // Tailwind `before:` / `after:` 变体在规则包装阶段注入 `content: var(--tw-content)`，
+                    // 而非工具本体产出；核对 `expected_props` 确实包含 `content` 后再比对工具自身属性。
+                    let has_pseudo_content_variant = compiled.candidate.variants.iter().any(|v| {
+                        matches!(v, Variant::Static { root } if root == "before" || root == "after")
+                    });
+                    if has_pseudo_content_variant {
+                        assert!(
+                            expected_props.contains("content"),
+                            "{id}: `{cls}` with before:/after: expected Tailwind to inject `content`"
+                        );
+                        if !actual_props.contains("content") {
+                            expected_props.remove("content");
+                        }
+                    }
+                    if actual_props != expected_props {
+                        property_mismatches.push(format!(
+                            "{id}: `{cls}` properties mismatch: expected {expected_props:?}, got {actual_props:?}"
                         ));
                     }
                 }
@@ -532,6 +595,17 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
             .collect::<Vec<_>>()
             .join("\n")
     );
+    assert!(
+        property_mismatches.is_empty(),
+        "{} compiled property mismatches against corpus.json:\n{}",
+        property_mismatches.len(),
+        property_mismatches
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 
     // 验证 TW_PROPERTIES 表按名字严格有序且每条都能转成 PropertyRule。
     for pair in TW_PROPERTIES.windows(2) {
@@ -546,6 +620,26 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
         let rule = def.to_property_rule();
         assert_eq!(rule.name, def.name);
         assert_eq!(rule.inherits, Some(def.inherits));
+    }
+}
+
+fn collect_ast_std_properties(nodes: &[AstNode], out: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            AstNode::Declaration {
+                property,
+                value: Some(_),
+                ..
+            } => {
+                if !property.starts_with("--") {
+                    out.insert(property.clone());
+                }
+            }
+            AstNode::Rule { nodes, .. }
+            | AstNode::AtRule { nodes, .. }
+            | AstNode::AtRoot { nodes } => collect_ast_std_properties(nodes, out),
+            AstNode::Declaration { value: None, .. } => {}
+        }
     }
 }
 
@@ -568,9 +662,14 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "dark:p-2",
         "rounded-lg",
         "border",
-        "shadow-sm",
         "opacity-50",
+        "@container",
+        "@container/card",
+        "transition-transform",
+        "transition-shadow",
+        "has-[:checked]:text-blue-500",
         "[--sheen:oklch(1_0_0/0.35)]",
+        "[box-shadow:0_2px_4px_#000]",
     ] {
         let compiled = ds
             .compile_checked(ok_cls, CapabilityMatrix::CURRENT)
@@ -578,33 +677,55 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         assert!(compiled.is_some(), "`{ok_cls}` should compile");
     }
 
-    // 永久不支持或延后步骤的工具在 CURRENT 被显式拒绝，但在 FULL_CASCADE 通过。
-    let rejected = [
-        ("inline-flex", false),
-        ("text-balance", false),
-        ("backdrop-blur-sm", false),
-        ("m-4", true),
-        ("blur-sm", true),
-        ("before:content-['x']", true),
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
+    let deferred = [
+        ("m-4", "S02"),
+        ("shadow-sm", "S03"),
+        ("before:content-['x']", "S03"),
+        ("placeholder-red-500", "S03"),
+        ("[&::before]:p-4", "S03"),
+        ("blur-sm", "S05"),
+        ("text-balance", "S08"),
+        ("backdrop-blur-sm", "S09"),
+        ("[backdrop-filter:blur(8px]", "S09"),
     ];
-    for (cls, expect_deferred) in rejected {
+    for (cls, expected_step) in deferred {
+        let err = ds
+            .compile_checked(cls, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("expected `{cls}` to be deferred in S01"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
+            "`{cls}` should be Deferred({expected_step}), got {:?}",
+            err.status
+        );
+        assert!(
+            ds.compile_checked(cls, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "`{cls}` should pass FULL_CASCADE"
+        );
+    }
+
+    // 永久不支持或畸形输入必须闭默认拒绝（fail-closed）并给出建议。
+    let unsupported = [
+        "inline-flex",
+        "[&::marker]:p-4",
+        "[&:visited]:p-4",
+        "has-[:has(.a)]:p-4",
+        "[color:;]",
+        "[color:rgb(1,2]",
+        "[color:red;filter:blur(4px)]",
+    ];
+    for cls in unsupported {
         let err = ds
             .compile_checked(cls, CapabilityMatrix::CURRENT)
             .expect_err(&format!("expected `{cls}` to be rejected in S01"));
-        if expect_deferred {
-            assert!(
-                matches!(err.status, CapabilityStatus::Deferred { .. }),
-                "`{cls}` should be Deferred, got {:?}",
-                err.status
-            );
-        } else {
-            assert!(
-                matches!(err.status, CapabilityStatus::Unsupported { .. }),
-                "`{cls}` should be Unsupported, got {:?}",
-                err.status
-            );
-            assert!(err.suggestion().is_some(), "`{cls}` must give a suggestion");
-        }
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{cls}` should be Unsupported, got {:?}",
+            err.status
+        );
+        assert!(err.suggestion().is_some(), "`{cls}` must give a suggestion");
         assert!(
             ds.compile_checked(cls, CapabilityMatrix::FULL_CASCADE)
                 .unwrap()
@@ -615,9 +736,310 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
 }
 
 #[test]
+fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
+    // 1. natural_compare 在超过 IEEE-754 f64 53 位尾数精度时与 JS `Number(a) - Number(b)` 对齐。
+    assert_eq!(
+        natural_compare("100000000000000000000", "99999999999999999999").signum(),
+        -1
+    );
+
+    // 2. get_variant_order 在非反对称修饰符对与同值断点复合变体上保持严格弱序、不 panic 且确定性。
+    let mut ds = DesignSystem::new();
+    let _ = ds.parse_variant("group-hover/foo");
+    let _ = ds.parse_variant("group-hover/[foo]");
+    let _ = ds.parse_variant("group-md/foo");
+    let _ = ds.parse_variant("group-min-md/foo");
+    let (gen1, order1) = ds.get_variant_order();
+    assert!(order1.len() >= 4);
+    let (gen2, _) = ds.get_variant_order();
+    assert_eq!(gen1, gen2, "repeated get_variant_order must hit cache");
+    ds.register_static_variant("custom-v", 10);
+    let (gen3, _) = ds.get_variant_order();
+    assert_ne!(
+        gen1, gen3,
+        "register_static_variant must invalidate cached variant order"
+    );
+
+    // 3. VariantMask 高于 63 位（多字）比较单调有序。
+    let mut m0 = VariantMask::empty();
+    m0.set_bit(0);
+    let mut m63 = VariantMask::empty();
+    m63.set_bit(63);
+    let mut m64 = VariantMask::empty();
+    m64.set_bit(64);
+    let mut m130 = VariantMask::empty();
+    m130.set_bit(130);
+    assert!(VariantMask::empty() < m0);
+    assert!(m0 < m63);
+    assert!(m63 < m64);
+    assert!(m64 < m130);
+
+    // 4. 自定义主题断点同步刷新注册表：自定义 `--breakpoint-tablet` 可编译，被移除的默认 `md:` 被拒。
+    let mut custom_ds =
+        DesignSystem::with_theme(&[("--breakpoint-tablet", "50rem"), ("--spacing", "0.25rem")]);
+    assert!(custom_ds.compile_candidate("tablet:p-4").is_some());
+    assert!(custom_ds.compile_candidate("md:p-4").is_none());
+
+    // 5. 空后缀与非法混合模式必须返回 None。
+    let mut ds = DesignSystem::new();
+    for invalid in [
+        "border-",
+        "border-t-",
+        "z-",
+        "order-",
+        "opacity-",
+        "rotate-",
+        "ring-",
+        "ring-offset-",
+        "outline-",
+        "outline-offset-",
+        "grid-cols-",
+        "grid-rows-",
+        "col-span-",
+        "row-span-",
+        "columns-",
+        "duration-",
+        "delay-",
+        "scale-",
+        "brightness-",
+        "contrast-",
+        "saturate-",
+        "hue-rotate-",
+        "skew-x-",
+        "skew-y-",
+        "line-clamp-",
+        "decoration-",
+        "underline-offset-",
+        "stroke-",
+        "mix-blend-bogus",
+        "bg-blend-bogus",
+        "w-none",
+        "size-screen",
+        "[_]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(invalid).is_none(),
+            "`{invalid}` must not compile"
+        );
+    }
+
+    // 6. 变体栈深度与复合嵌套深度上限防止病态输入。
+    let too_many_variants = format!("{}p-4", "hover:".repeat(65));
+    assert!(ds.compile_candidate(&too_many_variants).is_none());
+    let too_deep_compound = format!("{}hover:p-4", "in-".repeat(20));
+    assert!(ds.compile_candidate(&too_deep_compound).is_none());
+
+    // 7. 尺寸轴向、数据类型提示、下划线解码、透明度与阴影/渐变精确展开。
+    let decl_val = |ds: &mut DesignSystem, cls: &str, prop: &str| -> String {
+        let compiled = ds
+            .compile_candidate(cls)
+            .unwrap_or_else(|| panic!("`{cls}` failed to compile"));
+        compiled
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                AstNode::Declaration {
+                    property,
+                    value: Some(v),
+                    ..
+                } if property == prop => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.nodes))
+    };
+    assert_eq!(decl_val(&mut ds, "w-screen", "width"), "100vw");
+    assert_eq!(decl_val(&mut ds, "h-screen", "height"), "100vh");
+    assert_eq!(decl_val(&mut ds, "min-h-screen", "min-height"), "100vh");
+    assert_eq!(decl_val(&mut ds, "max-w-none", "max-width"), "none");
+    assert_eq!(
+        decl_val(&mut ds, "text-[length:var(--my-fs)]", "font-size"),
+        "var(--my-fs)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-[color:red]", "background-color"),
+        "red"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-[url(a_b.png)]", "background-image"),
+        "url(a_b.png)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "p-[var(--my_var)]", "padding"),
+        "var(--my_var)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "p-[var(--my_var,1px_2px)]", "padding"),
+        "var(--my_var,1px 2px)"
+    );
+    assert_eq!(decl_val(&mut ds, "border-[3px]", "border-width"), "3px");
+    assert_eq!(decl_val(&mut ds, "outline-[3px]", "outline-width"), "3px");
+    assert_eq!(decl_val(&mut ds, "stroke-[3px]", "stroke-width"), "3px");
+    assert!(
+        decl_val(&mut ds, "ring-[3px]", "--tw-ring-shadow").contains("calc(3px + "),
+        "ring-[3px] should emit ring width"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "shadow-[0_4px_12px_#000]", "--tw-shadow"),
+        "0 4px 12px var(--tw-shadow-color, #000)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "shadow-sm/50", "--tw-shadow-alpha"),
+        "50%"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "shadow-sm", "--tw-shadow"),
+        "0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 1px 2px -1px var(--tw-shadow-color, rgb(0 0 0 / 0.1))"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "shadow-red-500", "--tw-shadow-color"),
+        "color-mix(in oklab, var(--color-red-500) var(--tw-shadow-alpha), transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "text-shadow-sm", "text-shadow"),
+        "0px 1px 0px var(--tw-text-shadow-color, rgb(0 0 0 / 0.075)), 0px 1px 1px var(--tw-text-shadow-color, rgb(0 0 0 / 0.075)), 0px 2px 2px var(--tw-text-shadow-color, rgb(0 0 0 / 0.075))"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "drop-shadow-md", "--tw-drop-shadow-size"),
+        "drop-shadow(0 3px 3px var(--tw-drop-shadow-color, rgb(0 0 0 / 0.12)))"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-red-500/[0.31]", "background-color"),
+        "color-mix(in oklab, var(--color-red-500) 31%, transparent)"
+    );
+    for opaque in ["bg-red-500/100", "bg-red-500/[1]", "bg-red-500/[100%]"] {
+        assert_eq!(
+            decl_val(&mut ds, opaque, "background-color"),
+            "var(--color-red-500)",
+            "`{opaque}` must short-circuit 100% opacity"
+        );
+    }
+    assert_eq!(
+        decl_val(&mut ds, "bg-radial", "--tw-gradient-position"),
+        "in oklab"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-radial", "background-image"),
+        "radial-gradient(var(--tw-gradient-stops))"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-conic", "--tw-gradient-position"),
+        "in oklab"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-conic", "background-image"),
+        "conic-gradient(var(--tw-gradient-stops))"
+    );
+    assert_eq!(
+        decl_val(
+            &mut ds,
+            "bg-linear-[90deg,transparent,var(--sheen),transparent]",
+            "--tw-gradient-position"
+        ),
+        "90deg,transparent,var(--sheen),transparent"
+    );
+    assert_eq!(
+        decl_val(
+            &mut ds,
+            "bg-linear-[90deg,transparent,var(--sheen),transparent]",
+            "background-image"
+        ),
+        "linear-gradient(var(--tw-gradient-stops,90deg,transparent,var(--sheen),transparent))"
+    );
+
+    // 8. 端到端编译 `SettingsCard`（完整语义主题覆盖 + 全部工具类）。
+    let mut settings_ds = DesignSystem::with_theme_overrides(&[
+        ("--color-border", "oklch(0.92 0.01 260)"),
+        ("--color-card", "oklch(1 0 0)"),
+        ("--color-card-foreground", "oklch(0.18 0.02 260)"),
+        ("--color-ring", "oklch(0.62 0.18 250)"),
+        ("--color-brand", "oklch(0.62 0.18 250)"),
+        ("--color-muted", "oklch(0.95 0.01 260)"),
+        ("--color-muted-foreground", "oklch(0.55 0.02 260)"),
+        ("--color-accent", "oklch(0.94 0.02 250)"),
+        ("--color-input", "oklch(0.88 0.01 260)"),
+        ("--color-background", "oklch(1 0 0)"),
+    ]);
+    let settings_card_utilities = [
+        "@container",
+        "flex",
+        "flex-col",
+        "gap-4",
+        "rounded-xl",
+        "border",
+        "border-border",
+        "bg-card",
+        "p-5",
+        "text-card-foreground",
+        "shadow-sm",
+        "hover:border-ring/60",
+        "data-[state=open]:border-brand",
+        "data-[state=open]:shadow-lg",
+        "@md:flex-row",
+        "gap-1",
+        "text-base",
+        "font-semibold",
+        "text-sm",
+        "text-muted-foreground",
+        "grid",
+        "gap-x-3",
+        "gap-y-2",
+        "items-center",
+        "gap-3",
+        "rounded-md",
+        "px-2",
+        "py-1.5",
+        "hover:bg-accent/50",
+        "has-[:checked]:text-brand",
+        "group-hover:underline",
+        "sr-only",
+        "relative",
+        "h-5",
+        "w-9",
+        "rounded-full",
+        "bg-input",
+        "transition-colors",
+        "peer-checked:bg-brand",
+        "peer-focus-visible:ring-2",
+        "peer-focus-visible:ring-ring",
+        "absolute",
+        "top-0.5",
+        "left-0.5",
+        "size-4",
+        "bg-background",
+        "transition-transform",
+        "group-has-[:checked]:translate-x-4",
+        "rotate-180",
+        "rotate-0",
+        "h-1.5",
+        "w-full",
+        "overflow-hidden",
+        "bg-muted",
+        "h-full",
+        "bg-brand",
+        "transition-[width]",
+        "w-[13.5rem]",
+        "p-3",
+        "text-xs",
+    ];
+    for cls in settings_card_utilities {
+        assert!(
+            settings_ds.compile_candidate(cls).is_some(),
+            "SettingsCard utility `{cls}` failed to compile"
+        );
+    }
+    for hook in ["card", "group", "peer"] {
+        assert!(
+            settings_ds.compile_candidate(hook).is_none(),
+            "non-utility class hook `{hook}` must not compile as a utility"
+        );
+    }
+}
+
+#[test]
 fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
     let raw_json = include_str!("../corpus/raw-css.json");
     let raw_spec = include_str!("../corpus/raw-css-spec.mjs");
+    let raw_gen = include_str!("../corpus/generate-raw-css.mjs");
     let raw_manifest = include_str!("../corpus/raw-css-manifest.json");
 
     let manifest: serde_json::Value =
@@ -635,6 +1057,11 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
         manifest["files"]["raw-css-spec.mjs"]["sha256"].as_str(),
         Some(sha256_hex(raw_spec.as_bytes()).as_str()),
         "raw-css-spec.mjs sha256 mismatch against raw-css-manifest.json"
+    );
+    assert_eq!(
+        manifest["files"]["generate-raw-css.mjs"]["sha256"].as_str(),
+        Some(sha256_hex(raw_gen.as_bytes()).as_str()),
+        "generate-raw-css.mjs sha256 mismatch against raw-css-manifest.json"
     );
 
     let entries = corpus["entries"].as_array().expect("entries array");
@@ -759,6 +1186,10 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
     assert_eq!(
         computed("raw-parent-vs-child-scope-tiebreak", "padding-top"),
         "20px"
+    );
+    assert_eq!(
+        by_id["raw-parent-vs-child-scope-tiebreak"]["scope_roles"],
+        serde_json::json!(["child", "parent"])
     );
     assert_eq!(computed("raw-logical-padding-rtl", "padding-right"), "20px");
     assert_eq!(computed("raw-logical-padding-rtl", "padding-left"), "4px");

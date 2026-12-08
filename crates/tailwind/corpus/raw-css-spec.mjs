@@ -94,7 +94,8 @@ export const RAW_CSS_SPEC = [
   },
   {
     id: 'raw-parent-vs-child-scope-tiebreak',
-    note: '同在 components 原点且特异性相同，子作用域（后出现）覆盖父作用域',
+    note: '同在 components 原点且特异性相同，子作用域在前、父作用域在后，父作用域（后出现）覆盖子作用域',
+    scope_roles: ['child', 'parent'],
     fixture: '<div data-probe class="card"></div>',
     components: [
       '.card { padding: 8px; background-color: rgb(200, 0, 0); }',

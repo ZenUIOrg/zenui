@@ -267,6 +267,19 @@ fn property_id_handles_standard_custom_and_unknown_names() {
     assert!(pad_inline.is_shorthand());
     assert!(pad_inline.is_logical());
 
+    // 继承属性词表含 `word-spacing`、`font-variation-settings`、`image-rendering`。
+    for inherited_name in ["word-spacing", "font-variation-settings", "image-rendering"] {
+        let prop = PropertyId::try_from_css_name(inherited_name).unwrap();
+        assert!(
+            matches!(prop, PropertyId::Standard(_)),
+            "`{inherited_name}` should be a standard property"
+        );
+        assert!(
+            prop.is_inherited(),
+            "`{inherited_name}` should be inherited"
+        );
+    }
+
     // 自定义属性保留大小写并默认继承。
     let a = PropertyId::try_from_css_name("--Color-Brand").unwrap();
     let b = PropertyId::try_from_css_name("--color-brand").unwrap();
@@ -335,6 +348,63 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
 
     let again = parse_inline_style("padding: calc(var(--spacing) * 4);").unwrap();
     assert_eq!(Decl::try_from_parsed(&again[0]).unwrap(), converted[0]);
+
+    // 非有限浮点数在直存与值池两条路径都必须显式拒绝。
+    use zenui_css::value::{ColorMixStop, ColorSpace, CssColor, HueInterpolationMethod};
+    assert_eq!(
+        Value::try_from_css(&CssValue::Number(f64::NAN)),
+        Err(DeclInternError::NonFiniteNumber)
+    );
+    assert_eq!(
+        Value::try_from_css(&CssValue::Color(CssColor::Oklch {
+            l: Box::new(CssValue::Number(f64::NAN)),
+            c: Box::new(CssValue::Number(0.1)),
+            h: Box::new(CssValue::Number(0.0)),
+            alpha: None,
+        })),
+        Err(DeclInternError::NonFiniteNumber)
+    );
+
+    // 驻留值池路径同样规范化 `-0.0 == +0.0`，且区分色相插值方向。
+    let oklch_neg = Value::try_from_css(&CssValue::Color(CssColor::Oklch {
+        l: Box::new(CssValue::Number(0.5)),
+        c: Box::new(CssValue::Number(0.1)),
+        h: Box::new(CssValue::Number(-0.0)),
+        alpha: Some(Box::new(CssValue::Number(1.0))),
+    }))
+    .unwrap();
+    let oklch_pos = Value::try_from_css(&CssValue::Color(CssColor::Oklch {
+        l: Box::new(CssValue::Number(0.5)),
+        c: Box::new(CssValue::Number(0.1)),
+        h: Box::new(CssValue::Number(0.0)),
+        alpha: Some(Box::new(CssValue::Number(1.0))),
+    }))
+    .unwrap();
+    assert_eq!(oklch_neg, oklch_pos);
+
+    let red_stop = ColorMixStop {
+        color: CssValue::Color(CssColor::Hex([255, 0, 0, 255])),
+        percentage: Some(CssValue::Percentage(50.0)),
+    };
+    let blue_stop = ColorMixStop {
+        color: CssValue::Color(CssColor::Hex([0, 0, 255, 255])),
+        percentage: None,
+    };
+    let mix_short = Value::try_from_css(&CssValue::Color(CssColor::ColorMix {
+        space: ColorSpace::Oklch,
+        hue_method: Some(HueInterpolationMethod::Shorter),
+        left: Box::new(red_stop.clone()),
+        right: Box::new(blue_stop.clone()),
+    }))
+    .unwrap();
+    let mix_long = Value::try_from_css(&CssValue::Color(CssColor::ColorMix {
+        space: ColorSpace::Oklch,
+        hue_method: Some(HueInterpolationMethod::Longer),
+        left: Box::new(red_stop),
+        right: Box::new(blue_stop),
+    }))
+    .unwrap();
+    assert_ne!(mix_short, mix_long);
 }
 
 #[test]
@@ -344,7 +414,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
 
     // S01 当前支持的属性与值应通过 CURRENT 矩阵。
     let ok_decls = parse_inline_style(
-        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); --custom-token: 4px;",
+        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); border: 1px solid #ccc; outline: 2px solid #00f; box-shadow: 0 2px 4px #000; animation: var(--animate-spin); --custom-token: 4px;",
     )
     .unwrap();
     for decl in &ok_decls {
@@ -353,49 +423,92 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected rejection for {}: {err}", decl.property));
     }
 
-    // 永久不支持项与后续步骤项在 CURRENT 中被拒绝并附带清晰分类/建议，
-    // 但在 FULL_CASCADE（语料核对档位）中放行。
-    let rejected_cases = [
-        ("display: inline-flex;", false),
-        ("display: inline;", false),
-        ("text-wrap: balance;", false),
-        ("backdrop-filter: blur(8px);", false),
-        ("mask-image: linear-gradient(black, transparent);", false),
-        ("transform: rotateX(45deg);", false),
-        ("margin-top: 8px;", true),
-        ("filter: blur(4px);", true),
-        ("border-style: dashed;", true),
-        ("position: sticky;", true),
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S02–S09），在 FULL_CASCADE 中放行。
+    let deferred_cases = [
+        ("margin-top: 8px;", "S02"),
+        ("position: sticky;", "S02"),
+        ("visibility: hidden;", "S02"),
+        ("flex-basis: 50%;", "S02"),
+        ("float: left;", "S02"),
+        ("display: flow-root;", "S02"),
+        ("border-style: dashed;", "S03"),
+        ("border: 2px dashed red;", "S03"),
+        ("outline-style: dotted;", "S03"),
+        ("outline: 1px dashed #000;", "S03"),
+        ("border-top-left-radius: 4px;", "S03"),
+        ("border-top-color: red;", "S03"),
+        ("box-shadow: 0 1px 2px #000, 0 2px 4px #111;", "S03"),
+        ("background-image: linear-gradient(red, blue);", "S03"),
+        ("background: linear-gradient(red, blue);", "S03"),
+        ("background: url(foo.png);", "S03"),
+        ("transform-origin: center;", "S03"),
+        ("fill: currentColor;", "S03"),
+        ("image-rendering: pixelated;", "S03"),
+        ("isolation: isolate;", "S04"),
+        ("clip-path: inset(0);", "S04"),
+        ("filter: blur(4px);", "S05"),
+        ("mix-blend-mode: multiply;", "S05"),
+        ("animation: spin 1s linear infinite;", "S06"),
+        ("animation-duration: 1s;", "S06"),
+        ("scroll-margin-top: 8px;", "S06"),
+        ("will-change: transform;", "S07"),
+        ("contain: layout;", "S07"),
+        ("text-wrap: balance;", "S08"),
+        ("text-wrap-style: pretty;", "S08"),
+        ("backdrop-filter: blur(8px);", "S09"),
+        ("mask-image: linear-gradient(black, transparent);", "S09"),
     ];
-    for (css, expect_deferred) in rejected_cases {
+    for (css, expected_step) in deferred_cases {
         let decl = &parse_inline_style(css).unwrap()[0];
         let err = CapabilityMatrix::CURRENT
             .check_declaration(decl)
-            .expect_err(&format!("expected CURRENT to reject `{css}`"));
-        if expect_deferred {
-            assert!(
-                matches!(err.status, CapabilityStatus::Deferred { .. }),
-                "`{css}` should be Deferred, got {:?}",
-                err.status
-            );
-        } else {
-            assert!(
-                matches!(err.status, CapabilityStatus::Unsupported { .. }),
-                "`{css}` should be Unsupported, got {:?}",
-                err.status
-            );
-            assert!(
-                err.suggestion().is_some(),
-                "`{css}` must provide a suggestion"
-            );
-        }
-        // FullCascade 放行全量 CSS。
+            .expect_err(&format!("expected CURRENT to defer `{css}`"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
+            "`{css}` should be Deferred({expected_step}), got {:?}",
+            err.status
+        );
         CapabilityMatrix::FULL_CASCADE
             .check_declaration(decl)
             .unwrap();
     }
 
-    // 伪元素 `::before` 延后到 S04，CURRENT 拒绝、FULL_CASCADE 放行。
+    // 永久不支持项在 CURRENT 中必须给出替代建议，但在 FULL_CASCADE 中放行。
+    let unsupported_cases = [
+        "display: inline-flex;",
+        "display: inline;",
+        "display: table;",
+        "display: contents;",
+        "transform: rotateX(45deg);",
+        "transform: translate3d(0, 0, 1px);",
+        "translate: 10px 20px 30px;",
+        "scale: 1 1 2;",
+        "rotate: x 45deg;",
+        "columns: 2;",
+        "table-layout: fixed;",
+        "list-style-type: disc;",
+        "background-attachment: fixed;",
+    ];
+    for css in unsupported_cases {
+        let decl = &parse_inline_style(css).unwrap()[0];
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .expect_err(&format!("expected CURRENT to reject `{css}`"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{css}` should be Unsupported, got {:?}",
+            err.status
+        );
+        assert!(
+            err.suggestion().is_some(),
+            "`{css}` must provide a suggestion"
+        );
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration(decl)
+            .unwrap();
+    }
+
+    // 伪元素 `::before` 延后到 S03，CURRENT 拒绝、FULL_CASCADE 放行。
     let pseudo_sheet = parse_stylesheet(
         ".badge::before { content: \"\"; }",
         SelectorProfile::FullCascade,
@@ -406,9 +519,26 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         .expect_err("expected ::before to be deferred in S01");
     assert!(matches!(
         err.status,
-        CapabilityStatus::Deferred { step: "S04", .. }
+        CapabilityStatus::Deferred { step: "S03", .. }
     ));
     CapabilityMatrix::FULL_CASCADE
         .check_sheet(&pseudo_sheet)
+        .unwrap();
+
+    // `@keyframes` 延后到 S06，CURRENT 拒绝、FULL_CASCADE 放行。
+    let kf_sheet = parse_stylesheet(
+        "@keyframes spin { from { rotate: 0deg; } to { rotate: 360deg; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    let err = CapabilityMatrix::CURRENT
+        .check_sheet(&kf_sheet)
+        .expect_err("expected @keyframes to be deferred in S01");
+    assert!(matches!(
+        err.status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    CapabilityMatrix::FULL_CASCADE
+        .check_sheet(&kf_sheet)
         .unwrap();
 }

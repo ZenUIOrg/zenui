@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod named_colors;
+
 pub mod at_rule;
 pub mod lexer;
 pub mod parser;

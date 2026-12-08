@@ -1,12 +1,12 @@
 //! 六种受支持 at-rule 的结构化 AST 与解析器。
 //!
 //! ZenUI 接受的 at-rule 封闭为六个：`@media`、`@container`、`@supports`、
-//! `@starting-style`、`@keyframes`、`@property`（[ADR-0073] / [ADR-0076]）。
+//! `@starting-style`、`@keyframes`、`@property`（ADR-0073 / ADR-0076）。
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
-use crate::selector::{SelectorProfile, parse_selector_list};
+use crate::selector::SelectorProfile;
 use crate::value::{CssValue, parse_value_tokens};
 
 /// 范围比较运算符（供 `@media` / `@container` 范围查询）。
@@ -265,25 +265,34 @@ pub fn parse_container_query(
         }
     }
     let mut features = Vec::new();
+    let mut expect_and = false;
     while pos < trimmed.len() {
         skip_ws(trimmed, &mut pos);
         if pos >= trimmed.len() {
             break;
         }
-        if let Some(SpannedToken {
-            token: CssToken::Ident(kw),
-            ..
-        }) = trimmed.get(pos)
-            && kw.eq_ignore_ascii_case("and")
-        {
-            pos += 1;
-            continue;
+        if expect_and {
+            if let Some(SpannedToken {
+                token: CssToken::Ident(kw),
+                ..
+            }) = trimmed.get(pos)
+                && kw.eq_ignore_ascii_case("and")
+            {
+                pos += 1;
+                expect_and = false;
+                continue;
+            }
+            return Err(ParseError::new(
+                "expected `and` between `@container` conditions",
+                trimmed[pos].span.offset,
+            ));
         }
         if matches!(trimmed[pos].token, CssToken::LeftParen) {
             let open = trimmed[pos].span.offset;
             pos += 1;
             let inner = take_paren(trimmed, &mut pos, open)?;
-            parse_container_paren(inner, profile, &mut features)?;
+            parse_container_paren(inner, &mut features)?;
+            expect_and = true;
         } else if let CssToken::Function(fn_name) = &trimmed[pos].token {
             let open = trimmed[pos].span.offset;
             let fn_name = fn_name.clone();
@@ -297,12 +306,19 @@ pub fn parse_container_query(
                 .with_suggestion("use inline-size range conditions such as `(width >= 30rem)`"));
             }
             features.push(ContainerFeature::Other(fn_name));
+            expect_and = true;
         } else {
             return Err(ParseError::new(
                 "expected `(...)` condition in `@container`",
                 trimmed[pos].span.offset,
             ));
         }
+    }
+    if !expect_and && !features.is_empty() {
+        return Err(ParseError::new(
+            "trailing `and` without condition in `@container`",
+            trimmed.last().map_or(0, |t| t.span.offset),
+        ));
     }
     if features.is_empty() {
         return Err(ParseError::new(
@@ -352,6 +368,7 @@ fn parse_single_media_query(
     let mut media_type = None;
     let mut features = Vec::new();
 
+    let mut has_only = false;
     if let Some(SpannedToken {
         token: CssToken::Ident(kw),
         ..
@@ -362,6 +379,7 @@ fn parse_single_media_query(
             pos += 1;
             skip_ws(trimmed, &mut pos);
         } else if kw.eq_ignore_ascii_case("only") {
+            has_only = true;
             pos += 1;
             skip_ws(trimmed, &mut pos);
         }
@@ -395,33 +413,63 @@ fn parse_single_media_query(
                 ));
             }
         }
+    } else if has_only {
+        return Err(ParseError::new(
+            "`only` in `@media` must be followed by a media type",
+            trimmed.first().map_or(0, |t| t.span.offset),
+        ));
     }
 
+    let mut expect_and = media_type.is_some();
+    let mut saw_trailing_and = false;
     while pos < trimmed.len() {
         skip_ws(trimmed, &mut pos);
         if pos >= trimmed.len() {
             break;
         }
-        if let Some(SpannedToken {
-            token: CssToken::Ident(kw),
-            ..
-        }) = trimmed.get(pos)
-            && kw.eq_ignore_ascii_case("and")
-        {
-            pos += 1;
-            continue;
+        if expect_and {
+            if let Some(SpannedToken {
+                token: CssToken::Ident(kw),
+                ..
+            }) = trimmed.get(pos)
+                && kw.eq_ignore_ascii_case("and")
+            {
+                pos += 1;
+                expect_and = false;
+                saw_trailing_and = true;
+                continue;
+            }
+            return Err(ParseError::new(
+                "expected `and` before next `@media` feature",
+                trimmed[pos].span.offset,
+            ));
         }
         if matches!(trimmed[pos].token, CssToken::LeftParen) {
             let open = trimmed[pos].span.offset;
             pos += 1;
             let inner = take_paren(trimmed, &mut pos, open)?;
             parse_media_paren(inner, profile, &mut features)?;
+            expect_and = true;
+            saw_trailing_and = false;
         } else {
             return Err(ParseError::new(
                 "expected `(...)` feature in `@media`",
                 trimmed[pos].span.offset,
             ));
         }
+    }
+
+    if saw_trailing_and {
+        return Err(ParseError::new(
+            "trailing `and` without feature in `@media`",
+            trimmed.last().map_or(0, |t| t.span.offset),
+        ));
+    }
+    if media_type.is_none() && features.is_empty() {
+        return Err(ParseError::new(
+            "incomplete `@media` query: expected a media type or `(...)` condition",
+            trimmed.first().map_or(0, |t| t.span.offset),
+        ));
     }
 
     Ok(MediaQuery {
@@ -479,12 +527,17 @@ fn parse_media_paren(
     {
         let left = trim_ws(&trimmed[..colon_idx]);
         let right = trim_ws(&trimmed[colon_idx + 1..]);
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            span,
-        }) = left.first()
+        let [
+            SpannedToken {
+                token: CssToken::Ident(name),
+                span,
+            },
+        ] = left
         else {
-            return Err(ParseError::new("expected media feature name before `:`", 0));
+            return Err(ParseError::new(
+                "expected single media feature name before `:`",
+                0,
+            ));
         };
         let lower = name.to_ascii_lowercase();
         let val = parse_value_tokens(right)?;
@@ -564,23 +617,66 @@ fn parse_media_paren(
 
 fn parse_container_paren(
     inner: &[SpannedToken],
-    _profile: SelectorProfile,
     out: &mut Vec<ContainerFeature>,
 ) -> Result<(), ParseError> {
     let trimmed = trim_ws(inner);
+    if trimmed.is_empty() {
+        return Err(ParseError::new("empty `()` in `@container`", 0));
+    }
+    if matches!(trimmed[0].token, CssToken::LeftParen) {
+        let mut pos = 0;
+        let mut expect_and = false;
+        while pos < trimmed.len() {
+            skip_ws(trimmed, &mut pos);
+            if pos >= trimmed.len() {
+                break;
+            }
+            if expect_and {
+                if let Some(SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                }) = trimmed.get(pos)
+                    && kw.eq_ignore_ascii_case("and")
+                {
+                    pos += 1;
+                    expect_and = false;
+                    continue;
+                }
+                return Err(ParseError::new(
+                    "expected `and` inside nested `@container` group",
+                    trimmed[pos].span.offset,
+                ));
+            }
+            if matches!(trimmed[pos].token, CssToken::LeftParen) {
+                let open = trimmed[pos].span.offset;
+                pos += 1;
+                let sub = take_paren(trimmed, &mut pos, open)?;
+                parse_container_paren(sub, out)?;
+                expect_and = true;
+            } else {
+                return Err(ParseError::new(
+                    "unexpected token inside nested `@container` group",
+                    trimmed[pos].span.offset,
+                ));
+            }
+        }
+        return Ok(());
+    }
     if let Some(colon_idx) = trimmed
         .iter()
         .position(|t| matches!(t.token, CssToken::Colon))
     {
         let left = trim_ws(&trimmed[..colon_idx]);
         let right = trim_ws(&trimmed[colon_idx + 1..]);
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            span,
-        }) = left.first()
+        let [
+            SpannedToken {
+                token: CssToken::Ident(name),
+                span,
+            },
+        ] = left
         else {
             return Err(ParseError::new(
-                "expected container feature name before `:`",
+                "expected single container feature name before `:`",
                 0,
             ));
         };
@@ -713,6 +809,17 @@ fn parse_range_feature(
             }
         }
         [(s1, e1, op1), (s2, e2, op2)] => {
+            let compatible = matches!(
+                (op1, op2),
+                (RangeOp::Lt | RangeOp::Le, RangeOp::Lt | RangeOp::Le)
+                    | (RangeOp::Gt | RangeOp::Ge, RangeOp::Gt | RangeOp::Ge)
+            );
+            if !compatible {
+                return Err(ParseError::new(
+                    "contradictory comparison operators in double-ended range query",
+                    tokens.first().map_or(0, |t| t.span.offset),
+                ));
+            }
             let left = trim_ws(&tokens[..*s1]);
             let mid = trim_ws(&tokens[*e1..*s2]);
             let right = trim_ws(&tokens[*e2..]);
@@ -809,8 +916,8 @@ fn parse_supports_atom(
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;
             let text = render_tokens(inner);
-            // 校验括号内至少是语法合法的选择器（FullCascade 避免误拒有效探测）。
-            let _ = parse_selector_list(&text, SelectorProfile::FullCascade);
+            // 按 CSS Conditional Rules Level 4，未知选择器在 `selector(...)` 内不报错，
+            // 仅在静态求值阶段返回 false。
             Ok(SupportsCondition::Selector(text))
         }
         CssToken::LeftParen => {
@@ -831,6 +938,16 @@ fn parse_supports_atom(
             if is_nested_cond {
                 let mut sub_pos = 0;
                 let cond = parse_supports_or(trimmed, &mut sub_pos, profile)?;
+                skip_ws(trimmed, &mut sub_pos);
+                if let Some(extra) = trimmed.get(sub_pos) {
+                    return Err(ParseError::new(
+                        format!(
+                            "unexpected trailing token `{:?}` in `@supports` group",
+                            extra.token
+                        ),
+                        extra.span.offset,
+                    ));
+                }
                 return Ok(cond);
             }
             if let Some(colon) = trimmed
@@ -839,13 +956,15 @@ fn parse_supports_atom(
             {
                 let left = trim_ws(&trimmed[..colon]);
                 let right = trim_ws(&trimmed[colon + 1..]);
-                let Some(SpannedToken {
-                    token: CssToken::Ident(prop),
-                    ..
-                }) = left.first()
+                let [
+                    SpannedToken {
+                        token: CssToken::Ident(prop),
+                        ..
+                    },
+                ] = left
                 else {
                     return Err(ParseError::new(
-                        "expected property name in `@supports (prop: val)`",
+                        "expected single property name in `@supports (prop: val)`",
                         offset,
                     ));
                 };

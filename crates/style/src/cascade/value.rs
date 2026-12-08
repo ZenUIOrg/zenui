@@ -1,10 +1,12 @@
 //! 紧凑 `Copy + Eq` 级联声明值与有界值驻留池。
 //!
 //! 级联和失效路径以值语义复制和比较 [`Decl`]，不在热路径持有堆分配的 AST。
-//! 标量、长度、颜色与 CSS-wide 关键字直接内联存放在 [`Value`] 中；符号表达式
-//! （`var()`、`calc()`、`color-mix()`、`oklch()`、列表与函数）经有界池
-//! [`ValuePoolId`] 驻留，既维持 `Decl: Copy + Eq + Hash`，也保持解析阶段不折叠
-//! 符号值的不变量，供 resolve 阶段无损取回完整 [`CssValue`]。
+//! 标量、长度、颜色与 CSS-wide 关键字直接内联存放在 [`Value`] 中（原始声明数值
+//! 以规范化 [`F32Bits`] 压缩以保持 `Decl` 在 24 字节内；resolve 阶段产出计算样式
+//! 时再按设计约定落成定点整数与 RGBA8）；符号表达式（`var()`、`calc()`、
+//! `color-mix()`、`oklch()`、列表与函数）经有界池 [`ValuePoolId`] 驻留，既维持
+//! `Decl: Copy + Eq + Hash`，也保持解析阶段不折叠符号值的不变量，供 resolve 阶段
+//! 无损取回完整 [`CssValue`]。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -86,38 +88,68 @@ impl fmt::Debug for F32Bits {
 /// 可内联存放的固定 CSS 单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
-#[allow(missing_docs)]
 pub enum CompactUnit {
+    /// `px`
     Px,
+    /// `pt`
     Pt,
+    /// `rem`
     Rem,
+    /// `em`
     Em,
+    /// `fr`
     Fr,
+    /// `deg`
     Deg,
+    /// `rad`
     Rad,
+    /// `turn`
     Turn,
+    /// `grad`
     Grad,
+    /// `ms`
     Ms,
+    /// `s`
     S,
+    /// `vw`
     Vw,
+    /// `vh`
     Vh,
+    /// `dvw`
     Dvw,
+    /// `dvh`
     Dvh,
+    /// `svw`
     Svw,
+    /// `svh`
     Svh,
+    /// `lvw`
     Lvw,
+    /// `lvh`
     Lvh,
+    /// `ch`
     Ch,
+    /// `ex`
     Ex,
+    /// `cap`
     Cap,
+    /// `ic`
     Ic,
+    /// `lh`
     Lh,
+    /// `rlh`
     Rlh,
+    /// `cqw`
     Cqw,
+    /// `cqh`
     Cqh,
+    /// `cqi`
     Cqi,
+    /// `cqb`
     Cqb,
+    /// `cqmin`
     Cqmin,
+    /// `cqmax`
     Cqmax,
 }
 
@@ -541,8 +573,13 @@ fn encode_color(color: &CssColor, out: &mut String) -> Result<(), DeclInternErro
             encode_opt_value(alpha.as_deref(), out)?;
             out.push(')');
         }
-        CssColor::ColorMix { space, left, right } => {
-            let _ = write!(out, "KM{space:?}(");
+        CssColor::ColorMix {
+            space,
+            hue_method,
+            left,
+            right,
+        } => {
+            let _ = write!(out, "KM{space:?}:{hue_method:?}(");
             encode_mix_stop(left, out)?;
             encode_mix_stop(right, out)?;
             out.push(')');

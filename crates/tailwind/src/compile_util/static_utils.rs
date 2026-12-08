@@ -267,14 +267,20 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "bg-auto" => d("background-size", "auto"),
         "bg-cover" => d("background-size", "cover"),
         "bg-contain" => d("background-size", "contain"),
-        "bg-radial" => d(
-            "background-image",
-            "radial-gradient(in oklab, var(--tw-gradient-stops))",
-        ),
-        "bg-conic" => d(
-            "background-image",
-            "conic-gradient(in oklab, var(--tw-gradient-stops))",
-        ),
+        "bg-radial" => vec![
+            AstNode::decl("--tw-gradient-position", "in oklab"),
+            AstNode::decl(
+                "background-image",
+                "radial-gradient(var(--tw-gradient-stops))",
+            ),
+        ],
+        "bg-conic" => vec![
+            AstNode::decl("--tw-gradient-position", "in oklab"),
+            AstNode::decl(
+                "background-image",
+                "conic-gradient(var(--tw-gradient-stops))",
+            ),
+        ],
 
         // Typography static
         "italic" => d("font-style", "italic"),
@@ -396,17 +402,31 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "snap-start" => d("scroll-snap-align", "start"),
         "snap-end" => d("scroll-snap-align", "end"),
         "snap-center" => d("scroll-snap-align", "center"),
+        "appearance-none" => d("appearance", "none"),
+        "appearance-auto" => d("appearance", "auto"),
         "filter-none" => d("filter", "none"),
         "grayscale" => vec![
             AstNode::decl("--tw-grayscale", "grayscale(100%)"),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
+        "grayscale-0" => vec![
+            AstNode::decl("--tw-grayscale", "grayscale(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
         "invert" => vec![
             AstNode::decl("--tw-invert", "invert(100%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
+        "invert-0" => vec![
+            AstNode::decl("--tw-invert", "invert(0%)"),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
         "sepia" => vec![
             AstNode::decl("--tw-sepia", "sepia(100%)"),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
+        "sepia-0" => vec![
+            AstNode::decl("--tw-sepia", "sepia(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
         "transform-gpu" => d(
@@ -462,6 +482,28 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         ],
         "transition-opacity" => vec![
             AstNode::decl("transition-property", "opacity"),
+            AstNode::decl(
+                "transition-timing-function",
+                "var(--tw-ease, var(--default-transition-timing-function))",
+            ),
+            AstNode::decl(
+                "transition-duration",
+                "var(--tw-duration, var(--default-transition-duration))",
+            ),
+        ],
+        "transition-shadow" => vec![
+            AstNode::decl("transition-property", "box-shadow"),
+            AstNode::decl(
+                "transition-timing-function",
+                "var(--tw-ease, var(--default-transition-timing-function))",
+            ),
+            AstNode::decl(
+                "transition-duration",
+                "var(--tw-duration, var(--default-transition-duration))",
+            ),
+        ],
+        "transition-transform" => vec![
+            AstNode::decl("transition-property", "transform, translate, scale, rotate"),
             AstNode::decl(
                 "transition-timing-function",
                 "var(--tw-ease, var(--default-transition-timing-function))",

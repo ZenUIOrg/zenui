@@ -34,6 +34,14 @@ impl ThemeLookup {
         Self { vars }
     }
 
+    pub(crate) fn from_default_with_overrides(overrides: &[(&str, &str)]) -> Self {
+        let mut lookup = Self::from_default_theme();
+        for &(k, v) in overrides {
+            lookup.vars.insert(k.to_owned(), v.to_owned());
+        }
+        lookup
+    }
+
     pub(crate) fn from_pairs(pairs: &[(&str, &str)]) -> Self {
         let mut vars = HashMap::new();
         for &(k, v) in pairs {
@@ -42,9 +50,13 @@ impl ThemeLookup {
         Self { vars }
     }
 
-    pub(crate) fn has_prefix(&self, prefix: &str, suffix: &str) -> bool {
+    pub(crate) fn get_prefix(&self, prefix: &str, suffix: &str) -> Option<&str> {
         let full = format!("{prefix}-{suffix}");
-        self.vars.contains_key(&full)
+        self.vars.get(&full).map(String::as_str)
+    }
+
+    pub(crate) fn has_prefix(&self, prefix: &str, suffix: &str) -> bool {
+        self.get_prefix(prefix, suffix).is_some()
     }
 
     pub(crate) fn has_spacing(&self, n: &str) -> bool {
@@ -131,18 +143,65 @@ impl ThemeLookup {
     }
 }
 
+/// 将 `/modifier` 规范化为 CSS 百分比或表达式；`100` / `100%` / `1` 短路返回 `None`（不包裹 `color-mix()`）。
+pub(super) fn normalize_opacity_modifier(modifier: &CandidateModifier) -> Option<String> {
+    let trimmed = modifier.value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !modifier.arbitrary {
+        if let Ok(num) = trimmed.parse::<f64>()
+            && num.is_finite()
+        {
+            if (num - 100.0).abs() < 1e-9 {
+                return None;
+            }
+            return Some(format!("{trimmed}%"));
+        }
+        return Some(trimmed.to_owned());
+    }
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        if let Ok(num) = pct_str.trim().parse::<f64>()
+            && num.is_finite()
+            && (num - 100.0).abs() < 1e-9
+        {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    if let Ok(num) = trimmed.parse::<f64>()
+        && num.is_finite()
+    {
+        let pct = num * 100.0;
+        if (pct - 100.0).abs() < 1e-9 {
+            return None;
+        }
+        return Some(format_trimmed_percent(pct));
+    }
+    Some(trimmed.to_owned())
+}
+
+fn format_trimmed_percent(pct: f64) -> String {
+    // 消除浮点乘 100 带来的微小数噪声（如 `0.31 * 100.0`），最多保留 6 位有效小数。
+    let rounded = (pct * 1_000_000.0).round() / 1_000_000.0;
+    let s = format!("{rounded:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}%")
+}
+
 fn apply_color_modifier(base: &str, modifier: Option<&CandidateModifier>) -> String {
     let Some(m) = modifier else {
         return base.to_owned();
     };
-    let pct = if m.arbitrary {
-        m.value.clone()
-    } else if m.value.parse::<f64>().is_ok() {
-        format!("{}%", m.value)
-    } else {
-        m.value.clone()
+    let Some(pct) = normalize_opacity_modifier(m) else {
+        return base.to_owned();
     };
     format!("color-mix(in oklab, {base} {pct}, transparent)")
+}
+
+/// 判断非空纯 ASCII 数字串（防止空后缀被 `[].iter().all(...)` 误判为合法数字）。
+pub(super) fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_spacing_number(s: &str) -> bool {
@@ -200,8 +259,13 @@ fn mark_important(nodes: &mut [AstNode], important: bool) {
     for node in nodes {
         match node {
             AstNode::Declaration { important: imp, .. } => *imp = true,
-            AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
-                mark_important(nodes, important);
+            AstNode::Rule { nodes, .. } => mark_important(nodes, important),
+            AstNode::AtRule { name, nodes, .. } => {
+                if !name.eq_ignore_ascii_case("@property")
+                    && !name.eq_ignore_ascii_case("@keyframes")
+                {
+                    mark_important(nodes, important);
+                }
             }
             AstNode::AtRoot { .. } => {}
         }
@@ -415,15 +479,34 @@ fn compile_spacing_utility(
     None
 }
 
-fn resolve_sizing_arg(theme: &ThemeLookup, arg: &str, allow_container: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizingAxis {
+    Width,
+    Height,
+    Size,
+}
+
+fn resolve_sizing_arg(
+    theme: &ThemeLookup,
+    arg: &str,
+    axis: SizingAxis,
+    allow_container: bool,
+    allow_none: bool,
+) -> Option<String> {
     match arg {
         "auto" => return Some("auto".to_owned()),
         "full" => return Some("100%".to_owned()),
-        "screen" => return Some("100vw".to_owned()),
+        "screen" => {
+            return match axis {
+                SizingAxis::Width => Some("100vw".to_owned()),
+                SizingAxis::Height => Some("100vh".to_owned()),
+                SizingAxis::Size => None,
+            };
+        }
         "min" => return Some("min-content".to_owned()),
         "max" => return Some("max-content".to_owned()),
         "fit" => return Some("fit-content".to_owned()),
-        "none" => return Some("none".to_owned()),
+        "none" => return allow_none.then(|| "none".to_owned()),
         "px" => return Some("1px".to_owned()),
         _ => {}
     }
@@ -443,30 +526,46 @@ fn compile_layout_and_sizing(
     theme: &ThemeLookup,
     negative: bool,
     full: &str,
-    _stem: &str,
-    _modifier: Option<&CandidateModifier>,
+    stem: &str,
+    modifier: Option<&CandidateModifier>,
 ) -> Option<Vec<AstNode>> {
+    // Container queries (`@container`, `@container/<name>`, `@container-normal`)
+    if !negative && (stem == "@container" || stem == "@container-normal") {
+        let mut nodes = vec![AstNode::decl(
+            "container-type",
+            if stem == "@container" {
+                "inline-size"
+            } else {
+                "normal"
+            },
+        )];
+        if let Some(m) = modifier {
+            nodes.push(AstNode::decl("container-name", m.value.clone()));
+        }
+        return Some(nodes);
+    }
+
     // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
     if !negative {
         if let Some(arg) = full.strip_prefix("size-") {
-            let val = resolve_sizing_arg(theme, arg, false)?;
+            let val = resolve_sizing_arg(theme, arg, SizingAxis::Size, false, false)?;
             return Some(vec![
                 AstNode::decl("--tw-sort", "size"),
                 AstNode::decl("width", val.clone()),
                 AstNode::decl("height", val),
             ]);
         }
-        for &(prefix, prop, allow_c) in &[
-            ("min-w-", "min-width", true),
-            ("max-w-", "max-width", true),
-            ("min-h-", "min-height", false),
-            ("max-h-", "max-height", false),
-            ("w-", "width", false),
-            ("h-", "height", false),
-            ("basis-", "flex-basis", true),
+        for &(prefix, prop, axis, allow_c, allow_none) in &[
+            ("min-w-", "min-width", SizingAxis::Width, true, false),
+            ("max-w-", "max-width", SizingAxis::Width, true, true),
+            ("min-h-", "min-height", SizingAxis::Height, false, false),
+            ("max-h-", "max-height", SizingAxis::Height, false, true),
+            ("w-", "width", SizingAxis::Width, true, false),
+            ("h-", "height", SizingAxis::Height, false, false),
+            ("basis-", "flex-basis", SizingAxis::Width, true, false),
         ] {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_sizing_arg(theme, arg, allow_c)?;
+                let val = resolve_sizing_arg(theme, arg, axis, allow_c, allow_none)?;
                 return Some(vec![AstNode::decl(prop, val)]);
             }
         }
@@ -516,7 +615,7 @@ fn compile_layout_and_sizing(
     if let Some(arg) = full.strip_prefix("z-") {
         let val = if arg == "auto" && !negative {
             "auto".to_owned()
-        } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+        } else if is_ascii_digits(arg) {
             if negative {
                 format!("-{arg}")
             } else {
@@ -534,7 +633,7 @@ fn compile_layout_and_sizing(
             "first" if !negative => "-9999".to_owned(),
             "last" if !negative => "9999".to_owned(),
             "none" if !negative => "0".to_owned(),
-            _ if arg.bytes().all(|b| b.is_ascii_digit()) => {
+            _ if is_ascii_digits(arg) => {
                 if negative {
                     format!("-{arg}")
                 } else {
@@ -552,7 +651,7 @@ fn compile_layout_and_sizing(
             let val = match parse_candidate_value(arg)? {
                 CandidateValue::Named(n) if n == "none" => "none".to_owned(),
                 CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                CandidateValue::Named(n) if is_ascii_digits(&n) => {
                     format!("repeat({n}, minmax(0, 1fr))")
                 }
                 CandidateValue::Arbitrary { value, .. } => value,
@@ -564,7 +663,7 @@ fn compile_layout_and_sizing(
             let val = match parse_candidate_value(arg)? {
                 CandidateValue::Named(n) if n == "none" => "none".to_owned(),
                 CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                CandidateValue::Named(n) if is_ascii_digits(&n) => {
                     format!("repeat({n}, minmax(0, 1fr))")
                 }
                 CandidateValue::Arbitrary { value, .. } => value,
@@ -575,7 +674,7 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix("col-span-") {
             let val = if arg == "full" {
                 "1 / -1".to_owned()
-            } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+            } else if is_ascii_digits(arg) {
                 format!("span {arg} / span {arg}")
             } else {
                 return None;
@@ -585,7 +684,7 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix("row-span-") {
             let val = if arg == "full" {
                 "1 / -1".to_owned()
-            } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+            } else if is_ascii_digits(arg) {
                 format!("span {arg} / span {arg}")
             } else {
                 return None;
@@ -593,7 +692,7 @@ fn compile_layout_and_sizing(
             return Some(vec![AstNode::decl("grid-row", val)]);
         }
         if let Some(arg) = full.strip_prefix("columns-")
-            && (arg.bytes().all(|b| b.is_ascii_digit()) || arg == "auto")
+            && (is_ascii_digits(arg) || arg == "auto")
         {
             return Some(vec![AstNode::decl("columns", arg)]);
         }

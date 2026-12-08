@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::tables::{property_order, theme, variant_order};
 
@@ -23,7 +24,8 @@ pub enum BreakpointDirection {
 /// 自然比较（对应 `packages/tailwindcss/src/utils/compare.ts`）。
 ///
 /// 按 UTF-16 码元逐位比较；双方在同位置均为 ASCII 数字时消耗连续数字段，
-/// 先按数值大小比较，数值相等时再按字符串字典序比较（`"0123" < "123"`），
+/// 先按 JS `Number(...)`（IEEE-754 `f64`）数值差比较，差为 `0` 或 `NaN` 时再按
+/// 数字串字典序比较（例如 `"0123" < "123"`，以及超出 53 位尾数精度时的 `"100…0" < "99…9"`），
 /// 前缀完全一致时短串在前。
 pub fn natural_compare(a: &str, z: &str) -> i32 {
     let a_units: Vec<u16> = a.encode_utf16().collect();
@@ -50,12 +52,15 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
             let a_digits = &a_units[i..a_end];
             let z_digits = &z_units[i..z_end];
 
-            match compare_unsigned_digit_runs(a_digits, z_digits) {
-                Ordering::Less => return -1,
-                Ordering::Greater => return 1,
-                Ordering::Equal => {}
+            let a_str: String = a_digits.iter().map(|&u| char::from(u as u8)).collect();
+            let z_str: String = z_digits.iter().map(|&u| char::from(u as u8)).collect();
+            let a_num = a_str.parse::<f64>().unwrap_or(f64::NAN);
+            let z_num = z_str.parse::<f64>().unwrap_or(f64::NAN);
+            let diff = a_num - z_num;
+            if diff != 0.0 && !diff.is_nan() {
+                return if diff < 0.0 { -1 } else { 1 };
             }
-            match a_digits.cmp(z_digits) {
+            match a_str.cmp(&z_str) {
                 Ordering::Less => return -1,
                 Ordering::Greater => return 1,
                 Ordering::Equal => continue,
@@ -68,25 +73,6 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
     }
 
     (a_len as isize - z_len as isize).clamp(-1, 1) as i32
-}
-
-/// 比较两段纯 ASCII 数字的数值大小（忽略前导零，避免整数溢出）。
-fn compare_unsigned_digit_runs(a: &[u16], z: &[u16]) -> Ordering {
-    const ZERO: u16 = b'0' as u16;
-    let a_trim = trim_leading_zeros(a, ZERO);
-    let z_trim = trim_leading_zeros(z, ZERO);
-    a_trim
-        .len()
-        .cmp(&z_trim.len())
-        .then_with(|| a_trim.cmp(z_trim))
-}
-
-fn trim_leading_zeros(digits: &[u16], zero: u16) -> &[u16] {
-    let first_non_zero = digits
-        .iter()
-        .position(|&d| d != zero)
-        .unwrap_or(digits.len());
-    &digits[first_non_zero..]
 }
 
 /// 按 JS UTF-16 码元顺序比较两个字符串。
@@ -238,8 +224,8 @@ pub enum Variant {
     Compound {
         /// 复合变体根名（`not`、`group`、`peer`、`in`、`has`）。
         root: String,
-        /// 内层变体。
-        variant: Box<Variant>,
+        /// 内层变体（经 [`crate::utility::DesignSystem::parse_variant`] 共享缓存句柄，保持对象身份语义）。
+        variant: Arc<Variant>,
         /// 可选修饰符。
         modifier: Option<VariantModifier>,
     },
@@ -289,6 +275,7 @@ pub struct VariantRegistry {
     group_compare: HashMap<u16, GroupCompare>,
     breakpoints: HashMap<String, String>,
     containers: HashMap<String, String>,
+    breakpoint_order: u16,
 }
 
 impl Default for VariantRegistry {
@@ -302,6 +289,7 @@ impl VariantRegistry {
     pub fn new() -> Self {
         let mut entries = HashMap::new();
         let mut group_compare = HashMap::new();
+        let mut breakpoint_order = 64u16;
 
         for v in variant_order::variants() {
             entries.insert(
@@ -314,7 +302,10 @@ impl VariantRegistry {
             if let Some(group) = v.group {
                 let cmp = match group {
                     "max" => GroupCompare::Breakpoint(BreakpointDirection::Desc),
-                    "min" => GroupCompare::Breakpoint(BreakpointDirection::Asc),
+                    "min" => {
+                        breakpoint_order = v.order;
+                        GroupCompare::Breakpoint(BreakpointDirection::Asc)
+                    }
                     "@max" => GroupCompare::Container(BreakpointDirection::Desc),
                     "@" => GroupCompare::Container(BreakpointDirection::Asc),
                     _ => continue,
@@ -342,11 +333,25 @@ impl VariantRegistry {
             group_compare,
             breakpoints,
             containers,
+            breakpoint_order,
         }
     }
 
-    /// 替换主题断点映射（供自定义主题或测试向量使用）。
+    /// 替换主题断点映射，并同步刷新注册表中的静态断点变体（移除旧断点、注册新断点）。
     pub fn set_breakpoints(&mut self, breakpoints: HashMap<String, String>) {
+        let bp_order = self.breakpoint_order;
+        self.entries.retain(|_, reg| {
+            !(reg.order == bp_order && reg.kind == variant_order::VariantKind::Static)
+        });
+        for key in breakpoints.keys() {
+            self.entries.insert(
+                key.clone(),
+                VariantRegistration {
+                    order: bp_order,
+                    kind: variant_order::VariantKind::Static,
+                },
+            );
+        }
         self.breakpoints = breakpoints;
     }
 
@@ -434,14 +439,9 @@ impl VariantRegistry {
             },
         ) = (a, z)
         {
-            // 对同值且来自不同 Box 的嵌套变体：先判断结构相等前遵循 compare 递归。
-            // 若内层完全同一值（例如 group-hover/foo 与 group-hover/bar 的内层都是 hover），
-            // 在 Tailwind 中内层 `hover` 来自 parseVariant 缓存，故 `av === zv` 返回 0。
-            let inner_order = if av == zv && matches!(av.as_ref(), Variant::Static { .. }) {
-                0
-            } else {
-                self.compare_compound_inner(av, zv)
-            };
+            // 内层直接走 `compare`，依赖 `DesignSystem::parse_variant` 共享同一 `Arc<Variant>`
+            // 来满足 Tailwind 运行时的对象身份语义（`av === zv` 返回 0）。
+            let inner_order = self.compare(Some(av.as_ref()), Some(zv.as_ref()));
             if inner_order != 0 {
                 return inner_order.signum();
             }
@@ -494,15 +494,6 @@ impl VariantRegistry {
             Ordering::Less => -1,
             Ordering::Greater | Ordering::Equal => 1,
         }
-    }
-
-    /// 递归比较复合变体的内层变体；在 Tailwind 中解析出的相同内层变体会命中
-    /// `parsedVariants` 缓存而满足 `a === z` 返回 0，这里保持同等语义。
-    fn compare_compound_inner(&self, a: &Variant, z: &Variant) -> i32 {
-        if a == z {
-            return 0;
-        }
-        self.compare_non_null(a, z)
     }
 
     /// 对应 `compareBreakpointVariants`（`breakpoint-variants` 判定表）。

@@ -152,6 +152,23 @@ async function runEntry(session, entry) {
     features: Object.entries(media).map(([name, value]) => ({ name, value })),
   })
 
+  const mediaCheck = await session.evaluate(`(() => {
+    const expectedWidth = ${JSON.stringify(width)}
+    if (window.innerWidth !== expectedWidth) {
+      return 'innerWidth=' + window.innerWidth + ' != ' + expectedWidth
+    }
+    for (const [name, value] of ${JSON.stringify(Object.entries(media))}) {
+      const query = '(' + name + ': ' + value + ')'
+      if (!window.matchMedia(query).matches) {
+        return 'matchMedia(' + query + ') did not match'
+      }
+    }
+    return null
+  })()`)
+  if (mediaCheck) {
+    throw new Error(`${entry.id}: 媒体模拟校验失败：${mediaCheck}`)
+  }
+
   const css = buildStylesheet(entry)
   const inlineText = entry.inline ?? ''
 
@@ -200,6 +217,7 @@ async function runEntry(session, entry) {
   return {
     id: entry.id,
     note: entry.note,
+    ...(entry.scope_roles ? { scope_roles: entry.scope_roles } : {}),
     fixture: entry.fixture,
     state: {
       dir,
@@ -236,7 +254,8 @@ async function main() {
   }
 
   const corpusText = JSON.stringify({ schema: 1, entries }, null, 2) + '\n'
-  const specText = readFileSync(path.join(out, 'raw-css-spec.mjs'), 'utf8')
+  const specText = readFileSync(path.join(import.meta.dirname, 'raw-css-spec.mjs'), 'utf8')
+  const genText = readFileSync(path.join(import.meta.dirname, 'generate-raw-css.mjs'), 'utf8')
   const manifest = {
     schema: 1,
     browser: session.version,
@@ -245,6 +264,7 @@ async function main() {
     files: {
       'raw-css.json': { sha256: sha256(corpusText) },
       'raw-css-spec.mjs': { sha256: sha256(specText) },
+      'generate-raw-css.mjs': { sha256: sha256(genText) },
     },
     command:
       'node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus',

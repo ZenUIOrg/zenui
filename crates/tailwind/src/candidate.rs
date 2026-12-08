@@ -9,8 +9,16 @@
 //! - 负值前缀 `-`、任意属性 `[prop:val]`、任意值 `[...]`、CSS 变量简写 `(--foo)`
 //!   与 `/modifier`（含 `/[0.31]` 与 `/(--alpha)`）。
 
+use std::sync::Arc;
+
 use crate::order::{Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind};
 use crate::tables::variant_order::VariantKind;
+
+/// 单条候选类名允许叠加的最大变体层数（防止病态输入放大解析开销）。
+pub const MAX_VARIANT_STACK: usize = 64;
+
+/// 复合变体（如 `not-group-peer-...`）允许的最大递归嵌套深度（防止栈溢出）。
+pub const MAX_COMPOUND_DEPTH: usize = 16;
 
 /// 候选工具的值部分。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -149,12 +157,25 @@ fn rfind_top_level_slash(input: &str) -> Option<usize> {
     found
 }
 
-/// 解码 Tailwind 任意值/任意选择器中的下划线约定：未转义且不在引号内的 `_` 还原为空格，`\_` 还原为 `_`。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeFnCtx {
+    /// `url(...)` 内原样保留下划线。
+    Url,
+    /// `var(--my_var, ...)` / `theme(--my_var, ...)` 第一个参数（自定义属性名）内保留下划线，遇到 `,` 后恢复转换。
+    VarIdent,
+    /// 其他函数调用。
+    Other,
+}
+
+/// 解码 Tailwind 任意值/任意选择器中的下划线约定：
+///
+/// 未转义且不在引号、`url(...)` 或 `var(--name)`/`theme(--name)` 自定义属性名内的 `_` 还原为空格，`\_` 还原为 `_`。
 pub fn decode_arbitrary_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     let mut quote: Option<char> = None;
+    let mut fn_stack: Vec<DecodeFnCtx> = Vec::new();
 
     while i < chars.len() {
         let ch = chars[i];
@@ -175,13 +196,48 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
             i += 1;
             continue;
         }
+        if ch == '(' {
+            let ident_start = out
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .map_or(0, |pos| pos + 1);
+            let fn_name = &out[ident_start..];
+            let ctx = if fn_name.eq_ignore_ascii_case("url") {
+                DecodeFnCtx::Url
+            } else if fn_name.eq_ignore_ascii_case("var") || fn_name.eq_ignore_ascii_case("theme") {
+                DecodeFnCtx::VarIdent
+            } else {
+                DecodeFnCtx::Other
+            };
+            fn_stack.push(ctx);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            fn_stack.pop();
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            if let Some(top) = fn_stack.last_mut()
+                && *top == DecodeFnCtx::VarIdent
+            {
+                *top = DecodeFnCtx::Other;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
         if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '_' {
             out.push('_');
             i += 2;
             continue;
         }
         if ch == '_' {
-            out.push(' ');
+            let preserve = fn_stack.contains(&DecodeFnCtx::Url)
+                || matches!(fn_stack.last(), Some(DecodeFnCtx::VarIdent));
+            out.push(if preserve { '_' } else { ' ' });
         } else {
             out.push(ch);
         }
@@ -192,15 +248,38 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
 
 /// 解析一条 Tailwind 变体（对应 `DesignSystem.parseVariant`）。
 pub fn parse_variant(registry: &VariantRegistry, raw: &str) -> Option<Variant> {
-    parse_variant_inner(registry, raw, false)
+    parse_variant_uncached(registry, raw, false, 0)
 }
 
-fn parse_variant_inner(
+pub(crate) fn parse_variant_uncached(
     registry: &VariantRegistry,
     raw: &str,
     relative_ctx: bool,
+    depth: usize,
 ) -> Option<Variant> {
-    if raw.is_empty() {
+    parse_variant_with_resolver(
+        registry,
+        raw,
+        relative_ctx,
+        depth,
+        &mut |reg, inner_raw, inner_rel, inner_depth| {
+            parse_variant_uncached(reg, inner_raw, inner_rel, inner_depth).map(Arc::new)
+        },
+    )
+}
+
+/// 解析一条变体，并通过 `resolve_inner` 回调解析复合变体的内层变体（供 `DesignSystem` 共享缓存 `Arc<Variant>`）。
+pub(crate) fn parse_variant_with_resolver<F>(
+    registry: &VariantRegistry,
+    raw: &str,
+    relative_ctx: bool,
+    depth: usize,
+    resolve_inner: &mut F,
+) -> Option<Variant>
+where
+    F: FnMut(&VariantRegistry, &str, bool, usize) -> Option<Arc<Variant>>,
+{
+    if raw.is_empty() || depth > MAX_COMPOUND_DEPTH {
         return None;
     }
 
@@ -211,6 +290,9 @@ fn parse_variant_inner(
             return None;
         }
         let selector = decode_arbitrary_value(inner);
+        if selector.trim().is_empty() {
+            return None;
+        }
         return Some(Variant::Arbitrary {
             selector,
             relative: relative_ctx,
@@ -227,9 +309,13 @@ fn parse_variant_inner(
             && mod_raw.ends_with(']')
             && is_single_bracket_group(mod_raw)
         {
+            let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
+            if value.trim().is_empty() {
+                return None;
+            }
             VariantModifier {
                 arbitrary: true,
-                value: decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]),
+                value,
             }
         } else {
             VariantModifier {
@@ -290,10 +376,10 @@ fn parse_variant_inner(
             if rest.is_empty() {
                 return None;
             }
-            let inner = parse_variant_inner(registry, rest, compound_root == "has")?;
+            let inner = resolve_inner(registry, rest, compound_root == "has", depth + 1)?;
             return Some(Variant::Compound {
                 root: compound_root.to_owned(),
-                variant: Box::new(inner),
+                variant: inner,
                 modifier,
             });
         }
@@ -341,9 +427,13 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
         if inner.is_empty() {
             return None;
         }
+        let value = decode_arbitrary_value(inner);
+        if value.trim().is_empty() {
+            return None;
+        }
         Some(VariantValue {
             kind: VariantValueKind::Arbitrary,
-            value: decode_arbitrary_value(inner),
+            value,
         })
     } else {
         Some(VariantValue {
@@ -390,7 +480,32 @@ pub(crate) fn is_single_bracket_group(s: &str) -> bool {
     depth == 0
 }
 
-/// 解析候选的值部分：`[...]`、`(--var)`、`(type:--var)` 或普通命名值。
+/// Tailwind 4 任意值方括号内合法的显式 CSS 数据类型前缀（按字典序排列供二分查找）。
+const BRACKET_DATA_TYPES: &[&str] = &[
+    "absolute-size",
+    "angle",
+    "bg-position",
+    "bg-size",
+    "color",
+    "family-name",
+    "generic-name",
+    "image",
+    "integer",
+    "length",
+    "line-width",
+    "number",
+    "percentage",
+    "position",
+    "ratio",
+    "relative-size",
+    "shadow",
+    "size",
+    "string",
+    "time",
+    "url",
+];
+
+/// 解析候选的值部分：`[...]`、`[type:...]`、`(--var)`、`(type:--var)` 或普通命名值。
 pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     if raw.is_empty() {
         return None;
@@ -400,7 +515,16 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         if inner.is_empty() {
             return None;
         }
-        // 支持 `[color:red]` / `[length:12px]` 数据类型提示（但排除 `url(...)`、`calc(...)` 等）
+        // 支持 `[color:red]` / `[length:var(--my-fs)]` / `[shadow:0_4px_12px_black]` 数据类型提示。
+        if let Some((dtype, rest)) = inner.split_once(':')
+            && !rest.is_empty()
+            && BRACKET_DATA_TYPES.binary_search(&dtype).is_ok()
+        {
+            return Some(CandidateValue::Arbitrary {
+                value: decode_arbitrary_value(rest),
+                data_type: Some(dtype.to_owned()),
+            });
+        }
         return Some(CandidateValue::Arbitrary {
             value: decode_arbitrary_value(inner),
             data_type: None,
@@ -430,14 +554,14 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
 
 /// 解析一整条 Tailwind 候选类名（变体链 + `!important` + 工具主体）。
 ///
-/// 任一变体非法或主体为空时返回 `None`。
+/// 任一变体非法、超出深度/层数上限或主体为空时返回 `None`。
 pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidate> {
     if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     let parts = split_top_level(raw, ':');
     let (&base_raw, variant_strs) = parts.split_last()?;
-    if base_raw.is_empty() {
+    if base_raw.is_empty() || variant_strs.len() > MAX_VARIANT_STACK {
         return None;
     }
 
@@ -446,6 +570,17 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
         variants.push(parse_variant(registry, v_str)?);
     }
 
+    let (utility, important) = parse_candidate_utility(base_raw)?;
+    Some(Candidate {
+        raw: raw.to_owned(),
+        variants,
+        utility,
+        important,
+    })
+}
+
+/// 解析去掉变体前缀后的工具主体与 `!important` 标记（供 `DesignSystem::parse_candidate` 复用）。
+pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidate, bool)> {
     // 处理前置 `!` 与后置 `!`
     let (base, important) = if let Some(stripped) = base_raw.strip_suffix('!') {
         (stripped, true)
@@ -466,15 +601,13 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
         if prop.is_empty() || val.is_empty() {
             return None;
         }
-        return Some(Candidate {
-            raw: raw.to_owned(),
-            variants,
-            utility: UtilityCandidate::ArbitraryProperty {
+        return Some((
+            UtilityCandidate::ArbitraryProperty {
                 property: prop.to_owned(),
                 value: decode_arbitrary_value(val),
             },
             important,
-        });
+        ));
     }
 
     // 普通/负值工具
@@ -520,15 +653,13 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
         (body.to_owned(), None)
     };
 
-    Some(Candidate {
-        raw: raw.to_owned(),
-        variants,
-        utility: UtilityCandidate::Utility {
+    Some((
+        UtilityCandidate::Utility {
             negative,
             full: body.to_owned(),
             stem,
             modifier,
         },
         important,
-    })
+    ))
 }

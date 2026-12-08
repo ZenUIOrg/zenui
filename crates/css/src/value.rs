@@ -275,6 +275,37 @@ impl ColorSpace {
             _ => None,
         }
     }
+
+    /// 是否是极坐标颜色空间（允许 `<hue-interpolation-method>`）。
+    pub const fn is_polar(self) -> bool {
+        matches!(self, Self::Oklch | Self::Lch | Self::Hsl | Self::Hwb)
+    }
+}
+
+/// 极坐标颜色空间在 `color-mix()` 中的色相插值方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HueInterpolationMethod {
+    /// `shorter hue`（默认）
+    Shorter,
+    /// `longer hue`
+    Longer,
+    /// `increasing hue`
+    Increasing,
+    /// `decreasing hue`
+    Decreasing,
+}
+
+impl HueInterpolationMethod {
+    /// 从色相插值关键字解析。
+    pub fn from_css(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "shorter" => Some(Self::Shorter),
+            "longer" => Some(Self::Longer),
+            "increasing" => Some(Self::Increasing),
+            "decreasing" => Some(Self::Decreasing),
+            _ => None,
+        }
+    }
 }
 
 /// `color-mix()` 中的单个色标（颜色 + 可选百分比或符号权重表达式）。
@@ -335,10 +366,12 @@ pub enum CssColor {
         /// 可选 alpha。
         alpha: Option<Box<CssValue>>,
     },
-    /// `color-mix(in <space>, <stop1>, <stop2>)`。
+    /// `color-mix(in <space> [<hue-interpolation-method>], <stop1>, <stop2>)`。
     ColorMix {
         /// 插值颜色空间。
         space: ColorSpace,
+        /// 极坐标空间可选的色相插值方法（如 `longer hue`）。
+        hue_method: Option<HueInterpolationMethod>,
         /// 第一个色标。
         left: Box<ColorMixStop>,
         /// 第二个色标。
@@ -518,42 +551,9 @@ pub fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
     }
 }
 
-/// 按 CSS Color 4 匹配常用命名色（含 `transparent`）。
+/// 按 CSS Color 4 匹配全部 148 个标准命名色与 `transparent`。
 pub fn lookup_named_color(name: &str) -> Option<(&'static str, [u8; 4])> {
-    match name.to_ascii_lowercase().as_str() {
-        "transparent" => Some(("transparent", [0, 0, 0, 0])),
-        "black" => Some(("black", [0, 0, 0, 255])),
-        "white" => Some(("white", [255, 255, 255, 255])),
-        "red" => Some(("red", [255, 0, 0, 255])),
-        "green" => Some(("green", [0, 128, 0, 255])),
-        "lime" => Some(("lime", [0, 255, 0, 255])),
-        "blue" => Some(("blue", [0, 0, 255, 255])),
-        "yellow" => Some(("yellow", [255, 255, 0, 255])),
-        "cyan" | "aqua" => Some(("cyan", [0, 255, 255, 255])),
-        "magenta" | "fuchsia" => Some(("magenta", [255, 0, 255, 255])),
-        "gray" | "grey" => Some(("gray", [128, 128, 128, 255])),
-        "silver" => Some(("silver", [192, 192, 192, 255])),
-        "maroon" => Some(("maroon", [128, 0, 0, 255])),
-        "olive" => Some(("olive", [128, 128, 0, 255])),
-        "purple" => Some(("purple", [128, 0, 128, 255])),
-        "teal" => Some(("teal", [0, 128, 128, 255])),
-        "navy" => Some(("navy", [0, 0, 128, 255])),
-        "orange" => Some(("orange", [255, 165, 0, 255])),
-        "rebeccapurple" => Some(("rebeccapurple", [102, 51, 153, 255])),
-        "pink" => Some(("pink", [255, 192, 203, 255])),
-        "gold" => Some(("gold", [255, 215, 0, 255])),
-        "indigo" => Some(("indigo", [75, 0, 130, 255])),
-        "violet" => Some(("violet", [238, 130, 238, 255])),
-        "coral" => Some(("coral", [255, 127, 80, 255])),
-        "crimson" => Some(("crimson", [220, 20, 60, 255])),
-        "tomato" => Some(("tomato", [255, 99, 71, 255])),
-        "skyblue" => Some(("skyblue", [135, 206, 235, 255])),
-        "steelblue" => Some(("steelblue", [70, 130, 180, 255])),
-        "slategray" | "slategrey" => Some(("slategray", [112, 128, 144, 255])),
-        "lightgray" | "lightgrey" => Some(("lightgray", [211, 211, 211, 255])),
-        "darkgray" | "darkgrey" => Some(("darkgray", [169, 169, 169, 255])),
-        _ => None,
-    }
+    crate::named_colors::lookup_named_color(name)
 }
 
 fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
@@ -888,8 +888,24 @@ fn parse_channel_color_args(
         let a = parse_space_list(comma_parts[0])?;
         let b = parse_space_list(comma_parts[1])?;
         let c = parse_space_list(comma_parts[2])?;
+        if matches!(a, CssValue::Empty)
+            || matches!(b, CssValue::Empty)
+            || matches!(c, CssValue::Empty)
+        {
+            return Err(ParseError::new(
+                format!("empty color channel in `{fn_name}()`"),
+                offset,
+            ));
+        }
         let alpha = if comma_parts.len() == 4 {
-            Some(parse_space_list(comma_parts[3])?)
+            let al = parse_space_list(comma_parts[3])?;
+            if matches!(al, CssValue::Empty) {
+                return Err(ParseError::new(
+                    format!("empty alpha channel in `{fn_name}()`"),
+                    offset,
+                ));
+            }
+            Some(al)
         } else {
             None
         };
@@ -912,6 +928,12 @@ fn parse_channel_color_args(
         items.push(parse_component(slice, &mut pos)?);
     }
     if items.len() == 3 {
+        if items.iter().any(|v| matches!(v, CssValue::Delim('/'))) {
+            return Err(ParseError::new(
+                format!("unexpected `/` in `{fn_name}()` color channels"),
+                offset,
+            ));
+        }
         let mut iter = items.into_iter();
         return Ok((
             iter.next().unwrap(),
@@ -920,7 +942,11 @@ fn parse_channel_color_args(
             None,
         ));
     }
-    if items.len() == 5 && matches!(items[3], CssValue::Delim('/')) {
+    if items.len() == 5
+        && matches!(items[3], CssValue::Delim('/'))
+        && !items[..3].iter().any(|v| matches!(v, CssValue::Delim('/')))
+        && !matches!(items[4], CssValue::Delim('/'))
+    {
         let mut iter = items.into_iter();
         let a = iter.next().unwrap();
         let b = iter.next().unwrap();
@@ -978,20 +1004,49 @@ fn parse_color_mix(inner: &[SpannedToken], offset: usize) -> Result<CssValue, Pa
         .map(|t| &t.token)
         .filter(|t| !matches!(t, CssToken::Whitespace))
         .collect();
-    let space = match header.as_slice() {
-        [CssToken::Ident(in_kw), CssToken::Ident(space_name), ..]
+    let (space, hue_method) = match header.as_slice() {
+        [CssToken::Ident(in_kw), CssToken::Ident(space_name)]
             if in_kw.eq_ignore_ascii_case("in") =>
         {
-            ColorSpace::from_css(space_name).ok_or_else(|| {
+            let space = ColorSpace::from_css(space_name).ok_or_else(|| {
                 ParseError::new(
                     format!("unsupported `color-mix()` color space `{space_name}`"),
                     offset,
                 )
-            })?
+            })?;
+            (space, None)
+        }
+        [
+            CssToken::Ident(in_kw),
+            CssToken::Ident(space_name),
+            CssToken::Ident(method_name),
+            CssToken::Ident(hue_kw),
+        ] if in_kw.eq_ignore_ascii_case("in") && hue_kw.eq_ignore_ascii_case("hue") => {
+            let space = ColorSpace::from_css(space_name).ok_or_else(|| {
+                ParseError::new(
+                    format!("unsupported `color-mix()` color space `{space_name}`"),
+                    offset,
+                )
+            })?;
+            if !space.is_polar() {
+                return Err(ParseError::new(
+                    format!(
+                        "hue interpolation method is only valid for polar color spaces, not `{space_name}`"
+                    ),
+                    offset,
+                ));
+            }
+            let method = HueInterpolationMethod::from_css(method_name).ok_or_else(|| {
+                ParseError::new(
+                    format!("unsupported `color-mix()` hue interpolation method `{method_name}`"),
+                    offset,
+                )
+            })?;
+            (space, Some(method))
         }
         _ => {
             return Err(ParseError::new(
-                "`color-mix()` must start with `in <colorspace>`",
+                "`color-mix()` must start with `in <colorspace> [<shorter|longer|increasing|decreasing> hue]`",
                 offset,
             ));
         }
@@ -1000,6 +1055,7 @@ fn parse_color_mix(inner: &[SpannedToken], offset: usize) -> Result<CssValue, Pa
     let right = parse_color_mix_stop(parts[2], offset)?;
     Ok(CssValue::Color(CssColor::ColorMix {
         space,
+        hue_method,
         left: Box::new(left),
         right: Box::new(right),
     }))

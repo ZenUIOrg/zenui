@@ -102,9 +102,11 @@ macro_rules! define_standard_properties {
         /// 标准 CSS 属性的固定枚举（覆盖 Tailwind 4.3.5 与 ZenUI 全部长手、简写与逻辑属性）。
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(u16)]
-        #[allow(missing_docs)]
         pub enum StandardProperty {
-            $($variant,)*
+            $(
+                #[doc = concat!("CSS `", $css, "` 属性。")]
+                $variant,
+            )*
         }
 
         impl StandardProperty {
@@ -406,6 +408,7 @@ define_standard_properties! {
     StrokeWidth => ("stroke-width", inherited: true, shorthand: false, logical: false),
     ObjectFit => ("object-fit", inherited: false, shorthand: false, logical: false),
     ObjectPosition => ("object-position", inherited: false, shorthand: false, logical: false),
+    ImageRendering => ("image-rendering", inherited: true, shorthand: false, logical: false),
 
     // Padding
     Padding => ("padding", inherited: false, shorthand: true, logical: false),
@@ -426,10 +429,12 @@ define_standard_properties! {
     VerticalAlign => ("vertical-align", inherited: false, shorthand: false, logical: false),
     FontFamily => ("font-family", inherited: true, shorthand: false, logical: false),
     FontFeatureSettings => ("font-feature-settings", inherited: true, shorthand: false, logical: false),
+    FontVariationSettings => ("font-variation-settings", inherited: true, shorthand: false, logical: false),
     FontSize => ("font-size", inherited: true, shorthand: false, logical: false),
     LineHeight => ("line-height", inherited: true, shorthand: false, logical: false),
     FontWeight => ("font-weight", inherited: true, shorthand: false, logical: false),
     LetterSpacing => ("letter-spacing", inherited: true, shorthand: false, logical: false),
+    WordSpacing => ("word-spacing", inherited: true, shorthand: false, logical: false),
     TextWrap => ("text-wrap", inherited: true, shorthand: true, logical: false),
     TextWrapMode => ("text-wrap-mode", inherited: true, shorthand: false, logical: false),
     TextWrapStyle => ("text-wrap-style", inherited: true, shorthand: false, logical: false),

@@ -199,6 +199,8 @@ pub enum ElementSelector {
 /// 复合选择器内的简单选择器。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SimpleSelector {
+    /// CSS Nesting 占位符 `&`（仅在 [`SelectorProfile::FullCascade`] 中解析，展开嵌套规则时替换）。
+    Nesting,
     /// 类选择器 `.name`。
     Class(String),
     /// ID 选择器 `#name`。
@@ -213,6 +215,7 @@ impl SimpleSelector {
     /// 简单选择器的特异性。
     pub fn specificity(&self) -> Specificity {
         match self {
+            Self::Nesting => Specificity::ZERO,
             Self::Id(_) => Specificity::ID,
             Self::Class(_) | Self::Attribute(_) => Specificity::CLASS,
             Self::PseudoClass(pseudo) => pseudo.specificity(),
@@ -270,21 +273,17 @@ impl AnPlusB {
         if index == 0 || index > i32::MAX as usize {
             return false;
         }
-        let idx = index as i32;
-        if self.a == 0 {
-            return idx == self.b;
+        let idx = index as i64;
+        let a = self.a as i64;
+        let b = self.b as i64;
+        if a == 0 {
+            return idx == b;
         }
-        let Some(diff) = idx.checked_sub(self.b) else {
-            return false;
-        };
-        // Avoid overflow on `i32::MIN % -1` / `i32::MIN / -1`.
-        if diff == i32::MIN && self.a == -1 {
-            return false;
-        }
-        if diff % self.a != 0 {
+        let diff = idx - b;
+        if diff % a != 0 {
             return false;
         }
-        diff / self.a >= 0
+        diff / a >= 0
     }
 }
 
@@ -603,7 +602,7 @@ impl<'a> SelectorParser<'a> {
                 }
                 CssToken::Delim('&') if self.profile == SelectorProfile::FullCascade => {
                     self.pos += 1;
-                    simples.push(SimpleSelector::PseudoClass(PseudoClass::Scope));
+                    simples.push(SimpleSelector::Nesting);
                 }
                 CssToken::Ident(tag) => {
                     let lower = tag.to_ascii_lowercase();
@@ -928,17 +927,19 @@ impl<'a> SelectorParser<'a> {
                                 extra.span.offset,
                             ));
                         }
-                        if self.profile == SelectorProfile::Restricted {
-                            for sel in &list.selectors {
-                                if !sel.tail.is_empty() {
-                                    return Err(ParseError::new(
-                                        format!("`:{lower}(…)` only accepts compound selectors"),
-                                        offset,
-                                    )
-                                    .with_suggestion(
-                                        "move combinators outside `:{not,is,where}(…)`",
-                                    ));
-                                }
+                        for sel in &list.selectors {
+                            if selector_contains_pseudo_element(sel) {
+                                return Err(ParseError::new(
+                                    format!("pseudo-elements are not allowed inside `:{lower}(…)`"),
+                                    offset,
+                                ));
+                            }
+                            if self.profile == SelectorProfile::Restricted && !sel.tail.is_empty() {
+                                return Err(ParseError::new(
+                                    format!("`:{lower}(…)` only accepts compound selectors"),
+                                    offset,
+                                )
+                                .with_suggestion("move combinators outside `:{not,is,where}(…)`"));
                             }
                         }
                         Ok(match lower.as_str() {
@@ -1137,12 +1138,21 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
     };
     let b = if b_part.is_empty() {
         0
-    } else {
+    } else if b_part.starts_with('+') || b_part.starts_with('-') {
         b_part
             .parse::<i32>()
             .map_err(|_| ParseError::new(format!("invalid `B` in `{text}`"), offset))?
+    } else {
+        return Err(ParseError::new(
+            format!("expected `+` or `-` before offset in `{text}`"),
+            offset,
+        ));
     };
     Ok(AnPlusB { a, b })
+}
+
+fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
+    sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())
 }
 
 #[cfg(test)]

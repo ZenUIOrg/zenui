@@ -1,8 +1,13 @@
 //! CSS 文本词法分析与 `css!` token 流重建。
 //!
 //! 本模块把原始 CSS 文本（`style="…"` 或样式表正文）切成结构化词法单元，同时
-//! 提供把 [`crate::syntax::Token`] 无损还原成 CSS 文本的入口，保证 `css!` 宏、
+//! 提供把 [`crate::syntax::Token`] 还原成 CSS 文本的入口，保证 `css!` 宏、
 //! inline `style` 文本与样式表共用同一个解析器，不维护第二套词法路径。
+//!
+//! 注意：[`crate::syntax::Token`] 当前不携带字符偏移（空白已被过程宏词法器丢弃），
+//! 因此 [`tokens_to_css`] 依据 CSS 词法规则重建空格（例如把 `.card` + `:` + `hover`
+//! 拼成 `.card:hover`，把 `@property` + `--sheen` 保持空格分隔）；需要区分后代
+//! `.a :hover` 与复合 `.a:hover` 的场景由调用方保留源文本。
 
 use std::fmt;
 
@@ -198,7 +203,7 @@ fn write_syntax_tokens(tokens: &[Token], out: &mut String, in_math: bool, in_at_
 
         match token {
             Token::Ident(ident) => out.push_str(ident),
-            Token::Literal(lit) => out.push_str(lit),
+            Token::Literal(lit) => out.push_str(&normalize_rust_literal(lit)),
             Token::Punct { ch, .. } => out.push(*ch),
             Token::Group { delimiter, tokens } => {
                 let (open, close) = match delimiter {
@@ -320,8 +325,22 @@ fn needs_space_between(
     }
     // 连字符拼接：非数学上下文里的 `foo-bar` / `my-2xl-card` / `--accent` / `-4px`，
     // 以及数学表达式里的一元负号 `calc(-1 * 8px)`。
+    // 注意 `@property --name` / `@keyframes -name` 处不能把 at-rule 名和后续 `-` 粘连。
     if matches!(curr, Token::Punct { ch: '-', .. }) {
         if !in_math {
+            let is_at_keyword = matches!(prev2, Some(Token::Punct { ch: '@', .. }))
+                && matches!(
+                    prev,
+                    Token::Ident(kw)
+                        if kw.eq_ignore_ascii_case("property")
+                            || kw.eq_ignore_ascii_case("keyframes")
+                            || kw.eq_ignore_ascii_case("media")
+                            || kw.eq_ignore_ascii_case("container")
+                            || kw.eq_ignore_ascii_case("supports")
+                );
+            if is_at_keyword {
+                return true;
+            }
             let prev_is_ident = matches!(prev, Token::Ident(_));
             let prev_is_dashed_lit = matches!(prev, Token::Literal(_))
                 && matches!(prev2, Some(Token::Punct { ch: '-', .. }));
@@ -347,6 +366,35 @@ fn needs_space_between(
         return !unary;
     }
     true
+}
+
+/// 把 Rust 原始字符串字面量（如 `r"foo"` / `r#"a"b"#`）规范化为标准 CSS 双引号字符串；
+/// 其余字面量（数字、带单位后缀如 `0.25rem`/`8px`、普通字符串）原样返回。
+fn normalize_rust_literal(lit: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = lit.strip_prefix('r') else {
+        return std::borrow::Cow::Borrowed(lit);
+    };
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let after = &rest[hashes..];
+    let Some(body) = after.strip_prefix('"') else {
+        return std::borrow::Cow::Borrowed(lit);
+    };
+    let suffix = format!("\"{}", "#".repeat(hashes));
+    let Some(inner) = body.strip_suffix(&suffix) else {
+        return std::borrow::Cow::Borrowed(lit);
+    };
+    let mut escaped = String::with_capacity(inner.len() + 2);
+    escaped.push('"');
+    for ch in inner.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\A "),
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    std::borrow::Cow::Owned(escaped)
 }
 
 struct Lexer<'a> {
@@ -505,6 +553,11 @@ impl<'a> Lexer<'a> {
             if ch == '\\' {
                 if self.peek() == Some('\n') {
                     self.bump();
+                } else if self.peek() == Some('\r') {
+                    self.bump();
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
                 } else if self.peek().is_some() {
                     out.push(self.consume_escape()?);
                 }
@@ -554,7 +607,7 @@ impl<'a> Lexer<'a> {
         let Some('\\') = self.peek_at(offset) else {
             return false;
         };
-        !matches!(self.peek_at(offset + 1), None | Some('\n'))
+        !matches!(self.peek_at(offset + 1), None | Some('\n' | '\r'))
     }
 
     fn starts_ident_sequence(&self) -> bool {
