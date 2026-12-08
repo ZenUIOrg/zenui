@@ -547,7 +547,7 @@ impl OverlayRegistry {
         if let Some(reg) = deferred_reg {
             reg.note_schedule_changed();
         }
-        self.invoke_listeners(listeners);
+        self.notify_listeners(listeners);
         id
     }
 
@@ -792,10 +792,8 @@ impl OverlayRegistry {
         if let Some(reg) = deferred_reg {
             reg.note_schedule_changed();
         }
-        if let Some((cb, outcome)) = immediate_cb {
-            cb(outcome);
-        }
-        self.invoke_listeners(listeners);
+        let callbacks: Vec<_> = immediate_cb.into_iter().collect();
+        self.finish_confirm_notifications(callbacks, listeners);
         answer
     }
 
@@ -899,7 +897,7 @@ impl OverlayRegistry {
             reg.note_schedule_changed();
         }
         if !listeners.is_empty() {
-            self.invoke_listeners(listeners);
+            self.notify_listeners(listeners);
         }
         pushed
     }
@@ -995,7 +993,7 @@ impl OverlayRegistry {
         // 附着通知执行在 Setup/Binding 阶段：若已有主宿主处于 Ready，期间回调写入的
         // overlay/toast 必须推迟到主宿主截止来源在合法 Event turn 同步，防止写信号故障。
         let _defer = DeferSignalSyncGuard::enter(self);
-        self.invoke_listeners(listeners);
+        self.notify_listeners(listeners);
     }
 
     pub(crate) fn initial_slot_flags_for(&self, token: u64) -> (bool, bool, bool, bool) {
@@ -1267,6 +1265,15 @@ impl OverlayRegistry {
             }
         }
         first_panic
+    }
+
+    /// 逐条隔离通知全部监听器；非栈展开上下文下在全部执行完毕后恢复首个 panic。
+    fn notify_listeners(&self, listeners: ListenerSnapshot) {
+        if let Some(payload) = self.invoke_listeners_catching(listeners)
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// 先逐条隔离执行确认回调，再逐条隔离通知全部监听器，最后在非栈展开时恢复首个 panic。

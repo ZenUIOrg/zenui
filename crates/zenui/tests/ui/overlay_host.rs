@@ -1693,4 +1693,32 @@ fn confirm_on_settled_panic_still_notifies_registry_listeners_across_settlement_
         1,
         "later registry listeners must still run when an earlier listener panics"
     );
+
+    // 5. `mount` 与 `confirm` 路径的监听器同样逐条隔离 panic，不跳过后续监听器。
+    let reg_mount_iso = OverlayRegistry::new();
+    let _guard_mount_iso = reg_mount_iso.attach_host();
+    let mount_second_hits = Rc::new(Cell::new(0usize));
+    let _mount_panic_sub = reg_mount_iso.subscribe(|| panic!("mount listener panic"));
+    let _mount_second_sub = reg_mount_iso.subscribe({
+        let hits = Rc::clone(&mount_second_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let res_mount = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg_mount_iso.mount(OverlayEntryKind::Custom("iso"), "iso");
+    }));
+    assert!(res_mount.is_err());
+    assert_eq!(
+        mount_second_hits.get(),
+        1,
+        "mount() must still notify later listeners when an earlier listener panics"
+    );
+    let res_confirm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg_mount_iso.confirm(ConfirmRequest::new("Confirm iso?", "Body"));
+    }));
+    assert!(res_confirm.is_err());
+    assert_eq!(
+        mount_second_hits.get(),
+        2,
+        "confirm() must still notify later listeners when an earlier listener panics"
+    );
 }

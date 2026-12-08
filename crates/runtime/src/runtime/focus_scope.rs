@@ -237,13 +237,14 @@ impl State {
             // 不在新作用域内部），避免新作用域因为焦点已落入自身而丢弃原始触发按钮。
             let inside = current.is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot));
             let saved_focus = if !removed.is_empty() {
-                if !handed_off {
+                let candidate = inherited_focus.filter(|node| {
+                    !self
+                        .restore_slot(key, *node)
+                        .is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot))
+                });
+                if !handed_off && candidate.is_some() {
                     handed_off = true;
-                    inherited_focus.filter(|node| {
-                        !self
-                            .restore_slot(key, *node)
-                            .is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot))
-                    })
+                    candidate
                 } else {
                     None
                 }

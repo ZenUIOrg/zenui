@@ -3257,4 +3257,90 @@ fn focus_only_popover_drag_off_and_pointer_cancel_clear_one_shot_click_suppressi
             (true, ChangeReason::TriggerPress, ChangeSource::Touch),
         ]
     );
+
+    // 3. 按住按键不放滑出触发器再滑回触发器松手：同一次按压期间带按键的 `PointerLeave`
+    //    不得提前清掉抑制标记，松手合成的 click 仍须被抑制，不额外发出 `TriggerPress`。
+    let close_task2 = rt.spawn_task(scope, |_| ()).expect("spawn close 2");
+    rt.task_done(close_task2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.close();
+            Ok(())
+        }
+    })
+    .expect("task close 2");
+    rt.settle_tasks().expect("settle close 2");
+    rt.focus_node(outside_id).expect("blur trigger 2");
+    events.borrow_mut().clear();
+
+    let send_held_move = |runtime: &mut Runtime, target: NodeId| {
+        let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+        let path = Some(HitPath::new(vec![HitLevel::new(target, rect)]));
+        let input = PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_hit_path(path)
+        .with_buttons(PointerButtons::new(true, false, false));
+        runtime.dispatch_pointer(input).expect("held move turn");
+    };
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Down,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    rt.focus_node_with_origin(trigger_id, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("pointer focus for held leave");
+    send_held_move(&mut rt, outside_id);
+    send_held_move(&mut rt, trigger_id);
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Up,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    assert!(
+        !ctrl.is_open(),
+        "mid-press held pointer leave and re-enter must keep one-shot click suppression for the same press"
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec![(true, ChangeReason::TriggerFocus, ChangeSource::Mouse)],
+        "same press after held leave/re-enter must not emit trailing TriggerPress"
+    );
+
+    // 4. 若某次按压触发了 `TriggerFocus` 取消后未产生 click、leave、cancel 或 blur，
+    //    下一次新按压起始的 `on_pointer_down_capture` 必须清掉陈旧抑制标记，避免吞掉下次点击。
+    rt.focus_node(outside_id).expect("blur trigger 3");
+    events.borrow_mut().clear();
+    rt.focus_node_with_origin(trigger_id, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("clickless pointer focus");
+    assert!(!ctrl.is_open());
+    // 紧接着直接发起下一次完整指针按压（触发器已聚焦，不会重发 focus）：
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Down,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Up,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    assert!(
+        ctrl.is_open(),
+        "next press capture pointer_down must clear stale suppression from a prior clickless press"
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (true, ChangeReason::TriggerFocus, ChangeSource::Mouse),
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+        ]
+    );
 }

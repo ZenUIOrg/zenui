@@ -798,7 +798,18 @@ impl PopoverController {
         }
     }
 
-    pub(crate) fn trigger_pointer_leave(&self, source: ChangeSource, hover_enabled: bool) {
+    pub(crate) fn trigger_pointer_down(&self) {
+        self.with_core(|core| {
+            core.suppress_next_pointer_click = false;
+        });
+    }
+
+    pub(crate) fn trigger_pointer_leave(
+        &self,
+        source: ChangeSource,
+        hover_enabled: bool,
+        buttons_empty: bool,
+    ) {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
@@ -806,7 +817,9 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
-            core.suppress_next_pointer_click = false;
+            if buttons_empty {
+                core.suppress_next_pointer_click = false;
+            }
             if !hover_enabled {
                 return;
             }

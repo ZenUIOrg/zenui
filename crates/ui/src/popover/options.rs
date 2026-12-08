@@ -14,7 +14,9 @@ use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
 /// 打开 popover 的触发器组合。
 ///
 /// 默认是 click：触发器激活后切换打开状态。hover 在指针进入触发器时打开、
-/// 离开触发器与面板后关闭；focus 在触发器获得焦点时打开。三者可以组合。
+/// 离开触发器与面板后关闭；focus 在触发器获得焦点时打开（同时启用 click
+/// 时指针按下聚焦留给随后的抬起 click 单次切换；仅启用 focus 时同次按压
+/// 抬起合成的指针 click 被一次性抑制）。三者可以组合。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PopoverTrigger {
     bits: u8,
@@ -27,7 +29,8 @@ impl PopoverTrigger {
     pub const CLICK: Self = Self { bits: 1 };
     /// 指针进入触发器打开，离开触发器与面板关闭。
     pub const HOVER: Self = Self { bits: 2 };
-    /// 触发器获得焦点时打开。
+    /// 触发器获得焦点时打开（同时包含 `CLICK` 时跳过指针按下聚焦；不含 `CLICK`
+    /// 时同一次按压抬起合成的指针 click 不重复提案）。
     pub const FOCUS: Self = Self { bits: 4 };
     /// 其余两种之外的全部触发器。
     pub const ALL: Self = Self {

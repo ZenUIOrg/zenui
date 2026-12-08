@@ -17,7 +17,7 @@ use zenui_behavior::locale::calendar::{DateRange, MonthGrid, YearMonth};
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{ElementRef, Key, Memo, Signal};
-use zenui_view::{KeyEvent, Modifiers};
+use zenui_view::KeyEvent;
 
 use super::super::controller::date_enabled;
 use super::super::options::CalendarMonthHandler;
@@ -104,11 +104,10 @@ impl RangeCalendarController {
 
     /// 指针点击一个格子；空格子与禁用日期被忽略。
     pub(crate) fn click(&self, index: usize, source: Option<ChangeSource>) {
-        self.with(|core| {
-            if let Some(date) = core.date_at(index) {
-                core.activate(date, source);
-            }
-        });
+        let Some(date) = self.with(|core| core.date_at(index)).flatten() else {
+            return;
+        };
+        self.activate(date, source);
     }
 
     /// 指针进入一个格子：锚点存在时更新预览终点。
@@ -144,11 +143,10 @@ impl RangeCalendarController {
 
     /// 辅助技术的 SelectionItem 选中动作。
     pub(crate) fn change(&self, index: usize, source: Option<ChangeSource>) {
-        self.with(|core| {
-            if let Some(date) = core.date_at(index) {
-                core.activate(date, source);
-            }
-        });
+        let Some(date) = self.with(|core| core.date_at(index)).flatten() else {
+            return;
+        };
+        self.activate(date, source);
     }
 
     /// 翻月按钮：更新活动日期，但不把焦点从按钮移走。
@@ -158,7 +156,7 @@ impl RangeCalendarController {
         } else {
             ChangeReason::NextPress
         };
-        self.with(|core| core.page(months, false, reason, source));
+        self.page(months, false, reason, source);
     }
 
     /// 网格键盘：方向键、Home/End、PageUp/PageDown、激活键与 Escape。
@@ -168,24 +166,225 @@ impl RangeCalendarController {
         if modifiers.control() || modifiers.alt() || modifiers.meta() {
             return false;
         }
-        self.with(|core| match key {
-            Key::ArrowLeft
-            | Key::ArrowRight
-            | Key::ArrowUp
-            | Key::ArrowDown
-            | Key::Home
-            | Key::End
-            | Key::PageUp
-            | Key::PageDown
-            | Key::Enter
-            | Key::Space => {
-                core.key(key, modifiers);
+        let source = Some(ChangeSource::Keyboard);
+        match key {
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
+                if let Some(Some(delta)) = self.with(|core| arrow_delta(core.view.direction, key)) {
+                    self.move_by(delta, source);
+                }
                 true
             }
-            Key::Escape => core.cancel(),
+            Key::Home => {
+                self.with(|core| core.month_edge(false));
+                true
+            }
+            Key::End => {
+                self.with(|core| core.month_edge(true));
+                true
+            }
+            Key::PageUp => {
+                self.page(
+                    if modifiers.shift() { -12 } else { -1 },
+                    true,
+                    ChangeReason::ListNavigation,
+                    source,
+                );
+                true
+            }
+            Key::PageDown => {
+                self.page(
+                    if modifiers.shift() { 12 } else { 1 },
+                    true,
+                    ChangeReason::ListNavigation,
+                    source,
+                );
+                true
+            }
+            Key::Enter | Key::Space => {
+                if let Some(Some(date)) = self.with(|core| core.effective_active()) {
+                    self.activate(date, source);
+                }
+                true
+            }
+            Key::Escape => self.with(|core| core.cancel()).unwrap_or(false),
             _ => false,
-        })
-        .unwrap_or(false)
+        }
+    }
+
+    /// 把可见月份切到 `target`；在无核心借用下先通知 `on_month_change` 并检查取消，返回最终是否切换。
+    fn set_month(
+        &self,
+        target: YearMonth,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        let Some(handler) = self.core.try_borrow().ok().and_then(|core| {
+            if target == core.view.month.get() {
+                None
+            } else {
+                Some(core.month_change.clone())
+            }
+        }) else {
+            return self
+                .core
+                .try_borrow()
+                .is_ok_and(|core| target == core.view.month.get());
+        };
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = handler {
+            handler.call(target, details.clone());
+        }
+        self.core
+            .try_borrow_mut()
+            .map(|core| {
+                if details.is_canceled() {
+                    return core.month_controlled && core.view.month.get() == target;
+                }
+                if core.month_controlled {
+                    core.view.month.get() == target
+                } else {
+                    core.view.month.set(target);
+                    true
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// 预提交范围：有序化、与当前显示比较，在无核心借用下先运行回调并检查取消，再写投影。
+    fn commit(
+        &self,
+        range: Option<DateRange>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> Option<bool> {
+        let range = range.map(|range| DateRange::new(range.start(), range.end()));
+        let on_change = match self.core.try_borrow() {
+            Ok(core) => {
+                if range == core.view.range.get() {
+                    return Some(false);
+                }
+                core.on_change.clone()
+            }
+            Err(_) => return None,
+        };
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        on_change.call(range, details.clone());
+        if details.is_canceled() {
+            return None;
+        }
+        let Ok(core) = self.core.try_borrow_mut() else {
+            return None;
+        };
+        if !core.range_controlled {
+            core.projection.set(range);
+        }
+        Some(true)
+    }
+
+    /// 一次端点提交：第一次点击设置单日范围与锚点，第二次完成区间。
+    fn activate(&self, date: CivilDate, source: Option<ChangeSource>) {
+        let Some((enabled, anchor)) = self
+            .core
+            .try_borrow()
+            .ok()
+            .map(|core| (core.view.enabled(date), core.view.anchor.get()))
+        else {
+            return;
+        };
+        if !enabled {
+            return;
+        }
+        if let Some(start) = anchor {
+            let range = DateRange::new(start, date);
+            if self
+                .commit(Some(range), ChangeReason::ItemPress, source)
+                .is_none()
+            {
+                return;
+            }
+            if let Ok(core) = self.core.try_borrow() {
+                core.view.anchor.set(None);
+                core.view.hover.set(None);
+            }
+        } else {
+            if self
+                .commit(
+                    Some(DateRange::single(date)),
+                    ChangeReason::ItemPress,
+                    source,
+                )
+                .is_none()
+            {
+                return;
+            }
+            if let Ok(core) = self.core.try_borrow() {
+                core.view.anchor.set(Some(date));
+            }
+        }
+        let month_changed = self.core.try_borrow().ok().and_then(|core| {
+            core.view.active.set(date);
+            let month = YearMonth::from_date(date);
+            (month != core.view.month.get()).then_some(month)
+        });
+        if let Some(month) = month_changed {
+            self.set_month(month, ChangeReason::ItemPress, source);
+        }
+        if let Ok(core) = self.core.try_borrow() {
+            core.focus_date(date);
+        }
+    }
+
+    /// 沿网格方向移动；禁用日期按同一方向跳过。
+    fn move_by(&self, delta: i64, source: Option<ChangeSource>) {
+        let Some(Some((target, month_changed))) = self.with(|core| {
+            let target = core.next_enabled_by(delta)?;
+            let month = YearMonth::from_date(target);
+            Some((target, (month != core.view.month.get()).then_some(month)))
+        }) else {
+            return;
+        };
+        if let Some(month) = month_changed
+            && !self.set_month(month, ChangeReason::ListNavigation, source)
+        {
+            return;
+        }
+        if let Ok(core) = self.core.try_borrow() {
+            core.view.active.set(target);
+            core.focus_date(target);
+        }
+    }
+
+    /// 翻月/翻年：保留“同一个日”，越界时夹到目标月的最后一天。
+    fn page(
+        &self,
+        months: i64,
+        move_focus: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
+        let Some(Some((target_month, target))) = self.with(|core| {
+            let target_month = core.view.month.get().checked_add_months(months)?;
+            let preferred = core.effective_active().map_or(1, |date| date.day());
+            let target = nearest_enabled_day(
+                target_month,
+                preferred,
+                core.view.min,
+                core.view.max,
+                &core.view.disabled,
+            )?;
+            Some((target_month, target))
+        }) else {
+            return;
+        };
+        if !self.set_month(target_month, reason, source) {
+            return;
+        }
+        if let Ok(core) = self.core.try_borrow() {
+            core.view.active.set(target);
+            if move_focus {
+                core.focus_date(target);
+            }
+        }
     }
 }
 
@@ -238,91 +437,6 @@ impl RangeCalendarCore {
         }
     }
 
-    /// 把可见月份切到 `target`；先通知 `on_month_change` 并检查取消，返回最终是否切换。
-    fn set_month(
-        &mut self,
-        target: YearMonth,
-        reason: ChangeReason,
-        source: Option<ChangeSource>,
-    ) -> bool {
-        if target == self.view.month.get() {
-            return true;
-        }
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        if let Some(handler) = &self.month_change {
-            handler.call(target, details.clone());
-        }
-        if details.is_canceled() {
-            return self.month_controlled && self.view.month.get() == target;
-        }
-        if self.month_controlled {
-            self.view.month.get() == target
-        } else {
-            self.view.month.set(target);
-            true
-        }
-    }
-
-    /// 预提交范围：有序化、与当前显示比较，先运行回调并检查取消，再写投影。
-    ///
-    /// 返回 `None` 表示本次提交被取消；`Some(changed)` 表示允许继续。
-    fn commit(
-        &mut self,
-        range: Option<DateRange>,
-        reason: ChangeReason,
-        source: Option<ChangeSource>,
-    ) -> Option<bool> {
-        let range = range.map(|range| DateRange::new(range.start(), range.end()));
-        if range == self.view.range.get() {
-            return Some(false);
-        }
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        self.on_change.call(range, details.clone());
-        if details.is_canceled() {
-            return None;
-        }
-        if !self.range_controlled {
-            self.projection.set(range);
-        }
-        Some(true)
-    }
-
-    /// 一次端点提交：第一次点击设置单日范围与锚点，第二次完成区间。
-    fn activate(&mut self, date: CivilDate, source: Option<ChangeSource>) {
-        if !self.view.enabled(date) {
-            return;
-        }
-        if let Some(start) = self.view.anchor.get() {
-            let range = DateRange::new(start, date);
-            if self
-                .commit(Some(range), ChangeReason::ItemPress, source)
-                .is_none()
-            {
-                return;
-            }
-            self.view.anchor.set(None);
-            self.view.hover.set(None);
-        } else {
-            if self
-                .commit(
-                    Some(DateRange::single(date)),
-                    ChangeReason::ItemPress,
-                    source,
-                )
-                .is_none()
-            {
-                return;
-            }
-            self.view.anchor.set(Some(date));
-        }
-        self.view.active.set(date);
-        let month = YearMonth::from_date(date);
-        if month != self.view.month.get() {
-            self.set_month(month, ChangeReason::ItemPress, source);
-        }
-        self.focus_date(date);
-    }
-
     /// Escape：只有未完成的锚点被取消；已提交范围保持不变。
     fn cancel(&mut self) -> bool {
         if self.view.anchor.get().is_none() {
@@ -333,95 +447,15 @@ impl RangeCalendarCore {
         true
     }
 
-    fn key(&mut self, key: Key, modifiers: Modifiers) {
-        let source = Some(ChangeSource::Keyboard);
-        match key {
-            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
-                if let Some(delta) = arrow_delta(self.view.direction, key) {
-                    self.move_by(delta, source);
-                }
-            }
-            Key::Home => self.month_edge(false),
-            Key::End => self.month_edge(true),
-            Key::PageUp => self.page(
-                if modifiers.shift() { -12 } else { -1 },
-                true,
-                ChangeReason::ListNavigation,
-                source,
-            ),
-            Key::PageDown => self.page(
-                if modifiers.shift() { 12 } else { 1 },
-                true,
-                ChangeReason::ListNavigation,
-                source,
-            ),
-            Key::Enter | Key::Space => {
-                if let Some(date) = self.effective_active() {
-                    self.activate(date, source);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// 沿网格方向移动；禁用日期按同一方向跳过。
-    fn move_by(&mut self, delta: i64, source: Option<ChangeSource>) {
-        let Some(current) = self.effective_active() else {
-            return;
-        };
-        let mut candidate = current;
-        let mut target = None;
+    fn next_enabled_by(&self, delta: i64) -> Option<CivilDate> {
+        let mut candidate = self.effective_active()?;
         for _ in 0..366 {
-            let Some(next) = candidate.checked_add_days(delta) else {
-                break;
-            };
-            candidate = next;
+            candidate = candidate.checked_add_days(delta)?;
             if self.view.enabled(candidate) {
-                target = Some(candidate);
-                break;
+                return Some(candidate);
             }
         }
-        let Some(target) = target else {
-            return;
-        };
-        let month = YearMonth::from_date(target);
-        if month != self.view.month.get()
-            && !self.set_month(month, ChangeReason::ListNavigation, source)
-        {
-            return;
-        }
-        self.view.active.set(target);
-        self.focus_date(target);
-    }
-
-    /// 翻月/翻年：保留“同一个日”，越界时夹到目标月的最后一天。
-    fn page(
-        &mut self,
-        months: i64,
-        move_focus: bool,
-        reason: ChangeReason,
-        source: Option<ChangeSource>,
-    ) {
-        let Some(target_month) = self.view.month.get().checked_add_months(months) else {
-            return;
-        };
-        let preferred = self.effective_active().map_or(1, |date| date.day());
-        let Some(target) = nearest_enabled_day(
-            target_month,
-            preferred,
-            self.view.min,
-            self.view.max,
-            &self.view.disabled,
-        ) else {
-            return;
-        };
-        if !self.set_month(target_month, reason, source) {
-            return;
-        }
-        self.view.active.set(target);
-        if move_focus {
-            self.focus_date(target);
-        }
+        None
     }
 
     /// Home/End：可见月的第一天/最后一天，跳过边界上的禁用日期。
