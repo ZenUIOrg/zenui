@@ -857,3 +857,231 @@ fn controlled_command_palette_presyncs_before_close_and_aborts_on_preemption() {
         "stale outer outside_press must abort when pre-sync on_query_change preempts open state"
     );
 }
+
+#[test]
+fn command_palette_active_descendant_tracks_filter_widening_set_query_and_canceled_close() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    fn active_descendant_label(runtime: &Runtime, input: NodeId) -> Option<String> {
+        let snapshot = runtime.presentation().expect("snapshot");
+        let target = snapshot
+            .node(input)?
+            .semantics()
+            .relations()
+            .and_then(|rel| rel.active_descendant())?;
+        snapshot.node(target)?.label().map(str::to_owned)
+    }
+
+    // 1. 打开态输入放宽过滤（"close" -> ""）：Open file 成为新高亮行但本 turn 尚未挂载，
+    //    必须清除旧 active_descendant（不能滞留在未高亮的 Close file 上），随后方向键正常同步。
+    let mut rt = mount(CommandPaletteOptions::default());
+    open(&mut rt);
+    let input = input_id(&rt);
+    assert_eq!(
+        active_descendant_label(&rt, input).as_deref(),
+        Some("Open file")
+    );
+    rt.type_text_node(input, "close").expect("filter close");
+    let snap = rt.presentation().expect("snapshot");
+    assert!(
+        snap.find_label("Open file").is_none(),
+        "Open file must unmount under query 'close'"
+    );
+    assert_eq!(
+        snap.find_label("Close file")
+            .expect("Close file")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        active_descendant_label(&rt, input).as_deref(),
+        Some("Close file")
+    );
+
+    rt.select_all_node(input).expect("select all");
+    rt.backspace_node(input).expect("clear query to widen");
+    let after_widen = rt.presentation().expect("snapshot");
+    assert_eq!(
+        after_widen
+            .find_label("Open file")
+            .expect("Open file remounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        after_widen
+            .find_label("Close file")
+            .expect("Close file still mounted")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(false)
+    );
+    assert_eq!(
+        active_descendant_label(&rt, input),
+        None,
+        "widening filter to an unmounted row must clear stale active_descendant instead of keeping Close file"
+    );
+
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("navigate to Close file");
+    assert_eq!(
+        active_descendant_label(&rt, input).as_deref(),
+        Some("Close file"),
+        "subsequent navigation updates active_descendant to Close file"
+    );
+
+    // 2. 程序化 controller.set_query（非受控与受控查询）：打开态收窄到已挂载行、放宽到未挂载行、
+    //    仅命中禁用行与关闭后都能同步更新或清除 active_descendant。
+    for controlled_query in [false, true] {
+        let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+        let mut q_rt = Runtime::with_clock(FakeClock::new());
+        q_rt.mount({
+            let ctrl_slot = Rc::clone(&ctrl_slot);
+            move || {
+                let mut options = CommandPaletteOptions::default();
+                if controlled_query {
+                    let query_sig = signal(String::new());
+                    options = options
+                        .query(query_sig)
+                        .on_query_change(move |next: String| query_sig.set(next));
+                }
+                let controller = CommandPaletteController::new(options)?;
+                *ctrl_slot.borrow_mut() = Some(controller.clone());
+                let open_ctrl = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount set_query palette");
+
+        open(&mut q_rt);
+        let q_input = input_id(&q_rt);
+        let ctrl = ctrl_slot.borrow().clone().expect("controller");
+        let scope = q_rt.task_scope();
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input).as_deref(),
+            Some("Open file")
+        );
+
+        let run_ctrl = |rt: &mut Runtime, op: Box<dyn FnOnce(CommandPaletteController)>| {
+            let task = rt.spawn_task(scope, |_| ()).expect("spawn");
+            let c = ctrl.clone();
+            rt.task_done(task, move |_| {
+                op(c);
+                Ok(())
+            })
+            .expect("task_done");
+            rt.settle_tasks().expect("settle");
+        };
+
+        run_ctrl(&mut q_rt, Box::new(|c| c.set_query("close")));
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input).as_deref(),
+            Some("Close file"),
+            "set_query narrowing to mounted Close file must update active_descendant (controlled={controlled_query})"
+        );
+
+        run_ctrl(&mut q_rt, Box::new(|c| c.set_query("")));
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input),
+            None,
+            "set_query widening to unmounted Open file must clear stale active_descendant (controlled={controlled_query})"
+        );
+
+        q_rt.keydown_node(q_input, Key::ArrowDown)
+            .expect("move down to Close file");
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input).as_deref(),
+            Some("Close file")
+        );
+
+        run_ctrl(&mut q_rt, Box::new(|c| c.set_query("history")));
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input),
+            None,
+            "set_query matching only disabled row must clear active_descendant (controlled={controlled_query})"
+        );
+
+        run_ctrl(&mut q_rt, Box::new(|c| c.close()));
+        assert_eq!(
+            active_descendant_label(&q_rt, q_input),
+            None,
+            "closing via controller must clear active_descendant (controlled={controlled_query})"
+        );
+    }
+
+    // 3. 点击执行非活动命令行但 on_open_change 取消关闭：面板保持打开且高亮移到新选中行，
+    //    active_descendant 必须同步更新到该行而不是滞留在 Open file。
+    let cancel_close = Rc::new(Cell::new(true));
+    let mut stay_rt = Runtime::with_clock(FakeClock::new());
+    stay_rt
+        .mount({
+            let cancel_close = Rc::clone(&cancel_close);
+            move || {
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default().on_open_change(
+                        move |next: bool, details: ChangeDetails| {
+                            if !next && cancel_close.get() {
+                                details.cancel();
+                            }
+                        },
+                    ),
+                )?;
+                let open_ctrl = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount stay-open palette");
+
+    open(&mut stay_rt);
+    let stay_input = input_id(&stay_rt);
+    assert_eq!(
+        active_descendant_label(&stay_rt, stay_input).as_deref(),
+        Some("Open file")
+    );
+    let close_row = stay_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    stay_rt
+        .click_node(close_row)
+        .expect("click Close file while close is canceled");
+    let stay_snap = stay_rt.presentation().expect("snapshot");
+    assert_eq!(overlay_open(&stay_rt), Some(true));
+    assert_eq!(
+        stay_snap
+            .find_label("Close file")
+            .expect("Close file")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(true)
+    );
+    assert_eq!(
+        stay_snap
+            .find_label("Open file")
+            .expect("Open file")
+            .semantics()
+            .state(SnapshotState::Highlighted),
+        Some(false)
+    );
+    assert_eq!(
+        active_descendant_label(&stay_rt, stay_input).as_deref(),
+        Some("Close file"),
+        "keeping palette open after executing Close file must update active_descendant to Close file"
+    );
+}

@@ -861,15 +861,21 @@ impl CommandPaletteController {
     pub fn set_query(&self, query: impl Into<String>) {
         let query = query.into();
         let outcome = self.controller.write("set_query", |core| {
-            core.try_borrow_mut()
-                .ok()
-                .map(|mut core| core.propose_query(query))
+            core.try_borrow_mut().ok().map(|mut core| {
+                let before = core.query_signal.get();
+                let (changed, query_cb) = core.propose_query(query);
+                (before, changed, query_cb)
+            })
         });
-        if let Some(Some((changed, query_cb))) = outcome {
+        if let Some(Some((before, changed, query_cb))) = outcome {
             if let Some((handler, text)) = query_cb {
                 handler.call(text);
             }
-            if changed {
+            let query_changed = changed
+                || Read::from(self.query_signal)
+                    .read_once()
+                    .is_ok_and(|after| after != before);
+            if self.controller.is_attached() && query_changed {
                 self.controller.notify();
             }
         }
@@ -904,20 +910,28 @@ impl CommandPaletteController {
         Read::from(self.query_signal)
     }
 
-    pub(crate) fn propose_query(&self, query: String) {
+    pub(crate) fn propose_query(&self, query: String) -> bool {
         let outcome = self.controller.read(|core| {
-            core.try_borrow_mut()
-                .ok()
-                .map(|mut core| core.propose_query(query))
+            core.try_borrow_mut().ok().map(|mut core| {
+                let before = core.query_signal.get();
+                let (changed, query_cb) = core.propose_query(query);
+                (before, changed, query_cb)
+            })
         });
-        if let Some(Some((changed, query_cb))) = outcome {
+        if let Some(Some((before, changed, query_cb))) = outcome {
             if let Some((handler, text)) = query_cb {
                 handler.call(text);
             }
-            if changed {
+            let query_changed = changed
+                || Read::from(self.query_signal)
+                    .read_once()
+                    .is_ok_and(|after| after != before);
+            if self.controller.is_attached() && query_changed {
                 self.controller.notify();
+                return true;
             }
         }
+        false
     }
 
     /// 通知一次命令执行请求；回调恰好调用一次，可取消。
@@ -1261,6 +1275,7 @@ pub(crate) fn mount(
         .list_label
         .clone()
         .unwrap_or_else(|| Read::Static(format!("{label} results")));
+    let initial_open = controller.is_open();
     let inner = Rc::new(PaletteInner {
         controller,
         slots,
@@ -1278,7 +1293,7 @@ pub(crate) fn mount(
         key,
         roving_items: RefCell::new(initial_visible.options),
         executing: Cell::new(false),
-        was_open: Cell::new(false),
+        was_open: Cell::new(initial_open),
         empty_text: options.empty_text,
         loading_text: options.loading_text,
         loading: options.loading,
@@ -1287,9 +1302,32 @@ pub(crate) fn mount(
         list_label,
         page_size: options.page_size.max(1),
     });
+    // 控制器入口（`open`/`close`/`set_query` 与受控打开观察）更新打开或查询状态时，
+    // 同步刷新活动后代，并在关闭时清除旧关系与重开前重置键盘位置。
+    let weak = Rc::downgrade(&inner);
+    let sync_sub = inner.controller.subscribe(move || {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if !inner.controller.is_attached() {
+            return;
+        }
+        if inner.is_open() {
+            if !inner.was_open.replace(true) && inner.preferred.get().is_some() {
+                inner.preferred.set(None);
+            }
+            inner.reveal_active();
+        } else {
+            inner.was_open.set(false);
+            let _ = inner.input.clear_active_descendant();
+        }
+    });
+    cx.on_cleanup(move || {
+        drop(sync_sub);
+    })?;
     // 初始打开的面板在第一帧就发布 active descendant；没有经过输入聚焦
     // 的面板（例如启动即打开的宿主）不能等第一次按键才建立关系。
-    if inner.is_open() {
+    if initial_open {
         inner.reveal_active();
     }
     Ok(inner)
@@ -1341,8 +1379,9 @@ impl PaletteInner {
     /// 输入框上的编辑；只把已提交文本写入查询，preedit 不进入过滤。
     pub(crate) fn handle_input(&self, event: &mut InputEvent) {
         let next = event.value().to_owned();
-        self.controller.propose_query(next);
-        self.reveal_active();
+        if !self.controller.propose_query(next) {
+            self.reveal_active();
+        }
     }
 
     pub(crate) fn input_focus(&self, _event: &mut zenui_runtime::FocusEvent) {
@@ -1358,7 +1397,9 @@ impl PaletteInner {
     }
 
     pub(crate) fn input_blur(&self, _event: &mut zenui_runtime::BlurEvent) {
-        self.was_open.set(false);
+        if !self.is_open() {
+            self.was_open.set(false);
+        }
         let _ = self.input.clear_active_descendant();
     }
 
@@ -1440,11 +1481,13 @@ impl PaletteInner {
         if !self.is_open() {
             return;
         }
-        match self.active.get() {
-            Some(index) => {
-                if let Some(reference) = self.refs.get(index) {
-                    let _ = reference.scroll_into_view();
-                    let _ = self.input.set_active_descendant(*reference);
+        match self.active.get().and_then(|index| self.refs.get(index)) {
+            Some(reference) => {
+                let _ = reference.scroll_into_view();
+                // 新显露的命令行可能尚未在当前 turn 挂载；若绑定失败，清除旧
+                // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
+                if self.input.set_active_descendant(*reference).is_err() {
+                    let _ = self.input.clear_active_descendant();
                 }
             }
             None => {
@@ -1498,6 +1541,11 @@ impl PaletteInner {
         }
         // 执行一个命令项之后关闭：原因是被选中的那一项，沿用触发执行的输入来源。
         self.controller.close_item_with_source(source);
+        // 若关闭被 `on_open_change` 取消或受控打开值仍保持为真，已执行选择变更可能改变
+        // 活动命令；同步刷新 `active_descendant`，避免指向未高亮的旧行。
+        if self.is_open() {
+            self.reveal_active();
+        }
     }
 
     fn sync_selected(&self) {

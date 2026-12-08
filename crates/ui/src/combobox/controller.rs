@@ -655,20 +655,33 @@ impl ComboboxInner {
         if !self.is_open() {
             return;
         }
-        match self.active_index() {
-            Some(index) => {
-                if let Some(reference) = self.refs.get(index) {
-                    let _ = reference.scroll_into_view();
-                    // 新显露的选项行可能尚未在当前 turn 挂载；若绑定失败，清除旧
-                    // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
-                    if self.input.set_active_descendant(*reference).is_err() {
-                        let _ = self.input.clear_active_descendant();
-                    }
+        match self.active_index().and_then(|index| self.refs.get(index)) {
+            Some(reference) => {
+                let _ = reference.scroll_into_view();
+                // 新显露的选项行可能尚未在当前 turn 挂载；若绑定失败，清除旧
+                // `active_descendant`，避免辅助功能继续指向未高亮的旧行。
+                if self.input.set_active_descendant(*reference).is_err() {
+                    let _ = self.input.clear_active_descendant();
                 }
             }
             None => {
                 let _ = self.input.clear_active_descendant();
             }
+        }
+    }
+
+    fn sync_roving_active(&self) {
+        let visible = self.visible.get();
+        if let Some(position) = self.active_index().and_then(|index| {
+            visible
+                .options
+                .iter()
+                .position(|candidate| *candidate == index)
+        }) {
+            let _ = self
+                .host
+                .borrow_mut()
+                .dispatch(&self.key, RovingEvent::Focus(position));
         }
     }
 
@@ -1097,10 +1110,12 @@ impl ComboboxInner {
         self.query.set(query.clone());
         self.sync_visible();
         if query.chars().count() < self.min_length {
+            self.reveal_active();
             return;
         }
         // 若 `on_input` 回调已通过控制器显式驱动开合，尊重其决定不再补发自动打开。
         if self.open_gate.generation() != gate_before {
+            self.reveal_active();
             return;
         }
         if !self.sync_open_unless_preempted() {
@@ -1109,6 +1124,8 @@ impl ComboboxInner {
         if !self.is_open() {
             let source = Some(ChangeSource::of_input(event.source(), None));
             let _ = self.request_open(true, ChangeReason::InputChange, source);
+        } else {
+            self.reveal_active();
         }
     }
 
@@ -1342,7 +1359,7 @@ impl ComboboxInner {
         if self.is_disabled() {
             return;
         }
-        self.sync_visible();
+        let visible_changed = self.sync_visible();
         let key = match motion {
             SelectionMove::Next => Key::ArrowDown,
             SelectionMove::Previous => Key::ArrowUp,
@@ -1363,6 +1380,9 @@ impl ComboboxInner {
             }
         }
         let Some(index) = target else {
+            if visible_changed {
+                self.reveal_active();
+            }
             return;
         };
         let Some(slot) = self.options.get(index) else {
@@ -1396,6 +1416,7 @@ impl ComboboxInner {
         }
         self.model.borrow_mut().set_active(slot.key.clone());
         self.refresh();
+        self.reveal_active();
     }
 
     pub(crate) fn row_click(&self, event: &mut ClickEvent, index: usize) {
@@ -1478,6 +1499,14 @@ impl ComboboxInner {
                 if !self.request_open(false, ChangeReason::ItemPress, source) {
                     self.pending_item_commit.set(false);
                 }
+                // 关闭被取消或受控打开值仍为真时，查询清空与新选择可能改变可见集或高亮行；
+                // 同步可见项、roving 游标与 `active_descendant`。
+                if self.is_open() {
+                    if !self.sync_visible() {
+                        self.sync_roving_active();
+                    }
+                    self.reveal_active();
+                }
             }
             CommitPolicy::Text => {
                 let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
@@ -1492,6 +1521,10 @@ impl ComboboxInner {
                 if !self.request_open(false, ChangeReason::ItemPress, source) {
                     self.pending_item_commit.set(false);
                 }
+                if self.is_open() {
+                    self.sync_visible();
+                    self.reveal_active();
+                }
             }
         }
     }
@@ -1500,7 +1533,7 @@ impl ComboboxInner {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        self.sync_visible();
+        let visible_changed = self.sync_visible();
         if let Some(index) = self.active_index() {
             self.commit_index(index, source);
             return;
@@ -1517,6 +1550,9 @@ impl ComboboxInner {
             CommitPolicy::Text => {
                 let _ = self.request_open(false, ChangeReason::InputCommit, source);
             }
+        }
+        if visible_changed && self.is_open() {
+            self.reveal_active();
         }
     }
 
