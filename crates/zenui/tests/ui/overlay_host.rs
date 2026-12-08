@@ -1256,14 +1256,28 @@ fn attach_host_without_overlay_host_reports_no_host_for_toast_and_rolls_back_on_
     headless_guard.detach();
 
     // 3. `attach_host()` 的订阅回调先发起带 `on_settled` 的 `confirm()` 再 panic：
-    //    回滚时必须记录 `HostUnmountedDuringConfirm`、结算答案并执行 `on_settled`。
+    //    回滚时必须记录 `HostUnmountedDuringConfirm`、结算答案、执行 `on_settled`，
+    //    并向存活监听器补发回滚后的无宿主/空条目状态通知。
     use std::cell::Cell;
     let panic_reg = OverlayRegistry::new();
     let rollback_settled = Rc::new(Cell::new(false));
+    let observed_states: Rc<RefCell<Vec<(bool, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+    let observer_sub = panic_reg.subscribe({
+        let reg = panic_reg.clone();
+        let states = Rc::clone(&observed_states);
+        move || {
+            states
+                .borrow_mut()
+                .push((reg.has_host(), reg.entries().len()));
+        }
+    });
     let sub = panic_reg.subscribe({
         let reg = panic_reg.clone();
         let rollback_settled = Rc::clone(&rollback_settled);
         move || {
+            if !reg.has_host() {
+                return;
+            }
             let flag = Rc::clone(&rollback_settled);
             let _ = reg.confirm(
                 ConfirmRequest::new("In attach?", "Rollback settles").on_settled(move |o| {
@@ -1280,8 +1294,14 @@ fn attach_host_without_overlay_host_reports_no_host_for_toast_and_rolls_back_on_
     }));
     assert!(panicked.is_err());
     sub.unsubscribe();
+    observer_sub.unsubscribe();
     assert!(!panic_reg.has_host());
     assert!(rollback_settled.get());
+    assert_eq!(
+        observed_states.borrow().last().copied(),
+        Some((false, 0)),
+        "AttachHostRollback must notify surviving listeners after reverting hosts and confirms"
+    );
     assert_eq!(
         panic_reg.take_diagnostics(),
         vec![OverlayDiagnostic {
@@ -1642,5 +1662,35 @@ fn confirm_on_settled_panic_still_notifies_registry_listeners_across_settlement_
     assert!(
         detach_hits.get() > hits_before_detach,
         "registry listeners must still be notified when last-host detach on_settled panics"
+    );
+
+    // 4. 监听器隔离：首个监听器在结算通知内 panic 时，后续监听器仍必须收到通知。
+    let reg_listener = OverlayRegistry::new();
+    let _guard_listener = reg_listener.attach_host();
+    let _answer_listener = reg_listener.confirm(ConfirmRequest::new("Listener panic?", "Body"));
+    let (entry_listener, _) = reg_listener
+        .active_confirm()
+        .expect("active listener confirm");
+    let second_listener_hits = Rc::new(Cell::new(0usize));
+    let _panicking_sub = reg_listener.subscribe(|| panic!("first listener panic"));
+    let _second_sub = reg_listener.subscribe({
+        let hits = Rc::clone(&second_listener_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let res_listener = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg_listener.settle_confirm(
+            entry_listener,
+            ConfirmOutcome {
+                confirmed: true,
+                reason: ChangeReason::Press,
+                source: ChangeSource::Mouse,
+            },
+        );
+    }));
+    assert!(res_listener.is_err());
+    assert_eq!(
+        second_listener_hits.get(),
+        1,
+        "later registry listeners must still run when an earlier listener panics"
     );
 }

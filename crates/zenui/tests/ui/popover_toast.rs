@@ -3121,3 +3121,140 @@ fn closed_parent_window_lifecycle_cascades_to_closed_child_pending_async_open() 
         "closed parent window_closed must clear child stale hover pending_async_open"
     );
 }
+
+#[test]
+fn focus_only_popover_drag_off_and_pointer_cancel_clear_one_shot_click_suppression() {
+    use zenui::view::{FocusOrigin, PointerEventKind, PointerType};
+
+    let events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let events = Rc::clone(&events);
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        move || {
+            let recorded = Rc::clone(&events);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .triggers(PopoverTrigger::FOCUS)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        recorded
+                            .borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                        if details.reason() == ChangeReason::TriggerFocus {
+                            details.cancel();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="OutsideDragTarget">"Outside"</button>
+                    <Popover
+                        label="FocusDragPanel"
+                        trigger_label="FocusDrag trigger"
+                        controller={ctrl}
+                        trigger={trigger("FocusDrag")}
+                    >
+                        <text>"Body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount focus drag popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let trigger_id = label_id(&rt, "FocusDrag trigger");
+    let outside_id = label_id(&rt, "OutsideDragTarget");
+
+    // 1. 指针按下聚焦触发 `TriggerFocus` 并取消后，移出触发器（无 click）必须清除一次性抑制标记，
+    //    随后点击已聚焦触发器应直接触发 `TriggerPress` 打开。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    rt.focus_node_with_origin(trigger_id, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("pointer focus trigger");
+    assert!(!ctrl.is_open());
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(outside_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Down,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Up,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    assert!(
+        ctrl.is_open(),
+        "pointer leave after canceled pointer-down must clear one-shot click suppression"
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (true, ChangeReason::TriggerFocus, ChangeSource::Mouse),
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+        ]
+    );
+
+    // 2. 失焦关闭后重测 `PointerCancel`：按下聚焦取消 + `PointerCancel` 同样必须清除抑制标记。
+    let scope = rt.task_scope();
+    let close_task = rt.spawn_task(scope, |_| ()).expect("spawn close");
+    rt.task_done(close_task, {
+        let c = ctrl.clone();
+        move |_| {
+            c.close();
+            Ok(())
+        }
+    })
+    .expect("task close");
+    rt.settle_tasks().expect("settle close");
+    rt.focus_node(outside_id).expect("blur trigger");
+    events.borrow_mut().clear();
+
+    rt.focus_node_with_origin(trigger_id, FocusOrigin::Pointer(Some(PointerType::Touch)))
+        .expect("touch pointer focus trigger");
+    assert!(!ctrl.is_open());
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Cancel,
+        PointerType::Touch,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Down,
+        PointerType::Touch,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Up,
+        PointerType::Touch,
+        Some(trigger_id),
+    );
+    assert!(
+        ctrl.is_open(),
+        "pointer cancel after canceled pointer-down must clear one-shot click suppression"
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (true, ChangeReason::TriggerFocus, ChangeSource::Touch),
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+        ]
+    );
+}

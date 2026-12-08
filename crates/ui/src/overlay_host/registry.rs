@@ -684,23 +684,27 @@ impl OverlayRegistry {
                 if !self.armed {
                     return;
                 }
-                let (settled_callbacks, stopped) =
+                let (settled_callbacks, stopped, listeners) =
                     if let Ok(mut state) = self.registry.state.try_borrow_mut() {
                         state.hosts = state.hosts.saturating_sub(1);
-                        if state.hosts == 0 {
-                            let (callbacks, stopped) =
-                                OverlayRegistry::teardown_last_host_state(&mut state);
-                            (callbacks, stopped)
+                        let (callbacks, stopped) = if state.hosts == 0 {
+                            OverlayRegistry::teardown_last_host_state(&mut state)
                         } else {
                             (Vec::new(), None)
-                        }
+                        };
+                        (
+                            callbacks,
+                            stopped,
+                            OverlayRegistry::snapshot_listeners(&state),
+                        )
                     } else {
-                        (Vec::new(), None)
+                        (Vec::new(), None, Vec::new())
                     };
                 if let Some(shared) = stopped {
                     shared.stop_and_detach();
                 }
-                OverlayRegistry::invoke_confirm_callbacks(settled_callbacks);
+                self.registry
+                    .finish_confirm_notifications(settled_callbacks, listeners);
             }
         }
         let mut rollback = AttachHostRollback {
@@ -1219,16 +1223,6 @@ impl OverlayRegistry {
         (callbacks, stopped_toast)
     }
 
-    /// 逐一执行已收集的确认结算回调并隔离单条 panic，确保其余回调不会丢失；
-    /// 非栈展开上下文下在全部执行完毕后恢复首个 panic。
-    fn invoke_confirm_callbacks(callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>) {
-        if let Some(payload) = Self::invoke_confirm_callbacks_catching(callbacks)
-            && !std::thread::panicking()
-        {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
     fn invoke_confirm_callbacks_catching(
         callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>,
     ) -> Option<Box<dyn std::any::Any + Send>> {
@@ -1246,21 +1240,43 @@ impl OverlayRegistry {
         first_panic
     }
 
-    /// 先隔离执行确认回调，再确保全部监听器被通知，最后在非栈展开时恢复首个 panic。
+    /// 逐一执行快照中的监听器并隔离单条 panic，确保其余监听器仍能收到状态变更通知。
+    fn invoke_listeners_catching(
+        &self,
+        listeners: ListenerSnapshot,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut first_panic = None;
+        for (id, active, listener) in listeners {
+            if !active.get() {
+                continue;
+            }
+            let alive = self
+                .state
+                .borrow()
+                .listeners
+                .iter()
+                .any(|entry| entry.id == id && entry.active.get());
+            if alive
+                && let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        listener();
+                    }))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        first_panic
+    }
+
+    /// 先逐条隔离执行确认回调，再逐条隔离通知全部监听器，最后在非栈展开时恢复首个 panic。
     fn finish_confirm_notifications(
         &self,
         callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>,
         listeners: ListenerSnapshot,
     ) {
         let first_panic = Self::invoke_confirm_callbacks_catching(callbacks);
-        let listener_panic = if listeners.is_empty() {
-            None
-        } else {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.invoke_listeners(listeners);
-            }))
-            .err()
-        };
+        let listener_panic = self.invoke_listeners_catching(listeners);
         if let Some(payload) = first_panic.or(listener_panic)
             && !std::thread::panicking()
         {

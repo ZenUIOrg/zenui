@@ -97,6 +97,8 @@ struct PopoverCore {
     panel_hover: bool,
     /// 关闭浮层并把焦点恢复回触发器时，抑制随后那次内部焦点恢复重新触发 `PopoverTrigger::FOCUS`。
     suppress_next_trigger_focus: bool,
+    /// 仅启用 `FOCUS`（不含 `CLICK`）时，指针按下已在聚焦阶段发起打开；抑制同一次按压抬起合成的指针 click 重复触发。
+    suppress_next_pointer_click: bool,
     /// 触发器当前是否持有焦点；用于模态浮层判断是否应为焦点恢复布防一次性抑制。
     trigger_focused: bool,
     /// 本次打开时焦点是否位于触发器上，避免程序化打开关闭后误吞无关触发器落焦。
@@ -199,6 +201,7 @@ impl PopoverController {
             trigger_hover: false,
             panel_hover: false,
             suppress_next_trigger_focus: false,
+            suppress_next_pointer_click: false,
             trigger_focused: false,
             opened_from_trigger_focus: false,
             open_gate: OpenChangeGate::new(),
@@ -580,7 +583,7 @@ impl PopoverController {
     }
 
     // 触发器事件；组件在视图处理器里调用。
-    pub(crate) fn trigger_click(&self, source: ChangeSource) {
+    pub(crate) fn trigger_click(&self, source: ChangeSource, is_pointer: bool) {
         enum Action {
             None,
             Open,
@@ -589,15 +592,22 @@ impl PopoverController {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
-        let may_act = core_rc.try_borrow().is_ok_and(|core| {
+        let may_act = core_rc.try_borrow_mut().is_ok_and(|mut core| {
             let triggers = core.options.triggers;
             if triggers.contains(super::options::PopoverTrigger::CLICK) {
+                core.suppress_next_pointer_click = false;
                 true
             } else if triggers.contains(super::options::PopoverTrigger::FOCUS) {
+                let suppressed = core.suppress_next_pointer_click;
+                core.suppress_next_pointer_click = false;
+                if suppressed && is_pointer {
+                    return false;
+                }
                 !core.has_in_flight_async_close()
                     && !core.has_in_flight_async_open_for(OpenCause::Focus)
                     && (!core.is_open() || core.source_read.clone().read_once() == Ok(false))
             } else {
+                core.suppress_next_pointer_click = false;
                 false
             }
         });
@@ -788,7 +798,7 @@ impl PopoverController {
         }
     }
 
-    pub(crate) fn trigger_pointer_leave(&self, source: ChangeSource) {
+    pub(crate) fn trigger_pointer_leave(&self, source: ChangeSource, hover_enabled: bool) {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
@@ -796,6 +806,10 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.suppress_next_pointer_click = false;
+            if !hover_enabled {
+                return;
+            }
             core.trigger_hover = false;
             let mut sync_changed = false;
             let mut sync_children = Vec::new();
@@ -818,6 +832,12 @@ impl PopoverController {
         if should_close {
             self.hover_close_with(Some(source));
         }
+    }
+
+    pub(crate) fn trigger_pointer_cancel(&self) {
+        self.with_core(|core| {
+            core.suppress_next_pointer_click = false;
+        });
     }
 
     pub(crate) fn panel_pointer_enter(&self, source: ChangeSource) {
@@ -920,13 +940,23 @@ impl PopoverController {
         if !proceed || !self.sync_from_source_unless_preempted(&core_rc) {
             return;
         }
-        let should_open = core_rc.try_borrow().is_ok_and(|core| {
-            core.trigger_focused
+        let should_open = core_rc.try_borrow_mut().is_ok_and(|mut core| {
+            let open = core.trigger_focused
                 && core
                     .options
                     .triggers
                     .contains(super::options::PopoverTrigger::FOCUS)
-                && !core.is_open()
+                && !core.is_open();
+            if open
+                && pointer_focus
+                && !core
+                    .options
+                    .triggers
+                    .contains(super::options::PopoverTrigger::CLICK)
+            {
+                core.suppress_next_pointer_click = true;
+            }
+            open
         });
         if should_open {
             self.request_open_with(OpenCause::Focus, source);
@@ -943,6 +973,7 @@ impl PopoverController {
             };
             core.trigger_focused = false;
             core.suppress_next_trigger_focus = false;
+            core.suppress_next_pointer_click = false;
             if !core.is_open() && core.pending_async_open == Some(OpenCause::Focus) {
                 core.pending_async_open = None;
                 core.sync_from_source_with_cause(OpenCause::Focus)
@@ -1240,6 +1271,7 @@ impl PopoverController {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
             };
+            core.suppress_next_pointer_click = false;
             let mut closes = Vec::new();
             let (changed, mut children) = core.apply_event(event, &mut closes);
             if !closes.is_empty()
@@ -1483,6 +1515,7 @@ impl PopoverCore {
                     // 仅在真正提交打开时写入 `hover_open`，防止受控拒绝 hover 打开后污染后续程序化打开。
                     self.hover_open = is_hover_open;
                     self.suppress_next_trigger_focus = false;
+                    self.suppress_next_pointer_click = false;
                     self.opened_from_trigger_focus =
                         self.trigger_focused || self.cause == OpenCause::Focus;
                     // 模态作用域在提交时自己保存当前焦点并选择初始焦点；
@@ -1509,6 +1542,7 @@ impl PopoverCore {
                         self.suppress_next_trigger_focus = true;
                     }
                     self.opened_from_trigger_focus = false;
+                    self.suppress_next_pointer_click = false;
                     closes.push(reason);
                     cascade.extend(self.live_children());
                 }

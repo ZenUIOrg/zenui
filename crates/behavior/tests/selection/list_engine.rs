@@ -378,6 +378,11 @@ fn list_engine_shift_move_onto_blocked_or_disabled_target_after_filtered_anchor(
     assert_eq!(move_disabled.outcome(), SelectionOutcome::Applied);
     assert_eq!(disabled_only.active().copied(), Some("disabled_two"));
     assert_eq!(disabled_only.anchor().copied(), Some("disabled_one"));
+    assert_eq!(
+        disabled_only.selected(),
+        &["alpha"],
+        "Shift+Move across disabled-only visible range must preserve existing hidden selection"
+    );
 
     // 2. 过滤隐藏旧 anchor 后，Shift+Move 落到外部 blocked 目标项时，必须选中范围内非阻塞项。
     let mut blocked_target = ListEngine::new(

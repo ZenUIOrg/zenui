@@ -27,14 +27,16 @@ pub enum TabsEvent<T> {
         /// 构造事件时的注入时钟读数。
         now: Duration,
     },
-    /// 外部焦点落到某个 tab（Tab 键、指针或程序化聚焦）。
+    /// 外部焦点落到某个 tab（键盘 Tab、辅助技术或程序化聚焦，或直接派发给行为层）。
     ///
     /// 行为记忆 tab stop；自动激活模式下同时选择该 tab。禁用 tab 也可以
     /// 被记录为焦点事实，但不会被选择。
     Focus(usize),
     /// 仅同步 roving tab stop 到当前真实持有焦点的 tab，不触发自动选择也不发射命令。
     ///
-    /// 用于选择回调取消后恢复已选 tab 时，避免把 tab stop 记忆从真实焦点所在 tab 移走。
+    /// 用于宿主指针按下先聚焦 tab（把选择留给随后的点击手势，避免取消或受控忽略时
+    /// 重复发出 `FocusIn` 与 `ItemPress`），以及选择回调取消后恢复已选 tab 时保持
+    /// tab stop 记忆与真实焦点所在 tab 一致。
     SyncFocus(usize),
     /// tablist 失去焦点；清空 typeahead 累积，保留记忆的 tab stop。
     FocusLost,

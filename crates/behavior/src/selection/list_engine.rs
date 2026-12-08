@@ -598,30 +598,33 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                     })
                     .map(|item| item.key.clone())
                     .collect();
-                let proposal = if additive {
-                    let mut seen: HashSet<K> = self.selection.selected().iter().cloned().collect();
-                    let mut merged = self.selection.selected().to_vec();
-                    for key in range_keys {
-                        if seen.insert(key.clone()) {
-                            merged.push(key);
+                if !range_keys.is_empty() {
+                    let proposal = if additive {
+                        let mut seen: HashSet<K> =
+                            self.selection.selected().iter().cloned().collect();
+                        let mut merged = self.selection.selected().to_vec();
+                        for key in range_keys {
+                            if seen.insert(key.clone()) {
+                                merged.push(key);
+                            }
                         }
-                    }
-                    merged
-                } else {
-                    range_keys
-                };
-                let changed = proposal.len() != self.selection.selected().len()
-                    || !proposal.iter().all(|key| self.selection.is_selected(key));
-                if self.config.ownership.is_controlled() {
-                    let outcome = if changed || previous_active.as_ref() != Some(&target) {
-                        SelectionOutcome::Applied
+                        merged
                     } else {
-                        SelectionOutcome::Unchanged
+                        range_keys
                     };
-                    return SelectionUpdate::new(proposal, outcome, changed);
-                }
-                if changed {
-                    return self.selection.set_selected(proposal);
+                    let changed = proposal.len() != self.selection.selected().len()
+                        || !proposal.iter().all(|key| self.selection.is_selected(key));
+                    if self.config.ownership.is_controlled() {
+                        let outcome = if changed || previous_active.as_ref() != Some(&target) {
+                            SelectionOutcome::Applied
+                        } else {
+                            SelectionOutcome::Unchanged
+                        };
+                        return SelectionUpdate::new(proposal, outcome, changed);
+                    }
+                    if changed {
+                        return self.selection.set_selected(proposal);
+                    }
                 }
             }
             let outcome = if previous_active.as_ref() == Some(&target) {

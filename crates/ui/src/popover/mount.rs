@@ -21,9 +21,10 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
-    on_click, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
-    on_pointer_leave, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
-    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
+    on_click, on_focus, on_keydown, on_keydown_bubble, on_pointer_cancel, on_pointer_down,
+    on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, show, styled_element,
+    styled_element_with_ref,
 };
 
 use super::PopoverController;
@@ -203,7 +204,8 @@ fn build_trigger(
             let controller = controller.clone();
             move |event: &mut ClickEvent| {
                 let source = ChangeSource::of_input(event.source(), event.pointer_type());
-                controller.trigger_click(source);
+                let is_pointer = event.source() == EventSource::Pointer;
+                controller.trigger_click(source, is_pointer);
             }
         }),
         on_focus({
@@ -247,11 +249,15 @@ fn build_trigger(
         on_pointer_leave({
             let controller = controller.clone();
             move |event: &mut PointerEvent| {
-                if hover {
-                    let source =
-                        ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
-                    controller.trigger_pointer_leave(source);
-                }
+                let source =
+                    ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                controller.trigger_pointer_leave(source, hover);
+            }
+        }),
+        on_pointer_cancel({
+            let controller = controller.clone();
+            move |_event: &mut PointerEvent| {
+                controller.trigger_pointer_cancel();
             }
         }),
         // 窗口事实挂在始终存活的触发器上；面板可以处于关闭或等待打开。
