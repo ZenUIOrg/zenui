@@ -1120,7 +1120,7 @@ impl Runtime {
 }
 
 /// 释放一批已卸载节点及其子树中的编辑器文本、历史与谱系观察值。
-pub(super) fn clear_history_in_nodes(state: &mut State, nodes: &[MountedNode]) {
+fn clear_history_in_nodes(state: &mut State, nodes: &[MountedNode]) {
     let mut elements = Vec::new();
     collect_elements(state, nodes, &mut elements);
     for element in elements {

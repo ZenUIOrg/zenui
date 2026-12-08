@@ -3,11 +3,7 @@
 use super::super::*;
 
 impl AttrPlan {
-    pub(in crate::runtime) fn describe(
-        table: &BindingTable,
-        name: &'static str,
-        binding: BindingRef,
-    ) -> Self {
+    pub(super) fn describe(table: &BindingTable, name: &'static str, binding: BindingRef) -> Self {
         let source = table
             .read_slot(binding)
             .expect("a mounted attribute binding is live");
@@ -32,7 +28,7 @@ impl AttrPlan {
     }
 
     /// 静态/once 槽返回 `None`：值已在挂载时提交，永不重算。
-    pub(in crate::runtime) fn evaluate(&self) -> Option<ReadValue<AttrCurrent>> {
+    pub(super) fn evaluate(&self) -> Option<ReadValue<AttrCurrent>> {
         if self.source.is_static() {
             return None;
         }
@@ -53,12 +49,7 @@ impl AttrPlan {
         })
     }
 
-    pub(in crate::runtime) fn mark_fault(
-        &self,
-        state: &mut State,
-        tree: TreeKey,
-        fault: ReadFault,
-    ) {
+    pub(super) fn mark_fault(&self, state: &mut State, tree: TreeKey, fault: ReadFault) {
         match self.value_type {
             BindingType::Text => {
                 if let Some(slot) = state
@@ -92,7 +83,7 @@ impl AttrPlan {
     }
 
     /// 写回求值结果；返回可见值是否变化。失败从不走到这里。
-    pub(in crate::runtime) fn commit_value(
+    pub(super) fn commit_value(
         &self,
         state: &mut State,
         tree: TreeKey,
@@ -194,11 +185,7 @@ impl AttrPlan {
 }
 
 impl StylePlan {
-    pub(in crate::runtime) fn describe(
-        table: &BindingTable,
-        property: Property,
-        binding: BindingRef,
-    ) -> Self {
+    pub(super) fn describe(table: &BindingTable, property: Property, binding: BindingRef) -> Self {
         let source = table
             .read_slot(binding)
             .expect("a mounted style binding is live");
@@ -215,7 +202,7 @@ impl StylePlan {
         }
     }
 
-    pub(in crate::runtime) fn evaluate(&self) -> Option<ReadValue<StyleValue>> {
+    pub(super) fn evaluate(&self) -> Option<ReadValue<StyleValue>> {
         if self.source.is_static() {
             return None;
         }
@@ -236,12 +223,7 @@ impl StylePlan {
         })
     }
 
-    pub(in crate::runtime) fn mark_fault(
-        &self,
-        state: &mut State,
-        tree: TreeKey,
-        fault: ReadFault,
-    ) {
+    pub(super) fn mark_fault(&self, state: &mut State, tree: TreeKey, fault: ReadFault) {
         match self.value_type {
             BindingType::Color => {
                 if let Some(slot) = state
@@ -275,7 +257,7 @@ impl StylePlan {
     }
 
     /// 写回求值结果；返回可见样式是否变化。
-    pub(in crate::runtime) fn commit_value(
+    pub(super) fn commit_value(
         &self,
         state: &mut State,
         tree: TreeKey,
@@ -354,7 +336,7 @@ impl StylePlan {
 }
 
 impl StructureStagingGuard {
-    pub(in crate::runtime) fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         with_state(|state| state.structure_staging = state.structure_staging.saturating_add(1));
         Self
     }
@@ -369,7 +351,7 @@ impl Drop for StructureStagingGuard {
 }
 
 impl StructureWriteScope {
-    pub(in crate::runtime) fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let depth = with_state(|state| {
             state.structure_write_scopes.push(None);
             state.structure_write_scopes.len()
@@ -378,7 +360,7 @@ impl StructureWriteScope {
     }
 
     /// 取走本作用域记录的第一个写入拒绝；没有标记时返回 `None`。
-    pub(in crate::runtime) fn take(&self) -> Option<MountError> {
+    pub(super) fn take(&self) -> Option<MountError> {
         with_state(|state| {
             debug_assert_eq!(
                 state.structure_write_scopes.len(),
@@ -391,7 +373,7 @@ impl StructureWriteScope {
     }
 
     /// 放弃本作用域的标记（例如行集投影失败已经拒绝了拟议行集）。
-    pub(in crate::runtime) fn discard(&self) {
+    pub(super) fn discard(&self) {
         let _ = self.take();
     }
 }
@@ -467,7 +449,7 @@ impl Drop for TreeRefreshGuard {
 }
 
 impl ElementScratchGuard {
-    pub(in crate::runtime) fn take(id: usize) -> Self {
+    pub(super) fn take(id: usize) -> Self {
         let (aux, attrs, styles) = with_state(|state| {
             let aux = state.element_aux(id);
             let attrs = std::mem::take(state.nodes.attrs_mut(aux.attrs));
@@ -482,19 +464,19 @@ impl ElementScratchGuard {
         }
     }
 
-    pub(in crate::runtime) fn attrs(&self) -> &[MountedAttr] {
+    pub(super) fn attrs(&self) -> &[MountedAttr] {
         self.attrs.as_deref().expect("element attrs are taken")
     }
 
-    pub(in crate::runtime) fn styles(&self) -> &[MountedInlineStyle] {
+    pub(super) fn styles(&self) -> &[MountedInlineStyle] {
         self.styles.as_deref().expect("element styles are taken")
     }
 
-    pub(in crate::runtime) fn take_attrs(&mut self) -> Vec<MountedAttr> {
+    pub(super) fn take_attrs(&mut self) -> Vec<MountedAttr> {
         self.attrs.take().expect("element attrs are taken")
     }
 
-    pub(in crate::runtime) fn take_styles(&mut self) -> Vec<MountedInlineStyle> {
+    pub(super) fn take_styles(&mut self) -> Vec<MountedInlineStyle> {
         self.styles.take().expect("element styles are taken")
     }
 }
@@ -519,7 +501,7 @@ impl Drop for ElementScratchGuard {
 }
 
 impl ShowPayloadGuard {
-    pub(in crate::runtime) fn data_mut(&mut self) -> &mut ShowData {
+    pub(super) fn data_mut(&mut self) -> &mut ShowData {
         self.data.as_mut().expect("the Show payload is taken")
     }
 }
@@ -533,7 +515,7 @@ impl Drop for ShowPayloadGuard {
 }
 
 impl ForPayloadGuard {
-    pub(in crate::runtime) fn data_mut(&mut self) -> &mut ForData {
+    pub(super) fn data_mut(&mut self) -> &mut ForData {
         self.data.as_mut().expect("the For payload is taken")
     }
 }
@@ -547,7 +529,7 @@ impl Drop for ForPayloadGuard {
 }
 
 impl ChildrenGuard {
-    pub(in crate::runtime) fn take(owner: ChildrenOwner) -> Self {
+    pub(super) fn take(owner: ChildrenOwner) -> Self {
         let children = with_state(|state| match owner {
             ChildrenOwner::Element(id) => std::mem::take(&mut state.elements[id].children),
             ChildrenOwner::Component(id) => std::mem::take(&mut state.components[id].children),
@@ -558,11 +540,11 @@ impl ChildrenGuard {
         }
     }
 
-    pub(in crate::runtime) fn children_mut(&mut self) -> &mut Vec<MountedNode> {
+    pub(super) fn children_mut(&mut self) -> &mut Vec<MountedNode> {
         self.children.as_mut().expect("children are taken")
     }
 
-    pub(in crate::runtime) fn restore(mut self) {
+    pub(super) fn restore(mut self) {
         if let Some(children) = self.children.take() {
             with_state(|state| match self.owner {
                 ChildrenOwner::Element(id) => state.elements[id].children = children,

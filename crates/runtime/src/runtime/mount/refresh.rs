@@ -28,10 +28,7 @@ impl Runtime {
 
     /// 求值一个节点列表的结构触发。一个失败的分支/行只影响它自己：
     /// 后续兄弟仍在本轮求值，错误在遍历结束后统一报告。
-    pub(in crate::runtime) fn refresh_structure_nodes(
-        &mut self,
-        nodes: &mut [MountedNode],
-    ) -> Result<(), MountError> {
+    fn refresh_structure_nodes(&mut self, nodes: &mut [MountedNode]) -> Result<(), MountError> {
         let mut first_error = None;
         for node in nodes {
             let result = match node {
@@ -106,10 +103,7 @@ impl Runtime {
     }
 
     /// 自身触发已结算的 Show：只把已挂载分支的结构触发继续向下求值。
-    pub(in crate::runtime) fn refresh_show_branch_structure(
-        &mut self,
-        payload: u32,
-    ) -> Result<(), MountError> {
+    fn refresh_show_branch_structure(&mut self, payload: u32) -> Result<(), MountError> {
         let data = with_state(|state| state.nodes.take_show(payload));
         let mut guard = ShowPayloadGuard {
             payload,
@@ -123,10 +117,7 @@ impl Runtime {
     }
 
     /// 自身触发已结算的 For：只把已挂载行的结构触发继续向下求值。
-    pub(in crate::runtime) fn refresh_for_rows_structure(
-        &mut self,
-        payload: u32,
-    ) -> Result<(), MountError> {
+    fn refresh_for_rows_structure(&mut self, payload: u32) -> Result<(), MountError> {
         let data = with_state(|state| state.nodes.take_for(payload));
         let mut guard = ForPayloadGuard {
             payload,
@@ -195,7 +186,7 @@ impl Runtime {
     }
 
     /// 求值一个文本槽；`Static`/`Once` 在挂载时已提交，不再重算。
-    pub(in crate::runtime) fn refresh_text(&mut self, payload: u32) -> Result<(), MountError> {
+    fn refresh_text(&mut self, payload: u32) -> Result<(), MountError> {
         let (binding, source, tree, node, skip) = with_state(|state| {
             let data = state.nodes.text(payload);
             let table = state
@@ -269,10 +260,7 @@ impl Runtime {
     }
 
     /// 求值 Show 活动分支里的值绑定；结构阶段已经决定分支。
-    pub(in crate::runtime) fn refresh_show_values(
-        &mut self,
-        payload: u32,
-    ) -> Result<(), MountError> {
+    fn refresh_show_values(&mut self, payload: u32) -> Result<(), MountError> {
         let data = with_state(|state| state.nodes.take_show(payload));
         let mut guard = ShowPayloadGuard {
             payload,
@@ -292,10 +280,7 @@ impl Runtime {
     }
 
     /// 求值已挂载行的值绑定；结构阶段已经完成行的挂载/卸载。
-    pub(in crate::runtime) fn refresh_for_values(
-        &mut self,
-        payload: u32,
-    ) -> Result<(), MountError> {
+    fn refresh_for_values(&mut self, payload: u32) -> Result<(), MountError> {
         let data = with_state(|state| state.nodes.take_for(payload));
         let mut guard = ForPayloadGuard {
             payload,
@@ -310,7 +295,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub(in crate::runtime) fn refresh_element(&mut self, id: usize) {
+    fn refresh_element(&mut self, id: usize) {
         // 属性求值会读取用户 memo；panic 时 guard 把旧 attrs/styles 放回元素，
         // 已提交界面因此保持完整。
         let mut scratch = ElementScratchGuard::take(id);
@@ -562,7 +547,7 @@ impl Runtime {
         });
     }
 
-    pub(in crate::runtime) fn refresh_show(&mut self, payload: u32) -> Result<(), MountError> {
+    pub(super) fn refresh_show(&mut self, payload: u32) -> Result<(), MountError> {
         let data = with_state(|state| state.nodes.take_show(payload));
         let mut guard = ShowPayloadGuard {
             payload,
@@ -820,7 +805,7 @@ impl Runtime {
     /// 拟议分支被拒绝后的收尾：保留的旧分支仍是已提交结构，它里面的
     /// Show/For 触发仍要在这一帧继续求值；拟议分支的错误保持为第一个
     /// 错误，保留分支的错误留到下一轮重新报告。
-    pub(in crate::runtime) fn reject_show_branch(
+    fn reject_show_branch(
         &mut self,
         show: &mut ShowData,
         error: MountError,
@@ -839,7 +824,7 @@ impl Runtime {
     /// 不能继承这次拒绝的标记。外层作用域先前的标记在更深的槽里，本层
     /// 只消费自己求值期间的记录。这条提前返回若留下标记，它会在下一次
     /// 公开刷新里冒充那一次刷新的首个错误，并让刷新在任何树被刷新之前中止。
-    pub(in crate::runtime) fn reject_for_rows(
+    fn reject_for_rows(
         &mut self,
         for_node: &mut ForData,
         write_scope: &StructureWriteScope,
@@ -1298,10 +1283,7 @@ impl Runtime {
     ///
     /// 拟议窗口被拒绝时，已提交的行不是拟议结构：它们不能随拟议一起冻结，
     /// 否则失败行仍在行集里的每一帧都会跳过这些行里的 Show/For 触发。
-    pub(in crate::runtime) fn refresh_committed_for_rows(
-        &mut self,
-        for_node: &mut ForData,
-    ) -> Option<MountError> {
+    fn refresh_committed_for_rows(&mut self, for_node: &mut ForData) -> Option<MountError> {
         let mut first_error = None;
         for key in &for_node.order {
             if let Some(item) = for_node.items.get_mut(key)
@@ -1314,7 +1296,7 @@ impl Runtime {
         first_error
     }
 
-    pub(in crate::runtime) fn release_items(&mut self, items: &mut Vec<(RowId, MountedItem)>) {
+    fn release_items(&mut self, items: &mut Vec<(RowId, MountedItem)>) {
         for (_, item) in items.drain(..) {
             with_state(|state| {
                 state.dispose_owner(item.owner);
