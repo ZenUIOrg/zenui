@@ -57,9 +57,9 @@ use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
     ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
     EnterFinishedEvent, ErasedRowView, ErasedStore, Event, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, ForDriver, ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key,
-    KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault, ReadValue,
-    SemanticsValue, StyleSlot, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
+    FocusEvent, FocusOrigin, ForDriver, ForRows, HandlerError, HandlerOutcome, InlineStyle,
+    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault,
+    ReadValue, SemanticsValue, StyleSlot, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -82,6 +82,7 @@ mod focus;
 mod focus_scope;
 mod gesture;
 mod input;
+mod intent;
 mod mount_attr;
 mod spacers;
 pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
@@ -98,6 +99,7 @@ mod menu;
 mod mount;
 mod observe;
 mod pointer;
+mod row_window;
 pub(crate) mod schedule;
 mod session;
 mod snapshot;
@@ -137,6 +139,8 @@ pub enum IntentPayload {
     Press {
         /// 按下位置与多击选择提示；不在文本上时各字段为空。
         hint: TextPressHint,
+        /// 触发本次按下的指针种类；未知时为 `None`。
+        pointer_type: Option<zenui_view::PointerType>,
     },
     /// 一次键盘按下；目标可以是节点或窗口根。
     ///

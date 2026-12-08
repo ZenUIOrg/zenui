@@ -111,11 +111,11 @@ fn mount_with(
             move || {
                 let on_expand = {
                     let log = Rc::clone(&expand_log);
-                    move |keys: &[String]| log.borrow_mut().push(keys.to_vec())
+                    move |keys: &[String], _| log.borrow_mut().push(keys.to_vec())
                 };
                 let on_select = {
                     let log = Rc::clone(&select_log);
-                    move |keys: Vec<String>| log.borrow_mut().push(keys)
+                    move |keys: Vec<String>, _| log.borrow_mut().push(keys)
                 };
                 view! {
                     <Tree
@@ -431,8 +431,8 @@ fn disabled_nodes_and_their_subtrees_are_not_reachable() {
                     selected={TreeSelection::default()}
                     label="Files"
                     options={options()}
-                    on_expand={|_: &[String]| {}}
-                    on_select={|_: Vec<String>| {}}
+                    on_expand={|_: &[String], _| {}}
+                    on_select={|_: Vec<String>, _| {}}
                 />
             }
         })
@@ -493,8 +493,8 @@ fn typeahead_matches_all_visible_rows_and_cjk_labels() {
                     selected={TreeSelection::default()}
                     label="菜单"
                     options={options()}
-                    on_expand={|_: &[String]| {}}
-                    on_select={|_: Vec<String>| {}}
+                    on_expand={|_: &[String], _| {}}
+                    on_select={|_: Vec<String>, _| {}}
                 />
             }
         })
@@ -571,12 +571,12 @@ fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
                 selected={selected}
                 label="Files"
                 options={options()}
-                on_expand={move |keys: &[String]| {
+                on_expand={move |keys: &[String], _| {
                     if apply {
                         expanded.set(keys.to_vec());
                     }
                 }}
-                on_select={move |keys: Vec<String>| {
+                on_select={move |keys: Vec<String>, _| {
                     if apply {
                         selected.set(keys);
                     }
@@ -645,5 +645,319 @@ fn controlled_values_are_authoritative_and_accept_or_reject_proposals() {
             .semantics()
             .state(SnapshotState::Selected),
         Some(true)
+    );
+}
+
+#[test]
+fn tree_change_details_report_reason_source_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type Seen = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    let expand_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let select_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let check_seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let cancel = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let expand_seen = Rc::clone(&expand_seen);
+            let select_seen = Rc::clone(&select_seen);
+            let check_seen = Rc::clone(&check_seen);
+            let cancel = Rc::clone(&cancel);
+            move || {
+                let on_expand = {
+                    let expand_seen = Rc::clone(&expand_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: &[String], details: ChangeDetails| {
+                        expand_seen.borrow_mut().push((
+                            keys.to_vec(),
+                            details.reason(),
+                            details.source(),
+                        ));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let on_select = {
+                    let select_seen = Rc::clone(&select_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: Vec<String>, details: ChangeDetails| {
+                        select_seen
+                            .borrow_mut()
+                            .push((keys, details.reason(), details.source()));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let on_check = {
+                    let check_seen = Rc::clone(&check_seen);
+                    let cancel = Rc::clone(&cancel);
+                    move |keys: Vec<String>, details: ChangeDetails| {
+                        check_seen
+                            .borrow_mut()
+                            .push((keys, details.reason(), details.source()));
+                        if cancel.get() {
+                            details.cancel();
+                        }
+                    }
+                };
+                let tree_nodes = vec![
+                    TreeNode::new("a", "Alpha")
+                        .checkable(true)
+                        .child(TreeNode::new("a1", "Alpha One").checkable(true)),
+                    TreeNode::new("b", "Beta").checkable(true),
+                ];
+                view! {
+                    <Tree
+                        nodes={tree_nodes}
+                        expanded={TreeExpansion::default()}
+                        selected={TreeSelection::none()}
+                        label="Files"
+                        options={options().on_check(on_check)}
+                        on_expand={on_expand}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount tree");
+
+    // 1. 键盘 ArrowRight 展开 -> ListNavigation + Keyboard。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    key(&mut runtime, alpha, Key::ArrowRight);
+    assert_eq!(labels(&runtime), ["Alpha", "Alpha One", "Beta"]);
+    // 2. 键盘 Space 勾选 -> ItemPress + Keyboard。
+    key(&mut runtime, alpha, Key::Space);
+    // 3. 触控点击选中 Beta -> ItemPress + Touch。
+    let beta = label_id(&runtime, "Beta");
+    let rect = Rect::new(0.0, 0.0, 120.0, 24.0);
+    let path = HitPath::new(vec![HitLevel::new(beta, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch click");
+    }
+    // 4. UIA 折叠 Alpha -> ItemPress + Virtual。
+    let alpha = label_id(&runtime, "Alpha");
+    runtime
+        .change_node_with_subject(alpha, false, zenui::view::ChangeSubject::Expanded)
+        .expect("uia collapse");
+    assert_eq!(labels(&runtime), ["Alpha", "Beta"]);
+
+    // 5. cancel() 阻止展开、选中与勾选提交。
+    cancel.set(true);
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    key(&mut runtime, alpha, Key::ArrowRight);
+    key(&mut runtime, alpha, Key::Enter);
+    key(&mut runtime, alpha, Key::Space);
+    assert_eq!(
+        labels(&runtime),
+        ["Alpha", "Beta"],
+        "canceled expand keeps Alpha collapsed"
+    );
+    assert_eq!(
+        snapshot(&runtime)
+            .find_label("Beta")
+            .expect("Beta")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true),
+        "canceled select keeps Beta selected"
+    );
+
+    assert_eq!(
+        *expand_seen.borrow(),
+        vec![
+            (
+                vec!["a".into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+            (vec![], ChangeReason::ItemPress, ChangeSource::Virtual),
+            (
+                vec!["a".into()],
+                ChangeReason::ListNavigation,
+                ChangeSource::Keyboard
+            ),
+        ]
+    );
+    assert_eq!(
+        *select_seen.borrow(),
+        vec![
+            (
+                vec!["b".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec!["a".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+        ]
+    );
+    assert_eq!(
+        *check_seen.borrow(),
+        vec![
+            (
+                vec!["a".into(), "a1".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (vec![], ChangeReason::ItemPress, ChangeSource::Keyboard),
+        ]
+    );
+}
+
+#[test]
+fn collapsing_tree_prunes_hidden_selection_even_when_on_select_cancels_and_emits_once() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    // 1. 多选非受控树：折叠包含已选后代的节点，即使 `on_select` 调用 `details.cancel()`，
+    //    被隐藏的选中键也必须从已提交选择中剪除（重新展开时不再处于选中态），且只触发一次回调。
+    let multi_cancel = Rc::new(Cell::new(false));
+    let multi_seen: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt_multi = Runtime::with_clock(FakeClock::new());
+    rt_multi
+        .mount({
+            let cancel = Rc::clone(&multi_cancel);
+            let seen = Rc::clone(&multi_seen);
+            move || {
+                let nodes = vec![
+                    TreeNode::new("a", "Alpha").child(TreeNode::new("a1", "Alpha One")),
+                    TreeNode::new("b", "Beta"),
+                ];
+                let on_select = move |keys: Vec<String>, details: ChangeDetails| {
+                    seen.borrow_mut().push(keys);
+                    if cancel.get() {
+                        details.cancel();
+                    }
+                };
+                view! {
+                    <Tree
+                        label="MultiPrune"
+                        nodes={nodes}
+                        expanded={expanded(&["a"])}
+                        selected={TreeSelection::from(vec!["a1", "b"])}
+                        options={options().multiple(true)}
+                        on_expand={|_keys: &[String], _| {}}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount multi tree");
+
+    multi_cancel.set(true);
+    let alpha = label_id(&rt_multi, "Alpha");
+    rt_multi.focus_node(alpha).expect("focus Alpha");
+    key(&mut rt_multi, alpha, Key::ArrowLeft);
+    assert_eq!(labels(&rt_multi), ["Alpha", "Beta"]);
+    assert_eq!(
+        *multi_seen.borrow(),
+        vec![vec!["b".to_owned()]],
+        "multi-select collapse pruning must notify on_select once with pruned selection"
+    );
+    // 重新展开 Alpha：已隐藏并被剪除的 Alpha One 不得残留为选中状态，Beta 保持选中。
+    let alpha = label_id(&rt_multi, "Alpha");
+    key(&mut rt_multi, alpha, Key::ArrowRight);
+    assert_eq!(labels(&rt_multi), ["Alpha", "Alpha One", "Beta"]);
+    assert_eq!(
+        snapshot(&rt_multi)
+            .find_label("Alpha One")
+            .expect("Alpha One")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "canceling on_select during collapse must not leave hidden descendant selected"
+    );
+    assert_eq!(
+        snapshot(&rt_multi)
+            .find_label("Beta")
+            .expect("Beta")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true)
+    );
+
+    // 2. 单选非受控树：选中子节点后折叠父节点，即使 `on_select` 调用 `details.cancel()`，
+    //    也必须只触发一次 `on_select(["a"])` 并把已提交选择落到折叠祖先。
+    let single_cancel = Rc::new(Cell::new(false));
+    let single_seen: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt_single = Runtime::with_clock(FakeClock::new());
+    rt_single
+        .mount({
+            let cancel = Rc::clone(&single_cancel);
+            let seen = Rc::clone(&single_seen);
+            move || {
+                let nodes = vec![
+                    TreeNode::new("a", "Alpha").child(TreeNode::new("a1", "Alpha One")),
+                    TreeNode::new("b", "Beta"),
+                ];
+                let on_select = move |keys: Vec<String>, details: ChangeDetails| {
+                    seen.borrow_mut().push(keys);
+                    if cancel.get() {
+                        details.cancel();
+                    }
+                };
+                view! {
+                    <Tree
+                        label="SinglePrune"
+                        nodes={nodes}
+                        expanded={expanded(&["a"])}
+                        selected={TreeSelection::single("a1")}
+                        options={options()}
+                        on_expand={|_keys: &[String], _| {}}
+                        on_select={on_select}
+                    />
+                }
+            }
+        })
+        .expect("mount single tree");
+
+    single_cancel.set(true);
+    let alpha = label_id(&rt_single, "Alpha");
+    rt_single.focus_node(alpha).expect("focus Alpha");
+    key(&mut rt_single, alpha, Key::ArrowLeft);
+    assert_eq!(labels(&rt_single), ["Alpha", "Beta"]);
+    assert_eq!(
+        *single_seen.borrow(),
+        vec![vec!["a".to_owned()]],
+        "single-select collapse must emit on_select exactly once with collapsed ancestor"
+    );
+    assert_eq!(
+        snapshot(&rt_single)
+            .find_label("Alpha")
+            .expect("Alpha")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(true)
+    );
+    let alpha = label_id(&rt_single, "Alpha");
+    key(&mut rt_single, alpha, Key::ArrowRight);
+    assert_eq!(
+        snapshot(&rt_single)
+            .find_label("Alpha One")
+            .expect("Alpha One")
+            .semantics()
+            .state(SnapshotState::Selected),
+        Some(false),
+        "single-select collapse must not leave hidden descendant selected"
     );
 }

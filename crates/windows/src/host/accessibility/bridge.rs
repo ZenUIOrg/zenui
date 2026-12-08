@@ -329,7 +329,8 @@ impl Host {
                         {
                             return Ok(());
                         }
-                        self.runtime.focus_node(node)
+                        self.runtime
+                            .focus_node_with_origin(node, zenui_runtime::FocusOrigin::Accessibility)
                     }
                     UiAction::SelectItem {
                         container,

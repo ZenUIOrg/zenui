@@ -7,6 +7,7 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
@@ -156,7 +157,8 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
             keyed_attr("tab-index", AttrKey::TabIndex, Read::Static(false)),
             on_click(move |event: &mut zenui_view::ClickEvent| {
                 event.consume();
-                click.clear_selection();
+                let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                click.clear_selection(Some(source));
             }),
         ],
         CLEAR_STYLES.as_slice(),
@@ -172,16 +174,14 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
 }
 
 fn overlay(inner: &Rc<SelectInner>) -> PlanNode {
-    let align = match inner.direction {
-        zenui_behavior::roving::RovingDirection::Ltr => PlacementAlign::Start,
-        _ => PlacementAlign::End,
-    };
+    // 场景放置层已按窗口书写方向把垂直边上的逻辑 `Start` 镜像到 RTL 右缘，
+    // 这里直接传逻辑 `Start`，避免与渲染层二次翻转。
     AnchoredSurface::new(
         Rc::clone(inner),
         inner.trigger(),
         Read::from(inner.open),
         PlacementSide::Bottom,
-        align,
+        PlacementAlign::Start,
         Read::Static(String::from("4")),
         None,
         listbox::panel_styles(),

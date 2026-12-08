@@ -45,6 +45,28 @@ pub(super) fn click_pointer(runtime: &mut Runtime, node: NodeId, time: u64) {
     mouse(runtime, PointerEventKind::Up, Some(hit(node)), time + 100);
 }
 
+pub(super) fn click_pointer_type(
+    runtime: &mut Runtime,
+    node: NodeId,
+    pointer_type: PointerType,
+    time: u64,
+) {
+    for (offset, kind) in [(0, PointerEventKind::Down), (50, PointerEventKind::Up)] {
+        if let Some(clock) = runtime.fake_clock() {
+            clock.set(std::time::Duration::from_millis(time + offset));
+        }
+        let input = PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+            .with_hit_path(Some(hit(node)))
+            .with_button(Some(MouseButton::Primary))
+            .with_buttons(if kind == PointerEventKind::Down {
+                PointerButtons::new(true, false, false)
+            } else {
+                PointerButtons::NONE
+            });
+        runtime.dispatch_pointer(input).expect("pointer turn");
+    }
+}
+
 pub(super) fn label_id(runtime: &Runtime, label: &str) -> NodeId {
     runtime
         .presentation()

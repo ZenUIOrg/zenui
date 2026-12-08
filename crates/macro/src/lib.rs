@@ -540,7 +540,10 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Side => quote! { Side },
         AttrKey::Align => quote! { Align },
         AttrKey::Offset => quote! { Offset },
+        AttrKey::AlignOffset => quote! { AlignOffset },
         AttrKey::Collision => quote! { Collision },
+        AttrKey::CollisionPadding => quote! { CollisionPadding },
+        AttrKey::ArrowPadding => quote! { ArrowPadding },
         AttrKey::AnchorX => quote! { AnchorX },
         AttrKey::AnchorY => quote! { AnchorY },
         AttrKey::Frame => quote! { Frame },
@@ -996,7 +999,10 @@ fn lower_semantic(
         | AttrKey::Side
         | AttrKey::Align
         | AttrKey::Offset
+        | AttrKey::AlignOffset
         | AttrKey::Collision
+        | AttrKey::CollisionPadding
+        | AttrKey::ArrowPadding
         | AttrKey::AnchorX
         | AttrKey::AnchorY
         | AttrKey::Frame

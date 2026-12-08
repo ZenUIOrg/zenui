@@ -10,7 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeOptions, ChangeReason, ChangeSource, Command,
+    Controller, ControllerDiagnostic, ControllerSubscription, RuntimeClock, resolve_source,
+};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -24,6 +27,7 @@ use zenui_runtime::{
 
 use super::options::{
     CommandEntry, CommandFilter, CommandMatches, CommandPaletteOpen, CommandPaletteOptions,
+    CommandPaletteQueryChange,
 };
 use crate::field::mount::require_label;
 
@@ -260,25 +264,14 @@ pub(crate) fn resolve_active(
         .find(|index| !slots[*index].disabled)
 }
 
-/// 生命周期原因；模拟关闭不等待受控父级同步。
-fn lifecycle_close(reason: ChangeReason) -> bool {
-    matches!(
-        reason,
-        ChangeReason::TriggerUnmounted
-            | ChangeReason::WindowClosed
-            | ChangeReason::WindowHidden
-            | ChangeReason::AnchorLost
-            | ChangeReason::AnchorHidden
-    )
-}
-
 /// 一个 CommandPalette 实例的共享控制器。
 ///
 /// `Clone` 共享同一份状态与弹层栈；事件处理器与组件持有同一个控制器。
 /// 打开/关闭、受控收敛与查询提案都经过这里；命令目录属于组件，不进入
-/// 控制器。
+/// 控制器。绑定生命周期由行为内核 [`Controller`] 管理：owner 卸载时自动
+/// 解绑，卸载后的写入调用无副作用并记录诊断，只读查询不告警。
 pub struct CommandPaletteController {
-    core: Rc<RefCell<PaletteCore>>,
+    controller: Controller<RefCell<PaletteCore>>,
     /// 查询 signal 在控制器构造后不变；放在借用之外，回调里读取不会与
     /// 弹层状态的可变借用冲突。
     query_signal: Signal<String>,
@@ -300,6 +293,9 @@ struct PaletteCore {
     query_controlled: bool,
     /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
     initializing: bool,
+    open_gate: crate::overlay_shell::OpenChangeGate,
+    /// 受控关闭提案后父级尚未同步写回 `false`：保留弹层栈待消费关闭原因直到延迟写回或新操作到来。
+    pending_async_close: bool,
 }
 
 impl CommandPaletteController {
@@ -309,7 +305,7 @@ impl CommandPaletteController {
     ///
     /// 当前没有挂载上下文或创建本地 signal 被拒绝时返回挂载错误。
     pub fn new(options: CommandPaletteOptions) -> MountResult<Self> {
-        let cx = mount_cx()?;
+        let mut cx = mount_cx()?;
         let (open_signal, source_read) = match &options.open {
             CommandPaletteOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
@@ -362,142 +358,498 @@ impl CommandPaletteController {
             query_signal,
             query_controlled,
             initializing: true,
+            open_gate: crate::overlay_shell::OpenChangeGate::new(),
+            pending_async_close: false,
         };
         core.commit_initial_open();
         core.initializing = false;
         let core = Rc::new(RefCell::new(core));
+        let controller = Controller::new("CommandPaletteController");
+        let token = controller.attach(&core);
         if controlled {
             let weak = Rc::downgrade(&core);
             let read = core.borrow().source_read.clone();
+            let notify_ctrl = controller.clone();
             let observation = cx.observe_open(read, move |open| {
-                if let Some(core) = weak.upgrade()
-                    && let Ok(mut core) = core.try_borrow_mut()
-                {
-                    let id = core.id;
-                    core.dispatch(PopupEvent::SyncOpen {
-                        id,
-                        open,
-                        reason: ChangeReason::Imperative,
-                    });
+                let Some(core_rc) = weak.upgrade() else {
+                    return;
+                };
+                let (changed, query_callback) = {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
+                        return;
+                    };
+                    if open && core.pending_async_close && core.stack.is_open(core.id) {
+                        (false, None)
+                    } else {
+                        core.pending_async_close = false;
+                        let id = core.id;
+                        let mut ignored = Vec::new();
+                        core.apply_event(
+                            PopupEvent::SyncOpen {
+                                id,
+                                open,
+                                reason: ChangeReason::Imperative,
+                            },
+                            &mut ignored,
+                        )
+                    }
+                };
+                if let Some((handler, text)) = query_callback {
+                    handler.call(text);
+                }
+                if changed {
+                    notify_ctrl.notify();
                 }
             })?;
             core.borrow_mut().observation = Some(observation);
         }
-        Ok(Self { core, query_signal })
+        let detach_ctrl = controller.clone();
+        let keep_core = Rc::clone(&core);
+        cx.on_cleanup(move || {
+            detach_ctrl.detach(token);
+            drop(keep_core);
+        })?;
+        Ok(Self {
+            controller,
+            query_signal,
+        })
     }
 
-    /// 当前打开状态；受控模式读取外部来源。
+    /// 当前是否绑定到存活的组件/挂载 owner。
+    pub fn is_attached(&self) -> bool {
+        self.controller.is_attached()
+    }
+
+    /// 取走未挂载、已卸载或目标失效时记录的控制器诊断。
+    pub fn take_diagnostics(&self) -> Vec<ControllerDiagnostic> {
+        self.controller.take_diagnostics()
+    }
+
+    /// 订阅控制器的绑定与状态通知；监听器随句柄存活。
+    pub fn subscribe(&self, listener: impl Fn() + 'static) -> ControllerSubscription {
+        self.controller.subscribe(listener)
+    }
+
+    /// 当前已提交的有效打开状态（受控模式经弹层栈同步后的有效值）。
     pub fn is_open(&self) -> bool {
-        self.core.try_borrow().is_ok_and(|core| core.is_open())
+        self.controller
+            .read(|core| core.try_borrow().is_ok_and(|core| core.is_open()))
+            .unwrap_or(false)
     }
 
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
-        self.with_core(|core| {
-            if core.open_signal.is_none() {
-                let id = core.id;
-                core.dispatch(PopupEvent::RequestOpen {
-                    id,
-                    reason: ChangeReason::Imperative,
-                });
-                core.request_observation();
-                return;
-            }
-            core.sync_from_source();
-            if core.stack.is_open(core.id) {
-                return;
-            }
-            let id = core.id;
-            core.dispatch(PopupEvent::RequestOpen {
-                id,
-                reason: ChangeReason::Imperative,
-            });
+        self.open_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源打开；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn open_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("open", |core_rc| {
+            let event = {
+                let Ok(core) = core_rc.try_borrow() else {
+                    return;
+                };
+                if core.open_signal.is_some() && core.stack.is_open(core.id) {
+                    core.open_gate.note_noop_target(true);
+                    return;
+                }
+                PopupEvent::RequestOpen {
+                    id: core.id,
+                    reason,
+                }
+            };
+            self.dispatch_change(event, Some(source), true);
         });
     }
 
     /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
-        self.close_with(ChangeReason::Imperative);
+        self.close_with_options(ChangeOptions::new());
+    }
+
+    /// 按显式原因与来源关闭；未指定原因时默认 [`ChangeReason::Imperative`]。
+    pub fn close_with_options(&self, options: ChangeOptions) {
+        let (reason, source) = options.resolve(ChangeReason::Imperative);
+        self.controller.write("close", |_| {
+            self.close_with_source(reason, Some(source));
+        });
     }
 
     /// 命令项被执行后关闭；受控模式只产生提案。
     pub fn close_item(&self) {
-        self.close_with(ChangeReason::ItemPress);
+        self.close_item_with_source(None);
     }
 
-    fn close_with(&self, reason: ChangeReason) {
-        self.with_core(|core| {
-            if core.open_signal.is_none() {
-                if core.stack.is_open(core.id) {
-                    let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose { id, reason });
-                }
-                core.request_observation();
-                return;
-            }
-            core.sync_from_source();
-            if !core.stack.is_open(core.id) {
-                return;
-            }
-            let id = core.id;
-            core.dispatch(PopupEvent::RequestClose { id, reason });
+    pub(crate) fn close_item_with_source(&self, source: Option<ChangeSource>) {
+        self.controller.write("close_item", |_| {
+            self.close_with_source(ChangeReason::ItemPress, source);
         });
+    }
+
+    /// 以指定原因与来源关闭；受控模式只产生提案。
+    pub fn close_with_source(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        let Some(core_rc) = self.controller.target() else {
+            self.controller.write("close", |_| {});
+            return;
+        };
+        let (changed, query_callback, gate, gate_before) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            core.pending_async_close = false;
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
+            let (changed, cb) = core.sync_from_source();
+            (changed, cb, gate, gate_before)
+        };
+        if let Some((handler, text)) = query_callback {
+            handler.call(text);
+        }
+        if changed {
+            self.controller.notify();
+        }
+        if gate.generation() != gate_before {
+            return;
+        }
+        let event = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            if !core.stack.is_open(core.id) {
+                core.open_gate.note_noop_target(false);
+                if core.open_signal.is_none() {
+                    core.request_observation();
+                }
+                None
+            } else {
+                Some(PopupEvent::RequestClose {
+                    id: core.id,
+                    reason,
+                })
+            }
+        };
+        if let Some(event) = event {
+            self.dispatch_change(event, source, false);
+        }
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
     pub fn sync(&self) {
-        self.with_core(PaletteCore::request_observation);
+        self.controller.write("sync", |core| {
+            if let Ok(mut core) = core.try_borrow_mut() {
+                core.pending_async_close = false;
+                core.request_observation();
+            }
+        });
     }
 
     /// 背板按下；`outside_press_dismiss(false)` 时是静默无操作。
     pub fn outside_press(&self) {
-        self.with_core(|core| {
-            if !core.options.dismisses_on_outside_press() {
+        self.outside_press_with_source(None);
+    }
+
+    /// 背板按下并携带指针来源；`outside_press_dismiss(false)` 时是静默无操作。
+    pub fn outside_press_with_source(&self, source: Option<ChangeSource>) {
+        self.controller.write("outside_press", |core_rc| {
+            let allowed = core_rc
+                .try_borrow()
+                .is_ok_and(|core| core.options.dismisses_on_outside_press());
+            if !allowed {
                 return;
             }
-            core.sync_from_source();
-            core.dispatch(PopupEvent::OutsidePress { hit: None });
+            self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
         });
     }
 
     /// Escape；只有逻辑打开时消费。返回是否消费这次按键。
     pub fn escape(&self) -> bool {
-        self.with_core(|core| {
-            core.sync_from_source();
-            if !core.stack.is_open(core.id) {
+        self.escape_with_source(None)
+    }
+
+    /// Escape 并携带键盘输入来源；只有逻辑打开时消费。返回是否消费这次按键。
+    pub fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
+        let Some(core_rc) = self.controller.target() else {
+            self.controller.write("escape", |_| {});
+            return false;
+        };
+        let preserve_async_close = core_rc.try_borrow().is_ok_and(|core| {
+            !core.options.dismisses_on_escape()
+                && core.pending_async_close
+                && core.stack.is_open(core.id)
+                && core.source_read.clone().read_once() == Ok(true)
+        });
+        if preserve_async_close {
+            return true;
+        }
+        let (changed, query_callback, gate, gate_before) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return false;
-            }
-            core.dispatch(PopupEvent::Escape);
-            true
-        })
+            };
+            core.pending_async_close = false;
+            let gate = core.open_gate.clone();
+            let gate_before = gate.generation();
+            let (changed, cb) = core.sync_from_source();
+            (changed, cb, gate, gate_before)
+        };
+        if let Some((handler, text)) = query_callback {
+            handler.call(text);
+        }
+        if changed {
+            self.controller.notify();
+        }
+        if gate.generation() != gate_before {
+            return false;
+        }
+        let Some((is_open, dismisses_escape)) = core_rc.try_borrow().ok().map(|core| {
+            (
+                core.stack.is_open(core.id),
+                core.options.dismisses_on_escape(),
+            )
+        }) else {
+            return false;
+        };
+        if !is_open {
+            gate.note_noop_target(false);
+            return false;
+        }
+        if !dismisses_escape {
+            return true;
+        }
+        self.dispatch_change(PopupEvent::Escape, source, false);
+        true
     }
 
     /// 窗口隐藏；宿主在窗口失去可见性时调用。
     pub fn window_hidden(&self) {
-        self.with_core(|core| core.dispatch(PopupEvent::WindowHidden));
+        self.controller.write("window_hidden", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowHidden);
+        });
     }
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
     pub fn enter_finished(&self) {
-        self.with_core(|core| {
-            core.sync_from_source();
-            let id = core.id;
-            core.dispatch(PopupEvent::EnterFinished { id });
+        self.controller.write("enter_finished", |core_rc| {
+            let (changed, query_callback) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                let preserve_async_close = core.pending_async_close
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                let (mut changed, mut cb) = if preserve_async_close {
+                    (false, None)
+                } else {
+                    core.pending_async_close = false;
+                    core.sync_from_source()
+                };
+                let id = core.id;
+                let mut ignored = Vec::new();
+                let (c2, cb2) = core.apply_event(PopupEvent::EnterFinished { id }, &mut ignored);
+                changed |= c2;
+                if cb2.is_some() {
+                    cb = cb2;
+                }
+                (changed, cb)
+            };
+            if let Some((handler, text)) = query_callback {
+                handler.call(text);
+            }
+            if changed {
+                self.controller.notify();
+            }
         });
     }
 
     /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
     pub fn exit_finished(&self) {
-        self.with_core(|core| {
-            core.sync_from_source();
-            let id = core.id;
-            core.dispatch(PopupEvent::ExitFinished { id });
+        self.controller.write("exit_finished", |core_rc| {
+            let (changed, query_callback) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                let preserve_async_close = core.pending_async_close
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                let (mut changed, mut cb) = if preserve_async_close {
+                    (false, None)
+                } else {
+                    core.pending_async_close = false;
+                    core.sync_from_source()
+                };
+                let id = core.id;
+                let mut ignored = Vec::new();
+                let (c2, cb2) = core.apply_event(PopupEvent::ExitFinished { id }, &mut ignored);
+                changed |= c2;
+                if cb2.is_some() {
+                    cb = cb2;
+                }
+                (changed, cb)
+            };
+            if let Some((handler, text)) = query_callback {
+                handler.call(text);
+            }
+            if changed {
+                self.controller.notify();
+            }
         });
     }
 
     /// 窗口关闭；宿主在窗口关闭时调用，关闭打开项。
     pub fn window_closed(&self) {
-        self.with_core(|core| core.dispatch(PopupEvent::WindowClosed));
+        self.controller.write("window_closed", |_| {
+            self.dispatch_lifecycle(PopupEvent::WindowClosed);
+        });
+    }
+
+    /// 在提交或记录提案之前调用 `on_open_change`；`details.cancel()` 阻止提交
+    /// 或撤回本次提案，同时不持有核心借用。
+    fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>, sync_before: bool) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
+        if sync_before {
+            let (pre_changed, pre_query_cb, gate, gate_before) = {
+                let Ok(mut core) = core_rc.try_borrow_mut() else {
+                    return;
+                };
+                core.pending_async_close = false;
+                let gate = core.open_gate.clone();
+                let gate_before = gate.generation();
+                let (pre_changed, pre_query_cb) = core.sync_from_source();
+                (pre_changed, pre_query_cb, gate, gate_before)
+            };
+            if let Some((handler, text)) = pre_query_cb {
+                handler.call(text);
+            }
+            if pre_changed {
+                self.controller.notify();
+            }
+            // 同步通知或查询回调期间若重入了更新的开合请求，外层事件已过期，立即放弃。
+            if gate.generation() != gate_before {
+                return;
+            }
+        }
+        let (preview, controlled, on_open_change, gate) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            let preview = core.preview_change(event);
+            let controlled = core.open_signal.is_none();
+            if preview.is_none() {
+                core.open_gate.note_noop_event(event);
+                if controlled {
+                    core.request_observation();
+                }
+            }
+            (
+                preview,
+                controlled,
+                core.options.on_open_change.clone(),
+                core.open_gate.clone(),
+            )
+        };
+        let Some((target_open, reason)) = preview else {
+            return;
+        };
+        let Some(scope) = gate.enter(target_open) else {
+            return;
+        };
+        let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, cause));
+        if let Some(handler) = on_open_change {
+            handler.call(target_open, details.clone());
+        }
+        let superseded = scope.is_superseded();
+        drop(scope);
+        if superseded {
+            return;
+        }
+        if details.is_canceled() {
+            if controlled {
+                let (changed, query_cb) = {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
+                        return;
+                    };
+                    core.pending_async_close = false;
+                    let res = core.sync_from_source();
+                    core.request_observation();
+                    res
+                };
+                if let Some((handler, text)) = query_cb {
+                    handler.call(text);
+                }
+                if changed {
+                    self.controller.notify();
+                }
+            }
+            return;
+        }
+        let (changed, query_cb) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            let mut ignored = Vec::new();
+            let (mut changed, mut query_cb) = core.apply_event(event, &mut ignored);
+            if controlled {
+                let awaiting_async_close = !target_open
+                    && core.stack.is_open(core.id)
+                    && core.source_read.clone().read_once() == Ok(true);
+                if awaiting_async_close {
+                    core.pending_async_close = true;
+                } else {
+                    core.pending_async_close = false;
+                    let (c2, cb2) = core.sync_from_source();
+                    changed |= c2;
+                    if cb2.is_some() {
+                        query_cb = cb2;
+                    }
+                }
+                core.request_observation();
+            }
+            (changed, query_cb)
+        };
+        if let Some((handler, text)) = query_cb {
+            handler.call(text);
+        }
+        if changed {
+            self.controller.notify();
+        }
+    }
+
+    /// 生命周期强制关闭：先提交关闭，再向 `on_open_change` 交付不可取消通知。
+    fn dispatch_lifecycle(&self, event: PopupEvent) {
+        let Some(core_rc) = self.controller.target() else {
+            return;
+        };
+        let (changed, query_cb, on_open_change, closes) = {
+            let Ok(mut core) = core_rc.try_borrow_mut() else {
+                return;
+            };
+            let mut closes = Vec::new();
+            let (changed, query_cb) = core.apply_event(event, &mut closes);
+            if !closes.is_empty() || !core.stack.is_open(core.id) {
+                core.pending_async_close = false;
+            }
+            (
+                changed,
+                query_cb,
+                core.options.on_open_change.clone(),
+                closes,
+            )
+        };
+        if let Some((handler, text)) = query_cb {
+            handler.call(text);
+        }
+        if changed {
+            self.controller.notify();
+        }
+        if let Some(handler) = on_open_change {
+            for reason in closes {
+                let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
+                handler.call(false, details);
+            }
+        }
     }
 
     /// 当前已提交的查询文本。
@@ -507,21 +859,40 @@ impl CommandPaletteController {
 
     /// 提议一段查询文本；受控模式只通知父级。
     pub fn set_query(&self, query: impl Into<String>) {
-        self.with_core(|core| core.propose_query(query.into()));
+        let query = query.into();
+        let outcome = self.controller.write("set_query", |core| {
+            core.try_borrow_mut()
+                .ok()
+                .map(|mut core| core.propose_query(query))
+        });
+        if let Some(Some((changed, query_cb))) = outcome {
+            if let Some((handler, text)) = query_cb {
+                handler.call(text);
+            }
+            if changed {
+                self.controller.notify();
+            }
+        }
     }
 
     /// 组件与适配器共享的选项。
     pub fn options(&self) -> CommandPaletteOptions {
-        self.core
-            .try_borrow()
-            .map(|core| core.options.clone())
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| core.options.clone())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn open_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .map(|core| Read::from(core.view_open))
+        self.controller
+            .read(|core| {
+                core.try_borrow()
+                    .map(|core| Read::from(core.view_open))
+                    .unwrap_or(Read::Static(false))
+            })
             .unwrap_or(Read::Static(false))
     }
 
@@ -534,28 +905,33 @@ impl CommandPaletteController {
     }
 
     pub(crate) fn propose_query(&self, query: String) {
-        self.with_core(|core| core.propose_query(query));
-    }
-
-    /// 通知一次已接受的命令执行；回调恰好调用一次。
-    pub(crate) fn notify_select(&self, key: String) {
-        let handler = self
-            .core
-            .try_borrow()
-            .ok()
-            .and_then(|core| core.options.on_select.clone());
-        if let Some(handler) = handler {
-            handler.call(key);
+        let outcome = self.controller.read(|core| {
+            core.try_borrow_mut()
+                .ok()
+                .map(|mut core| core.propose_query(query))
+        });
+        if let Some(Some((changed, query_cb))) = outcome {
+            if let Some((handler, text)) = query_cb {
+                handler.call(text);
+            }
+            if changed {
+                self.controller.notify();
+            }
         }
     }
 
-    fn with_core<R>(&self, f: impl FnOnce(&mut PaletteCore) -> R) -> R
-    where
-        R: Default,
-    {
-        match self.core.try_borrow_mut() {
-            Ok(mut core) => f(&mut core),
-            Err(_) => R::default(),
+    /// 通知一次命令执行请求；回调恰好调用一次，可取消。
+    pub(crate) fn notify_select(&self, key: String, details: ChangeDetails) {
+        let handler = self
+            .controller
+            .read(|core| {
+                core.try_borrow()
+                    .ok()
+                    .and_then(|core| core.options.on_select.clone())
+            })
+            .flatten();
+        if let Some(handler) = handler {
+            handler.call(key, details);
         }
     }
 }
@@ -563,7 +939,7 @@ impl CommandPaletteController {
 impl Clone for CommandPaletteController {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            controller: self.controller.clone(),
             query_signal: self.query_signal,
         }
     }
@@ -587,6 +963,29 @@ impl PaletteCore {
         }
     }
 
+    /// 预演一次事件在弹层栈上是否会打开、关闭或产生受控提案，不修改状态。
+    fn preview_change(&self, event: PopupEvent) -> Option<(bool, ChangeReason)> {
+        let mut dry = self.stack.clone();
+        let (_, changes) = dry.apply(event).into_parts();
+        let open_reason = match event {
+            PopupEvent::RequestOpen { reason, .. }
+            | PopupEvent::SetOpen { reason, .. }
+            | PopupEvent::SyncOpen { reason, .. } => reason,
+            _ => ChangeReason::Imperative,
+        };
+        for change in changes {
+            match change {
+                PopupChange::Opened { .. } | PopupChange::OpenRequested { .. } => {
+                    return Some((true, open_reason));
+                }
+                PopupChange::Closed { reason, .. }
+                | PopupChange::DismissRequested { reason, .. } => return Some((false, reason)),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// 首帧打开状态与弹层栈对齐：声明初始打开的控制器先提交一次
     /// `SetOpen(true)`，Escape、背板与焦点作用域因此从第一帧起就有效。
     fn commit_initial_open(&mut self) {
@@ -597,119 +996,124 @@ impl PaletteCore {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen {
-            id,
-            open: true,
-            reason: ChangeReason::Imperative,
-        });
+        let mut ignored = Vec::new();
+        self.apply_event(
+            PopupEvent::SetOpen {
+                id,
+                open: true,
+                reason: ChangeReason::Imperative,
+            },
+            &mut ignored,
+        );
     }
 
-    fn sync_from_source(&mut self) {
+    fn sync_from_source(&mut self) -> (bool, Option<(CommandPaletteQueryChange, String)>) {
         if self.open_signal.is_some() {
-            return;
+            return (false, None);
         }
         let Ok(desired) = self.source_read.clone().read_once() else {
             // 读源失效时保留弹层栈的已提交状态，不把故障当作关闭意图。
-            return;
+            return (false, None);
         };
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen {
-            id,
-            open: desired,
-            reason: ChangeReason::Imperative,
-        });
+        let mut ignored = Vec::new();
+        self.apply_event(
+            PopupEvent::SyncOpen {
+                id,
+                open: desired,
+                reason: ChangeReason::Imperative,
+            },
+            &mut ignored,
+        )
     }
 
     /// 打开提交后重置查询：非受控写本地 signal，受控只提议空文本。
     ///
     /// 查询已经为空时不产生多余回调；父级可以拒绝提案并保留自己的值。
-    fn reset_query_on_open(&mut self) {
+    /// 返回待在释放内部借用之后调用的回调，避免 `on_query_change` 重入借用冲突。
+    fn reset_query_on_open(&mut self) -> Option<(CommandPaletteQueryChange, String)> {
         if !self.options.resets_query_on_open() {
-            return;
-        }
-        if self.query_controlled {
-            if let Some(handler) = &self.options.on_query_change {
-                handler.call(String::new());
-            }
-            return;
+            return None;
         }
         if self.query_signal.get().is_empty() {
-            return;
+            return None;
+        }
+        if self.query_controlled {
+            return self
+                .options
+                .on_query_change
+                .clone()
+                .map(|handler| (handler, String::new()));
         }
         self.query_signal.set(String::new());
-        if let Some(handler) = &self.options.on_query_change {
-            handler.call(String::new());
-        }
+        self.options
+            .on_query_change
+            .clone()
+            .map(|handler| (handler, String::new()))
     }
 
-    fn propose_query(&mut self, query: String) {
+    fn propose_query(
+        &mut self,
+        query: String,
+    ) -> (bool, Option<(CommandPaletteQueryChange, String)>) {
+        let mut changed = false;
         if !self.query_controlled && self.query_signal.get() != query {
             self.query_signal.set(query.clone());
+            changed = true;
         }
-        if let Some(handler) = &self.options.on_query_change {
-            handler.call(query);
-        }
+        let callback = self
+            .options
+            .on_query_change
+            .clone()
+            .map(|handler| (handler, query));
+        (changed, callback)
     }
 
-    fn dispatch(&mut self, event: PopupEvent) {
+    fn apply_event(
+        &mut self,
+        event: PopupEvent,
+        closes: &mut Vec<ChangeReason>,
+    ) -> (bool, Option<(CommandPaletteQueryChange, String)>) {
         #[cfg(test)]
         crate::test_seam::record_dispatch(event);
         let update = self.stack.apply(event);
-        self.after_update(update);
+        self.after_update(update, closes)
     }
 
-    fn after_update(&mut self, update: PopupUpdate<PaletteZone>) {
+    fn after_update(
+        &mut self,
+        update: PopupUpdate<PaletteZone>,
+        closes: &mut Vec<ChangeReason>,
+    ) -> (bool, Option<(CommandPaletteQueryChange, String)>) {
         #[cfg(test)]
         crate::test_seam::record(&update);
         if update.is_empty() {
-            return;
+            return (false, None);
         }
         let (_, changes) = update.into_parts();
         let open = self.stack.is_open(self.id);
+        let mut changed = false;
         if self.view_open.get() != open {
             self.view_open.set(open);
+            changed = true;
         }
-        let mut needs_sync = false;
+        let mut query_callback = None;
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
+                    changed = true;
                     if !self.initializing {
-                        self.reset_query_on_open();
+                        query_callback = self.reset_query_on_open();
                     }
                 }
                 PopupChange::Closed { reason, .. } => {
-                    // 受控模式下用户原因已经由 DismissRequested 通知父级；
-                    // 生命周期原因强制关闭，不回写提案，这里补一次回调让
-                    // 父级可以同步自己的 open 值。
-                    if self.open_signal.is_none()
-                        && lifecycle_close(reason)
-                        && let Some(handler) = &self.options.on_open_change
-                    {
-                        handler.call(false);
-                    }
-                }
-                PopupChange::OpenRequested { .. } => {
-                    self.notify_change(true);
-                    needs_sync = true;
-                    self.request_observation();
-                }
-                PopupChange::DismissRequested { .. } => {
-                    self.notify_change(false);
-                    needs_sync = true;
-                    self.request_observation();
+                    changed = true;
+                    closes.push(reason);
                 }
                 _ => {}
             }
         }
-        if needs_sync {
-            self.sync_from_source();
-        }
-    }
-
-    fn notify_change(&mut self, open: bool) {
-        if let Some(handler) = &self.options.on_open_change {
-            handler.call(open);
-        }
+        (changed, query_callback)
     }
 }
 
@@ -964,7 +1368,9 @@ impl PaletteInner {
         }
         event.consume();
         if !event.proposed() {
-            self.controller.close();
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            self.controller
+                .close_with_source(ChangeReason::ClosePress, source);
         }
     }
 
@@ -1005,7 +1411,7 @@ impl PaletteInner {
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.execute_active();
+                    self.execute_active(Some(ChangeSource::Keyboard));
                 }
             }
             _ => {}
@@ -1014,7 +1420,8 @@ impl PaletteInner {
 
     pub(crate) fn row_click(&self, event: &mut ClickEvent, index: usize) {
         event.consume();
-        self.execute_index(index);
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.execute_index(index, source);
     }
 
     pub(crate) fn row_change(&self, event: &mut ChangeEvent, index: usize) {
@@ -1023,7 +1430,8 @@ impl PaletteInner {
         }
         event.consume();
         if event.proposed() {
-            self.execute_index(index);
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            self.execute_index(index, source);
         }
     }
 
@@ -1045,23 +1453,29 @@ impl PaletteInner {
         }
     }
 
-    fn execute_active(&self) {
+    fn execute_active(&self, source: Option<ChangeSource>) {
         let Some(index) = self.active.get() else {
             return;
         };
-        self.execute_index(index);
+        self.execute_index(index, source);
     }
 
     /// 执行一个命令；一次手势最多执行一次，禁用命令从不执行。
-    fn execute_index(&self, index: usize) {
+    fn execute_index(&self, index: usize, source: Option<ChangeSource>) {
+        struct ExecutingGuard<'a>(&'a Cell<bool>);
+        impl Drop for ExecutingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         if self.executing.replace(true) {
             return;
         }
-        self.run_execute(index);
-        self.executing.set(false);
+        let _guard = ExecutingGuard(&self.executing);
+        self.run_execute(index, source);
     }
 
-    fn run_execute(&self, index: usize) {
+    fn run_execute(&self, index: usize, source: Option<ChangeSource>) {
         if !self.is_open() {
             return;
         }
@@ -1072,13 +1486,18 @@ impl PaletteInner {
             return;
         }
         let key = slot.key.clone();
-        let update = self.model.borrow_mut().replace(key.clone());
+        let reason = ChangeReason::ItemPress;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.controller.notify_select(key.clone(), details.clone());
+        if details.is_canceled() {
+            return;
+        }
+        let update = self.model.borrow_mut().replace(key);
         if update.selection_changed() {
             self.sync_selected();
         }
-        self.controller.notify_select(key);
-        // 执行一个命令项之后关闭：原因是被选中的那一项，不是程序化调用。
-        self.controller.close_item();
+        // 执行一个命令项之后关闭：原因是被选中的那一项，沿用触发执行的输入来源。
+        self.controller.close_item_with_source(source);
     }
 
     fn sync_selected(&self) {

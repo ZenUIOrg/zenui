@@ -41,7 +41,7 @@ fn shift() -> Modifiers {
 fn mount(selected: CalendarValue, options: CalendarOptions) -> (Runtime, Log) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&log);
-    let handler = CalendarHandler::new(move |date| capture.borrow_mut().push(date));
+    let handler = CalendarHandler::new(move |date, _| capture.borrow_mut().push(date));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || mount_calendar(selected, handler.clone(), options.clone()))
@@ -347,7 +347,7 @@ fn a_controlled_selection_only_reports_until_the_parent_writes() {
     let capture = Rc::clone(&slot);
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&log);
-    let handler = CalendarHandler::new(move |date| record.borrow_mut().push(date));
+    let handler = CalendarHandler::new(move |date, _| record.borrow_mut().push(date));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || {
@@ -402,7 +402,7 @@ fn a_controlled_month_proposes_and_converges_after_the_parent_writes() {
     let capture = Rc::clone(&slot);
     let log = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&log);
-    let month_handler = super::options::CalendarMonthHandler::new(move |month| {
+    let month_handler = super::options::CalendarMonthHandler::new(move |month, _| {
         record.borrow_mut().push(month);
     });
     let mut runtime = Runtime::new();
@@ -414,7 +414,7 @@ fn a_controlled_month_proposes_and_converges_after_the_parent_writes() {
             *capture.borrow_mut() = Some(month);
             let mut nodes = mount_calendar(
                 Some(date(2026, 3, 14)).into(),
-                CalendarHandler::new(|_| {}),
+                CalendarHandler::new(|_, _| {}),
                 CalendarOptions::new()
                     .week_start(Weekday::Sunday)
                     .month(CalendarMonth::Controlled(month))

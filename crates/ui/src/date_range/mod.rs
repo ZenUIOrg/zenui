@@ -17,7 +17,7 @@
 //!     <DateRangePicker
 //!         label="Report period"
 //!         range={DateRange::new(start, end)}
-//!         on_change={|range: Option<DateRange>| println!("{range:?}")}
+//!         on_change={|range: Option<DateRange>, _details| println!("{range:?}")}
 //!         options={DateRangePickerOptions::new().today(start)}
 //!     />
 //! }
@@ -52,7 +52,7 @@ use crate::calendar::{DateRangeHandler, DateRangeValue};
 ///     <DateRangePicker
 ///         label="Report period"
 ///         range={Option::<DateRange>::None}
-///         on_change={|range: Option<DateRange>| println!("{range:?}")}
+///         on_change={|range: Option<DateRange>, _details| println!("{range:?}")}
 ///         options={DateRangePickerOptions::new()}
 ///     />
 /// }

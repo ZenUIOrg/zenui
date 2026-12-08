@@ -2,11 +2,12 @@
 //!
 //! 基础行为（多选、禁用、只读、加载、行高、正文高度、翻页、typeahead 与
 //! 空/加载文本）与基础表格一致；高级配置只增加显式方向、排序/列宽/列
-//! 顺序来源、水平列窗口、排序比较器与编辑策略。回调是挂载期配置：数据
-//! 网格把它们当作“提案已被接受”的通知，不读取它们的返回值。
+//! 顺序来源、水平列窗口、排序比较器与编辑策略。变更回调在非受控提交与
+//! 受控提案生效之前运行，支持经 [`ChangeDetails::cancel`] 阻止提交或撤回提案。
 
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Read, Typeahead};
 use zenui_style::{Direction, Length};
 
@@ -20,8 +21,9 @@ use super::entry::{
 
 /// 单元格编辑策略。
 ///
-/// `Store` 在提交时把文本写回行的单元格字段，再通知回调；`Proposal` 只
-/// 通知回调，由应用写回业务数据（受控单元格值）。策略在挂载时固定。
+/// `Store` 在提交时先通知回调（调用方可通过 [`ChangeDetails::cancel`] 阻止写回），
+/// 未被取消时再把文本写回行的单元格字段；`Proposal` 只通知回调，由应用写回业务数据
+/// （受控单元格值）。策略在挂载时固定。
 #[derive(Clone, Default)]
 pub enum DataGridEditMode {
     /// 不启用单元格编辑。
@@ -65,9 +67,9 @@ impl DataGridEditMode {
         }
     }
 
-    pub(crate) fn notify(&self, edit: DataGridCellEdit) {
+    pub(crate) fn notify(&self, edit: DataGridCellEdit, details: ChangeDetails) {
         if let Some(handler) = self.handler() {
-            handler.call(edit);
+            handler.call(edit, details);
         }
     }
 }

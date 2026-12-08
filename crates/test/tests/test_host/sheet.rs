@@ -560,7 +560,7 @@ fn a_controlled_sheet_converges_when_the_parent_writes_the_signal() {
             let controller = SheetController::new(
                 SheetOptions::default()
                     .open(SheetOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _details| write.set(value)),
             )?;
             let request = controller.clone();
             view! {

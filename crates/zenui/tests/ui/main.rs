@@ -20,6 +20,7 @@ mod feedback;
 mod file_form;
 mod menu;
 mod navigation;
+mod overlay_host;
 mod parts;
 mod popover_toast;
 mod resizable_split;

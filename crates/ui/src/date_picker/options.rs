@@ -3,6 +3,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::Signal;
@@ -43,23 +44,24 @@ impl From<Signal<Option<CivilDate>>> for DatePickerValue {
 
 /// 日期变化回调。
 ///
-/// 非受控模式在提交后调用；受控模式在输入或日历手势提出新值时调用。
+/// 无论受控还是非受控都在提交前调用；回调调用 [`ChangeDetails::cancel`]
+/// 在非受控模式阻止本次提交，在受控模式阻止本次提案。
 #[derive(Clone)]
-pub struct DatePickerHandler(Rc<dyn Fn(Option<CivilDate>)>);
+pub struct DatePickerHandler(Rc<dyn Fn(Option<CivilDate>, ChangeDetails)>);
 
 impl DatePickerHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Option<CivilDate>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Option<CivilDate>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub fn call(&self, date: Option<CivilDate>) {
-        (self.0)(date);
+    pub fn call(&self, date: Option<CivilDate>, details: ChangeDetails) {
+        (self.0)(date, details);
     }
 }
 
-impl<F: Fn(Option<CivilDate>) + 'static> From<F> for DatePickerHandler {
+impl<F: Fn(Option<CivilDate>, ChangeDetails) + 'static> From<F> for DatePickerHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -99,23 +101,26 @@ impl From<Signal<bool>> for DatePickerOpen {
     }
 }
 
-/// 打开值变化回调；受控模式接收提案与生命周期关闭。
+/// 打开值变化回调：先于提交或记录提案调用，接收 `(open, details)`。
+///
+/// 回调调用 [`ChangeDetails::cancel`] 在非受控模式下阻止本次提交，在受控模式下
+/// 撤回本次提案（父级直接写入外部 signal 仍会收敛）；生命周期强制关闭不可取消。
 #[derive(Clone)]
-pub struct DatePickerOpenChange(Rc<dyn Fn(bool)>);
+pub struct DatePickerOpenChange(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl DatePickerOpenChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次打开值回调。
-    pub fn call(&self, open: bool) {
-        (self.0)(open);
+    pub fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
     }
 }
 
-impl<F: Fn(bool) + 'static> From<F> for DatePickerOpenChange {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for DatePickerOpenChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

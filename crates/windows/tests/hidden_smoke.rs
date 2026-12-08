@@ -215,7 +215,7 @@ fn FactPopoverProbe(closes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
     let controller = PopoverController::new(
         PopoverOptions::default()
             .open(PopoverOpen::Controlled(open))
-            .on_open_change(move |is_open: bool| {
+            .on_open_change(move |is_open: bool, _| {
                 if is_open {
                     open.set(true);
                 } else {
@@ -271,7 +271,7 @@ fn RootFactPopoverProbe(closes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
     let controller = PopoverController::new(
         PopoverOptions::default()
             .open(PopoverOpen::Controlled(open))
-            .on_open_change(move |is_open: bool| {
+            .on_open_change(move |is_open: bool, _| {
                 if is_open {
                     open.set(true);
                 } else {

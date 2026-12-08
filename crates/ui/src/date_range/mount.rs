@@ -14,16 +14,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::locale::calendar::{DateRange, YearMonth};
 use zenui_runtime::{
-    BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal,
-    WindowClosedEvent, WindowHiddenEvent, memo, signal,
+    BlurEvent, ClickEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read,
+    Signal, WindowClosedEvent, WindowHiddenEvent, memo, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    keyed_attr, on_blur, on_click0, on_input, on_keydown, on_window_closed, on_window_hidden,
+    keyed_attr, on_blur, on_click, on_input, on_keydown, on_window_closed, on_window_hidden,
     semantic_label, semantic_relation, semantic_role, semantic_state, show, style_color,
     styled_element, styled_element_with_ref,
 };
@@ -153,11 +153,11 @@ pub(crate) fn mount_date_range_picker(
     let app_disabled = disabled.clone();
     let read_only_value = memo({
         let read_only = app_read_only.clone();
-        move || read_only.value_or(false)
+        move || read_only.value_or(true)
     });
     let disabled_value = memo({
         let disabled = app_disabled.clone();
-        move || disabled.value_or(false)
+        move || disabled.value_or(true)
     });
 
     let popover_options = {
@@ -176,101 +176,116 @@ pub(crate) fn mount_date_range_picker(
             .align(align)
             .offset(4.0);
         if let Some(handler) = on_open_change {
-            options = options.on_open_change(PopoverChangeHandler::new(move |open| {
-                handler.call(open);
+            options = options.on_open_change(PopoverChangeHandler::new(move |open, details| {
+                handler.call(open, details);
             }));
         }
         options
     };
     let controller = PopoverController::new(popover_options)?;
 
-    let commit: Rc<dyn Fn(EditField, bool)> = {
+    let commit: Rc<dyn Fn(EditField, bool, Option<ChangeSource>) -> bool> = {
         let provider = locale.clone();
         let handler = on_change.clone();
         let disabled_dates = disabled_dates.clone();
         let app_read_only = app_read_only.clone();
         let app_disabled = app_disabled.clone();
-        Rc::new(move |field: EditField, explicit: bool| {
-            if app_read_only.value_or(false) || app_disabled.value_or(false) {
-                return;
-            }
-            let start = parse_typed(&provider, &start_display.get());
-            let end = parse_typed(&provider, &end_display.get());
-            let current = range.get();
-            let start_drafting = start_draft.get().is_some();
-            let end_drafting = end_draft.get().is_some();
-            match (start, end) {
-                (ParsedDate::Empty, ParsedDate::Empty) => {
-                    if current.is_some() {
-                        if !controlled {
-                            range.set(None);
+        Rc::new(
+            move |field: EditField, explicit: bool, source: Option<ChangeSource>| {
+                if app_read_only.value_or(true) || app_disabled.value_or(true) {
+                    return false;
+                }
+                let start = parse_typed(&provider, &start_display.get());
+                let end = parse_typed(&provider, &end_display.get());
+                let current = range.get();
+                let start_drafting = start_draft.get().is_some();
+                let end_drafting = end_draft.get().is_some();
+                match (start, end) {
+                    (ParsedDate::Empty, ParsedDate::Empty) => {
+                        if current.is_some() {
+                            let reason = ChangeReason::InputCommit;
+                            let details =
+                                ChangeDetails::new(reason, resolve_source(reason, source, None));
+                            handler.call(None, details.clone());
+                            if details.is_canceled() {
+                                return false;
+                            }
+                            if !controlled {
+                                range.set(None);
+                            }
                         }
-                        handler.call(None);
+                        start_draft.set(None);
+                        end_draft.set(None);
+                        parse_failed.set(false);
                     }
-                    start_draft.set(None);
-                    end_draft.set(None);
-                    parse_failed.set(false);
-                }
-                (ParsedDate::Invalid, _) | (_, ParsedDate::Invalid) => {
-                    parse_failed.set(true);
-                }
-                // 一个端点为空：显式提交报错；失焦时保留草稿，允许用户
-                // 继续填另一半。从空开始的范围在第二个端点提交时一起成立。
-                (ParsedDate::Date(_), ParsedDate::Empty)
-                | (ParsedDate::Empty, ParsedDate::Date(_)) => {
-                    if explicit {
+                    (ParsedDate::Invalid, _) | (_, ParsedDate::Invalid) => {
                         parse_failed.set(true);
                     }
+                    // 一个端点为空：显式提交报错；失焦时保留草稿，允许用户
+                    // 继续填另一半。从空开始的范围在第二个端点提交时一起成立。
+                    (ParsedDate::Date(_), ParsedDate::Empty)
+                    | (ParsedDate::Empty, ParsedDate::Date(_)) => {
+                        if explicit {
+                            parse_failed.set(true);
+                        }
+                    }
+                    (ParsedDate::Date(first), ParsedDate::Date(second)) => {
+                        if !start_drafting && !end_drafting {
+                            return true;
+                        }
+                        if !date_enabled(first, min, max, &disabled_dates)
+                            || !date_enabled(second, min, max, &disabled_dates)
+                        {
+                            parse_failed.set(true);
+                            return true;
+                        }
+                        // 只有一侧是新草稿时，另一侧沿用已提交端点，并按编辑
+                        // 角色夹取：起点越过终点就把终点抬到起点，终点越过起点
+                        // 就把起点压到终点。两侧同时是草稿时按较早/较晚排序。
+                        let field = match (start_drafting, end_drafting) {
+                            (true, true) => EditField::Both,
+                            (true, false) => EditField::Start,
+                            (false, true) => EditField::End,
+                            (false, false) => field,
+                        };
+                        let next = match (field, current) {
+                            (EditField::Both, _) => DateRange::new(first, second),
+                            (EditField::Start, Some(current)) => {
+                                DateRange::new(first, current.end().max(first))
+                            }
+                            (EditField::End, Some(current)) => {
+                                DateRange::new(current.start().min(second), second)
+                            }
+                            (_, None) => return true,
+                        };
+                        if current != Some(next) {
+                            let reason = ChangeReason::InputCommit;
+                            let details =
+                                ChangeDetails::new(reason, resolve_source(reason, source, None));
+                            handler.call(Some(next), details.clone());
+                            if details.is_canceled() {
+                                return false;
+                            }
+                            if !controlled {
+                                range.set(Some(next));
+                            }
+                        }
+                        start_draft.set(None);
+                        end_draft.set(None);
+                        parse_failed.set(false);
+                        month.set(YearMonth::from_date(next.start()));
+                    }
                 }
-                (ParsedDate::Date(first), ParsedDate::Date(second)) => {
-                    if !start_drafting && !end_drafting {
-                        return;
-                    }
-                    if !date_enabled(first, min, max, &disabled_dates)
-                        || !date_enabled(second, min, max, &disabled_dates)
-                    {
-                        parse_failed.set(true);
-                        return;
-                    }
-                    // 只有一侧是新草稿时，另一侧沿用已提交端点，并按编辑
-                    // 角色夹取：起点越过终点就把终点抬到起点，终点越过起点
-                    // 就把起点压到终点。两侧同时是草稿时按较早/较晚排序。
-                    let field = match (start_drafting, end_drafting) {
-                        (true, true) => EditField::Both,
-                        (true, false) => EditField::Start,
-                        (false, true) => EditField::End,
-                        (false, false) => field,
-                    };
-                    let next = match (field, current) {
-                        (EditField::Both, _) => DateRange::new(first, second),
-                        (EditField::Start, Some(current)) => {
-                            DateRange::new(first, current.end().max(first))
-                        }
-                        (EditField::End, Some(current)) => {
-                            DateRange::new(current.start().min(second), second)
-                        }
-                        (_, None) => return,
-                    };
-                    if current != Some(next) {
-                        if !controlled {
-                            range.set(Some(next));
-                        }
-                        handler.call(Some(next));
-                    }
-                    start_draft.set(None);
-                    end_draft.set(None);
-                    parse_failed.set(false);
-                    month.set(YearMonth::from_date(next.start()));
-                }
-            }
-        })
+                true
+            },
+        )
     };
 
-    let open_picker: Rc<dyn Fn()> = {
+    let open_picker: Rc<dyn Fn(Option<ChangeSource>)> = {
         let controller = controller.clone();
-        Rc::new(move || {
+        Rc::new(move |source: Option<ChangeSource>| {
             // 触发按钮与 Alt+ArrowDown 都是 trigger 激活，不是控制器调用。
-            controller.open_pressed();
+            controller.open_pressed_with_source(source);
             if controller.is_open()
                 && let Some(start) = range.get().map(|range| range.start()).or(today)
             {
@@ -284,7 +299,9 @@ pub(crate) fn mount_date_range_picker(
             .locale(locale.clone())
             .month(CalendarMonth::Controlled(month))
             .direction(direction)
-            .on_month_change(CalendarMonthHandler::new(move |next| month.set(next)));
+            .on_month_change(CalendarMonthHandler::new(move |next, _details| {
+                month.set(next)
+            }));
         if let Some(week_start) = week_start {
             calendar_options = calendar_options.week_start(week_start);
         }
@@ -303,18 +320,22 @@ pub(crate) fn mount_date_range_picker(
         let grid_probe = Rc::new(Cell::new(None));
         calendar_options = calendar_options.grid_probe(Rc::clone(&grid_probe));
         let handler = on_change.clone();
-        let calendar_handler = DateRangeHandler::new(move |next: Option<DateRange>| {
-            if !controlled {
-                range.set(next);
-            }
-            handler.call(next);
-            start_draft.set(None);
-            end_draft.set(None);
-            parse_failed.set(false);
-            if let Some(next) = next {
-                month.set(YearMonth::from_date(next.start()));
-            }
-        });
+        let calendar_handler =
+            DateRangeHandler::new(move |next: Option<DateRange>, details: ChangeDetails| {
+                handler.call(next, details.clone());
+                if details.is_canceled() {
+                    return;
+                }
+                if !controlled {
+                    range.set(next);
+                }
+                start_draft.set(None);
+                end_draft.set(None);
+                parse_failed.set(false);
+                if let Some(next) = next {
+                    month.set(YearMonth::from_date(next.start()));
+                }
+            });
         let plan = mount_range_calendar(
             DateRangeValue::Controlled(range),
             calendar_handler,
@@ -335,26 +356,31 @@ pub(crate) fn mount_date_range_picker(
         let read_only = read_only_value;
         let disabled = disabled_value;
         Rc::new(move |event: &mut KeyEvent| match event.key() {
-            Key::Escape => {
-                if controller.is_open() {
+            Key::Escape => match controller.sync_and_is_open() {
+                Some(true) => {
                     if controller.panel_keydown(Key::Escape) {
                         event.consume();
                     }
-                } else if start_draft.get().is_some()
-                    || end_draft.get().is_some()
-                    || parse_failed.get()
+                }
+                Some(false)
+                    if start_draft.get().is_some()
+                        || end_draft.get().is_some()
+                        || parse_failed.get() =>
                 {
                     start_draft.set(None);
                     end_draft.set(None);
                     parse_failed.set(false);
                     event.consume();
                 }
-            }
+                Some(false) | None => {}
+            },
             Key::Enter => {
-                commit(field, true);
-                if controller.is_open() {
+                if commit(field, true, Some(ChangeSource::Keyboard))
+                    && controller.sync_and_is_open() == Some(true)
+                {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
-                    controller.close_with(ChangeReason::InputCommit);
+                    controller
+                        .close_with_source(ChangeReason::InputCommit, Some(ChangeSource::Keyboard));
                 }
             }
             Key::ArrowDown
@@ -364,8 +390,8 @@ pub(crate) fn mount_date_range_picker(
                     && !read_only.get()
                     && !disabled.get() =>
             {
-                commit(field, false);
-                open_picker();
+                commit(field, false, Some(ChangeSource::Keyboard));
+                open_picker(Some(ChangeSource::Keyboard));
                 event.consume();
             }
             _ => {}
@@ -375,9 +401,13 @@ pub(crate) fn mount_date_range_picker(
         let commit = Rc::clone(&commit);
         let read_only = read_only_value;
         let disabled = disabled_value;
-        Rc::new(move |_event: &mut BlurEvent| {
+        Rc::new(move |event: &mut BlurEvent| {
             if !read_only.get() && !disabled.get() {
-                commit(field, false);
+                commit(
+                    field,
+                    false,
+                    Some(ChangeSource::of_focus_origin(event.origin())),
+                );
             }
         })
     };
@@ -391,15 +421,16 @@ pub(crate) fn mount_date_range_picker(
         let open_picker = Rc::clone(&open_picker);
         let read_only = read_only_value;
         let disabled = disabled_value;
-        move || {
+        move |event: &mut ClickEvent| {
             if read_only.get() || disabled.get() {
                 return;
             }
-            commit(EditField::Both, false);
-            if controller.is_open() {
-                controller.close_with(ChangeReason::TriggerPress);
-            } else {
-                open_picker();
+            let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+            commit(EditField::Both, false, source);
+            match controller.sync_and_is_open() {
+                Some(true) => controller.close_with_source(ChangeReason::TriggerPress, source),
+                Some(false) => open_picker(source),
+                None => {}
             }
         }
     };
@@ -552,7 +583,7 @@ pub(crate) fn mount_date_range_picker(
                 AttrKey::Disabled,
                 Read::<bool>::from(trigger_disabled),
             ),
-            on_click0(trigger_click),
+            on_click(trigger_click),
         ],
         TRIGGER_STYLES.as_slice(),
         Vec::new(),

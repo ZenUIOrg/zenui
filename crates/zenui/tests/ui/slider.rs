@@ -171,8 +171,8 @@ fn single(value: f64, options: SliderOptions) -> (Runtime, NumberLog, NumberLog)
                     .min(0.0)
                     .max(100.0)
                     .step(1.0)
-                    .on_change(move |next: f64| changes.borrow_mut().push(next))
-                    .on_change_end(move |next: f64| ends.borrow_mut().push(next))
+                    .on_change(move |next: f64, _| changes.borrow_mut().push(next))
+                    .on_change_end(move |next: f64, _| ends.borrow_mut().push(next))
                     .options(options)
                     .mount()
             })
@@ -196,8 +196,8 @@ fn range(lower: f64, upper: f64, step: f64, options: SliderOptions) -> (Runtime,
                     .min(0.0)
                     .max(100.0)
                     .step(step)
-                    .on_change(move |lo: f64, hi: f64| changes.borrow_mut().push((lo, hi)))
-                    .on_change_end(move |lo: f64, hi: f64| ends.borrow_mut().push((lo, hi)))
+                    .on_change(move |lo: f64, hi: f64, _| changes.borrow_mut().push((lo, hi)))
+                    .on_change_end(move |lo: f64, hi: f64, _| ends.borrow_mut().push((lo, hi)))
                     .options(options)
                     .mount()
             })
@@ -290,8 +290,8 @@ fn a_slider_click_does_not_activate_an_ancestor_click() {
                             min={0.0}
                             max={100.0}
                             step={1.0}
-                            on_change={|_next: f64| {}}
-                            on_change_end={|_next: f64| {}}
+                            on_change={|_next: f64, _| {}}
+                            on_change_end={|_next: f64, _| {}}
                             options={SliderOptions::default()}
                         />
                     </view>
@@ -435,8 +435,8 @@ fn FreezableSlider(changes: NumberLog) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={move |next: f64| changes.borrow_mut().push(next)}
-                on_change_end={|_next: f64| {}}
+                on_change={move |next: f64, _| changes.borrow_mut().push(next)}
+                on_change_end={|_next: f64, _| {}}
                 options={SliderOptions::default().disabled(disabled)}
             />
             <button aria:label="Freeze" on:click={move |_| disabled.set(true)}>"Freeze"</button>
@@ -518,13 +518,13 @@ fn ControlledSlider(proposals: NumberLog, converge: bool) -> MountResult<MountPl
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={move |next: f64| {
+                on_change={move |next: f64, _| {
                     proposals.borrow_mut().push(next);
                     if converge {
                         value.set(next);
                     }
                 }}
-                on_change_end={|_next: f64| {}}
+                on_change_end={|_next: f64, _| {}}
                 options={SliderOptions::default()}
             />
             <button aria:label="Set external" on:click={move |_| value.set(90.0)}>"Set"</button>
@@ -600,8 +600,8 @@ fn RacingSlider(proposals: NumberLog) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={move |next: f64| proposals.borrow_mut().push(next)}
-                on_change_end={|_next: f64| {}}
+                on_change={move |next: f64, _| proposals.borrow_mut().push(next)}
+                on_change_end={|_next: f64, _| {}}
                 options={SliderOptions::default()}
             />
             <button aria:label="Jump" on:click={move |_| value.set(80.0)}>"Jump"</button>
@@ -774,8 +774,8 @@ fn FocusableSlider(ends: NumberLog) -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_next: f64| {}}
-                on_change_end={move |next: f64| ends.borrow_mut().push(next)}
+                on_change={|_next: f64, _| {}}
+                on_change_end={move |next: f64, _| ends.borrow_mut().push(next)}
                 options={SliderOptions::default()}
             />
             <button aria:label="Elsewhere">"Elsewhere"</button>
@@ -888,8 +888,8 @@ fn ComputedSlider() -> MountResult<MountPlan> {
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_next: f64| {}}
-                on_change_end={|_next: f64| {}}
+                on_change={|_next: f64, _| {}}
+                on_change_end={|_next: f64, _| {}}
                 options={SliderOptions::default()}
             />
             <button aria:label="Advance" on:click={move |_| source.set(70.0)}>"Advance"</button>
@@ -929,13 +929,13 @@ fn ControlledRange(converge: bool, proposals: PairLog) -> MountResult<MountPlan>
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={move |lower: f64, upper: f64| {
+                on_change={move |lower: f64, upper: f64, _| {
                     proposals.borrow_mut().push((lower, upper));
                     if converge {
                         value.set((lower, upper));
                     }
                 }}
-                on_change_end={|_lower: f64, _upper: f64| {}}
+                on_change_end={|_lower: f64, _upper: f64, _| {}}
                 options={SliderOptions::default()}
             />
         </view>
@@ -963,4 +963,127 @@ fn a_controlled_range_slider_accepts_pair_proposals() {
     );
     assert_eq!(value_of(&runtime, RANGE_LOWER), "20");
     assert_eq!(value_of(&runtime, RANGE_UPPER), "60");
+}
+
+#[test]
+fn slider_change_details_commit_details_and_cancel() {
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, CommitDetails};
+
+    type ChangeLog = Rc<RefCell<Vec<(f64, ChangeReason, ChangeSource)>>>;
+    type CommitLog = Rc<RefCell<Vec<(f64, ChangeReason, ChangeSource)>>>;
+
+    let changes: ChangeLog = Rc::new(RefCell::new(Vec::new()));
+    let commits: CommitLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let changes = Rc::clone(&changes);
+            let commits = Rc::clone(&commits);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Slider
+                        label={LABEL}
+                        value={50.0}
+                        min={0.0}
+                        max={100.0}
+                        step={5.0}
+                        on_change={move |value: f64, details: ChangeDetails| {
+                            changes.borrow_mut().push((
+                                value,
+                                details.reason(),
+                                details.source(),
+                            ));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                        on_change_end={move |value: f64, details: CommitDetails| {
+                            commits.borrow_mut().push((
+                                value,
+                                details.reason(),
+                                details.source(),
+                            ));
+                        }}
+                        options={SliderOptions::default()}
+                    />
+                }
+            }
+        })
+        .expect("mount slider");
+
+    let thumb = label_id(&runtime, LABEL);
+    let track = parent_id(&runtime, thumb);
+    // 1. 触控按下 + 拖动 + 释放：TrackPress / Drag + CommitDetails(Drag, Touch)。
+    let send_touch =
+        |rt: &mut Runtime, kind: PointerEventKind, x: f32, path: Option<HitPath>, t: u64| {
+            if let Some(clock) = rt.fake_clock() {
+                clock.set(Duration::from_millis(t));
+            }
+            let mut input = PointerInput::new(kind, 1, PointerType::Touch, Point::new(x, 12.0))
+                .with_hit_path(path);
+            if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
+                input = input.with_button(Some(MouseButton::Primary)).with_buttons(
+                    if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    },
+                );
+            }
+            rt.dispatch_pointer(input).expect("touch turn");
+        };
+    send_touch(
+        &mut runtime,
+        PointerEventKind::Down,
+        120.0,
+        Some(hit(track, TRACK)),
+        0,
+    );
+    send_touch(&mut runtime, PointerEventKind::Move, 140.0, None, 40);
+    send_touch(&mut runtime, PointerEventKind::Up, 140.0, None, 80);
+
+    // 2. 键盘方向键：StepKey + Keyboard。
+    runtime.focus_node(thumb).expect("focus thumb");
+    runtime
+        .keydown_node(thumb, Key::ArrowRight)
+        .expect("step right");
+
+    // 3. UIA input：AccessibilityAdjust + Virtual。
+    runtime.input(LABEL, "80").expect("uia adjust");
+
+    // 4. 非受控 cancel() 保留值并且不触发 on_change_end。
+    cancel_next.set(true);
+    runtime
+        .keydown_node(thumb, Key::ArrowRight)
+        .expect("canceled step");
+    assert_eq!(value_of(&runtime, LABEL), "80");
+
+    assert_eq!(
+        *changes.borrow(),
+        vec![
+            (60.0, ChangeReason::TrackPress, ChangeSource::Touch),
+            (70.0, ChangeReason::Drag, ChangeSource::Touch),
+            (75.0, ChangeReason::StepKey, ChangeSource::Keyboard),
+            (
+                80.0,
+                ChangeReason::AccessibilityAdjust,
+                ChangeSource::Virtual
+            ),
+            (85.0, ChangeReason::StepKey, ChangeSource::Keyboard),
+        ]
+    );
+    assert_eq!(
+        *commits.borrow(),
+        vec![
+            (70.0, ChangeReason::Drag, ChangeSource::Touch),
+            (75.0, ChangeReason::StepKey, ChangeSource::Keyboard),
+            (
+                80.0,
+                ChangeReason::AccessibilityAdjust,
+                ChangeSource::Virtual
+            ),
+        ]
+    );
 }

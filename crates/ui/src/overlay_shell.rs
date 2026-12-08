@@ -9,6 +9,10 @@
 //! 的组件继续绑定同一身份。箭头是面板内容的第一个子节点，组件仍负责选择
 //! 带箭头的面板样式。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use zenui_behavior::popup::PopupEvent;
 use zenui_runtime::{ElementRef, Read};
 use zenui_style::StyleDeclaration;
 use zenui_style::vocabulary::{AttrKey, CollisionPolicy, PlacementAlign, PlacementSide};
@@ -20,6 +24,95 @@ use zenui_view::{
 };
 
 use crate::overlay_arrow::arrow_node;
+
+/// 弹层 `on_open_change` 回调的防重入与后发取代门。
+///
+/// 对齐 UI SDK `foundation/kernel/change.ts` 的 `askedInside` 与同值去重语义：
+/// - 回调内以相同目标开关值再次发起请求时直接去重，不递归调用回调；
+/// - 回调内发起相反目标开关值（例如 `open()` 回调里调用 `close()`）时推进
+///   `ask` 代际，外层回调返回后检测到 [`OpenChangeScope::is_superseded`] 即放弃
+///   过期提交，确保内层请求优胜。
+#[derive(Clone, Default)]
+pub(crate) struct OpenChangeGate {
+    ask: Rc<Cell<u64>>,
+    changing: Rc<Cell<Option<bool>>>,
+}
+
+pub(crate) struct OpenChangeScope {
+    ask: Rc<Cell<u64>>,
+    changing: Rc<Cell<Option<bool>>>,
+    my_ask: u64,
+    prev_changing: Option<bool>,
+}
+
+impl OpenChangeScope {
+    /// 回调执行期间是否出现了更新的内层请求（含与外层目标相反的无变化早退请求）。
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.ask.get() != self.my_ask
+    }
+}
+
+impl Drop for OpenChangeScope {
+    fn drop(&mut self) {
+        self.changing.set(self.prev_changing);
+    }
+}
+
+impl OpenChangeGate {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回当前请求代际；用于跨同步订阅者通知校验是否已有更新的显式开合请求抢占。
+    pub(crate) fn generation(&self) -> u64 {
+        self.ask.get()
+    }
+
+    /// 当一条请求因当前状态已是目标值而提前返回时，若此时正处于相反目标的外层回调内，
+    /// 推进 `ask` 使外层过期而不覆盖内层意图。
+    pub(crate) fn note_noop_target(&self, target_open: bool) {
+        if self.changing.get() == Some(!target_open) {
+            self.ask.set(self.ask.get().wrapping_add(1));
+        }
+    }
+
+    /// 供 `preview_change` 返回 `None` 的路径调用：识别事件的开关目标并在处于
+    /// 相反目标的外层回调内时推进 `ask`。
+    pub(crate) fn note_noop_event(&self, event: PopupEvent) {
+        let target = match event {
+            PopupEvent::RequestOpen { .. } => Some(true),
+            PopupEvent::RequestClose { .. }
+            | PopupEvent::RequestDismiss { .. }
+            | PopupEvent::Escape
+            | PopupEvent::OutsidePress { .. }
+            | PopupEvent::FocusChanged { to: None }
+            | PopupEvent::Back
+            | PopupEvent::Swipe { .. }
+            | PopupEvent::WindowBlur => Some(false),
+            PopupEvent::SetOpen { open, .. } | PopupEvent::SyncOpen { open, .. } => Some(open),
+            _ => None,
+        };
+        if let Some(target) = target {
+            self.note_noop_target(target);
+        }
+    }
+
+    /// 进入 `on_open_change(target_open, ...)` 回调；若已在同值回调内则返回 `None`（去重）。
+    pub(crate) fn enter(&self, target_open: bool) -> Option<OpenChangeScope> {
+        if self.changing.get() == Some(target_open) {
+            return None;
+        }
+        let my_ask = self.ask.get().wrapping_add(1);
+        self.ask.set(my_ask);
+        let prev_changing = self.changing.replace(Some(target_open));
+        Some(OpenChangeScope {
+            ask: Rc::clone(&self.ask),
+            changing: Rc::clone(&self.changing),
+            my_ask,
+            prev_changing,
+        })
+    }
+}
 
 /// 锚定浮层需要的控制器能力。
 ///

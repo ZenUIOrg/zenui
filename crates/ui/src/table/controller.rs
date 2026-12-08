@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
@@ -446,32 +449,62 @@ impl TableInner {
         }
     }
 
-    fn emit_change(&self, proposal: Vec<TableRowKey>) {
-        if self.selected_source.controlled().is_some() {
-            self.on_select.call(proposal);
-            self.sync_controlled();
-        } else {
-            let keys = self.model.borrow().selected().to_vec();
-            self.on_select.call(keys);
+    fn commit_or_cancel(
+        &self,
+        next_model: SelectionModel<TableRowKey>,
+        selection_changed: bool,
+        proposal: Vec<TableRowKey>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if selection_changed {
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            let value = if self.selected_source.controlled().is_some() {
+                proposal
+            } else {
+                next_model.selected().to_vec()
+            };
+            self.on_select.call(value, details.clone());
+            if details.is_canceled() {
+                if self.selected_source.controlled().is_some() {
+                    self.sync_controlled();
+                }
+                return false;
+            }
         }
+        *self.model.borrow_mut() = next_model;
+        if selection_changed && self.selected_source.controlled().is_some() {
+            self.sync_controlled();
+        }
+        true
     }
 
     fn settle(
         &self,
+        next_model: SelectionModel<TableRowKey>,
         update: SelectionUpdate<TableRowKey>,
         before_active: Option<TableRowKey>,
         force_focus: Option<TableRowKey>,
-    ) {
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if !self.commit_or_cancel(
+            next_model,
+            update.selection_changed(),
+            update.selection().to_vec(),
+            reason,
+            source,
+        ) {
+            return false;
+        }
         self.remember_active();
         self.refresh();
-        if update.selection_changed() {
-            self.emit_change(update.selection().to_vec());
-        }
         let after = self.active_key();
         let focus = force_focus.or_else(|| (after != before_active).then_some(after).flatten());
         if let Some(key) = focus {
             self.focus_key(key);
         }
+        true
     }
 
     /// 聚焦当前已挂载的行元素并请求显露；窗口外的行没有元素，不伪造焦点。
@@ -527,6 +560,7 @@ impl TableInner {
         motion: SelectionMove,
         modifiers: Modifiers,
         steps: usize,
+        source: Option<ChangeSource>,
     ) -> Option<TableRowKey> {
         if self.is_disabled() {
             return self.active_key();
@@ -544,21 +578,25 @@ impl TableInner {
         let before = self.active_key();
         let mut selection_changed = false;
         let mut proposal = Vec::new();
-        {
-            let mut model = self.model.borrow_mut();
-            for _ in 0..steps.max(1) {
-                let update = model.apply(SelectionEvent::MoveActive { motion, modifiers });
-                if update.selection_changed() {
-                    selection_changed = true;
-                    proposal = update.selection().to_vec();
-                }
+        let mut next_model = self.model.borrow().clone();
+        for _ in 0..steps.max(1) {
+            let update = next_model.apply(SelectionEvent::MoveActive { motion, modifiers });
+            if update.selection_changed() {
+                selection_changed = true;
+                proposal = update.selection().to_vec();
             }
+        }
+        if !self.commit_or_cancel(
+            next_model,
+            selection_changed,
+            proposal,
+            ChangeReason::ListNavigation,
+            source,
+        ) {
+            return self.active_key();
         }
         self.remember_active();
         self.refresh();
-        if selection_changed {
-            self.emit_change(proposal);
-        }
         let after = self.active_key();
         if after != before
             && let Some(key) = after
@@ -608,7 +646,7 @@ impl TableInner {
         }
     }
 
-    fn activate_keyboard(&self, modifiers: Modifiers, enter: bool) {
+    fn activate_keyboard(&self, modifiers: Modifiers, enter: bool, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
@@ -618,28 +656,43 @@ impl TableInner {
             return;
         };
         let before = Some(key);
-        let update = self
-            .model
-            .borrow_mut()
-            .apply(SelectionEvent::Keyboard { key, modifiers });
-        self.settle(update, before, Some(key));
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(SelectionEvent::Keyboard { key, modifiers });
+        if !self.settle(
+            next_model,
+            update,
+            before,
+            Some(key),
+            ChangeReason::ItemPress,
+            source,
+        ) {
+            return;
+        }
         if enter {
             self.on_activate.call(key);
         }
     }
 
-    fn select_all(&self) {
+    fn select_all(&self, source: Option<ChangeSource>) {
         if !self.multiple || self.is_disabled() || self.is_read_only() {
             return;
         }
         self.sync_membership();
         self.sync_controlled();
         let before = self.active_key();
-        let update = self.model.borrow_mut().select_all();
-        self.settle(update, before, None);
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.select_all();
+        self.settle(
+            next_model,
+            update,
+            before,
+            None,
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
-    fn typeahead(&self, text: String) {
+    fn typeahead(&self, text: String, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
@@ -662,11 +715,21 @@ impl TableInner {
         if self.multiple || self.is_read_only() {
             self.model.borrow_mut().set_active(key);
             self.refresh();
+            self.focus_key(key);
         } else {
-            let update = self.model.borrow_mut().replace(key);
-            self.settle(update, before, None);
+            let mut next_model = self.model.borrow().clone();
+            let update = next_model.replace(key);
+            if self.settle(
+                next_model,
+                update,
+                before,
+                None,
+                ChangeReason::ListNavigation,
+                source,
+            ) {
+                self.focus_key(key);
+            }
         }
-        self.focus_key(key);
     }
 
     fn handle_key(&self, event: &mut KeyEvent) {
@@ -674,26 +737,27 @@ impl TableInner {
         if modifiers.alt() || self.loading.current() {
             return;
         }
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::ArrowUp => {
                 event.consume();
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                self.navigate(SelectionMove::Previous, modifiers, 1);
+                self.navigate(SelectionMove::Previous, modifiers, 1, source);
             }
             Key::ArrowDown => {
                 event.consume();
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                self.navigate(SelectionMove::Next, modifiers, 1);
+                self.navigate(SelectionMove::Next, modifiers, 1, source);
             }
             Key::PageUp => {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate(SelectionMove::Previous, modifiers, self.page_size);
+                let key = self.navigate(SelectionMove::Previous, modifiers, self.page_size, source);
                 if key.is_none_or(|key| self.is_mounted(key)) {
                     event.consume();
                 }
@@ -702,7 +766,7 @@ impl TableInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate(SelectionMove::Next, modifiers, self.page_size);
+                let key = self.navigate(SelectionMove::Next, modifiers, self.page_size, source);
                 if key.is_none_or(|key| self.is_mounted(key)) {
                     event.consume();
                 }
@@ -711,7 +775,7 @@ impl TableInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate(SelectionMove::First, modifiers, 1);
+                let key = self.navigate(SelectionMove::First, modifiers, 1, source);
                 if key.is_none_or(|key| self.is_mounted(key)) {
                     event.consume();
                 }
@@ -720,7 +784,7 @@ impl TableInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate(SelectionMove::Last, modifiers, 1);
+                let key = self.navigate(SelectionMove::Last, modifiers, 1, source);
                 if key.is_none_or(|key| self.is_mounted(key)) {
                     event.consume();
                 }
@@ -728,25 +792,25 @@ impl TableInner {
             Key::Space => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate_keyboard(modifiers, false);
+                    self.activate_keyboard(modifiers, false, source);
                 }
             }
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate_keyboard(modifiers, true);
+                    self.activate_keyboard(modifiers, true, source);
                 }
             }
             Key::Character(character) => {
                 if modifiers.control() || modifiers.meta() {
                     if character.eq_ignore_ascii_case(&'a') {
                         event.consume();
-                        self.select_all();
+                        self.select_all(source);
                     }
                     return;
                 }
                 event.consume();
-                self.typeahead(character.to_string());
+                self.typeahead(character.to_string(), source);
             }
             _ => {}
         }
@@ -782,11 +846,20 @@ impl TableInner {
             return;
         }
         let before = self.active_key();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Pointer {
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(SelectionEvent::Pointer {
             key,
             modifiers: event.modifiers(),
         });
-        self.settle(update, before, Some(key));
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(key),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
     pub(crate) fn on_row_change(&self, event: &mut ChangeEvent, key: TableRowKey) {
@@ -805,8 +878,17 @@ impl TableInner {
             return;
         }
         let before = self.active_key();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Toggle(key));
-        self.settle(update, before, Some(key));
+        let source = Some(ChangeSource::of_input(event.source(), None));
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(SelectionEvent::Toggle(key));
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(key),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 }
 

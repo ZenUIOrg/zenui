@@ -1,19 +1,23 @@
 //! `Toolbar` 的 roving 适配器与挂载装配。
 //!
 //! 工具栏自己只拥有导航状态：成员顺序、组内唯一 tab stop、方向/Home/End、
-//! 循环、禁用跳过与 typeahead 都来自 C03 的
-//! [`RovingBehavior`](zenui_behavior::roving::RovingBehavior)。每个成员的
-//! 按下瞬态与激活属于动作组件的 [`Pressable`](zenui_behavior::pressable)；
-//! 适配器只把方向/字符键接到 roving，并把焦点命令落到成员引用。
+//! 循环、禁用跳过由跨原语 [`RovingScope`](zenui_behavior::roving::RovingScope) 协调，
+//! 每个成员只订阅与自身键相关的 tab stop 变更通知（`follow`），配合注入时钟的
+//! [`Typeahead`] 完成字符查找。每个成员的按下瞬态与激活属于动作组件的
+//! [`Pressable`](zenui_behavior::pressable)；适配器只把方向/字符键接到
+//! `RovingScope`，并把焦点落到成员引用。
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
-use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
+use zenui_behavior::roving::{
+    RovingAxis, RovingDirection, RovingMember, RovingMemberGuard, RovingScope,
+    RovingScopeSubscription,
+};
 use zenui_runtime::{
-    ElementRef, Key, KeyEvent, MountError, MountPlan, MountResult, Read, RovingMemory, Signal,
-    element_ref, mount_cx, signal,
+    ElementRef, Key, KeyEvent, MountError, MountPlan, MountResult, Read, RuntimeClock, Signal,
+    Typeahead, TypeaheadItem, element_ref, mount_cx, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
@@ -33,75 +37,94 @@ use crate::action::{
 
 /// 工具栏 roving 组的共享适配槽。
 pub(crate) struct ToolbarAdapter {
-    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
-    key: BehaviorKey<RovingBehavior<ElementRef>>,
-    tab_stops: Vec<Signal<bool>>,
+    scope: RovingScope,
+    keys: Vec<String>,
+    labels: Vec<String>,
+    disabled: Vec<bool>,
+    refs: Vec<ElementRef>,
+    clock: RuntimeClock,
+    typeahead: Typeahead,
+    subscriptions: Vec<RovingScopeSubscription>,
+    guards: Vec<RovingMemberGuard>,
 }
 
 impl ToolbarAdapter {
-    /// 创建行为宿主与 tab stop 镜像；成员目标就是成员元素引用。
+    /// 创建跨原语 [`RovingScope`]、成员注册守卫与选择性 `follow` 订阅。
     fn mount(
-        config: RovingConfig,
-        items: Vec<RovingItem<ElementRef>>,
+        direction: RovingDirection,
+        wrap: bool,
+        typeahead_timeout: Duration,
+        items: &[(ElementRef, String, bool)],
     ) -> Result<MountedAdapter, MountError> {
         let mut cx = mount_cx()?;
         let clock = cx.clock()?;
-        let mut host = BehaviorHost::mount(&mut cx, clock)?;
-        let key = host
-            .start(RovingBehavior::new(config, items))
-            .map_err(|_| MountError::Setup("toolbar behavior host is stopped or exhausted"))?;
-        let (len, tab_stop) = match host.state(&key) {
-            Some(state) => (state.len(), state.tab_stop()),
-            None => (0, None),
-        };
-        let tab_stops: Vec<Signal<bool>> = (0..len)
-            .map(|index| signal(tab_stop == Some(index)))
-            .collect();
+        let scope = RovingScope::new(RovingAxis::Horizontal, direction, wrap);
+        let mut keys = Vec::with_capacity(items.len());
+        let mut labels = Vec::with_capacity(items.len());
+        let mut disabled = Vec::with_capacity(items.len());
+        let mut refs = Vec::with_capacity(items.len());
+        let mut guards = Vec::with_capacity(items.len());
+        for (index, (target, label, is_disabled)) in items.iter().enumerate() {
+            let key = index.to_string();
+            let member = RovingMember::new(key.clone())
+                .disabled(*is_disabled)
+                .focusable(!*is_disabled);
+            guards.push(scope.register(member));
+            keys.push(key);
+            labels.push(label.clone());
+            disabled.push(*is_disabled);
+            refs.push(*target);
+        }
+        let initial_stop = scope.stop();
+        let mut tab_stops = Vec::with_capacity(items.len());
+        let mut subscriptions = Vec::with_capacity(items.len());
+        for key in &keys {
+            let stop_signal = signal(initial_stop.as_deref() == Some(key.as_str()));
+            let follow_scope = scope.clone();
+            let follow_key = key.clone();
+            let follow_signal = stop_signal;
+            subscriptions.push(scope.follow(key.clone(), move || {
+                let is_stop = follow_scope.stop().as_deref() == Some(follow_key.as_str());
+                if follow_signal.get() != is_stop {
+                    follow_signal.set(is_stop);
+                }
+            }));
+            tab_stops.push(stop_signal);
+        }
         let adapter = Rc::new(RefCell::new(Self {
-            host,
-            key,
-            tab_stops: tab_stops.clone(),
+            scope,
+            keys,
+            labels,
+            disabled,
+            refs,
+            clock,
+            typeahead: Typeahead::new(typeahead_timeout),
+            subscriptions,
+            guards,
         }));
+        let cleanup_adapter = Rc::downgrade(&adapter);
+        cx.on_cleanup(move || {
+            if let Some(adapter) = cleanup_adapter.upgrade()
+                && let Ok(mut adapter) = adapter.try_borrow_mut()
+            {
+                // 先撤销订阅再释放成员守卫，避免卸载期间触发信号写入。
+                adapter.subscriptions.clear();
+                adapter.guards.clear();
+            }
+        })?;
         Ok((adapter, tab_stops))
     }
 
-    fn dispatch(
-        &mut self,
-        event: zenui_behavior::roving::RovingEvent<ElementRef>,
-    ) -> Vec<Command<ElementRef>> {
-        self.host.dispatch(&self.key, event).into_commands()
+    fn current_index(&self) -> Option<usize> {
+        let stop = self.scope.stop()?;
+        self.keys.iter().position(|key| key == &stop)
     }
 
-    fn apply(&mut self, commands: Vec<Command<ElementRef>>) {
-        for command in commands {
-            match command {
-                Command::Focus(target) => {
-                    let _ = target.focus();
-                }
-                other => {
-                    let _ = other.apply();
-                }
-            }
-        }
-    }
-
-    fn project(&mut self) {
-        let Some(state) = self.host.state(&self.key) else {
-            return;
-        };
-        let tab_stop = state.tab_stop();
-        for (index, signal) in self.tab_stops.iter().enumerate() {
-            let value = tab_stop == Some(index);
-            if signal.get() != value {
-                signal.set(value);
-            }
-        }
-    }
-
-    /// 焦点落到成员：记住位置并重算 tab stop。
+    /// 焦点落到成员：记住位置并经 `RovingScope` 仅通知旧/新 tab stop 成员。
     fn focus(&mut self, index: usize) {
-        self.dispatch(zenui_behavior::roving::RovingEvent::Focus(index));
-        self.project();
+        if let Some(key) = self.keys.get(index) {
+            self.scope.focus(key);
+        }
     }
 
     /// 导航键与 typeahead；返回是否消费该键。
@@ -117,25 +140,37 @@ impl ToolbarAdapter {
             return false;
         }
         match event.key() {
-            Key::ArrowLeft
-            | Key::ArrowRight
-            | Key::ArrowUp
-            | Key::ArrowDown
-            | Key::Home
-            | Key::End => {
-                let commands = self.dispatch(zenui_behavior::roving::RovingEvent::Key(event.key()));
-                self.apply(commands);
-                self.project();
+            Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => {
+                self.typeahead.reset();
+                let from = self.scope.stop().unwrap_or_default();
+                if let Some(next_key) = self.scope.handle_key(event.key(), &from)
+                    && let Some(index) = self.keys.iter().position(|key| key == &next_key)
+                {
+                    let _ = self.refs[index].focus();
+                }
+                true
+            }
+            Key::ArrowUp | Key::ArrowDown => {
+                self.typeahead.reset();
                 true
             }
             Key::Character(character) if !character.is_control() => {
-                let now = self.host.now();
-                let commands = self.dispatch(zenui_behavior::roving::RovingEvent::Text {
-                    text: character.to_string(),
-                    now,
-                });
-                self.apply(commands);
-                self.project();
+                let now = self.clock.now();
+                let candidates: Vec<TypeaheadItem<'_>> = self
+                    .labels
+                    .iter()
+                    .zip(self.disabled.iter())
+                    .map(|(label, is_disabled)| TypeaheadItem::new(label, !*is_disabled))
+                    .collect();
+                let current = self.current_index();
+                if let Some(index) =
+                    self.typeahead
+                        .select(&character.to_string(), now, &candidates, current)
+                {
+                    let key = self.keys[index].clone();
+                    self.scope.focus(&key);
+                    let _ = self.refs[index].focus();
+                }
                 true
             }
             _ => false,
@@ -143,7 +178,7 @@ impl ToolbarAdapter {
     }
 }
 
-/// 挂载一个工具栏：校验成员、建立 roving 宿主并装配分组结构。
+/// 挂载一个工具栏：校验成员、建立 roving 作用域并装配分组结构。
 pub(crate) fn mount_toolbar(
     groups: Vec<ToolbarGroup>,
     label: Read<String>,
@@ -181,22 +216,17 @@ pub(crate) fn mount_toolbar(
     let mut tab_stops: Vec<Signal<bool>> = Vec::new();
     let mut slot = None;
     if options.focus == ToolbarFocus::Roving {
-        let items: Vec<RovingItem<ElementRef>> = prepared
+        let items: Vec<(ElementRef, String, bool)> = prepared
             .iter()
             .enumerate()
-            .map(|(index, item)| {
-                RovingItem::with_disabled(refs[index], item.label.clone(), item.disabled)
-            })
+            .map(|(index, item)| (refs[index], item.label.clone(), item.disabled))
             .collect();
-        let config = RovingConfig {
-            axis: RovingAxis::Horizontal,
-            direction: options.direction,
-            wrap: options.wrap,
-            memory: RovingMemory::Remembered,
-            preferred: None,
-            typeahead_timeout: options.typeahead_timeout,
-        };
-        let (adapter, stops) = ToolbarAdapter::mount(config, items)?;
+        let (adapter, stops) = ToolbarAdapter::mount(
+            options.direction,
+            options.wrap,
+            options.typeahead_timeout,
+            &items,
+        )?;
         slot = Some(adapter);
         tab_stops = stops;
     }

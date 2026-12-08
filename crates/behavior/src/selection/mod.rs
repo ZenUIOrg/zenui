@@ -16,7 +16,9 @@
 //! 与 anchor。项禁用、范围跳过、空列表与 stale 键都在模型内闭合。
 
 mod event;
+pub mod list_engine;
 mod model;
 
 pub use event::{SelectionEvent, SelectionMove, SelectionOutcome, SelectionUpdate};
+pub use list_engine::{ListEngine, ListEngineConfig, ListEngineItem, ListFilterMode};
 pub use model::{SelectionItem, SelectionMode, SelectionModel, SelectionOwnership};

@@ -21,7 +21,7 @@
 //!             ListEntry::option(ListOption::new("ruby", "Ruby")),
 //!         ]}
 //!         on_input={move |next: String| query.set(next)}
-//!         on_select={|key: String| { let _ = key; }}
+//!         on_select={|key: String, _details: ChangeDetails| { let _ = key; }}
 //!         options={AutocompleteOptions::new().placeholder("Search languages")}
 //!         handle={AutocompleteHandle::new()}
 //!     />
@@ -81,11 +81,13 @@ pub fn Autocomplete(
     mount_field(spec, move |context| {
         let select = {
             let handler = on_select.clone();
-            ComboboxSelectHandler::new(move |key: Option<String>| {
-                if let Some(key) = key {
-                    handler.call(key);
-                }
-            })
+            ComboboxSelectHandler::new(
+                move |key: Option<String>, details: zenui_behavior::kernel::ChangeDetails| {
+                    if let Some(key) = key {
+                        handler.call(key, details);
+                    }
+                },
+            )
         };
         let inner = mount(
             items,

@@ -303,8 +303,8 @@ fn TreeBench(nodes: Vec<TreeNode>) -> MountResult<MountPlan> {
                 options={TreeOptions::new()
                     .row_height(px(TREE_ROW_HEIGHT_PX))
                     .max_height(px(TREE_VIEWPORT_PX))}
-                on_expand={|_: &[String]| {}}
-                on_select={|_: Vec<String>| {}}
+                on_expand={|_: &[String], _| {}}
+                on_select={|_: Vec<String>, _| {}}
             />
         </view>
     }
@@ -323,7 +323,7 @@ fn DataGridBench(
             selected={TableSelection::none()}
             label="Large grid"
             options={options}
-            on_select={|_: Vec<TableRowKey>| {}}
+            on_select={|_: Vec<TableRowKey>, _| {}}
             on_row_activate={|_: TableRowKey| {}}
         />
     }

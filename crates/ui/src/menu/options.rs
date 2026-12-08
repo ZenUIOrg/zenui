@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{Read, Signal, Typeahead};
 
@@ -57,26 +58,29 @@ impl std::fmt::Debug for MenuActivate {
     }
 }
 
-/// 勾选变化回调：接收这次变化之后的完整勾选键集合。
+type MenuCheckedCallback = dyn FnMut(Vec<String>, ChangeDetails);
+
+/// 勾选变化回调：接收这次变化之后的完整勾选键集合与变更细节。
 ///
-/// 非受控模式在组件提交后调用；受控模式在用户请求变化时调用，组件不写入
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。受控模式下组件不写入
 /// 父级 signal，由父级决定是否同步。同组多个单选项同时为真时按声明顺序
 /// 收敛，后声明的项胜出。
 #[derive(Clone)]
-pub struct MenuCheckedChange(Rc<RefCell<dyn FnMut(Vec<String>)>>);
+pub struct MenuCheckedChange(Rc<RefCell<MenuCheckedCallback>>);
 
 impl MenuCheckedChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, keys: Vec<String>) {
-        (self.0.borrow_mut())(keys);
+    pub(crate) fn call(&self, keys: Vec<String>, details: ChangeDetails) {
+        (self.0.borrow_mut())(keys, details);
     }
 }
 
-impl<F: FnMut(Vec<String>) + 'static> From<F> for MenuCheckedChange {
+impl<F: FnMut(Vec<String>, ChangeDetails) + 'static> From<F> for MenuCheckedChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -88,22 +92,29 @@ impl std::fmt::Debug for MenuCheckedChange {
     }
 }
 
-/// 打开值变化回调：接收这次请求或提交之后的打开值。
+type MenuOpenCallback = dyn Fn(bool, ChangeDetails);
+
+/// 打开值变化回调：先于提交或记录提案调用，接收 `(open, details)`。
+///
+/// 回调调用 [`ChangeDetails::cancel`] 在非受控模式下阻止本次提交，在受控模式下
+/// 撤回本次提案（不影响父级直接写入外部 signal）；生命周期强制关闭不可取消。
+/// 签名使用 `Fn` 以支持在受控回调内安全发起反向重入，需要可变状态时使用
+/// `Signal` / `Cell` / `RefCell`。
 #[derive(Clone)]
-pub struct MenuOpenChange(Rc<RefCell<dyn FnMut(bool)>>);
+pub struct MenuOpenChange(Rc<MenuOpenCallback>);
 
 impl MenuOpenChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(bool) + 'static) -> Self {
-        Self(Rc::new(RefCell::new(handler)))
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
+        Self(Rc::new(handler))
     }
 
-    pub(crate) fn call(&self, open: bool) {
-        (self.0.borrow_mut())(open);
+    pub(crate) fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
     }
 }
 
-impl<F: FnMut(bool) + 'static> From<F> for MenuOpenChange {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for MenuOpenChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

@@ -143,6 +143,57 @@ fn horizontal_arrows_attach_to_the_physical_anchor_side() {
             }),
             "the panel is the containing block for the physical arrow"
         );
+        assert!(
+            !arrow
+                .styles()
+                .iter()
+                .any(|declaration| declaration.property() == Property::MirrorInRtl),
+            "physical Left/Right arrows stay on their physical edge without RTL mirroring"
+        );
+    }
+}
+
+#[test]
+fn logical_inline_arrows_use_flow_alignment_and_mirror_in_rtl() {
+    use zenui_style::vocabulary::PlacementSide;
+    use zenui_style::{AlignSelf, StyleValue};
+
+    for (side, expected_align, expected_icon) in [
+        (PlacementSide::End, AlignSelf::Start, "chevron-left"),
+        (PlacementSide::InlineEnd, AlignSelf::Start, "chevron-left"),
+        (PlacementSide::Start, AlignSelf::End, "chevron-right"),
+        (PlacementSide::InlineStart, AlignSelf::End, "chevron-right"),
+    ] {
+        let (runtime, _) = mount_popover(PopoverOptions::default().side(side).arrow(true));
+        let presenting = runtime.presentation().expect("snapshot");
+        let arrow = presenting
+            .elements()
+            .find(|element| {
+                element.tag() == "icon"
+                    && element.attr("name").and_then(|a| a.as_text()) == Some(expected_icon)
+            })
+            .unwrap_or_else(|| panic!("the {side:?} arrow should render {expected_icon}"));
+        assert!(
+            arrow.styles().iter().any(|declaration| {
+                declaration.property() == Property::AlignSelf
+                    && matches!(declaration.value(), StyleValue::AlignSelf(a) if a == expected_align)
+            }),
+            "the {side:?} arrow uses logical self alignment"
+        );
+        assert!(
+            arrow
+                .styles()
+                .iter()
+                .any(|declaration| declaration.property() == Property::MirrorInRtl),
+            "the {side:?} arrow mirrors horizontally in RTL"
+        );
+        assert!(
+            !arrow
+                .styles()
+                .iter()
+                .any(|declaration| declaration.property() == Property::Position),
+            "logical inline arrows stay in normal column flow without physical absolute insets"
+        );
     }
 }
 
@@ -323,7 +374,7 @@ fn a_controlled_source_only_opens_after_the_parent_writes_the_signal() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             *capture.borrow_mut() = Some((controller.clone(), open));
             let toggle = controller.clone();
@@ -364,7 +415,7 @@ fn a_controlled_close_waits_for_the_parent_and_converges() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             *capture.borrow_mut() = Some((controller.clone(), open));
             let close = controller.clone();
@@ -418,7 +469,7 @@ fn a_controlled_lifecycle_close_notifies_the_parent() {
             let controller = PopoverController::new(
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open))
-                    .on_open_change(move |value| write.set(value)),
+                    .on_open_change(move |value, _| write.set(value)),
             )?;
             let anchor = controller.clone();
             view! {
@@ -543,7 +594,7 @@ fn a_controlled_child_is_notified_when_the_parent_closes() {
                 &parent,
                 PopoverOptions::default()
                     .open(PopoverOpen::Controlled(open_signal))
-                    .on_open_change(move |open: bool| record.borrow_mut().push(open)),
+                    .on_open_change(move |open: bool, _| record.borrow_mut().push(open)),
             )?;
             *capture.borrow_mut() = Some((parent.clone(), child.clone()));
             let open_parent = parent.clone();

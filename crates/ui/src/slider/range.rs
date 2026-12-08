@@ -11,9 +11,9 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult};
 
-use super::adapter::{Callbacks, ChangeCallback};
+use super::adapter::{Callbacks, ChangeCallback, CommitCallback};
 use super::mount::{SliderSpec, ValueProp, mount_slider};
-use super::props::{RangeSliderHandler, RangeSliderValue, SliderOptions};
+use super::props::{RangeSliderCommitHandler, RangeSliderHandler, RangeSliderValue, SliderOptions};
 use super::require_label;
 
 /// 双 thumb 范围滑块。
@@ -35,7 +35,7 @@ pub fn RangeSlider(
     max: f64,
     step: f64,
     on_change: RangeSliderHandler,
-    on_change_end: RangeSliderHandler,
+    on_change_end: RangeSliderCommitHandler,
     options: SliderOptions,
 ) -> MountResult<MountPlan> {
     let label = label.into();
@@ -55,7 +55,7 @@ pub fn RangeSlider(
         options,
         callbacks: Callbacks {
             on_change: ChangeCallback::Range(on_change),
-            on_change_end: ChangeCallback::Range(on_change_end),
+            on_change_end: CommitCallback::Range(on_change_end),
         },
         thumb_labels,
     })

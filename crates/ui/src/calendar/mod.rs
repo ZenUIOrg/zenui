@@ -57,7 +57,7 @@ use controller::{CalendarController, CalendarView};
 ///         selected={CalendarValue::Uncontrolled(Some(
 ///             CivilDate::from_ymd(2026, 3, 14).expect("date"),
 ///         ))}
-///         on_change={|date: Option<CivilDate>| println!("{date:?}")}
+///         on_change={|date: Option<CivilDate>, _details| println!("{date:?}")}
 ///         options={CalendarOptions::new()
 ///             .locale(LocaleProvider::for_tag("zh-CN")?)
 ///             .today(CivilDate::from_ymd(2026, 3, 14).expect("date"))}

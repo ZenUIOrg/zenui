@@ -6,13 +6,19 @@
 
 #![allow(unused_braces)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zenui::Modifiers;
 use zenui::prelude::*;
+use zenui::presentation::{SnapshotAttr, SnapshotState};
 use zenui::style::vocabulary::{DataKey, Role};
-use zenui::ui::behavior::kernel::ChangeDetails;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
     Checkbox, ListEntry, ListOption, ListSelection, Listbox, ListboxOptions, TabEntry, Tabs,
     TabsOptions, TabsSelection, ToggleControlConfig,
 };
+use zenui::view::Key;
 use zenui::view::{
     ClassList, PartContext, PartRenderer, data_attr, on_focus, on_keydown, semantic_role,
     styled_element,
@@ -204,7 +210,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                         selected={ListSelection::single("alpha")}
                         label="Items"
                         options={ListboxOptions::new()}
-                        on_change={|_: Vec<String>| {}}
+                        on_change={|_: Vec<String>, _: ChangeDetails| {}}
                     />
                     <Tabs
                         tabs={vec![
@@ -216,7 +222,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                             }),
                         ]}
                         selected={TabsSelection::from(0usize)}
-                        on_change={|_: usize| {}}
+                        on_change={|_: usize, _: ChangeDetails| {}}
                         options={TabsOptions::default()}
                     />
                 </view>
@@ -299,5 +305,173 @@ fn an_unknown_key_name_is_rejected_before_any_input() {
     assert_eq!(
         view.keys(&["Nope"]).expect_err("`Nope` is not a key"),
         TestError::UnknownKey("Nope".to_owned())
+    );
+}
+
+#[test]
+fn automatic_tabs_real_pointer_click_emits_once_when_canceled_or_controlled() {
+    let tab_center = |win: &mut zenui_test::TestWindow<'_>, label: &str| {
+        let snapshot = win.snapshot().expect("snapshot");
+        let id = snapshot.find_label(label).expect("tab node").id();
+        let rect = win.scene().expect("scene").node(id).expect("rect").rect();
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    };
+
+    // 1. 非受控自动激活 Tabs + `details.cancel()`：一次真实鼠标点击只发一次 `ItemPress`，
+    //    不得先发 `FocusIn` 再发 `ItemPress`；焦点与 roving tab stop 保持同步在被点击的 tab 上。
+    let canceled_events: Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut app = TestApp::new();
+    app.declare_windows({
+        let events = Rc::clone(&canceled_events);
+        move |catalog| {
+            let events = Rc::clone(&events);
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let recorded = Rc::clone(&events);
+                view! {
+                    <view class="w-full h-full">
+                        <Tabs
+                            tabs={vec![
+                                TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                    view! { <text>"alpha body"</text> }
+                                }),
+                                TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                    view! { <text>"beta body"</text> }
+                                }),
+                            ]}
+                            selected={TabsSelection::from(0usize)}
+                            on_change={move |index: usize, details: ChangeDetails| {
+                                recorded
+                                    .borrow_mut()
+                                    .push((index, details.reason(), details.source()));
+                                details.cancel();
+                            }}
+                            options={TabsOptions::default()}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    let (beta_x, beta_y) = tab_center(&mut win, "Beta");
+    win.click_at(beta_x, beta_y).expect("click beta tab");
+    assert_eq!(
+        *canceled_events.borrow(),
+        vec![(1, ChangeReason::ItemPress, ChangeSource::Mouse)],
+        "real pointer click on canceled automatic Tabs must emit ItemPress exactly once"
+    );
+    let snapshot = win.snapshot().expect("snapshot");
+    let alpha = snapshot.find_label("Alpha").expect("alpha tab");
+    let beta = snapshot.find_label("Beta").expect("beta tab");
+    assert_eq!(alpha.semantics().state(SnapshotState::Selected), Some(true));
+    assert_eq!(beta.semantics().state(SnapshotState::Selected), Some(false));
+    assert_eq!(snapshot.focus(), Some(beta.id()));
+    assert_eq!(
+        beta.attr("tab-index").and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "roving tab stop must stay aligned with actual focus on canceled pointer click"
+    );
+
+    // 2. 受控自动激活 Tabs（父级忽略提案）：一次真实鼠标点击同样只发一次 `ItemPress`。
+    let controlled_events: Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_app = TestApp::new();
+    controlled_app
+        .declare_windows({
+            let events = Rc::clone(&controlled_events);
+            move |catalog| {
+                let events = Rc::clone(&events);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let selected_sig = signal(Some(0usize));
+                    let recorded = Rc::clone(&events);
+                    view! {
+                        <view class="w-full h-full">
+                            <Tabs
+                                tabs={vec![
+                                    TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                        view! { <text>"alpha body"</text> }
+                                    }),
+                                    TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                        view! { <text>"beta body"</text> }
+                                    }),
+                                ]}
+                                selected={TabsSelection::Controlled(selected_sig)}
+                                on_change={move |index: usize, details: ChangeDetails| {
+                                    recorded
+                                        .borrow_mut()
+                                        .push((index, details.reason(), details.source()));
+                                }}
+                                options={TabsOptions::default()}
+                            />
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("controlled catalog");
+    let controlled_window = controlled_app.show("main").expect("controlled show");
+    let mut controlled_win = controlled_app.window(controlled_window).expect("view");
+    let (controlled_x, controlled_y) = tab_center(&mut controlled_win, "Beta");
+    controlled_win
+        .click_at(controlled_x, controlled_y)
+        .expect("click controlled beta tab");
+    assert_eq!(
+        *controlled_events.borrow(),
+        vec![(1, ChangeReason::ItemPress, ChangeSource::Mouse)],
+        "real pointer click on controlled automatic Tabs must emit ItemPress exactly once"
+    );
+
+    // 3. 键盘方向键导航在自动激活模式下仍正常通过 `ListNavigation + Keyboard` 切换选中项。
+    let keyboard_events: Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut keyboard_app = TestApp::new();
+    keyboard_app
+        .declare_windows({
+            let events = Rc::clone(&keyboard_events);
+            move |catalog| {
+                let events = Rc::clone(&events);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let recorded = Rc::clone(&events);
+                    view! {
+                        <view class="w-full h-full">
+                            <Tabs
+                                tabs={vec![
+                                    TabEntry::new("Alpha").content(|| -> MountResult<MountPlan> {
+                                        view! { <text>"alpha body"</text> }
+                                    }),
+                                    TabEntry::new("Beta").content(|| -> MountResult<MountPlan> {
+                                        view! { <text>"beta body"</text> }
+                                    }),
+                                ]}
+                                selected={TabsSelection::from(0usize)}
+                                on_change={move |index: usize, details: ChangeDetails| {
+                                    recorded
+                                        .borrow_mut()
+                                        .push((index, details.reason(), details.source()));
+                                }}
+                                options={TabsOptions::default()}
+                            />
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("keyboard catalog");
+    let keyboard_window = keyboard_app.show("main").expect("keyboard show");
+    let mut keyboard_win = keyboard_app.window(keyboard_window).expect("view");
+    keyboard_win.focus("Alpha").expect("focus alpha");
+    keyboard_win
+        .key(Key::ArrowRight, Modifiers::new(false, false, false, false))
+        .expect("arrow right");
+    assert_eq!(
+        *keyboard_events.borrow(),
+        vec![(1, ChangeReason::ListNavigation, ChangeSource::Keyboard)],
+        "keyboard arrow navigation on automatic Tabs must still activate with ListNavigation"
     );
 }

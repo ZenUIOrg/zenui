@@ -40,6 +40,7 @@ pub mod listbox;
 pub mod menu;
 mod number_input;
 mod overlay_arrow;
+mod overlay_host;
 mod overlay_shell;
 mod pagination;
 mod props;
@@ -152,6 +153,11 @@ pub use menu::{
     MenuOpenChange, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
+pub use overlay_host::{
+    ConfirmAnswer, ConfirmOutcome, ConfirmRequest, OverlayDiagnostic, OverlayDiagnosticKind,
+    OverlayEntry, OverlayEntryId, OverlayEntryKind, OverlayHost, OverlayHostGuard, OverlayRegistry,
+    OverlaySubscription,
+};
 pub use pagination::{Pagination, PaginationCurrent, PaginationHandler, PaginationOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
 pub use resizable_split::{
@@ -168,8 +174,8 @@ pub use sheet::{
     SheetOpen, SheetOptions, SheetSide,
 };
 pub use slider::{
-    RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
-    SliderOptions, SliderOrientation, SliderValue,
+    RangeSlider, RangeSliderCommitHandler, RangeSliderHandler, RangeSliderValue, Slider,
+    SliderCommitHandler, SliderFlag, SliderHandler, SliderOptions, SliderOrientation, SliderValue,
 };
 pub use switch::{Switch, SwitchValue};
 pub use table::{

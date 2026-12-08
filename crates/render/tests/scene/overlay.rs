@@ -1278,7 +1278,7 @@ fn the_arrow_center_is_clamped_inside_a_shifted_overlay() {
         "trigger",
         Vec::new(),
         vec![virtual_overlay(
-            "bottom", "start", 0.0, 2.0, 150.0, 60.0, 40.0,
+            "bottom", "center", 0.0, 10.0, 150.0, 60.0, 40.0,
         )],
     )]);
     let scene = build(&snapshot);
@@ -1483,4 +1483,241 @@ fn hit_transparent_requires_a_bool() {
         ),
         "unexpected error: {error:?}"
     );
+}
+
+#[test]
+fn logical_sides_and_vertical_alignment_follow_rtl_direction() {
+    use zenui::style::Direction;
+
+    // 对称左右留白让锚点在 LTR 与 RTL 下都位于水平中心 (150..250)，两侧都有充足空间。
+    let centered_symmetric = |ov: SnapshotNode| {
+        element(
+            1,
+            "view",
+            "wrapper",
+            "relative",
+            vec![
+                width(400.0),
+                height(300.0),
+                points(Property::PaddingLeft, 150.0),
+                points(Property::PaddingRight, 150.0),
+            ],
+            Vec::new(),
+            vec![
+                boxed(6, "spacer", "", 100.0, 100.0, Vec::new()),
+                boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+                ov,
+            ],
+        )
+    };
+
+    for (logical, ltr_side, rtl_side) in [
+        ("start", PlacementSide::Left, PlacementSide::Right),
+        ("inline-start", PlacementSide::Left, PlacementSide::Right),
+        ("end", PlacementSide::Right, PlacementSide::Left),
+        ("inline-end", PlacementSide::Right, PlacementSide::Left),
+    ] {
+        let snapshot = snapshot(vec![centered_symmetric(overlay(
+            3,
+            Some(2),
+            placement_attrs(logical, "start", 6.0),
+            vec![panel(4, 60.0, 40.0)],
+        ))]);
+        let ltr = build_env(
+            &snapshot,
+            SceneEnv::default().with_direction(Direction::Ltr),
+        );
+        let rtl = build_env(
+            &snapshot,
+            SceneEnv::default().with_direction(Direction::Rtl),
+        );
+
+        let anchor_ltr = rect_of(&ltr, 2);
+        let rect_ltr = rect_of(&ltr, 3);
+        assert_eq!(placement_of(&ltr, 3).side(), ltr_side, "{logical} LTR");
+        if ltr_side == PlacementSide::Left {
+            assert_eq!(rect_ltr.x, anchor_ltr.x - 6.0 - 60.0);
+        } else {
+            assert_eq!(rect_ltr.x, anchor_ltr.right() + 6.0);
+        }
+
+        let anchor_rtl = rect_of(&rtl, 2);
+        let rect_rtl = rect_of(&rtl, 3);
+        assert_eq!(placement_of(&rtl, 3).side(), rtl_side, "{logical} RTL");
+        if rtl_side == PlacementSide::Right {
+            assert_eq!(rect_rtl.x, anchor_rtl.right() + 6.0);
+        } else {
+            assert_eq!(rect_rtl.x, anchor_rtl.x - 6.0 - 60.0);
+        }
+    }
+
+    // 竖直边的 start/end 对齐在 RTL 下跟随书写方向。
+    let vertical = snapshot(vec![centered_symmetric(overlay(
+        3,
+        Some(2),
+        placement_attrs("bottom", "start", 4.0),
+        vec![panel(4, 60.0, 40.0)],
+    ))]);
+    let rtl_scene = build_env(
+        &vertical,
+        SceneEnv::default().with_direction(Direction::Rtl),
+    );
+    let anchor = rect_of(&rtl_scene, 2);
+    let rect = rect_of(&rtl_scene, 3);
+    assert_eq!(placement_of(&rtl_scene, 3).align(), PlacementAlign::Start);
+    assert_eq!(rect.x, anchor.right() - 60.0);
+}
+
+#[test]
+fn align_offset_collision_padding_and_arrow_padding_are_applied_and_validated() {
+    let mut attrs = placement_attrs("bottom", "start", 4.0);
+    attrs.push(text_attr("align-offset", "12"));
+    attrs.push(text_attr("collision-padding", "20"));
+    attrs.push(text_attr("arrow-padding", "14"));
+    let snap = snapshot(vec![centered_trigger(overlay(
+        3,
+        Some(2),
+        attrs,
+        vec![panel(4, 60.0, 40.0)],
+    ))]);
+    let scene = build(&snap);
+    let anchor = rect_of(&scene, 2);
+    let rect = rect_of(&scene, 3);
+    let placement = placement_of(&scene, 3);
+    assert_eq!(rect.x, anchor.x + 12.0);
+    assert_eq!(rect.y, anchor.bottom() + 4.0);
+    assert_eq!(placement.available_width(), 400.0 - 40.0);
+    assert_eq!(placement.arrow_padding(), 14.0);
+
+    // 锚点靠近左端且浮层偏右：arrow-padding 把箭头夹在 [rect.x + 14 + size/2, ...]。
+    let shifted_snap = snapshot(vec![virtual_overlay(
+        "bottom", "start", 4.0, 20.0, 60.0, 120.0, 40.0,
+    )]);
+    let mut padded_attrs = placement_attrs("bottom", "start", 4.0);
+    padded_attrs.push(text_attr("anchor-x", "20"));
+    padded_attrs.push(text_attr("anchor-y", "60"));
+    padded_attrs.push(text_attr("align-offset", "30"));
+    padded_attrs.push(text_attr("arrow-padding", "14"));
+    let padded_snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![overlay(3, None, padded_attrs, vec![panel(4, 120.0, 40.0)])],
+    )]);
+    let base_scene = build(&shifted_snap);
+    let padded_scene = build(&padded_snap);
+    let padded_rect = rect_of(&padded_scene, 3);
+    let arrow = padded_scene
+        .overlay_arrow(node(3), 10.0)
+        .expect("padded arrow");
+    assert_eq!(arrow.center().x, padded_rect.x + 14.0 + 5.0);
+    assert!(base_scene.overlay_arrow(node(3), 10.0).is_some());
+
+    // 负 collision-padding / arrow-padding 显式报错。
+    for bad_key in ["collision-padding", "arrow-padding"] {
+        let mut bad_attrs = placement_attrs("bottom", "start", 0.0);
+        bad_attrs.push(text_attr(bad_key, "-2"));
+        let bad = snapshot(vec![centered_trigger(overlay(
+            3,
+            Some(2),
+            bad_attrs,
+            vec![panel(4, 60.0, 40.0)],
+        ))]);
+        assert!(matches!(
+            Scene::build(&bad, viewport()),
+            Err(SceneError::InvalidPlacement { .. })
+        ));
+    }
+}
+
+#[test]
+fn flip_only_switches_when_opposite_overflow_is_strictly_smaller() {
+    // 视口高 300，安全边距 8：虚拟锚点在 y=150（上下可用空间均为 142），
+    // 浮层高 200（两边溢出均为 58）：不翻转，保留请求的 bottom。
+    let equal_overflow = snapshot(vec![virtual_overlay(
+        "bottom", "start", 0.0, 200.0, 150.0, 80.0, 200.0,
+    )]);
+    let scene = build(&equal_overflow);
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert!(!placement.flipped());
+}
+
+#[test]
+fn inside_anchor_fallback_places_overlay_inside_tall_anchor_when_neither_side_fits() {
+    // 锚点几乎填满视口（y=10..290，高 280），浮层高 80：上下两侧均放不下且锚点高度 >= 80，
+    // 回退到锚点内部且不把浮层压扁。
+    let snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-pad", "", 100.0, 10.0, Vec::new()),
+            boxed(2, "canvas", "", 200.0, 280.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 4.0),
+                vec![panel(4, 100.0, 80.0)],
+            ),
+        ],
+    )]);
+    let scene = build(&snap);
+    let anchor = rect_of(&scene, 2);
+    let rect = rect_of(&scene, 3);
+    let placement = placement_of(&scene, 3);
+    assert!(placement.inside());
+    assert!(placement.clamped());
+    assert_eq!(rect.height, 80.0);
+    assert!(rect.y >= anchor.y && rect.bottom() <= anchor.bottom());
+    assert!(rect.y >= 8.0 && rect.bottom() <= 300.0 - 8.0);
+
+    // `collision="clamp"` 不允许走 inside-anchor 回退，保持请求侧并仅在安全边距内夹紧。
+    let mut clamp_attrs = placement_attrs("bottom", "start", 4.0);
+    clamp_attrs.push(text_attr("collision", "clamp"));
+    let clamp_snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-pad", "", 100.0, 10.0, Vec::new()),
+            boxed(2, "canvas", "", 200.0, 280.0, Vec::new()),
+            overlay(3, Some(2), clamp_attrs, vec![panel(4, 100.0, 80.0)]),
+        ],
+    )]);
+    let clamp_scene = build(&clamp_snap);
+    let clamp_placement = placement_of(&clamp_scene, 3);
+    assert!(!clamp_placement.inside());
+    assert!(!clamp_placement.flipped());
+    assert_eq!(clamp_placement.side(), PlacementSide::Bottom);
+}
+
+#[test]
+fn cross_axis_shift_never_crosses_the_anchors_far_edge() {
+    // 虚拟锚点位于视口左侧之外（x = -60, y = 40）：浮层宽 50，向视口内 shift
+    // 时不能越过锚点右缘（x = -60），因此停在 -60 而不是跳进视口 x = 8。
+    let left_offscreen = snapshot(vec![virtual_overlay(
+        "bottom", "start", 4.0, -60.0, 40.0, 50.0, 30.0,
+    )]);
+    let scene_left = build(&left_offscreen);
+    let rect_left = rect_of(&scene_left, 3);
+    assert_eq!(rect_left.x, -60.0);
+
+    // 虚拟锚点位于视口右侧之外（x = 480, y = 40）：浮层宽 50，向视口内 shift
+    // 时不能越过锚点左缘减自身宽度（480 - 50 = 430）。
+    let right_offscreen = snapshot(vec![virtual_overlay(
+        "bottom", "start", 4.0, 480.0, 40.0, 50.0, 30.0,
+    )]);
+    let scene_right = build(&right_offscreen);
+    let rect_right = rect_of(&scene_right, 3);
+    assert_eq!(rect_right.x, 430.0);
 }

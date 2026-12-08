@@ -607,6 +607,7 @@ fn blur_panel() -> PopupConfig<&'static str> {
     panel("panel")
         .with_trigger("trigger")
         .with_focus_restore(FocusRestore::Trigger)
+        .with_window_blur_dismiss(true)
 }
 
 #[test]

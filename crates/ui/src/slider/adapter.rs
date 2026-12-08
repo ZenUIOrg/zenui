@@ -12,14 +12,19 @@ use zenui_behavior::drag::{
     DragAxis, DragEvent, SliderBehavior, SliderEvent, SliderMode, SliderThumb, SliderValues,
     TrackGeometry, ValueRange,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, CommitDetails,
+    RuntimeClock, resolve_source,
+};
 use zenui_runtime::{
-    BlurEvent, ElementRef, FocusEvent, InputEvent, Key, KeyEvent, Memo, MouseButton, PointerEvent,
-    PointerEventKind, PointerType, Signal,
+    BlurEvent, ElementRef, EventSource, FocusEvent, InputEvent, Key, KeyEvent, Memo, MouseButton,
+    PointerEvent, PointerEventKind, PointerType, Signal,
 };
 use zenui_style::Direction;
 
-use super::props::{RangeSliderHandler, SliderFlag, SliderHandler};
+use super::props::{
+    RangeSliderCommitHandler, RangeSliderHandler, SliderCommitHandler, SliderFlag, SliderHandler,
+};
 
 /// 值来源：本地 signal 或外部权威读源。
 #[derive(Clone)]
@@ -105,10 +110,28 @@ pub(super) enum ChangeCallback {
 }
 
 impl ChangeCallback {
-    fn call(&self, values: SliderValues) {
+    fn call(&self, values: SliderValues, details: ChangeDetails) {
         match self {
-            Self::Single(handler) => handler.call(values.lower()),
-            Self::Range(handler) => handler.call(values.lower(), values.upper()),
+            Self::Single(handler) => handler.call(values.lower(), details),
+            Self::Range(handler) => handler.call(values.lower(), values.upper(), details),
+        }
+    }
+}
+
+/// 手势结束回调的形状。
+#[derive(Clone)]
+pub(super) enum CommitCallback {
+    /// 单值滑块。
+    Single(SliderCommitHandler),
+    /// 范围滑块。
+    Range(RangeSliderCommitHandler),
+}
+
+impl CommitCallback {
+    fn call(&self, values: SliderValues, details: CommitDetails) {
+        match self {
+            Self::Single(handler) => handler.call(values.lower(), details),
+            Self::Range(handler) => handler.call(values.lower(), values.upper(), details),
         }
     }
 }
@@ -116,10 +139,10 @@ impl ChangeCallback {
 /// 变化与手势结束回调。
 #[derive(Clone)]
 pub(super) struct Callbacks {
-    /// 每次值改变后调用。
+    /// 每次值改变前调用（可取消）。
     pub on_change: ChangeCallback,
-    /// 每个手势结束时调用一次。
-    pub on_change_end: ChangeCallback,
+    /// 每个手势结束时调用一次（不可取消）。
+    pub on_change_end: CommitCallback,
 }
 
 /// 键盘与指针事件共同覆盖的焦点目标。
@@ -168,6 +191,7 @@ pub(super) struct SliderAdapter {
     /// 期间保持启用，避免运行时在适配器看到取消事件之前丢弃捕获。
     gesture_active: Signal<bool>,
     gesture_changed: bool,
+    gesture_commit: Option<(ChangeReason, ChangeSource)>,
     /// 按下与焦点代理引起的 blur 不是焦点离开滑块。
     ///
     /// 宿主在按下后把焦点放到轨道代理，代理再转给活动 thumb；范围滑块还
@@ -211,6 +235,7 @@ impl SliderAdapter {
             read_only,
             gesture_active,
             gesture_changed: false,
+            gesture_commit: None,
             suppress_blur: false,
         }
     }
@@ -218,6 +243,10 @@ impl SliderAdapter {
     /// 指针输入；位置映射使用宿主送入的已提交轨道矩形。
     pub(super) fn pointer(&mut self, event: &PointerEvent) {
         let pointer_id = event.pointer_id();
+        let source = Some(ChangeSource::of_input(
+            EventSource::Pointer,
+            Some(event.pointer_type()),
+        ));
         match event.kind() {
             PointerEventKind::Down => {
                 if let Some(geometry) = self.track_geometry(event) {
@@ -230,6 +259,8 @@ impl SliderAdapter {
                         position: event.position(),
                     }),
                     GestureKind::PointerDown,
+                    ChangeReason::TrackPress,
+                    source,
                 );
             }
             PointerEventKind::Move => {
@@ -242,15 +273,21 @@ impl SliderAdapter {
                         position: event.position(),
                     }),
                     GestureKind::PointerMove,
+                    ChangeReason::Drag,
+                    source,
                 );
             }
             PointerEventKind::Up => self.apply(
                 SliderEvent::Drag(DragEvent::PointerUp { pointer_id }),
                 GestureKind::PointerUp,
+                ChangeReason::Drag,
+                source,
             ),
             PointerEventKind::Cancel => self.apply(
                 SliderEvent::Drag(DragEvent::PointerCancel { pointer_id }),
                 GestureKind::PointerCancel,
+                ChangeReason::Imperative,
+                source,
             ),
             PointerEventKind::Enter | PointerEventKind::Leave => {}
         }
@@ -269,7 +306,12 @@ impl SliderAdapter {
                 .host
                 .dispatch(&self.key, SliderEvent::SetActiveThumb(thumb));
         }
-        self.apply(SliderEvent::Key(key), GestureKind::Key);
+        self.apply(
+            SliderEvent::Key(key),
+            GestureKind::Key,
+            ChangeReason::StepKey,
+            Some(ChangeSource::Keyboard),
+        );
         true
     }
 
@@ -309,14 +351,24 @@ impl SliderAdapter {
             self.suppress_blur = false;
             return;
         }
-        self.apply(SliderEvent::Drag(DragEvent::Blur), GestureKind::Other);
+        self.apply(
+            SliderEvent::Drag(DragEvent::Blur),
+            GestureKind::Other,
+            ChangeReason::Imperative,
+            None,
+        );
     }
 
     /// 辅助技术的范围写入；只读或不可解析的输入被忽略。
     ///
     /// 范围端点先夹到另一个端点，因此写入不会交换 thumb；量化与夹取仍由
     /// 行为完成。
-    pub(super) fn input(&mut self, value: f64, thumb: Option<SliderThumb>) -> bool {
+    pub(super) fn input(
+        &mut self,
+        value: f64,
+        thumb: Option<SliderThumb>,
+        source: Option<ChangeSource>,
+    ) -> bool {
         if self.read_only.value_or(true) || !value.is_finite() {
             return false;
         }
@@ -339,7 +391,12 @@ impl SliderAdapter {
                 upper: value,
             },
         };
-        self.apply(SliderEvent::SetValues(values), GestureKind::Input);
+        self.apply(
+            SliderEvent::SetValues(values),
+            GestureKind::Input,
+            ChangeReason::AccessibilityAdjust,
+            source,
+        );
         true
     }
 
@@ -404,8 +461,14 @@ impl SliderAdapter {
         }
     }
 
-    /// 一次完整派发：门控同步、外部值同步、状态过渡、回调与手势收尾。
-    fn apply(&mut self, event: SliderEvent, kind: GestureKind) {
+    /// 一次完整派发：门控同步、外部值同步、状态过渡、回调（可取消）与手势收尾。
+    fn apply(
+        &mut self,
+        event: SliderEvent,
+        kind: GestureKind,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         // 一次按下会启动指针会话，宿主随后派发 press intent；这次按下引起的
         // 焦点转移不是“焦点离开滑块”，在 thumb 收到焦点或下一次输入前忽略
         // 失焦。真实的焦点离开发生在后续 turn。
@@ -420,48 +483,83 @@ impl SliderAdapter {
         let (Some(before), Some(mut after)) = (before, self.host.state(&self.key).copied()) else {
             return;
         };
-        let changed = after.values() != before.values();
-        if changed {
-            self.model.publish_local(after.values());
-            self.callbacks.on_change.call(after.values());
-            if self.model.is_controlled() {
-                // 外部权威可能已在回调里同步写入；其余情况收敛回外部值，
-                // 避免应用忽略提案时本地状态漂移。
-                let external = self.model.normalized(self.range, self.mode);
-                if after.values() != external {
+        let raw_changed = after.values() != before.values();
+        let resolved_source = resolve_source(reason, source, None);
+        let mut committed = false;
+        if raw_changed {
+            let details = ChangeDetails::new(reason, resolved_source);
+            self.callbacks
+                .on_change
+                .call(after.values(), details.clone());
+            if details.is_canceled() {
+                let target = if self.model.is_controlled() {
+                    self.model.normalized(self.range, self.mode)
+                } else {
+                    before.values()
+                };
+                if after.values() != target {
                     let report = self
                         .host
-                        .dispatch(&self.key, SliderEvent::SetValues(external));
+                        .dispatch(&self.key, SliderEvent::SetValues(target));
                     for command in report.into_commands() {
                         let _ = command.apply();
                     }
-                    if let Some(converged) = self.host.state(&self.key).copied() {
-                        after = converged;
+                    if let Some(restored) = self.host.state(&self.key).copied() {
+                        after = restored;
+                    }
+                }
+            } else {
+                committed = true;
+                self.model.publish_local(after.values());
+                if self.model.is_controlled() {
+                    // 外部权威可能已在回调里同步写入；其余情况收敛回外部值，
+                    // 避免应用忽略提案时本地状态漂移。
+                    let external = self.model.normalized(self.range, self.mode);
+                    if after.values() != external {
+                        let report = self
+                            .host
+                            .dispatch(&self.key, SliderEvent::SetValues(external));
+                        for command in report.into_commands() {
+                            let _ = command.apply();
+                        }
+                        if let Some(converged) = self.host.state(&self.key).copied() {
+                            after = converged;
+                        }
                     }
                 }
             }
         }
         match kind {
             GestureKind::PointerDown | GestureKind::PointerMove => {
-                if changed {
+                if committed {
                     self.gesture_changed = true;
+                    self.gesture_commit = Some((reason, resolved_source));
                 }
             }
             GestureKind::PointerUp => {
                 if before.drag().is_active() && self.gesture_changed {
-                    self.callbacks.on_change_end.call(after.values());
+                    let (commit_reason, commit_source) =
+                        self.gesture_commit.unwrap_or((reason, resolved_source));
+                    self.callbacks.on_change_end.call(
+                        after.values(),
+                        CommitDetails::new(commit_reason, commit_source),
+                    );
                 }
                 self.gesture_changed = false;
+                self.gesture_commit = None;
             }
             GestureKind::Key | GestureKind::Input => {
-                if changed {
-                    self.callbacks.on_change_end.call(after.values());
+                if committed {
+                    self.callbacks
+                        .on_change_end
+                        .call(after.values(), CommitDetails::new(reason, resolved_source));
                 }
             }
             GestureKind::PointerCancel | GestureKind::Other => {}
         }
         if after.drag().is_cancelled() {
             self.gesture_changed = false;
+            self.gesture_commit = None;
         }
         // 拖拽期间轨道保持启用，运行时不会在适配器看到取消事件之前丢弃
         // 指针捕获；会话结束后禁用投影才落到轨道上。
@@ -597,8 +695,9 @@ pub(super) fn input_handler(
         let Ok(value) = event.value().trim().parse::<f64>() else {
             return;
         };
+        let source = Some(ChangeSource::of_input(event.source(), None));
         let handled = match slot.try_borrow_mut() {
-            Ok(mut adapter) => adapter.input(value, thumb),
+            Ok(mut adapter) => adapter.input(value, thumb, source),
             Err(_) => false,
         };
         if handled {

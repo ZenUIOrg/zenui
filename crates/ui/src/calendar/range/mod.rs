@@ -47,7 +47,7 @@ use controller::{RangeCalendarController, RangeCalendarView};
 /// view! {
 ///     <RangeCalendar
 ///         range={DateRange::new(start, end)}
-///         on_change={|range: Option<DateRange>| println!("{range:?}")}
+///         on_change={|range: Option<DateRange>, _details| println!("{range:?}")}
 ///         options={RangeCalendarOptions::new().today(start)}
 ///     />
 /// }

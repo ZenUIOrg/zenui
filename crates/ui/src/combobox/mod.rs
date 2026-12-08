@@ -24,7 +24,7 @@
 //!             ListEntry::option(ListOption::new("apricot", "Apricot")),
 //!         ]}
 //!         on_input={move |next: String| text.set(next)}
-//!         on_select={move |key: Option<String>| choice.set(key.into_iter().collect())}
+//!         on_select={move |key: Option<String>, _details| choice.set(key.into_iter().collect())}
 //!         options={ComboboxOptions::new().placeholder("Pick a fruit")}
 //!         handle={ComboboxHandle::new()}
 //!     />

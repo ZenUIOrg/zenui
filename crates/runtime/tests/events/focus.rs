@@ -2490,3 +2490,37 @@ fn a_by_value_blur_handler_executes_its_write_op() {
         "the committed blur is the reveal evidence; `changed` is focus move only"
     );
 }
+
+#[test]
+fn blur_in_with_origin_delivers_pointer_origin_on_blur_event() {
+    let seen_origin = Rc::new(Cell::new(None::<FocusOrigin>));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.declare_windows({
+        let seen_origin = Rc::clone(&seen_origin);
+        move |catalog| {
+            let seen_origin = Rc::clone(&seen_origin);
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let seen_origin = Rc::clone(&seen_origin);
+                view! {
+                    <button
+                        aria:label="target"
+                        on:blur={move |event: BlurEvent| seen_origin.set(Some(event.origin()))}
+                    >"Target"</button>
+                }
+            })
+        }
+    })
+    .expect("declare window");
+    let window = app.show("main").expect("show window");
+    app.focus("target").expect("focus target");
+
+    let report = app
+        .blur_in_with_origin(window, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("pointer blur");
+    assert!(report.changed());
+    assert_eq!(
+        seen_origin.get(),
+        Some(FocusOrigin::Pointer(Some(PointerType::Mouse))),
+        "blur_in_with_origin must preserve the pointer origin on BlurEvent"
+    );
+}

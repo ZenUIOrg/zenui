@@ -9,15 +9,16 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{ChildrenFactory, MountPlan, MountResult, Read, element_ref};
+use zenui_runtime::{ChildrenFactory, ClickEvent, MountPlan, MountResult, Read, element_ref};
 use zenui_style::vocabulary::Role;
 use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, on_click0, semantic_label, styled_element, styled_element_with_ref};
+use zenui_view::{PlanNode, on_click, semantic_label, styled_element, styled_element_with_ref};
 
 use super::PopoverController;
 use super::mount::{PopoverSpec, mount_popover};
@@ -178,21 +179,25 @@ pub fn Popconfirm(
             let confirm_click = {
                 let controller = controller.clone();
                 let on_confirm = on_confirm.clone();
-                move || {
+                move |event: &mut ClickEvent| {
+                    let source = ChangeSource::of_input(event.source(), event.pointer_type());
                     on_confirm.call();
-                    controller.close_pressed();
+                    controller.close_pressed_with_source(Some(source));
                 }
             };
             let cancel_click = {
                 let controller = close;
-                move || controller.close_pressed()
+                move |event: &mut ClickEvent| {
+                    let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                    controller.close_pressed_with_source(Some(source));
+                }
             };
             let confirm = styled_element_with_ref(
                 "button",
                 confirm_ref,
                 vec![
                     semantic_label(Read::Static(confirm_label.clone())),
-                    on_click0(confirm_click),
+                    on_click(confirm_click),
                 ],
                 confirm_styles,
                 Vec::new(),
@@ -203,7 +208,7 @@ pub fn Popconfirm(
                 cancel_ref,
                 vec![
                     semantic_label(Read::Static(cancel_label.clone())),
-                    on_click0(cancel_click),
+                    on_click(cancel_click),
                 ],
                 CANCEL_STYLES.as_slice(),
                 Vec::new(),

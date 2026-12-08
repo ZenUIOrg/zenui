@@ -422,8 +422,8 @@ fn slider() -> MountResult<MountPlan> {
             min={0.0}
             max={100.0}
             step={1.0}
-            on_change={|_: f64| {}}
-            on_change_end={|_: f64| {}}
+            on_change={|_: f64, _| {}}
+            on_change_end={|_: f64, _| {}}
             options={SliderOptions::default()}
         />
     }
@@ -437,8 +437,8 @@ fn range_slider() -> MountResult<MountPlan> {
             min={0.0}
             max={100.0}
             step={1.0}
-            on_change={|_: f64, _: f64| {}}
-            on_change_end={|_: f64, _: f64| {}}
+            on_change={|_: f64, _: f64, _| {}}
+            on_change_end={|_: f64, _: f64, _| {}}
             options={SliderOptions::default()}
         />
     }
@@ -456,7 +456,7 @@ fn tabs() -> MountResult<MountPlan> {
                 }),
             ]}
             selected={TabsSelection::from(0usize)}
-            on_change={|_: usize| {}}
+            on_change={|_: usize, _| {}}
             options={TabsOptions::default()}
         />
     }
@@ -521,7 +521,7 @@ fn listbox() -> MountResult<MountPlan> {
             selected={ListSelection::single("alpha")}
             label="Items"
             options={ListboxOptions::new()}
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
         />
     }
 }
@@ -533,7 +533,7 @@ fn listbox_multiple() -> MountResult<MountPlan> {
             selected={ListSelection::single("alpha")}
             label="Items"
             options={ListboxOptions::new().multiple(true)}
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
         />
     }
 }
@@ -549,8 +549,8 @@ fn drag_reorder() -> MountResult<MountPlan> {
             order={ReorderOrder::from(vec!["alpha", "bravo", "charlie"])}
             selected={ReorderSelection::from(Option::<String>::None)}
             label="Workflow steps"
-            on_reorder={|_: Vec<String>| {}}
-            on_select={|_: Option<String>| {}}
+            on_reorder={|_: Vec<String>, _| {}}
+            on_select={|_: Option<String>, _| {}}
             options={DragReorderOptions::default()}
         />
     }
@@ -570,8 +570,8 @@ fn tree() -> MountResult<MountPlan> {
             selected={TreeSelection::single("a1")}
             label="Files"
             options={TreeOptions::default()}
-            on_expand={|_: &[String]| {}}
-            on_select={|_: Vec<String>| {}}
+            on_expand={|_: &[String], _| {}}
+            on_select={|_: Vec<String>, _| {}}
         />
     }
 }
@@ -582,7 +582,7 @@ fn select() -> MountResult<MountPlan> {
             items={items()}
             selected={ListSelection::single("alpha")}
             label="Choice"
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
             options={SelectOptions::new()}
             handle={SelectHandle::new()}
         />
@@ -597,7 +597,7 @@ fn combobox() -> MountResult<MountPlan> {
             selected={Vec::<String>::new()}
             items={items()}
             on_input={|_: String| {}}
-            on_select={|_: Option<String>| {}}
+            on_select={|_: Option<String>, _| {}}
             options={ComboboxOptions::new()}
             handle={ComboboxHandle::new()}
         />
@@ -611,7 +611,7 @@ fn autocomplete() -> MountResult<MountPlan> {
             value={ComboboxText::Uncontrolled(String::from("a"))}
             items={items()}
             on_input={ComboboxInputHandler::new(|_: String| {})}
-            on_select={|_: String| {}}
+            on_select={|_: String, _| {}}
             options={AutocompleteOptions::new()}
             handle={AutocompleteHandle::new()}
         />

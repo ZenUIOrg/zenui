@@ -1,21 +1,22 @@
-//! listbox 适配器：选择模型、roving 行为与视图事件的唯一组合点。
+//! listbox 适配器：共享列表引擎（[`ListEngine`]）与视图事件的唯一组合点。
 //!
-//! 选择值、active 与 anchor 只属于 C04 的 `SelectionModel`；组内唯一 tab
-//! stop 与 typeahead 只属于 C03 的 `RovingBehavior`。适配器把指针、键盘与
-//! 辅助技术输入翻译成两类行为事件，把焦点、显露与业务回调落到元素引用，
-//! 并在事件边界收敛受控值。它不渲染，也不读取几何。
+//! 选择值、active、anchor、已知标签缓存与注入时钟 typeahead 均由行为层
+//! [`ListEngine`] 拥有；适配器把指针、键盘与辅助技术输入翻译成列表引擎过渡，
+//! 把焦点、显露与业务回调落到元素引用，并在事件边界收敛受控值。它不渲染，
+//! 也不读取几何。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
-use zenui_behavior::roving::{
-    RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState,
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeReason, ChangeSource, RuntimeClock, resolve_source,
 };
+use zenui_behavior::roving::CollectionStep;
 use zenui_behavior::selection::{
-    SelectionEvent, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome, SelectionUpdate,
+    ListEngine, ListEngineConfig, ListEngineItem, SelectionEvent, SelectionMode, SelectionModel,
+    SelectionMove, SelectionOutcome, SelectionOwnership, SelectionUpdate,
 };
 use zenui_runtime::{
     ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, Read, Signal, element_ref,
@@ -65,21 +66,20 @@ impl ListboxView {
 /// Select 拥有的打开/关闭/焦点钩子；独立 Listbox 不设置。
 #[derive(Default)]
 pub(crate) struct Hooks {
-    /// 一次已经提交或已提案的选择激活之后调用。
-    pub(crate) activate: Option<Rc<dyn Fn()>>,
-    /// Escape 在有所有者时调用；抽屉关闭由所有者决定。
-    pub(crate) escape: Option<Rc<dyn Fn()>>,
-    /// Tab 让焦点离开列表时调用；不消费按键。
-    pub(crate) focus_move: Option<Rc<dyn Fn()>>,
+    /// 一次已经提交或已提案的选择激活之后调用，携带路由输入来源。
+    pub(crate) activate: Option<Rc<dyn Fn(Option<ChangeSource>)>>,
+    /// Escape 在有所有者时调用，携带键盘来源；抽屉关闭由所有者决定。
+    pub(crate) escape: Option<Rc<dyn Fn(Option<ChangeSource>)>>,
+    /// Tab 让焦点离开列表时调用，携带键盘来源；不消费按键。
+    pub(crate) focus_move: Option<Rc<dyn Fn(Option<ChangeSource>)>>,
 }
 
-/// 选择模型的归属与 roving 宿主的组合根。
+/// 共享列表引擎的归属与组件组合根。
 pub(crate) struct ListboxInner {
     pub(crate) view: Signal<ListboxView>,
     snapshot: RefCell<ListboxView>,
-    model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
-    key: BehaviorKey<RovingBehavior<usize>>,
+    engine: RefCell<ListEngine<String>>,
+    clock: RuntimeClock,
     pub(crate) options: Vec<OptionSlot>,
     pub(crate) render: Vec<RenderEntry>,
     key_index: HashMap<String, usize>,
@@ -190,61 +190,49 @@ pub(crate) fn mount(
                 .filter(|index| !built.options[*index].disabled)
         })
         .or_else(|| built.options.iter().position(|slot| !slot.disabled));
-    let behavior = RovingBehavior::new(
-        RovingConfig {
-            preferred: active,
-            wrap: options.wrap,
-            typeahead_timeout: options.typeahead_timeout,
-            ..RovingConfig::with_axis(RovingAxis::Vertical)
-        },
-        built.options.iter().enumerate().map(|(index, slot)| {
-            RovingItem::with_disabled(index, slot.label.clone(), slot.disabled)
-        }),
-    );
-    let mut cx = mount_cx()?;
+    let cx = mount_cx()?;
     let clock = cx.clock()?;
-    let mut host = BehaviorHost::mount(&mut cx, clock)?;
-    let key = host
-        .start(behavior)
-        .map_err(|_| MountError::Setup("listbox behavior host is stopped or exhausted"))?;
     let mode = if options.multiple {
         SelectionMode::Multiple
     } else {
         SelectionMode::Single
     };
-    let mut model = match selected.controlled() {
-        Some(_) => SelectionModel::controlled(mode),
-        None => SelectionModel::new(mode),
+    let ownership = if selected.controlled().is_some() {
+        SelectionOwnership::Controlled
+    } else {
+        SelectionOwnership::Uncontrolled
     };
-    model.set_items(built.options.iter().map(|slot| {
-        zenui_behavior::selection::SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
-    }));
-    let update = model.set_selected(initial);
+    let config = ListEngineConfig::default()
+        .mode(mode)
+        .ownership(ownership)
+        .loop_navigation(options.wrap)
+        .typeahead_timeout(options.typeahead_timeout);
+    let items = built.options.iter().map(|slot| {
+        ListEngineItem::new(slot.key.clone(), slot.label.clone()).disabled(slot.disabled)
+    });
+    let mut engine = ListEngine::new(config, items);
+    let update = engine.sync_selected(initial);
     if update.outcome() == SelectionOutcome::Unsupported {
         return Err(MountError::Setup(
             "a single-select listbox accepts at most one selected key",
         ));
     }
     if let Some(index) = active {
-        model.set_active(built.options[index].key.clone());
+        engine.set_active(&built.options[index].key);
     }
-    let roving = host
-        .state(&key)
-        .ok_or(MountError::Setup("listbox roving state is missing"))?;
     let captured = ListboxView {
         active,
-        tab_stop: roving.tab_stop(),
-        selected_keys: model.selected().to_vec(),
-        selected: selection_flags(&model, &built.options),
+        tab_stop: active,
+        selected_keys: engine.selected().to_vec(),
+        selected: selection_flags(engine.selection(), &built.options),
     };
     let view = signal(captured.clone());
     let refs = built.options.iter().map(|_| element_ref()).collect();
     Ok(Rc::new(ListboxInner {
         view,
         snapshot: RefCell::new(captured),
-        model: RefCell::new(model),
-        host: RefCell::new(host),
-        key,
+        engine: RefCell::new(engine),
+        clock,
         options: built.options,
         render: built.render,
         key_index: built.keys,
@@ -284,16 +272,17 @@ impl ListboxInner {
     }
 
     pub(crate) fn selected_keys(&self) -> Vec<String> {
-        self.model.borrow().selected().to_vec()
+        self.engine.borrow().selected().to_vec()
     }
 
     pub(crate) fn selected_labels(&self, view: &ListboxView) -> Vec<String> {
+        let engine = self.engine.borrow();
         view.selected_keys
             .iter()
             .map(|key| {
-                self.key_index
-                    .get(key)
-                    .map_or_else(|| key.clone(), |index| self.options[*index].label.clone())
+                engine
+                    .known_label(key)
+                    .map_or_else(|| key.clone(), str::to_owned)
             })
             .collect()
     }
@@ -314,24 +303,19 @@ impl ListboxInner {
         self.read_only.as_read()
     }
 
-    fn state(&self) -> Option<RovingState<usize>> {
-        self.host.borrow().state(&self.key).cloned()
-    }
-
     fn refresh(&self) {
-        let Some(roving) = self.state() else {
-            return;
-        };
-        let model = self.model.borrow();
+        let engine = self.engine.borrow();
+        let active = engine
+            .active()
+            .and_then(|key| self.key_index.get(key).copied());
+        let tab_stop = active.or_else(|| self.options.iter().position(|slot| !slot.disabled));
         let next = ListboxView {
-            active: model
-                .active()
-                .and_then(|key| self.key_index.get(key).copied()),
-            tab_stop: roving.tab_stop(),
-            selected_keys: model.selected().to_vec(),
-            selected: selection_flags(&model, &self.options),
+            active,
+            tab_stop,
+            selected_keys: engine.selected().to_vec(),
+            selected: selection_flags(engine.selection(), &self.options),
         };
-        drop(model);
+        drop(engine);
         let mut snapshot = self.snapshot.borrow_mut();
         if *snapshot != next {
             *snapshot = next.clone();
@@ -340,18 +324,10 @@ impl ListboxInner {
     }
 
     fn active_index(&self) -> Option<usize> {
-        let model = self.model.borrow();
-        model
+        let engine = self.engine.borrow();
+        engine
             .active()
             .and_then(|key| self.key_index.get(key).copied())
-    }
-
-    fn remember_active(&self) {
-        if let Some(index) = self.active_index() {
-            self.host
-                .borrow_mut()
-                .dispatch(&self.key, RovingEvent::Focus(index));
-        }
     }
 
     fn focus_index(&self, index: usize) {
@@ -368,27 +344,27 @@ impl ListboxInner {
     }
 
     fn now(&self) -> Duration {
-        self.host.borrow().now()
+        self.clock.now()
     }
 
-    fn fire_activate(&self) {
+    fn fire_activate(&self, source: Option<ChangeSource>) {
         let callback = self.hooks.borrow().activate.clone();
         if let Some(callback) = callback {
-            callback();
+            callback(source);
         }
     }
 
-    fn fire_escape(&self) {
+    fn fire_escape(&self, source: Option<ChangeSource>) {
         let callback = self.hooks.borrow().escape.clone();
         if let Some(callback) = callback {
-            callback();
+            callback(source);
         }
     }
 
-    fn fire_focus_move(&self) {
+    fn fire_focus_move(&self, source: Option<ChangeSource>) {
         let callback = self.hooks.borrow().focus_move.clone();
         if let Some(callback) = callback {
-            callback();
+            callback(source);
         }
     }
 
@@ -396,41 +372,66 @@ impl ListboxInner {
         let Some(signal) = self.selected_source.controlled() else {
             return;
         };
-        let mut model = self.model.borrow_mut();
-        let update = model.set_selected(signal.get());
+        let mut engine = self.engine.borrow_mut();
+        let update = engine.sync_selected(signal.get());
         let changed = update.changed();
-        drop(model);
+        drop(engine);
         if changed {
             self.refresh();
         }
     }
 
-    /// 通知一次选择变化；受控模式通知提案并在同一手势内收敛父级回写。
-    fn emit_change(&self, proposal: Vec<String>) {
-        if self.selected_source.controlled().is_some() {
-            self.on_change.call(proposal);
-            self.sync_controlled();
-        } else {
-            let keys = self.model.borrow().selected().to_vec();
-            self.on_change.call(keys);
+    /// 预提交一次选择变化：在提交之前运行 `on_change`，`details.cancel()`
+    /// 阻止非受控提交或撤回受控提案。返回是否继续提交。
+    fn commit_or_cancel(
+        &self,
+        next_model: SelectionModel<String>,
+        selection_changed: bool,
+        proposal: Vec<String>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if selection_changed {
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            let value = if self.selected_source.controlled().is_some() {
+                proposal
+            } else {
+                next_model.selected().to_vec()
+            };
+            self.on_change.call(value, details.clone());
+            if details.is_canceled() {
+                if self.selected_source.controlled().is_some() {
+                    self.sync_controlled();
+                }
+                return false;
+            }
         }
+        self.engine.borrow_mut().commit_selection(next_model);
+        if selection_changed && self.selected_source.controlled().is_some() {
+            self.sync_controlled();
+        }
+        true
     }
 
-    /// 完成一次模型过渡：同步视图、通知变化、记住 active 并移动焦点。
+    /// 完成一次模型过渡：先运行回调并检查取消，再同步视图与移动焦点。
     ///
     /// `force_focus` 是显式激活的目标；即使 active 没有移动也要把焦点落到
     /// 它上面，指针点击因此不会被当成纯键盘移动。
     fn settle(
         &self,
+        next_model: SelectionModel<String>,
         update: SelectionUpdate<String>,
         before_active: Option<usize>,
         force_focus: Option<usize>,
-    ) {
-        self.remember_active();
-        self.refresh();
-        if update.selection_changed() {
-            self.emit_change(update.selection().to_vec());
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        let selection_changed = update.selection_changed();
+        let proposal = update.selection().to_vec();
+        if !self.commit_or_cancel(next_model, selection_changed, proposal, reason, source) {
+            return false;
         }
+        self.refresh();
         let focus = force_focus.or_else(|| {
             let after = self.active_index();
             (after != before_active).then_some(after).flatten()
@@ -439,8 +440,9 @@ impl ListboxInner {
             self.focus_index(index);
         }
         if force_focus.is_some() {
-            self.fire_activate();
+            self.fire_activate(source);
         }
+        true
     }
 
     pub(crate) fn row_focus(&self, index: usize) {
@@ -451,15 +453,11 @@ impl ListboxInner {
         if slot.disabled || self.is_disabled() {
             return;
         }
-        let key = slot.key.clone();
-        self.host
-            .borrow_mut()
-            .dispatch(&self.key, RovingEvent::Focus(index));
-        self.model.borrow_mut().set_active(key);
+        self.engine.borrow_mut().set_active(&slot.key);
         self.refresh();
     }
 
-    fn navigate(&self, key: Key, modifiers: Modifiers) {
+    fn navigate(&self, key: Key, modifiers: Modifiers, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
@@ -474,14 +472,20 @@ impl ListboxInner {
             Key::PageUp | Key::PageDown => self.page_size,
             _ => 1,
         };
-        self.move_active(motion, modifiers, steps);
+        self.move_active(motion, modifiers, steps, source);
     }
 
     /// 按导航动作移动 active，并在 shift 扩展时更新选择。
     ///
     /// `steps` 让 PageUp/PageDown 复用同一段过渡；一次手势只发出一次变化
     /// 通知，即使中间步骤各自产生了提案。
-    pub(crate) fn move_active(&self, motion: SelectionMove, modifiers: Modifiers, steps: usize) {
+    pub(crate) fn move_active(
+        &self,
+        motion: SelectionMove,
+        modifiers: Modifiers,
+        steps: usize,
+        source: Option<ChangeSource>,
+    ) {
         if self.is_disabled() {
             return;
         }
@@ -493,42 +497,46 @@ impl ListboxInner {
         let before_active = self.active_index();
         let mut selection_changed = false;
         let mut proposal = Vec::new();
-        {
-            let mut model = self.model.borrow_mut();
-            for _ in 0..steps {
-                let before = model.active().cloned();
-                let update = model.apply(SelectionEvent::MoveActive { motion, modifiers });
+        let mut next_model = self.engine.borrow().clone_selection();
+        for _ in 0..steps {
+            let before = next_model.active().cloned();
+            let update = next_model.apply(SelectionEvent::MoveActive { motion, modifiers });
+            if update.selection_changed() {
+                selection_changed = true;
+                proposal = update.selection().to_vec();
+            }
+            // C04 的移动在边界停住；列表声明循环时补一次首尾跳转。
+            // Shift 范围扩展不循环：回绕会让范围跨过 anchor 断开。
+            if self.wrap
+                && !modifiers.shift()
+                && next_model.active().cloned() == before
+                && let Some(edge) = match motion {
+                    SelectionMove::Next => Some(SelectionMove::First),
+                    SelectionMove::Previous => Some(SelectionMove::Last),
+                    _ => None,
+                }
+            {
+                let update = next_model.apply(SelectionEvent::MoveActive {
+                    motion: edge,
+                    modifiers,
+                });
                 if update.selection_changed() {
                     selection_changed = true;
                     proposal = update.selection().to_vec();
                 }
-                // C04 的移动在边界停住；列表声明循环时补一次首尾跳转。
-                // Shift 范围扩展不循环：回绕会让范围跨过 anchor 断开。
-                if self.wrap
-                    && !modifiers.shift()
-                    && model.active().cloned() == before
-                    && let Some(edge) = match motion {
-                        SelectionMove::Next => Some(SelectionMove::First),
-                        SelectionMove::Previous => Some(SelectionMove::Last),
-                        _ => None,
-                    }
-                {
-                    let update = model.apply(SelectionEvent::MoveActive {
-                        motion: edge,
-                        modifiers,
-                    });
-                    if update.selection_changed() {
-                        selection_changed = true;
-                        proposal = update.selection().to_vec();
-                    }
-                }
             }
         }
-        self.remember_active();
-        self.refresh();
-        if selection_changed {
-            self.emit_change(proposal);
+        if !self.commit_or_cancel(
+            next_model,
+            selection_changed,
+            proposal,
+            ChangeReason::ListNavigation,
+            source,
+        ) {
+            return;
         }
+        self.engine.borrow_mut().clear_typeahead();
+        self.refresh();
         let after = self.active_index();
         if after != before_active
             && let Some(index) = after
@@ -537,47 +545,32 @@ impl ListboxInner {
         }
     }
 
-    /// 只读导航：移动 active 但不改变选择；C03 仍是移动与禁用跳过的所有者。
+    /// 只读导航：移动 active 但不改变选择；共享 [`ListEngine`] 拥有移动与禁用跳过。
     fn move_read_only(&self, motion: SelectionMove, steps: usize) {
-        if let Some(index) = self.active_index() {
-            self.host
-                .borrow_mut()
-                .dispatch(&self.key, RovingEvent::Focus(index));
-        }
-        let key = match motion {
-            SelectionMove::First => Key::Home,
-            SelectionMove::Last => Key::End,
-            SelectionMove::Next => Key::ArrowDown,
-            SelectionMove::Previous => Key::ArrowUp,
+        let step = match motion {
+            SelectionMove::First => CollectionStep::First,
+            SelectionMove::Last => CollectionStep::Last,
+            SelectionMove::Next => CollectionStep::Delta(1),
+            SelectionMove::Previous => CollectionStep::Delta(-1),
             _ => return,
         };
         let before = self.active_index();
-        let mut target = before;
-        for _ in 0..steps {
-            let commands = {
-                let mut host = self.host.borrow_mut();
-                let report = host.dispatch(&self.key, RovingEvent::Key(key));
-                report.into_commands()
-            };
-            for command in commands {
-                if let Command::Focus(index) = command {
-                    target = Some(index);
-                }
+        {
+            let mut engine = self.engine.borrow_mut();
+            for _ in 0..steps {
+                let _ = engine.move_active(step);
             }
         }
-        let Some(index) = target else {
-            return;
-        };
-        if let Some(slot) = self.options.get(index) {
-            self.model.borrow_mut().set_active(slot.key.clone());
-        }
+        let target = self.active_index();
         self.refresh();
-        if target != before {
+        if let Some(index) = target
+            && target != before
+        {
             self.focus_index(index);
         }
     }
 
-    fn activate_keyboard(&self, modifiers: Modifiers) {
+    fn activate_keyboard(&self, modifiers: Modifiers, source: Option<ChangeSource>) {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
@@ -587,64 +580,102 @@ impl ListboxInner {
         };
         let key = self.options[index].key.clone();
         let before = self.active_index();
-        let update = self
-            .model
-            .borrow_mut()
-            .apply(SelectionEvent::Keyboard { key, modifiers });
-        self.settle(update, before, Some(index));
+        let mut next_model = self.engine.borrow().clone_selection();
+        let update = next_model.apply(SelectionEvent::Keyboard { key, modifiers });
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(index),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
-    fn select_all(&self) {
+    fn select_all(&self, source: Option<ChangeSource>) {
         if !self.multiple || self.is_disabled() || self.is_read_only() {
             return;
         }
         self.sync_controlled();
         let before = self.active_index();
-        let update = self.model.borrow_mut().select_all();
-        self.settle(update, before, None);
+        let mut next_model = self.engine.borrow().clone_selection();
+        let update = next_model.select_all();
+        self.settle(
+            next_model,
+            update,
+            before,
+            None,
+            ChangeReason::ListNavigation,
+            source,
+        );
     }
 
     /// 清空选择；Select 的 clear affordance 与 Delete/Backspace 使用。
-    pub(crate) fn clear(&self) {
+    ///
+    /// 内核词表尚未收录 UI SDK 的 `clear-press`，这里以 `Press` 报告并保留
+    /// 真实输入来源，不把用户清空手势伪装成程序化原因。
+    pub(crate) fn clear(&self, source: Option<ChangeSource>) {
         self.sync_controlled();
         if self.is_disabled() || self.is_read_only() {
             return;
         }
         let before = self.active_index();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Clear);
-        self.settle(update, before, None);
+        let mut next_model = self.engine.borrow().clone_selection();
+        let update = next_model.apply(SelectionEvent::Clear);
+        self.settle(
+            next_model,
+            update,
+            before,
+            None,
+            ChangeReason::Press,
+            source,
+        );
     }
 
-    fn typeahead(&self, text: String, now: Duration) {
+    fn typeahead(&self, text: String, now: Duration, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
         self.sync_controlled();
-        let commands = {
-            let mut host = self.host.borrow_mut();
-            let report = host.dispatch(&self.key, RovingEvent::Text { text, now });
-            report.into_commands()
-        };
-        let target = commands.into_iter().find_map(|command| match command {
-            Command::Focus(index) => Some(index),
-            _ => None,
-        });
-        let Some(index) = target else {
-            return;
-        };
-        let Some(slot) = self.options.get(index) else {
-            return;
-        };
-        let key = slot.key.clone();
         let before = self.active_index();
+        let before_key = self.engine.borrow().active().cloned();
+        let matched_key = self.engine.borrow_mut().typeahead(&text, now).cloned();
+        let Some(key) = matched_key else {
+            return;
+        };
+        let Some(&index) = self.key_index.get(&key) else {
+            return;
+        };
         if self.multiple || self.is_read_only() {
-            self.model.borrow_mut().set_active(key);
             self.refresh();
+            self.focus_index(index);
         } else {
-            let update = self.model.borrow_mut().replace(key);
-            self.settle(update, before, None);
+            // 单选提交前先还原 engine 的活动键，避免 `on_change` 取消时留下未提交的高亮态。
+            {
+                let mut engine = self.engine.borrow_mut();
+                match before_key {
+                    Some(prev) => {
+                        let _ = engine.set_active(&prev);
+                    }
+                    None => {
+                        engine.clear_active();
+                    }
+                }
+            }
+            let mut next_model = self.engine.borrow().clone_selection();
+            let update = next_model.replace(key);
+            if self.settle(
+                next_model,
+                update,
+                before,
+                None,
+                ChangeReason::ListNavigation,
+                source,
+            ) && before == Some(index)
+            {
+                self.focus_index(index);
+            }
         }
-        self.focus_index(index);
     }
 
     pub(crate) fn row_key(&self, event: &mut KeyEvent) {
@@ -652,18 +683,19 @@ impl ListboxInner {
         if modifiers.alt() {
             return;
         }
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::Escape => {
                 let has_owner = self.hooks.borrow().escape.is_some();
                 if has_owner {
                     event.consume();
-                    self.fire_escape();
+                    self.fire_escape(source);
                 }
             }
             Key::Tab => {
                 let has_owner = self.hooks.borrow().focus_move.is_some();
                 if has_owner {
-                    self.fire_focus_move();
+                    self.fire_focus_move(source);
                 }
             }
             Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
@@ -671,25 +703,25 @@ impl ListboxInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                self.navigate(event.key(), modifiers);
+                self.navigate(event.key(), modifiers, source);
             }
             Key::Space | Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate_keyboard(modifiers);
+                    self.activate_keyboard(modifiers, source);
                 }
             }
             Key::Character(character) => {
                 if modifiers.control() || modifiers.meta() {
                     if character.eq_ignore_ascii_case(&'a') {
                         event.consume();
-                        self.select_all();
+                        self.select_all(source);
                     }
                     return;
                 }
                 event.consume();
                 let now = self.now();
-                self.typeahead(character.to_string(), now);
+                self.typeahead(character.to_string(), now, source);
             }
             _ => {}
         }
@@ -706,11 +738,20 @@ impl ListboxInner {
         }
         let key = slot.key.clone();
         let before = self.active_index();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Pointer {
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        let mut next_model = self.engine.borrow().clone_selection();
+        let update = next_model.apply(SelectionEvent::Pointer {
             key,
             modifiers: event.modifiers(),
         });
-        self.settle(update, before, Some(index));
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(index),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
     pub(crate) fn on_option_change(&self, event: &mut ChangeEvent, index: usize) {
@@ -724,7 +765,7 @@ impl ListboxInner {
         }
         let proposed = event.proposed();
         let key = slot.key.clone();
-        let selected = self.model.borrow().is_selected(&key);
+        let selected = self.engine.borrow().selection().is_selected(&key);
         if proposed == selected {
             return;
         }
@@ -732,7 +773,16 @@ impl ListboxInner {
             return;
         }
         let before = self.active_index();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Toggle(key));
-        self.settle(update, before, Some(index));
+        let source = Some(ChangeSource::of_input(event.source(), None));
+        let mut next_model = self.engine.borrow().clone_selection();
+        let update = next_model.apply(SelectionEvent::Toggle(key));
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(index),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 }

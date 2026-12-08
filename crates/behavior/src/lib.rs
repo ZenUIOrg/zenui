@@ -12,6 +12,9 @@
 //! 显式模式与数字格式、日期/时间/数字的解析与格式化，以及固定偏移下的
 //! 瞬时时间换算。它没有状态，也不读取系统 locale 或时区。
 //!
+//! [`announce`] 是共享实时区域播报器：按实例维护 polite 与 assertive 一对区域、
+//! 清空后延迟写入、同优先级替换而不排队，并提供可替换的投递 seam。
+//!
 //! [`kernel`] 是显式状态机内核：行为定义、实例宿主、类型化命令词表、注入
 //! 时钟与 owner 作用域生命周期。组件与行为都经它组织交互，不把一次性逻辑
 //! 写进事件闭包。
@@ -32,6 +35,9 @@
 //! 与 typeahead 行为：组内唯一 tab stop、方向键/Home/End、循环与禁用跳过、
 //! 记忆/首选 stop，以及经注入时钟结算的 typeahead 累积与重复字符循环。
 //! 它组合 runtime 的确定性 roving 模型与内核命令，不拥有渲染或焦点作用域。
+//!
+//! [`shortcuts`] 是应用内分层快捷键注册表：键与修饰键解析、命名 scope、按弹层栈
+//! 层序裁决、阻塞层暂停下层快捷键、文本输入焦点门、重复按键门与 Escape 让位。
 //!
 //! [`popup`] 是 popover、tooltip、select、dialog、menu 与 toast 共享的
 //! overlay 栈：打开/关闭阶段、嵌套关闭顺序、dismiss 原因矩阵、焦点恢复与
@@ -70,6 +76,7 @@
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+pub mod announce;
 pub mod disclosure;
 pub mod drag;
 pub mod field;
@@ -81,6 +88,7 @@ pub mod pressable;
 pub mod radio;
 pub mod roving;
 pub mod selection;
+pub mod shortcuts;
 pub mod tabs;
 pub mod toast;
 pub mod toggle;

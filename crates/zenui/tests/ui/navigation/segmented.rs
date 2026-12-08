@@ -7,12 +7,13 @@ use std::time::Duration;
 use zenui::prelude::*;
 use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrientation};
 use zenui::style::vocabulary::Role;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::behavior::roving::RovingDirection;
 use zenui::ui::{SegmentEntry, SegmentedControl, SegmentedOptions, SegmentedSelection};
 
 use super::support::{
-    alt_key, click_pointer, key_with, label_id, only_role, snapshot, state, tab_stop,
-    type_character,
+    alt_key, click_pointer, click_pointer_type, key_with, label_id, only_role, snapshot, state,
+    tab_stop, type_character,
 };
 
 type ChangeLog = Rc<RefCell<Vec<Vec<String>>>>;
@@ -33,7 +34,7 @@ fn mount(selection: SegmentedSelection, options: SegmentedOptions, log: ChangeLo
         .mount(move || {
             let on_change = {
                 let log = Rc::clone(&log);
-                move |keys: Vec<String>| log.borrow_mut().push(keys)
+                move |keys: Vec<String>, _| log.borrow_mut().push(keys)
             };
             view! {
                 <SegmentedControl
@@ -344,7 +345,7 @@ fn controlled_selection_waits_for_the_parent_and_never_feedback_emits() {
                 *holder.borrow_mut() = Some(selected);
                 let on_change = {
                     let log = Rc::clone(&log);
-                    move |keys: Vec<String>| log.borrow_mut().push(keys)
+                    move |keys: Vec<String>, _| log.borrow_mut().push(keys)
                 };
                 view! {
                     <view>
@@ -438,7 +439,7 @@ fn a_single_controlled_parent_writing_multiple_keys_renders_one_selected_item() 
                             ]}
                             selected={selected}
                             label="View"
-                            on_change={|_keys: Vec<String>| {}}
+                            on_change={|_keys: Vec<String>, _| {}}
                             options={SegmentedOptions::default()}
                         />
                         <button
@@ -500,7 +501,7 @@ fn multiple_initial_values_are_rejected_in_single_mode() {
                     ]}
                     selected={SegmentedSelection::from(["a", "b"])}
                     label="View"
-                    on_change={|_keys: Vec<String>| {}}
+                    on_change={|_keys: Vec<String>, _| {}}
                     options={SegmentedOptions::default()}
                 />
             }
@@ -530,7 +531,7 @@ fn invalid_entries_are_rejected_at_mount() {
                         segments={segments}
                         selected={SegmentedSelection::none()}
                         label="View"
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _| {}}
                         options={SegmentedOptions::default()}
                     />
                 }
@@ -553,7 +554,7 @@ fn invalid_entries_are_rejected_at_mount() {
                     segments={vec![SegmentEntry::new("a", "A")]}
                     selected={SegmentedSelection::none()}
                     label="  "
-                    on_change={|_keys: Vec<String>| {}}
+                    on_change={|_keys: Vec<String>, _| {}}
                     options={SegmentedOptions::default()}
                 />
             }
@@ -583,4 +584,148 @@ fn shift_arrow_still_navigates() {
     );
     assert_eq!(focused_label(&runtime), Some("Beta".to_owned()));
     assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn segmented_change_details_report_reason_source_and_honour_cancel() {
+    type DetailLog = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    let seen: DetailLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(std::cell::Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <SegmentedControl
+                        segments={vec![
+                            SegmentEntry::new("alpha", "Alpha"),
+                            SegmentEntry::new("beta", "Beta"),
+                        ]}
+                        selected={SegmentedSelection::single("alpha")}
+                        label="View"
+                        on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((keys, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={SegmentedOptions::default()}
+                    />
+                }
+            }
+        })
+        .expect("mount segmented");
+
+    let beta = label_id(&runtime, "Beta");
+    click_pointer_type(&mut runtime, beta, PointerType::Touch, 0);
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+    key_with(
+        &mut runtime,
+        alpha,
+        Key::Space,
+        Modifiers::new(false, false, false, false),
+    );
+    runtime
+        .change_node_with_subject(beta, true, zenui::view::ChangeSubject::Selected)
+        .expect("uia select");
+
+    cancel_next.set(true);
+    click_pointer_type(&mut runtime, alpha, PointerType::Mouse, 200);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                vec!["beta".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                vec!["alpha".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                vec!["beta".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+            (
+                vec!["alpha".into()],
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+    let presenting = snapshot(&runtime);
+    assert_eq!(
+        state(element(&presenting, "Beta"), SnapshotState::Selected),
+        Some(true)
+    );
+    assert_eq!(
+        state(element(&presenting, "Alpha"), SnapshotState::Selected),
+        Some(false)
+    );
+
+    // 受控模式：cancel() 仅阻止本次提案，父级写入仍能收敛。
+    let controlled_seen: DetailLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let selected = signal(vec![String::from("alpha")]);
+                let write = selected;
+                view! {
+                    <view>
+                        <SegmentedControl
+                            segments={vec![
+                                SegmentEntry::new("alpha", "Alpha"),
+                                SegmentEntry::new("beta", "Beta"),
+                            ]}
+                            selected={SegmentedSelection::from(selected)}
+                            label="View"
+                            on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((keys, details.reason(), details.source()));
+                                details.cancel();
+                            }}
+                            options={SegmentedOptions::default()}
+                        />
+                        <button aria:label="Force beta" on:click={move || write.set(vec![String::from("beta")])}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled segmented");
+    let beta = label_id(&controlled_rt, "Beta");
+    click_pointer_type(&mut controlled_rt, beta, PointerType::Pen, 0);
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(
+            vec!["beta".into()],
+            ChangeReason::ItemPress,
+            ChangeSource::Pen
+        )]
+    );
+    assert_eq!(
+        state(
+            element(&snapshot(&controlled_rt), "Alpha"),
+            SnapshotState::Selected
+        ),
+        Some(true)
+    );
+    controlled_rt
+        .click_label("Force beta")
+        .expect("parent sets beta");
+    assert_eq!(
+        state(
+            element(&snapshot(&controlled_rt), "Beta"),
+            SnapshotState::Selected
+        ),
+        Some(true)
+    );
 }

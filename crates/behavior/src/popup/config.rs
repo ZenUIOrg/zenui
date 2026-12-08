@@ -53,17 +53,76 @@ pub enum FocusRestore {
     Runtime,
 }
 
+/// 关闭被拒绝时的上报语义。
+///
+/// 区分有意的关闭尝试（Escape、外点、返回、滑动）与静默拒绝：只有
+/// [`Attempt`](Self::Attempt) 且原因属于有意关闭尝试时才发出
+/// [`PopupChange::DismissAttempted`](super::PopupChange::DismissAttempted)；
+/// 焦点离开与窗口失焦即使在 `Attempt` 下也保持静默。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DismissRefusal {
+    /// 拒绝关闭，并在原因属于有意关闭尝试时发出 `DismissAttempted`。
+    Attempt,
+    /// 静默拒绝关闭，不发出 `DismissAttempted`。
+    Silent,
+}
+
+/// 单个关闭入口的策略：允许、尝试拒绝或静默拒绝。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DismissPolicy {
+    /// 允许该入口关闭（仍受层的 `dismissible` 总门约束）。
+    Allow,
+    /// 拒绝该入口关闭，并按指定方式决定是否上报 `DismissAttempted`。
+    Refuse(DismissRefusal),
+}
+
+impl DismissPolicy {
+    /// 该策略是否允许关闭。
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    /// 拒绝时的上报方式；允许时返回 `None`。
+    pub const fn refusal(self) -> Option<DismissRefusal> {
+        match self {
+            Self::Allow => None,
+            Self::Refuse(refusal) => Some(refusal),
+        }
+    }
+}
+
+/// 层在栈中的顺序位置；用于跨层比较与快捷键裁决。
+///
+/// 顺序严格单调：[`Page`](Self::Page) < [`Layer`](Self::Layer) <
+/// [`Persistent`](Self::Persistent)。持久层（如 toast 区域）始终位于所有模态与
+/// 阻塞层之上。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum LayerOrder {
+    /// 页面根层（不在任何打开的弹层内）。
+    Page,
+    /// 按打开先后单调递增的层序；数值越大越靠上。
+    Layer(u64),
+    /// 持久层；始终位于所有普通层与模态层之上。
+    Persistent,
+}
+
 /// 一个 popup 项的注册配置。
 ///
-/// 配置在注册时固定；`modal` 与 `disabled` 可以经事件动态同步。默认值：
+/// 配置在注册时固定；`modal`、`disabled`、`dismissible` 与 `blocking` 可以经
+/// 事件动态同步。默认值：
 ///
 /// | 字段 | 默认 |
 /// | --- | --- |
 /// | 所有权 | [`PopupOwnership::Uncontrolled`] |
 /// | 模态 | `false` |
+/// | 阻塞下层快捷键 | 跟随 `modal` |
+/// | 持久层 | `false` |
+/// | 允许用户关闭（`dismissible`） | `true` |
 /// | 焦点恢复 | [`FocusRestore::None`] |
 /// | 进入/退出动画 | `false`（打开直接到 `Open`，关闭直接到 `Closed`） |
-/// | 外点 / Escape / 焦点离开 / 锚点隐藏关闭 | `true` |
+/// | 外点 / Escape / 返回 / 滑动 | [`DismissPolicy::Allow`] |
+/// | 焦点离开 / 锚点隐藏 | `true` |
+/// | 窗口失焦 | `false` |
 /// | trigger 卸载 / 窗口隐藏关闭 | `true` |
 /// | 初始焦点 | 无 |
 /// | 父项 | 无 |
@@ -84,13 +143,19 @@ pub struct PopupConfig<T> {
     pub(crate) parent: Option<PopupId>,
     pub(crate) ownership: PopupOwnership,
     pub(crate) modal: bool,
+    pub(crate) blocking: Option<bool>,
+    pub(crate) persistent: bool,
+    pub(crate) dismissible: bool,
     pub(crate) focus_restore: FocusRestore,
     pub(crate) enter_motion: bool,
     pub(crate) exit_motion: bool,
     pub(crate) disabled: bool,
-    pub(crate) dismiss_on_outside_press: bool,
-    pub(crate) dismiss_on_escape: bool,
+    pub(crate) dismiss_on_outside_press: DismissPolicy,
+    pub(crate) dismiss_on_escape: DismissPolicy,
+    pub(crate) dismiss_on_back: DismissPolicy,
+    pub(crate) dismiss_on_swipe: DismissPolicy,
     pub(crate) dismiss_on_focus_loss: bool,
+    pub(crate) dismiss_on_window_blur: bool,
     pub(crate) dismiss_on_anchor_hidden: bool,
     pub(crate) close_on_trigger_unmount: bool,
     pub(crate) close_on_window_hide: bool,
@@ -109,13 +174,19 @@ impl<T> PopupConfig<T> {
             parent: None,
             ownership: PopupOwnership::Uncontrolled,
             modal: false,
+            blocking: None,
+            persistent: false,
+            dismissible: true,
             focus_restore: FocusRestore::None,
             enter_motion: false,
             exit_motion: false,
             disabled: false,
-            dismiss_on_outside_press: true,
-            dismiss_on_escape: true,
+            dismiss_on_outside_press: DismissPolicy::Allow,
+            dismiss_on_escape: DismissPolicy::Allow,
+            dismiss_on_back: DismissPolicy::Allow,
+            dismiss_on_swipe: DismissPolicy::Allow,
             dismiss_on_focus_loss: true,
+            dismiss_on_window_blur: false,
             dismiss_on_anchor_hidden: true,
             close_on_trigger_unmount: true,
             close_on_window_hide: true,
@@ -157,9 +228,44 @@ impl<T> PopupConfig<T> {
     /// 模态项在外点处理中形成屏障：命中屏障之上时只关闭到它为止，不穿透到
     /// 更下层；它对应 B07 的 `role="dialog"`/`role="alertdialog"` +
     /// `modal={true}` 焦点作用域，本模型不复制焦点陷阱。
+    ///
+    /// 未显式调用 [`with_blocking`](Self::with_blocking) 时，模态项同时阻塞
+    /// 更低层序的快捷键。
     #[must_use]
     pub fn with_modal(mut self, modal: bool) -> Self {
         self.modal = modal;
+        self
+    }
+
+    /// 显式设置是否阻塞更低层序的快捷键。
+    ///
+    /// 默认跟随 `modal`：模态层暂停注册在它之下的快捷键，自身与更上层的快捷键
+    /// 仍运行。
+    #[must_use]
+    pub fn with_blocking(mut self, blocking: bool) -> Self {
+        self.blocking = Some(blocking);
+        self
+    }
+
+    /// 标记为持久层（例如 toast 区域）。
+    ///
+    /// 持久层始终位于所有模态与阻塞层之上：其中的按压不会 dismiss 任何层，
+    /// 持久层自身也不会被 Escape、外点、焦点离开或窗口失焦关闭。
+    #[must_use]
+    pub fn with_persistent(mut self, persistent: bool) -> Self {
+        self.persistent = persistent;
+        self
+    }
+
+    /// 设置用户关闭总门（`dismissible`）。
+    ///
+    /// 置为 `false` 时拒绝一切用户关闭原因（Escape、外点、焦点离开、窗口失焦、
+    /// 返回、滑动）；其中有意的关闭尝试会发出
+    /// [`PopupChange::DismissAttempted`](super::PopupChange::DismissAttempted)，
+    /// 焦点离开与窗口失焦则静默拒绝。Close 部件按下与程序化关闭始终不受此门限制。
+    #[must_use]
+    pub fn with_dismissible(mut self, dismissible: bool) -> Self {
+        self.dismissible = dismissible;
         self
     }
 
@@ -191,17 +297,75 @@ impl<T> PopupConfig<T> {
         self
     }
 
-    /// 设置指针外点是否关闭该项。
+    /// 设置指针外点是否关闭该项；`false` 等价于静默拒绝。
     #[must_use]
     pub fn with_outside_press_dismiss(mut self, dismiss: bool) -> Self {
-        self.dismiss_on_outside_press = dismiss;
+        self.dismiss_on_outside_press = if dismiss {
+            DismissPolicy::Allow
+        } else {
+            DismissPolicy::Refuse(DismissRefusal::Silent)
+        };
         self
     }
 
-    /// 设置 Escape 是否关闭该项。
+    /// 设置指针外点的关闭策略（允许、尝试拒绝或静默拒绝）。
+    #[must_use]
+    pub fn with_outside_press_policy(mut self, policy: DismissPolicy) -> Self {
+        self.dismiss_on_outside_press = policy;
+        self
+    }
+
+    /// 设置 Escape 是否关闭该项；`false` 等价于静默拒绝。
     #[must_use]
     pub fn with_escape_dismiss(mut self, dismiss: bool) -> Self {
-        self.dismiss_on_escape = dismiss;
+        self.dismiss_on_escape = if dismiss {
+            DismissPolicy::Allow
+        } else {
+            DismissPolicy::Refuse(DismissRefusal::Silent)
+        };
+        self
+    }
+
+    /// 设置 Escape 的关闭策略（允许、尝试拒绝或静默拒绝）。
+    #[must_use]
+    pub fn with_escape_policy(mut self, policy: DismissPolicy) -> Self {
+        self.dismiss_on_escape = policy;
+        self
+    }
+
+    /// 设置系统返回手势是否关闭该项；`false` 等价于静默拒绝。
+    #[must_use]
+    pub fn with_back_dismiss(mut self, dismiss: bool) -> Self {
+        self.dismiss_on_back = if dismiss {
+            DismissPolicy::Allow
+        } else {
+            DismissPolicy::Refuse(DismissRefusal::Silent)
+        };
+        self
+    }
+
+    /// 设置系统返回手势的关闭策略。
+    #[must_use]
+    pub fn with_back_policy(mut self, policy: DismissPolicy) -> Self {
+        self.dismiss_on_back = policy;
+        self
+    }
+
+    /// 设置滑动手势是否关闭该项；`false` 等价于静默拒绝。
+    #[must_use]
+    pub fn with_swipe_dismiss(mut self, dismiss: bool) -> Self {
+        self.dismiss_on_swipe = if dismiss {
+            DismissPolicy::Allow
+        } else {
+            DismissPolicy::Refuse(DismissRefusal::Silent)
+        };
+        self
+    }
+
+    /// 设置滑动手势的关闭策略。
+    #[must_use]
+    pub fn with_swipe_policy(mut self, policy: DismissPolicy) -> Self {
+        self.dismiss_on_swipe = policy;
         self
     }
 
@@ -209,6 +373,13 @@ impl<T> PopupConfig<T> {
     #[must_use]
     pub fn with_focus_loss_dismiss(mut self, dismiss: bool) -> Self {
         self.dismiss_on_focus_loss = dismiss;
+        self
+    }
+
+    /// 设置窗口失焦时是否关闭；默认不关闭，被拒绝时始终静默。
+    #[must_use]
+    pub fn with_window_blur_dismiss(mut self, dismiss: bool) -> Self {
+        self.dismiss_on_window_blur = dismiss;
         self
     }
 
@@ -264,6 +435,24 @@ impl<T> PopupConfig<T> {
         self.modal
     }
 
+    /// 是否阻塞更低层序的快捷键；未显式覆盖时跟随 `modal`。
+    pub const fn is_blocking(&self) -> bool {
+        match self.blocking {
+            Some(blocking) => blocking,
+            None => self.modal,
+        }
+    }
+
+    /// 是否为持久层。
+    pub const fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// 是否允许用户关闭（`dismissible`）。
+    pub const fn is_dismissible(&self) -> bool {
+        self.dismissible
+    }
+
     /// 焦点恢复策略。
     pub const fn focus_restore(&self) -> FocusRestore {
         self.focus_restore
@@ -286,17 +475,42 @@ impl<T> PopupConfig<T> {
 
     /// 指针外点是否关闭。
     pub const fn dismisses_on_outside_press(&self) -> bool {
+        self.dismiss_on_outside_press.is_allowed()
+    }
+
+    /// 指针外点的完整关闭策略。
+    pub const fn outside_press_policy(&self) -> DismissPolicy {
         self.dismiss_on_outside_press
     }
 
     /// Escape 是否关闭。
     pub const fn dismisses_on_escape(&self) -> bool {
+        self.dismiss_on_escape.is_allowed()
+    }
+
+    /// Escape 的完整关闭策略。
+    pub const fn escape_policy(&self) -> DismissPolicy {
         self.dismiss_on_escape
+    }
+
+    /// 系统返回手势的关闭策略。
+    pub const fn back_policy(&self) -> DismissPolicy {
+        self.dismiss_on_back
+    }
+
+    /// 滑动手势的关闭策略。
+    pub const fn swipe_policy(&self) -> DismissPolicy {
+        self.dismiss_on_swipe
     }
 
     /// 焦点离开是否关闭。
     pub const fn dismisses_on_focus_loss(&self) -> bool {
         self.dismiss_on_focus_loss
+    }
+
+    /// 窗口失焦是否关闭。
+    pub const fn dismisses_on_window_blur(&self) -> bool {
+        self.dismiss_on_window_blur
     }
 
     /// 锚点隐藏是否关闭。

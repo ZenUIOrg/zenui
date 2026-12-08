@@ -44,7 +44,7 @@ use zenui_runtime::{MountPlan, MountResult};
 ///     <DatePicker
 ///         label="Release date"
 ///         date={Option::<CivilDate>::None}
-///         on_change={|date: Option<CivilDate>| println!("{date:?}")}
+///         on_change={|date: Option<CivilDate>, _details| println!("{date:?}")}
 ///         options={DatePickerOptions::new()
 ///             .locale(LocaleProvider::new(Locale::EnUs))
 ///             .today(CivilDate::from_ymd(2026, 3, 14).expect("date"))}

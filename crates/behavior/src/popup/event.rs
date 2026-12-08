@@ -253,35 +253,68 @@ pub enum PopupEvent {
         /// 是否禁用。
         disabled: bool,
     },
-    /// 同步模态标记；影响之后的外点屏障顺序。
+    /// 同步模态标记；影响之后的外点屏障顺序，未显式覆盖 `blocking` 时也
+    /// 同步阻塞行为。
     SetModal {
         /// 目标项。
         id: PopupId,
         /// 是否模态。
         modal: bool,
     },
+    /// 同步用户关闭总门（`dismissible`）；`false` 时拒绝用户关闭并按原因决定
+    /// 是否发出 [`PopupChange::DismissAttempted`]。
+    SetDismissible {
+        /// 目标项。
+        id: PopupId,
+        /// 是否允许用户关闭。
+        dismissible: bool,
+    },
+    /// 同步是否阻塞更低层序的快捷键；`None` 恢复为跟随 `modal`。
+    SetBlocking {
+        /// 目标项。
+        id: PopupId,
+        /// 阻塞覆盖值。
+        blocking: Option<bool>,
+    },
     /// Escape。
     ///
-    /// 只作用于打开顺序最上层的项；该项禁用 Escape 关闭时事件被消费，
-    /// 不会穿透到更下层。没有打开的项时是静默无操作。
+    /// 只作用于打开顺序最上层的项；该项拒绝 Escape 时事件被消费，不会穿透到
+    /// 更下层，并按策略决定是否发出 [`PopupChange::DismissAttempted`]。没有
+    /// 打开的项时是静默无操作。
     Escape,
+    /// 系统返回手势。
+    ///
+    /// 只作用于打开顺序最上层的项；规则与 [`PopupEvent::Escape`] 对称。
+    Back,
+    /// 对指定层的滑动关闭手势（例如抽屉或边缘面板的拖曳关闭）。
+    Swipe {
+        /// 目标项。
+        id: PopupId,
+    },
     /// 指针按在 overlay 之外。
     ///
-    /// `hit` 是命中点所在的最内层打开项（页面或 backdrop 为 `None`）。
-    /// 模型从最上层向下关闭可外点关闭的项，遇到 `hit` 停止；模态项无论
-    /// 是否允许 backdrop 关闭都形成屏障，屏障以下不再关闭。
+    /// `hit` 是命中点所在的最内层打开项或持久层（页面或 backdrop 为 `None`）。
+    /// 命中持久层（或其子层）时不关闭任何层；否则从最上层向下处理可外点关闭的
+    /// 项，遇到包含 `hit` 的层停止；模态项无论是否允许外点关闭都形成屏障，
+    /// 屏障以下不再关闭。
     OutsidePress {
-        /// 命中点所在的最内层打开项；没有命中任何 overlay 时为 `None`。
+        /// 命中点所在的最内层打开项或持久层；没有命中任何层时为 `None`。
         hit: Option<PopupId>,
     },
     /// 焦点移动。
     ///
     /// `to` 是焦点新位置所在的最内层打开项；焦点落到页面时为 `None`。
     /// 对每个允许焦点离开关闭的项：`to` 在它的子树内则保持，否则关闭。
+    /// 被拒绝时始终静默，不发出 [`PopupChange::DismissAttempted`]。
     FocusChanged {
         /// 焦点新位置所在的最内层打开项。
         to: Option<PopupId>,
     },
+    /// 窗口失去焦点（例如点击到另一个窗口）。
+    ///
+    /// 从最上层向下检查每个打开项的 `dismiss_on_window_blur` 与 `dismissible`
+    /// 策略；被拒绝时始终静默，不发出 [`PopupChange::DismissAttempted`]。
+    WindowBlur,
     /// 已提交场景报告锚点可见性。
     ///
     /// 适配器只读取 `ResolvedPlacement::anchor_visible()`，不在行为层重新
@@ -367,6 +400,16 @@ pub enum PopupChange {
         /// 目标项。
         id: PopupId,
         /// 当前最强提案的原因；后续更强提案会再发一条。
+        reason: ChangeReason,
+    },
+    /// 一次有意的关闭尝试被 `dismissible` 或 `DismissRefusal::Attempt` 拒绝。
+    ///
+    /// 只在原因属于有意关闭尝试（`EscapeKey`、`OutsidePress`、`Back`、
+    /// `Swipe`）时发出；`FocusOut` 与 `WindowBlur` 被拒绝时从不发出此变化。
+    DismissAttempted {
+        /// 拒绝该次尝试的项。
+        id: PopupId,
+        /// 被拒绝的关闭原因。
         reason: ChangeReason,
     },
 }

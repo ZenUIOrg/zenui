@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::Signal;
 use zenui_style::Length;
 
@@ -136,24 +137,25 @@ impl From<Signal<Vec<DataGridSortKey>>> for DataGridSort {
     }
 }
 
-/// 排序变化回调：表头手势产生的完整排序键序列。
+/// 排序变化回调：表头手势产生新的完整排序键列表与变更细节。
 ///
-/// 非受控模式在组件提交后调用；受控模式在提案时调用，组件不写父级 signal。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。
 #[derive(Clone)]
-pub struct DataGridSortChange(Rc<dyn Fn(Vec<DataGridSortKey>)>);
+pub struct DataGridSortChange(Rc<dyn Fn(Vec<DataGridSortKey>, ChangeDetails)>);
 
 impl DataGridSortChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Vec<DataGridSortKey>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Vec<DataGridSortKey>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
-    pub(crate) fn call(&self, keys: Vec<DataGridSortKey>) {
-        (self.0)(keys);
+    pub(crate) fn call(&self, keys: Vec<DataGridSortKey>, details: ChangeDetails) {
+        (self.0)(keys, details);
     }
 }
 
-impl<F: Fn(Vec<DataGridSortKey>) + 'static> From<F> for DataGridSortChange {
+impl<F: Fn(Vec<DataGridSortKey>, ChangeDetails) + 'static> From<F> for DataGridSortChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -305,27 +307,27 @@ impl<const N: usize> From<[(String, Length); N]> for DataGridColumnWidths {
 }
 
 /// 列宽回调的共享签名；公开构造只经 [`DataGridWidthChange`]。
-type WidthHandler = dyn Fn(&str, Length);
+type WidthHandler = dyn Fn(&str, Length, ChangeDetails);
 
-/// 列宽变化回调：列键与夹取后的新宽度。
+/// 列宽变化回调：列键、夹取后的新宽度与变更细节。
 ///
-/// 非受控模式在组件提交后调用；受控模式在每次拖动步进或键盘调整时调用，
-/// 组件不写父级 signal。应用忽略提案时宽度保持父级权威值。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。
 #[derive(Clone)]
 pub struct DataGridWidthChange(Rc<WidthHandler>);
 
 impl DataGridWidthChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(&str, Length) + 'static) -> Self {
+    pub fn new(handler: impl Fn(&str, Length, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
-    pub(crate) fn call(&self, column: &str, width: Length) {
-        (self.0)(column, width);
+    pub(crate) fn call(&self, column: &str, width: Length, details: ChangeDetails) {
+        (self.0)(column, width, details);
     }
 }
 
-impl<F: Fn(&str, Length) + 'static> From<F> for DataGridWidthChange {
+impl<F: Fn(&str, Length, ChangeDetails) + 'static> From<F> for DataGridWidthChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -397,25 +399,25 @@ impl From<Signal<Vec<String>>> for DataGridColumnOrder {
     }
 }
 
-/// 列顺序变化回调：提交后的完整视觉顺序。
+/// 列顺序变化回调：提交或提案的完整视觉顺序与变更细节。
 ///
-/// 非受控模式在拖拽抬起或键盘移动后调用；受控模式在提案时调用，组件不写
-/// 父级 signal。
+/// 在非受控提交与受控提案生效之前调用；调用 [`ChangeDetails::cancel`] 在
+/// 非受控模式下阻止提交，在受控模式下撤回本次提案。
 #[derive(Clone)]
-pub struct DataGridOrderChange(Rc<dyn Fn(Vec<String>)>);
+pub struct DataGridOrderChange(Rc<dyn Fn(Vec<String>, ChangeDetails)>);
 
 impl DataGridOrderChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl Fn(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
-    pub(crate) fn call(&self, order: Vec<String>) {
-        (self.0)(order);
+    pub(crate) fn call(&self, order: Vec<String>, details: ChangeDetails) {
+        (self.0)(order, details);
     }
 }
 
-impl<F: Fn(Vec<String>) + 'static> From<F> for DataGridOrderChange {
+impl<F: Fn(Vec<String>, ChangeDetails) + 'static> From<F> for DataGridOrderChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -510,27 +512,29 @@ impl DataGridCellEdit {
 
 /// 单元格编辑的提交回调。
 ///
-/// 每次有效提交恰好调用一次；取消、未改变文本与被拒绝的编辑入口不调用。
+/// 在写回 Store 之前调用；调用 [`ChangeDetails::cancel`] 在 `Store` 策略下
+/// 阻止写回，在 `Proposal` 策略下撤回本次提案。取消编辑、未改变文本与被拒绝
+/// 的编辑入口不调用。
 #[derive(Clone)]
-pub struct DataGridEditHandler(Rc<dyn Fn(DataGridCellEdit)>);
+pub struct DataGridEditHandler(Rc<dyn Fn(DataGridCellEdit, ChangeDetails)>);
 
 impl DataGridEditHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(DataGridCellEdit) + 'static) -> Self {
+    pub fn new(handler: impl Fn(DataGridCellEdit, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 什么都不做的回调。
     pub fn none() -> Self {
-        Self::new(|_edit| {})
+        Self::new(|_edit, _details| {})
     }
 
-    pub(crate) fn call(&self, edit: DataGridCellEdit) {
-        (self.0)(edit);
+    pub(crate) fn call(&self, edit: DataGridCellEdit, details: ChangeDetails) {
+        (self.0)(edit, details);
     }
 }
 
-impl<F: Fn(DataGridCellEdit) + 'static> From<F> for DataGridEditHandler {
+impl<F: Fn(DataGridCellEdit, ChangeDetails) + 'static> From<F> for DataGridEditHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

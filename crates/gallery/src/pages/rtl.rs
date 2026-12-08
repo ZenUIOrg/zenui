@@ -46,7 +46,7 @@ pub(crate) fn RtlPage() -> MountResult<MountPlan> {
                     }),
                 ]}
                 selected={tab}
-                on_change={move |index: usize| tab.set(Some(index))}
+                on_change={move |index: usize, _| tab.set(Some(index))}
                 options={TabsOptions::default()}
             />
             <view class="flex-row gap-2 items-center p-3 bg-control rounded-md">

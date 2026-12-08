@@ -88,7 +88,7 @@ assert_eq!(
 | `Menu`/`DropdownMenu` | `MenuOptions`/`DropdownMenuOptions::direction` | 左右键打开/关闭子菜单的方向交换；子菜单贴物理行尾，方向性箭头镜像 |
 | `Tree` | `TreeOptions::direction` | `ArrowRight` 与 `ArrowLeft` 的展开/收起语义交换；行缩进是逻辑首子元素，方向性箭头镜像 |
 | `Calendar`/`DatePicker` | `CalendarOptions`/`DatePickerOptions::direction` | 左右键按天移动的方向交换；周/月布局由 locale 与布局方向决定 |
-| `Popover`/`Popconfirm` | 无方向选项；`side` 是物理边，`align` 是逻辑对齐 | 面板贴请求的物理 side；左右放置的箭头用物理 inset，不使用逻辑 `self-start`/`self-end`；`align` 的 start/end 随环境翻转 |
+| `Popover`/`Popconfirm` | 无方向选项；`side` 支持物理边与逻辑边（`start`/`end`/`inline-start`/`inline-end`），`align` 是逻辑对齐 | 物理 side 固定在声明物理侧，物理左右箭头用物理 inset 且不镜像；逻辑 side 与竖直边的 `align`（`start`/`end`）随环境方向翻转，逻辑行内边箭头用 `self-start`/`self-end` 与 `mirror-rtl` 自动翻转靠边侧与箭头朝向 |
 | `ToastHost` | `ToastOptions::direction` | 角位名是物理方向；选项把左/右角映射到逻辑 `start`/`end`，RTL 下物理角不变 |
 | `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `mirror-rtl`，RTL 下指向阅读方向 |
 | `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |

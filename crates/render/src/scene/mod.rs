@@ -1295,7 +1295,13 @@ impl Scene {
             return None;
         }
         let anchor = placement.anchor_rect()?;
-        let center = overlay::arrow_center(placement.side(), element.rect(), anchor, size)?;
+        let center = overlay::arrow_center(
+            placement.side(),
+            element.rect(),
+            anchor,
+            size,
+            placement.arrow_padding(),
+        )?;
         Some(PlacementArrow::new(placement.side(), center))
     }
 

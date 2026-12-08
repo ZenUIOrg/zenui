@@ -20,7 +20,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use zenui_behavior::drag::{DragBehavior, DragEvent};
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    resolve_source,
+};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
@@ -28,8 +31,8 @@ use zenui_behavior::selection::{
 };
 use zenui_core::model::RowId;
 use zenui_runtime::{
-    ClickEvent, ElementRef, Key, KeyEvent, MountError, PointerEvent, PointerEventKind, Read,
-    Signal, WheelEvent, element_ref, mount_cx, on_cleanup, signal,
+    ClickEvent, ElementRef, EventSource, Key, KeyEvent, MountError, PointerEvent, PointerEventKind,
+    Read, Signal, WheelEvent, element_ref, mount_cx, on_cleanup, signal,
 };
 use zenui_style::{Direction, Length};
 use zenui_view::{Modifiers, MouseButton, PointerType};
@@ -50,6 +53,7 @@ use super::entry::{
 use super::options::{DataGridEditMode, DataGridOptions};
 use super::sort::{OrderBook, sorted_order};
 
+mod drag;
 mod edit;
 
 /// 一个单元格地址：稳定行键 + 稳定列键。
@@ -892,7 +896,7 @@ impl GridInner {
 
     /// 提交排序值：重新推导显示顺序并写回 Store 顺序。
     fn commit_sort(&self, keys: Vec<DataGridSortKey>) {
-        self.commit_edit_for_gesture();
+        self.commit_edit_for_gesture(None);
         let was_empty = self.sort.get().is_empty();
         if was_empty && !keys.is_empty() {
             let current = self.info.borrow().iter().map(|row| row.key).collect();
@@ -933,13 +937,13 @@ impl GridInner {
         self.refresh();
     }
 
-    /// 排序手势：构造下一组排序键并提交或提案。
-    fn cycle_sort(&self, column: &str, additive: bool) {
+    /// 排序手势：构造下一组排序键，先回调并检查取消，再提交或收敛。
+    fn cycle_sort(&self, column: &str, additive: bool, source: Option<ChangeSource>) {
         let spec = self.spec(column);
         if spec.is_none_or(|spec| !spec.sortable) {
             return;
         }
-        self.commit_edit_for_gesture();
+        self.commit_edit_for_gesture(source);
         let current = self.sort.get();
         let position = current.iter().position(|key| key.column() == column);
         let next: Vec<DataGridSortKey> = if additive {
@@ -973,16 +977,21 @@ impl GridInner {
                 },
             }
         };
-        if self.sort_source.controlled().is_some() {
-            if let Some(handler) = &self.on_sort {
-                handler.call(next.clone());
+        let reason = ChangeReason::ItemPress;
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_sort {
+            handler.call(next.clone(), details.clone());
+        }
+        if details.is_canceled() {
+            if self.sort_source.controlled().is_some() {
+                self.sync_controlled();
             }
+            return;
+        }
+        if self.sort_source.controlled().is_some() {
             self.sync_controlled();
         } else {
-            self.commit_sort(next.clone());
-            if let Some(handler) = &self.on_sort {
-                handler.call(next);
-            }
+            self.commit_sort(next);
         }
     }
 
@@ -994,40 +1003,54 @@ impl GridInner {
             .clamp(spec.min_width, spec.max_width)
     }
 
-    /// 提案一个列宽；受控模式只通知，非受控模式提交到宽度信号。
-    fn propose_width(&self, column: &str, width: f32) {
+    /// 提案一个列宽；先回调并检查取消，受控模式只收敛，非受控模式提交到宽度信号。
+    fn propose_width(
+        &self,
+        column: &str,
+        width: f32,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         let Some(spec) = self.spec(column) else {
             return;
         };
         let width = quantize(spec.clamp(width));
-        if self.widths_source.controlled().is_some() {
-            if let Some(handler) = &self.on_width {
-                handler.call(column, width);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_width {
+            handler.call(column, width, details.clone());
+        }
+        if details.is_canceled() {
+            if self.widths_source.controlled().is_some() {
+                self.sync_controlled();
             }
+            return;
+        }
+        if self.widths_source.controlled().is_some() {
             self.sync_controlled();
         } else {
             let next = self.widths.get().with(column, width);
             if next != self.widths.get() {
                 self.widths.set(next);
             }
-            if let Some(handler) = &self.on_width {
-                handler.call(column, width);
-            }
         }
     }
 
-    fn propose_order(&self, next: Vec<String>) {
+    fn propose_order(&self, next: Vec<String>, reason: ChangeReason, source: Option<ChangeSource>) {
         let next = normalize_order(&self.specs, &next);
-        if self.order_source.controlled().is_some() {
-            if let Some(handler) = &self.on_order {
-                handler.call(next.clone());
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_order {
+            handler.call(next.clone(), details.clone());
+        }
+        if details.is_canceled() {
+            if self.order_source.controlled().is_some() {
+                self.sync_controlled();
             }
+            return;
+        }
+        if self.order_source.controlled().is_some() {
             self.sync_controlled();
         } else {
-            self.set_order(next.clone());
-            if let Some(handler) = &self.on_order {
-                handler.call(next);
-            }
+            self.set_order(next);
         }
     }
 
@@ -1041,35 +1064,90 @@ impl GridInner {
         }
     }
 
-    fn emit_change(&self, proposal: Vec<TableRowKey>) {
-        if self.selected_source.controlled().is_some() {
-            self.on_select.call(proposal);
-            self.sync_controlled();
-        } else {
-            let keys = self.model.borrow().selected().to_vec();
-            self.on_select.call(keys);
+    fn commit_selection_or_cancel(
+        &self,
+        next_model: SelectionModel<TableRowKey>,
+        selection_changed: bool,
+        proposal: Vec<TableRowKey>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if selection_changed {
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            let value = if self.selected_source.controlled().is_some() {
+                proposal
+            } else {
+                next_model.selected().to_vec()
+            };
+            self.on_select.call(value, details.clone());
+            if details.is_canceled() {
+                if self.selected_source.controlled().is_some() {
+                    self.sync_controlled();
+                }
+                return false;
+            }
         }
+        *self.model.borrow_mut() = next_model;
+        if selection_changed && self.selected_source.controlled().is_some() {
+            self.sync_controlled();
+        }
+        true
     }
 
     fn settle(
         &self,
+        next_model: SelectionModel<TableRowKey>,
         update: SelectionUpdate<TableRowKey>,
         before_active: Option<TableRowKey>,
         force_focus: Option<TableRowKey>,
-    ) {
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        self.settle_with_column(
+            next_model,
+            update,
+            before_active,
+            force_focus,
+            None,
+            reason,
+            source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_with_column(
+        &self,
+        next_model: SelectionModel<TableRowKey>,
+        update: SelectionUpdate<TableRowKey>,
+        before_active: Option<TableRowKey>,
+        force_focus: Option<TableRowKey>,
+        next_column: Option<String>,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if !self.commit_selection_or_cancel(
+            next_model,
+            update.selection_changed(),
+            update.selection().to_vec(),
+            reason,
+            source,
+        ) {
+            return false;
+        }
+        if let Some(column) = next_column {
+            *self.active_column.borrow_mut() = Some(column);
+        }
         self.remember_active();
         self.refresh();
-        if update.selection_changed() {
-            self.emit_change(update.selection().to_vec());
-        }
         let after = self.active_row();
         let focus = force_focus.or_else(|| (after != before_active).then_some(after).flatten());
         if let Some(key) = focus {
             self.focus_row_cell(key);
         }
+        true
     }
 
-    fn activate_keyboard(&self, modifiers: Modifiers, enter: bool) {
+    fn activate_keyboard(&self, modifiers: Modifiers, enter: bool, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
@@ -1085,28 +1163,43 @@ impl GridInner {
             return;
         }
         let before = Some(key);
-        let update = self
-            .model
-            .borrow_mut()
-            .apply(SelectionEvent::Keyboard { key, modifiers });
-        self.settle(update, before, Some(key));
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(SelectionEvent::Keyboard { key, modifiers });
+        if !self.settle(
+            next_model,
+            update,
+            before,
+            Some(key),
+            ChangeReason::ItemPress,
+            source,
+        ) {
+            return;
+        }
         if enter {
             self.on_activate.call(key);
         }
     }
 
-    fn select_all(&self) {
+    fn select_all(&self, source: Option<ChangeSource>) {
         if !self.multiple || self.is_disabled() || self.is_read_only() {
             return;
         }
         self.sync_membership();
         self.sync_controlled();
         let before = self.active_row();
-        let update = self.model.borrow_mut().select_all();
-        self.settle(update, before, None);
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.select_all();
+        self.settle(
+            next_model,
+            update,
+            before,
+            None,
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
-    fn typeahead(&self, text: String) {
+    fn typeahead(&self, text: String, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
@@ -1131,8 +1224,16 @@ impl GridInner {
             self.focus_row_cell(key);
         } else {
             let before = self.active_row();
-            let update = self.model.borrow_mut().replace(key);
-            self.settle(update, before, None);
+            let mut next_model = self.model.borrow().clone();
+            let update = next_model.replace(key);
+            self.settle(
+                next_model,
+                update,
+                before,
+                None,
+                ChangeReason::ListNavigation,
+                source,
+            );
         }
     }
 
@@ -1142,6 +1243,7 @@ impl GridInner {
         motion: SelectionMove,
         modifiers: Modifiers,
         steps: usize,
+        source: Option<ChangeSource>,
     ) -> Option<TableRowKey> {
         if self.is_disabled() {
             return self.active_row();
@@ -1151,21 +1253,29 @@ impl GridInner {
         let before = self.active_row();
         let mut selection_changed = false;
         let mut proposal = Vec::new();
-        {
-            let mut model = self.model.borrow_mut();
-            for _ in 0..steps.max(1) {
-                let update = model.apply(SelectionEvent::MoveActive { motion, modifiers });
-                if update.selection_changed() {
-                    selection_changed = true;
-                    proposal = update.selection().to_vec();
-                }
+        let mut next_model = self.model.borrow().clone();
+        for _ in 0..steps.max(1) {
+            let update = next_model.apply(SelectionEvent::MoveActive { motion, modifiers });
+            if update.selection_changed() {
+                selection_changed = true;
+                proposal = update.selection().to_vec();
             }
+        }
+        if selection_changed && !self.is_read_only() {
+            if !self.commit_selection_or_cancel(
+                next_model,
+                true,
+                proposal,
+                ChangeReason::ListNavigation,
+                source,
+            ) {
+                return self.active_row();
+            }
+        } else {
+            *self.model.borrow_mut() = next_model;
         }
         self.remember_active();
         self.refresh();
-        if selection_changed && !self.is_read_only() {
-            self.emit_change(proposal);
-        }
         let after = self.active_row();
         if after != before
             && let Some(key) = after
@@ -1185,6 +1295,7 @@ impl GridInner {
         let Some(column) = self.slot_layout.get().column_at(slot).map(str::to_owned) else {
             return;
         };
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
         if self.editing_addr().is_some() {
             if self
                 .editing_addr()
@@ -1193,7 +1304,7 @@ impl GridInner {
                 // 编辑器内部的点击保留 caret 与选择，不再触发单元格手势。
                 return;
             }
-            self.commit_edit(false);
+            self.commit_edit(false, source);
         }
         if self.row_disabled(row) {
             return;
@@ -1219,19 +1330,29 @@ impl GridInner {
             row,
             column: column.clone(),
         };
-        self.model.borrow_mut().set_active(row);
-        *self.active_column.borrow_mut() = Some(column);
-        self.refresh();
         if self.is_read_only() {
+            self.model.borrow_mut().set_active(row);
+            *self.active_column.borrow_mut() = Some(column);
+            self.refresh();
             self.focus_cell(&addr);
             return;
         }
         let before = Some(row);
-        let update = self.model.borrow_mut().apply(SelectionEvent::Pointer {
+        let mut next_model = self.model.borrow().clone();
+        next_model.set_active(row);
+        let update = next_model.apply(SelectionEvent::Pointer {
             key: row,
             modifiers: event.modifiers(),
         });
-        self.settle(update, before, Some(row));
+        self.settle_with_column(
+            next_model,
+            update,
+            before,
+            Some(row),
+            Some(column),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
     pub(crate) fn on_row_click(&self, row: TableRowKey, event: &mut ClickEvent) {
@@ -1262,8 +1383,17 @@ impl GridInner {
             return;
         }
         let before = self.active_row();
-        let update = self.model.borrow_mut().apply(SelectionEvent::Toggle(row));
-        self.settle(update, before, Some(row));
+        let source = Some(ChangeSource::of_input(event.source(), None));
+        let mut next_model = self.model.borrow().clone();
+        let update = next_model.apply(SelectionEvent::Toggle(row));
+        self.settle(
+            next_model,
+            update,
+            before,
+            Some(row),
+            ChangeReason::ItemPress,
+            source,
+        );
     }
 
     fn is_loading(&self) -> bool {
@@ -1343,7 +1473,7 @@ impl GridInner {
         self.set_active_column_at(target);
     }
 
-    fn grid_edge(&self, last: bool) {
+    fn grid_edge(&self, last: bool, source: Option<ChangeSource>) {
         if self.is_disabled() {
             return;
         }
@@ -1354,7 +1484,12 @@ impl GridInner {
         } else {
             SelectionMove::First
         };
-        let row = self.navigate_row(motion, Modifiers::new(false, false, false, false), 1);
+        let row = self.navigate_row(
+            motion,
+            Modifiers::new(false, false, false, false),
+            1,
+            source,
+        );
         self.edge_column(last);
         if let Some(row) = row {
             self.focus_row_cell(row);
@@ -1374,11 +1509,12 @@ impl GridInner {
         if modifiers.alt() || modifiers.meta() || self.is_loading() {
             return;
         }
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::ArrowUp => {
                 event.consume();
                 let before = self.active_row();
-                let after = self.navigate_row(SelectionMove::Previous, modifiers, 1);
+                let after = self.navigate_row(SelectionMove::Previous, modifiers, 1, source);
                 if after == before
                     && let Some(column) = self.active_column()
                 {
@@ -1387,7 +1523,7 @@ impl GridInner {
             }
             Key::ArrowDown => {
                 event.consume();
-                self.navigate_row(SelectionMove::Next, modifiers, 1);
+                self.navigate_row(SelectionMove::Next, modifiers, 1, source);
             }
             Key::ArrowLeft => {
                 event.consume();
@@ -1407,7 +1543,8 @@ impl GridInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate_row(SelectionMove::Previous, modifiers, self.page_size);
+                let key =
+                    self.navigate_row(SelectionMove::Previous, modifiers, self.page_size, source);
                 let mounted = key
                     .zip(self.active_column())
                     .is_some_and(|(row, column)| self.cell_mounted(row, &column));
@@ -1419,7 +1556,7 @@ impl GridInner {
                 if modifiers.control() || modifiers.meta() {
                     return;
                 }
-                let key = self.navigate_row(SelectionMove::Next, modifiers, self.page_size);
+                let key = self.navigate_row(SelectionMove::Next, modifiers, self.page_size, source);
                 let mounted = key
                     .zip(self.active_column())
                     .is_some_and(|(row, column)| self.cell_mounted(row, &column));
@@ -1430,7 +1567,7 @@ impl GridInner {
             Key::Home => {
                 event.consume();
                 if modifiers.control() || modifiers.meta() {
-                    self.grid_edge(false);
+                    self.grid_edge(false, source);
                 } else {
                     self.edge_column(false);
                 }
@@ -1438,7 +1575,7 @@ impl GridInner {
             Key::End => {
                 event.consume();
                 if modifiers.control() || modifiers.meta() {
-                    self.grid_edge(true);
+                    self.grid_edge(true, source);
                 } else {
                     self.edge_column(true);
                 }
@@ -1446,13 +1583,13 @@ impl GridInner {
             Key::Space => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate_keyboard(modifiers, false);
+                    self.activate_keyboard(modifiers, false, source);
                 }
             }
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.activate_keyboard(modifiers, true);
+                    self.activate_keyboard(modifiers, true, source);
                 }
             }
             Key::Function(2) => {
@@ -1465,12 +1602,12 @@ impl GridInner {
                 if modifiers.control() || modifiers.meta() {
                     if character.eq_ignore_ascii_case(&'a') {
                         event.consume();
-                        self.select_all();
+                        self.select_all(source);
                     }
                     return;
                 }
                 event.consume();
-                self.typeahead(character.to_string());
+                self.typeahead(character.to_string(), source);
             }
             _ => {}
         }
@@ -1484,11 +1621,12 @@ impl GridInner {
         let Some(column) = self.slot_layout.get().column_at(slot).map(str::to_owned) else {
             return;
         };
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::Enter | Key::Space => {
                 event.consume();
                 if !event.repeat() {
-                    self.cycle_sort(&column, modifiers.shift());
+                    self.cycle_sort(&column, modifiers.shift(), source);
                 }
             }
             Key::ArrowLeft | Key::ArrowRight if modifiers.alt() => {
@@ -1496,7 +1634,7 @@ impl GridInner {
                 let forward = matches!(event.key(), Key::ArrowRight);
                 let delta = self.horizontal_delta(forward);
                 let next = shift_column(&self.order.get(), &self.specs, &column, delta);
-                self.propose_order(next);
+                self.propose_order(next, ChangeReason::MoveKey, source);
                 self.focus_header(&column);
             }
             Key::ArrowLeft | Key::ArrowRight if modifiers.control() => {
@@ -1512,7 +1650,12 @@ impl GridInner {
                 let steps =
                     if forward { 1 } else { -1 } * if self.direction.is_rtl() { -1 } else { 1 };
                 let current = self.current_width(spec);
-                self.propose_width(&column, step_width(spec, current, steps, self.resize_step));
+                self.propose_width(
+                    &column,
+                    step_width(spec, current, steps, self.resize_step),
+                    ChangeReason::StepKey,
+                    source,
+                );
             }
             Key::ArrowLeft | Key::ArrowRight => {
                 event.consume();
@@ -1593,7 +1736,8 @@ impl GridInner {
             return;
         };
         event.consume();
-        self.cycle_sort(&column, event.modifiers().shift());
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.cycle_sort(&column, event.modifiers().shift(), source);
     }
 
     pub(crate) fn header_keydown(&self, slot: usize, event: &mut KeyEvent) {
@@ -1603,375 +1747,4 @@ impl GridInner {
     pub(crate) fn cell_keydown(&self, event: &mut KeyEvent) {
         self.body_key(event);
     }
-
-    fn apply_commands(&self, report: zenui_behavior::kernel::DispatchReport<Command<ElementRef>>) {
-        for command in report.into_commands() {
-            let _ = command.apply();
-        }
-    }
-
-    pub(crate) fn header_pointer(&self, slot: usize, event: &mut PointerEvent) {
-        match event.kind() {
-            PointerEventKind::Down => self.header_pointer_down(slot, event),
-            PointerEventKind::Move => self.header_pointer_move(slot, event),
-            PointerEventKind::Up => self.header_pointer_up(slot, event),
-            PointerEventKind::Cancel => self.header_pointer_cancel(slot, event),
-            PointerEventKind::Enter | PointerEventKind::Leave => {}
-        }
-    }
-
-    fn header_pointer_down(&self, slot: usize, event: &mut PointerEvent) {
-        if self.is_disabled() || self.is_loading() || !primary_pointer(event) {
-            return;
-        }
-        let Some(column) = self.slot_layout.get().column_at(slot).map(str::to_owned) else {
-            return;
-        };
-        self.commit_edit_for_gesture();
-        let order = self.order.get();
-        let Some(origin_visual) = order.iter().position(|candidate| *candidate == column) else {
-            return;
-        };
-        let widths = order
-            .iter()
-            .map(|key| self.spec(key).map_or(0.0, |spec| self.current_width(spec)))
-            .collect();
-        *self.reorder.borrow_mut() = Some(ReorderSession {
-            column,
-            slot,
-            origin_visual,
-            cell_x: event.target_rect().x(),
-            direction: self.direction,
-            widths,
-        });
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.header_drags[slot],
-            DragEvent::PointerDown {
-                pointer_id: event.pointer_id(),
-                primary: primary_pointer(event),
-                position: event.position(),
-            },
-        );
-        self.apply_commands(report);
-        if !self
-            .drag_host
-            .borrow()
-            .state(&self.header_drags[slot])
-            .is_some_and(|state| state.is_active())
-        {
-            *self.reorder.borrow_mut() = None;
-        }
-    }
-
-    fn header_pointer_move(&self, slot: usize, event: &mut PointerEvent) {
-        if self
-            .reorder
-            .borrow()
-            .as_ref()
-            .is_none_or(|session| session.slot != slot)
-        {
-            return;
-        }
-        let pointer_id = event.pointer_id();
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.header_drags[slot],
-            DragEvent::PointerMove {
-                pointer_id,
-                position: event.position(),
-            },
-        );
-        self.apply_commands(report);
-        let dragging = self
-            .drag_host
-            .borrow()
-            .state(&self.header_drags[slot])
-            .is_some_and(|state| state.is_dragging());
-        if !dragging {
-            return;
-        }
-        let pointer_x = event.position().x();
-        let target = {
-            let session = self.reorder.borrow();
-            let Some(session) = session.as_ref() else {
-                return;
-            };
-            reorder_target(session, pointer_x)
-        };
-        let changed = {
-            let mut preview = self.preview.borrow_mut();
-            let next = {
-                let session = self.reorder.borrow();
-                let session = session.as_ref().expect("the session is checked above");
-                (target != session.origin_visual).then(|| (session.column.clone(), target))
-            };
-            if *preview == next {
-                false
-            } else {
-                *preview = next;
-                true
-            }
-        };
-        if changed {
-            self.relayout(false);
-        }
-    }
-
-    fn header_pointer_up(&self, slot: usize, event: &mut PointerEvent) {
-        let Some(session) = self.reorder.borrow_mut().take() else {
-            return;
-        };
-        if session.slot != slot {
-            *self.reorder.borrow_mut() = Some(session);
-            return;
-        }
-        let was_dragging = self
-            .drag_host
-            .borrow()
-            .state(&self.header_drags[slot])
-            .is_some_and(|state| state.is_dragging());
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.header_drags[slot],
-            DragEvent::PointerUp {
-                pointer_id: event.pointer_id(),
-            },
-        );
-        self.apply_commands(report);
-        if was_dragging {
-            let preview = self.preview.borrow_mut().take();
-            let next = match preview {
-                Some((column, target)) => {
-                    move_column(&self.order.get(), &self.specs, &column, target)
-                }
-                None => self.order.get(),
-            };
-            self.relayout(false);
-            self.propose_order(next);
-            self.suppress_header_click.set(true);
-            self.focus_header(&session.column);
-        }
-    }
-
-    fn header_pointer_cancel(&self, slot: usize, event: &mut PointerEvent) {
-        let Some(session) = self.reorder.borrow_mut().take() else {
-            return;
-        };
-        if session.slot != slot {
-            *self.reorder.borrow_mut() = Some(session);
-            return;
-        }
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.header_drags[slot],
-            DragEvent::PointerCancel {
-                pointer_id: event.pointer_id(),
-            },
-        );
-        self.apply_commands(report);
-        if self.preview.borrow_mut().take().is_some() {
-            self.relayout(true);
-        }
-    }
-
-    pub(crate) fn separator_pointer(&self, slot: usize, event: &mut PointerEvent) {
-        match event.kind() {
-            PointerEventKind::Down => self.separator_pointer_down(slot, event),
-            PointerEventKind::Move => self.separator_pointer_move(slot, event),
-            PointerEventKind::Up => {
-                let Some(session) = self.resize.borrow_mut().take() else {
-                    return;
-                };
-                if session.slot != slot {
-                    *self.resize.borrow_mut() = Some(session);
-                    return;
-                }
-                let report = self.drag_host.borrow_mut().dispatch(
-                    &self.separator_drags[slot],
-                    DragEvent::PointerUp {
-                        pointer_id: event.pointer_id(),
-                    },
-                );
-                self.apply_commands(report);
-            }
-            PointerEventKind::Cancel => self.separator_pointer_cancel(slot, event),
-            PointerEventKind::Enter | PointerEventKind::Leave => {}
-        }
-    }
-
-    fn separator_pointer_down(&self, slot: usize, event: &mut PointerEvent) {
-        if self.is_disabled() || self.is_loading() || !primary_pointer(event) {
-            return;
-        }
-        let Some(column) = self.slot_layout.get().column_at(slot).map(str::to_owned) else {
-            return;
-        };
-        let Some(spec) = self.spec(&column) else {
-            return;
-        };
-        if !spec.resizable {
-            return;
-        }
-        self.commit_edit_for_gesture();
-        self.suppress_header_click.set(true);
-        *self.resize.borrow_mut() = Some(ResizeSession {
-            column: column.clone(),
-            slot,
-            start_x: event.position().x(),
-            start_width: self.current_width(spec),
-            direction: self.direction,
-        });
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.separator_drags[slot],
-            DragEvent::PointerDown {
-                pointer_id: event.pointer_id(),
-                primary: primary_pointer(event),
-                position: event.position(),
-            },
-        );
-        self.apply_commands(report);
-        if !self
-            .drag_host
-            .borrow()
-            .state(&self.separator_drags[slot])
-            .is_some_and(|state| state.is_active())
-        {
-            *self.resize.borrow_mut() = None;
-        }
-    }
-
-    fn separator_pointer_move(&self, slot: usize, event: &mut PointerEvent) {
-        let Some((column, start_x, start_width, direction)) = self
-            .resize
-            .borrow()
-            .as_ref()
-            .filter(|session| session.slot == slot)
-            .map(|session| {
-                (
-                    session.column.clone(),
-                    session.start_x,
-                    session.start_width,
-                    session.direction,
-                )
-            })
-        else {
-            return;
-        };
-        let pointer_id = event.pointer_id();
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.separator_drags[slot],
-            DragEvent::PointerMove {
-                pointer_id,
-                position: event.position(),
-            },
-        );
-        self.apply_commands(report);
-        let dragging = self
-            .drag_host
-            .borrow()
-            .state(&self.separator_drags[slot])
-            .is_some_and(|state| state.is_dragging());
-        if !dragging {
-            return;
-        }
-        let sign = if direction.is_rtl() { -1.0 } else { 1.0 };
-        let delta = (event.position().x() - start_x) * sign;
-        let Some(spec) = self.spec(&column) else {
-            return;
-        };
-        let width = spec.clamp(start_width + delta);
-        self.propose_width(&column, width);
-    }
-
-    fn separator_pointer_cancel(&self, slot: usize, event: &mut PointerEvent) {
-        let Some(session) = self.resize.borrow_mut().take() else {
-            return;
-        };
-        if session.slot != slot {
-            *self.resize.borrow_mut() = Some(session);
-            return;
-        }
-        let report = self.drag_host.borrow_mut().dispatch(
-            &self.separator_drags[slot],
-            DragEvent::PointerCancel {
-                pointer_id: event.pointer_id(),
-            },
-        );
-        self.apply_commands(report);
-        self.propose_width(&session.column, session.start_width);
-    }
-
-    /// 正文滚轮：水平增量或 Shift+垂直增量驱动水平列窗口。
-    pub(crate) fn body_wheel(&self, event: &mut WheelEvent) -> bool {
-        if self.is_loading() || self.window.is_none() {
-            return false;
-        }
-        let x = event.delta().x();
-        let y = event.delta().y();
-        let notches = if x != 0.0 {
-            x
-        } else if event.modifiers().shift() {
-            y
-        } else {
-            0.0
-        };
-        if notches == 0.0 {
-            return false;
-        }
-        let Some(count) = self.window_count() else {
-            return false;
-        };
-        let order = self.order.get();
-        let middle = middle_columns(&order, &self.specs);
-        if middle.is_empty() {
-            return false;
-        }
-        self.commit_edit_for_gesture();
-        let mut steps = if notches > 0.0 { 1 } else { -1 };
-        if self.direction.is_rtl() {
-            steps = -steps;
-        }
-        let first = *self.window_first.borrow();
-        let next = scroll_middle(first, steps, count, middle.len());
-        event.consume();
-        if next != first {
-            *self.window_first.borrow_mut() = next;
-            self.relayout(true);
-            self.refresh();
-        }
-        true
-    }
-}
-
-/// 指针位置对应的视觉列下标；`session` 记录按下时的列起点与宽度。
-fn reorder_target(session: &ReorderSession, pointer_x: f32) -> usize {
-    let count = session.widths.len();
-    if count == 0 {
-        return session.origin_visual;
-    }
-    let rtl = session.direction.is_rtl();
-    let mut best = session.origin_visual;
-    let mut best_distance = f32::INFINITY;
-    for index in 0..count {
-        let offset: f32 = if index == session.origin_visual {
-            0.0
-        } else if index > session.origin_visual {
-            session.widths[session.origin_visual + 1..=index]
-                .iter()
-                .sum()
-        } else {
-            -session.widths[index..session.origin_visual]
-                .iter()
-                .sum::<f32>()
-        };
-        let start = session.cell_x + if rtl { -offset } else { offset };
-        let width = session.widths[index];
-        if pointer_x >= start && pointer_x < start + width {
-            return index;
-        }
-        let center = start + width / 2.0;
-        let distance = (pointer_x - center).abs();
-        if distance < best_distance {
-            best_distance = distance;
-            best = index;
-        }
-    }
-    best
 }

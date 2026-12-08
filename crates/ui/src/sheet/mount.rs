@@ -11,9 +11,10 @@
 
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
-    BlurEvent, ElementRef, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read,
-    element_ref, mount_cx,
+    BlurEvent, ElementRef, EventSource, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent,
+    Read, element_ref, mount_cx,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
@@ -143,7 +144,9 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
     .attr(on_keydown({
         let controller = controller.clone();
         move |event: &mut KeyEvent| {
-            if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+            if event.key() == zenui_runtime::Key::Escape
+                && controller.escape_with_source(Some(ChangeSource::Keyboard))
+            {
                 event.consume();
             }
         }
@@ -151,7 +154,9 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
     .attr(on_keydown_bubble({
         let controller = controller.clone();
         move |event: &mut KeyEvent| {
-            if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+            if event.key() == zenui_runtime::Key::Escape
+                && controller.escape_with_source(Some(ChangeSource::Keyboard))
+            {
                 event.consume();
             }
         }
@@ -274,7 +279,8 @@ fn build_backdrop(controller: &SheetController, outside_dismiss: bool) -> PlanNo
     if outside_dismiss {
         let controller = controller.clone();
         attrs.push(on_pointer_down(move |event: &mut PointerEvent| {
-            controller.outside_press();
+            let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+            controller.outside_press_with_source(Some(source));
             event.consume();
         }));
     }
@@ -300,7 +306,9 @@ fn build_dismiss_layer(controller: &SheetController) -> PlanNode {
         vec![
             semantic_role(Role::Spacer),
             on_pointer_down(move |event: &mut PointerEvent| {
-                controller.outside_press();
+                let source =
+                    ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                controller.outside_press_with_source(Some(source));
                 event.consume();
             }),
         ],

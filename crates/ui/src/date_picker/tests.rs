@@ -34,7 +34,7 @@ fn alt() -> Modifiers {
 fn mount(date_value: DatePickerValue, options: DatePickerOptions) -> (Runtime, Log) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&log);
-    let handler = DatePickerHandler::new(move |date| capture.borrow_mut().push(date));
+    let handler = DatePickerHandler::new(move |date, _| capture.borrow_mut().push(date));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || {
@@ -313,7 +313,7 @@ fn a_controlled_date_waits_for_the_parent() {
     let capture = Rc::clone(&slot);
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&log);
-    let handler = DatePickerHandler::new(move |date| record.borrow_mut().push(date));
+    let handler = DatePickerHandler::new(move |date, _| record.borrow_mut().push(date));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || {
@@ -370,10 +370,10 @@ fn a_controlled_open_only_reports_the_proposal() {
             let mut nodes = mount_date_picker(
                 String::from("Release date"),
                 Some(date(2026, 3, 14)).into(),
-                DatePickerHandler::new(|_| {}),
+                DatePickerHandler::new(|_, _| {}),
                 DatePickerOptions::new()
                     .open(DatePickerOpen::Controlled(open))
-                    .on_open_change(DatePickerOpenChange::new(move |value| {
+                    .on_open_change(DatePickerOpenChange::new(move |value, _| {
                         record.borrow_mut().push(value);
                     })),
             )?
@@ -439,7 +439,7 @@ fn an_initial_date_outside_the_range_is_a_mount_error() {
         mount_date_picker(
             String::from("Release date"),
             Some(date(2026, 3, 1)).into(),
-            DatePickerHandler::new(|_| {}),
+            DatePickerHandler::new(|_, _| {}),
             DatePickerOptions::new().min(date(2026, 3, 10)),
         )
     });
@@ -485,7 +485,7 @@ fn a_controlled_date_converges_on_a_synchronous_parent_write() {
             mount_date_picker(
                 String::from("Release date"),
                 DatePickerValue::Controlled(selected),
-                DatePickerHandler::new(move |date| write.set(date)),
+                DatePickerHandler::new(move |date, _| write.set(date)),
                 DatePickerOptions::new(),
             )
         })

@@ -98,7 +98,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         options={DataGridOptions::new()
                             .disabled(true)
                             .body_max_height(px(72.0))}
-                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_select={move |_keys: Vec<TableRowKey>, _| {}}
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
@@ -124,7 +124,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             .read_only(true)
                             .sort(DataGridSort::ascending("score"))
                             .body_max_height(px(72.0))}
-                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_select={move |_keys: Vec<TableRowKey>, _| {}}
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
@@ -138,7 +138,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         options={DataGridOptions::new()
                             .loading(true)
                             .body_max_height(px(72.0))}
-                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_select={move |_keys: Vec<TableRowKey>, _| {}}
                         on_row_activate={move |_key: TableRowKey| {}}
                     />
                 </view>
@@ -177,7 +177,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <text class="text-sm font-semibold">"Calendar"</text>
                         <Calendar
                             selected={CalendarValue::Uncontrolled(Some(today))}
-                            on_change={|_date: Option<CivilDate>| {}}
+                            on_change={|_date: Option<CivilDate>, _| {}}
                             options={CalendarOptions::new().today(today)}
                         />
                     </view>
@@ -186,7 +186,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <DatePicker
                             label="Release date"
                             date={Some(today)}
-                            on_change={|_date: Option<CivilDate>| {}}
+                            on_change={|_date: Option<CivilDate>, _| {}}
                             options={DatePickerOptions::new().today(today)}
                         />
                         <text class="text-xs text-muted">"Typed dates accept the locale pattern or YYYY-MM-DD."</text>
@@ -201,7 +201,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             ]}
                             selected={SegmentedSelection::single("board")}
                             label="Layout"
-                            on_change={|_keys: Vec<String>| {}}
+                            on_change={|_keys: Vec<String>, _| {}}
                             options={SegmentedOptions::default()}
                         />
                         <Toolbar
@@ -243,8 +243,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             order={ReorderOrder::from(vec!["review", "draft", "done"])}
                             selected={ReorderSelection::from("draft")}
                             label="Workflow steps"
-                            on_reorder={|_order: Vec<String>| {}}
-                            on_select={|_key: Option<String>| {}}
+                            on_reorder={|_order: Vec<String>, _| {}}
+                            on_select={|_key: Option<String>, _| {}}
                             options={DragReorderOptions::new().row_height(20.0)}
                         />
                     </view>
@@ -255,7 +255,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         items={plan_items()}
                         selected={ListSelection::single("pro")}
                         label="Plan"
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                         options={SelectOptions::new().placeholder("Choose a plan")}
                         handle={SelectHandle::new()}
                     />
@@ -264,14 +264,14 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         selected={vec!["rust".to_owned(), "go".to_owned()]}
                         label="Languages"
                         options={ListboxOptions::new().multiple(true)}
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     />
                     <Listbox
                         items={language_items()}
                         selected={vec![] as Vec<String>}
                         label="Disabled languages"
                         options={ListboxOptions::new().multiple(true).disabled(true)}
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
@@ -282,8 +282,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         selected={TreeSelection::from("main")}
                         label="Project files"
                         options={TreeOptions::default().row_height(px(24.0)).max_height(px(144.0))}
-                        on_expand={|_: &[String]| {}}
-                        on_select={|_: Vec<String>| {}}
+                        on_expand={|_: &[String], _| {}}
+                        on_select={|_: Vec<String>, _| {}}
                     />
                     <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
                 </view>
@@ -295,8 +295,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         min={0.0}
                         max={100.0}
                         step={1.0}
-                        on_change={|_value: f64| {}}
-                        on_change_end={|_value: f64| {}}
+                        on_change={|_value: f64, _| {}}
+                        on_change_end={|_value: f64, _| {}}
                         options={SliderOptions::default().ticks(5)}
                     />
                     <RangeSlider
@@ -305,8 +305,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         min={0.0}
                         max={100.0}
                         step={5.0}
-                        on_change={|_low: f64, _high: f64| {}}
-                        on_change_end={|_low: f64, _high: f64| {}}
+                        on_change={|_low: f64, _high: f64, _| {}}
+                        on_change_end={|_low: f64, _high: f64, _| {}}
                         options={SliderOptions::default()}
                     />
                     <Slider
@@ -315,8 +315,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         min={0.0}
                         max={100.0}
                         step={1.0}
-                        on_change={|_value: f64| {}}
-                        on_change_end={|_value: f64| {}}
+                        on_change={|_value: f64, _| {}}
+                        on_change_end={|_value: f64, _| {}}
                         options={SliderOptions::default().read_only(true)}
                     />
                     <Slider
@@ -325,8 +325,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         min={0.0}
                         max={100.0}
                         step={1.0}
-                        on_change={|_value: f64| {}}
-                        on_change_end={|_value: f64| {}}
+                        on_change={|_value: f64, _| {}}
+                        on_change_end={|_value: f64, _| {}}
                         options={SliderOptions::default().disabled(true)}
                     />
                 </view>
@@ -338,7 +338,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         selected={ListSelection::single("apricot")}
                         items={fruit_items()}
                         on_input={|_next: String| {}}
-                        on_select={|_key: Option<String>| {}}
+                        on_select={|_key: Option<String>, _| {}}
                         options={ComboboxOptions::new().placeholder("Pick a fruit")}
                         handle={ComboboxHandle::new()}
                     />
@@ -348,7 +348,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         selected={ListSelection::single("apricot")}
                         items={fruit_items()}
                         on_input={|_next: String| {}}
-                        on_select={|_key: Option<String>| {}}
+                        on_select={|_key: Option<String>, _| {}}
                         options={ComboboxOptions::new().disabled(true)}
                         handle={ComboboxHandle::new()}
                     />
@@ -357,7 +357,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         value={ComboboxText::Uncontrolled(String::from("Ap"))}
                         items={fruit_items()}
                         on_input={|_next: String| {}}
-                        on_select={|_key: String| {}}
+                        on_select={|_key: String, _| {}}
                         options={AutocompleteOptions::new()
                             .placeholder("Search fruit")
                             .open(true)
@@ -378,8 +378,8 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                                 .checked(vec![String::from("main")])
                                 .row_height(px(24.0))
                                 .max_height(px(144.0))}
-                            on_expand={|_: &[String]| {}}
-                            on_select={|_: Vec<String>| {}}
+                            on_expand={|_: &[String], _| {}}
+                            on_select={|_: Vec<String>, _| {}}
                         />
                         <text class="text-xs text-muted">
                             "One checked leaf makes src and lib partial; two rows stay selected."
@@ -389,7 +389,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <text class="text-sm font-semibold">"Range calendar"</text>
                         <RangeCalendar
                             range={DateRange::new(range_start(), range_end())}
-                            on_change={|_range: Option<DateRange>| {}}
+                            on_change={|_range: Option<DateRange>, _| {}}
                             options={RangeCalendarOptions::new().today(range_end())}
                         />
                     </view>
@@ -398,7 +398,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <DateRangePicker
                             label="Report period"
                             range={DateRange::new(range_start(), range_end())}
-                            on_change={|_range: Option<DateRange>| {}}
+                            on_change={|_range: Option<DateRange>, _| {}}
                             options={DateRangePickerOptions::new().today(range_end())}
                         />
                         <TimePicker

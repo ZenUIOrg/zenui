@@ -14,6 +14,7 @@
 mod class;
 mod error;
 mod event;
+mod focus_event;
 mod gesture;
 mod handler;
 mod part;
@@ -30,7 +31,7 @@ pub use event::{
     ActivationId, AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, ChangeSubject,
     ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EnterFinishedEvent,
     Event, EventFlow, EventSource, EventTarget, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, InputEvent, Key, KeyEvent, Modifiers, MouseButton, Point, SubmitEvent,
+    FocusEvent, FocusOrigin, InputEvent, Key, KeyEvent, Modifiers, MouseButton, Point, SubmitEvent,
     WindowClosedEvent, WindowHiddenEvent, WindowTarget, chain_events, on_anchor_lost,
     on_anchor_visibility, on_blur, on_blur_value, on_change, on_change_bool, on_click,
     on_click_bubble, on_click_capture, on_click0, on_composition_cancel,

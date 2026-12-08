@@ -32,7 +32,7 @@ fn alt_arrow_up_closes_with_an_escape_key_reason() {
                     selected={ListSelection::from(Vec::<String>::new())}
                     items={vec![ListEntry::Option(ListOption::new("apple", "Apple"))]}
                     on_input={|_text: String| {}}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::default()}
                     handle={captured}
                 />

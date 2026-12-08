@@ -91,7 +91,7 @@ fn mount_grid(
                             selected={selection}
                             label="Rankings"
                             options={options}
-                            on_select={move |keys: Vec<TableRowKey>| log.borrow_mut().push(keys)}
+                            on_select={move |keys: Vec<TableRowKey>, _| log.borrow_mut().push(keys)}
                             on_row_activate={move |key: TableRowKey| activated.borrow_mut().push(key)}
                         />
                     }
@@ -283,7 +283,7 @@ fn f2_starts_editing_and_the_editor_takes_focus() {
     let mut harness = mount_grid(
         store.clone(),
         TableSelection::none(),
-        DataGridOptions::new().edit(DataGridEditMode::proposal(|_edit: DataGridCellEdit| {})),
+        DataGridOptions::new().edit(DataGridEditMode::proposal(|_edit: DataGridCellEdit, _| {})),
     );
     let cell = harness.element_id("Alpha");
     harness.runtime.focus_node(cell).expect("focus the cell");
@@ -442,13 +442,13 @@ fn ControlledSortProbe(
             label="Rankings"
             options={DataGridOptions::new()
                 .sort(sort)
-                .on_sort_change(move |keys: Vec<DataGridSortKey>| {
+                .on_sort_change(move |keys: Vec<DataGridSortKey>, _| {
                     handler_log.borrow_mut().push(keys.clone());
                     if accept {
                         sort.set(keys);
                     }
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -571,13 +571,13 @@ fn ControlledOrderProbe(
             label="Rankings"
             options={DataGridOptions::new()
                 .order(order)
-                .on_order_change(move |next: Vec<String>| {
+                .on_order_change(move |next: Vec<String>, _| {
                     handler_log.borrow_mut().push(next.clone());
                     if accept {
                         order.set(next);
                     }
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -708,10 +708,10 @@ fn ControlledWidthProbe(
             options={DataGridOptions::new()
                 .direction(direction)
                 .widths(widths)
-                .on_width_change(move |column: &str, width: zenui::style::Length| {
+                .on_width_change(move |column: &str, width: zenui::style::Length, _| {
                     log.borrow_mut().push((column.to_owned(), width));
                 })}
-            on_select={move |_keys: Vec<TableRowKey>| {}}
+            on_select={move |_keys: Vec<TableRowKey>, _| {}}
             on_row_activate={move |_key: TableRowKey| {}}
         />
     }
@@ -796,11 +796,371 @@ fn invalid_column_definitions_are_rejected() {
                     selected={TableSelection::none()}
                     label="Rankings"
                     options={DataGridOptions::new()}
-                    on_select={move |_keys: Vec<TableRowKey>| {}}
+                    on_select={move |_keys: Vec<TableRowKey>, _| {}}
                     on_row_activate={move |_key: TableRowKey| {}}
                 />
             }
         });
         assert!(mounted.is_err(), "invalid columns fail at mount");
     }
+}
+
+#[test]
+fn data_grid_callbacks_deliver_change_details_and_honour_cancel() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type SortSeen = Rc<RefCell<Vec<(Vec<DataGridSortKey>, ChangeReason, ChangeSource)>>>;
+    type WidthSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    type OrderSeen = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+    type EditSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+
+    let sort_seen: SortSeen = Rc::new(RefCell::new(Vec::new()));
+    let width_seen: WidthSeen = Rc::new(RefCell::new(Vec::new()));
+    let order_seen: OrderSeen = Rc::new(RefCell::new(Vec::new()));
+    let edit_seen: EditSeen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_sort = Rc::new(Cell::new(true));
+    let cancel_order = Rc::new(Cell::new(true));
+    let cancel_edit = Rc::new(Cell::new(true));
+
+    let store = sorted_store();
+    let options = DataGridOptions::new()
+        .on_sort_change({
+            let sort_seen = Rc::clone(&sort_seen);
+            let cancel_sort = Rc::clone(&cancel_sort);
+            move |keys: Vec<DataGridSortKey>, details: ChangeDetails| {
+                sort_seen
+                    .borrow_mut()
+                    .push((keys, details.reason(), details.source()));
+                if cancel_sort.get() {
+                    details.cancel();
+                }
+            }
+        })
+        .on_width_change({
+            let width_seen = Rc::clone(&width_seen);
+            move |col: &str, _width: zenui::style::Length, details: ChangeDetails| {
+                width_seen
+                    .borrow_mut()
+                    .push((col.to_owned(), details.reason(), details.source()));
+            }
+        })
+        .on_order_change({
+            let order_seen = Rc::clone(&order_seen);
+            let cancel_order = Rc::clone(&cancel_order);
+            move |order: Vec<String>, details: ChangeDetails| {
+                order_seen
+                    .borrow_mut()
+                    .push((order, details.reason(), details.source()));
+                if cancel_order.get() {
+                    details.cancel();
+                }
+            }
+        })
+        .edit(DataGridEditMode::store({
+            let edit_seen = Rc::clone(&edit_seen);
+            let cancel_edit = Rc::clone(&cancel_edit);
+            move |edit: DataGridCellEdit, details: ChangeDetails| {
+                edit_seen.borrow_mut().push((
+                    edit.value().to_owned(),
+                    details.reason(),
+                    details.source(),
+                ));
+                if cancel_edit.get() {
+                    details.cancel();
+                }
+            }
+        }));
+    let mut harness = mount_grid(store.clone(), TableSelection::none(), options);
+    let before_rows = row_labels(&harness);
+
+    // 1. 排序取消：UIA/点击列头触发 ItemPress + Virtual（click_node 走无障碍调用），cancel() 保持原行序。
+    let header = harness.element_id("Name");
+    harness.runtime.click_node(header).expect("click sort");
+    assert_eq!(
+        row_labels(&harness),
+        before_rows,
+        "canceled sort keeps order"
+    );
+    assert_eq!(
+        sort_seen.borrow().len(),
+        1,
+        "sort callback ran before commit"
+    );
+    assert_eq!(sort_seen.borrow()[0].1, ChangeReason::ItemPress);
+    assert_eq!(sort_seen.borrow()[0].2, ChangeSource::Virtual);
+
+    // 2. 键盘调整列宽：StepKey + Keyboard。
+    ctrl_arrow(&mut harness.runtime, "Team", Key::ArrowRight);
+    assert_eq!(
+        *width_seen.borrow(),
+        vec![(
+            String::from("team"),
+            ChangeReason::StepKey,
+            ChangeSource::Keyboard
+        )]
+    );
+
+    // 3. 键盘列重排取消：MoveKey + Keyboard，cancel() 保持原列序。
+    let team_before = column_index(&harness.runtime, "Team");
+    alt_arrow(&mut harness.runtime, "Team", Key::ArrowRight);
+    assert_eq!(
+        column_index(&harness.runtime, "Team"),
+        team_before,
+        "canceled reorder keeps column index"
+    );
+    assert_eq!(order_seen.borrow().len(), 1);
+    assert_eq!(order_seen.borrow()[0].1, ChangeReason::MoveKey);
+    assert_eq!(order_seen.borrow()[0].2, ChangeSource::Keyboard);
+
+    // 4. 单元格编辑取消：Enter 提交触发 InputCommit + Keyboard，cancel() 不写回 Store。
+    let cell = harness.element_id("y");
+    harness.runtime.focus_node(cell).expect("focus cell");
+    harness
+        .runtime
+        .keydown_node(cell, Key::Function(2))
+        .expect("start edit");
+    let editor = harness.element_id("Edit Team");
+    harness.runtime.select_all_node(editor).expect("select all");
+    harness
+        .runtime
+        .insert_text_node(editor, "Edited")
+        .expect("type edit");
+    harness
+        .runtime
+        .keydown_node(editor, Key::Enter)
+        .expect("commit edit");
+    assert_eq!(
+        *edit_seen.borrow(),
+        vec![(
+            String::from("Edited"),
+            ChangeReason::InputCommit,
+            ChangeSource::Keyboard
+        )]
+    );
+    assert!(
+        harness.snapshot().find_label("Edited").is_none(),
+        "canceled store edit must not overwrite the cell"
+    );
+}
+
+#[test]
+fn data_grid_editor_blur_commit_reports_keyboard_and_mouse_origin() {
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type EditSeen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let edit_seen: EditSeen = Rc::new(RefCell::new(Vec::new()));
+    let store = sorted_store();
+    let options = DataGridOptions::new().edit(DataGridEditMode::store({
+        let edit_seen = Rc::clone(&edit_seen);
+        move |edit: DataGridCellEdit, details: ChangeDetails| {
+            edit_seen.borrow_mut().push((
+                edit.value().to_owned(),
+                details.reason(),
+                details.source(),
+            ));
+        }
+    }));
+    let mut harness = mount_grid(store, TableSelection::none(), options);
+
+    // 1. F2 进入编辑，输入后按 Tab 失焦提交 -> InputCommit + Keyboard。
+    let cell = harness.element_id("y");
+    harness.runtime.focus_node(cell).expect("focus cell");
+    harness
+        .runtime
+        .keydown_node(cell, Key::Function(2))
+        .expect("start edit 1");
+    let editor = harness.element_id("Edit Team");
+    harness.runtime.select_all_node(editor).expect("select all");
+    harness
+        .runtime
+        .insert_text_node(editor, "BlurTab")
+        .expect("type tab edit");
+    harness.runtime.focus_next().expect("tab away to commit");
+
+    // 2. 再次进入编辑，鼠标按压列头失焦提交 -> InputCommit + Mouse。
+    let cell2 = harness.element_id("BlurTab");
+    harness.runtime.focus_node(cell2).expect("focus cell 2");
+    harness
+        .runtime
+        .keydown_node(cell2, Key::Function(2))
+        .expect("start edit 2");
+    let editor2 = harness.element_id("Edit Team");
+    harness
+        .runtime
+        .select_all_node(editor2)
+        .expect("select all 2");
+    harness
+        .runtime
+        .insert_text_node(editor2, "BlurMouse")
+        .expect("type mouse edit");
+    let header = harness.element_id("Name");
+    harness
+        .runtime
+        .dispatch_intent(Intent::press_with_pointer(
+            header,
+            TextPressHint::default(),
+            Modifiers::default(),
+            Some(PointerType::Mouse),
+        ))
+        .expect("mouse press header to blur commit");
+
+    assert_eq!(
+        *edit_seen.borrow(),
+        vec![
+            (
+                String::from("BlurTab"),
+                ChangeReason::InputCommit,
+                ChangeSource::Keyboard,
+            ),
+            (
+                String::from("BlurMouse"),
+                ChangeReason::InputCommit,
+                ChangeSource::Mouse,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn data_grid_canceled_cell_click_preserves_previous_active_column() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    let store = sorted_store();
+    let cancel_selection = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.declare_windows({
+        let store = store.clone();
+        let cancel_selection = Rc::clone(&cancel_selection);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let cancel_selection = Rc::clone(&cancel_selection);
+                view! {
+                    <DataGrid
+                        store={store}
+                        columns={columns()}
+                        selected={TableSelection::none()}
+                        label="CancelColumnGrid"
+                        options={DataGridOptions::new()}
+                        on_select={move |_keys: Vec<TableRowKey>, details: ChangeDetails| {
+                            if cancel_selection.get() {
+                                details.cancel();
+                            }
+                        }}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare cancel column grid window");
+    let window = rt.show("main").expect("show grid window");
+
+    let cell_id = |rt: &Runtime, win, label: &str| {
+        rt.presentation_of(win)
+            .expect("snapshot")
+            .elements()
+            .find(|el| {
+                matches!(el.semantics().role(), Some(Role::Cell | Role::RowHeader))
+                    && el.label() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("cell `{label}`"))
+            .id()
+    };
+
+    // 1. 先点击第一行第 1 列（"B" / Name 列）建立活动列 `name`。
+    let name_b_cell = cell_id(&rt, window, "B");
+    rt.click_node(name_b_cell).expect("click B cell");
+    assert_eq!(
+        rt.presentation_of(window).expect("snapshot").focus(),
+        Some(name_b_cell)
+    );
+
+    // 2. 开启选择取消并点击第二行第 2 列（"x" / Team 列）：取消后活动列必须保持在 `name`，
+    //    随后按 ArrowDown 聚焦的应仍是 Name 列（"C"）而非被污染的 Team 列（"x"）。
+    cancel_selection.set(true);
+    let team_x_cell = cell_id(&rt, window, "x");
+    rt.click_node(team_x_cell)
+        .expect("canceled click on Team cell");
+
+    cancel_selection.set(false);
+    rt.keydown_node(name_b_cell, Key::ArrowDown)
+        .expect("arrow down after canceled click");
+    let focused_label = rt
+        .presentation_of(window)
+        .expect("snapshot")
+        .focus()
+        .and_then(|id| {
+            rt.presentation_of(window)
+                .expect("snapshot")
+                .node(id)
+                .and_then(|node| node.label().map(str::to_owned))
+        });
+    assert_eq!(
+        focused_label.as_deref(),
+        Some("C"),
+        "canceled cell click must restore previous active_column instead of keeping the clicked column"
+    );
+
+    // 3. 受控选择模式：在 `on_select` 取消另一列单元格点击时同样不提前改写 `active_column`。
+    let store2 = sorted_store();
+    let cancel2 = Rc::new(Cell::new(false));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.declare_windows({
+        let store = store2.clone();
+        let cancel2 = Rc::clone(&cancel2);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let cancel2 = Rc::clone(&cancel2);
+                let sel_sig = signal(Vec::<TableRowKey>::new());
+                view! {
+                    <DataGrid
+                        store={store}
+                        columns={columns()}
+                        selected={sel_sig}
+                        label="ControlledCancelColumnGrid"
+                        options={DataGridOptions::new()}
+                        on_select={move |keys: Vec<TableRowKey>, details: ChangeDetails| {
+                            if cancel2.get() {
+                                details.cancel();
+                            } else {
+                                sel_sig.set(keys);
+                            }
+                        }}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare controlled cancel column grid");
+    let win2 = rt2.show("main").expect("show controlled grid");
+    let b2 = cell_id(&rt2, win2, "B");
+    rt2.click_node(b2).expect("select B");
+    cancel2.set(true);
+    let x2 = cell_id(&rt2, win2, "x");
+    rt2.click_node(x2).expect("canceled click x");
+    cancel2.set(false);
+    rt2.keydown_node(b2, Key::ArrowDown)
+        .expect("arrow down in controlled grid");
+    let focused2 = rt2
+        .presentation_of(win2)
+        .expect("snapshot")
+        .focus()
+        .and_then(|id| {
+            rt2.presentation_of(win2)
+                .expect("snapshot")
+                .node(id)
+                .and_then(|node| node.label().map(str::to_owned))
+        });
+    assert_eq!(
+        focused2.as_deref(),
+        Some("C"),
+        "controlled canceled cell click must keep previous active_column aligned"
+    );
 }

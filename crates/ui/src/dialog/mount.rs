@@ -7,13 +7,15 @@
 
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
-    BlurEvent, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read, element_ref,
+    BlurEvent, ClickEvent, EventSource, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent,
+    Read, element_ref,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    PlanNode, keyed_attr, on_blur, on_click0, on_focus, on_keydown, on_keydown_bubble,
+    PlanNode, keyed_attr, on_blur, on_click, on_focus, on_keydown, on_keydown_bubble,
     on_pointer_down, semantic_label, semantic_relation, semantic_role, semantic_state,
     style_background, style_width, styled_element, styled_element_with_ref,
 };
@@ -114,7 +116,9 @@ pub(crate) fn mount_dialog(
         .attr(on_keydown({
             let controller = controller.clone();
             move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+                if event.key() == zenui_runtime::Key::Escape
+                    && controller.escape_with_source(Some(ChangeSource::Keyboard))
+                {
                     event.consume();
                 }
             }
@@ -122,7 +126,9 @@ pub(crate) fn mount_dialog(
         .attr(on_keydown_bubble({
             let controller = controller.clone();
             move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+                if event.key() == zenui_runtime::Key::Escape
+                    && controller.escape_with_source(Some(ChangeSource::Keyboard))
+                {
                     event.consume();
                 }
             }
@@ -180,7 +186,8 @@ fn build_backdrop(controller: &DialogController, outside_dismiss: bool) -> PlanN
     if outside_dismiss {
         let controller = controller.clone();
         attrs.push(on_pointer_down(move |event: &mut PointerEvent| {
-            controller.outside_press();
+            let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+            controller.outside_press_with_source(Some(source));
             event.consume();
         }));
     }
@@ -212,13 +219,17 @@ pub(crate) fn alert_actions(
 
     let cancel_click = {
         let controller = controller.clone();
-        move || controller.close_pressed()
+        move |event: &mut ClickEvent| {
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
+            controller.close_pressed_with_source(Some(source));
+        }
     };
     let confirm_click = {
         let controller = controller.clone();
-        move || {
+        move |event: &mut ClickEvent| {
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
             on_confirm.call();
-            controller.close_pressed();
+            controller.close_pressed_with_source(Some(source));
         }
     };
 
@@ -226,7 +237,7 @@ pub(crate) fn alert_actions(
         "button",
         vec![
             semantic_label(Read::Static(cancel_label.clone())),
-            on_click0(cancel_click),
+            on_click(cancel_click),
         ],
         CANCEL_STYLES.as_slice(),
         Vec::new(),
@@ -236,7 +247,7 @@ pub(crate) fn alert_actions(
         "button",
         vec![
             semantic_label(Read::Static(confirm_label.clone())),
-            on_click0(confirm_click),
+            on_click(confirm_click),
         ],
         confirm_styles,
         Vec::new(),

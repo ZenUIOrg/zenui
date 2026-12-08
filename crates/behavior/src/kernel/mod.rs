@@ -13,13 +13,21 @@
 //! 引用与 cleanup；[`BehaviorHost::mount`] 在 owner 释放时把 host 置为停止，
 //! 之后的派发按 stale 忽略、计时器不再轮询。没有全局单例或进程级注册表。
 
+pub mod action;
 mod behavior;
 pub mod change;
 mod clock;
 mod command;
 mod context;
+pub mod controlled;
+pub mod controller;
 mod host;
+pub mod live;
 
+pub use action::{
+    ActionConfig, ActionDetails, ActionRunner, ActionTask, ActionTaskError, ActionToken,
+    DEFAULT_PENDING_ANNOUNCE_DELAY, DEFAULT_PENDING_ANNOUNCEMENT, SyncActionOutcome,
+};
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
 pub use change::{
     ChangeDetails, ChangeReason, ChangeSource, CommitDetails, is_dismiss_attempt, is_dismissal,
@@ -29,8 +37,17 @@ pub use change::{
 pub use clock::{Clock, FakeClock, HostClock};
 pub use command::{Command, CommandError, CommandKind, CommandTarget};
 pub use context::BehaviorCx;
+pub use controlled::{
+    ControlledDiagnostic, ControlledDiagnosticKind, ControlledList, ControlledMode,
+    ControlledOutcome, ControlledSync, ControlledValue, DEFAULT_WRITEBACK_GRACE,
+};
+pub use controller::{
+    ChangeOptions, Controller, ControllerDiagnostic, ControllerDiagnosticKind,
+    ControllerSubscription, ControllerToken,
+};
 pub use host::{
     BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerDispatchReport, TimerReport,
     TimerTicket,
 };
+pub use live::{LiveAttrMap, LiveBinding, LiveProp, LiveTarget};
 pub use zenui_runtime::RuntimeClock;

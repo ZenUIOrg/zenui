@@ -18,7 +18,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeSource, Command, RuntimeClock, resolve_source,
+};
 use zenui_behavior::roving::RovingItem;
 use zenui_behavior::selection::SelectionOwnership;
 use zenui_behavior::tabs::{TabsBehavior, TabsConfig, TabsEvent};
@@ -91,7 +93,37 @@ impl TabsAdapter {
         self.host.dispatch(&self.key, event).into_commands()
     }
 
-    fn apply(&mut self, commands: Vec<Command<ElementRef>>) {
+    fn apply(
+        &mut self,
+        commands: Vec<Command<ElementRef>>,
+        previous_selected: Option<usize>,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        let mut canceled = false;
+        for command in &commands {
+            if let Command::Select { index, reason, .. } = *command {
+                let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+                self.on_change.call(index, details.clone());
+                if details.is_canceled() {
+                    canceled = true;
+                    if self.external.is_some() {
+                        self.sync_controlled();
+                    } else {
+                        let _ = self
+                            .host
+                            .dispatch(&self.key, TabsEvent::SetSelected(previous_selected));
+                    }
+                    // `SetSelected` 会把 roving tab stop 移回旧选择项；若真实焦点已落在其他 tab
+                    // （例如手动激活指针点击取消），须把 tab stop 同步回真实焦点所在 tab 保持二者一致。
+                    if let Some(focused) = self.focused {
+                        let _ = self.host.dispatch(&self.key, TabsEvent::SyncFocus(focused));
+                    }
+                }
+            }
+        }
+        if canceled {
+            return false;
+        }
         for command in commands {
             match command {
                 Command::Focus(target) => {
@@ -107,7 +139,7 @@ impl TabsAdapter {
                         self.suppressed_focus = Some(index);
                     }
                 }
-                Command::Select { index, .. } => self.on_change.call(index),
+                Command::Select { .. } => {}
                 other => {
                     // 导航/选择行为只产生 Focus 与 Select；其余命令没有
                     // 平台中立能力，显式忽略而不是静默改变业务状态。
@@ -115,6 +147,7 @@ impl TabsAdapter {
                 }
             }
         }
+        true
     }
 
     /// 把行为的非受控状态镜像到属性绑定。
@@ -136,45 +169,68 @@ impl TabsAdapter {
         }
     }
 
+    fn current_selected(&self) -> Option<usize> {
+        self.host
+            .state(&self.key)
+            .and_then(|state| state.selected())
+    }
+
     /// 显式选择手势：先对齐受控值，再让行为提交或提案。
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, index: usize, source: Option<ChangeSource>) -> bool {
         self.sync_controlled();
+        let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::Select(index));
-        self.apply(commands);
+        let committed = self.apply(commands, previous, source);
         self.project();
+        committed
     }
 
     /// 纯导航：方向键、Home/End 与 typeahead。受控对齐会移动 roving 记忆，
     /// 因此这里不调用它。
-    fn navigate(&mut self, event: TabsEvent<ElementRef>) {
+    fn navigate(&mut self, event: TabsEvent<ElementRef>, source: Option<ChangeSource>) {
+        let previous = self.current_selected();
         let commands = self.dispatch(event);
-        self.apply(commands);
+        self.apply(commands, previous, source);
         self.project();
     }
 
-    fn focus(&mut self, index: usize) {
+    fn focus(&mut self, index: usize, origin: zenui_view::FocusOrigin) {
         self.focused = Some(index);
         if self.suppressed_focus.take() == Some(index) {
             return;
         }
+        if matches!(origin, zenui_view::FocusOrigin::Pointer(_)) {
+            // 宿主指针按下会在合成 click 之前先把焦点移到 tab：这里只把
+            // roving tab stop 同步到真实焦点，不提前触发自动激活，避免同一次
+            // 点击在取消或受控忽略时先后发出 `FocusIn` 与 `ItemPress` 两次 `on_change`。
+            let _ = self.dispatch(TabsEvent::SyncFocus(index));
+            self.project();
+            return;
+        }
+        let source = Some(ChangeSource::of_focus_origin(origin));
         self.sync_controlled();
+        let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::Focus(index));
-        self.apply(commands);
+        self.apply(commands, previous, source);
         self.project();
     }
 
-    fn focus_lost(&mut self) {
+    fn focus_lost(&mut self, source: Option<ChangeSource>) {
         // blur 与组件自己发起的 focus 是同一次焦点移动的两个事件：这里
         // 不能清掉 `suppressed_focus`，否则紧随其后的焦点事件会把同一次
         // 手势变成第二次选择提案。
         self.focused = None;
+        let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::FocusLost);
-        self.apply(commands);
+        self.apply(commands, previous, source);
         self.project();
     }
 
-    fn click(&mut self, index: usize) {
-        self.select(index);
+    fn click(&mut self, index: usize, event: &ClickEvent) {
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        if !self.select(index, source) {
+            return;
+        }
         if self.focused == Some(index) {
             return;
         }
@@ -192,9 +248,10 @@ impl TabsAdapter {
         if !plain {
             return false;
         }
+        let source = Some(ChangeSource::Keyboard);
         match key {
             Key::Enter | Key::Space => {
-                self.select(index);
+                self.select(index, source);
                 true
             }
             Key::ArrowLeft
@@ -203,15 +260,18 @@ impl TabsAdapter {
             | Key::ArrowDown
             | Key::Home
             | Key::End => {
-                self.navigate(TabsEvent::Key(key));
+                self.navigate(TabsEvent::Key(key), source);
                 true
             }
             Key::Character(character) if !character.is_control() => {
                 let now = self.host.now();
-                self.navigate(TabsEvent::Text {
-                    text: character.to_string(),
-                    now,
-                });
+                self.navigate(
+                    TabsEvent::Text {
+                        text: character.to_string(),
+                        now,
+                    },
+                    source,
+                );
                 true
             }
             _ => false,
@@ -221,7 +281,8 @@ impl TabsAdapter {
     /// 辅助技术 SelectionItem 写动作。
     fn change(&mut self, index: usize, event: &ChangeEvent) {
         if event.subject() == ChangeSubject::Selected && event.proposed() {
-            self.select(index);
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            self.select(index, source);
         }
     }
 }
@@ -231,18 +292,19 @@ fn focus_handler(
     index: usize,
 ) -> impl FnMut(&mut FocusEvent) + 'static {
     let slot = Rc::clone(slot);
-    move |_event| {
+    move |event: &mut FocusEvent| {
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.focus(index);
+            adapter.focus(index, event.origin());
         }
     }
 }
 
 fn blur_handler(slot: &Rc<RefCell<TabsAdapter>>) -> impl FnMut(&mut BlurEvent) + 'static {
     let slot = Rc::clone(slot);
-    move |_event| {
+    move |event: &mut BlurEvent| {
+        let source = Some(ChangeSource::of_focus_origin(event.origin()));
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.focus_lost();
+            adapter.focus_lost(source);
         }
     }
 }
@@ -268,9 +330,9 @@ fn click_handler(
     index: usize,
 ) -> impl FnMut(&mut ClickEvent) + 'static {
     let slot = Rc::clone(slot);
-    move |_event| {
+    move |event: &mut ClickEvent| {
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.click(index);
+            adapter.click(index, event);
         }
     }
 }

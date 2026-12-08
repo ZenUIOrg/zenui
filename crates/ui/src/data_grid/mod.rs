@@ -55,7 +55,7 @@
 //!         options={DataGridOptions::new()
 //!             .sort(zenui::ui::DataGridSort::ascending("customer"))
 //!             .column_window(6)}
-//!         on_select={move |keys: Vec<TableRowKey>| { let _ = keys; }}
+//!         on_select={move |keys: Vec<TableRowKey>, _details| { let _ = keys; }}
 //!         on_row_activate={move |key: TableRowKey| { let _ = key; }}
 //!     />
 //! }

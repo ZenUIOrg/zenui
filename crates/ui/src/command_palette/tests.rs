@@ -34,11 +34,11 @@ fn opens() -> Vec<bool> {
     OPENS.with(|log| log.borrow().clone())
 }
 
-fn record_select(key: String) {
+fn record_select(key: String, _details: zenui_behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
-fn record_open(open: bool) {
+fn record_open(open: bool, _details: zenui_behavior::kernel::ChangeDetails) {
     OPENS.with(|log| log.borrow_mut().push(open));
 }
 
@@ -904,8 +904,8 @@ fn a_controlled_open_converges_only_after_the_parent_writes_the_signal() {
         let controller = CommandPaletteController::new(
             CommandPaletteOptions::default()
                 .open(open)
-                .on_open_change(move |next: bool| {
-                    record_open(next);
+                .on_open_change(move |next: bool, details| {
+                    record_open(next, details);
                     if accept {
                         write.set(next);
                     }

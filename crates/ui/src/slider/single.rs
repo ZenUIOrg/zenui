@@ -11,9 +11,9 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult};
 
-use super::adapter::{Callbacks, ChangeCallback};
+use super::adapter::{Callbacks, ChangeCallback, CommitCallback};
 use super::mount::{SliderSpec, ValueProp, mount_slider};
-use super::props::{SliderHandler, SliderOptions, SliderValue};
+use super::props::{SliderCommitHandler, SliderHandler, SliderOptions, SliderValue};
 use super::require_label;
 
 /// 单值滑块。
@@ -41,7 +41,7 @@ pub fn Slider(
     max: f64,
     step: f64,
     on_change: SliderHandler,
-    on_change_end: SliderHandler,
+    on_change_end: SliderCommitHandler,
     options: SliderOptions,
 ) -> MountResult<MountPlan> {
     let label = label.into();
@@ -57,7 +57,7 @@ pub fn Slider(
         options,
         callbacks: Callbacks {
             on_change: ChangeCallback::Single(on_change),
-            on_change_end: ChangeCallback::Single(on_change_end),
+            on_change_end: CommitCallback::Single(on_change_end),
         },
         thumb_labels: [String::new(), String::new()],
     })

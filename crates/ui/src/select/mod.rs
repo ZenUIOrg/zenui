@@ -19,7 +19,7 @@
 //!         ]}
 //!         selected={choice}
 //!         label="Plan"
-//!         on_change={move |keys: Vec<String>| choice.set(keys)}
+//!         on_change={move |keys: Vec<String>, _details: ChangeDetails| choice.set(keys)}
 //!         options={SelectOptions::new().placeholder("Choose a plan")}
 //!         handle={SelectHandle::new()}
 //!     />

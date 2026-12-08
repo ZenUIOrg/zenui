@@ -25,7 +25,7 @@ fn queries() -> Vec<String> {
     QUERIES.with(|log| log.borrow().clone())
 }
 
-fn record_select(key: String) {
+fn record_select(key: String, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
@@ -301,4 +301,559 @@ fn the_command_palette_types_are_reachable_from_the_facade_root() {
     let _: Option<zenui::ui::CommandMatches> = None;
     let _: Option<zenui::ui::CommandEntry> = None;
     let _ = CommandPaletteOptions::default();
+}
+
+#[test]
+fn command_palette_select_change_details_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type Seen = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(true));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default().on_select(
+                        move |key: String, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        },
+                    ),
+                )?;
+                let open = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount palette");
+
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(close, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer");
+    }
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(true),
+        "canceled on_select must keep the palette open"
+    );
+
+    cancel_next.set(false);
+    let input = input_id(&runtime);
+    runtime.focus_node(input).expect("focus input");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter execute");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    runtime
+        .change_node_with_subject(close, true, ChangeSubject::Selected)
+        .expect("uia select");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                String::from("close-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (
+                String::from("open-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                String::from("close-file"),
+                ChangeReason::ItemPress,
+                ChangeSource::Virtual
+            ),
+        ]
+    );
+}
+
+#[test]
+fn command_palette_open_change_details_item_execute_sources_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenSeen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let open_seen: OpenSeen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_close = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let open_seen = Rc::clone(&open_seen);
+            let cancel_close = Rc::clone(&cancel_close);
+            move || {
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default().on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            open_seen
+                                .borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                            if !open && cancel_close.get() {
+                                details.cancel();
+                            }
+                        },
+                    ),
+                )?;
+                let open_handle = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_handle.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount palette");
+
+    // 1. 程序化打开 -> (true, Imperative, Programmatic)；Enter 执行项关闭 -> (false, ItemPress, Keyboard)。
+    open(&mut runtime);
+    let input = input_id(&runtime);
+    runtime.focus_node(input).expect("focus input");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter execute");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 2. 触控点击命令项关闭 -> (false, ItemPress, Touch)。
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(close, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch execute");
+    }
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 3. 非受控 cancel() 阻止 Escape 关闭；放开后 UIA 折叠关闭 -> (false, ClosePress, Virtual)。
+    open(&mut runtime);
+    cancel_close.set(true);
+    let dialog = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "overlay")
+        .expect("dialog")
+        .id();
+    runtime
+        .keydown_node(dialog, Key::Escape)
+        .expect("canceled escape");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(true),
+        "canceled close keeps palette open"
+    );
+
+    cancel_close.set(false);
+    let input = input_id(&runtime);
+    runtime
+        .change_node_with_subject(input, false, ChangeSubject::Expanded)
+        .expect("uia collapse");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    assert_eq!(
+        *open_seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ItemPress, ChangeSource::Keyboard),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ItemPress, ChangeSource::Touch),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (false, ChangeReason::ClosePress, ChangeSource::Virtual),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回打开提案，外部 signal 写入 + settle_observations 仍收敛。
+    let controlled_seen: OpenSeen = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let open_sig = signal(false);
+                let write = open_sig;
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default()
+                        .open(open_sig)
+                        .on_open_change(move |next: bool, details: ChangeDetails| {
+                            seen.borrow_mut().push((
+                                next,
+                                details.reason(),
+                                details.source(),
+                            ));
+                            details.cancel();
+                        }),
+                )?;
+                let req = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || req.open()}>"Open"</button>
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled palette");
+    open(&mut controlled_rt);
+    assert_eq!(overlay_open(&controlled_rt), Some(false));
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled open");
+    assert_eq!(overlay_open(&controlled_rt), Some(true));
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(true, ChangeReason::Imperative, ChangeSource::Programmatic)]
+    );
+}
+
+#[test]
+fn command_palette_on_query_change_supports_reentrant_reads_and_notifies_subscribers() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let seen_open_in_cb = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let seen = Rc::clone(&seen_open_in_cb);
+        move || {
+            let holder = Rc::clone(&ctrl_slot);
+            let controller = CommandPaletteController::new(
+                CommandPaletteOptions::default().on_query_change(move |q: String| {
+                    // 在 on_query_change 内重入调用 controller 读取与查询方法，不能触发 RefCell borrow panic。
+                    let is_open = holder
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(CommandPaletteController::is_open);
+                    seen.borrow_mut().push((q, is_open));
+                }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(controller.clone());
+            let open_ctrl = controller.clone();
+            let query_ctrl = controller.clone();
+            let close_ctrl = controller.clone();
+            view! {
+                <view>
+                    <button aria:label="Open palette" on:click={move || open_ctrl.open()}>"Open"</button>
+                    <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    <button aria:label="Set query" on:click={move || query_ctrl.set_query("open")}>"Query"</button>
+                    <button aria:label="Close palette" on:click={move || close_ctrl.close()}>"Close"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let sub_hits = Rc::new(Cell::new(0usize));
+    let _sub = ctrl.subscribe({
+        let hits = Rc::clone(&sub_hits);
+        move || hits.set(hits.get() + 1)
+    });
+
+    rt.click_label("Open palette").expect("open");
+    // 在模态打开期间通过任务回调驱动控制器写入，验证重入读取与订阅通知。
+    let scope = rt.task_scope();
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn");
+    let c1 = ctrl.clone();
+    rt.task_done(t1, move |_| {
+        c1.set_query("open");
+        c1.close();
+        Ok(())
+    })
+    .expect("task_done");
+    rt.settle_tasks().expect("settle");
+
+    assert_eq!(*seen_open_in_cb.borrow(), vec![("open".to_owned(), true)]);
+    assert!(
+        sub_hits.get() >= 3,
+        "CommandPaletteController::subscribe must fire on open, set_query, and close"
+    );
+}
+
+#[test]
+fn controlled_command_palette_empty_query_reopen_does_not_emit_redundant_query_change() {
+    use std::rc::Rc;
+
+    let query_log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let query_sig_slot: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let log = Rc::clone(&query_log);
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let query_sig_slot = Rc::clone(&query_sig_slot);
+        move || {
+            let query_sig = signal(String::new());
+            *query_sig_slot.borrow_mut() = Some(query_sig);
+            let controller = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .query(query_sig)
+                    .on_query_change(move |q: String| {
+                        log.borrow_mut().push(q);
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(controller.clone());
+            view! {
+                <CommandPalette label="Commands" commands={commands()} controller={controller} />
+            }
+        }
+    })
+    .expect("mount controlled query palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let query_sig = query_sig_slot.borrow().expect("query signal");
+    let scope = rt.task_scope();
+
+    // 1. 受控查询已经为空时打开、关闭、再打开：不得发出多余的 on_query_change("")。
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1");
+    let c1 = ctrl.clone();
+    rt.task_done(t1, move |_| {
+        c1.open();
+        c1.close();
+        c1.open();
+        Ok(())
+    })
+    .expect("task 1");
+    rt.settle_tasks().expect("settle 1");
+    assert!(
+        query_log.borrow().is_empty(),
+        "reopening controlled CommandPalette with empty query must not emit redundant on_query_change(\"\")"
+    );
+
+    // 2. 受控查询非空时关闭再打开：提出一次 "" 重置提案。
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 2");
+    let c2 = ctrl.clone();
+    rt.task_done(t2, move |_| {
+        query_sig.set(String::from("open"));
+        c2.close();
+        c2.open();
+        Ok(())
+    })
+    .expect("task 2");
+    rt.settle_tasks().expect("settle 2");
+    assert_eq!(*query_log.borrow(), vec![String::new()]);
+}
+
+#[test]
+fn controlled_command_palette_presyncs_before_close_and_aborts_on_preemption() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    // 1. 同回合 `open_sig.set(true); ctrl.close()` 与回调内同步写回+反向关闭
+    //    都必须交付 `on_open_change(false)` 并收敛为关闭。
+    let ctrl_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl_slot);
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            let ctrl = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .open(open_sig)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                        if open
+                            && veto_cb.get()
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <CommandPalette label="SyncPalette" commands={commands()} controller={ctrl} />
+            }
+        }
+    })
+    .expect("mount controlled palette");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let c = ctrl.clone();
+        move |_| {
+            open_sig.set(true);
+            c.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!ctrl.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let c = ctrl.clone();
+        move |_| {
+            c.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+
+    // 2. 预同步发出的 `on_query_change("")` 回调内重入 `close()->open()`：
+    //    外层陈旧的 `outside_press()` 必须被抢占放弃，不再发出过期 `OutsidePress`。
+    let ctrl2_slot: Rc<RefCell<Option<CommandPaletteController>>> = Rc::new(RefCell::new(None));
+    let open2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen2: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let preempted = Rc::new(Cell::new(false));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let ctrl2_slot = Rc::clone(&ctrl2_slot);
+        let open2_slot = Rc::clone(&open2_slot);
+        let seen2 = Rc::clone(&seen2);
+        let preempted = Rc::clone(&preempted);
+        move || {
+            let open_sig = signal(false);
+            let query_sig = signal(String::from("draft"));
+            *open2_slot.borrow_mut() = Some(open_sig);
+            let holder = Rc::clone(&ctrl2_slot);
+            let seen_cb = Rc::clone(&seen2);
+            let preempt_cb = Rc::clone(&preempted);
+            let ctrl = CommandPaletteController::new(
+                CommandPaletteOptions::default()
+                    .open(open_sig)
+                    .query(query_sig)
+                    .on_query_change(move |q: String| {
+                        if q.is_empty()
+                            && !preempt_cb.replace(true)
+                            && let Some(c) = holder.borrow().as_ref()
+                        {
+                            c.close();
+                            c.open();
+                        }
+                    })
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        seen_cb.borrow_mut().push((open, details.reason()));
+                        open_sig.set(open);
+                    }),
+            )?;
+            *ctrl2_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <CommandPalette label="PreemptPalette" commands={commands()} controller={ctrl} />
+            }
+        }
+    })
+    .expect("mount preempt palette");
+
+    let ctrl2 = ctrl2_slot.borrow().clone().expect("ctrl2");
+    let open_sig2 = open2_slot.borrow().expect("open_sig2");
+    let scope2 = rt2.task_scope();
+    let t_pre = rt2.spawn_task(scope2, |_| ()).expect("spawn preempt");
+    rt2.task_done(t_pre, {
+        let c = ctrl2.clone();
+        move |_| {
+            open_sig2.set(true);
+            c.outside_press();
+            assert!(open_sig2.get());
+            Ok(())
+        }
+    })
+    .expect("task preempt");
+    rt2.settle_tasks().expect("settle preempt");
+    rt2.settle_observations().expect("obs preempt");
+    assert!(preempted.get());
+    assert!(ctrl2.is_open());
+    assert_eq!(
+        *seen2.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "stale outer outside_press must abort when pre-sync on_query_change preempts open state"
+    );
 }

@@ -113,7 +113,10 @@ const OVERLAY_ATTRS: &[&str] = &[
     "side",
     "align",
     "offset",
+    "align-offset",
     "collision",
+    "collision-padding",
+    "arrow-padding",
     "anchor-x",
     "anchor-y",
     "frame",
@@ -296,7 +299,10 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "side",
         "align",
         "offset",
+        "align-offset",
         "collision",
+        "collision-padding",
+        "arrow-padding",
         "anchor-x",
         "anchor-y",
         "frame",
@@ -456,6 +462,33 @@ fn placement_vocabulary_round_trips_and_sides_flip() {
         assert_eq!(entry.value().name(), entry.name());
         assert_eq!(entry.value().opposite().opposite(), entry.value());
     }
+    assert_eq!(
+        PlacementSide::Start.resolve(crate::Direction::Ltr),
+        PlacementSide::Left
+    );
+    assert_eq!(
+        PlacementSide::Start.resolve(crate::Direction::Rtl),
+        PlacementSide::Right
+    );
+    assert_eq!(
+        PlacementSide::End.resolve(crate::Direction::Ltr),
+        PlacementSide::Right
+    );
+    assert_eq!(
+        PlacementSide::End.resolve(crate::Direction::Rtl),
+        PlacementSide::Left
+    );
+    assert_eq!(
+        PlacementSide::InlineStart.resolve(crate::Direction::Rtl),
+        PlacementSide::Right
+    );
+    assert_eq!(
+        PlacementSide::InlineEnd.resolve(crate::Direction::Rtl),
+        PlacementSide::Left
+    );
+    assert!(PlacementSide::Start.is_logical());
+    assert!(PlacementSide::InlineEnd.is_logical());
+    assert!(!PlacementSide::Left.is_logical());
     for entry in PLACEMENT_ALIGNS {
         assert_eq!(PlacementAlign::from_name(entry.name()), Ok(entry.value()));
         assert_eq!(entry.value().name(), entry.name());

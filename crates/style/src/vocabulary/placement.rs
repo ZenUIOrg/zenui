@@ -4,9 +4,16 @@
 //! 属性的取值词表。名称只在宏展开与场景解析时校验；未知名称返回
 //! [`UnknownName`]，不回退到默认边或默认对齐。
 
+use crate::Direction;
+
 use super::{UnknownName, VocabularyEntry, VocabularyKind};
 
 /// overlay 相对锚点放置的边。
+///
+/// 物理边（`Top`/`Bottom`/`Left`/`Right`）直接对应屏幕方向；逻辑边
+/// （`Start`/`End`/`InlineStart`/`InlineEnd`）按环境书写方向（[`Direction`]）
+/// 解析为物理 `Left` 或 `Right`：LTR 下 `Start`/`InlineStart` 为 `Left`、
+/// `End`/`InlineEnd` 为 `Right`，RTL 下互换。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlacementSide {
     /// 锚点上缘之上。
@@ -17,6 +24,14 @@ pub enum PlacementSide {
     Left,
     /// 锚点右缘之右。
     Right,
+    /// 逻辑起点侧：LTR 下解析为 `Left`，RTL 下解析为 `Right`。
+    Start,
+    /// 逻辑末端侧：LTR 下解析为 `Right`，RTL 下解析为 `Left`。
+    End,
+    /// CSS 逻辑行内起点侧：与 `Start` 语义相同。
+    InlineStart,
+    /// CSS 逻辑行内末端侧：与 `End` 语义相同。
+    InlineEnd,
 }
 
 impl PlacementSide {
@@ -35,6 +50,25 @@ impl PlacementSide {
         super::descriptor(PLACEMENT_SIDES, self).name()
     }
 
+    /// 是否是依赖书写方向的逻辑放置边。
+    pub const fn is_logical(self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::End | Self::InlineStart | Self::InlineEnd
+        )
+    }
+
+    /// 把逻辑放置边按书写方向解析为物理边（`Top`/`Bottom`/`Left`/`Right`）。
+    pub const fn resolve(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::Start | Self::InlineStart, Direction::Ltr) => Self::Left,
+            (Self::Start | Self::InlineStart, Direction::Rtl) => Self::Right,
+            (Self::End | Self::InlineEnd, Direction::Ltr) => Self::Right,
+            (Self::End | Self::InlineEnd, Direction::Rtl) => Self::Left,
+            (physical, _) => physical,
+        }
+    }
+
     /// 对侧：翻转时使用。
     pub const fn opposite(self) -> Self {
         match self {
@@ -42,6 +76,10 @@ impl PlacementSide {
             Self::Bottom => Self::Top,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
+            Self::Start => Self::End,
+            Self::End => Self::Start,
+            Self::InlineStart => Self::InlineEnd,
+            Self::InlineEnd => Self::InlineStart,
         }
     }
 
@@ -114,6 +152,10 @@ pub const PLACEMENT_SIDES: &[VocabularyEntry<PlacementSide>] = &[
     VocabularyEntry::new(PlacementSide::Bottom, "bottom"),
     VocabularyEntry::new(PlacementSide::Left, "left"),
     VocabularyEntry::new(PlacementSide::Right, "right"),
+    VocabularyEntry::new(PlacementSide::Start, "start"),
+    VocabularyEntry::new(PlacementSide::End, "end"),
+    VocabularyEntry::new(PlacementSide::InlineStart, "inline-start"),
+    VocabularyEntry::new(PlacementSide::InlineEnd, "inline-end"),
 ];
 
 /// 当前对齐方式登记表；顺序即迭代顺序。

@@ -20,8 +20,8 @@ mod single;
 mod tests;
 
 pub use props::{
-    RangeSliderHandler, RangeSliderValue, SliderFlag, SliderHandler, SliderOptions,
-    SliderOrientation, SliderValue,
+    RangeSliderCommitHandler, RangeSliderHandler, RangeSliderValue, SliderCommitHandler,
+    SliderFlag, SliderHandler, SliderOptions, SliderOrientation, SliderValue,
 };
 pub use range::RangeSlider;
 pub use single::Slider;

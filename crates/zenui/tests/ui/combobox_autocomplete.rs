@@ -16,7 +16,7 @@ thread_local! {
     static SELECTS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn record_select(key: Option<String>) {
+fn record_select(key: Option<String>, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     SELECTS.with(|log| log.borrow_mut().push(key));
 }
 
@@ -62,7 +62,7 @@ fn a_combobox_mounts_combobox_value_and_list_semantics() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new()}
                     handle={ComboboxHandle::new()}
                 />
@@ -129,7 +129,7 @@ fn ime_composition_filters_and_opens_only_after_commit() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new().min_length(1)}
                     handle={ComboboxHandle::new()}
                 />
@@ -202,7 +202,7 @@ fn escape_during_composition_cancels_without_closing_the_popup() {
                     selected={Vec::<String>::new()}
                     items={items()}
                     on_input={record_input}
-                    on_select={|_key: Option<String>| {}}
+                    on_select={|_key: Option<String>, _| {}}
                     options={ComboboxOptions::new()}
                     handle={ComboboxHandle::new()}
                 />
@@ -255,7 +255,7 @@ fn an_autocomplete_mounts_combobox_semantics_without_selection() {
                     value={ComboboxText::Uncontrolled(String::from("ap"))}
                     items={items()}
                     on_input={ComboboxInputHandler::new(record_input)}
-                    on_select={|_key: String| {}}
+                    on_select={|_key: String, _| {}}
                     options={AutocompleteOptions::new()}
                     handle={AutocompleteHandle::new()}
                 />
@@ -381,4 +381,1737 @@ fn the_combobox_and_autocomplete_types_are_reachable_from_the_facade_root() {
     let _: Option<zenui::ui::ComboboxMatches> = None;
     let _: Option<ComboboxSelectHandler> = None;
     let _ = ComboboxText::Uncontrolled(String::new());
+}
+
+fn press_pointer(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(node, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn combobox_and_autocomplete_select_change_details_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type SelectLog = Rc<RefCell<Vec<(Option<String>, ChangeReason, ChangeSource)>>>;
+    let seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel_next.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    runtime.focus_node(input).expect("focus input");
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    press_pointer(&mut runtime, apple, PointerType::Touch);
+    // 清除按钮触发 Press + Mouse。
+    let clear = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut runtime, clear, PointerType::Mouse);
+    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 cancel() 阻止二次选择。
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter commit");
+    cancel_next.set(true);
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let banana = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Banana")
+        .expect("Banana")
+        .id();
+    press_pointer(&mut runtime, banana, PointerType::Mouse);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (None, ChangeReason::Press, ChangeSource::Mouse),
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (
+                Some("banana".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some("Apple"),
+        "canceled selection keeps Apple"
+    );
+
+    // Autocomplete：选中与 cancel() 行为一致。
+    type AutoLog = Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>>;
+    let auto_seen: AutoLog = Rc::new(RefCell::new(Vec::new()));
+    let auto_cancel = Rc::new(Cell::new(false));
+    let mut auto_rt = Runtime::with_clock(FakeClock::new());
+    auto_rt
+        .mount({
+            let seen = Rc::clone(&auto_seen);
+            let cancel = Rc::clone(&auto_cancel);
+            move || {
+                view! {
+                    <Autocomplete
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: String, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                            if cancel.get() {
+                                details.cancel();
+                            }
+                        }}
+                        options={AutocompleteOptions::new()}
+                        handle={AutocompleteHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount autocomplete");
+    let input = auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    auto_rt.focus_node(input).expect("focus");
+    auto_rt.keydown_node(input, Key::ArrowDown).expect("open");
+    let apricot = auto_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apricot")
+        .expect("Apricot")
+        .id();
+    auto_cancel.set(true);
+    press_pointer(&mut auto_rt, apricot, PointerType::Pen);
+    assert_eq!(
+        *auto_seen.borrow(),
+        vec![(
+            String::from("apricot"),
+            ChangeReason::ItemPress,
+            ChangeSource::Pen
+        )]
+    );
+    assert_eq!(
+        auto_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some(""),
+        "canceled autocomplete selection does not overwrite input"
+    );
+}
+
+#[test]
+fn combobox_open_change_details_alt_arrow_up_sources_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenLog = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let seen: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let cancel_next = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            let cancel_next = Rc::clone(&cancel_next);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().on_open_change(
+                            move |open: bool, details: ChangeDetails| {
+                                seen.borrow_mut()
+                                    .push((open, details.reason(), details.source()));
+                                if cancel_next.get() {
+                                    details.cancel();
+                                }
+                            },
+                        )}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    // 1. 触控点击输入框打开 -> TriggerPress + Touch。
+    press_pointer(&mut runtime, input, PointerType::Touch);
+    // 2. 键入草稿后取消 Alt+ArrowUp 关闭 -> 公开回调收到 EscapeKey + Keyboard，取消保留打开与草稿。
+    runtime.focus_node(input).expect("focus");
+    runtime.insert_text_node(input, "app").expect("type draft");
+    cancel_next.set(true);
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("canceled alt+up");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true),
+        "canceled Alt+ArrowUp keeps combobox open"
+    );
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("app"),
+        "canceled Alt+ArrowUp does not wipe pending draft"
+    );
+
+    // 3. 放开 cancel 后再按 Alt+ArrowUp -> EscapeKey + Keyboard 关闭并还原文本。
+    cancel_next.set(false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("alt+up close");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(false)
+    );
+
+    // 4. 键盘 ArrowDown 打开 -> TriggerPress + Keyboard；选项触控点击关闭 -> ItemPress + Touch。
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    press_pointer(&mut runtime, apple, PointerType::Touch);
+
+    // 5. 展开按钮鼠标点击打开 -> TriggerPress + Mouse；Tab 离开关闭 -> FocusOut + Keyboard。
+    let chevron = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Show options")
+        .expect("chevron")
+        .id();
+    press_pointer(&mut runtime, chevron, PointerType::Mouse);
+    runtime.focus_node(input).expect("focus");
+    runtime.keydown_node(input, Key::Tab).expect("tab close");
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Touch),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::ItemPress, ChangeSource::Touch),
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+            (false, ChangeReason::FocusOut, ChangeSource::Keyboard),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回本次打开提案，外部 signal 写入 + settle_observations 仍可收敛。
+    let controlled_log: OpenLog = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let log = Rc::clone(&controlled_log);
+            move || {
+                let open = signal(false);
+                let write = open;
+                view! {
+                    <view>
+                        <Combobox
+                            label="Fruit"
+                            value={ComboboxText::Uncontrolled(String::new())}
+                            selected={Vec::<String>::new()}
+                            items={items()}
+                            on_input={|_text: String| {}}
+                            on_select={|_key: Option<String>, _| {}}
+                            options={ComboboxOptions::new().open(open).on_open_change(
+                                move |next: bool, details: ChangeDetails| {
+                                    log.borrow_mut().push((
+                                        next,
+                                        details.reason(),
+                                        details.source(),
+                                    ));
+                                    details.cancel();
+                                },
+                            )}
+                            handle={ComboboxHandle::new()}
+                        />
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled combobox");
+    let input = controlled_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    press_pointer(&mut controlled_rt, input, PointerType::Pen);
+    assert_eq!(
+        *controlled_log.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Pen)]
+    );
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(false)
+    );
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled open");
+    assert_eq!(
+        controlled_rt
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true)
+    );
+}
+
+#[test]
+fn combobox_reentrant_focus_left_inside_open_change_supersedes_outer_open() {
+    let handle = ComboboxHandle::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let handle = handle.clone();
+            move || {
+                let re_handle = handle.clone();
+                view! {
+                    <Combobox
+                        label="FruitReentrant"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().on_open_change(
+                            move |open: bool, _details| {
+                                if open {
+                                    re_handle.focus_left();
+                                }
+                            },
+                        )}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount reentrant combobox");
+
+    let scope = runtime.task_scope();
+    let t = runtime.spawn_task(scope, |_| ()).expect("spawn open");
+    runtime
+        .task_done(t, {
+            let handle = handle.clone();
+            move |_| {
+                handle.open();
+                Ok(())
+            }
+        })
+        .expect("task open");
+    runtime.settle_tasks().expect("settle open");
+    assert!(
+        !handle.is_open(),
+        "re-entrant focus_left() inside on_open_change(true) must supersede outer open()"
+    );
+}
+
+#[test]
+fn controlled_combobox_toggle_keeps_draft_when_parent_ignores_close() {
+    let handle = ComboboxHandle::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let handle = handle.clone();
+            move || {
+                // 父级保持 open_sig = true（忽略关闭提案）。
+                let open_sig = signal(true);
+                view! {
+                    <Combobox
+                        label="ControlledToggle"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().open(open_sig)}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount controlled toggle combobox");
+
+    let input = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("ControlledToggle")
+        .expect("input")
+        .id();
+    runtime.focus_node(input).expect("focus");
+    runtime.insert_text_node(input, "ban").expect("type draft");
+
+    // 1. 点击展开/收起按钮：父级忽略关闭，弹层保持打开，草稿文本不得被清掉。
+    let chevron = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Hide options")
+        .expect("chevron")
+        .id();
+    press_pointer(&mut runtime, chevron, PointerType::Mouse);
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox toggle must not revert pending draft when parent keeps popup open"
+    );
+
+    // 2. Alt+ArrowUp：父级忽略关闭，草稿保留。
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("alt+up ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox Alt+ArrowUp must not revert draft when parent keeps popup open"
+    );
+
+    // 3. UIA ExpandCollapse(false)：父级忽略关闭，草稿保留。
+    runtime
+        .change_node_with_subject(input, false, ChangeSubject::Expanded)
+        .expect("uia collapse ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox UIA collapse must not revert draft when parent keeps popup open"
+    );
+
+    // 4. 输入无匹配草稿后按 Enter（allow_custom = false）：父级忽略关闭，无匹配草稿保留。
+    runtime
+        .insert_text_node(input, "zzz")
+        .expect("unmatched draft");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter with no match ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("banzzz"),
+        "controlled combobox Enter with no match must not revert draft when parent keeps popup open"
+    );
+}
+
+#[test]
+fn combobox_deferred_controlled_close_cancels_draft_and_disabled_combobox_allows_close() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. 受控 Combobox 的延迟写回关闭：经 toggle / UIA collapse / 无匹配 Enter 提议关闭，
+    //    父级不在本回合同步写回、而在后续回合把 `open_sig` 置 `false` 时，提交关闭必须还原未提交草稿。
+    for mode in ["toggle", "uia_collapse", "enter_no_match"] {
+        let handle = ComboboxHandle::new();
+        let open_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount({
+            let handle = handle.clone();
+            let open_sig_slot = Rc::clone(&open_sig_slot);
+            move || {
+                let open_sig = signal(true);
+                *open_sig_slot.borrow_mut() = Some(open_sig);
+                view! {
+                    <Combobox
+                        label="DeferredClose"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={ComboboxOptions::new().open(open_sig)}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount deferred close combobox");
+
+        let input = rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("DeferredClose")
+            .expect("input")
+            .id();
+        rt.focus_node(input).expect("focus");
+        rt.insert_text_node(input, "zzz")
+            .expect("type unmatched draft");
+
+        match mode {
+            "toggle" => {
+                let chevron = rt
+                    .presentation()
+                    .expect("snapshot")
+                    .find_label("Hide options")
+                    .expect("chevron")
+                    .id();
+                press_pointer(&mut rt, chevron, PointerType::Mouse);
+            }
+            "uia_collapse" => {
+                rt.change_node_with_subject(input, false, ChangeSubject::Expanded)
+                    .expect("uia collapse");
+            }
+            "enter_no_match" => {
+                rt.keydown_node(input, Key::Enter).expect("enter");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            handle.is_open(),
+            "{mode}: still open before parent writeback"
+        );
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some("zzz"),
+            "{mode}: draft kept while popup remains open"
+        );
+
+        // 父级在后续独立回合写回 open = false。
+        let open_sig = open_sig_slot.borrow().expect("open_sig");
+        let scope = rt.task_scope();
+        let t = rt.spawn_task(scope, |_| ()).expect("spawn close writeback");
+        rt.task_done(t, move |_| {
+            open_sig.set(false);
+            Ok(())
+        })
+        .expect("task close writeback");
+        rt.settle_tasks().expect("settle writeback");
+        rt.settle_observations().expect("settle observations");
+        assert!(!handle.is_open(), "{mode}: closed after deferred writeback");
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some(""),
+            "{mode}: deferred controlled close must restore uncommitted draft"
+        );
+    }
+
+    // 2. 已打开的 Combobox 随后被禁用：仍必须允许经句柄与浮层 dismiss 路径关闭
+    //    （并还原未提交草稿），而禁止在禁用态重新打开（包括受控模式下的关闭/重开提案）。
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+    for close_way in ["handle_close", "outside_press", "controlled_handle_close"] {
+        let handle = ComboboxHandle::new();
+        let disabled_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let open_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+        let open_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+        let controlled = close_way == "controlled_handle_close";
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount({
+            let handle = handle.clone();
+            let disabled_slot = Rc::clone(&disabled_slot);
+            let open_slot = Rc::clone(&open_slot);
+            let open_events = Rc::clone(&open_events);
+            move || {
+                let disabled = signal(false);
+                *disabled_slot.borrow_mut() = Some(disabled);
+                let mut options = ComboboxOptions::new().disabled(disabled);
+                if controlled {
+                    let open_sig = signal(true);
+                    *open_slot.borrow_mut() = Some(open_sig);
+                    let events = Rc::clone(&open_events);
+                    options = options.open(open_sig).on_open_change(
+                        move |next: bool, details: ChangeDetails| {
+                            events.borrow_mut().push((next, details.reason()));
+                            open_sig.set(next);
+                        },
+                    );
+                } else {
+                    options = options.open(true);
+                }
+                view! {
+                    <Combobox
+                        label="DisableWhileOpen"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_text: String| {}}
+                        on_select={|_key: Option<String>, _| {}}
+                        options={options}
+                        handle={handle}
+                    />
+                }
+            }
+        })
+        .expect("mount disable-while-open combobox");
+
+        let input = rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("DisableWhileOpen")
+            .expect("input")
+            .id();
+        rt.focus_node(input).expect("focus input");
+        rt.input("DisableWhileOpen", "draft-before-disable")
+            .expect("type draft before disable");
+        assert!(handle.is_open());
+
+        let disabled = disabled_slot.borrow().expect("disabled signal");
+        let scope = rt.task_scope();
+        let t_dis = rt.spawn_task(scope, |_| ()).expect("spawn disable");
+        rt.task_done(t_dis, move |_| {
+            disabled.set(true);
+            Ok(())
+        })
+        .expect("task disable");
+        rt.settle_tasks().expect("settle disable");
+        assert!(handle.is_open());
+
+        match close_way {
+            "handle_close" | "controlled_handle_close" => {
+                let t_close = rt.spawn_task(scope, |_| ()).expect("spawn close");
+                let h = handle.clone();
+                rt.task_done(t_close, move |_| {
+                    h.close();
+                    Ok(())
+                })
+                .expect("task close");
+                rt.settle_tasks().expect("settle close");
+            }
+            "outside_press" => {
+                let t_close = rt.spawn_task(scope, |_| ()).expect("spawn outside");
+                let h = handle.clone();
+                rt.task_done(t_close, move |_| {
+                    h.outside_press();
+                    Ok(())
+                })
+                .expect("task outside");
+                rt.settle_tasks().expect("settle outside");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !handle.is_open(),
+            "{close_way}: disabled Combobox must still allow close intents"
+        );
+        assert_eq!(
+            rt.presentation()
+                .expect("snapshot")
+                .node(input)
+                .expect("input")
+                .text_value(),
+            Some(""),
+            "{close_way}: closing disabled Combobox must restore uncommitted draft"
+        );
+        if controlled {
+            assert_eq!(
+                *open_events.borrow(),
+                vec![(false, ChangeReason::Imperative)],
+                "controlled disabled close must deliver on_open_change(false)"
+            );
+        }
+
+        // 禁用态下不得重新打开。
+        let t_open = rt.spawn_task(scope, |_| ()).expect("spawn reopen");
+        let h = handle.clone();
+        rt.task_done(t_open, move |_| {
+            h.open();
+            Ok(())
+        })
+        .expect("task reopen");
+        rt.settle_tasks().expect("settle reopen");
+        assert!(
+            !handle.is_open(),
+            "{close_way}: disabled Combobox must continue blocking open intents"
+        );
+        if controlled {
+            assert_eq!(
+                *open_events.borrow(),
+                vec![(false, ChangeReason::Imperative)],
+                "controlled disabled open must not emit on_open_change(true)"
+            );
+        }
+    }
+}
+
+#[test]
+fn combobox_deferred_item_press_external_selection_and_opposite_reentry() {
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    // 1. 受控 open + 受控 selected 且父级异步延迟回写（甚至 open.set(false) 先于 selected.set 落盘）：
+    //    项提交关闭绝不能误触发 `cancel_pending()` 把刚选中的 `"Alpha"` 清回空字符串。
+    let handle1 = ComboboxHandle::new();
+    let open_slot1: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let sel_slot1: Rc<RefCell<Option<Signal<Vec<String>>>>> = Rc::new(RefCell::new(None));
+    let inputs1: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let open_slot = Rc::clone(&open_slot1);
+        let sel_slot = Rc::clone(&sel_slot1);
+        let inputs = Rc::clone(&inputs1);
+        move || {
+            let open_sig = signal(true);
+            let sel_sig = signal(Vec::<String>::new());
+            *open_slot.borrow_mut() = Some(open_sig);
+            *sel_slot.borrow_mut() = Some(sel_sig);
+            let inputs_cb = Rc::clone(&inputs);
+            view! {
+                <Combobox
+                    label="DeferredSelect"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={move |text: String| inputs_cb.borrow_mut().push(text)}
+                    on_select={|_key: Option<String>, _details| {
+                        // 故意延迟写回 selected 与 open
+                    }}
+                    options={ComboboxOptions::new()
+                        .open(open_sig)
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount deferred item press combobox");
+
+    let input1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("DeferredSelect")
+        .expect("input")
+        .id();
+    let apple_row = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple option")
+        .id();
+    rt1.click_node(apple_row).expect("click Apple");
+    assert_eq!(
+        rt1.presentation()
+            .expect("snapshot")
+            .node(input1)
+            .expect("input")
+            .text_value(),
+        Some("Apple")
+    );
+
+    // 模拟异步延迟提交：先写 open = false，再写 selected = ["apple"]。
+    let open_sig1 = open_slot1.borrow().expect("open_sig");
+    let sel_sig1 = sel_slot1.borrow().expect("sel_sig");
+    let scope1 = rt1.task_scope();
+    let t1 = rt1.spawn_task(scope1, |_| ()).expect("spawn close");
+    rt1.task_done(t1, move |_| {
+        open_sig1.set(false);
+        Ok(())
+    })
+    .expect("task close");
+    rt1.settle_tasks().expect("settle close");
+    rt1.settle_observations().expect("settle obs");
+    let t2 = rt1.spawn_task(scope1, |_| ()).expect("spawn select");
+    rt1.task_done(t2, move |_| {
+        sel_sig1.set(vec!["apple".to_owned()]);
+        Ok(())
+    })
+    .expect("task select");
+    rt1.settle_tasks().expect("settle select");
+    assert!(!handle1.is_open());
+    assert_eq!(
+        rt1.presentation()
+            .expect("snapshot")
+            .node(input1)
+            .expect("input")
+            .text_value(),
+        Some("Apple"),
+        "deferred controlled ItemPress close must not erase the selected label"
+    );
+    assert_eq!(
+        *inputs1.borrow(),
+        vec![String::from("Apple")],
+        "must not emit spurious on_input(\"\") on deferred ItemPress close"
+    );
+
+    // 2. 外部更新受控 `selected` 后按 Escape 关闭：`cancel_pending()` 必须先同步受控选择并恢复到新标签 `"Banana"`。
+    let handle2 = ComboboxHandle::new();
+    let sel_slot2: Rc<RefCell<Option<Signal<Vec<String>>>>> = Rc::new(RefCell::new(None));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let sel_slot = Rc::clone(&sel_slot2);
+        move || {
+            let sel_sig = signal(vec!["apple".to_owned()]);
+            *sel_slot.borrow_mut() = Some(sel_sig);
+            view! {
+                <Combobox
+                    label="ExternalSelect"
+                    value={ComboboxText::Uncontrolled(String::from("Apple"))}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(true)}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount external selection combobox");
+    let input2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("ExternalSelect")
+        .expect("input")
+        .id();
+    rt2.input("ExternalSelect", "draft").expect("type draft");
+    let sel_sig2 = sel_slot2.borrow().expect("sel_sig2");
+    let scope2 = rt2.task_scope();
+    let t_ext = rt2.spawn_task(scope2, |_| ()).expect("spawn ext select");
+    rt2.task_done(t_ext, move |_| {
+        sel_sig2.set(vec!["banana".to_owned()]);
+        Ok(())
+    })
+    .expect("task ext select");
+    rt2.settle_tasks().expect("settle ext select");
+    rt2.keydown_node(input2, Key::Escape).expect("escape");
+    assert!(!handle2.is_open());
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input")
+            .text_value(),
+        Some("Banana"),
+        "cancel_pending must sync external controlled selected before restoring text"
+    );
+
+    // 3. 受控反向重入：`open=true` 时关闭回调内调用 `handle.open()`，必须交付内层回调且不触发 RefCell panic。
+    let handle3 = ComboboxHandle::new();
+    let seen3: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let seen = Rc::clone(&seen3);
+        move || {
+            let open_sig = signal(true);
+            let re_handle = handle.clone();
+            let seen_cb = Rc::clone(&seen);
+            view! {
+                <Combobox
+                    label="OppositeReentry"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            seen_cb.borrow_mut().push((open, details.reason()));
+                            if !open {
+                                re_handle.open();
+                            }
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount opposite reentry combobox");
+
+    let scope3 = rt3.task_scope();
+    let t3 = rt3.spawn_task(scope3, |_| ()).expect("spawn close");
+    rt3.task_done(t3, {
+        let h = handle3.clone();
+        move |_| {
+            h.close();
+            Ok(())
+        }
+    })
+    .expect("task close");
+    rt3.settle_tasks().expect("settle close");
+    assert_eq!(
+        *seen3.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "opposite-target controlled re-entry in Combobox must deliver nested callback without RefCell panic"
+    );
+}
+
+#[test]
+fn controlled_combobox_presyncs_before_close_and_callback_writeback_reentry() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    let handle = ComboboxHandle::new();
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let seen: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let veto_open = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let handle = handle.clone();
+        let sig_slot = Rc::clone(&sig_slot);
+        let seen = Rc::clone(&seen);
+        let veto_open = Rc::clone(&veto_open);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let re_handle = handle.clone();
+            let seen_cb = Rc::clone(&seen);
+            let veto_cb = Rc::clone(&veto_open);
+            view! {
+                <Combobox
+                    label="SyncCombobox"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            seen_cb.borrow_mut().push((open, details.reason()));
+                            open_sig.set(open);
+                            if open && veto_cb.get() {
+                                re_handle.close();
+                            }
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount sync controlled combobox");
+
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let scope = rt.task_scope();
+
+    let t1 = rt.spawn_task(scope, |_| ()).expect("spawn 1a");
+    rt.task_done(t1, {
+        let h = handle.clone();
+        move |_| {
+            open_sig.set(true);
+            h.close();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1a");
+    rt.settle_tasks().expect("settle 1a");
+    rt.settle_observations().expect("obs 1a");
+    assert!(!handle.is_open());
+    assert_eq!(*seen.borrow(), vec![(false, ChangeReason::Imperative)]);
+
+    seen.borrow_mut().clear();
+    veto_open.set(true);
+    let t2 = rt.spawn_task(scope, |_| ()).expect("spawn 1b");
+    rt.task_done(t2, {
+        let h = handle.clone();
+        move |_| {
+            h.open();
+            assert!(!open_sig.get());
+            Ok(())
+        }
+    })
+    .expect("task 1b");
+    rt.settle_tasks().expect("settle 1b");
+    rt.settle_observations().expect("obs 1b");
+    assert!(!handle.is_open());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative),
+            (false, ChangeReason::Imperative),
+        ]
+    );
+}
+
+#[test]
+fn controlled_combobox_arrow_up_async_open_positions_active_item() {
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    // 1. 无已提交选择：关闭态 ArrowUp 后父级异步写回 `open_sig = true` -> 活动项落到末项 `"你好 World"`。
+    let handle1 = ComboboxHandle::new();
+    let sig1_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let sig_slot = Rc::clone(&sig1_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AsyncArrowUpNone"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {
+                            // 异步写回：不在此处同步改信号。
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up combobox 1");
+
+    let open_sig1 = sig1_slot.borrow().expect("open_sig1");
+    let input1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpNone")
+        .expect("input1")
+        .id();
+    rt1.focus_node(input1).expect("focus input1");
+    rt1.keydown_node(input1, Key::ArrowUp)
+        .expect("arrow up open 1");
+    assert!(!handle1.is_open());
+
+    let scope1 = rt1.task_scope();
+    let t1 = rt1.spawn_task(scope1, |_| ()).expect("spawn open 1");
+    rt1.task_done(t1, move |_| {
+        open_sig1.set(true);
+        Ok(())
+    })
+    .expect("task open 1");
+    rt1.settle_tasks().expect("settle open 1");
+    rt1.settle_observations().expect("obs open 1");
+    assert!(handle1.is_open());
+    let snap1 = rt1.presentation().expect("snapshot 1");
+    let active1 = snap1
+        .node(input1)
+        .expect("input1")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap1.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        active1,
+        Some("你好 World"),
+        "controlled Combobox with no selection opened asynchronously via ArrowUp must activate last item"
+    );
+
+    // 2. 已有已提交选择 `"banana"`：关闭态 ArrowUp 后异步打开 -> 活动项落在其上一项 `"Apricot"`。
+    let handle2 = ComboboxHandle::new();
+    let sig2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let sig_slot = Rc::clone(&sig2_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AsyncArrowUpSelected"
+                    value={ComboboxText::Uncontrolled(String::from("Banana"))}
+                    selected={vec![String::from("banana")]}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount async arrow-up combobox 2");
+
+    let open_sig2 = sig2_slot.borrow().expect("open_sig2");
+    let input2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("AsyncArrowUpSelected")
+        .expect("input2")
+        .id();
+    rt2.focus_node(input2).expect("focus input2");
+    rt2.keydown_node(input2, Key::ArrowUp)
+        .expect("arrow up open 2");
+    assert!(!handle2.is_open());
+
+    let scope2 = rt2.task_scope();
+    let t2 = rt2.spawn_task(scope2, |_| ()).expect("spawn open 2");
+    rt2.task_done(t2, move |_| {
+        open_sig2.set(true);
+        Ok(())
+    })
+    .expect("task open 2");
+    rt2.settle_tasks().expect("settle open 2");
+    rt2.settle_observations().expect("obs open 2");
+    assert!(handle2.is_open());
+    let snap2 = rt2.presentation().expect("snapshot 2");
+    let active2 = snap2
+        .node(input2)
+        .expect("input2")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap2.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        active2,
+        Some("Apricot"),
+        "controlled Combobox with selection opened asynchronously via ArrowUp must activate previous item"
+    );
+}
+
+#[test]
+fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_presync() {
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason};
+
+    // 1. 拒绝受控 ArrowUp 后跨过观察结算，再由父级被动打开：不得残留末项定位意图。
+    let handle1 = ComboboxHandle::new();
+    let sig1_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt1 = Runtime::with_clock(FakeClock::new());
+    rt1.mount({
+        let handle = handle1.clone();
+        let sig_slot = Rc::clone(&sig1_slot);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="RefusedArrowUpCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount refused arrow up combobox");
+
+    let open_sig1 = sig1_slot.borrow().expect("open_sig1");
+    let input1 = rt1
+        .presentation()
+        .expect("snapshot")
+        .find_label("RefusedArrowUpCombo")
+        .expect("input1")
+        .id();
+    rt1.focus_node(input1).expect("focus input1");
+    rt1.keydown_node(input1, Key::ArrowUp)
+        .expect("refused arrow up");
+    rt1.settle_observations().expect("obs refused arrow up");
+    assert!(!handle1.is_open());
+
+    let scope1 = rt1.task_scope();
+    let t_open1 = rt1.spawn_task(scope1, |_| ()).expect("spawn passive open");
+    rt1.task_done(t_open1, move |_| {
+        open_sig1.set(true);
+        Ok(())
+    })
+    .expect("task passive open");
+    rt1.settle_tasks().expect("settle passive open");
+    rt1.settle_observations().expect("obs passive open");
+    assert!(handle1.is_open());
+    let snap1 = rt1.presentation().expect("snap 1");
+    let active1 = snap1
+        .node(input1)
+        .expect("input1")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap1.node(id))
+        .and_then(|node| node.label());
+    assert_ne!(
+        active1,
+        Some("你好 World"),
+        "refused ArrowUp must not leak last-item positioning into a later passive open"
+    );
+
+    // 2. 受控选择已有 `"apple"` 且父级保持打开/未改写 `selected` 时点击 `"Banana"`：
+    //    文本保持已提交标签 `"Apple"` 且不重复触发 `on_input("Apple")`；
+    //    接着用户在保持打开期间键入无效草稿 `"zzz"`，再由父级命令式关闭：
+    //    `handle_input` 必须预同步清掉旧 `ItemPress` 关闭原因，关闭后把草稿回退为 `"Apple"`。
+    let handle2 = ComboboxHandle::new();
+    let open2_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let inputs2: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let handle = handle2.clone();
+        let open_slot = Rc::clone(&open2_slot);
+        let inputs = Rc::clone(&inputs2);
+        move || {
+            let sel_sig = signal(vec!["apple".to_owned()]);
+            let open_sig = signal(true);
+            *open_slot.borrow_mut() = Some(open_sig);
+            let inputs_cb = Rc::clone(&inputs);
+            view! {
+                <Combobox
+                    label="DeferredItemAndInput"
+                    value={ComboboxText::Uncontrolled(String::from("Apple"))}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={move |text: String| inputs_cb.borrow_mut().push(text)}
+                    on_select={|_key: Option<String>, _| {
+                        // 父级拒绝切换 selected，保持 ["apple"]。
+                    }}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {
+                            // 故意保持打开，不立即关闭。
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount deferred item + input combobox");
+
+    let open_sig2 = open2_slot.borrow().expect("open_sig2");
+    let input2 = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("DeferredItemAndInput")
+        .expect("input2")
+        .id();
+    let banana = rt2
+        .presentation()
+        .expect("snapshot")
+        .find_label("Banana")
+        .expect("Banana option")
+        .id();
+    rt2.click_node(banana).expect("click Banana");
+    assert!(
+        inputs2.borrow().is_empty(),
+        "rejected controlled selection must keep committed label without emitting redundant on_input"
+    );
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("Apple")
+    );
+
+    // 键入无效草稿 `"zzz"`（必须清掉弹层栈残留的 `ItemPress` 关闭原因）。
+    rt2.input("DeferredItemAndInput", "zzz")
+        .expect("type invalid draft");
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("zzz")
+    );
+
+    // 父级命令式关闭：严格非自定义 Combobox 必须触发 `cancel_pending()` 回退为已提交的 `"Apple"`。
+    let scope2 = rt2.task_scope();
+    let t_close2 = rt2.spawn_task(scope2, |_| ()).expect("spawn close 2");
+    rt2.task_done(t_close2, move |_| {
+        open_sig2.set(false);
+        Ok(())
+    })
+    .expect("task close 2");
+    rt2.settle_tasks().expect("settle close 2");
+    rt2.settle_observations().expect("obs close 2");
+    assert!(!handle2.is_open());
+    assert_eq!(
+        rt2.presentation()
+            .expect("snapshot")
+            .node(input2)
+            .expect("input2")
+            .text_value(),
+        Some("Apple"),
+        "typing after a deferred ItemPress close must clear stale ItemPress reason so imperative close reverts invalid draft"
+    );
+
+    // 3. `on_input` 回调内同步置 `open_sig = true` 时，`handle_input` 必须预同步而不发出多余的 `on_open_change(true, InputChange)`。
+    let handle3 = ComboboxHandle::new();
+    let open_events3: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let open_events = Rc::clone(&open_events3);
+        move || {
+            let open_sig = signal(false);
+            let ev_cb = Rc::clone(&open_events);
+            view! {
+                <Combobox
+                    label="SyncOpenInOnInput"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={move |_text: String| {
+                        open_sig.set(true);
+                    }}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            ev_cb.borrow_mut().push((open, details.reason()));
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount sync open in on_input combobox");
+
+    rt3.input("SyncOpenInOnInput", "a")
+        .expect("type to trigger on_input");
+    rt3.settle_observations().expect("obs 3");
+    assert!(handle3.is_open());
+    assert!(
+        open_events3.borrow().is_empty(),
+        "synchronously setting controlled open=true inside on_input must not trigger a spurious on_open_change(true, InputChange)"
+    );
+
+    // 4. 在途异步 `ItemPress` 关闭期间到达 `anchor_visibility(true)`：
+    //    不得清掉 `pending_item_commit` / `pending_async_close`，延迟关闭后保持提交文本不回退。
+    let handle4 = ComboboxHandle::new();
+    let open4_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle4.clone();
+        let open_slot = Rc::clone(&open4_slot);
+        move || {
+            let sel_sig = signal(Vec::<String>::new());
+            let open_sig = signal(true);
+            *open_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AnchorVisCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount anchor vis combobox");
+
+    let open_sig4 = open4_slot.borrow().expect("open_sig4");
+    let input4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("AnchorVisCombo")
+        .expect("input4")
+        .id();
+    let apple4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple 4")
+        .id();
+    rt4.click_node(apple4).expect("click Apple 4");
+    assert_eq!(
+        rt4.presentation()
+            .expect("snapshot")
+            .node(input4)
+            .expect("input4")
+            .text_value(),
+        Some("Apple")
+    );
+    let scope4 = rt4.task_scope();
+    let t_vis4 = rt4.spawn_task(scope4, |_| ()).expect("spawn vis4");
+    rt4.task_done(t_vis4, {
+        let h = handle4.clone();
+        move |_| {
+            h.anchor_visibility(true);
+            Ok(())
+        }
+    })
+    .expect("task vis4");
+    rt4.settle_tasks().expect("settle vis4");
+    rt4.settle_observations().expect("obs while pending vis4");
+    let t_wb4 = rt4.spawn_task(scope4, |_| ()).expect("spawn wb4");
+    rt4.task_done(t_wb4, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task wb4");
+    rt4.settle_tasks().expect("settle wb4");
+    rt4.settle_observations().expect("obs wb4");
+    assert!(!handle4.is_open());
+    assert_eq!(
+        rt4.presentation()
+            .expect("snapshot")
+            .node(input4)
+            .expect("input4")
+            .text_value(),
+        Some("Apple"),
+        "anchor_visibility(true) during pending async ItemPress close must not revert committed text"
+    );
+
+    // 5. 关闭态 ArrowUp 后父级异步写回 `open_sig = true`（未 settle_observations）立即按 Enter：
+    //    `sync_open_unless_preempted` 必须先同步打开并消费 `pending_open_arrow_up`，提交末项 `"你好"`。
+    let handle5 = ComboboxHandle::new();
+    let open5_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let selected5: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt5 = Runtime::with_clock(FakeClock::new());
+    rt5.mount({
+        let handle = handle5.clone();
+        let open_slot = Rc::clone(&open5_slot);
+        let selected = Rc::clone(&selected5);
+        move || {
+            let open_sig = signal(false);
+            *open_slot.borrow_mut() = Some(open_sig);
+            let sel_cb = Rc::clone(&selected);
+            view! {
+                <Combobox
+                    label="PresyncArrowUpCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={move |key: Option<String>, _| sel_cb.borrow_mut().push(key)}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount presync arrow-up combobox");
+
+    let open_sig5 = open5_slot.borrow().expect("open_sig5");
+    let input5 = rt5
+        .presentation()
+        .expect("snapshot")
+        .find_label("PresyncArrowUpCombo")
+        .expect("input5")
+        .id();
+    let scope5 = rt5.task_scope();
+    // 5a. 关闭态 `ArrowUp` 后收到 `anchor_visibility(false)`：必须清除 `pending_open_arrow_up`，
+    //     恢复可见并命令式打开后不得停在过期末项 `"你好 World"`。
+    rt5.focus_node(input5).expect("focus input5");
+    rt5.keydown_node(input5, Key::ArrowUp)
+        .expect("arrow up before anchor hidden 5");
+    let t_hidden5 = rt5.spawn_task(scope5, |_| ()).expect("spawn hidden 5");
+    rt5.task_done(t_hidden5, {
+        let h = handle5.clone();
+        move |_| {
+            h.anchor_visibility(false);
+            h.anchor_visibility(true);
+            open_sig5.set(true);
+            Ok(())
+        }
+    })
+    .expect("task hidden 5");
+    rt5.settle_tasks().expect("settle hidden 5");
+    rt5.settle_observations().expect("obs hidden 5");
+    assert!(handle5.is_open());
+    let snap5 = rt5.presentation().expect("snap 5");
+    let active5 = snap5
+        .node(input5)
+        .expect("input5")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| snap5.node(id))
+        .and_then(|node| node.label());
+    assert_ne!(
+        active5,
+        Some("你好 World"),
+        "closed anchor_visibility(false) must clear pending_open_arrow_up so later imperative open does not highlight last item"
+    );
+
+    // 5b. 关闭后再次 `ArrowUp` + 关闭态无操作按键 + `anchor_visibility(true)` + 异步写回 `open_sig = true`
+    //     （未 settle_observations）立即按 Enter：`sync_open_unless_preempted` 必须先同步打开并消费 `pending_open_arrow_up`，提交末项 `"你好"`。
+    let t_close5 = rt5.spawn_task(scope5, |_| ()).expect("spawn close 5");
+    rt5.task_done(t_close5, move |_| {
+        open_sig5.set(false);
+        Ok(())
+    })
+    .expect("task close 5");
+    rt5.settle_tasks().expect("settle close 5");
+    rt5.settle_observations().expect("obs close 5");
+    rt5.focus_node(input5).expect("focus input5 again");
+    rt5.keydown_node(input5, Key::ArrowUp).expect("arrow up 5");
+    // 关闭态下的无操作按键（Escape、Home、Alt+ArrowUp）不得清除在途 `pending_open_arrow_up`。
+    rt5.keydown_node(input5, Key::Escape)
+        .expect("closed escape noop 5");
+    rt5.keydown_node(input5, Key::Home)
+        .expect("closed home noop 5");
+    rt5.dispatch_intent(zenui_runtime::Intent::keydown_with(
+        input5,
+        Key::ArrowUp,
+        zenui_runtime::Code::ArrowUp,
+        zenui_runtime::Modifiers::new(false, false, true, false),
+        false,
+    ))
+    .expect("closed alt+arrow_up noop 5");
+    let t_open5 = rt5.spawn_task(scope5, |_| ()).expect("spawn open 5");
+    rt5.task_done(t_open5, {
+        let h = handle5.clone();
+        move |_| {
+            // 关闭态下的 `anchor_visibility(true)` 不应抹掉在途异步 `ArrowUp` 的末项定位标志。
+            h.anchor_visibility(true);
+            open_sig5.set(true);
+            Ok(())
+        }
+    })
+    .expect("task open 5");
+    rt5.settle_tasks().expect("settle open 5");
+    rt5.keydown_node(input5, Key::Enter).expect("enter 5");
+    assert_eq!(
+        *selected5.borrow(),
+        vec![Some(String::from("你好"))],
+        "anchor_visibility(true) + sync_open_unless_preempted must preserve and consume pending_open_arrow_up"
+    );
+
+    // 6. 受控 Combobox 经 `window_hidden()` 生命周期关闭后，若父级 signal 仍保持旧 `true`（已失效）：
+    //    点击输入框、`Alt+ArrowDown` 与 UIA `Expanded = true` 仍必须能重新打开，不得误判为已打开。
+    let open_events6: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let handle6 = ComboboxHandle::new();
+    let mut rt6 = Runtime::with_clock(FakeClock::new());
+    rt6.mount({
+        let handle = handle6.clone();
+        let events = Rc::clone(&open_events6);
+        move || {
+            let open_sig = signal(true);
+            let ev_cb = Rc::clone(&events);
+            view! {
+                <Combobox
+                    label="InvalidatedReopenCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            ev_cb.borrow_mut().push((open, details.reason()));
+                        },
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount invalidated reopen combobox");
+    assert!(handle6.is_open());
+    let scope6 = rt6.task_scope();
+    let input6 = rt6
+        .presentation()
+        .expect("snapshot")
+        .find_label("InvalidatedReopenCombo")
+        .expect("input6")
+        .id();
+    let hide6 = |rt: &mut Runtime| {
+        let t = rt.spawn_task(scope6, |_| ()).expect("spawn hide6");
+        rt.task_done(t, {
+            let h = handle6.clone();
+            move |_| {
+                h.window_hidden();
+                Ok(())
+            }
+        })
+        .expect("task hide6");
+        rt.settle_tasks().expect("settle hide6");
+        assert!(!handle6.is_open());
+    };
+
+    hide6(&mut rt6);
+    rt6.click_node(input6)
+        .expect("click input after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "input_click must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
+
+    hide6(&mut rt6);
+    rt6.focus_node(input6).expect("focus input6");
+    rt6.dispatch_intent(zenui_runtime::Intent::keydown_with(
+        input6,
+        Key::ArrowDown,
+        zenui_runtime::Code::ArrowDown,
+        zenui_runtime::Modifiers::new(false, false, true, false),
+        false,
+    ))
+    .expect("alt+arrow_down after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "Alt+ArrowDown must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
+
+    hide6(&mut rt6);
+    rt6.change_node_with_subject(input6, true, zenui_runtime::ChangeSubject::Expanded)
+        .expect("AT expand after window_hidden");
+    assert!(
+        handle6.is_open(),
+        "AT Expanded=true must reopen invalidated controlled Combobox when parent signal still holds stale true"
+    );
 }

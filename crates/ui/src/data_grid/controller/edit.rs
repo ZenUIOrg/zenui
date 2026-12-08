@@ -45,7 +45,7 @@ impl GridInner {
             return true;
         }
         if self.is_editing() {
-            self.commit_edit(false);
+            self.commit_edit(false, None);
         }
         let layout = self.slot_layout.get();
         let Some(slot) = layout.slot_of(&addr.column) else {
@@ -77,7 +77,9 @@ impl GridInner {
     }
 
     /// 提交当前编辑；`restore_focus` 决定是否把焦点移回单元格。
-    pub(crate) fn commit_edit(&self, restore_focus: bool) {
+    ///
+    /// 先运行编辑回调并检查取消：`details.cancel()` 阻止 `Store` 写回。
+    pub(crate) fn commit_edit(&self, restore_focus: bool, source: Option<ChangeSource>) {
         let Some(session) = self.editing.borrow_mut().take() else {
             return;
         };
@@ -85,12 +87,20 @@ impl GridInner {
         let changed = value != session.previous;
         self.refresh();
         if changed {
-            let spec = self.spec(&session.cell.column).cloned();
-            if self.edit_mode.writes_store()
-                && let Some(spec) = spec.as_ref()
+            let reason = ChangeReason::InputCommit;
+            let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+            let edit = DataGridCellEdit::new(
+                session.cell.row,
+                session.cell.column.clone(),
+                session.previous.clone(),
+                value.clone(),
+            );
+            self.edit_mode.notify(edit, details.clone());
+            if !details.is_canceled()
+                && self.edit_mode.writes_store()
+                && let Some(spec) = self.spec(&session.cell.column).cloned()
                 && let Some(id) = self.store.id_of_key(session.cell.row)
             {
-                let value = value.clone();
                 let _ = self.store.update(id, |row| {
                     let mut cells = row.cells().to_vec();
                     if cells.len() <= spec.index {
@@ -101,12 +111,6 @@ impl GridInner {
                 });
                 self.refresh_row_labels();
             }
-            self.edit_mode.notify(DataGridCellEdit::new(
-                session.cell.row,
-                session.cell.column.clone(),
-                session.previous.clone(),
-                value,
-            ));
         }
         if restore_focus {
             self.restore_cell_focus(&session.cell);
@@ -117,9 +121,9 @@ impl GridInner {
     ///
     /// 排序、列宽、列序与水平滚轮不会产生新的焦点目标；明确把焦点还给
     /// 单元格，避免空闲编辑器继续持有焦点并吞掉后续按键。
-    pub(super) fn commit_edit_for_gesture(&self) {
+    pub(super) fn commit_edit_for_gesture(&self, source: Option<ChangeSource>) {
         if self.is_editing() {
-            self.commit_edit(true);
+            self.commit_edit(true, source);
         }
     }
 
@@ -159,16 +163,17 @@ impl GridInner {
     }
 
     pub(crate) fn editor_key(&self, event: &mut KeyEvent) {
+        let source = Some(ChangeSource::Keyboard);
         match event.key() {
             Key::Enter => {
                 event.consume();
                 if !event.repeat() {
-                    self.commit_edit(true);
+                    self.commit_edit(true, source);
                 }
             }
             Key::Tab => {
                 event.consume();
-                self.commit_edit(true);
+                self.commit_edit(true, source);
             }
             Key::Escape => {
                 event.consume();
@@ -190,11 +195,11 @@ impl GridInner {
         self.focused_slot.set(Some(slot));
     }
 
-    pub(crate) fn editor_blur(&self, row: TableRowKey, slot: usize) {
+    pub(crate) fn editor_blur(&self, row: TableRowKey, slot: usize, source: Option<ChangeSource>) {
         if let Some(addr) = self.editing_addr()
             && self.editor_slot_matches(row, slot, &addr)
         {
-            self.commit_edit(false);
+            self.commit_edit(false, source);
         }
         self.cell_blur(row, slot);
     }

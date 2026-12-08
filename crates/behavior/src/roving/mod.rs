@@ -12,13 +12,20 @@
 //! “现在”经 [`RovingEvent::Text`] 的 `now` 载荷从注入时钟进入过渡。
 
 mod behavior;
+pub mod collection;
 mod config;
 mod event;
 mod item;
+pub mod scope;
 mod state;
 
 pub use behavior::RovingBehavior;
+pub use collection::{
+    CollectionDirection, CollectionStep, FieldCaret, RovingCandidate, field_keeps_key, in_order,
+    move_grid, move_index, radio_step, roving_stop, scroll_to_show, step_for,
+};
 pub use config::{RovingAxis, RovingConfig, RovingDirection};
 pub use event::RovingEvent;
 pub use item::RovingItem;
+pub use scope::{RovingMember, RovingMemberGuard, RovingScope, RovingScopeSubscription};
 pub use state::RovingState;

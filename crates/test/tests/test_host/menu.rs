@@ -50,7 +50,7 @@ fn record_select(selection: MenuSelection) {
     SELECTED.with(|log| log.borrow_mut().push(selection.key().to_owned()));
 }
 
-fn record_checked(keys: Vec<String>) {
+fn record_checked(keys: Vec<String>, _details: zenui::ui::behavior::kernel::ChangeDetails) {
     CHECKED.with(|log| log.borrow_mut().push(keys));
 }
 
@@ -134,7 +134,7 @@ fn DropdownProbe() -> MountResult<MountPlan> {
                     .label("Actions menu")
                     .typeahead_timeout(Duration::from_secs(30))
                     .on_checked(record_checked)
-                    .on_open_change(|open: bool| OPEN_CHANGES.with(|log| log.borrow_mut().push(open)))}
+                    .on_open_change(|open: bool, _| OPEN_CHANGES.with(|log| log.borrow_mut().push(open)))}
                 handle={handle}
             />
             <button
@@ -743,7 +743,7 @@ fn ControlledOpenProbe(accept: bool) -> MountResult<MountPlan> {
             options={DropdownMenuOptions::new()
                 .label("Actions menu")
                 .open(open)
-                .on_open_change(move |value: bool| {
+                .on_open_change(move |value: bool, _| {
                     OPEN_CHANGES.with(|log| log.borrow_mut().push(value));
                     if accept {
                         open.set(value);
@@ -812,7 +812,7 @@ fn ControlledDismissProbe() -> MountResult<MountPlan> {
                 options={DropdownMenuOptions::new()
                     .label("Actions menu")
                     .open(open)
-                    .on_open_change(move |value: bool| {
+                    .on_open_change(move |value: bool, _| {
                         OPEN_CHANGES.with(|log| log.borrow_mut().push(value));
                         if value {
                             open.set(true);
@@ -919,7 +919,7 @@ fn ControlledCheckedProbe(accept: bool) -> MountResult<MountPlan> {
             options={DropdownMenuOptions::new()
                 .label("Actions menu")
                 .checked(checked)
-                .on_checked(move |keys: Vec<String>| {
+                .on_checked(move |keys: Vec<String>, _| {
                     CHECKED.with(|log| log.borrow_mut().push(keys.clone()));
                     if accept {
                         checked.set(keys);

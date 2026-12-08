@@ -188,7 +188,12 @@ impl<'a> TestWindow<'a> {
         )?;
         self.app
             .runtime_mut()
-            .dispatch_intent(Intent::press_hinted(node, hint, modifiers))?;
+            .dispatch_intent(Intent::press_with_pointer(
+                node,
+                hint,
+                modifiers,
+                Some(zenui::view::PointerType::Mouse),
+            ))?;
         let report = self.pointer_dispatch(
             zenui::view::PointerEventKind::Up,
             zenui::view::PointerType::Mouse,

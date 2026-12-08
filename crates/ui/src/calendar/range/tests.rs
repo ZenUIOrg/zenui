@@ -36,7 +36,7 @@ fn mods() -> Modifiers {
 fn mount(range: DateRangeValue, options: RangeCalendarOptions) -> (Runtime, Log) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&log);
-    let handler = DateRangeHandler::new(move |range| capture.borrow_mut().push(range));
+    let handler = DateRangeHandler::new(move |range, _| capture.borrow_mut().push(range));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || mount_range_calendar(range, handler.clone(), options.clone()))
@@ -237,7 +237,7 @@ fn controlled_ranges_only_propose_and_follow_the_parent() {
     let capture = Rc::clone(&slot);
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&log);
-    let handler = DateRangeHandler::new(move |range| record.borrow_mut().push(range));
+    let handler = DateRangeHandler::new(move |range, _| record.borrow_mut().push(range));
     let mut runtime = Runtime::new();
     runtime
         .mount(move || {

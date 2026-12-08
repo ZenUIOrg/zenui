@@ -7,6 +7,7 @@
 
 #![allow(unused_braces)]
 
+mod collection_scope;
 mod composition;
 mod focus;
 mod memory;

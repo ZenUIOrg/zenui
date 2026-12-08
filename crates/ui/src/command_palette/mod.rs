@@ -14,7 +14,7 @@
 //! let controller = CommandPaletteController::new(
 //!     CommandPaletteOptions::default()
 //!         .recents(vec!["open-file"])
-//!         .on_select(move |key: String| run(key)),
+//!         .on_select(move |key: String, _details| run(key)),
 //! )?;
 //! view! {
 //!     <CommandPalette

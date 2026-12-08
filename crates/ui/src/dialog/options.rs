@@ -7,7 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason};
 use zenui_runtime::{Memo, Signal};
 
 /// Dialog 打开状态的来源。
@@ -34,25 +34,27 @@ impl Default for DialogOpen {
 
 /// 打开状态变化回调。
 ///
-/// 受控模式下每次用户意图产生一次调用，参数是提案值；生命周期原因（窗口
-/// 隐藏/关闭）强制关闭时也调用一次 `false`，父级据此同步外部 signal。回调
-/// 可以同步写入 signal。非受控模式不调用该回调。
+/// 在非受控与受控模式下都会在状态提交或记录提案之前调用，参数是目标打开
+/// 状态与 [`ChangeDetails`]。非受控模式下调用 `details.cancel()` 阻止提交；
+/// 受控模式下 `details.cancel()` 撤回本次提案，同一请求可以再次提出，父级
+/// 自己写入 signal 仍然生效。生命周期原因（窗口隐藏/关闭）强制关闭时也调用
+/// 一次 `false`，强制生命周期关闭不能被取消。回调必须可重复调用。
 #[derive(Clone)]
-pub struct DialogChangeHandler(Rc<dyn Fn(bool)>);
+pub struct DialogChangeHandler(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl DialogChangeHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, open: bool) {
-        (self.0)(open);
+    pub fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
     }
 }
 
-impl<F: Fn(bool) + 'static> From<F> for DialogChangeHandler {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for DialogChangeHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

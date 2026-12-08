@@ -14,6 +14,7 @@
 //! 不接受锚点或 side 放置键；最终矩形是视口，动画原点是视口中心。
 
 use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement, SnapshotNode};
+use zenui_style::Direction;
 use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
 
 use crate::SceneError;
@@ -37,7 +38,10 @@ pub(super) struct OverlaySpec {
     pub(super) side: PlacementSide,
     pub(super) align: PlacementAlign,
     pub(super) offset: f32,
+    pub(super) align_offset: f32,
     pub(super) collision: CollisionPolicy,
+    pub(super) collision_padding: f32,
+    pub(super) arrow_padding: f32,
     pub(super) anchor: Option<NodeId>,
     pub(super) point: Option<Point>,
     pub(super) frame: OverlayFrame,
@@ -67,8 +71,12 @@ impl OverlaySpec {
                 let text = attr
                     .as_text()
                     .ok_or_else(|| invalid(node, "side must be text"))?;
-                PlacementSide::from_name(text)
-                    .map_err(|_| invalid(node, "side must be top, bottom, left or right"))?
+                PlacementSide::from_name(text).map_err(|_| {
+                    invalid(
+                        node,
+                        "side must be top, bottom, left, right, start, end, inline-start or inline-end",
+                    )
+                })?
             }
             None => PlacementSide::Bottom,
         };
@@ -86,6 +94,10 @@ impl OverlaySpec {
             Some(attr) => parse_number(node, "offset", attr)?,
             None => 0.0,
         };
+        let align_offset = match element.attr("align-offset") {
+            Some(attr) => parse_number(node, "align-offset", attr)?,
+            None => 0.0,
+        };
         let collision = match element.attr("collision") {
             Some(attr) => {
                 let text = attr
@@ -95,6 +107,14 @@ impl OverlaySpec {
                     .map_err(|_| invalid(node, "collision must be flip, clamp or none"))?
             }
             None => CollisionPolicy::Flip,
+        };
+        let collision_padding = match element.attr("collision-padding") {
+            Some(attr) => parse_non_negative_number(node, "collision-padding", attr)?,
+            None => SAFE_MARGIN,
+        };
+        let arrow_padding = match element.attr("arrow-padding") {
+            Some(attr) => parse_non_negative_number(node, "arrow-padding", attr)?,
+            None => 0.0,
         };
         let anchor_x = number_attr(node, "anchor-x", element)?;
         let anchor_y = number_attr(node, "anchor-y", element)?;
@@ -134,13 +154,21 @@ impl OverlaySpec {
                     "a window frame cannot have an anchor relation or anchor-x/anchor-y",
                 ));
             }
-            if ["side", "align", "offset", "collision"]
-                .iter()
-                .any(|key| element.attr(key).is_some())
+            if [
+                "side",
+                "align",
+                "offset",
+                "align-offset",
+                "collision",
+                "collision-padding",
+                "arrow-padding",
+            ]
+            .iter()
+            .any(|key| element.attr(key).is_some())
             {
                 return Err(invalid(
                     node,
-                    "a window frame cannot declare side, align, offset or collision",
+                    "a window frame cannot declare side, align, offset, align-offset, collision, collision-padding or arrow-padding",
                 ));
             }
         }
@@ -149,7 +177,10 @@ impl OverlaySpec {
             side,
             align,
             offset,
+            align_offset,
             collision,
+            collision_padding,
+            arrow_padding,
             anchor,
             point,
             frame,
@@ -200,6 +231,21 @@ fn parse_number(node: NodeId, name: &'static str, attr: &SnapshotAttr) -> Result
     }
 }
 
+fn parse_non_negative_number(
+    node: NodeId,
+    name: &'static str,
+    attr: &SnapshotAttr,
+) -> Result<f32, SceneError> {
+    let value = parse_number(node, name, attr)?;
+    if value < 0.0 {
+        return Err(invalid(
+            node,
+            &format!("{name} must be a non-negative number"),
+        ));
+    }
+    Ok(value)
+}
+
 /// 一次 overlay 放置的解析结果。
 ///
 /// 场景元素矩形就是最终矩形；本类型补充放置意图的解析信息，供箭头、样式、
@@ -216,6 +262,8 @@ pub struct ResolvedPlacement {
     anchor_visible: bool,
     flipped: bool,
     clamped: bool,
+    inside: bool,
+    arrow_padding: f32,
 }
 
 impl ResolvedPlacement {
@@ -269,6 +317,16 @@ impl ResolvedPlacement {
         self.clamped
     }
 
+    /// 两侧都放不下且锚点本身不小于浮层时，是否回退放置在锚点内部。
+    pub const fn inside(self) -> bool {
+        self.inside
+    }
+
+    /// 箭头基部中心距浮层两端的安全留白（逻辑点）。
+    pub const fn arrow_padding(self) -> f32 {
+        self.arrow_padding
+    }
+
     /// 窗口框架的放置结果：矩形是视口，没有锚点，动画原点是视口中心。
     pub(super) fn window_frame(viewport: Viewport) -> Self {
         Self {
@@ -281,6 +339,8 @@ impl ResolvedPlacement {
             anchor_visible: true,
             flipped: false,
             clamped: false,
+            inside: false,
+            arrow_padding: 0.0,
         }
     }
 }
@@ -316,44 +376,45 @@ impl PlacementArrow {
     }
 }
 
-/// 箭头基部中心；箭头沿边缘瞄准锚点中心并夹在 `[start + size/2,
-/// end - size/2]` 内。宽度不足以容纳箭头时取边缘中点。
+/// 箭头基部中心；箭头沿边缘瞄准锚点中心并夹在 `[start + padding + size/2,
+/// end - padding - size/2]` 内。宽度不足以容纳箭头与留白时取边缘中点。
 pub(super) fn arrow_center(
     side: PlacementSide,
     rect: Rect,
     anchor: Rect,
     size: f32,
+    padding: f32,
 ) -> Option<Point> {
-    if !size.is_finite() || size < 0.0 {
+    if !size.is_finite() || size < 0.0 || !padding.is_finite() || padding < 0.0 {
         return None;
     }
-    let half = size / 2.0;
+    let inset = padding + size / 2.0;
     let point = match side {
         PlacementSide::Bottom => Point::new(
-            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, half),
+            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, inset),
             rect.y,
         ),
         PlacementSide::Top => Point::new(
-            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, half),
+            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, inset),
             rect.bottom(),
         ),
-        PlacementSide::Right => Point::new(
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => Point::new(
             rect.x,
-            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, half),
+            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, inset),
         ),
-        PlacementSide::Left => Point::new(
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => Point::new(
             rect.right(),
-            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, half),
+            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, inset),
         ),
     };
     Some(point)
 }
 
-fn clamp_along(desired: f32, start: f32, extent: f32, half: f32) -> f32 {
-    if extent <= half * 2.0 {
+fn clamp_along(desired: f32, start: f32, extent: f32, inset: f32) -> f32 {
+    if extent <= inset * 2.0 {
         start + extent / 2.0
     } else {
-        desired.clamp(start + half, start + extent - half)
+        desired.clamp(start + inset, start + extent - inset)
     }
 }
 
@@ -409,7 +470,8 @@ pub(super) fn anchor_visible(rect: Rect, clip: Rect) -> bool {
     x_visible && y_visible
 }
 
-/// 两阶段放置：先测量 intrinsics 尺寸，再按边、翻转、shift 与 clamp 解析。
+/// 两阶段放置：先测量 intrinsics 尺寸，再按逻辑边解析、翻转、锚点内回退、
+/// 限制最大尺寸与有界交叉轴 shift 解析。
 ///
 /// `measure` 以可选的最大宽高重新测量 overlay 内容；场景实现把限制写入
 /// overlay 根的 Taffy `max_size` 并重排。返回最终矩形与解析结果。
@@ -417,35 +479,41 @@ pub(super) fn place(
     spec: &OverlaySpec,
     anchor: Option<AnchorGeometry>,
     viewport: Viewport,
+    direction: Direction,
     mut measure: impl FnMut(Option<f32>, Option<f32>) -> Result<(f32, f32), SceneError>,
 ) -> Result<(Rect, ResolvedPlacement), SceneError> {
     let width = viewport.width();
     let height = viewport.height();
-    let max_width = (width - SAFE_MARGIN * 2.0).max(0.0);
-    let max_height = (height - SAFE_MARGIN * 2.0).max(0.0);
+    let padding = spec.collision_padding;
+    let max_width = (width - padding * 2.0).max(0.0);
+    let max_height = (height - padding * 2.0).max(0.0);
     let ignore = spec.collision == CollisionPolicy::Ignore;
+    let requested = spec.side.resolve(direction);
+    let physical_align = physical_align(requested, spec.align, direction.is_rtl());
 
     let Some(anchor) = anchor else {
-        // 没有锚点的 overlay 是静态浮层：落在安全边距内，不参与碰撞。
+        // 没有锚点的 overlay 是静态浮层：落在碰撞留白内，不参与碰撞。
         let (content_width, content_height) = measure(Some(max_width), Some(max_height))?;
-        let rect = Rect::new(SAFE_MARGIN, SAFE_MARGIN, content_width, content_height);
+        let rect = Rect::new(padding, padding, content_width, content_height);
         return Ok((
             rect,
             ResolvedPlacement {
-                side: spec.side,
+                side: requested,
                 align: spec.align,
                 anchor_rect: None,
                 available_width: max_width,
                 available_height: max_height,
                 transform_origin: transform_origin(
-                    spec.side,
-                    spec.align,
+                    requested,
+                    physical_align,
                     content_width,
                     content_height,
                 ),
                 anchor_visible: true,
                 flipped: false,
                 clamped: false,
+                inside: false,
+                arrow_padding: spec.arrow_padding,
             },
         ));
     };
@@ -461,84 +529,167 @@ pub(super) fn place(
     let initial_width = content_width;
     let initial_height = content_height;
 
-    let requested = spec.side;
     let mut side = requested;
     let mut flipped = false;
     let mut clamped = false;
+    let mut inside = false;
 
     if !ignore {
-        let preferred_space = side_space(side, anchor, viewport, spec.offset);
-        if spec.collision == CollisionPolicy::Flip
-            && main_extent(side, content_width, content_height) > preferred_space
-        {
+        let preferred_point = place_raw(
+            anchor,
+            content_width,
+            content_height,
+            side,
+            physical_align,
+            spec.offset,
+            spec.align_offset,
+        );
+        let preferred_overflow = side_overflow(
+            side,
+            preferred_point,
+            content_width,
+            content_height,
+            viewport,
+            padding,
+        );
+        if spec.collision == CollisionPolicy::Flip && preferred_overflow > 0.0 {
             let opposite = side.opposite();
-            let opposite_space = side_space(opposite, anchor, viewport, spec.offset);
-            if opposite_space > preferred_space {
+            let opposite_point = place_raw(
+                anchor,
+                content_width,
+                content_height,
+                opposite,
+                physical_align,
+                spec.offset,
+                spec.align_offset,
+            );
+            let opposite_overflow = side_overflow(
+                opposite,
+                opposite_point,
+                content_width,
+                content_height,
+                viewport,
+                padding,
+            );
+            // 只在对侧溢出严格更小时翻转，防止对称不足空间下的抖动翻转。
+            if opposite_overflow < preferred_overflow {
                 side = opposite;
                 flipped = true;
             }
         }
-        let available_main = side_space(side, anchor, viewport, spec.offset).max(0.0);
-        if main_extent(side, content_width, content_height) > available_main {
-            let cap_width = if side.is_vertical() {
-                Some(max_width)
+
+        let current_point = place_raw(
+            anchor,
+            content_width,
+            content_height,
+            side,
+            physical_align,
+            spec.offset,
+            spec.align_offset,
+        );
+        let current_overflow = side_overflow(
+            side,
+            current_point,
+            content_width,
+            content_height,
+            viewport,
+            padding,
+        );
+        if current_overflow > 0.0 {
+            // 仅在 `CollisionPolicy::Flip` 下允许落入锚点内部兜底；`Clamp` 保留
+            // 请求边并在该侧剩余空间内压缩/夹取。
+            let fits_inside = spec.collision == CollisionPolicy::Flip
+                && if side.is_vertical() {
+                    content_height > 0.0 && anchor.height >= content_height
+                } else {
+                    content_width > 0.0 && anchor.width >= content_width
+                };
+            if fits_inside {
+                inside = true;
             } else {
-                Some(available_main.min(max_width))
-            };
-            let cap_height = if side.is_vertical() {
-                Some(available_main.min(max_height))
-            } else {
-                Some(max_height)
-            };
-            let (measured_width, measured_height) = measure(cap_width, cap_height)?;
-            content_width = measured_width;
-            content_height = measured_height;
-            clamped = true;
+                let available_main =
+                    side_space(side, anchor, viewport, spec.offset, padding).max(0.0);
+                if main_extent(side, content_width, content_height) > available_main {
+                    let cap_width = if side.is_vertical() {
+                        Some(max_width)
+                    } else {
+                        Some(available_main.min(max_width))
+                    };
+                    let cap_height = if side.is_vertical() {
+                        Some(available_main.min(max_height))
+                    } else {
+                        Some(max_height)
+                    };
+                    let (measured_width, measured_height) = measure(cap_width, cap_height)?;
+                    content_width = measured_width;
+                    content_height = measured_height;
+                    clamped = true;
+                }
+            }
         }
     }
 
-    let mut x = match side {
-        PlacementSide::Bottom | PlacementSide::Top => align_x(anchor, content_width, spec.align),
-        PlacementSide::Right => anchor.right() + spec.offset,
-        PlacementSide::Left => anchor.x - spec.offset - content_width,
-    };
-    let mut y = match side {
-        PlacementSide::Bottom => anchor.bottom() + spec.offset,
-        PlacementSide::Top => anchor.y - spec.offset - content_height,
-        PlacementSide::Right | PlacementSide::Left => align_y(anchor, content_height, spec.align),
-    };
-    let raw_x = x;
-    let raw_y = y;
+    let raw = place_raw(
+        anchor,
+        content_width,
+        content_height,
+        side,
+        physical_align,
+        spec.offset,
+        spec.align_offset,
+    );
+    let mut x = raw.x;
+    let mut y = raw.y;
 
     if !ignore {
-        let max_x = (width - SAFE_MARGIN - content_width).max(SAFE_MARGIN);
-        let max_y = (height - SAFE_MARGIN - content_height).max(SAFE_MARGIN);
-        match side {
-            PlacementSide::Bottom | PlacementSide::Top => {
-                y = y.clamp(SAFE_MARGIN, max_y);
-                x = x.clamp(SAFE_MARGIN, max_x);
+        let max_x = (width - padding - content_width).max(padding);
+        let max_y = (height - padding - content_height).max(padding);
+        if side.is_vertical() {
+            if inside {
+                let in_viewport = clamp_range(y, padding, height - content_height - padding);
+                y = clamp_range(in_viewport, anchor.y, anchor.bottom() - content_height);
+            } else {
+                y = y.clamp(padding, max_y);
             }
-            PlacementSide::Right | PlacementSide::Left => {
-                x = x.clamp(SAFE_MARGIN, max_x);
-                y = y.clamp(SAFE_MARGIN, max_y);
+            // 沿交叉轴 shift 保持在视口内，但不越过锚点远端；仅由 `align-offset` 导致、
+            // 未触发视口 shift 的坐标保持原值。
+            let shifted_x = clamp_range(x, padding, width - content_width - padding);
+            x = if shifted_x == x {
+                shifted_x
+            } else {
+                clamp_range(shifted_x, anchor.x - content_width, anchor.right())
+            };
+        } else {
+            if inside {
+                let in_viewport = clamp_range(x, padding, width - content_width - padding);
+                x = clamp_range(in_viewport, anchor.x, anchor.right() - content_width);
+            } else {
+                x = x.clamp(padding, max_x);
             }
+            let shifted_y = clamp_range(y, padding, height - content_height - padding);
+            y = if shifted_y == y {
+                shifted_y
+            } else {
+                clamp_range(shifted_y, anchor.y - content_height, anchor.bottom())
+            };
         }
         clamped = clamped
-            || x != raw_x
-            || y != raw_y
+            || inside
+            || x != raw.x
+            || y != raw.y
             || content_width != initial_width
             || content_height != initial_height;
     }
 
-    let available_width = if side.is_vertical() {
+    let available_width = if side.is_vertical() || inside {
         max_width
     } else {
-        side_space(side, anchor, viewport, spec.offset).max(0.0)
+        side_space(side, anchor, viewport, spec.offset, padding).max(0.0)
     };
-    let available_height = if side.is_vertical() {
-        side_space(side, anchor, viewport, spec.offset).max(0.0)
-    } else {
+    let available_height = if !side.is_vertical() || inside {
         max_height
+    } else {
+        side_space(side, anchor, viewport, spec.offset, padding).max(0.0)
     };
     let placement = ResolvedPlacement {
         side,
@@ -546,21 +697,102 @@ pub(super) fn place(
         anchor_rect: Some(anchor),
         available_width,
         available_height,
-        transform_origin: transform_origin(side, spec.align, content_width, content_height),
+        transform_origin: transform_origin(side, physical_align, content_width, content_height),
         anchor_visible,
         flipped,
         clamped,
+        inside,
+        arrow_padding: spec.arrow_padding,
     };
     Ok((Rect::new(x, y, content_width, content_height), placement))
 }
 
-/// 解析边的可用主轴空间；不含安全边距时可能为负，调用方按需夹到 0。
-fn side_space(side: PlacementSide, anchor: Rect, viewport: Viewport, offset: f32) -> f32 {
+fn clamp_range(value: f32, min: f32, max: f32) -> f32 {
+    value.max(min).min(min.max(max))
+}
+
+fn physical_align(side: PlacementSide, align: PlacementAlign, rtl: bool) -> PlacementAlign {
+    if rtl && side.is_vertical() {
+        match align {
+            PlacementAlign::Start => PlacementAlign::End,
+            PlacementAlign::End => PlacementAlign::Start,
+            PlacementAlign::Center => PlacementAlign::Center,
+        }
+    } else {
+        align
+    }
+}
+
+fn place_raw(
+    anchor: Rect,
+    content_width: f32,
+    content_height: f32,
+    side: PlacementSide,
+    align: PlacementAlign,
+    offset: f32,
+    align_offset: f32,
+) -> Point {
+    let x = match side {
+        PlacementSide::Bottom | PlacementSide::Top => {
+            align_x(anchor, content_width, align, align_offset)
+        }
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => {
+            anchor.right() + offset
+        }
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            anchor.x - offset - content_width
+        }
+    };
+    let y = match side {
+        PlacementSide::Bottom => anchor.bottom() + offset,
+        PlacementSide::Top => anchor.y - offset - content_height,
+        PlacementSide::Right
+        | PlacementSide::Left
+        | PlacementSide::Start
+        | PlacementSide::End
+        | PlacementSide::InlineStart
+        | PlacementSide::InlineEnd => align_y(anchor, content_height, align, align_offset),
+    };
+    Point::new(x, y)
+}
+
+fn side_overflow(
+    side: PlacementSide,
+    point: Point,
+    width: f32,
+    height: f32,
+    viewport: Viewport,
+    padding: f32,
+) -> f32 {
     match side {
-        PlacementSide::Bottom => viewport.height() - SAFE_MARGIN - (anchor.bottom() + offset),
-        PlacementSide::Top => anchor.y - offset - SAFE_MARGIN,
-        PlacementSide::Right => viewport.width() - SAFE_MARGIN - (anchor.right() + offset),
-        PlacementSide::Left => anchor.x - offset - SAFE_MARGIN,
+        PlacementSide::Bottom => point.y + height - (viewport.height() - padding),
+        PlacementSide::Top => padding - point.y,
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => {
+            point.x + width - (viewport.width() - padding)
+        }
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            padding - point.x
+        }
+    }
+}
+
+/// 解析边的可用主轴空间；不含碰撞留白时可能为负，调用方按需夹到 0。
+fn side_space(
+    side: PlacementSide,
+    anchor: Rect,
+    viewport: Viewport,
+    offset: f32,
+    padding: f32,
+) -> f32 {
+    match side {
+        PlacementSide::Bottom => viewport.height() - padding - (anchor.bottom() + offset),
+        PlacementSide::Top => anchor.y - offset - padding,
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => {
+            viewport.width() - padding - (anchor.right() + offset)
+        }
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            anchor.x - offset - padding
+        }
     }
 }
 
@@ -568,19 +800,19 @@ fn main_extent(side: PlacementSide, width: f32, height: f32) -> f32 {
     if side.is_vertical() { height } else { width }
 }
 
-fn align_x(anchor: Rect, width: f32, align: PlacementAlign) -> f32 {
+fn align_x(anchor: Rect, width: f32, align: PlacementAlign, align_offset: f32) -> f32 {
     match align {
-        PlacementAlign::Start => anchor.x,
-        PlacementAlign::Center => anchor.x + anchor.width / 2.0 - width / 2.0,
-        PlacementAlign::End => anchor.right() - width,
+        PlacementAlign::Start => anchor.x + align_offset,
+        PlacementAlign::Center => anchor.x + anchor.width / 2.0 - width / 2.0 + align_offset,
+        PlacementAlign::End => anchor.right() - width - align_offset,
     }
 }
 
-fn align_y(anchor: Rect, height: f32, align: PlacementAlign) -> f32 {
+fn align_y(anchor: Rect, height: f32, align: PlacementAlign, align_offset: f32) -> f32 {
     match align {
-        PlacementAlign::Start => anchor.y,
-        PlacementAlign::Center => anchor.y + anchor.height / 2.0 - height / 2.0,
-        PlacementAlign::End => anchor.bottom() - height,
+        PlacementAlign::Start => anchor.y + align_offset,
+        PlacementAlign::Center => anchor.y + anchor.height / 2.0 - height / 2.0 + align_offset,
+        PlacementAlign::End => anchor.bottom() - height - align_offset,
     }
 }
 
@@ -593,7 +825,9 @@ fn transform_origin(side: PlacementSide, align: PlacementAlign, width: f32, heig
     match side {
         PlacementSide::Bottom => Point::new(x, 0.0),
         PlacementSide::Top => Point::new(x, height),
-        PlacementSide::Right => Point::new(0.0, y),
-        PlacementSide::Left => Point::new(width, y),
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => Point::new(0.0, y),
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            Point::new(width, y)
+        }
     }
 }

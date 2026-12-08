@@ -20,8 +20,12 @@
 
 mod config;
 mod event;
+mod layer;
 mod stack;
 
-pub use config::{FocusRestore, PopupConfig, PopupId, PopupOwnership};
+pub use config::{
+    DismissPolicy, DismissRefusal, FocusRestore, LayerOrder, PopupConfig, PopupId, PopupOwnership,
+};
 pub use event::{PopupChange, PopupEvent};
+pub use layer::{LayerBinding, LayerOptions, PersistentLayerBinding};
 pub use stack::{PopupError, PopupPhase, PopupStack, PopupUpdate};

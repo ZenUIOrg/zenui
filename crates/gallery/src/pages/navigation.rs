@@ -68,7 +68,7 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                                     }),
                             ]}
                             selected={tab}
-                            on_change={move |index: usize| tab.set(Some(index))}
+                            on_change={move |index: usize, _| tab.set(Some(index))}
                             options={TabsOptions::default()}
                         />
                     </view>
