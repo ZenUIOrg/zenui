@@ -1566,6 +1566,7 @@ impl ComboboxInner {
         // 受控文本以应用写回的值为准；应用未清空文本时不把过滤查询置空，
         // 除非显示文本恰好仍是已提交选择标签（与打开时 `adopt_text_query` 约定一致）。
         let query = if self.text_controlled {
+            self.sync_controlled_selection();
             let current = self.text.get();
             if self.selected_label().as_deref() == Some(current.as_str()) {
                 String::new()
@@ -1577,6 +1578,7 @@ impl ComboboxInner {
         };
         self.query.set(query);
         self.sync_visible();
+        self.reveal_active();
         let _ = self.input.focus();
     }
 

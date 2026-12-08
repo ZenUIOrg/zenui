@@ -165,7 +165,7 @@ mod policy_tests {
 
     #[test]
     fn lifecycle_reasons_are_exactly_the_forced_ones() {
-        for reason in ORDERED {
+        for reason in ChangeReason::ALL {
             assert_eq!(
                 close_is_lifecycle(reason),
                 matches!(

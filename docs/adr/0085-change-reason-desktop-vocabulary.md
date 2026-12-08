@@ -28,11 +28,11 @@ supersedes: [0080]
    - 数字输入：`IncrementPress`（`increment-press`）、`DecrementPress`（`decrement-press`）、`Wheel`（`wheel`）、`Scrub`（`scrub`）。
    - 文件、剪贴板与编辑历史：`Drop`（`drop`）、`Paste`（`paste`）、`Cut`（`cut`）、`Picker`（`picker`）、`Undo`（`undo`）、`Redo`（`redo`）。
    - 图像与头像生命周期：`ImageLoad`（`image-load`）、`ImageError`（`image-error`）、`SrcChange`（`src-change`）。
-2. **`is_programmatic` 与 UI SDK `programmaticReasons` 保持一对一语义**：新增 `ItemRemoved`、`Resize`、`ImageLoad`、`ImageError` 四个程序化原因（加上既有 10 项共 14 项）。`ContentResize` 与 `SrcChange` 与参考实现一致不在 `is_programmatic` 中，无输入事件时经 `resolve_source` 回落到 `cause` 或 `Programmatic`，保留因果链。`is_dismissal`（6 项）与 `is_dismiss_attempt`（4 项）保持不变。
+2. **`is_programmatic` 与 UI SDK 中桌面适用的程序化原因子集一致，另保留 5 个 ZenUI 独有程序化原因**：新增 `ItemRemoved`、`Resize`、`ImageLoad`、`ImageError` 四个程序化原因（加上既有 10 项共 14 项）。`ContentResize` 与 `SrcChange` 与参考实现一致不在 `is_programmatic` 中，无输入事件时经 `resolve_source` 回落到 `cause` 或 `Programmatic`，保留因果链。`is_dismissal`（6 项）与 `is_dismiss_attempt`（4 项）保持不变。
 3. **弹层关闭策略接管 `TriggerRelease`**：在 `popup::event` 中，`TriggerRelease` 与 `OutsidePress` 共享同级收敛优先级（弱于 `EscapeKey`、强于 `TriggerHover` 与 `FocusOut`），且 `close_restores_focus(TriggerRelease) == false`，避免按住打开菜单在层外松手时把焦点抢回触发器。
 4. **立即消除既有组件的临时替代**：
    - `Select`（清空按钮、`Delete`/`Backspace`）改报 `ChangeReason::ClearPress` 并保留真实输入来源；`Combobox` 清空按钮在存在已提交选择时经 `on_select(None, details)` 报告 `ChangeReason::ClearPress` 并保留真实输入来源（仅有未提交草稿文本、无已选选项时只经纯文本 `on_input("")` 清空输入，不触发 `on_select`）。
-   - `Combobox` 选项行的辅助技术取消选中（仅针对当前已选且未禁用的目标行）与 `Listbox`/`Table`/`Tree` 对齐，改报 `ChangeReason::ItemPress`。
+   - `Combobox` 选项行的辅助技术取消选中（仅针对当前已选且未禁用的目标行）在原因分类上与 `Listbox`/`Table`/`Tree` 对齐，改报 `ChangeReason::ItemPress`。
 5. **显式排除 3 个 Web-only reason（记为 N/A，不加入 `ChangeReason`）**：
    - `find-in-page`：依赖浏览器 HTML `beforematch` 与 `hidden="until-found"` 的页内查找自动展开机制，原生桌面无对应运行时语义。
    - `restore`：依赖 Web Custom Elements 的 `ElementInternals.formStateRestoreCallback`（浏览器历史前进/后退表单状态恢复）以及浏览器 SSR 水合后从 `localStorage`/`sessionStorage` 回读持久化偏好；原生桌面应用从持久化存储回填状态是显式的 `Imperative`。

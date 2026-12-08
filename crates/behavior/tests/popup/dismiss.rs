@@ -759,6 +759,12 @@ fn trigger_release_closes_without_focus_restore_and_shares_outside_press_tier() 
         release_after.is_empty(),
         "TriggerRelease must not overwrite an existing OutsidePress proposal"
     );
+    let reverse_closed = set_open(&mut reverse, reverse_id, false);
+    assert_eq!(
+        reverse_closed.changes(),
+        &[closed(reverse_id, ChangeReason::OutsidePress)],
+        "final controlled close must retain the earlier OutsidePress proposal"
+    );
 
     // 仅 TriggerRelease 提案经 SetOpen(false) 结算时报告 TriggerRelease，且非生命周期关闭允许被动重开。
     let mut settle_stack = stack();

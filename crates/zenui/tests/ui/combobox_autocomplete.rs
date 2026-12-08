@@ -644,22 +644,82 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         ]
     );
 
-    // 受控文本模式下父级拒绝清空文本时，过滤查询保持与受控文本一致（不退化成空查询）。
+    // 禁用但已选中的行同样被 slot.disabled 拦截，UIA Selected(false) 为无操作。
+    let disabled_sel_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut disabled_sel_rt = Runtime::with_clock(FakeClock::new());
+    disabled_sel_rt
+        .mount({
+            let seen = Rc::clone(&disabled_sel_seen);
+            move || {
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::new())}
+                        selected={vec!["cherry".to_owned()]}
+                        items={vec![
+                            ListEntry::option(ListOption::new("apple", "Apple")),
+                            ListEntry::option(ListOption::new("cherry", "Cherry").disabled(true)),
+                        ]}
+                        on_input={|_text: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount disabled-selected combobox");
+    let disabled_sel_input = disabled_sel_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Fruit")
+        .expect("input")
+        .id();
+    disabled_sel_rt
+        .keydown_node(disabled_sel_input, Key::ArrowDown)
+        .expect("open disabled-selected");
+    let disabled_cherry = disabled_sel_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Cherry")
+        .expect("Cherry")
+        .id();
+    disabled_sel_rt
+        .change_node_with_subject(disabled_cherry, false, ChangeSubject::Selected)
+        .expect("deselect disabled selected cherry");
+    assert!(
+        disabled_sel_seen.borrow().is_empty(),
+        "deselecting a disabled selected row must be blocked by slot.disabled"
+    );
+
+    // 受控文本模式下父级拒绝清空文本时，过滤查询保持与受控文本一致（不退化成空查询），
+    // 且无已提交选择时纯文本清空不触发 on_select。
+    let ctrl_select_log: SelectLog = Rc::new(RefCell::new(Vec::new()));
     let mut ctrl_rt = Runtime::with_clock(FakeClock::new());
     ctrl_rt
-        .mount(move || {
-            let text = signal("ap".to_owned());
-            view! {
-                <Combobox
-                    label="Fruit"
-                    value={ComboboxText::Controlled(text)}
-                    selected={Vec::<String>::new()}
-                    items={items()}
-                    on_input={|_next: String| {}}
-                    on_select={|_key: Option<String>, _details: ChangeDetails| {}}
-                    options={ComboboxOptions::new().clearable(true)}
-                    handle={ComboboxHandle::new()}
-                />
+        .mount({
+            let select_log = Rc::clone(&ctrl_select_log);
+            move || {
+                let text = signal("ap".to_owned());
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={|_next: String| {}}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            select_log
+                                .borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
             }
         })
         .expect("mount controlled text combobox");
@@ -698,23 +758,36 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         ctrl_snap.find_label("Banana").is_none(),
         "rejected controlled text clear must keep filter query aligned with 'ap'"
     );
+    assert!(
+        ctrl_select_log.borrow().is_empty(),
+        "text-only clear with no selection must not invoke on_select"
+    );
 
-    // 受控文本模式下父级同步采纳清空时，文本与过滤查询一起收敛为空并重新显示全部选项。
+    // 受控文本模式下父级同步采纳清空时，文本、过滤查询与打开弹层的 active_descendant 同步收敛，
+    // 且无已提交选择时不触发 on_select。
+    let ctrl_accept_select_log: SelectLog = Rc::new(RefCell::new(Vec::new()));
     let mut ctrl_accept_rt = Runtime::with_clock(FakeClock::new());
     ctrl_accept_rt
-        .mount(move || {
-            let text = signal("ap".to_owned());
-            view! {
-                <Combobox
-                    label="Fruit"
-                    value={ComboboxText::Controlled(text)}
-                    selected={Vec::<String>::new()}
-                    items={items()}
-                    on_input={move |next: String| text.set(next)}
-                    on_select={|_key: Option<String>, _details: ChangeDetails| {}}
-                    options={ComboboxOptions::new().clearable(true)}
-                    handle={ComboboxHandle::new()}
-                />
+        .mount({
+            let select_log = Rc::clone(&ctrl_accept_select_log);
+            move || {
+                let text = signal("ap".to_owned());
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={Vec::<String>::new()}
+                        items={items()}
+                        on_input={move |next: String| text.set(next)}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            select_log
+                                .borrow_mut()
+                                .push((key, details.reason(), details.source()));
+                        }}
+                        options={ComboboxOptions::new().clearable(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
             }
         })
         .expect("mount controlled-accept combobox");
@@ -728,17 +801,28 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
     ctrl_accept_rt
         .keydown_node(ctrl_accept_input, Key::ArrowDown)
         .expect("open controlled accept");
+    ctrl_accept_rt
+        .keydown_node(ctrl_accept_input, Key::ArrowDown)
+        .expect("move active to Apricot");
+    let before_clear_snap = ctrl_accept_rt.presentation().expect("snapshot");
+    let before_clear_active = before_clear_snap
+        .node(ctrl_accept_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| before_clear_snap.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        before_clear_active,
+        Some("Apricot"),
+        "active_descendant moves to Apricot before clear"
+    );
     assert!(
-        ctrl_accept_rt
-            .presentation()
-            .expect("snapshot")
-            .find_label("Banana")
-            .is_none(),
+        before_clear_snap.find_label("Banana").is_none(),
         "initial query 'ap' filters out Banana"
     );
-    let ctrl_accept_clear = ctrl_accept_rt
-        .presentation()
-        .expect("snapshot")
+    let ctrl_accept_clear = before_clear_snap
         .find_label("Clear value")
         .expect("Clear value")
         .id();
@@ -755,6 +839,74 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
     assert!(
         ctrl_accept_snap.find_label("Banana").is_some(),
         "accepted controlled text clear resets filter query and restores Banana"
+    );
+    let after_clear_active = ctrl_accept_snap
+        .node(ctrl_accept_input)
+        .expect("input")
+        .semantics()
+        .relations()
+        .and_then(|rel| rel.active_descendant())
+        .and_then(|id| ctrl_accept_snap.node(id))
+        .and_then(|node| node.label());
+    assert_eq!(
+        after_clear_active,
+        Some("Apple"),
+        "clearing an open filtered combobox must update active_descendant to the newly highlighted row"
+    );
+    assert!(
+        ctrl_accept_select_log.borrow().is_empty(),
+        "text-only clear with no selection must not invoke on_select"
+    );
+
+    // 受控选择 × 受控文本：同时采纳清空时报告 ClearPress 并清空文本与选择；
+    // allow_custom_value(true) 下清空同样报告 ClearPress 并清空选择与文本。
+    let dual_seen: SelectLog = Rc::new(RefCell::new(Vec::new()));
+    let mut dual_rt = Runtime::with_clock(FakeClock::new());
+    dual_rt
+        .mount({
+            let seen = Rc::clone(&dual_seen);
+            move || {
+                let text = signal("Apple".to_owned());
+                let selected = signal(vec!["apple".to_owned()]);
+                view! {
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Controlled(text)}
+                        selected={selected}
+                        items={items()}
+                        on_input={move |next: String| text.set(next)}
+                        on_select={move |key: Option<String>, details: ChangeDetails| {
+                            seen.borrow_mut()
+                                .push((key.clone(), details.reason(), details.source()));
+                            selected.set(key.into_iter().collect());
+                        }}
+                        options={ComboboxOptions::new().clearable(true).allow_custom_value(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                }
+            }
+        })
+        .expect("mount dual controlled custom combobox");
+    let dual_clear = dual_rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("Clear value")
+        .expect("Clear value")
+        .id();
+    press_pointer(&mut dual_rt, dual_clear, PointerType::Mouse);
+    assert_eq!(
+        *dual_seen.borrow(),
+        vec![(None, ChangeReason::ClearPress, ChangeSource::Mouse)]
+    );
+    assert_eq!(
+        dual_rt
+            .presentation()
+            .expect("snapshot")
+            .find_label("Fruit")
+            .expect("input")
+            .text_value(),
+        Some(""),
+        "dual controlled clear empties text when accepted"
     );
 
     // Autocomplete：选中与 cancel() 行为一致。
