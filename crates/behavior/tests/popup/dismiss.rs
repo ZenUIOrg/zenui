@@ -675,3 +675,67 @@ fn a_window_blur_close_does_not_restore_focus_to_the_trigger() {
         "a window blur must not restore focus to the trigger"
     );
 }
+
+#[test]
+fn trigger_release_closes_without_focus_restore_and_shares_outside_press_tier() {
+    let mut uncontrolled = stack();
+    let id = register(
+        &mut uncontrolled,
+        panel("panel")
+            .with_trigger("trigger")
+            .with_focus_restore(FocusRestore::Trigger),
+    );
+    request_open(&mut uncontrolled, id);
+    let closed_update = uncontrolled.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: ChangeReason::TriggerRelease,
+    });
+    assert_eq!(
+        closed_update.commands(),
+        &[close_command("panel", ChangeReason::TriggerRelease)],
+        "releasing a press-and-hold menu outside the popup must not steal focus back"
+    );
+
+    // 受控收敛：强于 TriggerHover，与 OutsidePress 同级互不覆盖，弱于 EscapeKey。
+    let mut controlled = stack();
+    let controlled_id = register(
+        &mut controlled,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+    set_open(&mut controlled, controlled_id, true);
+    let hover = controlled.apply(PopupEvent::RequestDismiss {
+        id: controlled_id,
+        reason: ChangeReason::TriggerHover,
+    });
+    assert_eq!(
+        hover.changes(),
+        &[dismiss_requested(controlled_id, ChangeReason::TriggerHover)]
+    );
+    let release = controlled.apply(PopupEvent::RequestDismiss {
+        id: controlled_id,
+        reason: ChangeReason::TriggerRelease,
+    });
+    assert_eq!(
+        release.changes(),
+        &[dismiss_requested(
+            controlled_id,
+            ChangeReason::TriggerRelease
+        )]
+    );
+    let outside = controlled.apply(PopupEvent::RequestDismiss {
+        id: controlled_id,
+        reason: ChangeReason::OutsidePress,
+    });
+    assert!(
+        outside.is_empty(),
+        "OutsidePress shares priority tier with TriggerRelease"
+    );
+    let escape = controlled.apply(PopupEvent::RequestDismiss {
+        id: controlled_id,
+        reason: ChangeReason::EscapeKey,
+    });
+    assert_eq!(
+        escape.changes(),
+        &[dismiss_requested(controlled_id, ChangeReason::EscapeKey)]
+    );
+}

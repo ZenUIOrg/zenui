@@ -454,7 +454,7 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         .expect("Apple")
         .id();
     press_pointer(&mut runtime, apple, PointerType::Touch);
-    // 清除按钮触发 Press + Mouse。
+    // 清除按钮触发 ClearPress + Mouse。
     let clear = runtime
         .presentation()
         .expect("snapshot")
@@ -462,11 +462,25 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
         .expect("Clear value")
         .id();
     press_pointer(&mut runtime, clear, PointerType::Mouse);
-    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 cancel() 阻止二次选择。
+    // 键盘 Enter 提交触发 ItemPress + Keyboard，随后 UIA 取消选中选项报告 ItemPress + Virtual。
     runtime.keydown_node(input, Key::ArrowDown).expect("open");
     runtime
         .keydown_node(input, Key::Enter)
         .expect("enter commit");
+    runtime.keydown_node(input, Key::ArrowDown).expect("open");
+    let apple_row = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple")
+        .id();
+    runtime
+        .change_node_with_subject(apple_row, false, ChangeSubject::Selected)
+        .expect("uia deselect");
+    // 重新选中 Apple 后，cancel() 阻止二次选择。
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("recommit apple");
     cancel_next.set(true);
     runtime.keydown_node(input, Key::ArrowDown).expect("open");
     let banana = runtime
@@ -484,7 +498,13 @@ fn combobox_and_autocomplete_select_change_details_and_cancel() {
                 ChangeReason::ItemPress,
                 ChangeSource::Touch
             ),
-            (None, ChangeReason::Press, ChangeSource::Mouse),
+            (None, ChangeReason::ClearPress, ChangeSource::Mouse),
+            (
+                Some("apple".into()),
+                ChangeReason::ItemPress,
+                ChangeSource::Keyboard
+            ),
+            (None, ChangeReason::ItemPress, ChangeSource::Virtual),
             (
                 Some("apple".into()),
                 ChangeReason::ItemPress,

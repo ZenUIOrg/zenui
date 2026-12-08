@@ -1419,7 +1419,7 @@ impl ComboboxInner {
                 self.commit_index(index, source);
             }
         } else {
-            self.clear_selection(true, ChangeReason::Press, source);
+            self.clear_selection(true, ChangeReason::ItemPress, source);
         }
     }
 
@@ -1509,8 +1509,9 @@ impl ComboboxInner {
 
     /// 清空选择；返回是否允许继续提交（已为空或未被取消时为 `true`）。
     ///
-    /// 内核词表尚未收录 UI SDK 的 `clear-press`，清空按钮与辅助技术取消选中
-    /// 使用 `Press` 并保留真实输入来源，不把用户清空手势伪装成程序化原因。
+    /// 调用方按触发手势传入对应原因（清空按钮为 `ClearPress`、辅助技术取消
+    /// 选项为 `ItemPress`、`allow_custom_value` 回车为 `InputChange`），并保留
+    /// 真实输入来源。
     fn clear_selection(
         &self,
         notify: bool,
@@ -1548,7 +1549,7 @@ impl ComboboxInner {
         if self.is_disabled() || self.is_read_only() {
             return;
         }
-        if !self.clear_selection(true, ChangeReason::Press, source) {
+        if !self.clear_selection(true, ChangeReason::ClearPress, source) {
             return;
         }
         self.pending_item_commit.set(false);

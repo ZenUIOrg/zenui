@@ -81,11 +81,12 @@
 | [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
 | [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | accepted | 2026-12-06 | supersedes [0042](0042-incremental-presentation-contract.md) |
 | [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
-| [0080](0080-change-reason-and-source.md) | change 的原因与来源词表 | accepted | 2026-12-06 | - |
+| [0080](0080-change-reason-and-source.md) | change 的原因与来源词表 | superseded-in-part | 2026-12-06 | superseded by [0085](0085-change-reason-desktop-vocabulary.md) |
 | [0081](0081-presentation-carries-the-interned-style-set-handle.md) | 呈现契约携带驻留的 StyleSet 句柄 | accepted | 2026-12-07 | supersedes [0029](0029-presentation-contract.md) |
 | [0082](0082-unified-controller-kernel.md) | 统一控制器内核 | accepted | 2026-12-07 | - |
 | [0083](0083-overlay-host-and-programmatic-overlays.md) | Overlay Host 与代码打开的 confirm / toast | accepted | 2026-12-07 | - |
 | [0084](0084-shared-live-region-announcer.md) | 共享实时区域播报器 | accepted | 2026-12-07 | - |
+| [0085](0085-change-reason-desktop-vocabulary.md) | 桌面组件 ChangeReason 词表补齐与 Web-only 边界 | accepted | 2026-12-08 | supersedes [0080](0080-change-reason-and-source.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

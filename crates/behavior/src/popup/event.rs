@@ -22,7 +22,7 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
         ChangeReason::AnchorLost => 6,
         ChangeReason::AnchorHidden => 5,
         ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe => 4,
-        ChangeReason::OutsidePress => 3,
+        ChangeReason::OutsidePress | ChangeReason::TriggerRelease => 3,
         ChangeReason::TriggerHover => 2,
         ChangeReason::FocusOut | ChangeReason::WindowBlur => 1,
         ChangeReason::Timeout | ChangeReason::Overflow => 0,
@@ -32,14 +32,15 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
 
 /// 关闭原因是否触发 `FocusRestore::Trigger`。
 ///
-/// 焦点已经有新归属的原因不恢复：外点、指针离开、焦点离开与窗口失焦已经
-/// 移动了焦点，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除，级联
-/// 关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与 `Swipe`
-/// 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
+/// 焦点已经有新归属的原因不恢复：外点、层外释放、指针离开、焦点离开与窗口失焦
+/// 已经移动或放开了交互归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被
+/// 清除，级联关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与
+/// `Swipe` 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
 pub(crate) const fn close_restores_focus(reason: ChangeReason) -> bool {
     !matches!(
         reason,
         ChangeReason::OutsidePress
+            | ChangeReason::TriggerRelease
             | ChangeReason::TriggerHover
             | ChangeReason::FocusOut
             | ChangeReason::WindowBlur
@@ -102,6 +103,11 @@ mod policy_tests {
             );
         }
         assert_eq!(
+            close_priority(ChangeReason::TriggerRelease),
+            close_priority(ChangeReason::OutsidePress),
+            "press-and-hold release outside the popup shares outside-press tier"
+        );
+        assert_eq!(
             close_priority(ChangeReason::ParentClose),
             close_priority(ChangeReason::WindowClosed)
         );
@@ -127,6 +133,7 @@ mod policy_tests {
         assert!(close_restores_focus(ChangeReason::Back));
         assert!(close_restores_focus(ChangeReason::Swipe));
         assert!(!close_restores_focus(ChangeReason::OutsidePress));
+        assert!(!close_restores_focus(ChangeReason::TriggerRelease));
         assert!(!close_restores_focus(ChangeReason::WindowBlur));
         assert!(!close_restores_focus(ChangeReason::ParentClose));
         assert!(!close_restores_focus(ChangeReason::Timeout));
