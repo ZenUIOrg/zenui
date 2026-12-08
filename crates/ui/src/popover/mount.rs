@@ -209,8 +209,7 @@ fn build_trigger(
         on_focus({
             let controller = controller.clone();
             move |event: &mut FocusEvent| {
-                let source = ChangeSource::of_focus_origin(event.origin());
-                controller.trigger_focused_with_source(Some(source));
+                controller.trigger_focused_with_origin(event.origin());
             }
         }),
         on_blur({

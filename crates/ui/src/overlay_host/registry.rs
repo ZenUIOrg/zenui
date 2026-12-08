@@ -604,12 +604,8 @@ impl OverlayRegistry {
         if let Some(reg) = deferred_reg {
             reg.note_schedule_changed();
         }
-        if let Some((cb, outcome)) = settled_cb {
-            cb(outcome);
-        }
-        if removed {
-            self.invoke_listeners(listeners);
-        }
+        let callbacks: Vec<_> = settled_cb.into_iter().collect();
+        self.finish_confirm_notifications(callbacks, if removed { listeners } else { Vec::new() });
         removed
     }
 
@@ -1173,10 +1169,8 @@ impl OverlayRegistry {
         if let Some(reg) = deferred_reg {
             reg.note_schedule_changed();
         }
-        if let Some(cb) = callback {
-            cb(outcome);
-        }
-        self.invoke_listeners(listeners);
+        let callbacks: Vec<_> = callback.map(|cb| (cb, outcome)).into_iter().collect();
+        self.finish_confirm_notifications(callbacks, listeners);
         true
     }
 
@@ -1228,6 +1222,16 @@ impl OverlayRegistry {
     /// 逐一执行已收集的确认结算回调并隔离单条 panic，确保其余回调不会丢失；
     /// 非栈展开上下文下在全部执行完毕后恢复首个 panic。
     fn invoke_confirm_callbacks(callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>) {
+        if let Some(payload) = Self::invoke_confirm_callbacks_catching(callbacks)
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn invoke_confirm_callbacks_catching(
+        callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
         let mut first_panic = None;
         for (cb, outcome) in callbacks {
             if let Err(payload) =
@@ -1239,7 +1243,25 @@ impl OverlayRegistry {
                 first_panic = Some(payload);
             }
         }
-        if let Some(payload) = first_panic
+        first_panic
+    }
+
+    /// 先隔离执行确认回调，再确保全部监听器被通知，最后在非栈展开时恢复首个 panic。
+    fn finish_confirm_notifications(
+        &self,
+        callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>,
+        listeners: ListenerSnapshot,
+    ) {
+        let first_panic = Self::invoke_confirm_callbacks_catching(callbacks);
+        let listener_panic = if listeners.is_empty() {
+            None
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.invoke_listeners(listeners);
+            }))
+            .err()
+        };
+        if let Some(payload) = first_panic.or(listener_panic)
             && !std::thread::panicking()
         {
             std::panic::resume_unwind(payload);
@@ -1260,8 +1282,7 @@ impl OverlayRegistry {
         if let Some(shared) = stopped_toast {
             shared.stop_and_detach();
         }
-        Self::invoke_confirm_callbacks(settled_callbacks);
-        self.invoke_listeners(listeners);
+        self.finish_confirm_notifications(settled_callbacks, listeners);
     }
 
     fn promote_next_confirm(state: &mut RegistryState) -> Option<DeadlineRegistration> {

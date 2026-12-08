@@ -194,11 +194,20 @@ impl TabsAdapter {
         self.project();
     }
 
-    fn focus(&mut self, index: usize, source: Option<ChangeSource>) {
+    fn focus(&mut self, index: usize, origin: zenui_view::FocusOrigin) {
         self.focused = Some(index);
         if self.suppressed_focus.take() == Some(index) {
             return;
         }
+        if matches!(origin, zenui_view::FocusOrigin::Pointer(_)) {
+            // 宿主指针按下会在合成 click 之前先把焦点移到 tab：这里只把
+            // roving tab stop 同步到真实焦点，不提前触发自动激活，避免同一次
+            // 点击在取消或受控忽略时先后发出 `FocusIn` 与 `ItemPress` 两次 `on_change`。
+            let _ = self.dispatch(TabsEvent::SyncFocus(index));
+            self.project();
+            return;
+        }
+        let source = Some(ChangeSource::of_focus_origin(origin));
         self.sync_controlled();
         let previous = self.current_selected();
         let commands = self.dispatch(TabsEvent::Focus(index));
@@ -284,9 +293,8 @@ fn focus_handler(
 ) -> impl FnMut(&mut FocusEvent) + 'static {
     let slot = Rc::clone(slot);
     move |event: &mut FocusEvent| {
-        let source = Some(ChangeSource::of_focus_origin(event.origin()));
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.focus(index, source);
+            adapter.focus(index, event.origin());
         }
     }
 }

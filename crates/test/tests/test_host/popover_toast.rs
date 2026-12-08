@@ -2,6 +2,8 @@
 
 #![allow(unused_braces)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use zenui::Modifiers;
@@ -10,9 +12,10 @@ use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
 use zenui::style::Direction;
 use zenui::style::vocabulary::{PlacementAlign, PlacementSide, Role};
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
-    Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOptions, PopoverTrigger,
-    ToastHost, ToastOptions, ToastPlacement, ToastQueue, ToastRequest,
+    Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOpen, PopoverOptions,
+    PopoverTrigger, ToastHost, ToastOptions, ToastPlacement, ToastQueue, ToastRequest,
 };
 use zenui::view::Key;
 use zenui_render::LiveRegion;
@@ -661,6 +664,205 @@ fn reduced_motion_skips_the_popover_enter_animation() {
     assert!(
         !scene.is_animating(),
         "reduced motion presents the final state"
+    );
+}
+
+fn center_of(win: &mut zenui_test::TestWindow<'_>, label: &str) -> (f32, f32) {
+    let snapshot = win.snapshot().expect("snapshot");
+    let id = snapshot.find_label(label).expect("labeled node").id();
+    let rect = win.scene().expect("scene").node(id).expect("rect").rect();
+    (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+}
+
+#[test]
+fn click_and_focus_popover_opens_on_first_real_pointer_click_and_emits_once() {
+    // 1. 非受控 `CLICK | FOCUS`：真实鼠标点击（PointerDown 聚焦 + PointerUp 合成 click）
+    //    必须首击打开并只发出一次 `(true, TriggerPress, Mouse)`，二击关闭；键盘 Tab 仍按 TriggerFocus 打开。
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut app = TestApp::new();
+    app.declare_windows({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let events = Rc::clone(&events);
+        move |catalog| {
+            let ctrl_slot = Rc::clone(&ctrl_slot);
+            let events = Rc::clone(&events);
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let recorded = Rc::clone(&events);
+                let controller = PopoverController::new(
+                    PopoverOptions::default()
+                        .triggers(PopoverTrigger::CLICK | PopoverTrigger::FOCUS)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            recorded
+                                .borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                        }),
+                )?;
+                *ctrl_slot.borrow_mut() = Some(controller.clone());
+                view! {
+                    <view class="w-full h-full">
+                        <button aria:label="BeforeTrigger">"Before"</button>
+                        <Popover
+                            label="Combo panel"
+                            trigger_label="Combo trigger"
+                            controller={controller}
+                            trigger={trigger("Combo trigger")}
+                        >
+                            <text aria:label="Combo body">"Combo body"</text>
+                        </Popover>
+                    </view>
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    let controller = ctrl_slot.borrow().clone().expect("controller");
+
+    let (trigger_x, trigger_y) = center_of(&mut win, "Combo trigger");
+    win.click_at(trigger_x, trigger_y)
+        .expect("first pointer click");
+    assert!(
+        controller.is_open(),
+        "CLICK | FOCUS popover must stay open after the first real pointer click"
+    );
+    assert_eq!(overlay_states(&mut win), vec![true]);
+    assert_eq!(
+        *events.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Mouse)],
+        "first pointer click on CLICK | FOCUS popover must emit a single TriggerPress open"
+    );
+
+    win.click_at(trigger_x, trigger_y)
+        .expect("second pointer click");
+    assert!(!controller.is_open());
+    assert_eq!(overlay_states(&mut win), vec![false]);
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+            (false, ChangeReason::TriggerPress, ChangeSource::Mouse),
+        ]
+    );
+
+    // 键盘 Tab 聚焦触发器仍必须按 `TriggerFocus + Keyboard` 打开。
+    events.borrow_mut().clear();
+    win.focus("BeforeTrigger").expect("focus before");
+    win.key(Key::Tab, Modifiers::new(false, false, false, false))
+        .expect("tab to trigger");
+    assert!(controller.is_open());
+    assert_eq!(
+        *events.borrow(),
+        vec![(true, ChangeReason::TriggerFocus, ChangeSource::Keyboard)],
+        "keyboard focus on CLICK | FOCUS popover must still open with TriggerFocus"
+    );
+
+    // 2. 受控 `CLICK | FOCUS`（父级不写回）：一次真实鼠标点击只发一次 `TriggerPress` 提案。
+    let controlled_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_app = TestApp::new();
+    controlled_app
+        .declare_windows({
+            let events = Rc::clone(&controlled_events);
+            move |catalog| {
+                let events = Rc::clone(&events);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let open_sig = signal(false);
+                    let recorded = Rc::clone(&events);
+                    let controller = PopoverController::new(
+                        PopoverOptions::default()
+                            .open(PopoverOpen::Controlled(open_sig))
+                            .triggers(PopoverTrigger::CLICK | PopoverTrigger::FOCUS)
+                            .on_open_change(move |open: bool, details: ChangeDetails| {
+                                recorded.borrow_mut().push((
+                                    open,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                            }),
+                    )?;
+                    view! {
+                        <view class="w-full h-full">
+                            <Popover
+                                label="Controlled combo panel"
+                                trigger_label="Controlled combo trigger"
+                                controller={controller}
+                                trigger={trigger("Controlled combo trigger")}
+                            >
+                                <text>"Body"</text>
+                            </Popover>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("controlled catalog");
+    let controlled_window = controlled_app.show("main").expect("controlled show");
+    let mut controlled_win = controlled_app.window(controlled_window).expect("view");
+    let (controlled_x, controlled_y) = center_of(&mut controlled_win, "Controlled combo trigger");
+    controlled_win
+        .click_at(controlled_x, controlled_y)
+        .expect("controlled pointer click");
+    assert_eq!(
+        *controlled_events.borrow(),
+        vec![(true, ChangeReason::TriggerPress, ChangeSource::Mouse)],
+        "controlled CLICK | FOCUS popover must not emit duplicate TriggerFocus + TriggerPress proposals"
+    );
+
+    // 3. 仅启用 `FOCUS`：真实鼠标点击触发器仍通过指针按下聚焦打开，且抬起不立刻关闭。
+    let focus_only_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut focus_only_app = TestApp::new();
+    focus_only_app
+        .declare_windows({
+            let events = Rc::clone(&focus_only_events);
+            move |catalog| {
+                let events = Rc::clone(&events);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let recorded = Rc::clone(&events);
+                    let controller = PopoverController::new(
+                        PopoverOptions::default()
+                            .triggers(PopoverTrigger::FOCUS)
+                            .on_open_change(move |open: bool, details: ChangeDetails| {
+                                recorded.borrow_mut().push((
+                                    open,
+                                    details.reason(),
+                                    details.source(),
+                                ));
+                            }),
+                    )?;
+                    view! {
+                        <view class="w-full h-full">
+                            <Popover
+                                label="Focus only panel"
+                                trigger_label="Focus only trigger"
+                                controller={controller}
+                                trigger={trigger("Focus only trigger")}
+                            >
+                                <text>"Body"</text>
+                            </Popover>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("focus only catalog");
+    let focus_only_window = focus_only_app.show("main").expect("focus only show");
+    let mut focus_only_win = focus_only_app.window(focus_only_window).expect("view");
+    let (focus_x, focus_y) = center_of(&mut focus_only_win, "Focus only trigger");
+    focus_only_win
+        .click_at(focus_x, focus_y)
+        .expect("focus only pointer click");
+    assert_eq!(overlay_states(&mut focus_only_win), vec![true]);
+    assert_eq!(
+        *focus_only_events.borrow(),
+        vec![(true, ChangeReason::TriggerFocus, ChangeSource::Mouse)],
+        "FOCUS-only popover must still open on pointer focus and stay open on release"
     );
 }
 

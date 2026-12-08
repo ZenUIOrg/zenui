@@ -2987,3 +2987,137 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
         "refused focus while trigger stays focused must not block hover open on HOVER | FOCUS popover"
     );
 }
+
+#[test]
+fn closed_parent_window_lifecycle_cascades_to_closed_child_pending_async_open() {
+    let parent_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let child_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let child_sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let child_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let parent_slot = Rc::clone(&parent_slot);
+        let child_slot = Rc::clone(&child_slot);
+        let child_sig_slot = Rc::clone(&child_sig_slot);
+        let child_events = Rc::clone(&child_events);
+        move || {
+            let child_open = signal(false);
+            *child_sig_slot.borrow_mut() = Some(child_open);
+            let parent = PopoverController::new(
+                PopoverOptions::default().open(PopoverOpen::Uncontrolled(false)),
+            )?;
+            let cb = Rc::clone(&child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(child_open))
+                    .triggers(PopoverTrigger::HOVER)
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        cb.borrow_mut().push((open, details.reason()));
+                    }),
+            )?;
+            *parent_slot.borrow_mut() = Some(parent.clone());
+            *child_slot.borrow_mut() = Some(child.clone());
+            view! {
+                <view>
+                    <button aria:label="SiblingOther">"Other"</button>
+                    <Popover
+                        label="ClosedParent"
+                        trigger_label="ClosedParent trigger"
+                        controller={parent}
+                        trigger={trigger("ClosedParent")}
+                    >
+                        <text>"Parent body"</text>
+                    </Popover>
+                    <Popover
+                        label="SiblingChild"
+                        trigger_label="SiblingChild trigger"
+                        controller={child}
+                        trigger={trigger("SiblingChild")}
+                    >
+                        <text>"Child body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount closed parent with sibling child popover");
+
+    let parent = parent_slot.borrow().clone().expect("parent");
+    let child = child_slot.borrow().clone().expect("child");
+    let child_sig = child_sig_slot.borrow().expect("child_sig");
+    let other_id = label_id(&rt, "SiblingOther");
+    let child_trigger = label_id(&rt, "SiblingChild trigger");
+    let scope = rt.task_scope();
+
+    // 悬停打开子项使子项进入 `pending_async_open = Some(Hover)`，再由已关闭的父项收到 `window_hidden()`。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(child_trigger),
+    );
+    assert_eq!(
+        *child_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)]
+    );
+    let task_hide = rt.spawn_task(scope, |_| ()).expect("spawn window_hidden");
+    rt.task_done(task_hide, {
+        let p = parent.clone();
+        move |_| {
+            p.window_hidden();
+            Ok(())
+        }
+    })
+    .expect("task window_hidden");
+    rt.settle_tasks().expect("settle window_hidden");
+
+    // 已关闭父项收到 `window_hidden()` 后级联清理子项 `pending_async_open`：重新移入子触发器不得死锁。
+    child_events.borrow_mut().clear();
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(other_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(child_trigger),
+    );
+    assert_eq!(
+        *child_events.borrow(),
+        vec![(true, ChangeReason::TriggerHover)],
+        "closed parent window_hidden must cascade cleanup to closed child pending_async_open"
+    );
+
+    // 同样验证已关闭父项收到 `window_closed()` 会级联清理子项 `pending_async_open`：
+    // 命令式打开子项时，面板应按 User 打开获得焦点，且离开不关闭。
+    let task_close = rt.spawn_task(scope, |_| ()).expect("spawn window_closed");
+    rt.task_done(task_close, {
+        let p = parent.clone();
+        move |_| {
+            p.window_closed();
+            Ok(())
+        }
+    })
+    .expect("task window_closed");
+    rt.settle_tasks().expect("settle window_closed");
+
+    let task_reopen = rt.spawn_task(scope, |_| ()).expect("spawn reopen");
+    rt.task_done(task_reopen, move |_| {
+        child_sig.set(true);
+        Ok(())
+    })
+    .expect("task reopen");
+    rt.settle_tasks().expect("settle reopen");
+    rt.settle_observations().expect("obs reopen");
+    assert!(child.is_open());
+    let child_panel = label_id(&rt, "SiblingChild");
+    assert_eq!(
+        rt.presentation().expect("snapshot").focus(),
+        Some(child_panel),
+        "closed parent window_closed must clear child stale hover pending_async_open"
+    );
+}

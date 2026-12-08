@@ -1565,3 +1565,82 @@ fn overlay_registry_headless_host_reads_and_settles_confirm_queue() {
     assert!(reg.active_confirm().is_none());
     assert!(reg.entries().is_empty());
 }
+
+#[test]
+fn confirm_on_settled_panic_still_notifies_registry_listeners_across_settlement_paths() {
+    use std::cell::Cell;
+
+    // 1. `settle_confirm` 路径：`on_settled` panic 时仍须通知注册表监听器再恢复 panic。
+    let reg_settle = OverlayRegistry::new();
+    let _guard_settle = reg_settle.attach_host();
+    let settle_hits = Rc::new(Cell::new(0usize));
+    let _sub_settle = reg_settle.subscribe({
+        let hits = Rc::clone(&settle_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let _answer_settle = reg_settle.confirm(
+        ConfirmRequest::new("Settle panic?", "Body").on_settled(|_| panic!("settle cb panic")),
+    );
+    let (entry_settle, _) = reg_settle.active_confirm().expect("active settle confirm");
+    let hits_before_settle = settle_hits.get();
+    let res_settle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg_settle.settle_confirm(
+            entry_settle,
+            ConfirmOutcome {
+                confirmed: true,
+                reason: ChangeReason::Press,
+                source: ChangeSource::Mouse,
+            },
+        );
+    }));
+    assert!(res_settle.is_err());
+    assert!(
+        settle_hits.get() > hits_before_settle,
+        "registry listeners must still be notified when settle_confirm on_settled panics"
+    );
+
+    // 2. `unmount` 路径：`on_settled` panic 时仍须通知注册表监听器再恢复 panic。
+    let reg_unmount = OverlayRegistry::new();
+    let _guard_unmount = reg_unmount.attach_host();
+    let unmount_hits = Rc::new(Cell::new(0usize));
+    let _sub_unmount = reg_unmount.subscribe({
+        let hits = Rc::clone(&unmount_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let _answer_unmount = reg_unmount.confirm(
+        ConfirmRequest::new("Unmount panic?", "Body").on_settled(|_| panic!("unmount cb panic")),
+    );
+    let (entry_unmount, _) = reg_unmount
+        .active_confirm()
+        .expect("active unmount confirm");
+    let hits_before_unmount = unmount_hits.get();
+    let res_unmount = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg_unmount.unmount(entry_unmount);
+    }));
+    assert!(res_unmount.is_err());
+    assert!(
+        unmount_hits.get() > hits_before_unmount,
+        "registry listeners must still be notified when unmount on_settled panics"
+    );
+
+    // 3. 最后一个宿主卸载（`detach`）路径：`on_settled` panic 时仍须通知注册表监听器再恢复 panic。
+    let reg_detach = OverlayRegistry::new();
+    let guard_detach = reg_detach.attach_host();
+    let detach_hits = Rc::new(Cell::new(0usize));
+    let _sub_detach = reg_detach.subscribe({
+        let hits = Rc::clone(&detach_hits);
+        move || hits.set(hits.get() + 1)
+    });
+    let _answer_detach = reg_detach.confirm(
+        ConfirmRequest::new("Detach panic?", "Body").on_settled(|_| panic!("detach cb panic")),
+    );
+    let hits_before_detach = detach_hits.get();
+    let res_detach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard_detach.detach();
+    }));
+    assert!(res_detach.is_err());
+    assert!(
+        detach_hits.get() > hits_before_detach,
+        "registry listeners must still be notified when last-host detach on_settled panics"
+    );
+}

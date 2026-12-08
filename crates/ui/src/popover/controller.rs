@@ -890,10 +890,12 @@ impl PopoverController {
         }
     }
 
-    pub(crate) fn trigger_focused_with_source(&self, source: Option<ChangeSource>) {
+    pub(crate) fn trigger_focused_with_origin(&self, origin: zenui_runtime::FocusOrigin) {
         let Some(core_rc) = self.controller.target() else {
             return;
         };
+        let source = Some(ChangeSource::of_focus_origin(origin));
+        let pointer_focus = matches!(origin, zenui_runtime::FocusOrigin::Pointer(_));
         let proceed = {
             let Ok(mut core) = core_rc.try_borrow_mut() else {
                 return;
@@ -905,9 +907,13 @@ impl PopoverController {
                     return;
                 }
             }
-            core.options
-                .triggers
-                .contains(super::options::PopoverTrigger::FOCUS)
+            let triggers = core.options.triggers;
+            // 同时启用 CLICK 与 FOCUS 时，指针按下导致的聚焦由随后的抬起 click
+            // 执行单次切换，避免“按下聚焦打开 + 抬起点击立刻关闭”或受控重复提案；
+            // 仅启用 FOCUS 时指针按下仍按聚焦打开。
+            let allow_focus_open = triggers.contains(super::options::PopoverTrigger::FOCUS)
+                && !(pointer_focus && triggers.contains(super::options::PopoverTrigger::CLICK));
+            allow_focus_open
                 && !core.has_in_flight_async_close()
                 && !core.has_in_flight_async_open_for(OpenCause::Focus)
         };
@@ -1254,6 +1260,8 @@ impl PopoverController {
                     PopupEvent::ParentClose { .. }
                         | PopupEvent::AnchorLost { .. }
                         | PopupEvent::AnchorVisibility { visible: false, .. }
+                        | PopupEvent::WindowHidden
+                        | PopupEvent::WindowClosed
                 ) && children.is_empty()
                 {
                     children = core.live_children();

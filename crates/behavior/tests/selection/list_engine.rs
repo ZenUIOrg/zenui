@@ -349,3 +349,60 @@ fn list_engine_blocked_unanchored_extend_replace_pinned_select_all_and_is_last_v
     assert!(pinned_engine.is_last_visible(&"create"));
     assert!(!pinned_engine.is_last_visible(&"tail_disabled"));
 }
+
+#[test]
+fn list_engine_shift_move_onto_blocked_or_disabled_target_after_filtered_anchor() {
+    let shift = Modifiers::new(true, false, false, false);
+
+    // 1. 过滤后旧 anchor 不再可见、剩余可见项均为禁用时，Shift+Move 必须回退到 previous_active
+    //    并更新 anchor，不得停留在陈旧不可见 anchor。
+    let mut disabled_only = ListEngine::new(
+        ListEngineConfig::default()
+            .mode(SelectionMode::Multiple)
+            .skip_disabled(false)
+            .filter(ListFilterMode::Contains),
+        vec![
+            ListEngineItem::new("alpha", "Alpha"),
+            ListEngineItem::new("disabled_one", "HiddenDisabledOne").disabled(true),
+            ListEngineItem::new("disabled_two", "HiddenDisabledTwo").disabled(true),
+        ],
+    );
+    let _ = disabled_only.apply_selection(SelectionEvent::Replace("alpha"));
+    assert_eq!(disabled_only.anchor().copied(), Some("alpha"));
+    disabled_only.set_query("hiddendisabled");
+    assert!(disabled_only.set_active(&"disabled_one"));
+    let move_disabled = disabled_only.apply_selection(SelectionEvent::MoveActive {
+        motion: SelectionMove::Next,
+        modifiers: shift,
+    });
+    assert_eq!(move_disabled.outcome(), SelectionOutcome::Applied);
+    assert_eq!(disabled_only.active().copied(), Some("disabled_two"));
+    assert_eq!(disabled_only.anchor().copied(), Some("disabled_one"));
+
+    // 2. 过滤隐藏旧 anchor 后，Shift+Move 落到外部 blocked 目标项时，必须选中范围内非阻塞项。
+    let mut blocked_target = ListEngine::new(
+        ListEngineConfig::default()
+            .mode(SelectionMode::Multiple)
+            .skip_disabled(false)
+            .filter(ListFilterMode::Contains),
+        vec![
+            ListEngineItem::new("alpha", "Alpha"),
+            ListEngineItem::new("beta_open", "Beta Open"),
+            ListEngineItem::new("beta_blocked", "Beta Blocked"),
+        ],
+    );
+    blocked_target.set_blocked(|key| *key == "beta_blocked");
+    let _ = blocked_target.apply_selection(SelectionEvent::Replace("alpha"));
+    assert_eq!(blocked_target.anchor().copied(), Some("alpha"));
+    blocked_target.set_query("beta");
+    assert!(blocked_target.set_active(&"beta_open"));
+    let move_blocked = blocked_target.apply_selection(SelectionEvent::MoveActive {
+        motion: SelectionMove::Next,
+        modifiers: shift,
+    });
+    assert_eq!(move_blocked.outcome(), SelectionOutcome::Applied);
+    assert!(move_blocked.selection_changed());
+    assert_eq!(blocked_target.active().copied(), Some("beta_blocked"));
+    assert_eq!(blocked_target.anchor().copied(), Some("beta_open"));
+    assert_eq!(blocked_target.selected(), &["beta_open"]);
+}

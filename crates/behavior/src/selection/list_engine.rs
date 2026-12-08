@@ -547,13 +547,16 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
         }
 
         if self.config.mode == SelectionMode::Multiple && modifiers.shift() {
-            let anchor_key = self
-                .selection
-                .anchor()
-                .cloned()
+            let visible_anchor = self.selection.anchor().cloned().filter(|key| {
+                self.visible_indices
+                    .iter()
+                    .any(|&idx| self.items[idx].key == *key)
+            });
+            let anchor_key = visible_anchor
+                .clone()
                 .or(previous_active.clone())
                 .unwrap_or_else(|| target.clone());
-            if self.selection.anchor().is_none() {
+            if visible_anchor.is_none() {
                 self.selection.set_anchor(Some(anchor_key.clone()));
             }
             if !target_disabled && !target_blocked {
