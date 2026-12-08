@@ -644,7 +644,7 @@ def cell(value: str) -> str:
 
 def extract_property_order(text: str) -> list[list[str]]:
     rows: list[list[str]] = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(blank_comments(text).splitlines(), 1):
         match = re.match(r"^\s*'([A-Za-z0-9_-]+)',\s*$", line)
         if match:
             rows.append([str(len(rows)), match.group(1), str(number)])

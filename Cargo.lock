@@ -2667,12 +2667,17 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+dependencies = [
+ "zenui-css",
+]
 
 [[package]]
 name = "zenui-tailwind"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "zenui-css",
+ "zenui-style",
 ]
 
 [[package]]

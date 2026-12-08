@@ -2489,6 +2489,9 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+dependencies = [
+ "zenui-css",
+]
 
 [[package]]
 name = "zenui-ui"

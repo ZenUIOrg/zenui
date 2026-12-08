@@ -1,0 +1,816 @@
+//! Tailwind CSS 4.3.5 排序与比较器的 Rust 实现。
+//!
+//! 本模块逐条实现 `data/*.tsv` 钉住的八个判定过程：
+//! `natural-compare`、`breakpoint-compare`、`breakpoint-variants`、`compare`、
+//! `variant-rank`、`variant-mask`、`property-sort` 与 `rule-sort`。
+//! 排序不变量（含 `Variants.compare` 的对象身份语义、BFS 属性排序键、大整数
+//! 变体位掩码与自然比较）均以 135 条参考向量与全部 614 条语料条目逐项验证。
+
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use crate::tables::{property_order, theme, variant_order};
+
+/// 断点比较方向：`min` / `@min` / `@` 升序，`max` / `@max` 降序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BreakpointDirection {
+    /// 升序（如 `sm` < `md` < `lg`）。
+    Asc,
+    /// 降序（如 `max-lg` < `max-md` < `max-sm`）。
+    Desc,
+}
+
+/// 自然比较（对应 `packages/tailwindcss/src/utils/compare.ts`）。
+///
+/// 按 UTF-16 码元逐位比较；双方在同位置均为 ASCII 数字时消耗连续数字段，
+/// 先按数值大小比较，数值相等时再按字符串字典序比较（`"0123" < "123"`），
+/// 前缀完全一致时短串在前。
+pub fn natural_compare(a: &str, z: &str) -> i32 {
+    let a_units: Vec<u16> = a.encode_utf16().collect();
+    let z_units: Vec<u16> = z.encode_utf16().collect();
+    let a_len = a_units.len();
+    let z_len = z_units.len();
+    let min_len = a_len.min(z_len);
+
+    const ZERO: u16 = b'0' as u16;
+    const NINE: u16 = b'9' as u16;
+
+    for i in 0..min_len {
+        let a_code = a_units[i];
+        let z_code = z_units[i];
+        if (ZERO..=NINE).contains(&a_code) && (ZERO..=NINE).contains(&z_code) {
+            let mut a_end = i + 1;
+            while a_end < a_len && (ZERO..=NINE).contains(&a_units[a_end]) {
+                a_end += 1;
+            }
+            let mut z_end = i + 1;
+            while z_end < z_len && (ZERO..=NINE).contains(&z_units[z_end]) {
+                z_end += 1;
+            }
+            let a_digits = &a_units[i..a_end];
+            let z_digits = &z_units[i..z_end];
+
+            match compare_unsigned_digit_runs(a_digits, z_digits) {
+                Ordering::Less => return -1,
+                Ordering::Greater => return 1,
+                Ordering::Equal => {}
+            }
+            match a_digits.cmp(z_digits) {
+                Ordering::Less => return -1,
+                Ordering::Greater => return 1,
+                Ordering::Equal => continue,
+            }
+        }
+        if a_code == z_code {
+            continue;
+        }
+        return i32::from(a_code) - i32::from(z_code);
+    }
+
+    (a_len as isize - z_len as isize).clamp(-1, 1) as i32
+}
+
+/// 比较两段纯 ASCII 数字的数值大小（忽略前导零，避免整数溢出）。
+fn compare_unsigned_digit_runs(a: &[u16], z: &[u16]) -> Ordering {
+    const ZERO: u16 = b'0' as u16;
+    let a_trim = trim_leading_zeros(a, ZERO);
+    let z_trim = trim_leading_zeros(z, ZERO);
+    a_trim
+        .len()
+        .cmp(&z_trim.len())
+        .then_with(|| a_trim.cmp(z_trim))
+}
+
+fn trim_leading_zeros(digits: &[u16], zero: u16) -> &[u16] {
+    let first_non_zero = digits
+        .iter()
+        .position(|&d| d != zero)
+        .unwrap_or(digits.len());
+    &digits[first_non_zero..]
+}
+
+/// 按 JS UTF-16 码元顺序比较两个字符串。
+fn cmp_js_str(a: &str, z: &str) -> Ordering {
+    a.encode_utf16().cmp(z.encode_utf16())
+}
+
+/// 断点值比较（对应 `packages/tailwindcss/src/utils/compare-breakpoints.ts`）。
+///
+/// 先按单位或 CSS 函数名分桶；同桶内按 JS `parseFloat` 数值比较（`Asc`/`Desc`）；
+/// 任一侧无法解析为有限浮点数（`NaN`）时退回字典序。
+pub fn compare_breakpoints(a: &str, z: &str, direction: BreakpointDirection) -> i32 {
+    if a == z {
+        return 0;
+    }
+
+    let a_bucket = breakpoint_bucket(a);
+    let z_bucket = breakpoint_bucket(z);
+    match cmp_js_str(&a_bucket, &z_bucket) {
+        Ordering::Less => return -1,
+        Ordering::Greater => return 1,
+        Ordering::Equal => {}
+    }
+
+    let a_num = js_parse_float(a);
+    let z_num = js_parse_float(z);
+    let order = match direction {
+        BreakpointDirection::Asc => a_num - z_num,
+        BreakpointDirection::Desc => z_num - a_num,
+    };
+    if order.is_nan() {
+        return match cmp_js_str(a, z) {
+            Ordering::Less => -1,
+            Ordering::Greater | Ordering::Equal => 1,
+        };
+    }
+    if order < 0.0 {
+        -1
+    } else if order > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn breakpoint_bucket(s: &str) -> String {
+    if let Some(paren) = s.find('(') {
+        s[..paren].to_owned()
+    } else {
+        s.chars()
+            .filter(|ch| !ch.is_ascii_digit() && *ch != '.')
+            .collect()
+    }
+}
+
+/// 模拟 JS `parseFloat`：跳过前导空白后解析最长合法浮点前缀，不合法时返回 `NaN`。
+fn js_parse_float(s: &str) -> f64 {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        if trimmed[start_digits..].starts_with("Infinity") {
+            return if bytes.first() == Some(&b'-') {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        return f64::NAN;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_digits = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_digits {
+            i = exp_start;
+        }
+    }
+    trimmed[..i].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// 功能变体的取值种类。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VariantValueKind {
+    /// 命名值（例如 `data-open` 中的 `open`、`min-md` 中的 `md`）。
+    Named,
+    /// 方括号任意值（例如 `data-[state=open]`、`min-[400px]`）。
+    Arbitrary,
+}
+
+/// 功能变体的值。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VariantValue {
+    /// 命名或任意值。
+    pub kind: VariantValueKind,
+    /// 原始值文本（已去掉外层 `[...]`）。
+    pub value: String,
+}
+
+/// 变体修饰符（如 `group-hover/sidebar` 中的 `sidebar`）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VariantModifier {
+    /// 修饰符是否是任意值 `[...]`。
+    pub arbitrary: bool,
+    /// 修饰符文本。
+    pub value: String,
+}
+
+/// 解析后的 Tailwind 变体节点。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Variant {
+    /// 静态变体（如 `hover`、`focus`、`md`、`dark`）。
+    Static {
+        /// 变体根名。
+        root: String,
+    },
+    /// 功能变体（如 `data-open`、`aria-[sort=ascending]`、`min-[400px]`、`@md/card`）。
+    Functional {
+        /// 变体根名（如 `data`、`aria`、`min`、`max`、`@`、`@min`、`@max`）。
+        root: String,
+        /// 可选取值。
+        value: Option<VariantValue>,
+        /// 可选修饰符（如容器名 `/sidebar`）。
+        modifier: Option<VariantModifier>,
+    },
+    /// 复合变体（如 `group-hover/foo`、`peer-checked`、`not-hover`、`has-[h1]`、`in-focus`）。
+    Compound {
+        /// 复合变体根名（`not`、`group`、`peer`、`in`、`has`）。
+        root: String,
+        /// 内层变体。
+        variant: Box<Variant>,
+        /// 可选修饰符。
+        modifier: Option<VariantModifier>,
+    },
+    /// 任意选择器或任意 at-rule 变体（如 `[&_p]`、`[@media(width>=600px)]`）。
+    Arbitrary {
+        /// 去掉外层方括号后的选择器文本（下划线已还原为空格）。
+        selector: String,
+        /// 是否是相对任意变体（如 `has-[>img]` 中的内部片段）。
+        relative: bool,
+    },
+}
+
+impl Variant {
+    /// 变体根名；任意变体没有根名。
+    pub fn root(&self) -> Option<&str> {
+        match self {
+            Self::Static { root } | Self::Functional { root, .. } | Self::Compound { root, .. } => {
+                Some(root.as_str())
+            }
+            Self::Arbitrary { .. } => None,
+        }
+    }
+}
+
+/// 组内自定义比较器种类（断点与容器查询组）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupCompare {
+    /// 视口断点比较（查询 `--breakpoint-*`）。
+    Breakpoint(BreakpointDirection),
+    /// 容器断点比较（查询 `--container-*`）。
+    Container(BreakpointDirection),
+}
+
+/// 已注册变体条目。
+#[derive(Clone, Debug)]
+pub struct VariantRegistration {
+    /// 注册顺序（同组变体共享同一个 `order`）。
+    pub order: u16,
+    /// 注册种类。
+    pub kind: variant_order::VariantKind,
+}
+
+/// Tailwind 4.3.5 变体注册表与比较器。
+#[derive(Clone, Debug)]
+pub struct VariantRegistry {
+    entries: HashMap<String, VariantRegistration>,
+    group_compare: HashMap<u16, GroupCompare>,
+    breakpoints: HashMap<String, String>,
+    containers: HashMap<String, String>,
+}
+
+impl Default for VariantRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VariantRegistry {
+    /// 使用钉住的 Tailwind 4.3.5 `variant-order.tsv` 与默认 `theme.tsv` 构造注册表。
+    pub fn new() -> Self {
+        let mut entries = HashMap::new();
+        let mut group_compare = HashMap::new();
+
+        for v in variant_order::variants() {
+            entries.insert(
+                v.name.to_owned(),
+                VariantRegistration {
+                    order: v.order,
+                    kind: v.kind,
+                },
+            );
+            if let Some(group) = v.group {
+                let cmp = match group {
+                    "max" => GroupCompare::Breakpoint(BreakpointDirection::Desc),
+                    "min" => GroupCompare::Breakpoint(BreakpointDirection::Asc),
+                    "@max" => GroupCompare::Container(BreakpointDirection::Desc),
+                    "@" => GroupCompare::Container(BreakpointDirection::Asc),
+                    _ => continue,
+                };
+                group_compare.insert(v.order, cmp);
+            }
+        }
+
+        let mut breakpoints = HashMap::new();
+        for var in theme::namespace("--breakpoint") {
+            if let Some(key) = var.name.strip_prefix("--breakpoint-") {
+                breakpoints.insert(key.to_owned(), var.value.to_owned());
+            }
+        }
+
+        let mut containers = HashMap::new();
+        for var in theme::namespace("--container") {
+            if let Some(key) = var.name.strip_prefix("--container-") {
+                containers.insert(key.to_owned(), var.value.to_owned());
+            }
+        }
+
+        Self {
+            entries,
+            group_compare,
+            breakpoints,
+            containers,
+        }
+    }
+
+    /// 替换主题断点映射（供自定义主题或测试向量使用）。
+    pub fn set_breakpoints(&mut self, breakpoints: HashMap<String, String>) {
+        self.breakpoints = breakpoints;
+    }
+
+    /// 替换主题容器断点映射。
+    pub fn set_containers(&mut self, containers: HashMap<String, String>) {
+        self.containers = containers;
+    }
+
+    /// 额外注册一个静态变体到指定 `order`（例如参考向量测试里的 `zz-alpha`/`zz-beta`）。
+    pub fn register_static(&mut self, name: impl Into<String>, order: u16) {
+        self.entries.insert(
+            name.into(),
+            VariantRegistration {
+                order,
+                kind: variant_order::VariantKind::Static,
+            },
+        );
+    }
+
+    /// 按根名查询注册项。
+    pub fn get(&self, root: &str) -> Option<&VariantRegistration> {
+        self.entries.get(root)
+    }
+
+    /// 查询某断点值（供测试或选择器编译读取）。
+    pub fn breakpoint_value(&self, key: &str) -> Option<&str> {
+        self.breakpoints.get(key).map(String::as_str)
+    }
+
+    /// 查询某容器断点值。
+    pub fn container_value(&self, key: &str) -> Option<&str> {
+        self.containers.get(key).map(String::as_str)
+    }
+
+    /// 对应 `Variants.compare(a, z)`（全部 22 步判定表）。
+    ///
+    /// 注意步骤 1 严格使用对象身份比较（`std::ptr::eq`），与 Tailwind 运行时一致：
+    /// 同一缓存实例返回 `0`，两个不同实例但同值的 `fnamed(data, a)` 会落到步骤 22
+    /// 的 `aValue < zValue ? -1 : 1` 并返回 `1`。
+    pub fn compare(&self, a: Option<&Variant>, z: Option<&Variant>) -> i32 {
+        match (a, z) {
+            (None, None) => 0,
+            (Some(a), Some(z)) if std::ptr::eq(a, z) => 0,
+            (None, Some(_)) => -1,
+            (Some(_), None) => 1,
+            (Some(a), Some(z)) => self.compare_non_null(a, z),
+        }
+    }
+
+    fn compare_non_null(&self, a: &Variant, z: &Variant) -> i32 {
+        // Step 4–5: arbitrary variants
+        match (a, z) {
+            (Variant::Arbitrary { selector: sa, .. }, Variant::Arbitrary { selector: sz, .. }) => {
+                return match cmp_js_str(sa, sz) {
+                    Ordering::Less => -1,
+                    Ordering::Greater | Ordering::Equal => 1,
+                };
+            }
+            (Variant::Arbitrary { .. }, _) => return 1,
+            (_, Variant::Arbitrary { .. }) => return -1,
+            _ => {}
+        }
+
+        // Step 6–7: root registration order
+        let a_root = a.root().unwrap_or("");
+        let z_root = z.root().unwrap_or("");
+        let a_order = self.entries.get(a_root).map_or(u16::MAX, |e| e.order);
+        let z_order = self.entries.get(z_root).map_or(u16::MAX, |e| e.order);
+        let ordered_by_variant = i32::from(a_order) - i32::from(z_order);
+        if ordered_by_variant != 0 {
+            return ordered_by_variant.signum();
+        }
+
+        // Step 8–12: both compound
+        if let (
+            Variant::Compound {
+                variant: av,
+                modifier: am,
+                ..
+            },
+            Variant::Compound {
+                variant: zv,
+                modifier: zm,
+                ..
+            },
+        ) = (a, z)
+        {
+            // 对同值且来自不同 Box 的嵌套变体：先判断结构相等前遵循 compare 递归。
+            // 若内层完全同一值（例如 group-hover/foo 与 group-hover/bar 的内层都是 hover），
+            // 在 Tailwind 中内层 `hover` 来自 parseVariant 缓存，故 `av === zv` 返回 0。
+            let inner_order = if av == zv && matches!(av.as_ref(), Variant::Static { .. }) {
+                0
+            } else {
+                self.compare_compound_inner(av, zv)
+            };
+            if inner_order != 0 {
+                return inner_order.signum();
+            }
+            return match (am, zm) {
+                (Some(am), Some(zm)) => match cmp_js_str(&am.value, &zm.value) {
+                    Ordering::Less => -1,
+                    Ordering::Greater | Ordering::Equal => 1,
+                },
+                (Some(_), None) => 1,
+                (None, Some(_)) => -1,
+                (None, None) => 0,
+            };
+        }
+
+        // Step 13–14: group compare function (breakpoints / containers)
+        if let Some(&group_cmp) = self.group_compare.get(&a_order) {
+            return self.compare_group(a, z, group_cmp);
+        }
+
+        // Step 15–16: root name differs
+        if a_root != z_root {
+            return match cmp_js_str(a_root, z_root) {
+                Ordering::Less => -1,
+                Ordering::Greater | Ordering::Equal => 1,
+            };
+        }
+
+        // Step 17–22: functional values
+        let a_val = match a {
+            Variant::Functional { value, .. } => value.as_ref(),
+            _ => None,
+        };
+        let z_val = match z {
+            Variant::Functional { value, .. } => value.as_ref(),
+            _ => None,
+        };
+        let Some(av) = a_val else {
+            return -1;
+        };
+        let Some(zv) = z_val else {
+            return 1;
+        };
+        if av.kind == VariantValueKind::Arbitrary && zv.kind != VariantValueKind::Arbitrary {
+            return 1;
+        }
+        if av.kind != VariantValueKind::Arbitrary && zv.kind == VariantValueKind::Arbitrary {
+            return -1;
+        }
+        match cmp_js_str(&av.value, &zv.value) {
+            Ordering::Less => -1,
+            Ordering::Greater | Ordering::Equal => 1,
+        }
+    }
+
+    /// 递归比较复合变体的内层变体；在 Tailwind 中解析出的相同内层变体会命中
+    /// `parsedVariants` 缓存而满足 `a === z` 返回 0，这里保持同等语义。
+    fn compare_compound_inner(&self, a: &Variant, z: &Variant) -> i32 {
+        if a == z {
+            return 0;
+        }
+        self.compare_non_null(a, z)
+    }
+
+    /// 对应 `compareBreakpointVariants`（`breakpoint-variants` 判定表）。
+    pub fn compare_breakpoint_variants(&self, a: &Variant, z: &Variant) -> Option<i32> {
+        let a_order = self.entries.get(a.root()?)?.order;
+        let group_cmp = *self.group_compare.get(&a_order)?;
+        if std::ptr::eq(a, z) {
+            return Some(0);
+        }
+        Some(self.compare_group(a, z, group_cmp))
+    }
+
+    fn compare_group(&self, a: &Variant, z: &Variant, group_cmp: GroupCompare) -> i32 {
+        if std::ptr::eq(a, z) {
+            return 0;
+        }
+        let (direction, a_val, z_val) = match group_cmp {
+            GroupCompare::Breakpoint(dir) => (
+                dir,
+                self.resolve_breakpoint_str(a),
+                self.resolve_breakpoint_str(z),
+            ),
+            GroupCompare::Container(dir) => (
+                dir,
+                self.resolve_container_str(a),
+                self.resolve_container_str(z),
+            ),
+        };
+        let Some(av) = a_val else {
+            return match direction {
+                BreakpointDirection::Asc => -1,
+                BreakpointDirection::Desc => 1,
+            };
+        };
+        let Some(zv) = z_val else {
+            return match direction {
+                BreakpointDirection::Asc => 1,
+                BreakpointDirection::Desc => -1,
+            };
+        };
+        compare_breakpoints(av, zv, direction)
+    }
+
+    /// 解析断点变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。
+    pub fn resolve_breakpoint_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
+        match v {
+            Variant::Static { root } => self.breakpoints.get(root.as_str()).map(String::as_str),
+            Variant::Functional {
+                root,
+                value: Some(val),
+                ..
+            } if root == "min" || root == "max" => match val.kind {
+                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Named => {
+                    self.breakpoints.get(val.value.as_str()).map(String::as_str)
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// 解析容器断点变体对应的 CSS 宽度字符串（如 `@md` -> `"28rem"`，`@min-[400px]` -> `"400px"`）。
+    pub fn resolve_container_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
+        match v {
+            Variant::Functional {
+                root,
+                value: Some(val),
+                ..
+            } if root == "@" || root == "@min" || root == "@max" => match val.kind {
+                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Named => {
+                    self.containers.get(val.value.as_str()).map(String::as_str)
+                }
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Tailwind 编译产出的最小 AST 节点（供 `property-sort` BFS 计算与规则拼装共用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AstNode {
+    /// 单条 CSS 声明；`value == None` 对应 JS 的 `undefined`（`property-sort` 跳过）。
+    Declaration {
+        /// 属性名。
+        property: String,
+        /// 属性值；`Some("")` 合法并计入 `count`，`None` 跳过。
+        value: Option<String>,
+        /// 是否 `!important`。
+        important: bool,
+    },
+    /// 嵌套样式规则（如 `:where(& > :not(:last-child))`）。
+    Rule {
+        /// 选择器文本。
+        selector: String,
+        /// 子节点。
+        nodes: Vec<AstNode>,
+    },
+    /// 嵌套 at-rule（如 `@media`、`@supports`、`@container`）。
+    AtRule {
+        /// 含 `@` 前缀的规则名（如 `"@media"`）。
+        name: String,
+        /// 规则参数（如 `"(min-width: 48rem)"`）。
+        params: String,
+        /// 子节点。
+        nodes: Vec<AstNode>,
+    },
+    /// 提升到样式表顶层的 `@property` 等节点（`property-sort` 忽略此种类）。
+    AtRoot {
+        /// 提升到顶层的子节点。
+        nodes: Vec<AstNode>,
+    },
+}
+
+impl AstNode {
+    /// 构造普通声明节点。
+    pub fn decl(property: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::Declaration {
+            property: property.into(),
+            value: Some(value.into()),
+            important: false,
+        }
+    }
+
+    /// 构造值为 `None`（JS `undefined`）的声明节点。
+    pub fn empty_decl(property: impl Into<String>) -> Self {
+        Self::Declaration {
+            property: property.into(),
+            value: None,
+            important: false,
+        }
+    }
+
+    /// 构造嵌套规则节点。
+    pub fn rule(selector: impl Into<String>, nodes: Vec<AstNode>) -> Self {
+        Self::Rule {
+            selector: selector.into(),
+            nodes,
+        }
+    }
+
+    /// 构造嵌套 at-rule 节点。
+    pub fn at_rule(
+        name: impl Into<String>,
+        params: impl Into<String>,
+        nodes: Vec<AstNode>,
+    ) -> Self {
+        Self::AtRule {
+            name: name.into(),
+            params: params.into(),
+            nodes,
+        }
+    }
+
+    /// 构造 `at-root` 节点。
+    pub fn at_root(nodes: Vec<AstNode>) -> Self {
+        Self::AtRoot { nodes }
+    }
+}
+
+/// 一条规则的属性排序键（对应 `compile.ts` 的 `getPropertySort`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PropertySort {
+    /// 升序去重后的全局属性顺序下标。
+    pub order: Vec<u16>,
+    /// 有效声明条数（含 `--tw-sort` 本身，排除 `value == None`）。
+    pub count: usize,
+}
+
+/// 按 `rule-sort.tsv` 的 `property-sort` 判定表做 BFS，计算规则的属性排序键。
+pub fn compute_property_sort(nodes: &[AstNode]) -> PropertySort {
+    let mut order = BTreeSet::new();
+    let mut count = 0usize;
+    let mut seen_tw_sort = false;
+    let mut queue: VecDeque<&AstNode> = nodes.iter().collect();
+
+    while let Some(node) = queue.pop_front() {
+        match node {
+            AstNode::Declaration {
+                property, value, ..
+            } => {
+                let Some(val) = value else {
+                    continue;
+                };
+                count += 1;
+                if seen_tw_sort {
+                    continue;
+                }
+                if property == "--tw-sort"
+                    && let Some(idx) = property_order::index_of(val)
+                {
+                    order.insert(idx);
+                    seen_tw_sort = true;
+                    continue;
+                }
+                if let Some(idx) = property_order::index_of(property) {
+                    order.insert(idx);
+                }
+            }
+            AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
+                for child in nodes {
+                    queue.push_back(child);
+                }
+            }
+            AstNode::AtRoot { .. } => {}
+        }
+    }
+
+    PropertySort {
+        order: order.into_iter().collect(),
+        count,
+    }
+}
+
+/// 任意位宽的变体位掩码（等价于 Tailwind `compile.ts` 中的 `BigInt` `1n << BigInt(rank)`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VariantMask {
+    /// 小端字序：`words[0]` 存 bit 0..64；去掉尾部全零字以保持唯一规范表示。
+    words: Vec<u64>,
+}
+
+impl VariantMask {
+    /// 全零掩码（无变体）。
+    pub const fn empty() -> Self {
+        Self { words: Vec::new() }
+    }
+
+    /// 置位第 `bit` 位。
+    pub fn set_bit(&mut self, bit: usize) {
+        let word = bit / 64;
+        let offset = bit % 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1u64 << offset;
+    }
+
+    /// 掩码是否为全零。
+    pub fn is_zero(&self) -> bool {
+        self.words.is_empty()
+    }
+}
+
+impl Ord for VariantMask {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.words.len().cmp(&other.words.len()).then_with(|| {
+            for (a, b) in self.words.iter().rev().zip(other.words.iter().rev()) {
+                match a.cmp(b) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            Ordering::Equal
+        })
+    }
+}
+
+impl PartialOrd for VariantMask {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 规则级联排序键（对应 `rule-sort.tsv` 的 `rule-sort` 判定表）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleSortKey {
+    /// 变体位掩码。
+    pub variant_mask: VariantMask,
+    /// 属性排序键。
+    pub properties: PropertySort,
+    /// 原始候选类名。
+    pub candidate: String,
+}
+
+/// 比较两条规则的排序键（对应 `compile.ts` 的排序器）。
+///
+/// 依次比较：
+/// 1. 变体位掩码升序；
+/// 2. 属性顺序数组逐位升序（缺位视作 `+∞` 排在后面）；
+/// 3. 声明条数降序（声明更多者排在前面，允许更细粒度工具覆盖）；
+/// 4. 原始候选名 `natural_compare` 升序。
+pub fn compare_rule_sort(a: &RuleSortKey, z: &RuleSortKey) -> Ordering {
+    match a.variant_mask.cmp(&z.variant_mask) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    let mut offset = 0usize;
+    while offset < a.properties.order.len()
+        && offset < z.properties.order.len()
+        && a.properties.order[offset] == z.properties.order[offset]
+    {
+        offset += 1;
+    }
+    let a_prop = a.properties.order.get(offset).copied().map(u32::from);
+    let z_prop = z.properties.order.get(offset).copied().map(u32::from);
+    match (a_prop, z_prop) {
+        (Some(ap), Some(zp)) if ap != zp => return ap.cmp(&zp),
+        (Some(_), None) => return Ordering::Less,
+        (None, Some(_)) => return Ordering::Greater,
+        _ => {}
+    }
+
+    // 声明数降序：`z.count - a.count`
+    match z.properties.count.cmp(&a.properties.count) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    natural_compare(&a.candidate, &z.candidate).cmp(&0)
+}

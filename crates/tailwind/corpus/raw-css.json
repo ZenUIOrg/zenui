@@ -1,0 +1,834 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "id": "raw-inline-beats-utilities-normal",
+      "note": "普通 inline style 声明胜过 utilities 原点普通规则",
+      "fixture": "<div data-probe class=\"u\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [],
+      "utilities_css": ".u { padding: 16px; }",
+      "inline_style": "padding: 10px;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "10px",
+        "padding-right": "10px",
+        "padding-bottom": "10px",
+        "padding-left": "10px"
+      }
+    },
+    {
+      "id": "raw-inline-beats-components-normal",
+      "note": "普通 inline style 声明胜过 components 原点高特异性规则",
+      "fixture": "<div data-probe class=\"card\" data-open=\"true\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card[data-open=\"true\"] { padding: 24px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "padding: 10px;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "10px",
+        "padding-left": "10px"
+      }
+    },
+    {
+      "id": "raw-utilities-important-beats-inline-normal",
+      "note": "utilities `!important` 胜过普通 inline style",
+      "fixture": "<div data-probe class=\"u\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [],
+      "utilities_css": ".u { padding: 16px !important; }",
+      "inline_style": "padding: 10px;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "16px"
+      }
+    },
+    {
+      "id": "raw-components-important-beats-utilities-important",
+      "note": "`!important` 层序反转：components `!important` 胜过 utilities `!important`",
+      "fixture": "<div data-probe class=\"card u\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card { padding: 24px !important; }"
+      ],
+      "utilities_css": ".u { padding: 16px !important; }",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "24px"
+      }
+    },
+    {
+      "id": "raw-base-important-beats-components-important",
+      "note": "`!important` 层序反转：base `!important` 胜过 components `!important`",
+      "fixture": "<div data-probe class=\"b card\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": ".b { padding: 8px !important; }",
+      "components_css": [
+        ".card { padding: 24px !important; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "8px"
+      }
+    },
+    {
+      "id": "raw-inline-important-beats-all-layers",
+      "note": "inline `!important` 居最顶层，胜过 base/components/utilities 的 `!important`",
+      "fixture": "<div data-probe class=\"b card u\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": ".b { padding: 8px !important; }",
+      "components_css": [
+        ".card { padding: 24px !important; }"
+      ],
+      "utilities_css": ".u { padding: 16px !important; }",
+      "inline_style": "padding: 12px !important;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "12px"
+      }
+    },
+    {
+      "id": "raw-inline-later-declaration-wins",
+      "note": "同一 inline style 文本中后写声明覆盖先写声明",
+      "fixture": "<div data-probe></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [],
+      "utilities_css": "",
+      "inline_style": "padding: 8px; padding: 20px;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "20px",
+        "padding-left": "20px"
+      }
+    },
+    {
+      "id": "raw-inline-important-beats-later-inline-normal",
+      "note": "同一 inline style 文本中先写的 `!important` 胜过后写的普通声明",
+      "fixture": "<div data-probe></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [],
+      "utilities_css": "",
+      "inline_style": "padding: 8px !important; padding: 20px;",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "8px"
+      }
+    },
+    {
+      "id": "raw-utilities-beats-high-specificity-components",
+      "note": "普通级联中层序优先于特异性：utilities (0,1,0) 胜过 components (0,3,0)",
+      "fixture": "<div data-probe class=\"card u\" data-active=\"true\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {
+          "@probe": [
+            "hover"
+          ]
+        }
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card[data-active=\"true\"]:hover { padding: 28px; }"
+      ],
+      "utilities_css": ".u { padding: 12px; }",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "12px"
+      }
+    },
+    {
+      "id": "raw-parent-vs-child-scope-tiebreak",
+      "note": "同在 components 原点且特异性相同，子作用域（后出现）覆盖父作用域",
+      "fixture": "<div data-probe class=\"card\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card { padding: 8px; background-color: rgb(200, 0, 0); }",
+        ".card { padding: 20px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "20px",
+        "background-color": "rgb(200, 0, 0)"
+      }
+    },
+    {
+      "id": "raw-shorthand-overridden-by-longhand",
+      "note": "`css!` 中长手声明局部覆盖同规则或后续规则的简写分量",
+      "fixture": "<div data-probe class=\"card\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card { padding: 16px; padding-left: 4px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "16px",
+        "padding-right": "16px",
+        "padding-bottom": "16px",
+        "padding-left": "4px"
+      }
+    },
+    {
+      "id": "raw-logical-padding-rtl",
+      "note": "RTL 环境下逻辑属性 `padding-inline-start` 映射到物理右边",
+      "fixture": "<div data-probe class=\"card\"></div>",
+      "state": {
+        "dir": "rtl",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".card { padding-inline-start: 20px; padding-inline-end: 4px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-left": "4px",
+        "padding-right": "20px"
+      }
+    },
+    {
+      "id": "raw-child-combinator-direct-only",
+      "note": "直接子组合符 `>` 只命中直接子元素，不命中孙节点",
+      "fixture": "<div class=\"parent\"><div data-probe class=\"item\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".parent > .item { padding: 14px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "14px"
+      }
+    },
+    {
+      "id": "raw-child-combinator-miss-grandchild",
+      "note": "直接子组合符 `>` 不命中跨层孙节点",
+      "fixture": "<div class=\"parent\"><div class=\"mid\"><div data-probe class=\"item\"></div></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".item { padding: 6px; } .parent > .item { padding: 14px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "6px"
+      }
+    },
+    {
+      "id": "raw-descendant-combinator",
+      "note": "后代组合符命中任意深度的后代节点",
+      "fixture": "<div class=\"ancestor\"><div><div data-probe class=\"target\"></div></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".ancestor .target { color: rgb(255, 0, 0); }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "color": "rgb(255, 0, 0)"
+      }
+    },
+    {
+      "id": "raw-next-sibling-combinator",
+      "note": "相邻兄弟组合符 `+` 命中紧随其后的兄弟节点",
+      "fixture": "<div><div class=\"lead\"></div><div data-probe class=\"item\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".item { padding: 4px; } .lead + .item { padding: 18px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "18px"
+      }
+    },
+    {
+      "id": "raw-subsequent-sibling-combinator",
+      "note": "通用兄弟组合符 `~` 命中非相邻后序兄弟节点",
+      "fixture": "<div><div class=\"lead\"></div><div class=\"gap\"></div><div data-probe class=\"item\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".item { padding: 4px; } .lead ~ .item { padding: 22px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "22px"
+      }
+    },
+    {
+      "id": "raw-attribute-operators-all",
+      "note": "属性选择器 `=`/`~=`/`^=`/`$=`/`*=` 联合匹配",
+      "fixture": "<div data-probe data-role=\"ghost primary\" data-id=\"btn-save-ok\" data-tag=\"my-zen-box\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        "[data-role~=\"primary\"][data-id^=\"btn-\"][data-id$=\"-ok\"][data-tag*=\"zen\"] { padding: 15px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "15px"
+      }
+    },
+    {
+      "id": "raw-has-specificity-and-matching",
+      "note": "`:has(:checked)` 条件命中并按参数最高特异性参与级联",
+      "fixture": "<div data-slot=\"row\"><input type=\"checkbox\" checked /><div data-probe data-slot=\"label\" class=\"label\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".label { color: rgb(0, 0, 255); }",
+        "[data-slot=\"row\"]:has(:checked) [data-slot=\"label\"] { color: rgb(0, 128, 0); }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "color": "rgb(0, 128, 0)"
+      }
+    },
+    {
+      "id": "raw-where-zero-specificity",
+      "note": "`:where(...)` 特异性恒为 (0,0,0)，低于单元素选择器 (0,0,1)",
+      "fixture": "<div data-probe class=\"a b c\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        "div { padding: 6px; }",
+        ":where(.a.b.c) { padding: 24px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": false,
+      "computed": {
+        "padding-top": "6px"
+      }
+    },
+    {
+      "id": "raw-nth-child-an-plus-b",
+      "note": "`:nth-child(2n + 1)` 命中第 3 个子节点并凭借更高特异性覆盖 `.item`",
+      "fixture": "<div><div class=\"item\"></div><div class=\"item\"></div><div data-probe class=\"item\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".item:nth-child(2n + 1) { padding: 19px; }",
+        ".item { padding: 5px; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "19px"
+      }
+    },
+    {
+      "id": "raw-media-range-match",
+      "note": "`@media (width >= 48rem)` 在 1024px 视口下命中",
+      "fixture": "<div data-probe class=\"box\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".box { padding: 8px; } @media (width >= 48rem) { .box { padding: 24px; } }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "24px"
+      }
+    },
+    {
+      "id": "raw-media-range-miss",
+      "note": "`@media (width >= 48rem)` 在 500px 视口下不命中",
+      "fixture": "<div data-probe class=\"box\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 500,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".box { padding: 8px; } @media (width >= 48rem) { .box { padding: 24px; } }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "8px"
+      }
+    },
+    {
+      "id": "raw-container-named-width-query",
+      "note": "命名容器查询 `@container card (width >= 300px)` 查询最近匹配容器宽度",
+      "fixture": "<div class=\"wrap\"><div data-probe class=\"inner\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".wrap { container-type: inline-size; container-name: card; width: 400px; }",
+        ".inner { padding: 4px; } @container card (width >= 300px) { .inner { padding: 20px; } }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "20px"
+      }
+    },
+    {
+      "id": "raw-supports-compound-condition",
+      "note": "`@supports (display: grid) and (not (display: bogus))` 静态求值为真",
+      "fixture": "<div data-probe class=\"box\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".box { padding: 4px; } @supports (display: grid) and (not (display: bogus)) { .box { padding: 18px; } }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "18px"
+      }
+    },
+    {
+      "id": "raw-var-inherited-and-fallback",
+      "note": "自定义属性默认沿祖先继承，缺失变量使用 `var(--missing, fallback)`",
+      "fixture": "<div class=\"root\"><div data-probe class=\"child\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".root { --pad: 14px; }",
+        ".child { padding-top: var(--pad); padding-bottom: var(--missing, 6px); }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "14px",
+        "padding-bottom": "6px"
+      }
+    },
+    {
+      "id": "raw-var-iacvt-reverts-to-inherited",
+      "note": "未定义变量无回退触发 IACVT：继承属性回退到父值，不回落到同元素低优先级声明",
+      "fixture": "<div class=\"parent\"><div data-probe class=\"child\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".parent { color: rgb(10, 20, 30); }",
+        ".child { color: rgb(255, 0, 0); color: var(--does-not-exist); }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "color": "rgb(10, 20, 30)"
+      }
+    },
+    {
+      "id": "raw-currentcolor-oklch-color-mix",
+      "note": "`oklch()`、`currentColor` 与 `color-mix(in oklab, ...)` 在 inline 与 `css!` 中协作求值",
+      "fixture": "<div data-probe class=\"chip\"></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "",
+      "base_css": "",
+      "components_css": [
+        ".chip { --brand: oklch(0.62 0.18 250); color: var(--brand); border-style: solid; border-width: 2px; border-color: currentColor; }"
+      ],
+      "utilities_css": "",
+      "inline_style": "background-color: color-mix(in oklab, var(--brand) 50%, transparent);",
+      "restricted_css": true,
+      "computed": {
+        "color": "oklch(0.62 0.18 250)",
+        "border-top-color": "oklch(0.62 0.18 250)",
+        "background-color": "oklab(0.62 -0.0615636 -0.169145 / 0.5)"
+      }
+    },
+    {
+      "id": "raw-property-non-inherited-initial",
+      "note": "`@property` 声明 `inherits: false` 与 `initial-value` 后，子节点不继承父节点赋值而取初始值",
+      "fixture": "<div class=\"parent\"><div data-probe class=\"child\"></div></div>",
+      "state": {
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none"
+        },
+        "pseudo": {}
+      },
+      "properties_css": "@property --card-pad { syntax: \"<length>\"; inherits: false; initial-value: 10px; }",
+      "base_css": "",
+      "components_css": [
+        ".parent { --card-pad: 30px; }",
+        ".child { padding-top: var(--card-pad); }"
+      ],
+      "utilities_css": "",
+      "inline_style": "",
+      "restricted_css": true,
+      "computed": {
+        "padding-top": "10px"
+      }
+    }
+  ]
+}

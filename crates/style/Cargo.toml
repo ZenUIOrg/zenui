@@ -9,5 +9,8 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Compile-time class vocabulary and typed style declarations for ZenUI"
 
+[dependencies]
+zenui-css.workspace = true
+
 [lints]
 workspace = true

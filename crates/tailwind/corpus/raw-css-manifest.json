@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "browser": "Chrome/158.0.8127.108",
+  "node": "v26.12.1",
+  "entry_count": 29,
+  "files": {
+    "raw-css.json": {
+      "sha256": "61e660ca2a199d1d837c7362baaeac751cccfac51d2ba0b2bc64fdb25b345759"
+    },
+    "raw-css-spec.mjs": {
+      "sha256": "bf759f6e55b16fba86141c1324aa1b65329c3bf760b14b6e222f8e47850782c3"
+    }
+  },
+  "command": "node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus"
+}

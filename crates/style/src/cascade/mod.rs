@@ -14,8 +14,17 @@
 //! components 原点，调用方 class 留在 utilities 原点，inline 声明留在 inline
 //! 原点，胜者由 resolve 按级联键顺序遍历决定。
 //!
-//! 当前交付是契约与宏原型：sheet 携带来源与 `css!` 选择器声明的 class hook，
-//! 规则本身尚未解析；事实、继承、环境与计算样式在引擎核心落地前是不透明占位。
+//! 本模块同时提供紧凑 `Copy + Eq` 声明表示（[`PropertyId`]、[`Value`]、[`Decl`]）
+//! 以及声明式能力矩阵（[`CapabilityMatrix`]），把「全量级联语料核对」与「当前
+//! 生产渲染器准入」清晰隔开。
+
+pub mod capability;
+pub mod property;
+pub mod value;
+
+pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
+pub use property::{CustomPropId, InternCapacityError, PropertyId, StandardProperty};
+pub use value::{CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, Value, ValuePoolId};
 
 use std::collections::HashMap;
 use std::fmt;

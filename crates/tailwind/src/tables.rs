@@ -628,7 +628,7 @@ mod tests {
             PROPERTY_ORDER,
             "packages/tailwindcss/src/property-order.ts",
             "66e54b15f820e1c125f4c612709461e116542098eba01e91fbea244054d3cfa3",
-            "67652591518ad1c4087b293eec28499699d322a04b5877ded3a7cb41d55c1b24",
+            "522827b107900695fcf8dd13c486e1a8d22801bfaae43f87dbe068f244272e47",
         ),
         (
             "variant-order.tsv",

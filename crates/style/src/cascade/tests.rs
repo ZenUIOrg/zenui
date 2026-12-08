@@ -251,3 +251,164 @@ fn resolve_and_animate_inputs_expose_the_contract_fields() {
     assert_eq!(animate.clock().millis(), 16);
     assert_eq!(ThemeGeneration::INITIAL.get(), 0);
 }
+
+#[test]
+fn property_id_handles_standard_custom_and_unknown_names() {
+    let bg = PropertyId::try_from_css_name("BACKGROUND-COLOR").unwrap();
+    assert_eq!(bg, PropertyId::Standard(StandardProperty::BackgroundColor));
+    assert_eq!(bg.css_name(), "background-color");
+    assert!(!bg.is_inherited());
+    assert!(!bg.is_shorthand());
+
+    let color = PropertyId::try_from_css_name("color").unwrap();
+    assert!(color.is_inherited());
+
+    let pad_inline = PropertyId::try_from_css_name("padding-inline").unwrap();
+    assert!(pad_inline.is_shorthand());
+    assert!(pad_inline.is_logical());
+
+    // 自定义属性保留大小写并默认继承。
+    let a = PropertyId::try_from_css_name("--Color-Brand").unwrap();
+    let b = PropertyId::try_from_css_name("--color-brand").unwrap();
+    let a2 = PropertyId::try_from_css_name("--Color-Brand").unwrap();
+    assert_eq!(a, a2);
+    assert_ne!(a, b);
+    assert!(a.is_custom());
+    assert!(a.is_inherited());
+    assert_eq!(a.css_name(), "--Color-Brand");
+
+    let unknown = PropertyId::try_from_css_name("future-prop").unwrap();
+    assert!(matches!(unknown, PropertyId::Unknown(_)));
+    assert_eq!(unknown.css_name(), "future-prop");
+}
+
+#[test]
+fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
+    use zenui_css::parser::parse_inline_style;
+    use zenui_css::value::{CssValue, Unit};
+
+    assert!(
+        std::mem::size_of::<Decl>() <= 24,
+        "Decl should stay compact (got {} bytes)",
+        std::mem::size_of::<Decl>()
+    );
+
+    let decls = parse_inline_style(
+        "padding: calc(var(--spacing) * 4); color: currentColor; background-color: #ff0000 !important; --sheen: oklch(1 0 0 / 0.35);",
+    )
+    .unwrap();
+    let converted: Vec<Decl> = decls
+        .iter()
+        .map(|d| Decl::try_from_parsed(d).unwrap())
+        .collect();
+
+    assert_eq!(converted.len(), 4);
+    // Copy + Eq
+    let copy_decl = converted[0];
+    assert_eq!(copy_decl, converted[0]);
+    assert!(matches!(converted[0].value, Value::Calc(_)));
+    assert!(matches!(
+        converted[0].value.to_css_value(),
+        CssValue::Calc(_)
+    ));
+    assert_eq!(converted[1].value, Value::Color(CompactColor::CurrentColor));
+    assert_eq!(
+        converted[2].value,
+        Value::Color(CompactColor::Srgba([255, 0, 0, 255]))
+    );
+    assert!(converted[2].important);
+    assert!(converted[3].property.is_custom());
+    assert!(matches!(converted[3].value, Value::Complex(_)));
+
+    // 同一符号表达式驻留到同一 ValuePoolId，且 -0.0 与 +0.0 相等。
+    let neg_zero = Value::try_from_css(&CssValue::Dimension {
+        value: -0.0,
+        unit: Unit::Px,
+    })
+    .unwrap();
+    let pos_zero = Value::try_from_css(&CssValue::Dimension {
+        value: 0.0,
+        unit: Unit::Px,
+    })
+    .unwrap();
+    assert_eq!(neg_zero, pos_zero);
+
+    let again = parse_inline_style("padding: calc(var(--spacing) * 4);").unwrap();
+    assert_eq!(Decl::try_from_parsed(&again[0]).unwrap(), converted[0]);
+}
+
+#[test]
+fn capability_matrix_separates_current_s01_from_full_cascade() {
+    use zenui_css::parser::{parse_inline_style, parse_stylesheet};
+    use zenui_css::selector::SelectorProfile;
+
+    // S01 当前支持的属性与值应通过 CURRENT 矩阵。
+    let ok_decls = parse_inline_style(
+        "display: flex; padding-inline: 12px; gap: 8px; background-color: color-mix(in oklab, var(--brand) 20%, transparent); --custom-token: 4px;",
+    )
+    .unwrap();
+    for decl in &ok_decls {
+        CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .unwrap_or_else(|err| panic!("unexpected rejection for {}: {err}", decl.property));
+    }
+
+    // 永久不支持项与后续步骤项在 CURRENT 中被拒绝并附带清晰分类/建议，
+    // 但在 FULL_CASCADE（语料核对档位）中放行。
+    let rejected_cases = [
+        ("display: inline-flex;", false),
+        ("display: inline;", false),
+        ("text-wrap: balance;", false),
+        ("backdrop-filter: blur(8px);", false),
+        ("mask-image: linear-gradient(black, transparent);", false),
+        ("transform: rotateX(45deg);", false),
+        ("margin-top: 8px;", true),
+        ("filter: blur(4px);", true),
+        ("border-style: dashed;", true),
+        ("position: sticky;", true),
+    ];
+    for (css, expect_deferred) in rejected_cases {
+        let decl = &parse_inline_style(css).unwrap()[0];
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration(decl)
+            .expect_err(&format!("expected CURRENT to reject `{css}`"));
+        if expect_deferred {
+            assert!(
+                matches!(err.status, CapabilityStatus::Deferred { .. }),
+                "`{css}` should be Deferred, got {:?}",
+                err.status
+            );
+        } else {
+            assert!(
+                matches!(err.status, CapabilityStatus::Unsupported { .. }),
+                "`{css}` should be Unsupported, got {:?}",
+                err.status
+            );
+            assert!(
+                err.suggestion().is_some(),
+                "`{css}` must provide a suggestion"
+            );
+        }
+        // FullCascade 放行全量 CSS。
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration(decl)
+            .unwrap();
+    }
+
+    // 伪元素 `::before` 延后到 S04，CURRENT 拒绝、FULL_CASCADE 放行。
+    let pseudo_sheet = parse_stylesheet(
+        ".badge::before { content: \"\"; }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    let err = CapabilityMatrix::CURRENT
+        .check_sheet(&pseudo_sheet)
+        .expect_err("expected ::before to be deferred in S01");
+    assert!(matches!(
+        err.status,
+        CapabilityStatus::Deferred { step: "S04", .. }
+    ));
+    CapabilityMatrix::FULL_CASCADE
+        .check_sheet(&pseudo_sheet)
+        .unwrap();
+}

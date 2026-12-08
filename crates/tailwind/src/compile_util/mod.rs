@@ -1,0 +1,603 @@
+//! Tailwind CSS 4.3.5 工具类到 CSS AST 节点的展开。
+//!
+//! 给定主题表（默认来自 `tables::theme` 或自定义主题）与解析后的 [`UtilityCandidate`]，
+//! 按 Tailwind 4.3.5 语义产出 [`AstNode`] 声明列表（包含 `--tw-sort`、`AtRoot` 与
+//! 嵌套规则），确保 `property-sort` 排序键、声明计数与实际 CSS 声明一致。
+
+use std::collections::HashMap;
+
+use crate::candidate::{
+    CandidateModifier, CandidateValue, UtilityCandidate, parse_candidate_value,
+};
+mod static_utils;
+mod visual;
+
+use crate::order::AstNode;
+
+use self::static_utils::compile_static_utility;
+use self::visual::{
+    compile_borders_and_rings, compile_color_and_typography, compile_effects_and_misc,
+};
+
+/// 主题变量查找视图（供工具编译按命名空间解析 `--spacing`、`--color-*`、`--text-*` 等）。
+#[derive(Clone, Debug)]
+pub(crate) struct ThemeLookup {
+    vars: HashMap<String, String>,
+}
+
+impl ThemeLookup {
+    pub(crate) fn from_default_theme() -> Self {
+        let mut vars = HashMap::new();
+        for var in crate::tables::theme::variables() {
+            vars.insert(var.name.to_owned(), var.value.to_owned());
+        }
+        Self { vars }
+    }
+
+    pub(crate) fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let mut vars = HashMap::new();
+        for &(k, v) in pairs {
+            vars.insert(k.to_owned(), v.to_owned());
+        }
+        Self { vars }
+    }
+
+    pub(crate) fn has_prefix(&self, prefix: &str, suffix: &str) -> bool {
+        let full = format!("{prefix}-{suffix}");
+        self.vars.contains_key(&full)
+    }
+
+    pub(crate) fn has_spacing(&self, n: &str) -> bool {
+        if self.has_prefix("--spacing", n) {
+            return true;
+        }
+        self.vars.contains_key("--spacing") && is_spacing_number(n)
+    }
+
+    pub(crate) fn spacing_expr(&self, n: &str, negative: bool) -> Option<String> {
+        if n == "px" {
+            return Some(if negative { "-1px" } else { "1px" }.to_owned());
+        }
+        if self.has_prefix("--spacing", n) {
+            return Some(if negative {
+                format!("calc(var(--spacing-{n}) * -1)")
+            } else {
+                format!("var(--spacing-{n})")
+            });
+        }
+        if self.vars.contains_key("--spacing") && is_spacing_number(n) {
+            return Some(if negative {
+                format!("calc(var(--spacing) * -{n})")
+            } else if n == "1" {
+                "var(--spacing)".to_owned()
+            } else {
+                format!("calc(var(--spacing) * {n})")
+            });
+        }
+        None
+    }
+
+    pub(crate) fn color_expr(
+        &self,
+        name: &str,
+        modifier: Option<&CandidateModifier>,
+    ) -> Option<String> {
+        let base = match name {
+            "inherit" => "inherit".to_owned(),
+            "current" => "currentColor".to_owned(),
+            "transparent" => "transparent".to_owned(),
+            _ if self.has_prefix("--color", name) => format!("var(--color-{name})"),
+            _ => return None,
+        };
+        Some(apply_color_modifier(&base, modifier))
+    }
+
+    pub(crate) fn resolve_color_value(
+        &self,
+        raw: &str,
+        modifier: Option<&CandidateModifier>,
+    ) -> Option<String> {
+        match parse_candidate_value(raw)? {
+            CandidateValue::Named(n) => self.color_expr(&n, modifier),
+            CandidateValue::Arbitrary { value, data_type } => {
+                if let Some(dt) = data_type
+                    && dt != "color"
+                {
+                    return None;
+                }
+                Some(apply_color_modifier(&value, modifier))
+            }
+        }
+    }
+
+    pub(crate) fn breakpoints(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (k, v) in &self.vars {
+            if let Some(name) = k.strip_prefix("--breakpoint-") {
+                map.insert(name.to_owned(), v.clone());
+            }
+        }
+        map
+    }
+
+    pub(crate) fn containers(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (k, v) in &self.vars {
+            if let Some(name) = k.strip_prefix("--container-") {
+                map.insert(name.to_owned(), v.clone());
+            }
+        }
+        map
+    }
+}
+
+fn apply_color_modifier(base: &str, modifier: Option<&CandidateModifier>) -> String {
+    let Some(m) = modifier else {
+        return base.to_owned();
+    };
+    let pct = if m.arbitrary {
+        m.value.clone()
+    } else if m.value.parse::<f64>().is_ok() {
+        format!("{}%", m.value)
+    } else {
+        m.value.clone()
+    };
+    format!("color-mix(in oklab, {base} {pct}, transparent)")
+}
+
+fn is_spacing_number(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit && !s.ends_with('.')
+}
+
+fn is_fraction(s: &str) -> bool {
+    let Some((num, den)) = s.split_once('/') else {
+        return false;
+    };
+    !num.is_empty()
+        && !den.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && den.bytes().all(|b| b.is_ascii_digit())
+        && den != "0"
+}
+
+pub(super) fn fraction_to_percent(s: &str, negative: bool) -> Option<String> {
+    if !is_fraction(s) {
+        return None;
+    }
+    if negative {
+        Some(format!("calc({s} * -100%)"))
+    } else {
+        Some(format!("calc({s} * 100%)"))
+    }
+}
+
+pub(super) fn negate_css(val: &str, negative: bool) -> String {
+    if negative {
+        format!("calc({val} * -1)")
+    } else {
+        val.to_owned()
+    }
+}
+
+fn mark_important(nodes: &mut [AstNode], important: bool) {
+    if !important {
+        return;
+    }
+    for node in nodes {
+        match node {
+            AstNode::Declaration { important: imp, .. } => *imp = true,
+            AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
+                mark_important(nodes, important);
+            }
+            AstNode::AtRoot { .. } => {}
+        }
+    }
+}
+
+/// 把工具主体编译成 Tailwind 4.3.5 风格的 [`AstNode`] 列表；未识别的工具返回 `None`。
+pub(crate) fn compile_utility(
+    theme: &ThemeLookup,
+    custom: &HashMap<String, Vec<AstNode>>,
+    utility: &UtilityCandidate,
+    important: bool,
+) -> Option<Vec<AstNode>> {
+    let mut nodes = match utility {
+        UtilityCandidate::ArbitraryProperty { property, value } => {
+            vec![AstNode::decl(property.as_str(), value.as_str())]
+        }
+        UtilityCandidate::Utility {
+            negative,
+            full,
+            stem,
+            modifier,
+        } => {
+            if !negative
+                && modifier.is_none()
+                && let Some(probe) = custom.get(full.as_str())
+            {
+                probe.clone()
+            } else {
+                compile_named_utility(theme, *negative, full, stem, modifier.as_ref())?
+            }
+        }
+    };
+    mark_important(&mut nodes, important);
+    Some(nodes)
+}
+
+fn compile_named_utility(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+    stem: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<Vec<AstNode>> {
+    if !negative
+        && modifier.is_none()
+        && let Some(nodes) = compile_static_utility(full)
+    {
+        return Some(nodes);
+    }
+
+    // 1. 间距与内/外边距（p/m/gap/space/scroll-m/scroll-p）
+    if let Some(nodes) = compile_spacing_utility(theme, negative, full, stem, modifier) {
+        return Some(nodes);
+    }
+
+    // 2. 尺寸、定位、z-index、order、aspect、flex/grid
+    if let Some(nodes) = compile_layout_and_sizing(theme, negative, full, stem, modifier) {
+        return Some(nodes);
+    }
+
+    // 3. 边框、圆角、divide、outline、ring
+    if let Some(nodes) = compile_borders_and_rings(theme, negative, full, stem, modifier) {
+        return Some(nodes);
+    }
+
+    // 4. 背景、渐变、文字颜色与排版
+    if let Some(nodes) = compile_color_and_typography(theme, negative, full, stem, modifier) {
+        return Some(nodes);
+    }
+
+    // 5. 阴影、滤镜、混合、变换、过渡、动画与杂项
+    compile_effects_and_misc(theme, negative, full, stem, modifier)
+}
+
+pub(super) fn resolve_spacing_arg(
+    theme: &ThemeLookup,
+    arg: &str,
+    negative: bool,
+    allow_auto: bool,
+) -> Option<String> {
+    if allow_auto && arg == "auto" && !negative {
+        return Some("auto".to_owned());
+    }
+    match parse_candidate_value(arg)? {
+        CandidateValue::Named(n) => theme.spacing_expr(&n, negative),
+        CandidateValue::Arbitrary { value, .. } => Some(negate_css(&value, negative)),
+    }
+}
+
+fn compile_spacing_utility(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+    _stem: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<Vec<AstNode>> {
+    if modifier.is_some() {
+        return None;
+    }
+
+    // Padding (non-negative)
+    const PADDING_PREFIXES: &[(&str, &str)] = &[
+        ("px-", "padding-inline"),
+        ("py-", "padding-block"),
+        ("ps-", "padding-inline-start"),
+        ("pe-", "padding-inline-end"),
+        ("pt-", "padding-top"),
+        ("pr-", "padding-right"),
+        ("pb-", "padding-bottom"),
+        ("pl-", "padding-left"),
+        ("p-", "padding"),
+    ];
+    if !negative {
+        for &(prefix, prop) in PADDING_PREFIXES {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = resolve_spacing_arg(theme, arg, false, false)?;
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+        }
+    }
+
+    // Margin (allows negative & auto)
+    const MARGIN_PREFIXES: &[(&str, &str)] = &[
+        ("mx-", "margin-inline"),
+        ("my-", "margin-block"),
+        ("ms-", "margin-inline-start"),
+        ("me-", "margin-inline-end"),
+        ("mt-", "margin-top"),
+        ("mr-", "margin-right"),
+        ("mb-", "margin-bottom"),
+        ("ml-", "margin-left"),
+        ("m-", "margin"),
+    ];
+    for &(prefix, prop) in MARGIN_PREFIXES {
+        if let Some(arg) = full.strip_prefix(prefix) {
+            let val = resolve_spacing_arg(theme, arg, negative, true)?;
+            return Some(vec![AstNode::decl(prop, val)]);
+        }
+    }
+
+    // Gap
+    if !negative {
+        for &(prefix, prop) in &[
+            ("gap-x-", "column-gap"),
+            ("gap-y-", "row-gap"),
+            ("gap-", "gap"),
+        ] {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = resolve_spacing_arg(theme, arg, false, false)?;
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+        }
+    }
+
+    // space-x / space-y (`--tw-sort: row-gap` / `column-gap`, count = 4)
+    if let Some(arg) = full.strip_prefix("space-x-") {
+        let val = resolve_spacing_arg(theme, arg, negative, false)?;
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "row-gap"),
+                    AstNode::decl("--tw-space-x-reverse", "0"),
+                    AstNode::decl(
+                        "margin-inline-start",
+                        format!("calc({val} * var(--tw-space-x-reverse))"),
+                    ),
+                    AstNode::decl(
+                        "margin-inline-end",
+                        format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))"),
+                    ),
+                ],
+            ),
+        ]);
+    }
+    if let Some(arg) = full.strip_prefix("space-y-") {
+        let val = resolve_spacing_arg(theme, arg, negative, false)?;
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "column-gap"),
+                    AstNode::decl("--tw-space-y-reverse", "0"),
+                    AstNode::decl(
+                        "margin-block-start",
+                        format!("calc({val} * var(--tw-space-y-reverse))"),
+                    ),
+                    AstNode::decl(
+                        "margin-block-end",
+                        format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))"),
+                    ),
+                ],
+            ),
+        ]);
+    }
+
+    // scroll-m / scroll-p
+    for &(prefix, prop) in &[
+        ("scroll-m-", "scroll-margin"),
+        ("scroll-p-", "scroll-padding"),
+    ] {
+        if let Some(arg) = full.strip_prefix(prefix) {
+            let val = resolve_spacing_arg(theme, arg, negative, false)?;
+            return Some(vec![AstNode::decl(prop, val)]);
+        }
+    }
+
+    None
+}
+
+fn resolve_sizing_arg(theme: &ThemeLookup, arg: &str, allow_container: bool) -> Option<String> {
+    match arg {
+        "auto" => return Some("auto".to_owned()),
+        "full" => return Some("100%".to_owned()),
+        "screen" => return Some("100vw".to_owned()),
+        "min" => return Some("min-content".to_owned()),
+        "max" => return Some("max-content".to_owned()),
+        "fit" => return Some("fit-content".to_owned()),
+        "none" => return Some("none".to_owned()),
+        "px" => return Some("1px".to_owned()),
+        _ => {}
+    }
+    if let Some(pct) = fraction_to_percent(arg, false) {
+        return Some(pct);
+    }
+    if allow_container && theme.has_prefix("--container", arg) {
+        return Some(format!("var(--container-{arg})"));
+    }
+    match parse_candidate_value(arg)? {
+        CandidateValue::Named(n) => theme.spacing_expr(&n, false),
+        CandidateValue::Arbitrary { value, .. } => Some(value),
+    }
+}
+
+fn compile_layout_and_sizing(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+    _stem: &str,
+    _modifier: Option<&CandidateModifier>,
+) -> Option<Vec<AstNode>> {
+    // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
+    if !negative {
+        if let Some(arg) = full.strip_prefix("size-") {
+            let val = resolve_sizing_arg(theme, arg, false)?;
+            return Some(vec![
+                AstNode::decl("--tw-sort", "size"),
+                AstNode::decl("width", val.clone()),
+                AstNode::decl("height", val),
+            ]);
+        }
+        for &(prefix, prop, allow_c) in &[
+            ("min-w-", "min-width", true),
+            ("max-w-", "max-width", true),
+            ("min-h-", "min-height", false),
+            ("max-h-", "max-height", false),
+            ("w-", "width", false),
+            ("h-", "height", false),
+            ("basis-", "flex-basis", true),
+        ] {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = resolve_sizing_arg(theme, arg, allow_c)?;
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+        }
+        if let Some(arg) = full.strip_prefix("aspect-") {
+            let val = match arg {
+                "square" => "1 / 1".to_owned(),
+                "video" => "var(--aspect-video)".to_owned(),
+                "auto" => "auto".to_owned(),
+                _ => match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) if is_fraction(&n) => n.replace('/', " / "),
+                    CandidateValue::Named(_) => return None,
+                },
+            };
+            return Some(vec![AstNode::decl("aspect-ratio", val)]);
+        }
+    }
+
+    // Inset / Top / Right / Bottom / Left / Start / End
+    const INSET_PREFIXES: &[(&str, &str)] = &[
+        ("inset-x-", "inset-inline"),
+        ("inset-y-", "inset-block"),
+        ("inset-", "inset"),
+        ("start-", "inset-inline-start"),
+        ("end-", "inset-inline-end"),
+        ("top-", "top"),
+        ("right-", "right"),
+        ("bottom-", "bottom"),
+        ("left-", "left"),
+    ];
+    for &(prefix, prop) in INSET_PREFIXES {
+        if let Some(arg) = full.strip_prefix(prefix) {
+            let val = if arg == "auto" && !negative {
+                "auto".to_owned()
+            } else if arg == "full" {
+                if negative { "-100%" } else { "100%" }.to_owned()
+            } else if let Some(pct) = fraction_to_percent(arg, negative) {
+                pct
+            } else {
+                resolve_spacing_arg(theme, arg, negative, false)?
+            };
+            return Some(vec![AstNode::decl(prop, val)]);
+        }
+    }
+
+    // z-index & order
+    if let Some(arg) = full.strip_prefix("z-") {
+        let val = if arg == "auto" && !negative {
+            "auto".to_owned()
+        } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+            if negative {
+                format!("-{arg}")
+            } else {
+                arg.to_owned()
+            }
+        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            negate_css(&value, negative)
+        } else {
+            return None;
+        };
+        return Some(vec![AstNode::decl("z-index", val)]);
+    }
+    if let Some(arg) = full.strip_prefix("order-") {
+        let val = match arg {
+            "first" if !negative => "-9999".to_owned(),
+            "last" if !negative => "9999".to_owned(),
+            "none" if !negative => "0".to_owned(),
+            _ if arg.bytes().all(|b| b.is_ascii_digit()) => {
+                if negative {
+                    format!("-{arg}")
+                } else {
+                    arg.to_owned()
+                }
+            }
+            _ => return None,
+        };
+        return Some(vec![AstNode::decl("order", val)]);
+    }
+
+    // Grid templates / spans / columns
+    if !negative {
+        if let Some(arg) = full.strip_prefix("grid-cols-") {
+            let val = match parse_candidate_value(arg)? {
+                CandidateValue::Named(n) if n == "none" => "none".to_owned(),
+                CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
+                CandidateValue::Named(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("repeat({n}, minmax(0, 1fr))")
+                }
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(_) => return None,
+            };
+            return Some(vec![AstNode::decl("grid-template-columns", val)]);
+        }
+        if let Some(arg) = full.strip_prefix("grid-rows-") {
+            let val = match parse_candidate_value(arg)? {
+                CandidateValue::Named(n) if n == "none" => "none".to_owned(),
+                CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
+                CandidateValue::Named(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("repeat({n}, minmax(0, 1fr))")
+                }
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(_) => return None,
+            };
+            return Some(vec![AstNode::decl("grid-template-rows", val)]);
+        }
+        if let Some(arg) = full.strip_prefix("col-span-") {
+            let val = if arg == "full" {
+                "1 / -1".to_owned()
+            } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+                format!("span {arg} / span {arg}")
+            } else {
+                return None;
+            };
+            return Some(vec![AstNode::decl("grid-column", val)]);
+        }
+        if let Some(arg) = full.strip_prefix("row-span-") {
+            let val = if arg == "full" {
+                "1 / -1".to_owned()
+            } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+                format!("span {arg} / span {arg}")
+            } else {
+                return None;
+            };
+            return Some(vec![AstNode::decl("grid-row", val)]);
+        }
+        if let Some(arg) = full.strip_prefix("columns-")
+            && (arg.bytes().all(|b| b.is_ascii_digit()) || arg == "auto")
+        {
+            return Some(vec![AstNode::decl("columns", arg)]);
+        }
+    }
+
+    None
+}

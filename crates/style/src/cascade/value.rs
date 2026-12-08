@@ -1,0 +1,654 @@
+//! 紧凑 `Copy + Eq` 级联声明值与有界值驻留池。
+//!
+//! 级联和失效路径以值语义复制和比较 [`Decl`]，不在热路径持有堆分配的 AST。
+//! 标量、长度、颜色与 CSS-wide 关键字直接内联存放在 [`Value`] 中；符号表达式
+//! （`var()`、`calc()`、`color-mix()`、`oklch()`、列表与函数）经有界池
+//! [`ValuePoolId`] 驻留，既维持 `Decl: Copy + Eq + Hash`，也保持解析阶段不折叠
+//! 符号值的不变量，供 resolve 阶段无损取回完整 [`CssValue`]。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use zenui_css::parser::ParsedDeclaration;
+use zenui_css::value::{
+    CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, CssWideKeyword, ListSeparator,
+    SystemColor, Unit,
+};
+
+use super::property::{InternCapacityError, PropertyId};
+
+/// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
+pub const MAX_INTERNED_VALUES: usize = 131_072;
+
+/// 驻留 [`Decl`] 或 [`Value`] 时的错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclInternError {
+    /// 属性名驻留表达到容量上限。
+    PropertyCapacity(InternCapacityError),
+    /// 复杂值驻留池达到容量上限。
+    ValueCapacity,
+    /// 数值包含非有限 `NaN`（无法定义 `Eq` 与哈希语义）。
+    NonFiniteNumber,
+}
+
+impl From<InternCapacityError> for DeclInternError {
+    fn from(err: InternCapacityError) -> Self {
+        Self::PropertyCapacity(err)
+    }
+}
+
+impl fmt::Display for DeclInternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PropertyCapacity(e) => write!(f, "{e}"),
+            Self::ValueCapacity => write!(
+                f,
+                "cascade value pool reached its capacity limit ({MAX_INTERNED_VALUES})"
+            ),
+            Self::NonFiniteNumber => write!(f, "CSS numeric value cannot be NaN"),
+        }
+    }
+}
+
+impl std::error::Error for DeclInternError {}
+
+/// 规范化的 `f32` 位表示：`-0.0` 归并到 `+0.0`，禁止 `NaN`，支持 `Eq + Hash`。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct F32Bits(u32);
+
+impl F32Bits {
+    /// 从 `f64` 构造；遇到 `NaN` 时返回 `None`。
+    pub fn from_f64(value: f64) -> Option<Self> {
+        if value.is_nan() {
+            return None;
+        }
+        let v = value as f32;
+        if v == 0.0 {
+            Some(Self(0.0_f32.to_bits()))
+        } else {
+            Some(Self(v.to_bits()))
+        }
+    }
+
+    /// 还原为 `f32`。
+    pub const fn to_f32(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
+impl fmt::Debug for F32Bits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_f32())
+    }
+}
+
+/// 可内联存放的固定 CSS 单位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[allow(missing_docs)]
+pub enum CompactUnit {
+    Px,
+    Pt,
+    Rem,
+    Em,
+    Fr,
+    Deg,
+    Rad,
+    Turn,
+    Grad,
+    Ms,
+    S,
+    Vw,
+    Vh,
+    Dvw,
+    Dvh,
+    Svw,
+    Svh,
+    Lvw,
+    Lvh,
+    Ch,
+    Ex,
+    Cap,
+    Ic,
+    Lh,
+    Rlh,
+    Cqw,
+    Cqh,
+    Cqi,
+    Cqb,
+    Cqmin,
+    Cqmax,
+}
+
+impl CompactUnit {
+    fn from_css(unit: &Unit) -> Option<Self> {
+        match unit {
+            Unit::Px => Some(Self::Px),
+            Unit::Pt => Some(Self::Pt),
+            Unit::Rem => Some(Self::Rem),
+            Unit::Em => Some(Self::Em),
+            Unit::Fr => Some(Self::Fr),
+            Unit::Deg => Some(Self::Deg),
+            Unit::Rad => Some(Self::Rad),
+            Unit::Turn => Some(Self::Turn),
+            Unit::Grad => Some(Self::Grad),
+            Unit::Ms => Some(Self::Ms),
+            Unit::S => Some(Self::S),
+            Unit::Vw => Some(Self::Vw),
+            Unit::Vh => Some(Self::Vh),
+            Unit::Dvw => Some(Self::Dvw),
+            Unit::Dvh => Some(Self::Dvh),
+            Unit::Svw => Some(Self::Svw),
+            Unit::Svh => Some(Self::Svh),
+            Unit::Lvw => Some(Self::Lvw),
+            Unit::Lvh => Some(Self::Lvh),
+            Unit::Ch => Some(Self::Ch),
+            Unit::Ex => Some(Self::Ex),
+            Unit::Cap => Some(Self::Cap),
+            Unit::Ic => Some(Self::Ic),
+            Unit::Lh => Some(Self::Lh),
+            Unit::Rlh => Some(Self::Rlh),
+            Unit::Cqw => Some(Self::Cqw),
+            Unit::Cqh => Some(Self::Cqh),
+            Unit::Cqi => Some(Self::Cqi),
+            Unit::Cqb => Some(Self::Cqb),
+            Unit::Cqmin => Some(Self::Cqmin),
+            Unit::Cqmax => Some(Self::Cqmax),
+            Unit::Other(_) => None,
+        }
+    }
+
+    fn to_css(self) -> Unit {
+        match self {
+            Self::Px => Unit::Px,
+            Self::Pt => Unit::Pt,
+            Self::Rem => Unit::Rem,
+            Self::Em => Unit::Em,
+            Self::Fr => Unit::Fr,
+            Self::Deg => Unit::Deg,
+            Self::Rad => Unit::Rad,
+            Self::Turn => Unit::Turn,
+            Self::Grad => Unit::Grad,
+            Self::Ms => Unit::Ms,
+            Self::S => Unit::S,
+            Self::Vw => Unit::Vw,
+            Self::Vh => Unit::Vh,
+            Self::Dvw => Unit::Dvw,
+            Self::Dvh => Unit::Dvh,
+            Self::Svw => Unit::Svw,
+            Self::Svh => Unit::Svh,
+            Self::Lvw => Unit::Lvw,
+            Self::Lvh => Unit::Lvh,
+            Self::Ch => Unit::Ch,
+            Self::Ex => Unit::Ex,
+            Self::Cap => Unit::Cap,
+            Self::Ic => Unit::Ic,
+            Self::Lh => Unit::Lh,
+            Self::Rlh => Unit::Rlh,
+            Self::Cqw => Unit::Cqw,
+            Self::Cqh => Unit::Cqh,
+            Self::Cqi => Unit::Cqi,
+            Self::Cqb => Unit::Cqb,
+            Self::Cqmin => Unit::Cqmin,
+            Self::Cqmax => Unit::Cqmax,
+        }
+    }
+}
+
+/// 可内联存放的颜色值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompactColor {
+    /// 直接解码的 sRGB RGBA8（十六进制与命名色）。
+    Srgba([u8; 4]),
+    /// `currentColor`（在 resolve 阶段读取元素计算后的 `color`）。
+    CurrentColor,
+    /// CSS Color 4 系统色（供 `forced-colors` 使用）。
+    System(SystemColor),
+}
+
+/// 驻留池中的复杂 CSS 值句柄。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValuePoolId(u32);
+
+impl ValuePoolId {
+    /// 内部编号。
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// 取回驻留的完整 [`CssValue`]（供 resolve 与诊断使用）。
+    pub fn to_css_value(self) -> CssValue {
+        let pool = value_pool();
+        pool.values
+            .get(self.0 as usize)
+            .cloned()
+            .expect("ValuePoolId is always minted by the pool")
+    }
+}
+
+impl fmt::Debug for ValuePoolId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ValuePoolId({})", self.0)
+    }
+}
+
+/// 紧凑 `Copy + Eq + Hash` 声明值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Value {
+    /// 空值（例如 `--tw-empty:;`）。
+    Empty,
+    /// CSS-wide 关键字（`initial`/`inherit`/`unset`/`revert`/`revert-layer`）。
+    Wide(CssWideKeyword),
+    /// 无单位数值。
+    Number(F32Bits),
+    /// 百分比数值（`50%` 存 `50.0`）。
+    Percentage(F32Bits),
+    /// 带标准单位的量纲值。
+    Dimension(F32Bits, CompactUnit),
+    /// 内联颜色（sRGB RGBA8、`currentColor` 或系统色）。
+    Color(CompactColor),
+    /// 比例值（如 `16 / 9`）。
+    Ratio(F32Bits, F32Bits),
+    /// 驻留的标识符关键字（如 `flex`、`auto`、`solid`）。
+    Ident(ValuePoolId),
+    /// 驻留的 `var(...)` 表达式。
+    Var(ValuePoolId),
+    /// 驻留的 `calc()`/`min()`/`max()`/`clamp()` 表达式。
+    Calc(ValuePoolId),
+    /// 驻留的复合值（`oklch()`、`color-mix()`、列表、字符串、函数或自定义单位）。
+    Complex(ValuePoolId),
+}
+
+impl Value {
+    /// 把解析器产出的 [`CssValue`] 压缩/驻留为紧凑 [`Value`]。
+    ///
+    /// # Errors
+    ///
+    /// 遇到 `NaN` 数值或复杂值驻留池满时返回 [`DeclInternError`]。
+    pub fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
+        match css {
+            CssValue::Empty => Ok(Self::Empty),
+            CssValue::Wide(kw) => Ok(Self::Wide(*kw)),
+            CssValue::Number(v) => Ok(Self::Number(
+                F32Bits::from_f64(*v).ok_or(DeclInternError::NonFiniteNumber)?,
+            )),
+            CssValue::Percentage(v) => Ok(Self::Percentage(
+                F32Bits::from_f64(*v).ok_or(DeclInternError::NonFiniteNumber)?,
+            )),
+            CssValue::Dimension { value, unit } => {
+                if let Some(compact) = CompactUnit::from_css(unit) {
+                    let bits = F32Bits::from_f64(*value).ok_or(DeclInternError::NonFiniteNumber)?;
+                    Ok(Self::Dimension(bits, compact))
+                } else {
+                    Ok(Self::Complex(intern_css_value(css)?))
+                }
+            }
+            CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
+            CssValue::Color(CssColor::Named { rgba, .. }) => {
+                Ok(Self::Color(CompactColor::Srgba(*rgba)))
+            }
+            CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
+            CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(*sys))),
+            CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css)?)),
+            CssValue::Ratio {
+                numerator,
+                denominator,
+            } => Ok(Self::Ratio(
+                F32Bits::from_f64(*numerator).ok_or(DeclInternError::NonFiniteNumber)?,
+                F32Bits::from_f64(*denominator).ok_or(DeclInternError::NonFiniteNumber)?,
+            )),
+            CssValue::Ident(_) => Ok(Self::Ident(intern_css_value(css)?)),
+            CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css)?)),
+            CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css)?)),
+            CssValue::String(_)
+            | CssValue::Function { .. }
+            | CssValue::List { .. }
+            | CssValue::Delim(_) => Ok(Self::Complex(intern_css_value(css)?)),
+        }
+    }
+
+    /// 还原为符号保留的 [`CssValue`]，供 resolve 阶段求值。
+    pub fn to_css_value(self) -> CssValue {
+        match self {
+            Self::Empty => CssValue::Empty,
+            Self::Wide(kw) => CssValue::Wide(kw),
+            Self::Number(v) => CssValue::Number(f64::from(v.to_f32())),
+            Self::Percentage(v) => CssValue::Percentage(f64::from(v.to_f32())),
+            Self::Dimension(v, u) => CssValue::Dimension {
+                value: f64::from(v.to_f32()),
+                unit: u.to_css(),
+            },
+            Self::Color(CompactColor::Srgba(rgba)) => CssValue::Color(CssColor::Hex(rgba)),
+            Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
+            Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System(sys)),
+            Self::Ratio(n, d) => CssValue::Ratio {
+                numerator: f64::from(n.to_f32()),
+                denominator: f64::from(d.to_f32()),
+            },
+            Self::Ident(id) | Self::Var(id) | Self::Calc(id) | Self::Complex(id) => {
+                id.to_css_value()
+            }
+        }
+    }
+}
+
+/// 一条级联声明：`property` + 紧凑 `value` + `important` 标志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Decl {
+    /// 目标属性（标准枚举或驻留自定义属性）。
+    pub property: PropertyId,
+    /// 符号保留的紧凑声明值。
+    pub value: Value,
+    /// 是否携带 `!important`。
+    pub important: bool,
+}
+
+impl Decl {
+    /// 直接构造一条级联声明。
+    pub const fn new(property: PropertyId, value: Value, important: bool) -> Self {
+        Self {
+            property,
+            value,
+            important,
+        }
+    }
+
+    /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
+    ///
+    /// # Errors
+    ///
+    /// 驻留容量超限或遇到 `NaN` 数值时返回 [`DeclInternError`]。
+    pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
+        let property = PropertyId::try_from_css_name(&decl.property)?;
+        let value = Value::try_from_css(&decl.value)?;
+        Ok(Self {
+            property,
+            value,
+            important: decl.important,
+        })
+    }
+}
+
+// 编译期静态断言：`Decl` 与 `Value` 必须满足 `Copy + Eq + Hash` 契约。
+const _: () = {
+    const fn assert_copy_eq_hash<T: Copy + Eq + std::hash::Hash>() {}
+    assert_copy_eq_hash::<PropertyId>();
+    assert_copy_eq_hash::<Value>();
+    assert_copy_eq_hash::<Decl>();
+};
+
+struct ValuePool {
+    by_key: HashMap<String, u32>,
+    values: Vec<CssValue>,
+}
+
+static VALUE_POOL: OnceLock<Mutex<ValuePool>> = OnceLock::new();
+
+fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
+    VALUE_POOL
+        .get_or_init(|| {
+            Mutex::new(ValuePool {
+                by_key: HashMap::new(),
+                values: Vec::new(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
+    let mut key = String::new();
+    encode_css_value(value, &mut key)?;
+    let mut pool = value_pool();
+    if let Some(&id) = pool.by_key.get(&key) {
+        return Ok(ValuePoolId(id));
+    }
+    if pool.values.len() >= MAX_INTERNED_VALUES {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    let id = pool.values.len() as u32;
+    pool.values.push(value.clone());
+    pool.by_key.insert(key, id);
+    Ok(ValuePoolId(id))
+}
+
+fn write_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
+    if v.is_nan() {
+        return Err(DeclInternError::NonFiniteNumber);
+    }
+    let canon = if v == 0.0 { 0.0_f64 } else { v };
+    use std::fmt::Write;
+    let _ = write!(out, "{:016x}", canon.to_bits());
+    Ok(())
+}
+
+fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternError> {
+    use std::fmt::Write;
+    match val {
+        CssValue::Empty => out.push_str("E;"),
+        CssValue::Wide(w) => {
+            let _ = write!(out, "W{w:?};");
+        }
+        CssValue::Ident(s) => {
+            let _ = write!(out, "I{}:{s};", s.len());
+        }
+        CssValue::String(s) => {
+            let _ = write!(out, "S{}:{s};", s.len());
+        }
+        CssValue::Number(v) => {
+            out.push('N');
+            write_f64_key(*v, out)?;
+            out.push(';');
+        }
+        CssValue::Percentage(v) => {
+            out.push('P');
+            write_f64_key(*v, out)?;
+            out.push(';');
+        }
+        CssValue::Dimension { value, unit } => {
+            out.push('D');
+            write_f64_key(*value, out)?;
+            let u = unit.as_str();
+            let _ = write!(out, ":{}:{u};", u.len());
+        }
+        CssValue::Color(c) => encode_color(c, out)?,
+        CssValue::Var { name, fallback } => {
+            let _ = write!(out, "V{}:{name}(", name.len());
+            if let Some(fb) = fallback {
+                out.push('1');
+                encode_css_value(fb, out)?;
+            } else {
+                out.push('0');
+            }
+            out.push(')');
+        }
+        CssValue::Calc(expr) => {
+            out.push_str("C(");
+            encode_calc(expr, out)?;
+            out.push(')');
+        }
+        CssValue::Ratio {
+            numerator,
+            denominator,
+        } => {
+            out.push('R');
+            write_f64_key(*numerator, out)?;
+            out.push('/');
+            write_f64_key(*denominator, out)?;
+            out.push(';');
+        }
+        CssValue::Function { name, args } => {
+            let _ = write!(out, "F{}:{name}[{}:", name.len(), args.len());
+            for a in args {
+                encode_css_value(a, out)?;
+            }
+            out.push(']');
+        }
+        CssValue::List { separator, items } => {
+            let sep = match separator {
+                ListSeparator::Space => ' ',
+                ListSeparator::Comma => ',',
+            };
+            let _ = write!(out, "L{sep}[{}:", items.len());
+            for item in items {
+                encode_css_value(item, out)?;
+            }
+            out.push(']');
+        }
+        CssValue::Delim(ch) => {
+            let _ = write!(out, "X{ch};");
+        }
+    }
+    Ok(())
+}
+
+fn encode_color(color: &CssColor, out: &mut String) -> Result<(), DeclInternError> {
+    use std::fmt::Write;
+    match color {
+        CssColor::Hex(rgba) | CssColor::Named { rgba, .. } => {
+            let _ = write!(
+                out,
+                "KH{:02x}{:02x}{:02x}{:02x};",
+                rgba[0], rgba[1], rgba[2], rgba[3]
+            );
+        }
+        CssColor::CurrentColor => out.push_str("KC;"),
+        CssColor::System(sys) => {
+            let _ = write!(out, "KS{sys:?};");
+        }
+        CssColor::Rgb { r, g, b, alpha } => {
+            out.push_str("KR(");
+            encode_css_value(r, out)?;
+            encode_css_value(g, out)?;
+            encode_css_value(b, out)?;
+            encode_opt_value(alpha.as_deref(), out)?;
+            out.push(')');
+        }
+        CssColor::Hsl { h, s, l, alpha } => {
+            out.push_str("KL(");
+            encode_css_value(h, out)?;
+            encode_css_value(s, out)?;
+            encode_css_value(l, out)?;
+            encode_opt_value(alpha.as_deref(), out)?;
+            out.push(')');
+        }
+        CssColor::Oklch { l, c, h, alpha } => {
+            out.push_str("KO(");
+            encode_css_value(l, out)?;
+            encode_css_value(c, out)?;
+            encode_css_value(h, out)?;
+            encode_opt_value(alpha.as_deref(), out)?;
+            out.push(')');
+        }
+        CssColor::ColorMix { space, left, right } => {
+            let _ = write!(out, "KM{space:?}(");
+            encode_mix_stop(left, out)?;
+            encode_mix_stop(right, out)?;
+            out.push(')');
+        }
+    }
+    Ok(())
+}
+
+fn encode_opt_value(val: Option<&CssValue>, out: &mut String) -> Result<(), DeclInternError> {
+    if let Some(v) = val {
+        out.push('1');
+        encode_css_value(v, out)?;
+    } else {
+        out.push('0');
+    }
+    Ok(())
+}
+
+fn encode_mix_stop(stop: &ColorMixStop, out: &mut String) -> Result<(), DeclInternError> {
+    encode_css_value(&stop.color, out)?;
+    encode_opt_value(stop.percentage.as_ref(), out)
+}
+
+fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError> {
+    use std::fmt::Write;
+    match expr {
+        CalcExpr::Number(v) => {
+            out.push('n');
+            write_f64_key(*v, out)?;
+        }
+        CalcExpr::Percentage(v) => {
+            out.push('p');
+            write_f64_key(*v, out)?;
+        }
+        CalcExpr::Dimension { value, unit } => {
+            out.push('d');
+            write_f64_key(*value, out)?;
+            let u = unit.as_str();
+            let _ = write!(out, ":{}:{u};", u.len());
+        }
+        CalcExpr::Var { name, fallback } => {
+            let _ = write!(out, "v{}:{name}(", name.len());
+            encode_opt_value(fallback.as_deref(), out)?;
+            out.push(')');
+        }
+        CalcExpr::Neg(a) => {
+            out.push_str("neg(");
+            encode_calc(a, out)?;
+            out.push(')');
+        }
+        CalcExpr::Add(a, b) => {
+            out.push_str("add(");
+            encode_calc(a, out)?;
+            out.push(',');
+            encode_calc(b, out)?;
+            out.push(')');
+        }
+        CalcExpr::Sub(a, b) => {
+            out.push_str("sub(");
+            encode_calc(a, out)?;
+            out.push(',');
+            encode_calc(b, out)?;
+            out.push(')');
+        }
+        CalcExpr::Mul(a, b) => {
+            out.push_str("mul(");
+            encode_calc(a, out)?;
+            out.push(',');
+            encode_calc(b, out)?;
+            out.push(')');
+        }
+        CalcExpr::Div(a, b) => {
+            out.push_str("div(");
+            encode_calc(a, out)?;
+            out.push(',');
+            encode_calc(b, out)?;
+            out.push(')');
+        }
+        CalcExpr::Min(xs) => {
+            let _ = write!(out, "min[{}", xs.len());
+            for x in xs {
+                out.push(',');
+                encode_calc(x, out)?;
+            }
+            out.push(']');
+        }
+        CalcExpr::Max(xs) => {
+            let _ = write!(out, "max[{}", xs.len());
+            for x in xs {
+                out.push(',');
+                encode_calc(x, out)?;
+            }
+            out.push(']');
+        }
+        CalcExpr::Clamp(a, b, c) => {
+            out.push_str("clamp(");
+            encode_calc(a, out)?;
+            out.push(',');
+            encode_calc(b, out)?;
+            out.push(',');
+            encode_calc(c, out)?;
+            out.push(')');
+        }
+    }
+    Ok(())
+}
+
+/// `ColorSpace` 重导出以便级联与前端直接引用。
+pub type CascadeColorSpace = ColorSpace;

@@ -1,0 +1,570 @@
+//! CSS 属性标识（标准属性固定枚举 + 自定义属性驻留句柄）。
+//!
+//! 级联与求值热路径以紧凑的 [`PropertyId`] 索引属性，不反复比较字符串：
+//! 标准 CSS 属性编译为固定枚举 [`StandardProperty`]，自定义属性（`--*`）与
+//! 全量语料中出现的未收录属性名通过有界全局驻留表映射为 `u32` 句柄。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// 自定义属性驻留表的容量上限，避免动态输入导致无界内存增长。
+pub const MAX_INTERNED_PROPERTIES: usize = 65_536;
+
+/// 驻留表达到上限时返回的错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternCapacityError;
+
+impl fmt::Display for InternCapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "property interner reached its capacity limit ({MAX_INTERNED_PROPERTIES})"
+        )
+    }
+}
+
+impl std::error::Error for InternCapacityError {}
+
+/// 驻留后的自定义属性或未收录属性句柄（紧凑 `Copy + Eq + Hash`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CustomPropId(u32);
+
+impl CustomPropId {
+    /// 尝试驻留一个属性名；超过容量上限时返回错误。
+    ///
+    /// # Errors
+    ///
+    /// 当不同名称数量达到 [`MAX_INTERNED_PROPERTIES`] 时返回 [`InternCapacityError`]。
+    pub fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
+        let mut table = prop_interner();
+        if let Some(&id) = table.by_name.get(name) {
+            return Ok(Self(id));
+        }
+        if table.names.len() >= MAX_INTERNED_PROPERTIES {
+            return Err(InternCapacityError);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let id = table.names.len() as u32;
+        table.names.push(leaked);
+        table.by_name.insert(leaked, id);
+        Ok(Self(id))
+    }
+
+    /// 驻留后的原始名称（自定义属性保留原大小写）。
+    pub fn as_str(self) -> &'static str {
+        let table = prop_interner();
+        table
+            .names
+            .get(self.0 as usize)
+            .copied()
+            .expect("CustomPropId is always minted by the interner")
+    }
+
+    /// 内部数字编号，供数组索引或调试使用。
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Debug for CustomPropId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CustomPropId({:?})", self.as_str())
+    }
+}
+
+struct PropInterner {
+    by_name: HashMap<&'static str, u32>,
+    names: Vec<&'static str>,
+}
+
+static PROP_INTERNER: OnceLock<Mutex<PropInterner>> = OnceLock::new();
+
+fn prop_interner() -> std::sync::MutexGuard<'static, PropInterner> {
+    PROP_INTERNER
+        .get_or_init(|| {
+            Mutex::new(PropInterner {
+                by_name: HashMap::new(),
+                names: Vec::new(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 声明标准属性枚举及其元数据的内部宏，避免在多处平行维护 250+ 条属性清单。
+macro_rules! define_standard_properties {
+    (
+        $(
+            $variant:ident => ($css:literal, inherited: $inherited:expr, shorthand: $sh:expr, logical: $log:expr)
+        ),* $(,)?
+    ) => {
+        /// 标准 CSS 属性的固定枚举（覆盖 Tailwind 4.3.5 与 ZenUI 全部长手、简写与逻辑属性）。
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u16)]
+        #[allow(missing_docs)]
+        pub enum StandardProperty {
+            $($variant,)*
+        }
+
+        impl StandardProperty {
+            /// 全部标准属性列表。
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// 按 ASCII 小写 CSS 属性名查找标准属性。
+            pub fn from_css_name(name: &str) -> Option<Self> {
+                match name {
+                    $($css => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
+            /// 规范 CSS 属性名。
+            pub const fn css_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $css,)*
+                }
+            }
+
+            /// 该属性是否遵循 CSS 继承语义。
+            pub const fn is_inherited(self) -> bool {
+                match self {
+                    $(Self::$variant => $inherited,)*
+                }
+            }
+
+            /// 该属性是否是简写属性（resolve 前需展开为对应长手）。
+            pub const fn is_shorthand(self) -> bool {
+                match self {
+                    $(Self::$variant => $sh,)*
+                }
+            }
+
+            /// 该属性是否是方向相关的逻辑属性（解析阶段按 `Direction` 映射到物理边）。
+            pub const fn is_logical(self) -> bool {
+                match self {
+                    $(Self::$variant => $log,)*
+                }
+            }
+        }
+    };
+}
+
+define_standard_properties! {
+    // 全局重置与方向
+    All => ("all", inherited: false, shorthand: true, logical: false),
+    Direction => ("direction", inherited: true, shorthand: false, logical: false),
+
+    // 容器与交互
+    Container => ("container", inherited: false, shorthand: true, logical: false),
+    ContainerType => ("container-type", inherited: false, shorthand: false, logical: false),
+    ContainerName => ("container-name", inherited: false, shorthand: false, logical: false),
+    PointerEvents => ("pointer-events", inherited: true, shorthand: false, logical: false),
+    Visibility => ("visibility", inherited: true, shorthand: false, logical: false),
+    Position => ("position", inherited: false, shorthand: false, logical: false),
+
+    // Inset
+    Inset => ("inset", inherited: false, shorthand: true, logical: false),
+    InsetInline => ("inset-inline", inherited: false, shorthand: true, logical: true),
+    InsetBlock => ("inset-block", inherited: false, shorthand: true, logical: true),
+    InsetInlineStart => ("inset-inline-start", inherited: false, shorthand: false, logical: true),
+    InsetInlineEnd => ("inset-inline-end", inherited: false, shorthand: false, logical: true),
+    InsetBlockStart => ("inset-block-start", inherited: false, shorthand: false, logical: true),
+    InsetBlockEnd => ("inset-block-end", inherited: false, shorthand: false, logical: true),
+    Top => ("top", inherited: false, shorthand: false, logical: false),
+    Right => ("right", inherited: false, shorthand: false, logical: false),
+    Bottom => ("bottom", inherited: false, shorthand: false, logical: false),
+    Left => ("left", inherited: false, shorthand: false, logical: false),
+
+    // 层叠与排序
+    Isolation => ("isolation", inherited: false, shorthand: false, logical: false),
+    ZIndex => ("z-index", inherited: false, shorthand: false, logical: false),
+    Order => ("order", inherited: false, shorthand: false, logical: false),
+
+    // Grid 定位
+    GridColumn => ("grid-column", inherited: false, shorthand: true, logical: false),
+    GridColumnStart => ("grid-column-start", inherited: false, shorthand: false, logical: false),
+    GridColumnEnd => ("grid-column-end", inherited: false, shorthand: false, logical: false),
+    GridRow => ("grid-row", inherited: false, shorthand: true, logical: false),
+    GridRowStart => ("grid-row-start", inherited: false, shorthand: false, logical: false),
+    GridRowEnd => ("grid-row-end", inherited: false, shorthand: false, logical: false),
+
+    // Float / Clear
+    Float => ("float", inherited: false, shorthand: false, logical: false),
+    Clear => ("clear", inherited: false, shorthand: false, logical: false),
+
+    // Margin
+    Margin => ("margin", inherited: false, shorthand: true, logical: false),
+    MarginInline => ("margin-inline", inherited: false, shorthand: true, logical: true),
+    MarginBlock => ("margin-block", inherited: false, shorthand: true, logical: true),
+    MarginInlineStart => ("margin-inline-start", inherited: false, shorthand: false, logical: true),
+    MarginInlineEnd => ("margin-inline-end", inherited: false, shorthand: false, logical: true),
+    MarginBlockStart => ("margin-block-start", inherited: false, shorthand: false, logical: true),
+    MarginBlockEnd => ("margin-block-end", inherited: false, shorthand: false, logical: true),
+    MarginTop => ("margin-top", inherited: false, shorthand: false, logical: false),
+    MarginRight => ("margin-right", inherited: false, shorthand: false, logical: false),
+    MarginBottom => ("margin-bottom", inherited: false, shorthand: false, logical: false),
+    MarginLeft => ("margin-left", inherited: false, shorthand: false, logical: false),
+
+    // 盒模型与尺寸
+    BoxSizing => ("box-sizing", inherited: false, shorthand: false, logical: false),
+    Display => ("display", inherited: false, shorthand: false, logical: false),
+    FieldSizing => ("field-sizing", inherited: false, shorthand: false, logical: false),
+    AspectRatio => ("aspect-ratio", inherited: false, shorthand: false, logical: false),
+    Height => ("height", inherited: false, shorthand: false, logical: false),
+    MaxHeight => ("max-height", inherited: false, shorthand: false, logical: false),
+    MinHeight => ("min-height", inherited: false, shorthand: false, logical: false),
+    Width => ("width", inherited: false, shorthand: false, logical: false),
+    MaxWidth => ("max-width", inherited: false, shorthand: false, logical: false),
+    MinWidth => ("min-width", inherited: false, shorthand: false, logical: false),
+
+    // Flex 子项
+    Flex => ("flex", inherited: false, shorthand: true, logical: false),
+    FlexShrink => ("flex-shrink", inherited: false, shorthand: false, logical: false),
+    FlexGrow => ("flex-grow", inherited: false, shorthand: false, logical: false),
+    FlexBasis => ("flex-basis", inherited: false, shorthand: false, logical: false),
+
+    // 表格
+    TableLayout => ("table-layout", inherited: false, shorthand: false, logical: false),
+    CaptionSide => ("caption-side", inherited: true, shorthand: false, logical: false),
+    BorderCollapse => ("border-collapse", inherited: true, shorthand: false, logical: false),
+    BorderSpacing => ("border-spacing", inherited: true, shorthand: false, logical: false),
+
+    // 变换与动画
+    TransformOrigin => ("transform-origin", inherited: false, shorthand: false, logical: false),
+    Translate => ("translate", inherited: false, shorthand: false, logical: false),
+    Scale => ("scale", inherited: false, shorthand: false, logical: false),
+    Rotate => ("rotate", inherited: false, shorthand: false, logical: false),
+    Transform => ("transform", inherited: false, shorthand: false, logical: false),
+    Zoom => ("zoom", inherited: false, shorthand: false, logical: false),
+    Animation => ("animation", inherited: false, shorthand: true, logical: false),
+    AnimationName => ("animation-name", inherited: false, shorthand: false, logical: false),
+    AnimationDuration => ("animation-duration", inherited: false, shorthand: false, logical: false),
+    AnimationTimingFunction => ("animation-timing-function", inherited: false, shorthand: false, logical: false),
+    AnimationDelay => ("animation-delay", inherited: false, shorthand: false, logical: false),
+    AnimationIterationCount => ("animation-iteration-count", inherited: false, shorthand: false, logical: false),
+    AnimationDirection => ("animation-direction", inherited: false, shorthand: false, logical: false),
+    AnimationFillMode => ("animation-fill-mode", inherited: false, shorthand: false, logical: false),
+    AnimationPlayState => ("animation-play-state", inherited: false, shorthand: false, logical: false),
+    AnimationTimeline => ("animation-timeline", inherited: false, shorthand: false, logical: false),
+    AnimationRangeStart => ("animation-range-start", inherited: false, shorthand: false, logical: false),
+    AnimationRangeEnd => ("animation-range-end", inherited: false, shorthand: false, logical: false),
+
+    // 光标、触控与滚动
+    Cursor => ("cursor", inherited: true, shorthand: false, logical: false),
+    TouchAction => ("touch-action", inherited: false, shorthand: false, logical: false),
+    Resize => ("resize", inherited: false, shorthand: false, logical: false),
+    ScrollSnapType => ("scroll-snap-type", inherited: false, shorthand: false, logical: false),
+    ScrollSnapAlign => ("scroll-snap-align", inherited: false, shorthand: false, logical: false),
+    ScrollSnapStop => ("scroll-snap-stop", inherited: false, shorthand: false, logical: false),
+    ScrollMargin => ("scroll-margin", inherited: false, shorthand: true, logical: false),
+    ScrollMarginInline => ("scroll-margin-inline", inherited: false, shorthand: true, logical: true),
+    ScrollMarginBlock => ("scroll-margin-block", inherited: false, shorthand: true, logical: true),
+    ScrollMarginInlineStart => ("scroll-margin-inline-start", inherited: false, shorthand: false, logical: true),
+    ScrollMarginInlineEnd => ("scroll-margin-inline-end", inherited: false, shorthand: false, logical: true),
+    ScrollMarginBlockStart => ("scroll-margin-block-start", inherited: false, shorthand: false, logical: true),
+    ScrollMarginBlockEnd => ("scroll-margin-block-end", inherited: false, shorthand: false, logical: true),
+    ScrollMarginTop => ("scroll-margin-top", inherited: false, shorthand: false, logical: false),
+    ScrollMarginRight => ("scroll-margin-right", inherited: false, shorthand: false, logical: false),
+    ScrollMarginBottom => ("scroll-margin-bottom", inherited: false, shorthand: false, logical: false),
+    ScrollMarginLeft => ("scroll-margin-left", inherited: false, shorthand: false, logical: false),
+    ScrollPadding => ("scroll-padding", inherited: false, shorthand: true, logical: false),
+    ScrollPaddingInline => ("scroll-padding-inline", inherited: false, shorthand: true, logical: true),
+    ScrollPaddingBlock => ("scroll-padding-block", inherited: false, shorthand: true, logical: true),
+    ScrollPaddingInlineStart => ("scroll-padding-inline-start", inherited: false, shorthand: false, logical: true),
+    ScrollPaddingInlineEnd => ("scroll-padding-inline-end", inherited: false, shorthand: false, logical: true),
+    ScrollPaddingBlockStart => ("scroll-padding-block-start", inherited: false, shorthand: false, logical: true),
+    ScrollPaddingBlockEnd => ("scroll-padding-block-end", inherited: false, shorthand: false, logical: true),
+    ScrollPaddingTop => ("scroll-padding-top", inherited: false, shorthand: false, logical: false),
+    ScrollPaddingRight => ("scroll-padding-right", inherited: false, shorthand: false, logical: false),
+    ScrollPaddingBottom => ("scroll-padding-bottom", inherited: false, shorthand: false, logical: false),
+    ScrollPaddingLeft => ("scroll-padding-left", inherited: false, shorthand: false, logical: false),
+    ScrollbarWidth => ("scrollbar-width", inherited: false, shorthand: false, logical: false),
+    ScrollbarColor => ("scrollbar-color", inherited: true, shorthand: false, logical: false),
+    ScrollbarGutter => ("scrollbar-gutter", inherited: false, shorthand: false, logical: false),
+
+    // 列表、外观与分栏
+    ListStylePosition => ("list-style-position", inherited: true, shorthand: false, logical: false),
+    ListStyleType => ("list-style-type", inherited: true, shorthand: false, logical: false),
+    ListStyleImage => ("list-style-image", inherited: true, shorthand: false, logical: false),
+    Appearance => ("appearance", inherited: false, shorthand: false, logical: false),
+    Columns => ("columns", inherited: false, shorthand: true, logical: false),
+    ColumnCount => ("column-count", inherited: false, shorthand: false, logical: false),
+    ColumnWidth => ("column-width", inherited: false, shorthand: false, logical: false),
+    ColumnHeight => ("column-height", inherited: false, shorthand: false, logical: false),
+    ColumnWrap => ("column-wrap", inherited: false, shorthand: false, logical: false),
+    BreakBefore => ("break-before", inherited: false, shorthand: false, logical: false),
+    BreakInside => ("break-inside", inherited: false, shorthand: false, logical: false),
+    BreakAfter => ("break-after", inherited: false, shorthand: false, logical: false),
+
+    // Grid / Flex 容器与对齐
+    GridAutoColumns => ("grid-auto-columns", inherited: false, shorthand: false, logical: false),
+    GridAutoFlow => ("grid-auto-flow", inherited: false, shorthand: false, logical: false),
+    GridAutoRows => ("grid-auto-rows", inherited: false, shorthand: false, logical: false),
+    GridTemplateColumns => ("grid-template-columns", inherited: false, shorthand: false, logical: false),
+    GridTemplateRows => ("grid-template-rows", inherited: false, shorthand: false, logical: false),
+    FlexDirection => ("flex-direction", inherited: false, shorthand: false, logical: false),
+    FlexWrap => ("flex-wrap", inherited: false, shorthand: false, logical: false),
+    PlaceContent => ("place-content", inherited: false, shorthand: true, logical: false),
+    PlaceItems => ("place-items", inherited: false, shorthand: true, logical: false),
+    AlignContent => ("align-content", inherited: false, shorthand: false, logical: false),
+    AlignItems => ("align-items", inherited: false, shorthand: false, logical: false),
+    JustifyContent => ("justify-content", inherited: false, shorthand: false, logical: false),
+    JustifyItems => ("justify-items", inherited: false, shorthand: false, logical: false),
+    Gap => ("gap", inherited: false, shorthand: true, logical: false),
+    ColumnGap => ("column-gap", inherited: false, shorthand: false, logical: false),
+    RowGap => ("row-gap", inherited: false, shorthand: false, logical: false),
+    PlaceSelf => ("place-self", inherited: false, shorthand: true, logical: false),
+    AlignSelf => ("align-self", inherited: false, shorthand: false, logical: false),
+    JustifySelf => ("justify-self", inherited: false, shorthand: false, logical: false),
+
+    // 溢出与滚动行为
+    Overflow => ("overflow", inherited: false, shorthand: true, logical: false),
+    OverflowX => ("overflow-x", inherited: false, shorthand: false, logical: false),
+    OverflowY => ("overflow-y", inherited: false, shorthand: false, logical: false),
+    OverscrollBehavior => ("overscroll-behavior", inherited: false, shorthand: true, logical: false),
+    OverscrollBehaviorX => ("overscroll-behavior-x", inherited: false, shorthand: false, logical: false),
+    OverscrollBehaviorY => ("overscroll-behavior-y", inherited: false, shorthand: false, logical: false),
+    ScrollBehavior => ("scroll-behavior", inherited: false, shorthand: false, logical: false),
+
+    // 圆角与边框
+    BorderRadius => ("border-radius", inherited: false, shorthand: true, logical: false),
+    BorderStartStartRadius => ("border-start-start-radius", inherited: false, shorthand: false, logical: true),
+    BorderStartEndRadius => ("border-start-end-radius", inherited: false, shorthand: false, logical: true),
+    BorderEndEndRadius => ("border-end-end-radius", inherited: false, shorthand: false, logical: true),
+    BorderEndStartRadius => ("border-end-start-radius", inherited: false, shorthand: false, logical: true),
+    BorderTopLeftRadius => ("border-top-left-radius", inherited: false, shorthand: false, logical: false),
+    BorderTopRightRadius => ("border-top-right-radius", inherited: false, shorthand: false, logical: false),
+    BorderBottomRightRadius => ("border-bottom-right-radius", inherited: false, shorthand: false, logical: false),
+    BorderBottomLeftRadius => ("border-bottom-left-radius", inherited: false, shorthand: false, logical: false),
+    Border => ("border", inherited: false, shorthand: true, logical: false),
+    BorderTop => ("border-top", inherited: false, shorthand: true, logical: false),
+    BorderRight => ("border-right", inherited: false, shorthand: true, logical: false),
+    BorderBottom => ("border-bottom", inherited: false, shorthand: true, logical: false),
+    BorderLeft => ("border-left", inherited: false, shorthand: true, logical: false),
+    BorderWidth => ("border-width", inherited: false, shorthand: true, logical: false),
+    BorderInlineWidth => ("border-inline-width", inherited: false, shorthand: true, logical: true),
+    BorderBlockWidth => ("border-block-width", inherited: false, shorthand: true, logical: true),
+    BorderInlineStartWidth => ("border-inline-start-width", inherited: false, shorthand: false, logical: true),
+    BorderInlineEndWidth => ("border-inline-end-width", inherited: false, shorthand: false, logical: true),
+    BorderBlockStartWidth => ("border-block-start-width", inherited: false, shorthand: false, logical: true),
+    BorderBlockEndWidth => ("border-block-end-width", inherited: false, shorthand: false, logical: true),
+    BorderTopWidth => ("border-top-width", inherited: false, shorthand: false, logical: false),
+    BorderRightWidth => ("border-right-width", inherited: false, shorthand: false, logical: false),
+    BorderBottomWidth => ("border-bottom-width", inherited: false, shorthand: false, logical: false),
+    BorderLeftWidth => ("border-left-width", inherited: false, shorthand: false, logical: false),
+    BorderStyle => ("border-style", inherited: false, shorthand: true, logical: false),
+    BorderInlineStyle => ("border-inline-style", inherited: false, shorthand: true, logical: true),
+    BorderBlockStyle => ("border-block-style", inherited: false, shorthand: true, logical: true),
+    BorderInlineStartStyle => ("border-inline-start-style", inherited: false, shorthand: false, logical: true),
+    BorderInlineEndStyle => ("border-inline-end-style", inherited: false, shorthand: false, logical: true),
+    BorderBlockStartStyle => ("border-block-start-style", inherited: false, shorthand: false, logical: true),
+    BorderBlockEndStyle => ("border-block-end-style", inherited: false, shorthand: false, logical: true),
+    BorderTopStyle => ("border-top-style", inherited: false, shorthand: false, logical: false),
+    BorderRightStyle => ("border-right-style", inherited: false, shorthand: false, logical: false),
+    BorderBottomStyle => ("border-bottom-style", inherited: false, shorthand: false, logical: false),
+    BorderLeftStyle => ("border-left-style", inherited: false, shorthand: false, logical: false),
+    BorderColor => ("border-color", inherited: false, shorthand: true, logical: false),
+    BorderInlineColor => ("border-inline-color", inherited: false, shorthand: true, logical: true),
+    BorderBlockColor => ("border-block-color", inherited: false, shorthand: true, logical: true),
+    BorderInlineStartColor => ("border-inline-start-color", inherited: false, shorthand: false, logical: true),
+    BorderInlineEndColor => ("border-inline-end-color", inherited: false, shorthand: false, logical: true),
+    BorderBlockStartColor => ("border-block-start-color", inherited: false, shorthand: false, logical: true),
+    BorderBlockEndColor => ("border-block-end-color", inherited: false, shorthand: false, logical: true),
+    BorderTopColor => ("border-top-color", inherited: false, shorthand: false, logical: false),
+    BorderRightColor => ("border-right-color", inherited: false, shorthand: false, logical: false),
+    BorderBottomColor => ("border-bottom-color", inherited: false, shorthand: false, logical: false),
+    BorderLeftColor => ("border-left-color", inherited: false, shorthand: false, logical: false),
+
+    // 背景与遮罩
+    Background => ("background", inherited: false, shorthand: true, logical: false),
+    BackgroundColor => ("background-color", inherited: false, shorthand: false, logical: false),
+    BackgroundImage => ("background-image", inherited: false, shorthand: false, logical: false),
+    BoxDecorationBreak => ("box-decoration-break", inherited: false, shorthand: false, logical: false),
+    BackgroundSize => ("background-size", inherited: false, shorthand: false, logical: false),
+    BackgroundAttachment => ("background-attachment", inherited: false, shorthand: false, logical: false),
+    BackgroundClip => ("background-clip", inherited: false, shorthand: false, logical: false),
+    BackgroundPosition => ("background-position", inherited: false, shorthand: true, logical: false),
+    BackgroundPositionX => ("background-position-x", inherited: false, shorthand: false, logical: false),
+    BackgroundPositionY => ("background-position-y", inherited: false, shorthand: false, logical: false),
+    BackgroundRepeat => ("background-repeat", inherited: false, shorthand: false, logical: false),
+    BackgroundOrigin => ("background-origin", inherited: false, shorthand: false, logical: false),
+    MaskImage => ("mask-image", inherited: false, shorthand: false, logical: false),
+    MaskComposite => ("mask-composite", inherited: false, shorthand: false, logical: false),
+    MaskMode => ("mask-mode", inherited: false, shorthand: false, logical: false),
+    MaskType => ("mask-type", inherited: false, shorthand: false, logical: false),
+    MaskSize => ("mask-size", inherited: false, shorthand: false, logical: false),
+    MaskClip => ("mask-clip", inherited: false, shorthand: false, logical: false),
+    MaskPosition => ("mask-position", inherited: false, shorthand: false, logical: false),
+    MaskRepeat => ("mask-repeat", inherited: false, shorthand: false, logical: false),
+    MaskOrigin => ("mask-origin", inherited: false, shorthand: false, logical: false),
+    ClipPath => ("clip-path", inherited: false, shorthand: false, logical: false),
+
+    // 图形与替换元素
+    Fill => ("fill", inherited: true, shorthand: false, logical: false),
+    Stroke => ("stroke", inherited: true, shorthand: false, logical: false),
+    StrokeWidth => ("stroke-width", inherited: true, shorthand: false, logical: false),
+    ObjectFit => ("object-fit", inherited: false, shorthand: false, logical: false),
+    ObjectPosition => ("object-position", inherited: false, shorthand: false, logical: false),
+
+    // Padding
+    Padding => ("padding", inherited: false, shorthand: true, logical: false),
+    PaddingInline => ("padding-inline", inherited: false, shorthand: true, logical: true),
+    PaddingBlock => ("padding-block", inherited: false, shorthand: true, logical: true),
+    PaddingInlineStart => ("padding-inline-start", inherited: false, shorthand: false, logical: true),
+    PaddingInlineEnd => ("padding-inline-end", inherited: false, shorthand: false, logical: true),
+    PaddingBlockStart => ("padding-block-start", inherited: false, shorthand: false, logical: true),
+    PaddingBlockEnd => ("padding-block-end", inherited: false, shorthand: false, logical: true),
+    PaddingTop => ("padding-top", inherited: false, shorthand: false, logical: false),
+    PaddingRight => ("padding-right", inherited: false, shorthand: false, logical: false),
+    PaddingBottom => ("padding-bottom", inherited: false, shorthand: false, logical: false),
+    PaddingLeft => ("padding-left", inherited: false, shorthand: false, logical: false),
+
+    // 排版与文字
+    TextAlign => ("text-align", inherited: true, shorthand: false, logical: false),
+    TextIndent => ("text-indent", inherited: true, shorthand: false, logical: false),
+    VerticalAlign => ("vertical-align", inherited: false, shorthand: false, logical: false),
+    FontFamily => ("font-family", inherited: true, shorthand: false, logical: false),
+    FontFeatureSettings => ("font-feature-settings", inherited: true, shorthand: false, logical: false),
+    FontSize => ("font-size", inherited: true, shorthand: false, logical: false),
+    LineHeight => ("line-height", inherited: true, shorthand: false, logical: false),
+    FontWeight => ("font-weight", inherited: true, shorthand: false, logical: false),
+    LetterSpacing => ("letter-spacing", inherited: true, shorthand: false, logical: false),
+    TextWrap => ("text-wrap", inherited: true, shorthand: true, logical: false),
+    TextWrapMode => ("text-wrap-mode", inherited: true, shorthand: false, logical: false),
+    TextWrapStyle => ("text-wrap-style", inherited: true, shorthand: false, logical: false),
+    OverflowWrap => ("overflow-wrap", inherited: true, shorthand: false, logical: false),
+    WordBreak => ("word-break", inherited: true, shorthand: false, logical: false),
+    TextOverflow => ("text-overflow", inherited: false, shorthand: false, logical: false),
+    Hyphens => ("hyphens", inherited: true, shorthand: false, logical: false),
+    WebkitHyphens => ("-webkit-hyphens", inherited: true, shorthand: false, logical: false),
+    WhiteSpace => ("white-space", inherited: true, shorthand: true, logical: false),
+    WhiteSpaceCollapse => ("white-space-collapse", inherited: true, shorthand: false, logical: false),
+    TabSize => ("tab-size", inherited: true, shorthand: false, logical: false),
+    Color => ("color", inherited: true, shorthand: false, logical: false),
+    TextTransform => ("text-transform", inherited: true, shorthand: false, logical: false),
+    TextShadow => ("text-shadow", inherited: true, shorthand: false, logical: false),
+    FontStyle => ("font-style", inherited: true, shorthand: false, logical: false),
+    FontStretch => ("font-stretch", inherited: true, shorthand: false, logical: false),
+    FontVariantNumeric => ("font-variant-numeric", inherited: true, shorthand: false, logical: false),
+    TextDecoration => ("text-decoration", inherited: false, shorthand: true, logical: false),
+    TextDecorationLine => ("text-decoration-line", inherited: false, shorthand: false, logical: false),
+    TextDecorationColor => ("text-decoration-color", inherited: false, shorthand: false, logical: false),
+    TextDecorationStyle => ("text-decoration-style", inherited: false, shorthand: false, logical: false),
+    TextDecorationThickness => ("text-decoration-thickness", inherited: false, shorthand: false, logical: false),
+    TextUnderlineOffset => ("text-underline-offset", inherited: true, shorthand: false, logical: false),
+    WebkitFontSmoothing => ("-webkit-font-smoothing", inherited: true, shorthand: false, logical: false),
+    MozOsxFontSmoothing => ("-moz-osx-font-smoothing", inherited: true, shorthand: false, logical: false),
+    WebkitLineClamp => ("-webkit-line-clamp", inherited: false, shorthand: false, logical: false),
+    WebkitBoxOrient => ("-webkit-box-orient", inherited: false, shorthand: false, logical: false),
+    UserSelect => ("user-select", inherited: false, shorthand: false, logical: false),
+    WebkitUserSelect => ("-webkit-user-select", inherited: false, shorthand: false, logical: false),
+    CaretColor => ("caret-color", inherited: true, shorthand: false, logical: false),
+    AccentColor => ("accent-color", inherited: true, shorthand: false, logical: false),
+    ColorScheme => ("color-scheme", inherited: true, shorthand: false, logical: false),
+
+    // 不透明度、混合、阴影、轮廓与滤镜
+    Opacity => ("opacity", inherited: false, shorthand: false, logical: false),
+    BackgroundBlendMode => ("background-blend-mode", inherited: false, shorthand: false, logical: false),
+    MixBlendMode => ("mix-blend-mode", inherited: false, shorthand: false, logical: false),
+    BoxShadow => ("box-shadow", inherited: false, shorthand: false, logical: false),
+    Outline => ("outline", inherited: false, shorthand: true, logical: false),
+    OutlineWidth => ("outline-width", inherited: false, shorthand: false, logical: false),
+    OutlineStyle => ("outline-style", inherited: false, shorthand: false, logical: false),
+    OutlineOffset => ("outline-offset", inherited: false, shorthand: false, logical: false),
+    OutlineColor => ("outline-color", inherited: false, shorthand: false, logical: false),
+    Filter => ("filter", inherited: false, shorthand: false, logical: false),
+    BackdropFilter => ("backdrop-filter", inherited: false, shorthand: false, logical: false),
+
+    // 过渡、合成提示、内容与高对比度
+    Transition => ("transition", inherited: false, shorthand: true, logical: false),
+    TransitionProperty => ("transition-property", inherited: false, shorthand: false, logical: false),
+    TransitionBehavior => ("transition-behavior", inherited: false, shorthand: false, logical: false),
+    TransitionDelay => ("transition-delay", inherited: false, shorthand: false, logical: false),
+    TransitionDuration => ("transition-duration", inherited: false, shorthand: false, logical: false),
+    TransitionTimingFunction => ("transition-timing-function", inherited: false, shorthand: false, logical: false),
+    WillChange => ("will-change", inherited: false, shorthand: false, logical: false),
+    Contain => ("contain", inherited: false, shorthand: false, logical: false),
+    Content => ("content", inherited: false, shorthand: false, logical: false),
+    ForcedColorAdjust => ("forced-color-adjust", inherited: true, shorthand: false, logical: false),
+}
+
+/// 统一属性标识：标准属性固定枚举 + 自定义属性驻留句柄 + 未收录属性句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PropertyId {
+    /// 已知标准 CSS 属性。
+    Standard(StandardProperty),
+    /// 自定义属性（`--*`，保留原始大小写）。
+    Custom(CustomPropId),
+    /// 未知/未收录的标准属性名（供全量语料解析与能力矩阵统一诊断）。
+    Unknown(CustomPropId),
+}
+
+impl PropertyId {
+    /// 把 CSS 属性名转换为 [`PropertyId`]。
+    ///
+    /// 自定义属性（`--*`）保留原大小写；标准属性按 ASCII 小写匹配。
+    ///
+    /// # Errors
+    ///
+    /// 当需要驻留新名称且驻留表达到上限时返回 [`InternCapacityError`]。
+    pub fn try_from_css_name(name: &str) -> Result<Self, InternCapacityError> {
+        if name.starts_with("--") {
+            return Ok(Self::Custom(CustomPropId::try_intern(name)?));
+        }
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        if let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) {
+            Ok(Self::Standard(std_prop))
+        } else {
+            Ok(Self::Unknown(CustomPropId::try_intern(lower.as_ref())?))
+        }
+    }
+
+    /// 对应的 CSS 属性名。
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Standard(p) => p.css_name(),
+            Self::Custom(id) | Self::Unknown(id) => id.as_str(),
+        }
+    }
+
+    /// 是否是自定义属性（`--*`）。
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    /// 是否默认遵循 CSS 继承（自定义属性默认继承，除非被 `@property` 覆盖）。
+    pub const fn is_inherited(self) -> bool {
+        match self {
+            Self::Standard(p) => p.is_inherited(),
+            Self::Custom(_) => true,
+            Self::Unknown(_) => false,
+        }
+    }
+
+    /// 是否是简写属性。
+    pub const fn is_shorthand(self) -> bool {
+        match self {
+            Self::Standard(p) => p.is_shorthand(),
+            Self::Custom(_) | Self::Unknown(_) => false,
+        }
+    }
+
+    /// 是否是方向相关的逻辑属性。
+    pub const fn is_logical(self) -> bool {
+        match self {
+            Self::Standard(p) => p.is_logical(),
+            Self::Custom(_) | Self::Unknown(_) => false,
+        }
+    }
+}
+
+impl From<StandardProperty> for PropertyId {
+    fn from(prop: StandardProperty) -> Self {
+        Self::Standard(prop)
+    }
+}
