@@ -4,9 +4,10 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability_calc::{CalcExpected, check_calc_type};
 use super::capability_paint::{
     check_s01_animation, check_s01_background, check_s01_border_color, check_s01_border_radius,
     check_s01_border_width_list, check_s01_box_shadow, check_s01_grid_placement,
@@ -112,27 +113,11 @@ pub(super) fn is_time_unit(unit: &Unit) -> bool {
     matches!(unit, Unit::S | Unit::Ms)
 }
 
-pub(super) fn calc_has_angle_or_var(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Dimension { unit, .. } => is_angle_unit(unit),
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Number(_) | CalcExpr::Percentage(_) => false,
-        CalcExpr::Neg(inner) => calc_has_angle_or_var(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_has_angle_or_var(a) || calc_has_angle_or_var(b)
-        }
-        CalcExpr::Min(items) | CalcExpr::Max(items) => items.iter().any(calc_has_angle_or_var),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_has_angle_or_var(a) || calc_has_angle_or_var(b) || calc_has_angle_or_var(c)
-        }
-    }
-}
-
 pub(super) fn is_angle_value(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(expr) => calc_has_angle_or_var(expr),
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Angle, true),
         CssValue::Var { .. } => true,
         _ => false,
     }
@@ -142,7 +127,8 @@ pub(super) fn is_length_value(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
+        CssValue::Var { .. } => true,
         _ => false,
     }
 }
@@ -153,7 +139,8 @@ pub(super) fn is_non_negative_length_value(v: &CssValue) -> bool {
             value.is_finite() && *value >= 0.0 && is_length_unit(unit)
         }
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
+        CssValue::Var { .. } => true,
         _ => false,
     }
 }
@@ -161,6 +148,7 @@ pub(super) fn is_non_negative_length_value(v: &CssValue) -> bool {
 pub(super) fn is_length_percentage(v: &CssValue) -> bool {
     match v {
         CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
         other => is_length_value(other),
     }
 }
@@ -168,6 +156,7 @@ pub(super) fn is_length_percentage(v: &CssValue) -> bool {
 pub(super) fn is_non_negative_length_percentage(v: &CssValue) -> bool {
     match v {
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
         other => is_non_negative_length_value(other),
     }
 }
@@ -175,14 +164,16 @@ pub(super) fn is_non_negative_length_percentage(v: &CssValue) -> bool {
 fn is_color_num_pct_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(v, CssValue::Var { .. })
         || as_ident_lower(v).as_deref() == Some("none")
 }
 
 fn is_color_angle_num_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
         || matches!(v, CssValue::Dimension { value, unit } if value.is_finite() && is_angle_unit(unit))
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Angle, true) || check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
         || as_ident_lower(v).as_deref() == Some("none")
 }
 
@@ -208,9 +199,38 @@ fn check_three_channel_fn(
 }
 
 pub(super) fn is_color_value(v: &CssValue) -> bool {
+    let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
+    let check_opt_mix_pct = |p: Option<&CssValue>| {
+        p.is_none_or(|v| {
+            matches!(v, CssValue::Percentage(pct) if pct.is_finite())
+                || matches!(v, CssValue::Var { .. })
+                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Percentage, true))
+        })
+    };
     match v {
         CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            is_color_value(&left.color) && is_color_value(&right.color)
+            is_color_value(&left.color)
+                && is_color_value(&right.color)
+                && check_opt_mix_pct(left.percentage.as_ref())
+                && check_opt_mix_pct(right.percentage.as_ref())
+        }
+        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+            is_color_num_pct_channel(r)
+                && is_color_num_pct_channel(g)
+                && is_color_num_pct_channel(b)
+                && check_opt_alpha(alpha.as_deref())
+        }
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+            is_color_angle_num_channel(h)
+                && is_color_num_pct_channel(s)
+                && is_color_num_pct_channel(l)
+                && check_opt_alpha(alpha.as_deref())
+        }
+        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+            is_color_num_pct_channel(l)
+                && is_color_num_pct_channel(c)
+                && is_color_angle_num_channel(h)
+                && check_opt_alpha(alpha.as_deref())
         }
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
@@ -289,25 +309,91 @@ pub(super) fn is_border_width_token(v: &CssValue) -> bool {
 
 pub(super) fn is_finite_number(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
+}
+
+pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite())
+        || matches!(v, CssValue::Percentage(p) if p.is_finite())
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(v, CssValue::Var { .. })
 }
 
 pub(super) fn is_integer_value(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0)
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
 }
 
-pub(super) fn is_timing_function(v: &CssValue) -> bool {
+/// 缓动函数在 S01 能力矩阵中的分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimingStatus {
+    /// S01 支持的连续缓动曲线（关键字、`cubic-bezier(...)` 或 `var(...)`）。
+    Supported,
+    /// 语法合法的阶跃缓动（`step-start`、`step-end`、`steps(...)`），延后至 S06。
+    DeferredSteps,
+    /// 非法缓动语法或越界参数。
+    Unsupported,
+}
+
+pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
     match v {
-        CssValue::Var { .. } => true,
-        CssValue::Ident(kw) => matches!(
-            kw.to_ascii_lowercase().as_str(),
-            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
-        ),
-        CssValue::Function { name, .. } => {
-            matches!(name.to_ascii_lowercase().as_str(), "cubic-bezier" | "steps")
-        }
-        _ => false,
+        CssValue::Var { .. } => TimingStatus::Supported,
+        CssValue::Ident(kw) => match kw.to_ascii_lowercase().as_str() {
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" => TimingStatus::Supported,
+            "step-start" | "step-end" => TimingStatus::DeferredSteps,
+            _ => TimingStatus::Unsupported,
+        },
+        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
+            "cubic-bezier" => {
+                if args.len() != 4 || !args.iter().all(is_finite_number) {
+                    return TimingStatus::Unsupported;
+                }
+                for x in [&args[0], &args[2]] {
+                    if let CssValue::Number(n) = x
+                        && !(0.0..=1.0).contains(n)
+                    {
+                        return TimingStatus::Unsupported;
+                    }
+                }
+                TimingStatus::Supported
+            }
+            "steps" => {
+                if !(1..=2).contains(&args.len()) {
+                    return TimingStatus::Unsupported;
+                }
+                let count_ok = match &args[0] {
+                    CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 1.0,
+                    CssValue::Calc(e) => check_calc_type(e, CalcExpected::Number, true),
+                    CssValue::Var { .. } => true,
+                    _ => false,
+                };
+                if !count_ok {
+                    return TimingStatus::Unsupported;
+                }
+                if let Some(pos) = args.get(1) {
+                    let Some(kw) = as_ident_lower(pos) else {
+                        return TimingStatus::Unsupported;
+                    };
+                    if !matches!(
+                        kw.as_str(),
+                        "jump-start" | "jump-end" | "jump-none" | "jump-both" | "start" | "end"
+                    ) {
+                        return TimingStatus::Unsupported;
+                    }
+                    if kw == "jump-none"
+                        && let CssValue::Number(n) = &args[0]
+                        && *n < 2.0
+                    {
+                        return TimingStatus::Unsupported;
+                    }
+                }
+                TimingStatus::DeferredSteps
+            }
+            _ => TimingStatus::Unsupported,
+        },
+        _ => TimingStatus::Unsupported,
     }
 }
 
@@ -450,6 +536,7 @@ pub(super) fn check_property_value(
             "`text-overflow` only accepts `clip` or `ellipsis`",
             "use `clip` or `ellipsis`",
         ),
+        P::WhiteSpace => check_s01_white_space(value, raw_value),
         P::WordBreak => check_keyword_allowlist(
             prop_name,
             value,
@@ -558,7 +645,7 @@ pub(super) fn check_property_value(
         P::Flex => check_s01_flex(value, raw_value),
         P::FlexGrow | P::FlexShrink => {
             if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(value, CssValue::Calc(_))
+                || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
             {
                 Ok(())
             } else {
@@ -624,23 +711,8 @@ pub(super) fn check_property_value(
                 ))
             }
         }
-        P::WebkitLineClamp => {
-            if as_ident_lower(value).as_deref() == Some("none")
-                || matches!(value, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
-            {
-                Ok(())
-            } else {
-                Err(unsupported(
-                    prop_name,
-                    raw_value,
-                    "`-webkit-line-clamp` expects a positive integer or `none`",
-                    "use a positive integer such as `2` or `none`",
-                ))
-            }
-        }
         P::Opacity => {
-            if is_finite_number(value) || matches!(value, CssValue::Percentage(p) if p.is_finite())
-            {
+            if is_number_or_percentage(value) {
                 Ok(())
             } else {
                 Err(unsupported(
@@ -686,6 +758,7 @@ pub(super) fn check_property_value(
         P::StrokeWidth => {
             if is_non_negative_length_percentage(value)
                 || matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
+                || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
             {
                 Ok(())
             } else {
@@ -741,7 +814,7 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
         "display",
         raw_value,
         "ZenUI S01 only supports `display: flex`, `grid`, or `none` (inline/table/multi-keyword display modes are unsupported)",
-        "use `display: flex`, `display: grid`, or `display: none`",
+        "use `display: flex` (with `w-fit` for shrink-to-content inline-flex replacements), `display: grid`, or `display: none`",
     ))
 }
 
@@ -841,12 +914,12 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
                 "use `none` alone or specify custom container identifiers",
             ));
         }
-        if matches!(ident.as_str(), "and" | "or" | "not") {
+        if matches!(ident.as_str(), "and" | "or" | "not" | "default") {
             return Err(unsupported(
                 "container-name",
                 raw_value,
                 "reserved query keyword cannot be used as a `container-name`",
-                "choose a container name other than `and`, `or`, or `not`",
+                "choose a container name other than `and`, `or`, `not`, or `default`",
             ));
         }
     }
@@ -1083,13 +1156,39 @@ fn check_s01_grid_auto_flow(value: &CssValue, raw_value: &str) -> Result<(), Cap
     }
 }
 
+fn check_s01_white_space(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+    if let Some(kw) = as_ident_lower(value) {
+        if matches!(kw.as_str(), "normal" | "nowrap") {
+            return Ok(());
+        }
+        if matches!(
+            kw.as_str(),
+            "pre" | "pre-line" | "pre-wrap" | "break-spaces"
+        ) {
+            return Err(deferred(
+                "white-space",
+                raw_value,
+                "S03",
+                "whitespace-preserving modes (`pre`, `pre-line`, `pre-wrap`, `break-spaces`) land in step S03 (S01 supports `normal` and `nowrap`)",
+                Some("use `white-space: normal` or `white-space: nowrap` in S01"),
+            ));
+        }
+    }
+    Err(unsupported(
+        "white-space",
+        raw_value,
+        "unsupported `white-space` value in S01",
+        "use `normal` or `nowrap`",
+    ))
+}
+
 fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
         return Err(unsupported(
             "object-position",
             raw_value,
             "invalid `object-position` value",
-            "use 1 or 2 alignment keywords (`left`, `right`, `top`, `bottom`, `center`, `start`, `end`)",
+            "use 1 or 2 alignment keywords (`left`, `right`, `top`, `bottom`, `center`)",
         ));
     };
     if items.is_empty() || items.len() > 2 {
@@ -1097,26 +1196,53 @@ fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), Ca
             "object-position",
             raw_value,
             "`object-position` supports 1 or 2 alignment keywords in S01",
-            "use `center`, `top`, `bottom`, `left`, `right`, or a two-keyword pair",
+            "use `center`, `top`, `bottom`, `left`, `right`, or a valid horizontal+vertical pair",
         ));
     }
-    for item in items {
-        if matches!(item, CssValue::Var { .. }) {
-            continue;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Axis {
+        Horiz,
+        Vert,
+        Center,
+        Dynamic,
+    }
+    let classify = |v: &CssValue| -> Option<Axis> {
+        if matches!(v, CssValue::Var { .. }) {
+            return Some(Axis::Dynamic);
         }
-        if !matches!(
-            as_ident_lower(item).as_deref(),
-            Some("left" | "right" | "top" | "bottom" | "center" | "start" | "end")
-        ) {
-            return Err(unsupported(
+        match as_ident_lower(v).as_deref() {
+            Some("left" | "right") => Some(Axis::Horiz),
+            Some("top" | "bottom") => Some(Axis::Vert),
+            Some("center") => Some(Axis::Center),
+            _ => None,
+        }
+    };
+    match items {
+        [a] if classify(a).is_some() => Ok(()),
+        [a, b] => match (classify(a), classify(b)) {
+            (Some(Axis::Horiz), Some(Axis::Horiz)) | (Some(Axis::Vert), Some(Axis::Vert)) => {
+                Err(unsupported(
+                    "object-position",
+                    raw_value,
+                    "`object-position` cannot pair two keywords on the same axis",
+                    "pair one horizontal keyword (`left`/`right`) with one vertical keyword (`top`/`bottom`) or `center`",
+                ))
+            }
+            (Some(_), Some(_)) => Ok(()),
+            _ => Err(unsupported(
                 "object-position",
                 raw_value,
                 "unsupported `object-position` component in S01",
-                "use `left`, `right`, `top`, `bottom`, `center`, `start`, or `end`",
-            ));
-        }
+                "use `left`, `right`, `top`, `bottom`, or `center`",
+            )),
+        },
+        _ => Err(unsupported(
+            "object-position",
+            raw_value,
+            "unsupported `object-position` component in S01",
+            "use `left`, `right`, `top`, `bottom`, or `center`",
+        )),
     }
-    Ok(())
 }
 
 fn check_s01_size(
@@ -1188,7 +1314,8 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
         }
         let is_non_neg_num = |v: &CssValue| {
             matches!(v, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+                || matches!(v, CssValue::Var { .. })
         };
         let is_basis = |v: &CssValue| {
             is_non_negative_length_percentage(v)
@@ -1239,7 +1366,7 @@ fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), Capab
                 denominator
             } if numerator.is_finite() && denominator.is_finite() && *numerator > 0.0 && *denominator > 0.0
         )
-        || matches!(value, CssValue::Calc(_))
+        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
     {
         return Ok(());
     }
@@ -1293,6 +1420,7 @@ fn check_s01_line_height(value: &CssValue, raw_value: &str) -> Result<(), Capabi
     if as_ident_lower(value).as_deref() == Some("normal")
         || is_non_negative_length_percentage(value)
         || matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
+        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
     {
         return Ok(());
     }
@@ -1309,7 +1437,7 @@ fn check_s01_font_weight(value: &CssValue, raw_value: &str) -> Result<(), Capabi
         as_ident_lower(value).as_deref(),
         Some("normal" | "bold" | "bolder" | "lighter")
     ) || matches!(value, CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n))
-        || matches!(value, CssValue::Calc(_))
+        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
     {
         return Ok(());
     }

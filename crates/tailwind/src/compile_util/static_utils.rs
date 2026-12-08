@@ -533,11 +533,30 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("--tw-sepia", "sepia(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
+        "outline-solid" => vec![
+            AstNode::decl("--tw-outline-style", "solid"),
+            AstNode::decl("outline-style", "solid"),
+        ],
+        "outline-dashed" => vec![
+            AstNode::decl("--tw-outline-style", "dashed"),
+            AstNode::decl("outline-style", "dashed"),
+        ],
+        "outline-dotted" => vec![
+            AstNode::decl("--tw-outline-style", "dotted"),
+            AstNode::decl("outline-style", "dotted"),
+        ],
+        "outline-double" => vec![
+            AstNode::decl("--tw-outline-style", "double"),
+            AstNode::decl("outline-style", "double"),
+        ],
         "transform-gpu" => d(
             "transform",
             "translateZ(0) var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,)",
         ),
         "transform-none" => d("transform", "none"),
+        "translate-none" => d("translate", "none"),
+        "scale-none" => d("scale", "none"),
+        "rotate-none" => d("rotate", "none"),
         "origin-center" => d("transform-origin", "center"),
         "origin-top" => d("transform-origin", "top"),
         "origin-top-left" => d("transform-origin", "0 0"),

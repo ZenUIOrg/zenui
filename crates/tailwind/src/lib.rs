@@ -19,6 +19,7 @@ pub mod order;
 pub mod properties;
 pub mod tables;
 pub mod utility;
+mod utility_capability;
 
 #[cfg(test)]
 pub(crate) mod digest;

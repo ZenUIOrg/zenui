@@ -85,7 +85,9 @@ fn is_shadow_length_or_keyword(token: &str) -> bool {
 }
 
 fn is_shadow_var(token: &str) -> bool {
-    token.len() >= 4 && token[..4].eq_ignore_ascii_case("var(")
+    token
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("var("))
 }
 
 pub(super) fn looks_like_shadow(v: &str) -> bool {
@@ -533,6 +535,21 @@ pub(super) fn compile_effects_and_misc(
             resolve_spacing_arg(theme, arg, negative, false)?
         };
         return Some(vec![
+            AstNode::decl("--tw-translate-y", val),
+            AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
+        ]);
+    }
+    if let Some(arg) = full.strip_prefix("translate-") {
+        let val = if arg == "full" {
+            negate_css("100%", negative)
+        } else if let Some(pct) = fraction_to_percent(arg, negative) {
+            pct
+        } else {
+            resolve_spacing_arg(theme, arg, negative, false)?
+        };
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-translate-x", val.clone()),
             AstNode::decl("--tw-translate-y", val),
             AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
         ]);

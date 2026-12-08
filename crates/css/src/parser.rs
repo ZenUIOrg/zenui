@@ -61,10 +61,20 @@ pub enum ParsedRule {
         /// 若规则位于 `@layer <name> { … }` 中（仅 `FullCascade`），记录层名。
         layer: Option<String>,
     },
-    /// `@keyframes` 关键帧定义。
-    Keyframes(KeyframesRule),
-    /// `@property` 自定义属性登记。
-    Property(PropertyRule),
+    /// `@keyframes` 关键帧定义（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
+    Keyframes {
+        /// 关键帧规则体。
+        rule: KeyframesRule,
+        /// 包围本定义的条件链（由外到内）。
+        conditions: Vec<RuleCondition>,
+    },
+    /// `@property` 自定义属性登记（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
+    Property {
+        /// 自定义属性规则体。
+        rule: PropertyRule,
+        /// 包围本登记的条件链（由外到内）。
+        conditions: Vec<RuleCondition>,
+    },
 }
 
 /// 解析完成的一张样式表。
@@ -262,7 +272,10 @@ fn parse_rule_list(
                         }
                     };
                     let kf = parse_keyframes_block(src, kf_name, block, at_offset)?;
-                    sheet.rules.push(ParsedRule::Keyframes(kf));
+                    sheet.rules.push(ParsedRule::Keyframes {
+                        rule: kf,
+                        conditions: conditions.to_vec(),
+                    });
                 }
                 "property" => {
                     let Some(block) = block else {
@@ -286,7 +299,10 @@ fn parse_rule_list(
                         }
                     };
                     let rule = parse_property_block(src, prop_name, block, at_offset)?;
-                    sheet.rules.push(ParsedRule::Property(rule));
+                    sheet.rules.push(ParsedRule::Property {
+                        rule,
+                        conditions: conditions.to_vec(),
+                    });
                 }
                 "layer" if profile == SelectorProfile::FullCascade => {
                     let names = parse_layer_names(prelude_tokens);
@@ -415,7 +431,7 @@ fn parse_style_block_with_nesting(
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
-            let (_pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
+            let (pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
             let Some(at_block) = at_block else {
                 return Err(ParseError::new(
                     format!("unsupported nested at-rule `@{lower}` without a block"),
@@ -439,7 +455,7 @@ fn parse_style_block_with_nesting(
                     SelectorProfile::FullCascade,
                 )?),
                 "starting-style" => {
-                    if !prelude.trim().is_empty() {
+                    if !trim_ws(pt).is_empty() {
                         return Err(ParseError::new(
                             "`@starting-style` does not take a prelude",
                             at_offset,
@@ -596,6 +612,28 @@ fn parse_property_block(
             "`@property` requires both `syntax` and `inherits` descriptors",
             offset,
         ));
+    }
+    // CSS Properties & Values Level 1：非通用语法（`syntax != "*"`）必须提供非空 `initial-value`。
+    if let Some(ref syntax) = rule.syntax {
+        let trimmed_syntax = syntax.trim();
+        if trimmed_syntax.is_empty() {
+            return Err(ParseError::new(
+                "`@property` `syntax` descriptor cannot be empty",
+                offset,
+            ));
+        }
+        if trimmed_syntax != "*" {
+            let missing_or_empty = rule
+                .initial_value
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty());
+            if missing_or_empty {
+                return Err(ParseError::new(
+                    "`@property` with non-universal `syntax` requires a non-empty `initial-value`",
+                    offset,
+                ));
+            }
+        }
     }
     Ok(rule)
 }

@@ -485,6 +485,10 @@ pub enum CssValue {
     Delim(char),
     /// 非十六进制颜色的 `#name` 哈希记号（如 `url(#icon)` 或自定义属性中的符号引用）。
     Hash(String),
+    /// 保留括号边界的 `(...)` 分组块（避免裸分组在标准属性校验中被静默剥离）。
+    ParenBlock(Box<CssValue>),
+    /// 保留方括号边界的 `[...]` 分组块（如自定义属性或未来网格线名，避免在标准属性中被剥离）。
+    BracketBlock(Box<CssValue>),
 }
 
 /// CSS 值表达式允许的最大嵌套深度（括号/函数/`calc()`），防止病态输入引发栈溢出。
@@ -728,13 +732,19 @@ pub(crate) fn parse_component_depth(
             let offset = tok.span.offset;
             *pos += 1;
             let inner = take_paren_slice(tokens, pos, offset)?;
-            parse_value_tokens_depth(inner, depth + 1)
+            Ok(CssValue::ParenBlock(Box::new(parse_value_tokens_depth(
+                inner,
+                depth + 1,
+            )?)))
         }
         CssToken::LeftBracket => {
             let offset = tok.span.offset;
             *pos += 1;
             let inner = take_bracket_slice(tokens, pos, offset)?;
-            parse_value_tokens_depth(inner, depth + 1)
+            Ok(CssValue::BracketBlock(Box::new(parse_value_tokens_depth(
+                inner,
+                depth + 1,
+            )?)))
         }
         other => Err(ParseError::new(
             format!("unexpected token `{other:?}` in CSS value"),
@@ -874,11 +884,21 @@ fn parse_function_depth(
         "color-mix" => crate::value_color::parse_color_mix(inner, offset, depth),
         _ => {
             let parts = split_top_level_commas(inner)?;
-            let mut args = Vec::new();
+            if parts.len() == 1 && trim_ws(parts[0]).is_empty() {
+                return Ok(CssValue::Function {
+                    name: name.to_owned(),
+                    args: Vec::new(),
+                });
+            }
+            let mut args = Vec::with_capacity(parts.len());
             for part in parts {
-                if !trim_ws(part).is_empty() {
-                    args.push(parse_space_list_depth(part, depth)?);
+                if trim_ws(part).is_empty() {
+                    return Err(ParseError::new(
+                        format!("empty comma-separated argument in `{name}()`"),
+                        offset,
+                    ));
                 }
+                args.push(parse_space_list_depth(part, depth)?);
             }
             Ok(CssValue::Function {
                 name: name.to_owned(),

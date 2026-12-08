@@ -172,19 +172,26 @@ pub(super) fn resolve_opacity_modifier(
         return OpacityModifier::Invalid;
     }
     if let Some(pct_str) = trimmed.strip_suffix('%') {
-        if let Ok(num) = pct_str.trim().parse::<f64>() {
-            if !num.is_finite() || num < 0.0 {
-                return OpacityModifier::Invalid;
-            }
-            if num == 100.0 {
-                return OpacityModifier::Opaque;
-            }
+        let Ok(num) = pct_str.trim().parse::<f64>() else {
+            return OpacityModifier::Invalid;
+        };
+        if !num.is_finite() || num < 0.0 {
+            return OpacityModifier::Invalid;
+        }
+        if num == 0.0 {
+            return OpacityModifier::Percent("0%".to_owned());
+        }
+        if num == 100.0 {
+            return OpacityModifier::Opaque;
         }
         return OpacityModifier::Percent(trimmed.to_owned());
     }
     if let Ok(num) = trimmed.parse::<f64>() {
         if !num.is_finite() || num < 0.0 {
             return OpacityModifier::Invalid;
+        }
+        if num == 0.0 {
+            return OpacityModifier::Percent("0%".to_owned());
         }
         if num == 1.0 {
             return OpacityModifier::Opaque;
@@ -194,12 +201,20 @@ pub(super) fn resolve_opacity_modifier(
             None => OpacityModifier::Invalid,
         };
     }
-    OpacityModifier::Percent(trimmed.to_owned())
+    match zenui_css::value::parse_value(trimmed) {
+        Ok(zenui_css::value::CssValue::Var { .. } | zenui_css::value::CssValue::Calc(_)) => {
+            OpacityModifier::Percent(trimmed.to_owned())
+        }
+        _ => OpacityModifier::Invalid,
+    }
 }
 
 fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String> {
     if !trimmed.contains(['e', 'E']) {
-        let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let unsigned = trimmed
+            .strip_prefix('+')
+            .or_else(|| trimmed.strip_prefix('-'))
+            .unwrap_or(trimmed);
         let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
         let (raw_int, raw_frac) = if frac_part.len() >= 2 {
             (format!("{int_part}{}", &frac_part[..2]), &frac_part[2..])
@@ -439,6 +454,8 @@ fn compile_spacing_utility(
         ("py-", "padding-block"),
         ("ps-", "padding-inline-start"),
         ("pe-", "padding-inline-end"),
+        ("pbs-", "padding-block-start"),
+        ("pbe-", "padding-block-end"),
         ("pt-", "padding-top"),
         ("pr-", "padding-right"),
         ("pb-", "padding-bottom"),
@@ -460,6 +477,8 @@ fn compile_spacing_utility(
         ("my-", "margin-block"),
         ("ms-", "margin-inline-start"),
         ("me-", "margin-inline-end"),
+        ("mbs-", "margin-block-start"),
+        ("mbe-", "margin-block-end"),
         ("mt-", "margin-top"),
         ("mr-", "margin-right"),
         ("mb-", "margin-bottom"),
@@ -657,20 +676,27 @@ fn compile_layout_and_sizing(
     stem: &str,
     modifier: Option<&CandidateModifier>,
 ) -> Option<Vec<AstNode>> {
-    // Container queries (`@container`, `@container/<name>`, `@container-normal`, `@container-size`)
-    if !negative
-        && let Some(ctype) = match stem {
-            "@container" => Some("inline-size"),
-            "@container-normal" => Some("normal"),
-            "@container-size" => Some("size"),
-            _ => None,
+    // Container queries (`@container`, `@container/<name>`, `@container-normal`, `@container-size`, `@container-[...]`)
+    if !negative {
+        let ctype = match stem {
+            "@container" => Some("inline-size".to_owned()),
+            "@container-normal" => Some("normal".to_owned()),
+            "@container-size" => Some("size".to_owned()),
+            _ => stem
+                .strip_prefix("@container-")
+                .and_then(parse_candidate_value)
+                .and_then(|v| match v {
+                    CandidateValue::Arbitrary { value, .. } => Some(value),
+                    CandidateValue::Named(_) => None,
+                }),
+        };
+        if let Some(ctype) = ctype {
+            let mut nodes = vec![AstNode::decl("container-type", ctype)];
+            if let Some(m) = modifier {
+                nodes.push(AstNode::decl("container-name", m.value.clone()));
+            }
+            return Some(nodes);
         }
-    {
-        let mut nodes = vec![AstNode::decl("container-type", ctype)];
-        if let Some(m) = modifier {
-            nodes.push(AstNode::decl("container-name", m.value.clone()));
-        }
-        return Some(nodes);
     }
 
     // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
@@ -803,16 +829,29 @@ fn compile_layout_and_sizing(
             }
         }
     }
-    if !negative && modifier.is_none() {
-        if let Some(arg) = stem.strip_prefix("flex-") {
+    // `flex-<fraction>` 含 `/`，`parse_candidate_utility` 会把它拆成 `stem` + `modifier`，因此按 `full` 匹配。
+    if !negative && let Some(arg) = full.strip_prefix("flex-") {
+        if let Some(pct) = fraction_to_percent(arg, false) {
+            return Some(vec![AstNode::decl("flex", pct)]);
+        }
+        if modifier.is_none() {
             if is_ascii_digits(arg) {
                 return Some(vec![AstNode::decl("flex", arg)]);
             }
-            if let Some(pct) = fraction_to_percent(arg, false) {
-                return Some(vec![AstNode::decl("flex", pct)]);
-            }
             if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
                 return Some(vec![AstNode::decl("flex", value)]);
+            }
+        }
+    }
+    if !negative && modifier.is_none() {
+        for &(prefix, prop) in &[("grow-", "flex-grow"), ("shrink-", "flex-shrink")] {
+            if let Some(arg) = stem.strip_prefix(prefix) {
+                if is_ascii_digits(arg) {
+                    return Some(vec![AstNode::decl(prop, arg)]);
+                }
+                if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+                    return Some(vec![AstNode::decl(prop, value)]);
+                }
             }
         }
         if let Some(arg) = stem.strip_prefix("object-")

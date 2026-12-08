@@ -5,11 +5,12 @@ use zenui_css::parser::RuleCondition;
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability_calc::{CalcExpected, check_calc_type, is_static_length_value};
 use super::capability_values::{
-    as_ident_lower, deferred, is_angle_value, is_border_width_token, is_color_value,
-    is_finite_number, is_length_percentage, is_length_unit, is_length_value,
-    is_non_negative_length_percentage, is_non_negative_length_value, is_time_unit,
-    is_timing_function, space_items, unsupported,
+    TimingStatus, as_ident_lower, classify_timing_function, deferred, is_angle_value,
+    is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
+    is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
+    is_number_or_percentage, is_time_unit, space_items, unsupported,
 };
 
 pub(super) fn check_s01_border_color(
@@ -428,7 +429,7 @@ pub(super) fn check_s01_box_shadow(
 }
 
 fn is_scale_arg(v: &CssValue) -> bool {
-    is_finite_number(v) || matches!(v, CssValue::Percentage(p) if p.is_finite())
+    is_number_or_percentage(v)
 }
 
 pub(super) fn check_s01_transform(
@@ -651,10 +652,7 @@ pub(super) fn check_s01_scale(value: &CssValue, raw_value: &str) -> Result<(), C
             "use 2D `scale: <x> <y>`",
         ));
     }
-    if items
-        .iter()
-        .all(|it| is_finite_number(it) || matches!(it, CssValue::Percentage(p) if p.is_finite()))
-    {
+    if items.iter().all(is_number_or_percentage) {
         Ok(())
     } else {
         Err(unsupported(
@@ -766,7 +764,7 @@ pub(super) fn check_s01_transition_duration(
     }
     if matches!(value, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
         || matches!(value, CssValue::Number(n) if *n == 0.0)
-        || matches!(value, CssValue::Calc(_))
+        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
     {
         Ok(())
     } else {
@@ -798,15 +796,23 @@ pub(super) fn check_s01_transition_timing(
             Some("specify a single timing function such as `ease` or `linear` in S01"),
         ));
     }
-    if is_timing_function(value) {
-        Ok(())
-    } else {
-        Err(unsupported(
+    match classify_timing_function(value) {
+        TimingStatus::Supported => Ok(()),
+        TimingStatus::DeferredSteps => Err(deferred(
             "transition-timing-function",
             raw_value,
-            "unsupported `transition-timing-function` value",
-            "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier(...)`, or `steps(...)`",
-        ))
+            "S06",
+            "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06 (S01 supports cubic-bezier easings)",
+            Some(
+                "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or `cubic-bezier(...)` in S01",
+            ),
+        )),
+        TimingStatus::Unsupported => Err(unsupported(
+            "transition-timing-function",
+            raw_value,
+            "invalid `transition-timing-function` value",
+            "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or a valid `cubic-bezier(x1, y1, x2, y2)` with `x1, x2` in `0..=1`",
+        )),
     }
 }
 
@@ -841,66 +847,172 @@ pub(super) fn check_s01_transition_shorthand(
     };
     let mut time_count = 0usize;
     let mut saw_property = false;
+    let mut saw_timing = false;
+    let mut saw_behavior = false;
+    let mut saw_var = false;
+    let mut deferred_err: Option<CapabilityError> = None;
     for item in items {
-        match item {
+        let is_time = matches!(
+            item,
             CssValue::Dimension {
                 value: v,
                 unit: Unit::S | Unit::Ms,
-            } if v.is_finite() && *v >= 0.0 => {
-                time_count += 1;
-                if time_count >= 2 {
-                    return Err(deferred(
+            } if v.is_finite() && *v >= 0.0
+        ) || matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
+        if is_time {
+            time_count += 1;
+            if time_count == 2 {
+                deferred_err.get_or_insert_with(|| {
+                    deferred(
                         "transition",
                         raw_value,
                         "S06",
                         "`transition-delay` scheduling lands with extended transitions in step S06",
                         Some("omit the delay term in S01"),
+                    )
+                });
+            } else if time_count >= 3 {
+                return Err(unsupported(
+                    "transition",
+                    raw_value,
+                    "a single `transition` layer accepts at most two CSS `<time>` values",
+                    "use `<paint-property> <duration> [<easing>]`",
+                ));
+            }
+            continue;
+        }
+        if matches!(item, CssValue::Var { .. }) {
+            saw_var = true;
+            continue;
+        }
+        if let CssValue::Ident(kw) = item {
+            let lower = kw.to_ascii_lowercase();
+            if lower == "allow-discrete" {
+                if saw_behavior {
+                    return Err(unsupported(
+                        "transition",
+                        raw_value,
+                        "duplicate transition-behavior keyword in `transition` shorthand",
+                        "specify at most one transition behavior keyword",
                     ));
                 }
-            }
-            CssValue::Var { .. } => {
-                saw_property = true;
-            }
-            CssValue::Ident(kw) => {
-                let lower = kw.to_ascii_lowercase();
-                if lower == "allow-discrete" {
-                    return Err(deferred(
+                saw_behavior = true;
+                deferred_err.get_or_insert_with(|| {
+                    deferred(
                         "transition",
                         raw_value,
                         "S06",
                         "discrete transitions (`allow-discrete`) land in step S06",
                         None,
+                    )
+                });
+                continue;
+            }
+            if lower == "normal" {
+                if saw_behavior {
+                    return Err(unsupported(
+                        "transition",
+                        raw_value,
+                        "duplicate transition-behavior keyword in `transition` shorthand",
+                        "specify at most one transition behavior keyword",
                     ));
                 }
-                if matches!(
-                    lower.as_str(),
-                    "ease"
-                        | "linear"
-                        | "ease-in"
-                        | "ease-out"
-                        | "ease-in-out"
-                        | "step-start"
-                        | "step-end"
-                        | "normal"
-                ) {
+                saw_behavior = true;
+                continue;
+            }
+            match classify_timing_function(item) {
+                TimingStatus::Supported => {
+                    if saw_timing {
+                        return Err(unsupported(
+                            "transition",
+                            raw_value,
+                            "multiple timing functions in a single `transition` layer",
+                            "specify at most one timing function such as `ease` or `cubic-bezier(...)`",
+                        ));
+                    }
+                    saw_timing = true;
                     continue;
                 }
-                if is_s01_paint_transition_target(kw) {
-                    saw_property = true;
+                TimingStatus::DeferredSteps => {
+                    if saw_timing {
+                        return Err(unsupported(
+                            "transition",
+                            raw_value,
+                            "multiple timing functions in a single `transition` layer",
+                            "specify at most one timing function",
+                        ));
+                    }
+                    saw_timing = true;
+                    deferred_err.get_or_insert_with(|| {
+                        deferred(
+                            "transition",
+                            raw_value,
+                            "S06",
+                            "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
+                            Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
+                        )
+                    });
                     continue;
                 }
-                return Err(deferred(
+                TimingStatus::Unsupported => {}
+            }
+            if saw_property {
+                return Err(unsupported(
                     "transition",
                     raw_value,
-                    "S06",
-                    "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
-                    Some(
-                        "transition paint properties (`color`, `background-color`, `opacity`, `transform`, etc.) in S01",
-                    ),
+                    "multiple property names in a single `transition` layer",
+                    "separate multiple transitions with commas or specify a single property name",
                 ));
             }
-            v if is_timing_function(v) => {}
-            _ => {
+            saw_property = true;
+            if !is_s01_paint_transition_target(kw) {
+                deferred_err.get_or_insert_with(|| {
+                    deferred(
+                        "transition",
+                        raw_value,
+                        "S06",
+                        "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
+                        Some(
+                            "transition paint properties (`color`, `background-color`, `opacity`, `transform`, etc.) in S01",
+                        ),
+                    )
+                });
+            }
+            continue;
+        }
+        match classify_timing_function(item) {
+            TimingStatus::Supported => {
+                if saw_timing {
+                    return Err(unsupported(
+                        "transition",
+                        raw_value,
+                        "multiple timing functions in a single `transition` layer",
+                        "specify at most one timing function",
+                    ));
+                }
+                saw_timing = true;
+            }
+            TimingStatus::DeferredSteps => {
+                if saw_timing {
+                    return Err(unsupported(
+                        "transition",
+                        raw_value,
+                        "multiple timing functions in a single `transition` layer",
+                        "specify at most one timing function",
+                    ));
+                }
+                saw_timing = true;
+                deferred_err.get_or_insert_with(|| {
+                    deferred(
+                        "transition",
+                        raw_value,
+                        "S06",
+                        "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
+                        Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
+                    )
+                });
+            }
+            TimingStatus::Unsupported => {
                 return Err(unsupported(
                     "transition",
                     raw_value,
@@ -910,7 +1022,10 @@ pub(super) fn check_s01_transition_shorthand(
             }
         }
     }
-    if !saw_property {
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    if !saw_property && !saw_var {
         return Err(deferred(
             "transition",
             raw_value,
@@ -946,12 +1061,14 @@ pub(super) fn check_s01_animation(
 
 fn is_nonzero_grid_integer(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0)
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
 }
 
 fn is_positive_grid_integer(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
-        || matches!(v, CssValue::Calc(_) | CssValue::Var { .. })
+        || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
 }
 
 pub(super) fn check_s01_grid_placement(
@@ -1026,7 +1143,8 @@ pub(super) fn check_s01_grid_placement(
 
 fn is_grid_track_breadth(v: &CssValue, allow_flex: bool) -> bool {
     match v {
-        CssValue::Var { .. } | CssValue::Calc(_) => true,
+        CssValue::Var { .. } => true,
+        CssValue::Calc(e) => check_calc_type(e, CalcExpected::LengthPercentage, true),
         CssValue::Ident(kw) => {
             matches!(
                 kw.to_ascii_lowercase().as_str(),
@@ -1123,12 +1241,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 for feat in &query.features {
                     match feat {
                         MediaFeature::Width { value, .. } | MediaFeature::Height { value, .. } => {
-                            if !is_length_value(value) {
+                            if !is_static_length_value(value) {
                                 return Err(CapabilityError::new(
                                     "@media",
                                     CapabilityStatus::Unsupported {
-                                        reason: "`@media` width/height conditions require a CSS length",
-                                        suggestion: "use a length such as `48rem`, `640px`, or `calc(...)`",
+                                        reason: "`@media` width/height conditions require a static CSS length (no `var()`)",
+                                        suggestion: "use a static length such as `48rem`, `640px`, or `calc(...)`",
                                     },
                                 ));
                             }
@@ -1238,16 +1356,39 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
             Ok(())
         }
         RuleCondition::Container(cq) => {
+            if let Some(name) = &cq.name
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "none"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "default"
+                        | "initial"
+                        | "inherit"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                )
+            {
+                return Err(CapabilityError::new(
+                    format!("@container {name}"),
+                    CapabilityStatus::Unsupported {
+                        reason: "reserved keyword cannot be used as an `@container` query name",
+                        suggestion: "choose a valid container identifier such as `card` or `sidebar`",
+                    },
+                ));
+            }
             for feat in &cq.features {
                 match feat {
                     ContainerFeature::InlineSize { value, .. }
                     | ContainerFeature::BlockSize { value, .. } => {
-                        if !is_length_value(value) {
+                        if !is_static_length_value(value) {
                             return Err(CapabilityError::new(
                                 "@container",
                                 CapabilityStatus::Unsupported {
-                                    reason: "`@container` size conditions require a CSS length",
-                                    suggestion: "use a length such as `30rem`, `480px`, or `calc(...)`",
+                                    reason: "`@container` size conditions require a static CSS length (no `var()`)",
+                                    suggestion: "use a static length such as `30rem`, `480px`, or `calc(...)`",
                                 },
                             ));
                         }

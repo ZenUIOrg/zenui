@@ -603,6 +603,16 @@ impl<'a> SelectorParser<'a> {
             let Some(combinator) = combinator else {
                 break;
             };
+            let prev_has_pseudo_element = tail.last().map_or(
+                head.pseudo_element.is_some(),
+                |(_, c): &(Combinator, CompoundSelector)| c.pseudo_element.is_some(),
+            );
+            if prev_has_pseudo_element {
+                return Err(ParseError::new(
+                    "pseudo-element cannot appear before a selector combinator",
+                    self.current_offset(),
+                ));
+            }
             let next = self.parse_compound()?;
             tail.push((combinator, next));
         }
@@ -1135,20 +1145,59 @@ fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, Pa
 }
 
 fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
-    // 把 token 拼接成紧凑 ASCII 文本后解析 `odd`/`even`/`An+B`。
+    // 校验 `An+B` 词法边界：系数与 `n` 之间不得有空白（`2 n + 1` 非法，`2n + 1` 合法），
+    // `+/-` 与 `n` 之间同样不得出现数字/空白拆段。
     let mut text = String::new();
+    let mut prev_was_number = false;
+    let mut saw_ws_since_number = false;
     for tok in tokens {
         match &tok.token {
-            CssToken::Whitespace => {}
-            CssToken::Ident(s) => text.push_str(&s.to_ascii_lowercase()),
+            CssToken::Whitespace => {
+                if prev_was_number {
+                    saw_ws_since_number = true;
+                }
+            }
+            CssToken::Ident(s) => {
+                if prev_was_number && saw_ws_since_number {
+                    return Err(ParseError::new(
+                        "unexpected whitespace between integer and `n` in `An+B`",
+                        tok.span.offset,
+                    ));
+                }
+                prev_was_number = false;
+                saw_ws_since_number = false;
+                text.push_str(&s.to_ascii_lowercase());
+            }
             CssToken::Number {
                 raw, is_int: true, ..
-            } => text.push_str(raw),
+            } => {
+                if prev_was_number {
+                    return Err(ParseError::new(
+                        "unexpected consecutive numbers in `An+B`",
+                        tok.span.offset,
+                    ));
+                }
+                prev_was_number = true;
+                saw_ws_since_number = false;
+                text.push_str(raw);
+            }
             CssToken::Dimension { raw, unit, .. } => {
+                if prev_was_number {
+                    return Err(ParseError::new(
+                        "unexpected token after number in `An+B`",
+                        tok.span.offset,
+                    ));
+                }
+                prev_was_number = false;
+                saw_ws_since_number = false;
                 text.push_str(raw);
                 text.push_str(&unit.to_ascii_lowercase());
             }
-            CssToken::Delim(c @ ('+' | '-')) => text.push(*c),
+            CssToken::Delim(c @ ('+' | '-')) => {
+                prev_was_number = false;
+                saw_ws_since_number = false;
+                text.push(*c);
+            }
             _ => {
                 return Err(ParseError::new(
                     "invalid `An+B` syntax in `:nth-*()`",
@@ -1270,5 +1319,11 @@ mod tests {
         assert_eq!(parse_flag("[data-k=v s]"), AttrCaseSensitivity::Sensitive);
         assert_eq!(parse_flag("[data-k=v S]"), AttrCaseSensitivity::Sensitive);
         assert!(parse_complex_selector("[data-k=v x]", SelectorProfile::Restricted).is_err());
+
+        // 伪元素不得出现在组合符之前，`An+B` 系数与 `n` 之间不得有空白。
+        assert!(parse_selector_list(".a::before .b", SelectorProfile::FullCascade).is_err());
+        assert!(parse_selector_list(".a::after > .b", SelectorProfile::FullCascade).is_err());
+        assert!(parse_an_plus_b(&tokenize("2 n + 1").unwrap(), 0).is_err());
+        assert!(parse_an_plus_b(&tokenize("2n + 1").unwrap(), 0).is_ok());
     }
 }

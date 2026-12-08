@@ -201,6 +201,8 @@ pub(crate) fn parse_hsl(
 ) -> Result<CssValue, ParseError> {
     let args = parse_channel_color_args(inner, offset, "hsl", true, depth)?;
     let allow_none = !args.comma_syntax;
+    // CSS Color 4：传统逗号 `hsl(h, s%, l%)` 要求 S/L 为百分比，现代空格语法
+    // `hsl(h s l [/ a])` 允许 `<percentage> | <number> | none`（与 Chrome 实测一致）。
     let sl_kind = if args.comma_syntax {
         ChannelKind::PercentOnly
     } else {
@@ -320,6 +322,14 @@ pub(crate) fn parse_color_mix(
     };
     let left = parse_color_mix_stop(parts[1], offset, depth)?;
     let right = parse_color_mix_stop(parts[2], offset, depth)?;
+    if matches!(left.percentage, Some(CssValue::Percentage(p)) if p == 0.0)
+        && matches!(right.percentage, Some(CssValue::Percentage(p)) if p == 0.0)
+    {
+        return Err(ParseError::new(
+            "`color-mix()` stop percentages cannot both be `0%`",
+            offset,
+        ));
+    }
     Ok(CssValue::Color(CssColor::ColorMix {
         space,
         hue_method,
@@ -345,11 +355,10 @@ fn parse_color_mix_stop(
     depth: usize,
 ) -> Result<ColorMixStop, ParseError> {
     let value = parse_space_list_depth(tokens, depth)?;
-    let is_pct_like = |v: &CssValue| {
-        matches!(
-            v,
-            CssValue::Percentage(_) | CssValue::Calc(_) | CssValue::Var { .. }
-        )
+    let is_pct_like = |v: &CssValue| match v {
+        CssValue::Percentage(p) => p.is_finite() && (0.0..=100.0).contains(p),
+        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        _ => false,
     };
     match value {
         CssValue::List {

@@ -45,8 +45,8 @@ fn parses_design_doc_css_block_end_to_end() {
     let sheet = parse_stylesheet(css, SelectorProfile::Restricted).unwrap();
     assert_eq!(sheet.hooks, vec!["card"]);
     assert_eq!(sheet.rules.len(), 6);
-    assert!(matches!(sheet.rules[4], ParsedRule::Keyframes(_)));
-    assert!(matches!(sheet.rules[5], ParsedRule::Property(_)));
+    assert!(matches!(sheet.rules[4], ParsedRule::Keyframes { .. }));
+    assert!(matches!(sheet.rules[5], ParsedRule::Property { .. }));
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn parse_css_tokens_handles_property_at_rule_and_raw_strings() {
     ];
     let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
     assert_eq!(sheet.rules.len(), 1);
-    let ParsedRule::Property(prop) = &sheet.rules[0] else {
+    let ParsedRule::Property { rule: prop, .. } = &sheet.rules[0] else {
         panic!("expected @property rule");
     };
     assert_eq!(prop.name, "--sheen");
@@ -625,4 +625,40 @@ fn full_cascade_rejects_unrecognized_nested_at_rules() {
         )
         .is_err()
     );
+    // 注释在嵌套 `@starting-style` 中与顶层一致允许存在。
+    assert!(
+        parse_stylesheet(
+            ".a { @starting-style /* note */ { color: red; } }",
+            SelectorProfile::FullCascade
+        )
+        .is_ok()
+    );
+    // `@property` 非通用语法缺少 `initial-value` 应被拒绝；嵌套于 `@supports` 时保留条件链。
+    assert!(
+        parse_stylesheet(
+            "@property --len { syntax: \"<length>\"; inherits: false; }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@property --any { syntax: \"*\"; inherits: false; }",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+    let cond_sheet = parse_stylesheet(
+        "@supports (display: grid) { @keyframes k { from { opacity: 0; } } @property --p { syntax: \"*\"; inherits: false; initial-value: 1; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(matches!(
+        &cond_sheet.rules[0],
+        ParsedRule::Keyframes { conditions, .. } if conditions.len() == 1
+    ));
+    assert!(matches!(
+        &cond_sheet.rules[1],
+        ParsedRule::Property { conditions, .. } if conditions.len() == 1
+    ));
 }

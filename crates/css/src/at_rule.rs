@@ -243,13 +243,30 @@ pub fn parse_container_query(
     let mut negated = false;
     if let Some(SpannedToken {
         token: CssToken::Ident(ident),
-        ..
+        span,
     }) = trimmed.get(pos)
     {
-        if ident.eq_ignore_ascii_case("not") {
+        let lower = ident.to_ascii_lowercase();
+        if lower == "not" {
             negated = true;
             pos += 1;
-        } else if !matches!(ident.to_ascii_lowercase().as_str(), "and" | "or") {
+        } else if matches!(
+            lower.as_str(),
+            "none"
+                | "and"
+                | "or"
+                | "default"
+                | "initial"
+                | "inherit"
+                | "unset"
+                | "revert"
+                | "revert-layer"
+        ) {
+            return Err(ParseError::new(
+                format!("reserved keyword `{ident}` cannot be used as an `@container` name"),
+                span.offset,
+            ));
+        } else {
             name = Some(ident.clone());
             pos += 1;
             skip_ws(trimmed, &mut pos);
@@ -1113,6 +1130,26 @@ fn parse_supports_atom_depth(
                         offset,
                     ));
                 }
+                // `@supports (prop: val)` 只包含单条声明，不允许顶层分号（如 `(display: flex;)`）。
+                let mut depth_brace = 0usize;
+                for tok in right {
+                    match tok.token {
+                        CssToken::LeftParen
+                        | CssToken::Function(_)
+                        | CssToken::LeftBracket
+                        | CssToken::LeftBrace => depth_brace += 1,
+                        CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                            depth_brace = depth_brace.saturating_sub(1);
+                        }
+                        CssToken::Semicolon if depth_brace == 0 => {
+                            return Err(ParseError::new(
+                                "unexpected `;` inside `@supports (prop: val)`",
+                                tok.span.offset,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 return Ok(SupportsCondition::Declaration {
                     property: prop.clone(),
                     value: render_tokens(right),
@@ -1222,6 +1259,13 @@ fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]>, ParseEr
     Ok(parts)
 }
 
+/// 按 CSSOM 规则转义单个 CSS 标识符，供序列化与 `@supports` 复解析安全往返。
+pub fn escape_css_ident(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    write_css_ident(&mut out, ident, true);
+    out
+}
+
 fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
     use std::fmt::Write as _;
     let first_is_dash = ident.starts_with('-');
@@ -1252,6 +1296,7 @@ fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
 }
 
 fn render_tokens(tokens: &[SpannedToken]) -> String {
+    let tokens = trim_ws(tokens);
     let mut out = String::new();
     for tok in tokens {
         match &tok.token {
@@ -1304,7 +1349,7 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             CssToken::RightBrace => out.push('}'),
         }
     }
-    out.trim().to_owned()
+    out
 }
 
 #[cfg(test)]
@@ -1367,6 +1412,7 @@ mod tests {
         for raw in [
             r"selector(.sm\:flex)",
             r"selector(.a\ b)",
+            r"selector(.a\ )",
             r#"selector(.a\"b)"#,
             r"selector(.a\\b)",
             r"selector(.\31 x)",
@@ -1379,6 +1425,27 @@ mod tests {
                 crate::selector::parse_selector_list(&rendered, SelectorProfile::Restricted)
                     .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
             assert_eq!(reparsed.selectors.len(), 1);
+        }
+
+        // `@supports` 声明查询拒绝顶层分号注入。
+        assert!(parse_supports_condition("(display: flex;)", SelectorProfile::Restricted).is_err());
+        assert!(
+            parse_supports_condition("(display: flex; color: red)", SelectorProfile::Restricted)
+                .is_err()
+        );
+
+        // `@container` 拒绝 CSS 条件关键字与全局关键字作为容器名。
+        for reserved in [
+            "none", "and", "or", "default", "initial", "inherit", "unset",
+        ] {
+            assert!(
+                parse_container_query(
+                    &format!("{reserved} (width >= 10px)"),
+                    SelectorProfile::Restricted
+                )
+                .is_err(),
+                "`{reserved}` must be rejected as @container name"
+            );
         }
     }
 }

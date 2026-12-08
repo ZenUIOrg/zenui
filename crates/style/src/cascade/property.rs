@@ -1,8 +1,8 @@
 //! CSS 属性标识（标准属性固定枚举 + 自定义属性驻留句柄）。
 //!
 //! 级联与求值热路径以紧凑的 [`PropertyId`] 索引属性，不反复比较字符串：
-//! 标准 CSS 属性编译为固定枚举 [`StandardProperty`]，自定义属性（`--*`）与
-//! 全量语料中出现的未收录属性名通过有界全局驻留表映射为 `u32` 句柄。
+//! 标准 CSS 属性编译为固定枚举 [`StandardProperty`]，自定义属性（`--*`）通过有界全局
+//! 驻留表映射为 `u32` 句柄；未收录的未知属性名在转换期直接报错，绝不写入驻留表。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,7 +26,33 @@ impl fmt::Display for InternCapacityError {
 
 impl std::error::Error for InternCapacityError {}
 
-/// 驻留后的自定义属性或未收录属性句柄（紧凑 `Copy + Eq + Hash`）。
+/// 将 CSS 属性名解析为 [`PropertyId`] 时的错误。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropertyInternError {
+    /// 自定义属性驻留表达到容量上限。
+    Capacity(InternCapacityError),
+    /// 未收录的标准 CSS 属性名（不会写入自定义属性驻留表）。
+    UnknownProperty(String),
+}
+
+impl From<InternCapacityError> for PropertyInternError {
+    fn from(err: InternCapacityError) -> Self {
+        Self::Capacity(err)
+    }
+}
+
+impl fmt::Display for PropertyInternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity(e) => write!(f, "{e}"),
+            Self::UnknownProperty(name) => write!(f, "unknown CSS property `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for PropertyInternError {}
+
+/// 驻留后的自定义属性句柄（紧凑 `Copy + Eq + Hash`）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CustomPropId(u32);
 
@@ -93,8 +119,8 @@ fn prop_interner() -> std::sync::MutexGuard<'static, PropInterner> {
 }
 
 #[cfg(test)]
-pub(crate) fn interned_property_count() -> usize {
-    prop_interner().names.len()
+pub(crate) fn is_custom_interned(name: &str) -> bool {
+    prop_interner().by_name.contains_key(name)
 }
 
 /// 声明标准属性枚举及其元数据的内部宏，避免在多处平行维护 250+ 条属性清单。
@@ -505,26 +531,26 @@ define_standard_properties! {
     ForcedColorAdjust => ("forced-color-adjust", inherited: true, shorthand: false, logical: false),
 }
 
-/// 统一属性标识：标准属性固定枚举 + 自定义属性驻留句柄 + 未收录属性句柄。
+/// 统一属性标识：标准属性固定枚举 + 自定义属性驻留句柄。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PropertyId {
     /// 已知标准 CSS 属性。
     Standard(StandardProperty),
     /// 自定义属性（`--*`，保留原始大小写）。
     Custom(CustomPropId),
-    /// 未知/未收录的标准属性名（供全量语料解析与能力矩阵统一诊断）。
-    Unknown(CustomPropId),
 }
 
 impl PropertyId {
     /// 把 CSS 属性名转换为 [`PropertyId`]。
     ///
-    /// 自定义属性（`--*`）保留原大小写；标准属性按 ASCII 小写匹配。
+    /// 自定义属性（`--*`）保留原大小写并驻留；标准属性按 ASCII 小写匹配固定枚举；
+    /// 未收录的未知属性名直接返回 [`PropertyInternError::UnknownProperty`]，不触碰全局驻留表。
     ///
     /// # Errors
     ///
-    /// 当需要驻留新名称且驻留表达到上限时返回 [`InternCapacityError`]。
-    pub fn try_from_css_name(name: &str) -> Result<Self, InternCapacityError> {
+    /// 当属性名既非 `--*` 又不在标准属性集合中，或自定义属性驻留表达到上限时返回
+    /// [`PropertyInternError`]。
+    pub fn try_from_css_name(name: &str) -> Result<Self, PropertyInternError> {
         if name.starts_with("--") {
             return Ok(Self::Custom(CustomPropId::try_intern(name)?));
         }
@@ -533,18 +559,16 @@ impl PropertyId {
         } else {
             std::borrow::Cow::Borrowed(name)
         };
-        if let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) {
-            Ok(Self::Standard(std_prop))
-        } else {
-            Ok(Self::Unknown(CustomPropId::try_intern(lower.as_ref())?))
-        }
+        StandardProperty::from_css_name(lower.as_ref())
+            .map(Self::Standard)
+            .ok_or_else(|| PropertyInternError::UnknownProperty(name.to_owned()))
     }
 
     /// 对应的 CSS 属性名。
     pub fn css_name(self) -> &'static str {
         match self {
             Self::Standard(p) => p.css_name(),
-            Self::Custom(id) | Self::Unknown(id) => id.as_str(),
+            Self::Custom(id) => id.as_str(),
         }
     }
 
@@ -558,7 +582,6 @@ impl PropertyId {
         match self {
             Self::Standard(p) => p.is_inherited(),
             Self::Custom(_) => true,
-            Self::Unknown(_) => false,
         }
     }
 
@@ -566,7 +589,7 @@ impl PropertyId {
     pub const fn is_shorthand(self) -> bool {
         match self {
             Self::Standard(p) => p.is_shorthand(),
-            Self::Custom(_) | Self::Unknown(_) => false,
+            Self::Custom(_) => false,
         }
     }
 
@@ -574,7 +597,7 @@ impl PropertyId {
     pub const fn is_logical(self) -> bool {
         match self {
             Self::Standard(p) => p.is_logical(),
-            Self::Custom(_) | Self::Unknown(_) => false,
+            Self::Custom(_) => false,
         }
     }
 }

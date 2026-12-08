@@ -290,9 +290,16 @@ fn property_id_handles_standard_custom_and_unknown_names() {
     assert!(a.is_inherited());
     assert_eq!(a.css_name(), "--Color-Brand");
 
-    let unknown = PropertyId::try_from_css_name("future-prop").unwrap();
-    assert!(matches!(unknown, PropertyId::Unknown(_)));
-    assert_eq!(unknown.css_name(), "future-prop");
+    let unknown = PropertyId::try_from_css_name("future-prop-not-interned");
+    assert_eq!(
+        unknown,
+        Err(PropertyInternError::UnknownProperty(
+            "future-prop-not-interned".to_owned()
+        ))
+    );
+    assert!(!super::property::is_custom_interned(
+        "future-prop-not-interned"
+    ));
 }
 
 #[test]
@@ -748,19 +755,210 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         CapabilityStatus::Deferred { step: "S09", .. }
     ));
 
-    // 拒绝未知属性不得向全局属性驻留表写入条目（防止拒绝路径耗尽容量）。
-    let before = super::property::interned_property_count();
+    // 拒绝未知属性（经能力矩阵或 `Decl::try_from_parsed`）均不得向全局属性驻留表写入条目。
     for idx in 0..64 {
-        let decl = &parse_inline_style(&format!("unknown-poison-{idx}: 1px;")).unwrap()[0];
+        let prop_name = format!("unknown-poison-{idx}");
+        let decl = &parse_inline_style(&format!("{prop_name}: 1px;")).unwrap()[0];
         assert!(CapabilityMatrix::CURRENT.check_declaration(decl).is_err());
         assert!(matches!(
             CapabilityMatrix::CURRENT.property_name_status(&decl.property),
             CapabilityStatus::Unsupported { .. }
         ));
+        assert_eq!(
+            Decl::try_from_parsed(decl),
+            Err(DeclInternError::UnknownProperty(prop_name.clone()))
+        );
+        assert!(
+            !super::property::is_custom_interned(&prop_name),
+            "rejected unknown property `{prop_name}` must not enter the global interner"
+        );
     }
-    assert_eq!(
-        super::property::interned_property_count(),
-        before,
-        "rejected unknown properties must not mutate the global property interner"
+}
+
+#[test]
+fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules() {
+    use zenui_css::parser::{parse_inline_style, parse_stylesheet};
+    use zenui_css::selector::SelectorProfile;
+
+    let check_decl = |css: &str| {
+        let decl = &parse_inline_style(css).unwrap()[0];
+        CapabilityMatrix::CURRENT.check_declaration(decl)
+    };
+
+    // 类型化 `calc()` 校验：拒绝非法单位组合与跨量纲类型，放行合法混合运算与 `infinity * 1px`。
+    for ok_css in [
+        "width: calc(100% - 16px)",
+        "width: calc(var(--spacing) * 4)",
+        "width: calc(1 / 2 * 100%)",
+        "border-radius: calc(infinity * 1px)",
+        "rotate: calc(45deg * -1)",
+        "transition-duration: calc(150ms * 2)",
+        "opacity: calc(50% + 10%)",
+        "z-index: calc(10 + 5)",
+        "white-space: nowrap",
+        "white-space: normal",
+        "object-position: left top",
+        "object-position: top left",
+        "object-position: center",
+        "transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1)",
+        "transition: opacity 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    ] {
+        assert!(
+            check_decl(ok_css).is_ok(),
+            "`{ok_css}` should pass S01 CURRENT, got {:?}",
+            check_decl(ok_css)
+        );
+    }
+
+    for bad_css in [
+        "width: calc(1px * 2px)",
+        "width: calc(1px + 2)",
+        "width: calc(1px + 1s)",
+        "width: calc(10px / 0)",
+        "width: calc(10px / (1 - 1))",
+        "width: calc(10cqw)",
+        "border-width: calc(50%)",
+        "transition-duration: calc(1px)",
+        "opacity: calc(1px)",
+        "z-index: calc(1px)",
+        "rotate: calc(10px)",
+        "color: rgb(calc(1px) 0 0)",
+        "transition-timing-function: cubic-bezier(2, 0, -1, 1)",
+        "transition-timing-function: cubic-bezier(0.4, 0, 0.2)",
+        "transition-timing-function: steps(0)",
+        "transition-timing-function: steps(1, jump-none)",
+        "transition-timing-function: steps(foo)",
+        "transition: opacity color 1s",
+        "transition: opacity ease linear 1s",
+        "transition: opacity 150ms 50ms 20ms",
+        "transition: opacity 150ms cubic-bezier(2, 0, 0, 1)",
+        "object-position: left right",
+        "object-position: top bottom",
+        "object-position: start end",
+        "container-name: default",
+        "display: (flex)",
+        "width: [10px]",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_css).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_css}` should be Unsupported in S01, got {:?}",
+            check_decl(bad_css)
+        );
+    }
+
+    // 合法阶跃缓动、`white-space: pre` 与 `-webkit-line-clamp` 返回明确步骤的 Deferred。
+    assert!(matches!(
+        check_decl("transition-timing-function: steps(4, end)")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        check_decl("transition: opacity 150ms step-end")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        check_decl("white-space: pre").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        check_decl("-webkit-line-clamp: 2").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 不变量 8：`container-type` / `container` 不可在条件选择器或动态 `@media`/`@container` 下声明。
+    for conditional_ct in [
+        "@media (width >= 48rem) { .card { container-type: inline-size; } }",
+        "@container (width >= 20rem) { .inner { container-type: inline-size; } }",
+        ".card:hover { container-type: inline-size; }",
+        ".card[data-open] { container: card / inline-size; }",
+    ] {
+        let sheet = parse_stylesheet(conditional_ct, SelectorProfile::Restricted).unwrap();
+        assert!(
+            matches!(
+                CapabilityMatrix::CURRENT
+                    .check_sheet(&sheet)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{conditional_ct}` must be rejected by ADR-0075 invariant 8"
+        );
+    }
+    // 无条件声明（含 `:scope`）以及条件下的 `container-name` 仍放行。
+    for ok_ct in [
+        ".card { container-type: inline-size; }",
+        ":scope { container-type: inline-size; }",
+        "@media (width >= 48rem) { .card { container-name: wide; } }",
+    ] {
+        let sheet = parse_stylesheet(ok_ct, SelectorProfile::Restricted).unwrap();
+        assert!(
+            CapabilityMatrix::CURRENT.check_sheet(&sheet).is_ok(),
+            "`{ok_ct}` should pass S01"
+        );
+    }
+
+    // 嵌套在死 `@supports` 分支内的 `@keyframes` / `@property` 被正确裁剪；
+    // `@supports` 中转义属性名 `--a\:b` 复解析安全；`@media` / `@container` 拒绝 `var()`。
+    let mut dead_kf = parse_stylesheet(
+        "@supports (backdrop-filter: blur(8px)) { @keyframes fade { from { opacity: 0; } to { opacity: 1; } } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    CapabilityMatrix::CURRENT
+        .check_and_prune_sheet(&mut dead_kf)
+        .unwrap();
+    assert!(dead_kf.rules.is_empty());
+
+    let bad_media_prop = parse_stylesheet(
+        "@media (unknown-feat: 1) { @property --x { syntax: \"*\"; inherits: false; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_sheet(&bad_media_prop)
+            .is_err()
     );
+    let media_var_prop = parse_stylesheet(
+        "@media (width >= var(--bp)) { @property --x { syntax: \"*\"; inherits: false; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_sheet(&media_var_prop)
+            .is_err()
+    );
+
+    let escaped_supports = parse_stylesheet(
+        r"@supports (--a\:b: 1) { .ok { display: flex; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::CURRENT.rule_supports_active(&escaped_supports.rules[0]));
+
+    let media_var = parse_stylesheet(
+        "@media (width >= var(--bp)) { .a { display: flex; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::CURRENT.check_sheet(&media_var).is_err());
+
+    let cq_var = parse_stylesheet(
+        "@container (width >= calc(var(--bp) + 10px)) { .a { display: flex; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::CURRENT.check_sheet(&cq_var).is_err());
+
+    // `ParenBlock` / `BracketBlock` 在 `ValuePool` 中往返无损。
+    let paren_decl = &parse_inline_style("--raw: (flex) [10px];").unwrap()[0];
+    let compact = Decl::try_from_parsed(paren_decl).unwrap();
+    assert_eq!(compact.value.to_css_value(), paren_decl.value);
 }

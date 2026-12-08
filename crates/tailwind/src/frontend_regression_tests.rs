@@ -149,7 +149,7 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "inverted-colors:p-4",
         "noscript:p-4",
         "[@media(width>=red)]:p-4",
-        "bg-red-500/[foo]",
+        "bg-red-500/[calc(1px)]",
         "[width:red]",
         "[color:NaNpx]",
         "[color:;]",
@@ -925,4 +925,254 @@ fn round4_regressions_grid_container_injection_shadows_gradients_and_supports() 
         .collect();
     assert_eq!(media_params[0], "(width >= 20rem)");
     assert_eq!(media_params.len(), 6);
+}
+
+#[test]
+fn round5_utf8_opacity_supports_and_s01_utility_fixes() {
+    let mut ds = DesignSystem::new();
+    let decl_val = |ds: &mut DesignSystem, cls: &str, prop: &str| -> String {
+        let compiled = ds
+            .compile_candidate(cls)
+            .unwrap_or_else(|| panic!("`{cls}` failed to compile"));
+        compiled
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                AstNode::Declaration {
+                    property,
+                    value: Some(v),
+                    ..
+                } if property == prop => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.nodes))
+    };
+
+    // 1. 多字节 UTF-8 在 `shadow-[...]` 中不再于 `is_shadow_var` 触发字节切片 panic。
+    let utf8_shadow = ds.compile_candidate("shadow-[0_0_aéé]").unwrap();
+    assert!(!utf8_shadow.nodes.is_empty());
+
+    // 2. 任意透明度修饰符拒绝非法标识、规范化 `[-0]` / `[-0%]`，放行 `var()` / `calc()`。
+    for bad in [
+        "bg-red-500/[foo]",
+        "bg-red-500/[foo%]",
+        "shadow-sm/[foo]",
+        "bg-linear-to-r/none",
+        "-bg-linear-[red]",
+        "flex-2/bogus",
+        "grow-0.5",
+        "shrink-0.5",
+        "group-supports-[display:flex]:p-4",
+        "peer-supports-[display:flex]:p-4",
+        "has-supports-[display:flex]:p-4",
+        "in-supports-[display:flex]:p-4",
+        "group-[@supports(display:flex)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad).is_none(),
+            "`{bad}` must return None"
+        );
+    }
+    assert_eq!(
+        decl_val(&mut ds, "bg-red-500/[-0]", "background-color"),
+        "color-mix(in oklab, var(--color-red-500) 0%, transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-red-500/[-0%]", "background-color"),
+        "color-mix(in oklab, var(--color-red-500) 0%, transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-red-500/[var(--a)]", "background-color"),
+        "color-mix(in oklab, var(--color-red-500) var(--a), transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "bg-red-500/[calc(50%+10%)]", "background-color"),
+        "color-mix(in oklab, var(--color-red-500) calc(50% + 10%), transparent)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "-bg-linear-[45deg]", "--tw-gradient-position"),
+        "calc(45deg * -1)"
+    );
+
+    // 3. 阴影 `/100`、`/[100%]`、`/[1]` 仍显式发出 `--tw-*-alpha: 100%`（与 Tailwind 4.3.5 一致）。
+    for (cls, alpha_prop, shadow_prop) in [
+        ("shadow-sm/100", "--tw-shadow-alpha", "--tw-shadow"),
+        ("shadow-sm/[100%]", "--tw-shadow-alpha", "--tw-shadow"),
+        ("shadow-sm/[1]", "--tw-shadow-alpha", "--tw-shadow"),
+        (
+            "inset-shadow-sm/100",
+            "--tw-inset-shadow-alpha",
+            "--tw-inset-shadow",
+        ),
+        (
+            "text-shadow-sm/100",
+            "--tw-text-shadow-alpha",
+            "text-shadow",
+        ),
+    ] {
+        assert_eq!(decl_val(&mut ds, cls, alpha_prop), "100%");
+        assert!(
+            decl_val(&mut ds, cls, shadow_prop).contains("/ 100%)"),
+            "`{cls}` should embed `/ 100%)` fallback alpha"
+        );
+    }
+
+    // 4. `not-supports-*`、`not-[@supports(...)]` 与混合大小写 `[@Supports(...)]` 正确取反和静态裁剪。
+    let not_sup_active = ds
+        .compile_checked(
+            "not-supports-[backdrop-filter:blur(8px)]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(not_sup_active.supports_active(CapabilityMatrix::CURRENT));
+    assert!(!not_sup_active.nodes.is_empty());
+
+    assert!(matches!(
+        ds.compile_checked(
+            "not-supports-[backdrop-filter:blur(8px)]:backdrop-blur-md",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap_err()
+        .status,
+        CapabilityStatus::Deferred { step: "S09", .. }
+    ));
+
+    let not_sup_pruned = ds
+        .compile_checked(
+            "not-supports-[display:grid]:backdrop-blur-md",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!not_sup_pruned.supports_active(CapabilityMatrix::CURRENT));
+    assert!(not_sup_pruned.nodes.is_empty());
+
+    let not_arb_sup_active = ds
+        .compile_checked(
+            "not-[@supports(backdrop-filter:blur(8px))]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(not_arb_sup_active.supports_active(CapabilityMatrix::CURRENT));
+    assert!(!not_arb_sup_active.nodes.is_empty());
+
+    let mixed_case_pruned = ds
+        .compile_checked("[@Supports(display:bogus)]:p-4", CapabilityMatrix::CURRENT)
+        .unwrap()
+        .unwrap();
+    assert!(!mixed_case_pruned.supports_active(CapabilityMatrix::CURRENT));
+    assert!(mixed_case_pruned.nodes.is_empty());
+
+    // 5. 不变量 8：动态变体修饰的 `@container` / `container-type` 在 CURRENT 下被拒绝；无条件与 `container-name` 放行。
+    for bad_ct in [
+        "md:@container",
+        "hover:@container",
+        "data-[open]:@container/card",
+        "@md:@container",
+        "hover:[container:card/inline-size]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_ct, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_ct}` must be rejected by ADR-0075 invariant 8"
+        );
+    }
+    assert!(
+        ds.compile_checked("md:[container-name:wide]", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ds.compile_checked(
+            "supports-[display:flex]:@container/card",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // `@media` / `@container` 任意变体拒绝 `var()` 与保留容器名 `default`。
+    for bad_q in ["min-[var(--bp)]:p-4", "@[var(--bp)]:p-4", "@md/default:p-4"] {
+        assert!(
+            ds.compile_checked(bad_q, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{bad_q}` must fail CURRENT capability check"
+        );
+    }
+
+    // 6. 补齐 S01 常用工具与 `flex-1/2`、`truncate`。
+    assert_eq!(decl_val(&mut ds, "flex-1/2", "flex"), "calc(1/2 * 100%)");
+    assert_eq!(decl_val(&mut ds, "translate-none", "translate"), "none");
+    assert_eq!(
+        decl_val(&mut ds, "translate-full", "--tw-translate-x"),
+        "100%"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "translate-4", "--tw-translate-y"),
+        "calc(var(--spacing) * 4)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "-translate-4", "--tw-translate-x"),
+        "calc(var(--spacing) * -4)"
+    );
+    assert_eq!(decl_val(&mut ds, "scale-none", "scale"), "none");
+    assert_eq!(decl_val(&mut ds, "rotate-none", "rotate"), "none");
+    assert_eq!(decl_val(&mut ds, "outline-solid", "outline-style"), "solid");
+    assert_eq!(
+        decl_val(&mut ds, "outline-dashed", "--tw-outline-style"),
+        "dashed"
+    );
+    assert_eq!(decl_val(&mut ds, "grow-2", "flex-grow"), "2");
+    assert_eq!(decl_val(&mut ds, "shrink-3", "flex-shrink"), "3");
+    assert_eq!(
+        decl_val(&mut ds, "pbs-4", "padding-block-start"),
+        "calc(var(--spacing) * 4)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "pbe-4", "padding-block-end"),
+        "calc(var(--spacing) * 4)"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "@container-[inline-size]/card", "container-type"),
+        "inline-size"
+    );
+    assert_eq!(
+        decl_val(&mut ds, "@container-[inline-size]/card", "container-name"),
+        "card"
+    );
+
+    for ok_s01 in [
+        "truncate",
+        "whitespace-nowrap",
+        "whitespace-normal",
+        "translate-none",
+        "translate-4",
+        "scale-none",
+        "rotate-none",
+        "outline-solid",
+        "grow-2",
+        "shrink-3",
+        "pbs-4",
+        "pbe-4",
+        "@container-[inline-size]/card",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s01, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_s01}` should pass S01 CURRENT"
+        );
+    }
+    assert!(matches!(
+        ds.compile_checked("whitespace-pre", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
 }

@@ -18,16 +18,18 @@ use zenui_css::value::{
     SystemColor, Unit, lookup_named_color_index, named_color_by_index,
 };
 
-use super::property::{InternCapacityError, PropertyId};
+use super::property::{InternCapacityError, PropertyId, PropertyInternError};
 
 /// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
 pub const MAX_INTERNED_VALUES: usize = 131_072;
 
 /// 驻留 [`Decl`] 或 [`Value`] 时的错误。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclInternError {
     /// 属性名驻留表达到容量上限。
     PropertyCapacity(InternCapacityError),
+    /// 未知标准 CSS 属性（不会写入自定义属性驻留表）。
+    UnknownProperty(String),
     /// 复杂值驻留池达到容量上限。
     ValueCapacity,
     /// 数值包含非有限 `NaN`（无法定义 `Eq` 与哈希语义）。
@@ -40,10 +42,20 @@ impl From<InternCapacityError> for DeclInternError {
     }
 }
 
+impl From<PropertyInternError> for DeclInternError {
+    fn from(err: PropertyInternError) -> Self {
+        match err {
+            PropertyInternError::Capacity(cap) => Self::PropertyCapacity(cap),
+            PropertyInternError::UnknownProperty(name) => Self::UnknownProperty(name),
+        }
+    }
+}
+
 impl fmt::Display for DeclInternError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PropertyCapacity(e) => write!(f, "{e}"),
+            Self::UnknownProperty(name) => write!(f, "unknown CSS property `{name}`"),
             Self::ValueCapacity => write!(
                 f,
                 "cascade value pool reached its capacity limit ({MAX_INTERNED_VALUES})"
@@ -415,6 +427,8 @@ impl Value {
             CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css)?)),
             CssValue::String(_)
             | CssValue::Function { .. }
+            | CssValue::ParenBlock(_)
+            | CssValue::BracketBlock(_)
             | CssValue::List { .. }
             | CssValue::Delim(_)
             | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css)?)),
@@ -600,6 +614,16 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
             for a in args {
                 encode_css_value(a, out)?;
             }
+            out.push(']');
+        }
+        CssValue::ParenBlock(inner) => {
+            out.push_str("BP(");
+            encode_css_value(inner, out)?;
+            out.push(')');
+        }
+        CssValue::BracketBlock(inner) => {
+            out.push_str("BB[");
+            encode_css_value(inner, out)?;
             out.push(']');
         }
         CssValue::List { separator, items } => {

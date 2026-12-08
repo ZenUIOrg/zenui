@@ -151,10 +151,6 @@ impl CapabilityMatrix {
         }
         match prop {
             PropertyId::Custom(_) => CapabilityStatus::Supported,
-            PropertyId::Unknown(_) => CapabilityStatus::Unsupported {
-                reason: "unknown CSS property",
-                suggestion: "check the property spelling or use a `--custom` property",
-            },
             PropertyId::Standard(std_prop) => standard_property_status(std_prop),
         }
     }
@@ -210,7 +206,8 @@ impl CapabilityMatrix {
         };
         cond.evaluate(
             &|prop, val| {
-                let text = format!("{prop}: {val}");
+                let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
+                let text = format!("{escaped_prop}: {val}");
                 let Ok(decls) = parse_inline_style(&text) else {
                     return false;
                 };
@@ -359,13 +356,15 @@ impl CapabilityMatrix {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return true;
         }
-        match rule {
-            ParsedRule::Style { conditions, .. } => conditions.iter().all(|cond| match cond {
-                RuleCondition::Supports(sup) => self.evaluate_supports(sup),
-                _ => true,
-            }),
-            ParsedRule::Keyframes(_) | ParsedRule::Property(_) => true,
-        }
+        let conditions = match rule {
+            ParsedRule::Style { conditions, .. }
+            | ParsedRule::Keyframes { conditions, .. }
+            | ParsedRule::Property { conditions, .. } => conditions,
+        };
+        conditions.iter().all(|cond| match cond {
+            RuleCondition::Supports(sup) => self.evaluate_supports(sup),
+            _ => true,
+        })
     }
 
     /// 校验单条解析后的规则（选择器 + 声明）。
@@ -395,20 +394,49 @@ impl CapabilityMatrix {
                     check_rule_condition(cond)?;
                 }
                 self.check_selector_list(selector)?;
+                let has_dynamic_condition = conditions
+                    .iter()
+                    .any(|c| !matches!(c, RuleCondition::Supports(_)))
+                    || selector_has_dynamic_condition(selector);
                 for decl in declarations {
+                    if has_dynamic_condition
+                        && (decl.property.eq_ignore_ascii_case("container-type")
+                            || decl.property.eq_ignore_ascii_case("container"))
+                    {
+                        return Err(CapabilityError::new(
+                            decl.property.clone(),
+                            CapabilityStatus::Unsupported {
+                                reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
+                                suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
+                            },
+                        ));
+                    }
                     self.check_declaration(decl)?;
                 }
                 Ok(())
             }
-            ParsedRule::Keyframes(kf) => Err(CapabilityError::new(
-                format!("@keyframes {}", kf.name),
-                CapabilityStatus::Deferred {
-                    step: "S06",
-                    reason: "custom `@keyframes` animations land in step S06",
-                    suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
-                },
-            )),
-            ParsedRule::Property(_) => Ok(()),
+            ParsedRule::Keyframes {
+                rule: kf,
+                conditions,
+            } => {
+                for cond in conditions {
+                    check_rule_condition(cond)?;
+                }
+                Err(CapabilityError::new(
+                    format!("@keyframes {}", kf.name),
+                    CapabilityStatus::Deferred {
+                        step: "S06",
+                        reason: "custom `@keyframes` animations land in step S06",
+                        suggestion: Some("use built-in `animate-spin` or `animate-pulse` in S01"),
+                    },
+                ))
+            }
+            ParsedRule::Property { conditions, .. } => {
+                for cond in conditions {
+                    check_rule_condition(cond)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -443,6 +471,23 @@ impl CapabilityMatrix {
         }
         Ok(())
     }
+}
+
+/// 判断选择器列表中是否包含动态条件（非 `:scope` 伪类、属性选择器或伪元素）。
+///
+/// 依据 ADR-0075 不变量 8：`container-type` 不可受条件控制。
+fn selector_has_dynamic_condition(list: &SelectorList) -> bool {
+    let compound_conditional = |c: &CompoundSelector| -> bool {
+        c.pseudo_element.is_some()
+            || c.simples.iter().any(|s| match s {
+                SimpleSelector::Attribute(_) => true,
+                SimpleSelector::PseudoClass(pc) => !matches!(pc, PseudoClass::Scope),
+                _ => false,
+            })
+    };
+    list.selectors.iter().any(|sel| {
+        compound_conditional(&sel.head) || sel.tail.iter().any(|(_, c)| compound_conditional(c))
+    })
 }
 
 /// 标准属性在 S01 生产档位下的静态能力映射（严格对齐 S01 引擎核心与 ADR 0073–0079 路线图）。
@@ -548,10 +593,10 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::OverflowWrap
         | P::WordBreak
         | P::TextOverflow
+        | P::WhiteSpace
         | P::Color
         | P::TextDecoration
         | P::TextDecorationLine
-        | P::WebkitLineClamp
         | P::Opacity
         | P::BoxShadow
         | P::Outline
@@ -712,11 +757,11 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::TextUnderlineOffset
         | P::Hyphens
         | P::WebkitHyphens
-        | P::WhiteSpace
         | P::WhiteSpaceCollapse
         | P::TabSize
         | P::WebkitFontSmoothing
         | P::MozOsxFontSmoothing
+        | P::WebkitLineClamp
         | P::WebkitBoxOrient
         | P::UserSelect
         | P::WebkitUserSelect

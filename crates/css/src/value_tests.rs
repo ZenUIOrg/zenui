@@ -107,4 +107,24 @@ fn validates_channel_color_grammars_strictly() {
     assert!(parse_value("rgb(10px 20px 30px)").is_err());
     assert!(parse_value("hsl(120, 50, 50)").is_err());
     assert!(parse_value("hsl(10px 50% 50%)").is_err());
+
+    // `color-mix()` 百分比界限与 0%+0% 组合校验
+    assert!(parse_value("color-mix(in oklab, red -50%, blue 50%)").is_err());
+    assert!(parse_value("color-mix(in oklab, red 200%, blue)").is_err());
+    assert!(parse_value("color-mix(in oklab, red 0%, blue 0%)").is_err());
+    assert!(parse_value("color-mix(in oklab, red 0%, blue 100%)").is_ok());
+
+    // 函数空逗号实参与裸括号/方括号分组保留
+    assert!(parse_value("translate(10px, )").is_err());
+    assert!(parse_value("scale(, 1, , 2, )").is_err());
+    assert!(parse_value("repeat(2, , 1fr)").is_err());
+    assert!(parse_value("light-dark(red, , blue)").is_err());
+    assert!(matches!(
+        parse_value("(flex)").unwrap(),
+        CssValue::ParenBlock(_)
+    ));
+    assert!(matches!(
+        parse_value("[1fr]").unwrap(),
+        CssValue::BracketBlock(_)
+    ));
 }

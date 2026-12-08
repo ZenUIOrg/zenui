@@ -22,7 +22,9 @@ pub(super) fn shadow_opacity_modifier(
         return Some(None);
     };
     match resolve_opacity_modifier(theme, m) {
-        OpacityModifier::Opaque => Some(None),
+        // Tailwind 4.3.5 对阴影 `/100`、`/100%`、`/1` 仍显式发出 `--tw-*-alpha: 100%` 与 `oklab(... / 100%)`
+        // 以覆盖先前规则写入的 `--tw-*-alpha`，只有常规颜色工具才短路省略 `color-mix()`。
+        OpacityModifier::Opaque => Some(Some("100%".to_owned())),
         OpacityModifier::Percent(pct) => Some(Some(pct)),
         OpacityModifier::Invalid => None,
     }
@@ -398,7 +400,7 @@ fn resolve_gradient_interpolation_modifier(modifier: Option<&CandidateModifier>)
             Some(format!("in oklch {trimmed} hue"))
         }
         "srgb" | "srgb-linear" | "display-p3" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "lab"
-        | "oklab" | "xyz" | "xyz-d50" | "xyz-d65" | "hsl" | "hwb" | "lch" | "oklch" | "none" => {
+        | "oklab" | "xyz" | "xyz-d50" | "xyz-d65" | "hsl" | "hwb" | "lch" | "oklch" => {
             Some(format!("in {trimmed}"))
         }
         _ => None,
@@ -419,11 +421,7 @@ pub(super) fn compile_color_and_typography(
                 return None;
             }
             let is_angle = data_type.as_deref() == Some("angle")
-                || (data_type.is_none()
-                    && value
-                        .trim()
-                        .to_ascii_lowercase()
-                        .ends_with(&['g', 'd', 'n'][..]));
+                || (data_type.is_none() && looks_like_css_angle(&value));
             let final_val = if negative {
                 if !is_angle {
                     return None;
@@ -832,6 +830,34 @@ fn looks_like_length(v: &str) -> bool {
         }
     }
     false
+}
+
+fn looks_like_css_angle(v: &str) -> bool {
+    use zenui_css::value::{CalcExpr, CssValue, Unit, parse_value};
+
+    fn calc_has_angle(expr: &CalcExpr) -> bool {
+        match expr {
+            CalcExpr::Dimension { unit, .. } => {
+                matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
+            }
+            CalcExpr::Neg(a) => calc_has_angle(a),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => calc_has_angle(a) || calc_has_angle(b),
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_has_angle),
+            CalcExpr::Clamp(a, b, c) => calc_has_angle(a) || calc_has_angle(b) || calc_has_angle(c),
+            CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Var { .. } => false,
+        }
+    }
+
+    match parse_value(v.trim()) {
+        Ok(CssValue::Dimension { value, unit }) => {
+            value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
+        }
+        Ok(CssValue::Calc(expr)) => calc_has_angle(&expr),
+        _ => false,
+    }
 }
 
 fn looks_like_image(v: &str) -> bool {
