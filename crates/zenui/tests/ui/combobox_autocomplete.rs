@@ -3237,3 +3237,111 @@ fn combobox_and_autocomplete_active_descendant_tracks_canceled_close_and_cancele
         "Autocomplete canceled Enter commit after sync_visible must update active_descendant to Apple"
     );
 }
+
+#[test]
+fn combobox_active_descendant_survives_external_round_trips_and_closed_idle() {
+    use std::rc::Rc;
+    use zenui::ui::combobox::{ComboboxFilter, ComboboxMatches};
+
+    // 1. 关闭态初始观察结算必须无错误、无树修订（零闲置副作用）。
+    let mut idle_rt = Runtime::with_clock(FakeClock::new());
+    idle_rt
+        .mount(move || {
+            view! {
+                <Combobox
+                    label="IdleCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new()}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        })
+        .expect("mount idle combobox");
+    let idle_report = idle_rt.settle_observations().expect("idle obs");
+    assert!(idle_report.errors().is_empty());
+    assert!(
+        !idle_report.changed(),
+        "closed idle Combobox must not dirty the presentation tree on settle_observations"
+    );
+
+    // 2. 外部匹配 signal 两回合往返（["apple","apricot","banana"] -> ["banana"] -> ["apple","apricot","banana"]
+    //    以及 Some -> None -> Some，中间不调 settle_observations）：Apple 卸载后重挂载为新代际 NodeId，
+    //    随后的 settle_observations 必须重绑到 Apple 且无 TurnError。
+    let matches_slot: Rc<RefCell<Option<Signal<Option<ComboboxMatches>>>>> =
+        Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let matches_slot = Rc::clone(&matches_slot);
+        move || {
+            let matches = signal(Some(ComboboxMatches::new(
+                "fr",
+                ["apple", "apricot", "banana"],
+            )));
+            *matches_slot.borrow_mut() = Some(matches);
+            view! {
+                <Combobox
+                    label="RoundTripCombo"
+                    value={ComboboxText::Uncontrolled(String::from("fr"))}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().filter(ComboboxFilter::external(matches))}
+                    handle={ComboboxHandle::new()}
+                />
+            }
+        }
+    })
+    .expect("mount external round-trip combobox");
+
+    let input = rt
+        .presentation()
+        .expect("snapshot")
+        .find_label("RoundTripCombo")
+        .expect("input")
+        .id();
+    let matches_sig = matches_slot.borrow().expect("matches_sig");
+    let scope = rt.task_scope();
+    let set_matches = |rt: &mut Runtime, next: Option<&'static [&'static str]>| {
+        let task = rt.spawn_task(scope, |_| ()).expect("spawn");
+        rt.task_done(task, move |_| {
+            matches_sig.set(next.map(|keys| ComboboxMatches::new("fr", keys.iter().copied())));
+            Ok(())
+        })
+        .expect("task_done");
+        rt.settle_tasks().expect("settle_tasks");
+    };
+
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("open round-trip combobox");
+    let base_obs = rt.settle_observations().expect("base obs");
+    assert!(base_obs.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple")
+    );
+
+    set_matches(&mut rt, Some(&["banana"]));
+    set_matches(&mut rt, Some(&["apple", "apricot", "banana"]));
+    let rt_obs1 = rt.settle_observations().expect("round-trip obs 1");
+    assert!(rt_obs1.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "external match round-trip without intermediate settle_observations must rebind remounted Apple"
+    );
+
+    set_matches(&mut rt, None);
+    set_matches(&mut rt, Some(&["apple", "apricot", "banana"]));
+    let rt_obs2 = rt.settle_observations().expect("round-trip obs 2");
+    assert!(rt_obs2.errors().is_empty());
+    assert_eq!(
+        combo_active_descendant_label(&rt, input).as_deref(),
+        Some("Apple"),
+        "external match Some->None->Some bounce must rebind remounted Apple on settle_observations"
+    );
+}

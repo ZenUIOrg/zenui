@@ -1332,25 +1332,25 @@ pub(crate) fn mount(
                 inner.preferred.set(None);
             }
             inner.reveal_active();
-        } else {
-            inner.was_open.set(false);
+        } else if inner.was_open.replace(false) {
             let _ = inner.input.clear_active_descendant();
         }
     });
     cx.on_cleanup(move || {
         drop(sync_sub);
     })?;
-    // 观察 `(view_open, active)` 的已提交变化：覆盖初始 `open(true)`、过滤放宽后目标行
-    // 挂载完成、以及宿主直接写入受控查询、`recents` 或外部匹配 signal 的场景。
+    // 观察 `(view_open, active)` 的脏变化：直接依赖 runtime memo 脏追踪（不做终点值去重），
+    // 以覆盖初始 `open(true)`、过滤放宽后行重挂载、以及未间隔 `settle_observations` 的
+    // 多步/往返直接 signal 写入；关闭态保持零副作用。
     if let Some(view_open) = inner.controller.view_open_signal() {
-        let last_key = RefCell::new(None::<(bool, Option<usize>)>);
+        let last_open = Cell::new(initial_open);
         let parity = Cell::new(false);
         let active_memo = inner.active;
         let active_tick = cx.memo(move || {
-            let key = (view_open.get(), active_memo.get());
-            let mut last = last_key.borrow_mut();
-            if last.as_ref() != Some(&key) {
-                *last = Some(key);
+            let open = view_open.get();
+            let _ = active_memo.get();
+            if open || last_open.replace(false) {
+                last_open.set(open);
                 parity.set(!parity.get());
             }
             parity.get()
@@ -1599,6 +1599,9 @@ impl PaletteInner {
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
         self.controller.notify_select(key.clone(), details.clone());
         if details.is_canceled() {
+            if self.is_open() {
+                self.reveal_active();
+            }
             return;
         }
         let update = self.model.borrow_mut().replace(key);

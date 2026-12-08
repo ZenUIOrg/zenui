@@ -551,18 +551,16 @@ pub(crate) fn mount(
         })?;
         *inner.observation.borrow_mut() = Some(observation);
     }
-    // 观察 `(open, visible)` 的已提交变化：覆盖初始 `open(true)`、过滤放宽后目标行
-    // 挂载完成、以及外部匹配 signal 更新后的活动行与 `active_descendant` 同步。
-    let last_obs = RefCell::new(None::<(bool, Vec<usize>, bool)>);
+    // 观察 `(open, visible)` 的脏变化：直接依赖 runtime memo 脏追踪（不做终点值去重），
+    // 以覆盖初始 `open(true)`、过滤放宽后行重挂载、以及未间隔 `settle_observations` 的
+    // 外部匹配 signal 往返写入；关闭态保持零副作用。
     let obs_parity = Cell::new(false);
     let obs_open = inner.open;
     let obs_visible = inner.visible;
     let active_tick = cx.memo(move || {
-        let visible = obs_visible.get();
-        let key = (obs_open.get(), visible.options, visible.pending);
-        let mut last = last_obs.borrow_mut();
-        if last.as_ref() != Some(&key) {
-            *last = Some(key);
+        let open = obs_open.get();
+        let _ = obs_visible.get();
+        if open {
             obs_parity.set(!obs_parity.get());
         }
         obs_parity.get()
@@ -1516,15 +1514,25 @@ impl ComboboxInner {
                 self.reveal_active();
             }
         } else {
+            let visible_changed = self.sync_visible();
             let Some(slot) = self.options.get(index) else {
+                if visible_changed && self.is_open() {
+                    self.reveal_active();
+                }
                 return;
             };
             if slot.disabled {
+                if visible_changed && self.is_open() {
+                    self.reveal_active();
+                }
                 return;
             }
             self.sync_controlled_selection();
             if self.model.borrow().is_selected(&slot.key) {
                 self.clear_selection(true, ChangeReason::ItemPress, source);
+            }
+            if visible_changed && self.is_open() {
+                self.reveal_active();
             }
         }
     }

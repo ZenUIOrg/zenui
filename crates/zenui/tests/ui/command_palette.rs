@@ -1347,3 +1347,117 @@ fn command_palette_active_descendant_updates_when_execute_close_is_canceled() {
         "keeping palette open after executing Close file must update active_descendant to Close file"
     );
 }
+
+#[test]
+fn command_palette_active_descendant_survives_direct_signal_round_trips_blur_and_closed_idle() {
+    use std::rc::Rc;
+
+    // 1. 关闭态初始观察结算必须无错误、无树修订（零闲置副作用）。
+    let mut idle_rt = mount(CommandPaletteOptions::default());
+    let idle_report = idle_rt.settle_observations().expect("idle obs");
+    assert!(idle_report.errors().is_empty(), "idle obs has no errors");
+    assert!(
+        !idle_report.changed(),
+        "closed idle CommandPalette must not dirty the presentation tree on settle_observations"
+    );
+
+    // 2. 直接写受控 query 往返（"" -> "close" -> ""，中间不调 settle_observations）：
+    //    Open file 卸载并重挂载为新代际 NodeId，随后 settle_observations 必须重绑到 Open file。
+    let q_slot: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let q_slot = Rc::clone(&q_slot);
+        move || {
+            let query_sig = signal(String::new());
+            *q_slot.borrow_mut() = Some(query_sig);
+            let controller = CommandPaletteController::new(
+                CommandPaletteOptions::default().open(true).query(query_sig),
+            )?;
+            view! {
+                <CommandPalette label="Commands" commands={commands()} controller={controller} />
+            }
+        }
+    })
+    .expect("mount direct round-trip palette");
+
+    let input = input_id(&rt);
+    let query_sig = q_slot.borrow().expect("query_sig");
+    let first_obs = rt.settle_observations().expect("first obs");
+    assert!(first_obs.errors().is_empty());
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Open file")
+    );
+    let scope = rt.task_scope();
+    let set_q = |rt: &mut Runtime, next: &'static str| {
+        let task = rt.spawn_task(scope, |_| ()).expect("spawn");
+        rt.task_done(task, move |_| {
+            query_sig.set(String::from(next));
+            Ok(())
+        })
+        .expect("task_done");
+        rt.settle_tasks().expect("settle_tasks");
+    };
+    set_q(&mut rt, "close");
+    set_q(&mut rt, "");
+    let round_trip_obs = rt.settle_observations().expect("round-trip obs");
+    assert!(round_trip_obs.errors().is_empty());
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Open file"),
+        "direct controlled query round-trip must rebind remounted Open file on settle_observations"
+    );
+
+    // 3. ArrowDown 移到 Close file 后不经 settle_observations，直接写 query_sig = "open"
+    //    （终点回到 Open file 且 Open file 未卸载）：settle_observations 必须重绑到 Open file。
+    rt.keydown_node(input, Key::ArrowDown)
+        .expect("move to Close file");
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Close file")
+    );
+    set_q(&mut rt, "open");
+    let bounce_obs = rt.settle_observations().expect("bounce obs");
+    assert!(bounce_obs.errors().is_empty());
+    assert_eq!(
+        palette_active_descendant_label(&rt, input).as_deref(),
+        Some("Open file"),
+        "ArrowDown followed by direct query narrowing back to Open file must rebind on settle_observations"
+    );
+
+    // 4. 打开态失焦（模态作用域立即把焦点拉回输入触发 input_blur -> input_focus）：
+    //    由于面板未关闭，不得重置键盘位置 preferred；关闭再重开后才重置回 Open file。
+    let mut blur_rt = mount(CommandPaletteOptions::default());
+    open(&mut blur_rt);
+    let blur_input = input_id(&blur_rt);
+    blur_rt
+        .keydown_node(blur_input, Key::ArrowDown)
+        .expect("move to Close file");
+    assert_eq!(
+        palette_active_descendant_label(&blur_rt, blur_input).as_deref(),
+        Some("Close file")
+    );
+    blur_rt.blur_node(blur_input).expect("blur while open");
+    assert_eq!(
+        palette_active_descendant_label(&blur_rt, blur_input).as_deref(),
+        Some("Close file"),
+        "modal refocus after blur while palette stays open must preserve keyboard position and active_descendant"
+    );
+    blur_rt
+        .dispatch_intent(Intent::keydown_with(
+            blur_input,
+            Key::Escape,
+            Code::Other(0),
+            Modifiers::new(false, false, false, false),
+            false,
+        ))
+        .expect("close palette");
+    assert_eq!(overlay_open(&blur_rt), Some(false));
+    open(&mut blur_rt);
+    let reopened_input = input_id(&blur_rt);
+    assert_eq!(
+        palette_active_descendant_label(&blur_rt, reopened_input).as_deref(),
+        Some("Open file"),
+        "closing and reopening resets previous keyboard position back to Open file"
+    );
+}
