@@ -217,7 +217,7 @@ impl CapabilityMatrix {
                 let Ok(list) = parse_selector_list(sel, sel_profile) else {
                     return false;
                 };
-                self.check_selector_list(&list).is_ok()
+                list.selectors.len() == 1 && self.check_selector_list(&list).is_ok()
             },
         )
     }
@@ -348,6 +348,18 @@ impl CapabilityMatrix {
         Ok(())
     }
 
+    /// 校验单条规则条件（`@media`、`@container`、`@supports`、`@starting-style`）。
+    ///
+    /// # Errors
+    ///
+    /// 当条件超出当前能力矩阵允许范围时返回 [`CapabilityError`]。
+    pub fn check_rule_condition(self, cond: &RuleCondition) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return Ok(());
+        }
+        check_rule_condition(cond)
+    }
+
     /// 判断单条规则的全部 `@supports` 条件在当前能力矩阵下是否全部成立。
     ///
     /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。S01 展开期与下沉期
@@ -453,6 +465,7 @@ impl CapabilityMatrix {
             return Ok(());
         }
         sheet.rules.retain(|rule| self.rule_supports_active(rule));
+        sheet.rebuild_hooks();
         self.check_sheet(sheet)
     }
 

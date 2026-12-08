@@ -1146,13 +1146,21 @@ fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, Pa
 
 fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
     // 校验 `An+B` 词法边界：系数与 `n` 之间不得有空白（`2 n + 1` 非法，`2n + 1` 合法），
-    // `+/-` 与 `n` 之间同样不得出现数字/空白拆段。
+    // 前导一元正负号与后续项之间同样不得有空白（`+ 3`、`- n` 非法）。
     let mut text = String::new();
     let mut prev_was_number = false;
     let mut saw_ws_since_number = false;
+    let mut saw_n = false;
+    let mut prev_was_unary_sign = false;
     for tok in tokens {
         match &tok.token {
             CssToken::Whitespace => {
+                if prev_was_unary_sign {
+                    return Err(ParseError::new(
+                        "unexpected whitespace after unary sign in `An+B`",
+                        tok.span.offset,
+                    ));
+                }
                 if prev_was_number {
                     saw_ws_since_number = true;
                 }
@@ -1166,7 +1174,12 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
                 }
                 prev_was_number = false;
                 saw_ws_since_number = false;
-                text.push_str(&s.to_ascii_lowercase());
+                prev_was_unary_sign = false;
+                let lower = s.to_ascii_lowercase();
+                if lower.contains('n') {
+                    saw_n = true;
+                }
+                text.push_str(&lower);
             }
             CssToken::Number {
                 raw, is_int: true, ..
@@ -1179,6 +1192,7 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
                 }
                 prev_was_number = true;
                 saw_ws_since_number = false;
+                prev_was_unary_sign = false;
                 text.push_str(raw);
             }
             CssToken::Dimension { raw, unit, .. } => {
@@ -1190,12 +1204,18 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
                 }
                 prev_was_number = false;
                 saw_ws_since_number = false;
+                prev_was_unary_sign = false;
+                let lower = unit.to_ascii_lowercase();
+                if lower.contains('n') {
+                    saw_n = true;
+                }
                 text.push_str(raw);
-                text.push_str(&unit.to_ascii_lowercase());
+                text.push_str(&lower);
             }
             CssToken::Delim(c @ ('+' | '-')) => {
                 prev_was_number = false;
                 saw_ws_since_number = false;
+                prev_was_unary_sign = !saw_n;
                 text.push(*c);
             }
             _ => {
@@ -1320,10 +1340,14 @@ mod tests {
         assert_eq!(parse_flag("[data-k=v S]"), AttrCaseSensitivity::Sensitive);
         assert!(parse_complex_selector("[data-k=v x]", SelectorProfile::Restricted).is_err());
 
-        // 伪元素不得出现在组合符之前，`An+B` 系数与 `n` 之间不得有空白。
+        // 伪元素不得出现在组合符之前，`An+B` 系数与 `n` 或前导一元符号之后不得有空白。
         assert!(parse_selector_list(".a::before .b", SelectorProfile::FullCascade).is_err());
         assert!(parse_selector_list(".a::after > .b", SelectorProfile::FullCascade).is_err());
         assert!(parse_an_plus_b(&tokenize("2 n + 1").unwrap(), 0).is_err());
+        assert!(parse_an_plus_b(&tokenize("+ 3").unwrap(), 0).is_err());
+        assert!(parse_an_plus_b(&tokenize("- n").unwrap(), 0).is_err());
         assert!(parse_an_plus_b(&tokenize("2n + 1").unwrap(), 0).is_ok());
+        assert!(parse_an_plus_b(&tokenize("+n").unwrap(), 0).is_ok());
+        assert!(parse_an_plus_b(&tokenize("-n + 3").unwrap(), 0).is_ok());
     }
 }

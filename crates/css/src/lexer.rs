@@ -326,6 +326,8 @@ fn normalize_rust_literal(lit: &str) -> Result<Cow<'_, str>, ParseError> {
                         out.push('"');
                         trailing_backslashes = 0;
                     }
+                    // 原始字符串内奇数个 `\` 紧接真实换行/回车/换页时，需先补 1 个 `\` 转义字面反斜杠，
+                    // 再追加 `\A ` / `\D ` / `\C `（共产生 3 个反斜杠 `\\\A `，CSS 词法器解码为 `\` + 换行）。
                     '\n' => {
                         if trailing_backslashes & 1 == 1 {
                             out.push('\\');

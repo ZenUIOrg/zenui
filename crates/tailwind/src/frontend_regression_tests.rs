@@ -1176,3 +1176,100 @@ fn round5_utf8_opacity_supports_and_s01_utility_fixes() {
         CapabilityStatus::Deferred { step: "S03", .. }
     ));
 }
+
+#[test]
+fn round6_at_rule_injection_compound_and_grammar_regressions() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 任意 `@` 规则花括号/分号注入绕过必须被闭默认拒绝。
+    for injected in [
+        "[@starting-style{}@media(width>=1px)]:p-4",
+        "not-[@starting-style{}@media(width>=1px)]:p-4",
+        "[@media(prefers-color-scheme:neon){}@media(width>=1px)]:p-4",
+        "[@media(width>=var(--bp)){}@media(width>=1px)]:p-4",
+        "[@container(width>=var(--bp)){}@media(width>=1px)]:p-4",
+        "[@media(width>=1px){}@supports(display:bogus)]:p-4",
+        "[@supports(display:flex){}@media(width>=1px)]:p-4",
+        "[@starting-style_foo]:p-4",
+    ] {
+        let err = ds
+            .compile_checked(injected, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("injected at-rule `{injected}` must be rejected"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{injected}` should be Unsupported, got {:?}",
+            err.status
+        );
+    }
+
+    // 2. 选择器复合变体（group/peer/has/in）包裹任意 at-rule 变体与 Tailwind 4.3.5 一致返回 None。
+    for bad_compound in [
+        "group-md:p-4",
+        "peer-md:p-4",
+        "has-dark:p-4",
+        "in-dark:p-4",
+        "has-@md:p-4",
+        "group-[@media(width>=48rem)]:p-4",
+        "peer-[@container(width>=30rem)]:p-4",
+        "in-[@media(width>=48rem)]:p-4",
+        "has-not-[@media(width>=48rem)]:p-4",
+        "has-[@media(width>=48rem)]:p-4",
+        "bg-red-500/[50_%]",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_compound).is_none(),
+            "`{bad_compound}` must compile to None"
+        );
+    }
+    let mut custom_bp = DesignSystem::with_theme_overrides(&[("--breakpoint-tablet", "50rem")]);
+    assert!(custom_bp.compile_candidate("group-tablet:p-4").is_none());
+    assert!(custom_bp.compile_candidate("not-tablet:p-4").is_some());
+
+    // 3. 受限复合选择器 `not-[.foo]`、`has-[.foo]`、`has-[>view]` 正常通过 CURRENT 门禁。
+    for ok_sel in ["not-[.foo]:p-4", "has-[.foo]:p-4", "has-[>view]:p-4"] {
+        assert!(
+            ds.compile_checked(ok_sel, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_sel}` should pass CURRENT"
+        );
+    }
+
+    // 4. `container` 无 `/` 简写与 `line-clamp-2` 均按步骤延后，非法过渡/阴影/无单位 0 均被拒绝。
+    assert!(matches!(
+        ds.compile_checked("[container:inline-size]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S02", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("[container:sidebar]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S02", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("line-clamp-2", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    for bad_decl in [
+        "transition-[color,initial]",
+        "transition-[none,color]",
+        "[transition-duration:0]",
+        "[rotate:0]",
+        "[box-shadow:2px_red_4px]",
+        "[container:and]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_decl, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_decl}` must be Unsupported in S01"
+        );
+    }
+}

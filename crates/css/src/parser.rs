@@ -88,6 +88,18 @@ pub struct ParsedSheet {
     pub layer_order: Vec<String>,
 }
 
+impl ParsedSheet {
+    /// 按当前保留的样式规则（按首次出现顺序）重新收集 class hook 列表。
+    pub fn rebuild_hooks(&mut self) {
+        self.hooks.clear();
+        for rule in &self.rules {
+            if let ParsedRule::Style { selector, .. } = rule {
+                selector.collect_class_hooks(&mut self.hooks);
+            }
+        }
+    }
+}
+
 /// 解析 inline `style="…"` 声明列表。
 ///
 /// # Errors

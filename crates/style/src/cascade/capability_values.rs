@@ -116,7 +116,6 @@ pub(super) fn is_time_unit(unit: &Unit) -> bool {
 pub(super) fn is_angle_value(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
-        CssValue::Number(n) => *n == 0.0,
         CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Angle, true),
         CssValue::Var { .. } => true,
         _ => false,
@@ -809,6 +808,15 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
                 Some("use `display: flex`, `display: grid`, or `display: none` in S01"),
             ));
         }
+        if kw == "-webkit-box" {
+            return Err(deferred(
+                "display",
+                raw_value,
+                "S03",
+                "`display: -webkit-box` line clamping (`line-clamp-*`) lands with extended typography in step S03",
+                Some("use `truncate` or `display: flex` in S01"),
+            ));
+        }
     }
     Err(unsupported(
         "display",
@@ -932,7 +940,7 @@ fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<()
             "container",
             raw_value,
             "invalid `container` shorthand",
-            "use `container: <name> / inline-size` or `container: inline-size`",
+            "use `container: <name> / inline-size` or `container-type: inline-size`",
         ));
     };
     if let Some(slash) = items.iter().position(|v| matches!(v, CssValue::Delim('/'))) {
@@ -957,14 +965,15 @@ fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<()
         check_s01_container_name(&name_val, raw_value)?;
         return check_s01_container_type("container", &types[0], raw_value);
     }
-    if items.len() == 1 {
-        return check_s01_container_type("container", &items[0], raw_value);
-    }
-    Err(unsupported(
+    // CSS Containment Level 3：`container: <name>` 省略 `/ <type>` 时等价于把 `container-type`
+    // 重置为 `normal`，因此合法容器名在 S01 属于 S02 延后项而非 `container-type`。
+    check_s01_container_name(value, raw_value)?;
+    Err(deferred(
         "container",
         raw_value,
-        "invalid `container` shorthand",
-        "use `container: <name> / inline-size` or `container-type: inline-size`",
+        "S02",
+        "omitting `/ <container-type>` in `container` resets `container-type` to `normal`, which lands in step S02",
+        Some("use `container: <name> / inline-size` or `container-type: inline-size` in S01"),
     ))
 }
 

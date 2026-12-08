@@ -961,4 +961,102 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     let paren_decl = &parse_inline_style("--raw: (flex) [10px];").unwrap()[0];
     let compact = Decl::try_from_parsed(paren_decl).unwrap();
     assert_eq!(compact.value.to_css_value(), paren_decl.value);
+
+    // Round-6：事务性自定义属性驻留、剪枝后 hooks 同步、`container` 简写、
+    // `transition-property` 列表、`box-shadow` 连续长度、无单位 0 拒绝与单选择器 `@supports`。
+    let nan_custom = zenui_css::parser::ParsedDeclaration {
+        property: "--poison-nan-round6".to_owned(),
+        value: zenui_css::value::CssValue::Number(f64::NAN),
+        raw_value: "NaN".to_owned(),
+        important: false,
+    };
+    assert_eq!(
+        Decl::try_from_parsed(&nan_custom),
+        Err(DeclInternError::NonFiniteNumber)
+    );
+    assert!(
+        !super::property::is_custom_interned("--poison-nan-round6"),
+        "failed Value conversion must not intern custom property name"
+    );
+
+    let mut ghost_sheet = parse_stylesheet(
+        "@supports (display: bogus) { .ghost { color: red; } } .alive { display: flex; }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert_eq!(ghost_sheet.hooks, vec!["ghost", "alive"]);
+    CapabilityMatrix::CURRENT
+        .check_and_prune_sheet(&mut ghost_sheet)
+        .unwrap();
+    assert_eq!(ghost_sheet.rules.len(), 1);
+    assert_eq!(ghost_sheet.hooks, vec!["alive"]);
+
+    // `container` 简写省略 `/` 表示 `container-name` + `container-type: normal`（S02）。
+    for deferred_c in [
+        "container: inline-size",
+        "container: size",
+        "container: sidebar",
+    ] {
+        assert!(
+            matches!(
+                check_decl(deferred_c).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S02", .. }
+            ),
+            "`{deferred_c}` should be Deferred(S02)"
+        );
+    }
+    assert!(matches!(
+        check_decl("container: and").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(check_decl("container: card / inline-size").is_ok());
+
+    // `display: -webkit-box` 对齐 S03（`line-clamp-*`）。
+    assert!(matches!(
+        check_decl("display: -webkit-box").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // `transition-property` 拒绝列表内 `none`/CSS-wide/非标识符，无单位 `0` 与不连续阴影长度被拒。
+    for bad_r6 in [
+        "transition-property: color, initial",
+        "transition-property: color, inherit",
+        "transition-property: none, color",
+        "transition-property: none, none",
+        "transition-property: width, initial",
+        "transition-property: 123px",
+        "transition-duration: 0",
+        "rotate: 0",
+        "transform: rotate(0)",
+        "box-shadow: 2px red 4px",
+        "box-shadow: 2px 4px red var(--extra)",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_r6).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_r6}` must be Unsupported in S01, got {:?}",
+            check_decl(bad_r6)
+        );
+    }
+    assert!(check_decl("transition-property: none").is_ok());
+    assert!(check_decl("transition-property: initial").is_ok());
+    assert!(check_decl("transition: none 150ms").is_ok());
+    assert!(check_decl("transition-duration: 0ms").is_ok());
+    assert!(check_decl("rotate: 0deg").is_ok());
+    assert!(check_decl("box-shadow: red 2px 4px").is_ok());
+    assert!(check_decl("box-shadow: 2px 4px red").is_ok());
+
+    // `@supports selector(...)` 仅接受单个复杂选择器（拒绝逗号列表）。
+    let multi_sel_sup = zenui_css::at_rule::parse_supports_condition(
+        "selector(.a, .b)",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(!CapabilityMatrix::CURRENT.evaluate_supports(&multi_sel_sup));
+    let single_sel_sup =
+        zenui_css::at_rule::parse_supports_condition("selector(.a)", SelectorProfile::Restricted)
+            .unwrap();
+    assert!(CapabilityMatrix::CURRENT.evaluate_supports(&single_sel_sup));
 }

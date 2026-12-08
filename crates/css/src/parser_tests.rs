@@ -577,29 +577,37 @@ fn parse_css_tokens_raw_string_preserves_backslash_before_newline() {
     use crate::lexer::MacroToken as Mt;
     use crate::syntax::Delimiter;
 
-    let raw_lit = "r\"foo\\\nbar\"";
-    let tokens = vec![
-        Mt::punct('.', false),
-        Mt::ident("a", false),
-        Mt::group(
-            Delimiter::Brace,
-            vec![
-                Mt::ident("content", true),
-                Mt::punct(':', false),
-                Mt::literal(raw_lit, true),
-                Mt::punct(';', false),
-            ],
-            true,
-        ),
-    ];
-    let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
-    let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
-        panic!("expected style rule");
-    };
-    assert_eq!(
-        declarations[0].value,
-        CssValue::String("foo\\\nbar".to_owned())
-    );
+    for (raw_lit, expected) in [
+        ("r\"foo\nbar\"", "foo\nbar"),
+        ("r\"foo\\\nbar\"", "foo\\\nbar"),
+        ("r\"foo\\\\\nbar\"", "foo\\\nbar"),
+        ("r\"foo\\\rbar\"", "foo\\\rbar"),
+        ("r\"foo\\\x0Cbar\"", "foo\\\x0Cbar"),
+    ] {
+        let tokens = vec![
+            Mt::punct('.', false),
+            Mt::ident("a", false),
+            Mt::group(
+                Delimiter::Brace,
+                vec![
+                    Mt::ident("content", true),
+                    Mt::punct(':', false),
+                    Mt::literal(raw_lit, true),
+                    Mt::punct(';', false),
+                ],
+                true,
+            ),
+        ];
+        let sheet = parse_css_tokens(&tokens, SelectorProfile::Restricted).unwrap();
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule");
+        };
+        assert_eq!(
+            declarations[0].value,
+            CssValue::String(expected.to_owned()),
+            "raw literal `{raw_lit}` mismatch"
+        );
+    }
 }
 
 #[test]

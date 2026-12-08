@@ -18,7 +18,9 @@ use zenui_css::value::{
     SystemColor, Unit, lookup_named_color_index, named_color_by_index,
 };
 
-use super::property::{InternCapacityError, PropertyId, PropertyInternError};
+use super::property::{
+    CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
+};
 
 /// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
 pub const MAX_INTERNED_VALUES: usize = 131_072;
@@ -487,12 +489,32 @@ impl Decl {
 
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
     ///
+    /// 在写入全局自定义属性驻留表之前先完成属性校验、容量预检与值转换，
+    /// 避免被拒绝的声明（如含 `NaN` 或触发值池上限）污染全局属性驻留表。
+    ///
     /// # Errors
     ///
-    /// 驻留容量超限或遇到 `NaN` 数值时返回 [`DeclInternError`]。
+    /// 属性未收录、驻留容量超限或遇到 `NaN` 数值时返回 [`DeclInternError`]。
     pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
-        let property = PropertyId::try_from_css_name(&decl.property)?;
+        let std_prop = if decl.property.starts_with("--") {
+            CustomPropId::check_capacity_for(&decl.property)?;
+            None
+        } else {
+            let lower = if decl.property.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(decl.property.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(decl.property.as_str())
+            };
+            let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
+                return Err(DeclInternError::UnknownProperty(decl.property.clone()));
+            };
+            Some(std_prop)
+        };
         let value = Value::try_from_css(&decl.value)?;
+        let property = match std_prop {
+            Some(p) => PropertyId::Standard(p),
+            None => PropertyId::Custom(CustomPropId::try_intern(&decl.property)?),
+        };
         Ok(Self {
             property,
             value,

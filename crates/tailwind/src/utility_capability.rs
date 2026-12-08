@@ -1,8 +1,8 @@
 //! Tailwind 候选变体链与 AST 节点的能力矩阵校验与 `@supports` 静态裁剪。
 
-use zenui_css::at_rule::parse_supports_condition;
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::parser::{ParsedRule, RuleCondition, parse_inline_style, parse_stylesheet};
+use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::parser::{RuleCondition, parse_inline_style};
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
@@ -12,12 +12,15 @@ use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
 };
 
-use crate::order::{AstNode, Variant, VariantModifier, VariantValue, VariantValueKind};
+use crate::order::{
+    AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VariantCtx {
     pub(crate) in_has: bool,
     pub(crate) in_not: bool,
+    pub(crate) in_selector_compound: bool,
 }
 
 /// ASCII 大小写无关剥离 `@supports` 前缀，并要求紧随空白或 `(` 边界（UTF-8 安全）。
@@ -34,13 +37,50 @@ pub(crate) fn strip_at_supports_prefix(trimmed: &str) -> Option<&str> {
     }
 }
 
-/// 判断变体或其嵌套内层是否为 `@supports` 条件（用于阻止 `group-supports-*` 等非法组合）。
-pub(crate) fn variant_wraps_supports(v: &Variant) -> bool {
+fn is_static_at_rule_variant_name(root: &str, registry: Option<&VariantRegistry>) -> bool {
+    if matches!(
+        root,
+        "motion-safe"
+            | "motion-reduce"
+            | "contrast-more"
+            | "contrast-less"
+            | "portrait"
+            | "landscape"
+            | "dark"
+            | "starting"
+            | "print"
+            | "forced-colors"
+            | "inverted-colors"
+            | "pointer-none"
+            | "pointer-coarse"
+            | "pointer-fine"
+            | "any-pointer-none"
+            | "any-pointer-coarse"
+            | "any-pointer-fine"
+            | "noscript"
+            | "scripting"
+    ) {
+        return true;
+    }
+    match registry {
+        Some(reg) => reg.breakpoint_value(root).is_some(),
+        None => matches!(root, "sm" | "md" | "lg" | "xl" | "2xl"),
+    }
+}
+
+/// 判断变体或其嵌套内层是否为 at-rule 条件（`@media`/`@container`/`@supports`/`@starting-style`、
+/// 断点或媒体静态变体），用于阻止 `group-*`/`peer-*`/`has-*`/`in-*` 包裹非选择器条件。
+pub(crate) fn variant_wraps_at_rule(v: &Variant, registry: Option<&VariantRegistry>) -> bool {
     match v {
-        Variant::Functional { root, .. } => root == "supports",
-        Variant::Arbitrary { selector, .. } => strip_at_supports_prefix(selector.trim()).is_some(),
-        Variant::Compound { variant, .. } => variant_wraps_supports(variant),
-        Variant::Static { .. } => false,
+        Variant::Functional { root, .. } => {
+            matches!(
+                root.as_str(),
+                "supports" | "min" | "max" | "@" | "@min" | "@max"
+            )
+        }
+        Variant::Arbitrary { selector, .. } => selector.trim().starts_with('@'),
+        Variant::Static { root } => is_static_at_rule_variant_name(root, registry),
+        Variant::Compound { variant, .. } => variant_wraps_at_rule(variant, registry),
     }
 }
 
@@ -234,6 +274,17 @@ pub(crate) fn check_variant_capability_ctx(
             _ => Ok(()),
         },
         Variant::Compound { root, variant, .. } => {
+            if matches!(root.as_str(), "group" | "peer" | "has" | "in")
+                && variant_wraps_at_rule(variant, None)
+            {
+                return Err(CapabilityError::new(
+                    format!("{root}-*"),
+                    CapabilityStatus::Unsupported {
+                        reason: "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap at-rule variants (`@media`, `@container`, `@supports`, breakpoints, `dark`, etc.)",
+                        suggestion: "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*` (e.g. `md:group-hover:…`)",
+                    },
+                ));
+            }
             if root == "has" && ctx.in_has {
                 return Err(CapabilityError::new(
                     "has-has-*",
@@ -268,6 +319,15 @@ pub(crate) fn check_variant_capability_ctx(
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
                 if selector.trim().starts_with('@') {
+                    if ctx.in_selector_compound {
+                        return Err(CapabilityError::new(
+                            format!("not-[{selector}]"),
+                            CapabilityStatus::Unsupported {
+                                reason: "at-rule variants cannot appear inside selector compound variants (`group`, `peer`, `has`, `in`)",
+                                suggestion: "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*`",
+                            },
+                        ));
+                    }
                     return check_arbitrary_variant(selector, matrix, ctx.in_has);
                 }
                 return check_single_pseudo_selector(
@@ -282,6 +342,8 @@ pub(crate) fn check_variant_capability_ctx(
             let next_ctx = VariantCtx {
                 in_has: ctx.in_has || root == "has",
                 in_not: ctx.in_not || root == "not",
+                in_selector_compound: ctx.in_selector_compound
+                    || matches!(root.as_str(), "group" | "peer" | "has" | "in"),
             };
             check_variant_capability_ctx(variant, matrix, next_ctx)
         }
@@ -329,23 +391,102 @@ fn check_single_pseudo_selector(
     Ok(())
 }
 
-fn check_synthesized_at_rule(
-    synthetic: &str,
+fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.token,
+            CssToken::LeftBrace | CssToken::RightBrace | CssToken::Semicolon
+        )
+    })
+}
+
+/// 直接按词法流校验单条 at-rule 前奏，拒绝 `{`/`}`/`;` 注入，不经字符串拼接合成样式表。
+fn check_single_at_rule_prelude(
+    raw: &str,
     label: &str,
     reason: &'static str,
     suggestion: &'static str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    let sheet = parse_stylesheet(synthetic, SelectorProfile::Restricted).map_err(|_| {
+    let tokens = tokenize(raw).map_err(|_| {
         CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
     })?;
-    if sheet.rules.len() != 1 {
+    if has_forbidden_prelude_tokens(&tokens) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "at-rule prelude must not contain `{`, `}`, or `;`",
+                suggestion,
+            },
+        ));
+    }
+    let Some(first) = tokens
+        .iter()
+        .find(|t| !matches!(t.token, CssToken::Whitespace))
+    else {
         return Err(CapabilityError::new(
             label,
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
+    };
+    let CssToken::AtKeyword(kw) = &first.token else {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    };
+    let params = raw[first.span.offset + first.span.len..].trim();
+    match kw.to_ascii_lowercase().as_str() {
+        "starting-style" => {
+            if !params.is_empty() {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "`@starting-style` does not accept a prelude",
+                        suggestion: "write `[@starting-style]` without trailing tokens",
+                    },
+                ));
+            }
+            Err(CapabilityError::new(
+                label,
+                CapabilityStatus::Deferred {
+                    step: "S06",
+                    reason: "`@starting-style` entry transitions land in step S06",
+                    suggestion: None,
+                },
+            ))
+        }
+        "media" => {
+            let list =
+                parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                })?;
+            matrix.check_rule_condition(&RuleCondition::Media(list))
+        }
+        "container" => {
+            let cq = parse_container_query(params, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            matrix.check_rule_condition(&RuleCondition::Container(cq))
+        }
+        "supports" => {
+            let _ =
+                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                })?;
+            Ok(())
+        }
+        _ => Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        )),
     }
-    matrix.check_sheet(&sheet)
 }
 
 fn check_single_length_condition(
@@ -357,7 +498,16 @@ fn check_single_length_condition(
     suggestion: &'static str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    // 先直接解析单个 CSS 值，彻底阻止 `)` / `,` / `and (...)` 括号逃逸注入。
+    // 先直接词法与单值解析，彻底阻止 `{` / `}` / `;` / `)` / `,` / `and (...)` 注入。
+    let raw_tokens = tokenize(raw).map_err(|_| {
+        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+    })?;
+    if has_forbidden_prelude_tokens(&raw_tokens) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        ));
+    }
     let parsed_val = parse_value(raw).map_err(|_| {
         CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
     })?;
@@ -370,30 +520,40 @@ fn check_single_length_condition(
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
     }
-    let synthetic = format!("{at_keyword} (width {op} {raw}) {{ .probe {{ color: red; }} }}");
-    let sheet = parse_stylesheet(&synthetic, SelectorProfile::Restricted).map_err(|_| {
-        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-    })?;
-    let single_feature = matches!(
-        sheet.rules.as_slice(),
-        [ParsedRule::Style { conditions, .. }]
-            if match conditions.as_slice() {
-                [RuleCondition::Media(mq)] => {
-                    mq.queries.len() == 1 && mq.queries[0].features.len() == 1
-                }
-                [RuleCondition::Container(cq)] => {
-                    cq.name.is_none() && cq.features.len() == 1
-                }
-                _ => false,
+    let expr = format!("(width {op} {raw})");
+    let cond = match at_keyword {
+        "@media" => {
+            let mq = parse_media_query_list(&expr, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            if mq.queries.len() != 1 || mq.queries[0].features.len() != 1 {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
             }
-    );
-    if !single_feature {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        ));
-    }
-    matrix.check_sheet(&sheet)
+            RuleCondition::Media(mq)
+        }
+        "@container" => {
+            let cq = parse_container_query(&expr, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            if cq.name.is_some() || cq.features.len() != 1 {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
+            }
+            RuleCondition::Container(cq)
+        }
+        _ => {
+            return Err(CapabilityError::new(
+                label,
+                CapabilityStatus::Unsupported { reason, suggestion },
+            ));
+        }
+    };
+    matrix.check_rule_condition(&cond)
 }
 
 fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
@@ -603,9 +763,8 @@ fn check_arbitrary_variant(
         ));
     }
     if trimmed.starts_with('@') {
-        let synthetic = format!("{trimmed} {{ .probe {{ color: red; }} }}");
-        return check_synthesized_at_rule(
-            &synthetic,
+        return check_single_at_rule_prelude(
+            trimmed,
             &format!("[{selector}]"),
             "arbitrary at-rule variant is not supported in ZenUI",
             "use supported `@media`, `@container`, or `@supports` queries",
@@ -867,10 +1026,10 @@ pub(crate) fn check_ast_nodes_capability(
                     }
                     forbid_container_type
                 } else if matches!(lower.as_str(), "@media" | "@container") {
-                    let synthetic = format!("{name} {params} {{ .probe {{ color: red; }} }}");
-                    check_synthesized_at_rule(
-                        &synthetic,
-                        &format!("{name} {params}"),
+                    let prelude = format!("{name} {params}");
+                    check_single_at_rule_prelude(
+                        &prelude,
+                        &prelude,
                         "unsupported at-rule condition emitted by utility",
                         "use supported `@media`, `@container`, or `@supports` queries",
                         matrix,

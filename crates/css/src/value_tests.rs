@@ -127,4 +127,12 @@ fn validates_channel_color_grammars_strictly() {
         parse_value("[1fr]").unwrap(),
         CssValue::BracketBlock(_)
     ));
+
+    // `calc()` 二元 `+`/`-` 两侧必须有空白，`*`/`/` 不强制要求空白。
+    assert!(parse_value("calc(10px + 5px)").is_ok());
+    assert!(parse_value("calc(10px * 2 + 5px)").is_ok());
+    assert!(parse_value("calc(1/2 * 100%)").is_ok());
+    assert!(parse_value("calc(10px+ 5px)").is_err());
+    assert!(parse_value("calc(10px +(5px))").is_err());
+    assert!(parse_value("calc((10px)-(5px))").is_err());
 }

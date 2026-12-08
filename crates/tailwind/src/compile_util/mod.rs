@@ -172,7 +172,7 @@ pub(super) fn resolve_opacity_modifier(
         return OpacityModifier::Invalid;
     }
     if let Some(pct_str) = trimmed.strip_suffix('%') {
-        let Ok(num) = pct_str.trim().parse::<f64>() else {
+        let Ok(num) = pct_str.parse::<f64>() else {
             return OpacityModifier::Invalid;
         };
         if !num.is_finite() || num < 0.0 {

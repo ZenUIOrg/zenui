@@ -1081,21 +1081,41 @@ impl<'a> CalcParser<'a> {
     fn parse_sum(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
         let mut lhs = self.parse_product(offset)?;
         loop {
+            let before_ws = self.pos;
             self.skip_ws();
+            let had_leading_ws = self.pos > before_ws;
             match self.peek().map(|t| &t.token) {
-                Some(CssToken::Delim('+')) => {
+                Some(CssToken::Delim(op @ ('+' | '-'))) => {
+                    let op = *op;
+                    let op_offset = self.peek().map_or(offset, |t| t.span.offset);
+                    // CSS Values 4：二元 `+` 与 `-` 两侧都必须有空白。
+                    if !had_leading_ws {
+                        return Err(ParseError::new(
+                            format!("`{op}` in `calc()` requires surrounding whitespace"),
+                            op_offset,
+                        ));
+                    }
                     self.bump_op(offset)?;
                     self.pos += 1;
+                    let after_ws = self.pos;
+                    self.skip_ws();
+                    if self.pos == after_ws {
+                        return Err(ParseError::new(
+                            format!("`{op}` in `calc()` requires surrounding whitespace"),
+                            op_offset,
+                        ));
+                    }
                     let rhs = self.parse_product(offset)?;
-                    lhs = CalcExpr::Add(Box::new(lhs), Box::new(rhs));
+                    lhs = if op == '+' {
+                        CalcExpr::Add(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        CalcExpr::Sub(Box::new(lhs), Box::new(rhs))
+                    };
                 }
-                Some(CssToken::Delim('-')) => {
-                    self.bump_op(offset)?;
-                    self.pos += 1;
-                    let rhs = self.parse_product(offset)?;
-                    lhs = CalcExpr::Sub(Box::new(lhs), Box::new(rhs));
+                _ => {
+                    self.pos = before_ws;
+                    break;
                 }
-                _ => break,
             }
         }
         Ok(lhs)
@@ -1104,6 +1124,7 @@ impl<'a> CalcParser<'a> {
     fn parse_product(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
         let mut lhs = self.parse_unary(offset)?;
         loop {
+            let saved = self.pos;
             self.skip_ws();
             match self.peek().map(|t| &t.token) {
                 Some(CssToken::Delim('*')) => {
@@ -1118,7 +1139,11 @@ impl<'a> CalcParser<'a> {
                     let rhs = self.parse_unary(offset)?;
                     lhs = CalcExpr::Div(Box::new(lhs), Box::new(rhs));
                 }
-                _ => break,
+                _ => {
+                    // 未匹配 `*`/`/` 时恢复到空白前，确保上层 `parse_sum` 能检测到 `+`/`-` 左侧空白。
+                    self.pos = saved;
+                    break;
+                }
             }
         }
         Ok(lhs)

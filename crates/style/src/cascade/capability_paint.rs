@@ -370,9 +370,17 @@ pub(super) fn check_s01_box_shadow(
             "use `none` or `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ));
     };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LengthRun {
+        NotStarted,
+        Active,
+        Ended,
+    }
     let mut length_count = 0usize;
     let mut color_count = 0usize;
     let mut var_count = 0usize;
+    let mut length_run = LengthRun::NotStarted;
+    let mut var_after_ended_run = false;
     for item in items {
         if as_ident_lower(item).as_deref() == Some("inset") {
             return Err(deferred(
@@ -384,10 +392,22 @@ pub(super) fn check_s01_box_shadow(
             ));
         }
         if matches!(item, CssValue::Var { .. }) {
+            if length_run == LengthRun::Ended {
+                var_after_ended_run = true;
+            }
             var_count += 1;
             continue;
         }
         if is_length_value(item) {
+            // CSS 要求 `box-shadow` 的 2–4 个长度必须连续出现，不得被颜色隔断（如 `2px red 4px`）。
+            if length_run == LengthRun::Ended {
+                return Err(unsupported(
+                    "box-shadow",
+                    raw_value,
+                    "`box-shadow` lengths must form a single contiguous run",
+                    "place the color before or after all 2–4 length offsets",
+                ));
+            }
             // 第三个长度分量是模糊半径（blur-radius），CSS 禁止负字面量。
             if length_count == 2 && !is_non_negative_length_value(item) {
                 return Err(unsupported(
@@ -397,10 +417,14 @@ pub(super) fn check_s01_box_shadow(
                     "use a non-negative blur radius such as `4px`",
                 ));
             }
+            length_run = LengthRun::Active;
             length_count += 1;
             continue;
         }
         if is_color_value(item) {
+            if length_run == LengthRun::Active {
+                length_run = LengthRun::Ended;
+            }
             color_count += 1;
             continue;
         }
@@ -409,6 +433,14 @@ pub(super) fn check_s01_box_shadow(
             raw_value,
             "unsupported token in `box-shadow`",
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+        ));
+    }
+    if var_after_ended_run && color_count >= 1 {
+        return Err(unsupported(
+            "box-shadow",
+            raw_value,
+            "`box-shadow` cannot have extra tokens after a trailing color",
+            "place the color before or after all 2–4 length offsets",
         ));
     }
     let satisfiable = (0..=var_count).any(|v_len| {
@@ -690,15 +722,14 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
     }
 }
 
-/// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标。
+/// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标（不含 `none`）。
 fn is_s01_paint_transition_target(name: &str) -> bool {
     if name.starts_with("--") {
         return true;
     }
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "none"
-            | "color"
+        "color"
             | "background-color"
             | "border-color"
             | "outline-color"
@@ -715,23 +746,20 @@ fn is_s01_paint_transition_target(name: &str) -> bool {
     )
 }
 
-pub(super) fn check_s01_transition_property(
-    value: &CssValue,
+fn check_single_transition_property_item(
+    item: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    match value {
-        CssValue::Wide(_) | CssValue::Var { .. } => Ok(()),
+    match item {
+        CssValue::Var { .. } => Ok(()),
+        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Err(unsupported(
+            "transition-property",
+            raw_value,
+            "`none` cannot appear inside a comma-separated `transition-property` list",
+            "use `transition-property: none` alone or list explicit property names",
+        )),
         CssValue::Ident(kw) if is_s01_paint_transition_target(kw) => Ok(()),
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => {
-            for item in items {
-                check_s01_transition_property(item, raw_value)?;
-            }
-            Ok(())
-        }
-        _ => Err(deferred(
+        CssValue::Ident(_) => Err(deferred(
             "transition-property",
             raw_value,
             "S06",
@@ -740,6 +768,50 @@ pub(super) fn check_s01_transition_property(
                 "use `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, or `transition-none` in S01",
             ),
         )),
+        _ => Err(unsupported(
+            "transition-property",
+            raw_value,
+            "invalid `transition-property` value",
+            "use `none` or a comma-separated list of CSS property names",
+        )),
+    }
+}
+
+pub(super) fn check_s01_transition_property(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    match value {
+        CssValue::Wide(_) | CssValue::Var { .. } => Ok(()),
+        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Ok(()),
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => {
+            if items.is_empty() {
+                return Err(unsupported(
+                    "transition-property",
+                    raw_value,
+                    "invalid empty `transition-property` list",
+                    "use `none` or a comma-separated list of CSS property names",
+                ));
+            }
+            let mut deferred_err = None;
+            for item in items {
+                match check_single_transition_property_item(item, raw_value) {
+                    Ok(()) => {}
+                    Err(err) if matches!(err.status, CapabilityStatus::Deferred { .. }) => {
+                        deferred_err.get_or_insert(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = deferred_err {
+                return Err(err);
+            }
+            Ok(())
+        }
+        other => check_single_transition_property_item(other, raw_value),
     }
 }
 
@@ -763,7 +835,6 @@ pub(super) fn check_s01_transition_duration(
         ));
     }
     if matches!(value, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
-        || matches!(value, CssValue::Number(n) if *n == 0.0)
         || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
     {
         Ok(())
@@ -965,7 +1036,7 @@ pub(super) fn check_s01_transition_shorthand(
                 ));
             }
             saw_property = true;
-            if !is_s01_paint_transition_target(kw) {
+            if lower != "none" && !is_s01_paint_transition_target(kw) {
                 deferred_err.get_or_insert_with(|| {
                     deferred(
                         "transition",

@@ -77,6 +77,16 @@ impl CustomPropId {
         Ok(Self(id))
     }
 
+    /// 检查当前驻留表是否可接纳 `name`（不写入驻留表），供两阶段事务性转换使用。
+    pub(crate) fn check_capacity_for(name: &str) -> Result<(), InternCapacityError> {
+        let table = prop_interner();
+        if table.by_name.contains_key(name) || table.names.len() < MAX_INTERNED_PROPERTIES {
+            Ok(())
+        } else {
+            Err(InternCapacityError)
+        }
+    }
+
     /// 驻留后的原始名称（自定义属性保留原大小写）。
     pub fn as_str(self) -> &'static str {
         let table = prop_interner();

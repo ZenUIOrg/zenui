@@ -21,8 +21,11 @@ use crate::order::{
 };
 use crate::utility_capability::{
     VariantCtx, check_ast_nodes_capability, check_variant_capability_ctx, eval_variant_supports,
-    prune_inactive_supports_ast, variant_supports_active, variant_wraps_supports,
+    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
 };
+
+/// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
+pub const MAX_CACHED_VARIANTS: usize = 65_536;
 
 /// 单条解析并展开后的 Tailwind 候选（含变体链、工具声明 AST 与排序键）。
 ///
@@ -191,7 +194,7 @@ impl VariantCache {
             },
         )
         .map(Arc::new);
-        if parsed.is_some() || depth == 0 {
+        if (parsed.is_some() || depth == 0) && self.entries.len() < MAX_CACHED_VARIANTS {
             let idx = self.entries.len();
             self.entries.push((raw.to_owned(), parsed.clone()));
             self.index.insert(raw.to_owned(), idx);
@@ -393,7 +396,7 @@ impl DesignSystem {
                 {
                     index += 1;
                 }
-                order.insert(variant.clone(), index);
+                order.entry(variant.clone()).or_insert(index);
                 prev = Some(variant);
             }
 
@@ -424,7 +427,7 @@ impl DesignSystem {
             }
             Variant::Compound { root, variant, .. } => {
                 if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                    && variant_wraps_supports(variant)
+                    && variant_wraps_at_rule(variant, Some(&self.variants))
                 {
                     return false;
                 }

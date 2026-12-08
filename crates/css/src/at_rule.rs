@@ -352,16 +352,19 @@ pub fn parse_container_query(
 
 /// 解析 `@supports` 条件前奏。
 ///
+/// `_profile` 保留与 `@media`/`@container` 对称的签名；按 CSS Conditional Rules Level 4，
+/// `selector(...)` 中的未知选择器不在解析期报错，而是留到静态求值阶段返回 `false`。
+///
 /// # Errors
 ///
-/// 语法非法或括号不匹配时返回 [`ParseError`]。
+/// 语法非法、无括号混用 `and`/`or` 或括号不匹配时返回 [`ParseError`]。
 pub fn parse_supports_condition(
     prelude: &str,
-    profile: SelectorProfile,
+    _profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
     let tokens = tokenize(prelude)?;
     let mut pos = 0;
-    let cond = parse_supports_or(&tokens, &mut pos, profile)?;
+    let cond = parse_supports_root(&tokens, &mut pos)?;
     skip_ws(&tokens, &mut pos);
     if let Some(tok) = tokens.get(pos) {
         return Err(ParseError::new(
@@ -956,19 +959,20 @@ fn parse_range_feature(
 
 const MAX_SUPPORTS_OPS: usize = 64;
 
-fn parse_supports_or(
+fn parse_supports_root(
     tokens: &[SpannedToken],
     pos: &mut usize,
-    profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
     let mut ops = 0usize;
-    parse_supports_or_depth(tokens, pos, profile, 0, &mut ops)
+    parse_supports_condition_depth(tokens, pos, 0, &mut ops)
 }
 
-fn parse_supports_or_depth(
+/// 按 CSS Conditional Rules Level 3 解析 `<supports-condition>`：
+/// 要么是单个 `not <supports-in-parens>`，要么是同质 `and` 链或同质 `or` 链；
+/// 混用 `and`/`or` 或在 `and`/`or` 后直接写未加括号的 `not` 必须显式加括号。
+fn parse_supports_condition_depth(
     tokens: &[SpannedToken],
     pos: &mut usize,
-    profile: SelectorProfile,
     depth: usize,
     ops: &mut usize,
 ) -> Result<SupportsCondition, ParseError> {
@@ -978,69 +982,72 @@ fn parse_supports_or_depth(
             tokens.get(*pos).map_or(0, |t| t.span.offset),
         ));
     }
-    let mut lhs = parse_supports_and_depth(tokens, pos, profile, depth, ops)?;
+    skip_ws(tokens, pos);
+    let Some(tok) = tokens.get(*pos) else {
+        return Err(ParseError::new("expected `@supports` condition", 0));
+    };
+    if let CssToken::Ident(kw) = &tok.token
+        && kw.eq_ignore_ascii_case("not")
+    {
+        *ops += 1;
+        if *ops > MAX_SUPPORTS_OPS {
+            return Err(ParseError::new(
+                "`@supports` condition exceeds maximum operator count",
+                tok.span.offset,
+            ));
+        }
+        *pos += 1;
+        let inner = parse_supports_in_parens_depth(tokens, pos, depth + 1, ops)?;
+        return Ok(SupportsCondition::Not(Box::new(inner)));
+    }
+    let mut lhs = parse_supports_in_parens_depth(tokens, pos, depth, ops)?;
+    let mut chain_is_and: Option<bool> = None;
     loop {
         skip_ws(tokens, pos);
-        if let Some(SpannedToken {
+        let Some(SpannedToken {
             token: CssToken::Ident(kw),
             span,
         }) = tokens.get(*pos)
-            && kw.eq_ignore_ascii_case("or")
-        {
-            *ops += 1;
-            if *ops > MAX_SUPPORTS_OPS {
-                return Err(ParseError::new(
-                    "`@supports` condition exceeds maximum operator count",
-                    span.offset,
-                ));
-            }
-            *pos += 1;
-            let rhs = parse_supports_and_depth(tokens, pos, profile, depth, ops)?;
-            lhs = SupportsCondition::Or(Box::new(lhs), Box::new(rhs));
+        else {
+            break;
+        };
+        let is_and = if kw.eq_ignore_ascii_case("and") {
+            true
+        } else if kw.eq_ignore_ascii_case("or") {
+            false
         } else {
             break;
+        };
+        if let Some(prev_is_and) = chain_is_and
+            && prev_is_and != is_and
+        {
+            return Err(ParseError::new(
+                "mixed `and`/`or` in `@supports` requires parentheses",
+                span.offset,
+            ));
         }
+        chain_is_and = Some(is_and);
+        *ops += 1;
+        if *ops > MAX_SUPPORTS_OPS {
+            return Err(ParseError::new(
+                "`@supports` condition exceeds maximum operator count",
+                span.offset,
+            ));
+        }
+        *pos += 1;
+        let rhs = parse_supports_in_parens_depth(tokens, pos, depth, ops)?;
+        lhs = if is_and {
+            SupportsCondition::And(Box::new(lhs), Box::new(rhs))
+        } else {
+            SupportsCondition::Or(Box::new(lhs), Box::new(rhs))
+        };
     }
     Ok(lhs)
 }
 
-fn parse_supports_and_depth(
+fn parse_supports_in_parens_depth(
     tokens: &[SpannedToken],
     pos: &mut usize,
-    profile: SelectorProfile,
-    depth: usize,
-    ops: &mut usize,
-) -> Result<SupportsCondition, ParseError> {
-    let mut lhs = parse_supports_atom_depth(tokens, pos, profile, depth, ops)?;
-    loop {
-        skip_ws(tokens, pos);
-        if let Some(SpannedToken {
-            token: CssToken::Ident(kw),
-            span,
-        }) = tokens.get(*pos)
-            && kw.eq_ignore_ascii_case("and")
-        {
-            *ops += 1;
-            if *ops > MAX_SUPPORTS_OPS {
-                return Err(ParseError::new(
-                    "`@supports` condition exceeds maximum operator count",
-                    span.offset,
-                ));
-            }
-            *pos += 1;
-            let rhs = parse_supports_atom_depth(tokens, pos, profile, depth, ops)?;
-            lhs = SupportsCondition::And(Box::new(lhs), Box::new(rhs));
-        } else {
-            break;
-        }
-    }
-    Ok(lhs)
-}
-
-fn parse_supports_atom_depth(
-    tokens: &[SpannedToken],
-    pos: &mut usize,
-    profile: SelectorProfile,
     depth: usize,
     ops: &mut usize,
 ) -> Result<SupportsCondition, ParseError> {
@@ -1056,18 +1063,6 @@ fn parse_supports_atom_depth(
     };
     let offset = tok.span.offset;
     match &tok.token {
-        CssToken::Ident(kw) if kw.eq_ignore_ascii_case("not") => {
-            *ops += 1;
-            if *ops > MAX_SUPPORTS_OPS {
-                return Err(ParseError::new(
-                    "`@supports` condition exceeds maximum operator count",
-                    offset,
-                ));
-            }
-            *pos += 1;
-            let inner = parse_supports_atom_depth(tokens, pos, profile, depth + 1, ops)?;
-            Ok(SupportsCondition::Not(Box::new(inner)))
-        }
         CssToken::Function(name) if name.eq_ignore_ascii_case("selector") => {
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;
@@ -1093,7 +1088,7 @@ fn parse_supports_atom_depth(
                     );
             if is_nested_cond {
                 let mut sub_pos = 0;
-                let cond = parse_supports_or_depth(trimmed, &mut sub_pos, profile, depth + 1, ops)?;
+                let cond = parse_supports_condition_depth(trimmed, &mut sub_pos, depth + 1, ops)?;
                 skip_ws(trimmed, &mut sub_pos);
                 if let Some(extra) = trimmed.get(sub_pos) {
                     return Err(ParseError::new(
@@ -1427,11 +1422,39 @@ mod tests {
             assert_eq!(reparsed.selectors.len(), 1);
         }
 
-        // `@supports` 声明查询拒绝顶层分号注入。
+        // `@supports` 声明查询拒绝顶层分号注入，并禁止无括号混用 `and`/`or`/`not`。
         assert!(parse_supports_condition("(display: flex;)", SelectorProfile::Restricted).is_err());
         assert!(
             parse_supports_condition("(display: flex; color: red)", SelectorProfile::Restricted)
                 .is_err()
+        );
+        assert!(
+            parse_supports_condition(
+                "(display: flex) and (color: red) or (display: grid)",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_supports_condition(
+                "not (display: flex) and (color: red)",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_supports_condition(
+                "(display: flex) and not (color: red)",
+                SelectorProfile::Restricted
+            )
+            .is_err()
+        );
+        assert!(
+            parse_supports_condition(
+                "((display: flex) and (color: red)) or (display: grid)",
+                SelectorProfile::Restricted
+            )
+            .is_ok()
         );
 
         // `@container` 拒绝 CSS 条件关键字与全局关键字作为容器名。
