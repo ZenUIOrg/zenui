@@ -1019,3 +1019,213 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
         assert_eq!(interned.len(), 1);
     }
 }
+
+#[test]
+fn candidate_semicolon_injection_rejected_across_named_variants_and_modifiers() {
+    let mut ds = DesignSystem::new();
+    for bad in [
+        "@container/foo;bar",
+        "data-foo;bar:p-4",
+        "aria-foo;bar:p-4",
+        "supports-foo;bar:p-4",
+        "group-hover/foo;bar:p-4",
+        "text-sm/foo;bar",
+        "p-4;foo",
+    ] {
+        assert!(
+            ds.parse_candidate(bad).is_none(),
+            "semicolon in candidate must be rejected at parse time: `{bad}`"
+        );
+        assert!(
+            ds.compile_candidate(bad).is_none(),
+            "semicolon in candidate must produce no rules: `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn at_property_capability_gate_checks_at_root_and_rejects_splice_breakouts() {
+    let mut ds = DesignSystem::new();
+    ds.register_static_utility(
+        "at-root-bad-prop",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--bad",
+            vec![AstNode::decl("syntax", "\"<bogus>\"")],
+        )])],
+    );
+    ds.register_static_utility(
+        "at-root-good-prop",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--good",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px"),
+            ],
+        )])],
+    );
+    ds.register_static_utility(
+        "prop-important-desc",
+        vec![AstNode::at_rule(
+            "@property",
+            "--imp",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::Declaration {
+                    property: "inherits".to_owned(),
+                    value: Some("false".to_owned()),
+                    important: true,
+                },
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-params-breakout",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x { syntax: \"*\"; inherits: false; } @supports (display: bogus)",
+            vec![AstNode::decl("syntax", "\"*\"")],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-val-breakout",
+        vec![AstNode::at_rule(
+            "@property",
+            "--val-esc",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false; } @supports (display: bogus) { --y: 1"),
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-unclosed-comment",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x/*",
+            vec![AstNode::decl(
+                "syntax",
+                "*/ { syntax: \"*\"; inherits: false; }",
+            )],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-trailing-backslash",
+        vec![AstNode::at_rule(
+            "@property",
+            "--bs",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px\\"),
+            ],
+        )],
+    );
+
+    for bad in [
+        "at-root-bad-prop",
+        "prop-important-desc",
+        "prop-params-breakout",
+        "prop-val-breakout",
+        "prop-unclosed-comment",
+        "prop-trailing-backslash",
+    ] {
+        assert!(
+            ds.compile_checked(bad, CapabilityMatrix::CURRENT).is_err(),
+            "malformed or breakout @property utility must fail CURRENT: `{bad}`"
+        );
+    }
+    assert!(
+        ds.compile_checked("at-root-good-prop", CapabilityMatrix::CURRENT)
+            .is_ok(),
+        "valid @property inside AtRoot must pass CURRENT"
+    );
+}
+
+#[test]
+fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
+    let mut ds = DesignSystem::with_theme_overrides(&[
+        ("--default-border-width", "3px"),
+        ("--box-shadow-color-x", "#123456"),
+        ("--color-x", "#abcdef"),
+        ("--background-color-y", "#654321"),
+        ("--color-y", "#fedcba"),
+    ]);
+
+    let decl_value = |ds: &mut DesignSystem, cand: &str, prop: &str| -> String {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("candidate `{cand}` should compile"));
+        fn find_decl(nodes: &[AstNode], prop: &str) -> Option<String> {
+            for node in nodes {
+                match node {
+                    AstNode::Declaration {
+                        property,
+                        value: Some(v),
+                        ..
+                    } if property == prop => return Some(v.clone()),
+                    AstNode::Rule { nodes, .. }
+                    | AstNode::AtRule { nodes, .. }
+                    | AstNode::AtRoot { nodes } => {
+                        if let Some(found) = find_decl(nodes, prop) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        find_decl(&compiled.nodes, prop)
+            .unwrap_or_else(|| panic!("candidate `{cand}` missing `{prop}`: {:?}", compiled.nodes))
+    };
+
+    for (cand, width_prop) in [
+        ("border", "border-width"),
+        ("border-t", "border-top-width"),
+        ("border-r", "border-right-width"),
+        ("border-b", "border-bottom-width"),
+        ("border-l", "border-left-width"),
+        ("border-x", "border-inline-width"),
+        ("border-y", "border-block-width"),
+        ("border-s", "border-inline-start-width"),
+        ("border-e", "border-inline-end-width"),
+    ] {
+        assert_eq!(decl_value(&mut ds, cand, width_prop), "3px");
+    }
+    assert_eq!(
+        decl_value(&mut ds, "divide-x", "border-inline-start-width"),
+        "calc(3px * var(--tw-divide-x-reverse))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-x", "border-inline-end-width"),
+        "calc(3px * calc(1 - var(--tw-divide-x-reverse)))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-y", "border-top-width"),
+        "calc(3px * var(--tw-divide-y-reverse))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-y", "border-bottom-width"),
+        "calc(3px * calc(1 - var(--tw-divide-y-reverse)))"
+    );
+
+    assert!(
+        decl_value(&mut ds, "inset-shadow-x", "--tw-inset-shadow-color")
+            .contains("var(--box-shadow-color-x)")
+    );
+    assert_eq!(
+        decl_value(&mut ds, "from-y", "--tw-gradient-from"),
+        "var(--background-color-y)"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "via-y", "--tw-gradient-via"),
+        "var(--background-color-y)"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "to-y", "--tw-gradient-to"),
+        "var(--background-color-y)"
+    );
+}

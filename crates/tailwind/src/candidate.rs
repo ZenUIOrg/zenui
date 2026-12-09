@@ -162,10 +162,11 @@ pub fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-/// 在顶层从右向左查找最后一个 `/` 分隔符（忽略 `[...]`、`(...)` 与引号内部）。
+/// 在顶层从右向左查找最后一个 `/` 分隔符（忽略 `[...]`、`(...)`、`{...}` 与引号内部）。
 fn rfind_top_level_slash(input: &str) -> Option<usize> {
     let mut bracket_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut found = None;
@@ -190,7 +191,9 @@ fn rfind_top_level_slash(input: &str) -> Option<usize> {
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
-            '/' if bracket_depth == 0 && paren_depth == 0 => found = Some(idx),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '/' if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => found = Some(idx),
             _ => {}
         }
     }
@@ -680,7 +683,7 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             value,
         })
     } else {
-        if contains_delimiter_char(raw) {
+        if contains_delimiter_char(raw) || raw.contains(';') {
             return None;
         }
         Some(VariantValue {
@@ -840,6 +843,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         }
         if let Some((dtype, var_name)) = inner.split_once(':')
             && !dtype.is_empty()
+            && !dtype.contains(';')
             && is_valid_custom_prop_ident(var_name)
         {
             return Some(CandidateValue::Arbitrary {
@@ -847,6 +851,9 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
                 data_type: Some(dtype.to_owned()),
             });
         }
+        return None;
+    }
+    if raw.contains(';') {
         return None;
     }
     Some(CandidateValue::Named(raw.to_owned()))
@@ -979,7 +986,7 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
             value: format!("var({inner})"),
         })
     } else {
-        if contains_delimiter_char(mod_raw) {
+        if contains_delimiter_char(mod_raw) || mod_raw.contains(';') {
             return None;
         }
         Some(CandidateModifier {

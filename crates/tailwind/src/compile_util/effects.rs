@@ -312,7 +312,9 @@ pub(super) fn compile_effects_and_misc(
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--box-shadow-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl(
                     "--tw-inset-shadow-color",
                     format!(

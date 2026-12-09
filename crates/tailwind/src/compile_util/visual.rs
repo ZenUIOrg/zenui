@@ -172,11 +172,23 @@ pub(super) fn compile_borders_and_rings(
 
     // Border width & color
     if !negative {
-        if full == "border" {
+        if let Some((style_p, width_p)) = match full {
+            "border" => Some(("border-style", "border-width")),
+            "border-t" => Some(("border-top-style", "border-top-width")),
+            "border-r" => Some(("border-right-style", "border-right-width")),
+            "border-b" => Some(("border-bottom-style", "border-bottom-width")),
+            "border-l" => Some(("border-left-style", "border-left-width")),
+            "border-x" => Some(("border-inline-style", "border-inline-width")),
+            "border-y" => Some(("border-block-style", "border-block-width")),
+            "border-s" => Some(("border-inline-start-style", "border-inline-start-width")),
+            "border-e" => Some(("border-inline-end-style", "border-inline-end-width")),
+            _ => None,
+        } && modifier.is_none()
+        {
             let width = theme.get_var("--default-border-width").unwrap_or("1px");
             return Some(vec![
-                AstNode::decl("border-style", "var(--tw-border-style)"),
-                AstNode::decl("border-width", width),
+                AstNode::decl(style_p, "var(--tw-border-style)"),
+                AstNode::decl(width_p, width),
             ]);
         }
         const BORDER_SIDES: &[(&str, &str, &str, &str)] = &[
@@ -263,11 +275,8 @@ pub(super) fn compile_borders_and_rings(
 
     // Divide width & color
     if !negative {
-        if let Some(arg) = stem.strip_prefix("divide-x-")
-            && modifier.is_none()
-            && is_positive_integer(arg)
-        {
-            return Some(vec![
+        let build_divide_x = |width: &str| {
+            vec![
                 AstNode::at_root(vec![]),
                 AstNode::rule(
                     ":where(& > :not(:last-child))",
@@ -277,21 +286,18 @@ pub(super) fn compile_borders_and_rings(
                         AstNode::decl("border-inline-style", "var(--tw-border-style)"),
                         AstNode::decl(
                             "border-inline-start-width",
-                            format!("calc({arg}px * var(--tw-divide-x-reverse))"),
+                            format!("calc({width} * var(--tw-divide-x-reverse))"),
                         ),
                         AstNode::decl(
                             "border-inline-end-width",
-                            format!("calc({arg}px * calc(1 - var(--tw-divide-x-reverse)))"),
+                            format!("calc({width} * calc(1 - var(--tw-divide-x-reverse)))"),
                         ),
                     ],
                 ),
-            ]);
-        }
-        if let Some(arg) = stem.strip_prefix("divide-y-")
-            && modifier.is_none()
-            && is_positive_integer(arg)
-        {
-            return Some(vec![
+            ]
+        };
+        let build_divide_y = |width: &str| {
+            vec![
                 AstNode::at_root(vec![]),
                 AstNode::rule(
                     ":where(& > :not(:last-child))",
@@ -302,15 +308,35 @@ pub(super) fn compile_borders_and_rings(
                         AstNode::decl("border-top-style", "var(--tw-border-style)"),
                         AstNode::decl(
                             "border-top-width",
-                            format!("calc({arg}px * var(--tw-divide-y-reverse))"),
+                            format!("calc({width} * var(--tw-divide-y-reverse))"),
                         ),
                         AstNode::decl(
                             "border-bottom-width",
-                            format!("calc({arg}px * calc(1 - var(--tw-divide-y-reverse)))"),
+                            format!("calc({width} * calc(1 - var(--tw-divide-y-reverse)))"),
                         ),
                     ],
                 ),
-            ]);
+            ]
+        };
+        if full == "divide-x" && modifier.is_none() {
+            let width = theme.get_var("--default-border-width").unwrap_or("1px");
+            return Some(build_divide_x(width));
+        }
+        if full == "divide-y" && modifier.is_none() {
+            let width = theme.get_var("--default-border-width").unwrap_or("1px");
+            return Some(build_divide_y(width));
+        }
+        if let Some(arg) = stem.strip_prefix("divide-x-")
+            && modifier.is_none()
+            && is_positive_integer(arg)
+        {
+            return Some(build_divide_x(&format!("{arg}px")));
+        }
+        if let Some(arg) = stem.strip_prefix("divide-y-")
+            && modifier.is_none()
+            && is_positive_integer(arg)
+        {
+            return Some(build_divide_y(&format!("{arg}px")));
         }
         if let Some(arg) = stem.strip_prefix("divide-")
             && let Some(color) =
@@ -560,7 +586,8 @@ pub(super) fn compile_color_and_typography(
     }
     if !negative {
         if let Some(arg) = stem.strip_prefix("from-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
         {
             return Some(vec![
                 AstNode::at_root(vec![]),
@@ -573,7 +600,8 @@ pub(super) fn compile_color_and_typography(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("via-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
         {
             return Some(vec![
                 AstNode::at_root(vec![]),
@@ -587,7 +615,8 @@ pub(super) fn compile_color_and_typography(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("to-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
         {
             return Some(vec![
                 AstNode::at_root(vec![]),

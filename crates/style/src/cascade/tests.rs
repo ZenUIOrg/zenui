@@ -1087,6 +1087,30 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(bogus); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(bogus); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(bogus); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(50%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(to right, 50%, red); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red, 50%); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red, 20%, 40%, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(50%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(50%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle circle, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(closest-side farthest-side, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle 10px 20px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle 10%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(10%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(ellipse 10px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(10px ellipse 20px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(10px 20px 30px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(closest-side 10px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(-10px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(at left right, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(at top left 10px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle in oklch at center, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(from 45deg at left right, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(from 45deg in oklch at center, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(at center from 45deg, red, blue); }",
+        "@property --x { syntax: \"<string>\"; inherits: false; initial-value: hello; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc((infinity - infinity) * 1px); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(bogus); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(1em); }",
     ] {
@@ -1105,6 +1129,8 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 0; }",
         "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 10px; }",
         "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc(10px + 2px); }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc(infinity * 1px); }",
+        "@property --x { syntax: \"<string>\"; inherits: false; initial-value: \"hello\"; }",
         "@property --x { syntax: \"<color>\"; inherits: false; initial-value: #0000; }",
         "@property --x { syntax: \"<color>\"; inherits: false; initial-value: currentColor; }",
         "@property --x { syntax: \"<angle>\"; inherits: false; initial-value: 0deg; }",
@@ -1119,10 +1145,20 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"currentColor\"; inherits: false; initial-value: currentColor; }",
         "@property --x { syntax: \"Canvas+\"; inherits: false; initial-value: Canvas Canvas; }",
         "@property --x { syntax: \"Red#\"; inherits: false; initial-value: Red, Red; }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red, 50%, blue); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(to right, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(in oklch to right, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(in oklch longer hue 45deg, red, blue); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle at center, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(in oklch circle at center, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle 10px, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(10px circle, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(10% 20%, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(ellipse 10px 20% at left 10px top 20px, red, blue); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(from 45deg, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(in oklch from 45deg at center, red, blue); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(url(a.png) 1x); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(\"a.png\" 2x type(\"image/png\")); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(10px); }",
@@ -1134,6 +1170,48 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
                 .check_stylesheet_css(ok_prop_rule)
                 .is_ok(),
             "valid @property rule must pass CURRENT: `{ok_prop_rule}`"
+        );
+    }
+}
+
+#[test]
+fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
+    for bad in [
+        "rgb(var(--x) garbage, 0)",
+        "hsl(var(--h) 10px, 50%)",
+        "hsl(var(--h), 50% 50%)",
+        "oklch(bogus(var(--x)))",
+        "rgb(bogus(var(--x)))",
+        "color(srgb bogus(var(--x)))",
+        "color(srgb 1 0 / var(--a))",
+        "rgb(calc(1px + var(--x)))",
+        "oklch(calc(1px + var(--x)))",
+        "rgb((var(--x) 10px))",
+        "color-mix(bogus(var(--x)))",
+        "color-mix(in oklab, bogus(var(--x)))",
+        "light-dark(bogus(var(--x)))",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css("color", bad)
+                .is_err(),
+            "invalid var()-wrapped color channel must be rejected in CURRENT: `color: {bad}`"
+        );
+    }
+    for ok in [
+        "rgb(var(--rg), 0)",
+        "hsl(200deg, var(--sl))",
+        "oklch(var(--ch) / 0.5)",
+        "color(srgb var(--rgb))",
+        "color(var(--space) 1 0 0)",
+        "color-mix(in oklab, var(--stops))",
+        "light-dark(var(--pair))",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css("color", ok)
+                .is_ok(),
+            "valid dynamic var() color must pass CURRENT: `color: {ok}`"
         );
     }
 }

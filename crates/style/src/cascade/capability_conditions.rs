@@ -7,11 +7,12 @@ use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
-    CalcExpected, as_ident_lower, is_angle_value, is_color_value, is_finite_calc_expected,
-    is_finite_number, is_length_percentage, is_length_value, is_non_negative_length_value,
-    is_number_or_percentage, is_static_length_value, space_items, top_level_numbers_are_integers,
-    value_contains_var,
+    CalcExpected, as_ident_lower, check_calc_type, is_angle_value, is_color_value,
+    is_finite_calc_expected, is_finite_number, is_length_percentage, is_length_value,
+    is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
+    is_static_length_value, space_items, top_level_numbers_are_integers, value_contains_var,
 };
+use super::capability_paint::is_valid_position;
 use super::capability_values::as_custom_ident_lower;
 use super::property::PropertyId;
 
@@ -221,6 +222,7 @@ enum SyntaxDataType {
     Resolution,
     TransformFunction,
     TransformList,
+    String,
     CustomIdent,
     LiteralIdent(String),
 }
@@ -280,6 +282,7 @@ fn parse_property_syntax(raw: &str) -> Option<ParsedPropertySyntax> {
                     }
                     SyntaxDataType::TransformList
                 }
+                "<string>" => SyntaxDataType::String,
                 "<custom-ident>" => SyntaxDataType::CustomIdent,
                 _ => return None,
             }
@@ -495,9 +498,48 @@ fn is_gradient_color_space_tail(items: &[CssValue]) -> bool {
     }
 }
 
-fn is_gradient_color_stop(v: &CssValue, angular: bool) -> bool {
+/// 从渐变前奏的首部或尾部剥离可选的 `in <color-space> [<hue-interpolation> hue]`（遵循 CSS Images 4 的 `||` 文法）。
+///
+/// 返回 `(has_color_space, remaining_items)`；若 `in` 位于非法位置、重复出现或色域/色相插值不合法则返回 `None`。
+fn strip_gradient_color_space(items: &[CssValue]) -> Option<(bool, &[CssValue])> {
+    if items
+        .first()
+        .is_some_and(|it| as_ident_lower(it).as_deref() == Some("in"))
+    {
+        let rest = if items.len() >= 4 && is_gradient_color_space_tail(&items[..4]) {
+            &items[4..]
+        } else if items.len() >= 2 && is_gradient_color_space_tail(&items[..2]) {
+            &items[2..]
+        } else {
+            return None;
+        };
+        if rest
+            .iter()
+            .any(|it| as_ident_lower(it).as_deref() == Some("in"))
+        {
+            return None;
+        }
+        return Some((true, rest));
+    }
+    let Some(in_idx) = items
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("in"))
+    else {
+        return Some((false, items));
+    };
+    is_gradient_color_space_tail(&items[in_idx..]).then_some((true, &items[..in_idx]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GradientStopKind {
+    ColorStop,
+    Hint,
+    Invalid,
+}
+
+fn classify_gradient_stop(v: &CssValue, angular: bool) -> GradientStopKind {
     let Some(items) = space_items(v) else {
-        return false;
+        return GradientStopKind::Invalid;
     };
     let is_pos = |p: &CssValue| {
         if angular {
@@ -507,10 +549,11 @@ fn is_gradient_color_stop(v: &CssValue, angular: bool) -> bool {
         }
     };
     match items {
-        [only] => is_color_value(only) || is_pos(only),
-        [c, p1] => is_color_value(c) && is_pos(p1),
-        [c, p1, p2] => is_color_value(c) && is_pos(p1) && is_pos(p2),
-        _ => false,
+        [only] if is_color_value(only) => GradientStopKind::ColorStop,
+        [only] if is_pos(only) => GradientStopKind::Hint,
+        [c, p1] if is_color_value(c) && is_pos(p1) => GradientStopKind::ColorStop,
+        [c, p1, p2] if is_color_value(c) && is_pos(p1) && is_pos(p2) => GradientStopKind::ColorStop,
+        _ => GradientStopKind::Invalid,
     }
 }
 
@@ -518,20 +561,11 @@ fn is_valid_linear_gradient_prelude(v: &CssValue) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
-    let in_idx = items
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
-    let (dir_items, space_items_slice) = match in_idx {
-        Some(idx) => (&items[..idx], Some(&items[idx..])),
-        None => (items, None),
-    };
-    if let Some(sp) = space_items_slice
-        && !is_gradient_color_space_tail(sp)
-    {
+    let Some((has_space, dir_items)) = strip_gradient_color_space(items) else {
         return false;
-    }
+    };
     match dir_items {
-        [] => space_items_slice.is_some(),
+        [] => has_space,
         [ang] => is_transform_angle_arg(ang),
         [to_kw, side] if as_ident_lower(to_kw).as_deref() == Some("to") => matches!(
             as_ident_lower(side).as_deref(),
@@ -548,34 +582,57 @@ fn is_valid_linear_gradient_prelude(v: &CssValue) -> bool {
     }
 }
 
-fn is_valid_position_tokens(items: &[CssValue]) -> bool {
-    !items.is_empty()
-        && items.len() <= 4
-        && items.iter().all(|it| {
-            is_length_percentage(it)
-                || matches!(
-                    as_ident_lower(it).as_deref(),
-                    Some("top" | "bottom" | "left" | "right" | "center")
-                )
-        })
+fn is_radial_extent(v: &CssValue) -> bool {
+    matches!(
+        as_ident_lower(v).as_deref(),
+        Some("closest-side" | "farthest-side" | "closest-corner" | "farthest-corner")
+    )
+}
+
+fn is_valid_radial_shape_and_size(items: &[CssValue]) -> bool {
+    let as_shape = |v: &CssValue| match as_ident_lower(v).as_deref() {
+        Some("circle") => Some("circle"),
+        Some("ellipse") => Some("ellipse"),
+        _ => None,
+    };
+    let (shape, size) = if let Some(s) = items.first().and_then(as_shape) {
+        (Some(s), &items[1..])
+    } else if let Some(s) = items.last().and_then(as_shape) {
+        (Some(s), &items[..items.len() - 1])
+    } else {
+        (None, items)
+    };
+    match (shape, size) {
+        (Some("circle"), []) => true,
+        (Some("circle"), [s]) => is_radial_extent(s) || is_non_negative_length_value(s),
+        (Some("ellipse"), []) => true,
+        (Some("ellipse"), [s]) => is_radial_extent(s),
+        (Some("ellipse"), [a, b]) => {
+            is_non_negative_length_percentage(a) && is_non_negative_length_percentage(b)
+        }
+        (None, [s]) => is_radial_extent(s) || is_non_negative_length_value(s),
+        (None, [a, b]) => {
+            is_non_negative_length_percentage(a) && is_non_negative_length_percentage(b)
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_gradient_position(pos: &[CssValue]) -> bool {
+    if pos.is_empty() {
+        return false;
+    }
+    let refs: Vec<&CssValue> = pos.iter().collect();
+    is_valid_position(&refs, false)
 }
 
 fn is_valid_radial_gradient_prelude(v: &CssValue) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
-    let in_idx = items
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
-    let (head, space_slice) = match in_idx {
-        Some(idx) => (&items[..idx], Some(&items[idx..])),
-        None => (items, None),
-    };
-    if let Some(sp) = space_slice
-        && !is_gradient_color_space_tail(sp)
-    {
+    let Some((has_space, head)) = strip_gradient_color_space(items) else {
         return false;
-    }
+    };
     let at_idx = head
         .iter()
         .position(|it| as_ident_lower(it).as_deref() == Some("at"));
@@ -584,46 +641,23 @@ fn is_valid_radial_gradient_prelude(v: &CssValue) -> bool {
         None => (head, None),
     };
     if let Some(pos) = pos_part
-        && !is_valid_position_tokens(pos)
+        && !is_valid_gradient_position(pos)
     {
         return false;
     }
     if shape_part.is_empty() {
-        return space_slice.is_some() || pos_part.is_some();
+        return has_space || pos_part.is_some();
     }
-    shape_part.len() <= 3
-        && shape_part.iter().all(|it| {
-            is_length_percentage(it)
-                || matches!(
-                    as_ident_lower(it).as_deref(),
-                    Some(
-                        "circle"
-                            | "ellipse"
-                            | "closest-side"
-                            | "farthest-side"
-                            | "closest-corner"
-                            | "farthest-corner"
-                    )
-                )
-        })
+    is_valid_radial_shape_and_size(shape_part)
 }
 
 fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
-    let in_idx = items
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
-    let (head, space_slice) = match in_idx {
-        Some(idx) => (&items[..idx], Some(&items[idx..])),
-        None => (items, None),
-    };
-    if let Some(sp) = space_slice
-        && !is_gradient_color_space_tail(sp)
-    {
+    let Some((has_space, head)) = strip_gradient_color_space(items) else {
         return false;
-    }
+    };
     let at_idx = head
         .iter()
         .position(|it| as_ident_lower(it).as_deref() == Some("at"));
@@ -632,12 +666,12 @@ fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
         None => (head, None),
     };
     if let Some(pos) = pos_part
-        && !is_valid_position_tokens(pos)
+        && !is_valid_gradient_position(pos)
     {
         return false;
     }
     match from_part {
-        [] => space_slice.is_some() || pos_part.is_some(),
+        [] => has_space || pos_part.is_some(),
         [from_kw, ang] if as_ident_lower(from_kw).as_deref() == Some("from") => {
             is_transform_angle_arg(ang)
         }
@@ -649,18 +683,23 @@ fn is_valid_gradient_stops(stops: &[CssValue], angular: bool) -> bool {
     if stops.is_empty() {
         return false;
     }
-    let mut has_color = false;
-    for stop in stops {
-        if !is_gradient_color_stop(stop, angular) {
-            return false;
-        }
-        if let Some(items) = space_items(stop)
-            && is_color_value(&items[0])
-        {
-            has_color = true;
+    let mut prev_was_hint = false;
+    for (idx, stop) in stops.iter().enumerate() {
+        match classify_gradient_stop(stop, angular) {
+            GradientStopKind::ColorStop => {
+                prev_was_hint = false;
+            }
+            GradientStopKind::Hint => {
+                // CSS Images 4 过渡提示必须夹在两个色标之间：禁止首项、末项或连续多个裸提示。
+                if idx == 0 || idx + 1 == stops.len() || prev_was_hint {
+                    return false;
+                }
+                prev_was_hint = true;
+            }
+            GradientStopKind::Invalid => return false,
         }
     }
-    has_color
+    true
 }
 
 fn is_valid_image_set_option(opt: &CssValue) -> bool {
@@ -865,7 +904,7 @@ fn matches_single_syntax_type(dt: &SyntaxDataType, v: &CssValue) -> bool {
             CssValue::Number(n) => *n == 0.0,
             CssValue::Calc(expr) => {
                 !calc_has_relative_length_unit(expr)
-                    && is_finite_calc_expected(expr, CalcExpected::Length)
+                    && check_calc_type(expr, CalcExpected::Length, false)
             }
             _ => false,
         },
@@ -881,7 +920,7 @@ fn matches_single_syntax_type(dt: &SyntaxDataType, v: &CssValue) -> bool {
                     v,
                     CssValue::Calc(expr)
                         if !calc_has_relative_length_unit(expr)
-                            && is_finite_calc_expected(expr, CalcExpected::LengthPercentage)
+                            && check_calc_type(expr, CalcExpected::LengthPercentage, false)
                 )
         }
         SyntaxDataType::Number => match v {
@@ -926,6 +965,7 @@ fn matches_single_syntax_type(dt: &SyntaxDataType, v: &CssValue) -> bool {
             } => !items.is_empty() && items.iter().all(is_transform_fn),
             other => is_transform_fn(other),
         },
+        SyntaxDataType::String => matches!(v, CssValue::String(_)),
         SyntaxDataType::CustomIdent => {
             as_custom_ident_lower(v).is_some_and(|ident| ident != "default")
         }

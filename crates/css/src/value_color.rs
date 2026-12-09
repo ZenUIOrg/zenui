@@ -504,32 +504,23 @@ fn tokens_contain_var_call(tokens: &[SpannedToken]) -> bool {
         .any(|t| matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("var")))
 }
 
-fn value_contains_var_ast(v: &CssValue) -> bool {
+fn space_slice(v: &CssValue) -> Option<&[CssValue]> {
     match v {
-        CssValue::Var { .. } => true,
-        CssValue::Calc(expr) => calc_contains_var_ast(expr),
-        CssValue::List { items, .. } => items.iter().any(value_contains_var_ast),
-        CssValue::Function { args, .. } => args.iter().any(value_contains_var_ast),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            value_contains_var_ast(inner)
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => Some(items.as_slice()),
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            ..
         }
-        _ => false,
+        | CssValue::Empty => None,
+        other => Some(std::slice::from_ref(other)),
     }
 }
 
-fn calc_contains_var_ast(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Dimension { .. } => false,
-        CalcExpr::Neg(inner) => calc_contains_var_ast(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_contains_var_ast(a) || calc_contains_var_ast(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_var_ast),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_contains_var_ast(a) || calc_contains_var_ast(b) || calc_contains_var_ast(c)
-        }
-    }
+fn has_direct_var(v: &CssValue) -> bool {
+    space_slice(v).is_some_and(|items| items.iter().any(|it| matches!(it, CssValue::Var { .. })))
 }
 
 fn value_has_top_level_slash(v: &CssValue) -> bool {
@@ -558,12 +549,10 @@ fn is_valid_fixed_channel_token(
     after_slash: bool,
     legacy_comma: bool,
 ) -> bool {
-    if value_contains_var_ast(v) {
-        return true;
-    }
     let allow_angle =
         !after_slash && matches!(grammar, ChannelGrammar::Hsl | ChannelGrammar::Oklch);
     match v {
+        CssValue::Var { .. } => true,
         CssValue::Number(n) => n.is_finite(),
         CssValue::Percentage(p) => p.is_finite(),
         CssValue::Dimension { value, unit } if allow_angle => {
@@ -581,22 +570,64 @@ fn is_valid_fixed_channel_token(
     }
 }
 
-fn is_plausible_var_color_mix_method(tokens: &[SpannedToken]) -> bool {
-    if !tokens_contain_var_call(tokens) {
+fn is_color_mix_method_keyword(v: &CssValue) -> bool {
+    let CssValue::Ident(kw) = v else {
         return false;
-    }
-    let first = tokens
-        .iter()
-        .map(|t| &t.token)
-        .find(|t| !matches!(t, CssToken::Whitespace));
-    match first {
-        Some(CssToken::Ident(kw)) => kw.eq_ignore_ascii_case("in"),
-        Some(CssToken::Function(f)) => f.eq_ignore_ascii_case("var"),
-        _ => false,
-    }
+    };
+    let lower = kw.to_ascii_lowercase();
+    lower == "in"
+        || lower == "hue"
+        || ColorSpace::from_css(&lower).is_some()
+        || HueInterpolationMethod::from_css(&lower).is_some()
 }
 
-/// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表
+fn is_valid_var_color_mix_method_ast(v: &CssValue) -> bool {
+    let Some(items) = space_slice(v) else {
+        return false;
+    };
+    if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
+        return false;
+    }
+    let first_ok = matches!(items.first(), Some(CssValue::Var { .. }))
+        || matches!(items.first(), Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("in"));
+    first_ok
+        && items
+            .iter()
+            .all(|it| matches!(it, CssValue::Var { .. }) || is_color_mix_method_keyword(it))
+}
+
+fn is_color_mix_stop_token(v: &CssValue) -> bool {
+    is_color_mix_color_like(v)
+        || matches!(v, CssValue::Percentage(p) if p.is_finite() && (0.0..=100.0).contains(p))
+        || matches!(
+            v,
+            CssValue::Calc(expr)
+                if matches!(
+                    infer_color_calc_type(expr),
+                    Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
+                )
+        )
+}
+
+fn is_valid_var_color_mix_stop_part_ast(v: &CssValue) -> bool {
+    let Some(items) = space_slice(v) else {
+        return false;
+    };
+    items.iter().any(|it| matches!(it, CssValue::Var { .. }))
+        && items.iter().all(is_color_mix_stop_token)
+}
+
+fn is_valid_var_color_mix_head_ast(v: &CssValue) -> bool {
+    let Some(items) = space_slice(v) else {
+        return false;
+    };
+    items.iter().any(|it| matches!(it, CssValue::Var { .. }))
+        && items
+            .iter()
+            .all(|it| is_color_mix_method_keyword(it) || is_color_mix_stop_token(it))
+}
+
+/// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含直接 `var()` 而呈现不定长通道列表
 /// （如 `rgb(var(--channels))`、`rgb(var(--rg), 0)`、`rgb(var(--ch) / 0.5)`、`oklch(var(--channels))`）
 /// 时保留为符号级 `CssValue::Function`（仍严格校验全部 `var()` 语法、固定通道合法性与括号/斜杠约束）；
 /// 已写全 3/4 个显式通道参数的调用继续执行严格静态通道类型校验。
@@ -617,16 +648,27 @@ fn parse_channel_color_or_var(
                 return Err(err);
             };
             if args.len() > 1 {
-                // 仅允许传统逗号语法函数（rgb/rgba/hsl/hsla）在含 `var()` 时退化为 2 段逗号实参
-                // （如 `rgb(var(--rg), 0)`），禁止携带 `/` 且要求每段固定实参符合通道文法；
+                // 仅允许传统逗号语法函数（rgb/rgba/hsl/hsla）在含直接 `var()` 时退化为 2 段逗号实参
+                // （如 `rgb(var(--rg), 0)`），禁止携带 `/` 且要求每段内所有子项符合通道文法；
                 // 3–4 段已由严格解析校验，>= 5 段或非逗号函数（如 `oklch`）含顶层逗号永不合法。
                 if !(allow_comma_syntax && args.len() == 2) {
                     return Err(err);
                 }
                 if args.iter().any(value_has_top_level_slash)
-                    || !args
-                        .iter()
-                        .all(|arg| is_valid_fixed_channel_token(arg, grammar, false, true))
+                    || !args.iter().any(has_direct_var)
+                    || !args.iter().all(|arg| {
+                        let Some(items) = space_slice(arg) else {
+                            return false;
+                        };
+                        if items.len() > 1
+                            && !items.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                        {
+                            return false;
+                        }
+                        items
+                            .iter()
+                            .all(|it| is_valid_fixed_channel_token(it, grammar, false, true))
+                    })
                 {
                     return Err(err);
                 }
@@ -661,19 +703,24 @@ fn parse_channel_color_or_var(
                 Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
             );
             if !is_relative_color {
+                if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
+                    return Err(err);
+                }
                 if let Some(&slash_idx) = slash_positions.first() {
                     let before = &items[..slash_idx];
                     let after = &items[slash_idx + 1..];
                     if before.is_empty() || after.is_empty() {
                         return Err(err);
                     }
-                    if !before
-                        .iter()
-                        .all(|it| is_valid_fixed_channel_token(it, grammar, false, false))
+                    let before_has_var = before.iter().any(|it| matches!(it, CssValue::Var { .. }));
+                    if (!before_has_var && before.len() != 3)
+                        || !before
+                            .iter()
+                            .all(|it| is_valid_fixed_channel_token(it, grammar, false, false))
                     {
                         return Err(err);
                     }
-                    let after_has_var = after.iter().any(value_contains_var_ast);
+                    let after_has_var = after.iter().any(|it| matches!(it, CssValue::Var { .. }));
                     if (!after_has_var && after.len() != 1)
                         || !after
                             .iter()
@@ -728,7 +775,7 @@ pub(crate) fn parse_oklch_or_var(
 }
 
 /// `color-mix()` 在 2/3 段逗号参数齐全时保持严格校验；
-/// 仅在含 `var()` 导致逗号段数不足（如 `color-mix(var(--all))`、`color-mix(in oklab, var(--stops))`）
+/// 仅在含直接 `var()` 导致逗号段数不足（如 `color-mix(var(--all))`、`color-mix(in oklab, var(--stops))`）
 /// 或第 1 段插值方法为合理的 `var()` 形式（`var(...)` 或 `in ... var(...)` 且两侧色标均合法）时
 /// 保留符号级 `Function`。
 pub(crate) fn parse_color_mix_or_var(
@@ -746,15 +793,15 @@ pub(crate) fn parse_color_mix_or_var(
             };
             let parts = split_top_level_commas(inner)?;
             match args.len() {
-                1 => Ok(generic),
+                1 if is_valid_var_color_mix_head_ast(&args[0]) => Ok(generic),
                 2 if parts.len() == 2 => {
                     let valid_header_and_var = (parse_color_mix_header(parts[0], offset).is_ok()
-                        || is_plausible_var_color_mix_method(parts[0]))
-                        && tokens_contain_var_call(parts[1]);
+                        || is_valid_var_color_mix_method_ast(&args[0]))
+                        && is_valid_var_color_mix_stop_part_ast(&args[1]);
                     let valid_stop_and_var = (parse_color_mix_stop(parts[0], offset, depth)
                         .is_ok()
-                        && tokens_contain_var_call(parts[1]))
-                        || (tokens_contain_var_call(parts[0])
+                        && is_valid_var_color_mix_stop_part_ast(&args[1]))
+                        || (is_valid_var_color_mix_head_ast(&args[0])
                             && parse_color_mix_stop(parts[1], offset, depth).is_ok());
                     if valid_header_and_var || valid_stop_and_var {
                         Ok(generic)
@@ -763,7 +810,7 @@ pub(crate) fn parse_color_mix_or_var(
                     }
                 }
                 3 if parts.len() == 3 => {
-                    if is_plausible_var_color_mix_method(parts[0])
+                    if is_valid_var_color_mix_method_ast(&args[0])
                         && parse_color_mix_stop(parts[1], offset, depth).is_ok()
                         && parse_color_mix_stop(parts[2], offset, depth).is_ok()
                     {
@@ -776,5 +823,56 @@ pub(crate) fn parse_color_mix_or_var(
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::value::parse_value;
+
+    #[test]
+    fn symbolic_var_color_channels_reject_invalid_wrappers_and_units() {
+        for bad in [
+            "rgb(var(--x) garbage, 0)",
+            "hsl(var(--h) 10px, 50%)",
+            "hsl(var(--h), 50% 50%)",
+            "rgb(calc(var(--x) + 1), 0)",
+            "rgb(none, var(--gb))",
+            "oklch(bogus(var(--x)))",
+            "rgb(bogus(var(--x)))",
+            "rgb(calc(1px + var(--x)))",
+            "oklch(calc(1px + var(--x)))",
+            "rgb(calc(var(--x) + 1))",
+            "rgb((var(--x) 10px))",
+            "rgb(255 0 / var(--a))",
+            "color-mix(bogus(var(--x)))",
+            "color-mix(in oklab, bogus(var(--x)))",
+            "color-mix(in bogus(var(--x)), red, blue)",
+            "color-mix(var(--x) garbage, red)",
+        ] {
+            assert!(
+                parse_value(bad).is_err(),
+                "invalid symbolic var() color expression must be rejected: `{bad}`"
+            );
+        }
+        for ok in [
+            "rgb(var(--channels))",
+            "rgb(var(--rg), 0)",
+            "rgb(var(--r) 0, 0)",
+            "rgb(calc(var(--r) + 1), var(--gb))",
+            "rgb(var(--ch) / 0.5)",
+            "hsl(200deg, var(--sl))",
+            "oklch(var(--channels))",
+            "oklch(from var(--c) l c h / 50%)",
+            "color-mix(var(--all))",
+            "color-mix(in oklab, var(--stops))",
+            "color-mix(in var(--space), red, blue)",
+            "color-mix(var(--method), red 20%, blue)",
+        ] {
+            assert!(
+                parse_value(ok).is_ok(),
+                "valid symbolic var() color expression must parse: `{ok}`"
+            );
+        }
     }
 }

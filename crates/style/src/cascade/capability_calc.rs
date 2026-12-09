@@ -5,7 +5,9 @@
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit};
+use zenui_css::value::{
+    CalcExpr, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator, Unit,
+};
 
 /// 调用点期望的 CSS 数学表达式结果类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -717,6 +719,70 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
             )
         })
     };
+    let is_mix_method_keyword = |v: &CssValue| -> bool {
+        as_ident_lower(v).is_some_and(|kw| {
+            kw == "in"
+                || kw == "hue"
+                || ColorSpace::from_css(&kw).is_some()
+                || HueInterpolationMethod::from_css(&kw).is_some()
+        })
+    };
+    let is_valid_static_mix_method = |v: &CssValue| -> bool {
+        let Some(items) = space_items(v) else {
+            return false;
+        };
+        match items {
+            [in_kw, space] if as_ident_lower(in_kw).as_deref() == Some("in") => {
+                as_ident_lower(space)
+                    .as_deref()
+                    .and_then(ColorSpace::from_css)
+                    .is_some()
+            }
+            [in_kw, space, method, hue_kw]
+                if as_ident_lower(in_kw).as_deref() == Some("in")
+                    && as_ident_lower(hue_kw).as_deref() == Some("hue") =>
+            {
+                as_ident_lower(space)
+                    .as_deref()
+                    .and_then(ColorSpace::from_css)
+                    .is_some_and(ColorSpace::is_polar)
+                    && as_ident_lower(method)
+                        .as_deref()
+                        .and_then(HueInterpolationMethod::from_css)
+                        .is_some()
+            }
+            _ => false,
+        }
+    };
+    let is_valid_var_mix_method = |v: &CssValue| -> bool {
+        let Some(items) = space_items(v) else {
+            return false;
+        };
+        let has_direct = items.iter().any(|it| matches!(it, CssValue::Var { .. }));
+        let first_ok = matches!(items.first(), Some(CssValue::Var { .. }))
+            || matches!(items.first(), Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("in"));
+        has_direct
+            && first_ok
+            && items
+                .iter()
+                .all(|it| matches!(it, CssValue::Var { .. }) || is_mix_method_keyword(it))
+    };
+    let is_mix_stop_token =
+        |it: &CssValue| -> bool { is_color_value(it) || check_opt_mix_pct(Some(it)) };
+    let is_valid_var_mix_stop = |v: &CssValue| -> bool {
+        space_items(v).is_some_and(|items| {
+            items.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                && items.iter().all(is_mix_stop_token)
+        })
+    };
+    let is_valid_var_mix_head = |v: &CssValue| -> bool {
+        space_items(v).is_some_and(|items| {
+            items.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                && items
+                    .iter()
+                    .all(|it| is_mix_method_keyword(it) || is_mix_stop_token(it))
+        })
+    };
     let check_dynamic_space_channels = |args: &[CssValue], allow_angle: bool| -> bool {
         let [single] = args else {
             return false;
@@ -738,23 +804,27 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
         ) {
             return true;
         }
+        if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
+            return false;
+        }
         let check_ch = |v: &CssValue| {
-            value_contains_var(v)
-                || if allow_angle {
-                    is_color_angle_num_channel(v) || is_color_num_pct_channel(v)
-                } else {
-                    is_color_num_pct_channel(v)
-                }
+            if allow_angle {
+                is_color_angle_num_channel(v) || is_color_num_pct_channel(v)
+            } else {
+                is_color_num_pct_channel(v)
+            }
         };
-        let check_alpha = |v: &CssValue| value_contains_var(v) || is_color_num_pct_channel(v);
+        let check_alpha = is_color_num_pct_channel;
         if let Some(&slash_idx) = slash_positions.first() {
             let before = &items[..slash_idx];
             let after = &items[slash_idx + 1..];
             if before.is_empty() || after.is_empty() {
                 return false;
             }
-            let after_has_var = after.iter().any(value_contains_var);
-            before.iter().all(check_ch)
+            let before_has_var = before.iter().any(|v| matches!(v, CssValue::Var { .. }));
+            let after_has_var = after.iter().any(|v| matches!(v, CssValue::Var { .. }));
+            (before_has_var || before.len() == 3)
+                && before.iter().all(check_ch)
                 && (after_has_var || after.len() == 1)
                 && after.iter().all(check_alpha)
         } else {
@@ -799,15 +869,31 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     } else if args.len() == 1 {
                         check_dynamic_space_channels(args, allow_angle)
                     } else if args.len() == 2 {
+                        let any_direct_var = args.iter().any(|arg| {
+                            space_items(arg).is_some_and(|its| {
+                                its.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                            })
+                        });
                         !args.iter().any(arg_has_slash)
+                            && any_direct_var
                             && args.iter().all(|arg| {
-                                value_contains_var(arg)
-                                    || if allow_angle {
-                                        is_color_angle_num_channel(arg)
-                                            || is_color_num_pct_channel(arg)
-                                    } else {
-                                        is_color_num_pct_channel(arg)
-                                    }
+                                let Some(its) = space_items(arg) else {
+                                    return false;
+                                };
+                                if its.len() > 1
+                                    && !its.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                                {
+                                    return false;
+                                }
+                                its.iter().all(|it| {
+                                    as_ident_lower(it).as_deref() != Some("none")
+                                        && if allow_angle {
+                                            is_color_angle_num_channel(it)
+                                                || is_color_num_pct_channel(it)
+                                        } else {
+                                            is_color_num_pct_channel(it)
+                                        }
+                                })
                             })
                     } else {
                         false
@@ -819,11 +905,19 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 "color-mix" => match args.as_slice() {
                     [method, left, right] => {
                         no_non_finite_calc
-                            && value_contains_var(method)
+                            && is_valid_var_mix_method(method)
                             && check_mix_stop_val(left)
                             && check_mix_stop_val(right)
                     }
-                    [_] | [_, _] => has_var && no_non_finite_calc,
+                    [single] => no_non_finite_calc && is_valid_var_mix_head(single),
+                    [first, second] => {
+                        no_non_finite_calc
+                            && (((is_valid_static_mix_method(first)
+                                || is_valid_var_mix_method(first))
+                                && is_valid_var_mix_stop(second))
+                                || (is_valid_var_mix_head(first) && check_mix_stop_val(second))
+                                || (check_mix_stop_val(first) && is_valid_var_mix_stop(second)))
+                    }
                     _ => false,
                 },
                 "oklab" | "lab" => {
@@ -896,13 +990,13 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     };
                     match items {
                         [space, a, b, c] => {
-                            valid_space(space)
+                            (valid_space(space) || matches!(space, CssValue::Var { .. }))
                                 && is_color_num_pct_channel(a)
                                 && is_color_num_pct_channel(b)
                                 && is_color_num_pct_channel(c)
                         }
                         [space, a, b, c, CssValue::Delim('/'), alpha] => {
-                            valid_space(space)
+                            (valid_space(space) || matches!(space, CssValue::Var { .. }))
                                 && is_color_num_pct_channel(a)
                                 && is_color_num_pct_channel(b)
                                 && is_color_num_pct_channel(c)
@@ -920,25 +1014,29 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                                 let Some((first, rest)) = items.split_first() else {
                                     return false;
                                 };
-                                if !(valid_space(first) || value_contains_var(first)) {
+                                if !(valid_space(first) || matches!(first, CssValue::Var { .. })) {
+                                    return false;
+                                }
+                                if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
                                     return false;
                                 }
                                 let slash_pos = rest
                                     .iter()
                                     .position(|it| matches!(it, CssValue::Delim('/')));
-                                let check_ch = |it: &CssValue| {
-                                    value_contains_var(it) || is_color_num_pct_channel(it)
-                                };
                                 if let Some(si) = slash_pos {
                                     let before = &rest[..si];
                                     let after = &rest[si + 1..];
-                                    let after_has_var = after.iter().any(value_contains_var);
+                                    let before_has_var = matches!(first, CssValue::Var { .. })
+                                        || before.iter().any(|v| matches!(v, CssValue::Var { .. }));
+                                    let after_has_var =
+                                        after.iter().any(|v| matches!(v, CssValue::Var { .. }));
                                     !after.is_empty()
-                                        && before.iter().all(check_ch)
+                                        && (before_has_var || before.len() == 3)
+                                        && before.iter().all(is_color_num_pct_channel)
                                         && (after_has_var || after.len() == 1)
-                                        && after.iter().all(check_ch)
+                                        && after.iter().all(is_color_num_pct_channel)
                                 } else {
-                                    rest.iter().all(check_ch)
+                                    rest.iter().all(is_color_num_pct_channel)
                                 }
                             }
                         }
@@ -946,7 +1044,12 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 }
                 "light-dark" => {
                     (args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]))
-                        || (args.len() == 1 && has_var && no_non_finite_calc)
+                        || (args.len() == 1
+                            && no_non_finite_calc
+                            && space_items(&args[0]).is_some_and(|its| {
+                                its.iter().any(|it| matches!(it, CssValue::Var { .. }))
+                                    && its.iter().all(is_color_value)
+                            }))
                 }
                 _ => false,
             }

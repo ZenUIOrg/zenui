@@ -153,14 +153,6 @@ impl ThemeLookup {
         }
     }
 
-    pub(crate) fn resolve_color_value(
-        &self,
-        raw: &str,
-        modifier: Option<&CandidateModifier>,
-    ) -> Option<String> {
-        self.resolve_color_value_in(&["--color"], raw, modifier)
-    }
-
     pub(crate) fn breakpoints(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
         for (k, v) in &self.vars {

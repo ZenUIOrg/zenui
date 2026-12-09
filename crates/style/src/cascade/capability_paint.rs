@@ -327,8 +327,11 @@ fn is_bg_image_fn(v: &CssValue) -> bool {
     )
 }
 
-/// 按 CSS Backgrounds & Borders Level 3 校验 `<bg-position>`（1–4 项合法轴向与边偏移语法）。
-fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
+/// 按 CSS Backgrounds & Borders Level 3 / CSS Values Level 4 校验 `<bg-position>` / `<position>`。
+///
+/// `allow_three_value` 为 `true` 时放行 `<bg-position>` 的 3 值边偏移写法（如 `top left 10px`），
+/// 为 `false` 时按 CSS Values 4 `<position>` 仅允许 1、2 或 4 值（用于渐变 `at <position>`）。
+pub(super) fn is_valid_position(tokens: &[&CssValue], allow_three_value: bool) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PosKind {
         HorizEdge,
@@ -362,7 +365,7 @@ fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
                 | (K::VertEdge, K::LenPct)
                 | (K::LenPct, K::HorizEdge)
         ),
-        [a, b, c] => matches!(
+        [a, b, c] if allow_three_value => matches!(
             (a, b, c),
             (K::HorizEdge, K::LenPct, K::VertEdge | K::Center)
                 | (K::VertEdge, K::LenPct, K::HorizEdge | K::Center)
@@ -376,6 +379,11 @@ fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
         ),
         _ => false,
     }
+}
+
+/// 按 CSS Backgrounds & Borders Level 3 校验 `<bg-position>`（1–4 项合法轴向与边偏移语法）。
+fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
+    is_valid_position(tokens, true)
 }
 
 /// 按 CSS Backgrounds & Borders Level 3 逐层校验延后至 S03 的 `background` 简写：
