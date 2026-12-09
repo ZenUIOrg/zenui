@@ -13,7 +13,7 @@ use crate::selector::{
     Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
     SelectorProfile, SimpleSelector, parse_selector_list,
 };
-use crate::value::{CssValue, ListSeparator, parse_value_tokens};
+use crate::value::{CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens};
 
 /// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
 pub const MAX_BLOCK_DEPTH: usize = 32;
@@ -530,6 +530,7 @@ fn parse_style_block_with_nesting(
             continue;
         }
         let item_start = pos;
+        let is_custom_decl = is_custom_prop_decl_start(&block[item_start..]);
         let mut delim_depth = 0usize;
         let mut saw_brace = false;
         while pos < block.len() {
@@ -538,6 +539,12 @@ fn parse_style_block_with_nesting(
                     delim_depth += 1;
                 }
                 CssToken::RightParen | CssToken::RightBracket => {
+                    delim_depth = delim_depth.saturating_sub(1);
+                }
+                CssToken::LeftBrace if is_custom_decl => {
+                    delim_depth += 1;
+                }
+                CssToken::RightBrace if is_custom_decl => {
                     delim_depth = delim_depth.saturating_sub(1);
                 }
                 CssToken::LeftBrace if delim_depth == 0 => {
@@ -990,6 +997,94 @@ fn replace_nesting_in_compound(
     })
 }
 
+/// 判断词法切片是否以自定义属性声明头部（`--ident :`）开头。
+fn is_custom_prop_decl_start(tokens: &[SpannedToken]) -> bool {
+    let mut iter = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace));
+    let Some(SpannedToken {
+        token: CssToken::Ident(name),
+        ..
+    }) = iter.next()
+    else {
+        return false;
+    };
+    if !name.starts_with("--") || name.len() <= 2 {
+        return false;
+    }
+    matches!(
+        iter.next(),
+        Some(SpannedToken {
+            token: CssToken::Colon,
+            ..
+        })
+    )
+}
+
+/// 校验自定义属性任意 `<declaration-value>` 记号流：要求 `()`/`[]`/`{}` 平衡且不超过最大嵌套深度、无顶层 `;`。
+fn validate_custom_declaration_tokens(tokens: &[SpannedToken]) -> Result<(), ParseError> {
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    for tok in tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS custom property nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+                stack.push((b')', tok.span.offset));
+            }
+            CssToken::LeftBracket => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS custom property nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+                stack.push((b']', tok.span.offset));
+            }
+            CssToken::LeftBrace => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS custom property nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+                stack.push((b'}', tok.span.offset));
+            }
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                let expected = match tok.token {
+                    CssToken::RightParen => b')',
+                    CssToken::RightBracket => b']',
+                    CssToken::RightBrace => b'}',
+                    _ => unreachable!(),
+                };
+                if stack.pop().map(|(c, _)| c) != Some(expected) {
+                    return Err(ParseError::new(
+                        format!("unexpected `{}` in custom property value", expected as char),
+                        tok.span.offset,
+                    ));
+                }
+            }
+            CssToken::Semicolon if stack.is_empty() => {
+                return Err(ParseError::new(
+                    "unexpected top-level `;` in custom property value",
+                    tok.span.offset,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, open_offset)) = stack.last() {
+        return Err(ParseError::new(
+            "unterminated delimiter in custom property value",
+            *open_offset,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_declaration_list(
     src: &str,
     tokens: &[SpannedToken],
@@ -997,26 +1092,80 @@ fn parse_declaration_list(
 ) -> Result<Vec<ParsedDeclaration>, ParseError> {
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut depth = 0usize;
+    let mut stmt_is_custom = is_custom_prop_decl_start(tokens);
+    let mut stack: Vec<(u8, usize)> = Vec::new();
     for idx in 0..=tokens.len() {
         let is_end = idx == tokens.len();
-        let is_semi = !is_end && depth == 0 && matches!(tokens[idx].token, CssToken::Semicolon);
+        let is_semi =
+            !is_end && stack.is_empty() && matches!(tokens[idx].token, CssToken::Semicolon);
         if !is_end && !is_semi {
             match tokens[idx].token {
-                CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
-                CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
-                CssToken::LeftBrace if depth == 0 => {
-                    return Err(ParseError::new(
-                        "nested rules are not allowed inside a declaration block",
-                        tokens[idx].span.offset,
-                    ));
+                CssToken::LeftParen | CssToken::Function(_) => {
+                    if stack.len() >= MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS declaration nesting exceeds maximum depth",
+                            tokens[idx].span.offset,
+                        ));
+                    }
+                    stack.push((b')', tokens[idx].span.offset));
+                }
+                CssToken::LeftBracket => {
+                    if stack.len() >= MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS declaration nesting exceeds maximum depth",
+                            tokens[idx].span.offset,
+                        ));
+                    }
+                    stack.push((b']', tokens[idx].span.offset));
+                }
+                CssToken::LeftBrace => {
+                    if stmt_is_custom {
+                        if stack.len() >= MAX_VALUE_DEPTH {
+                            return Err(ParseError::new(
+                                "CSS custom property nesting exceeds maximum depth",
+                                tokens[idx].span.offset,
+                            ));
+                        }
+                        stack.push((b'}', tokens[idx].span.offset));
+                    } else if stack.is_empty() {
+                        return Err(ParseError::new(
+                            "nested rules are not allowed inside a declaration block",
+                            tokens[idx].span.offset,
+                        ));
+                    } else {
+                        return Err(ParseError::new(
+                            "unexpected `{` inside standard CSS declaration",
+                            tokens[idx].span.offset,
+                        ));
+                    }
+                }
+                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                    let expected = match tokens[idx].token {
+                        CssToken::RightParen => b')',
+                        CssToken::RightBracket => b']',
+                        CssToken::RightBrace => b'}',
+                        _ => unreachable!(),
+                    };
+                    if stack.pop().map(|(c, _)| c) != Some(expected) {
+                        return Err(ParseError::new(
+                            format!("unexpected `{}` in declaration value", expected as char),
+                            tokens[idx].span.offset,
+                        ));
+                    }
                 }
                 _ => {}
             }
             continue;
         }
+        if let Some((_, open_offset)) = stack.last() {
+            return Err(ParseError::new(
+                "unterminated delimiter in declaration value",
+                *open_offset,
+            ));
+        }
         let raw_slice = &tokens[start..idx];
         start = idx + 1;
+        stmt_is_custom = is_custom_prop_decl_start(tokens.get(start..).unwrap_or(&[]));
         let Some(first_non_ws) = raw_slice
             .iter()
             .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -1126,8 +1275,10 @@ fn parse_single_declaration(
             prop_span.offset,
         ));
     }
-    // 自定义属性中 `--x: ;`（含空白）是合法单空格记号，与完全空的 `--x:;` 语义不同。
+    // 自定义属性中 `--x: ;`（含空白且未携带 `!important`）是合法单空格记号，
+    // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分。
     let raw_value = if property.starts_with("--")
+        && !important
         && value_tokens.is_empty()
         && raw_after_colon
             .first()
@@ -1137,7 +1288,14 @@ fn parse_single_declaration(
     } else {
         slice_source(src, value_tokens)
     };
-    let value = parse_value_tokens(value_tokens)?;
+    let value = match parse_value_tokens(value_tokens) {
+        Ok(v) => v,
+        Err(_) if property.starts_with("--") => {
+            validate_custom_declaration_tokens(value_tokens)?;
+            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
+        }
+        Err(err) => return Err(err),
+    };
     if !property.starts_with("--")
         && matches!(
             &value,

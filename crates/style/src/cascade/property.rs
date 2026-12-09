@@ -555,7 +555,10 @@ pub enum PropertyId {
 }
 
 impl PropertyId {
-    /// 判断 CSS 属性名是否为合法的自定义属性名（以 `--` 开头且至少包含一个后续字符，拒绝保留的裸 `--`）。
+    /// 判断已反转义的 CSS 属性名是否为合法的自定义属性名。
+    ///
+    /// CSS Syntax 中自定义属性名经转义解码后可包含任意字符（如 `--bad\ name` 解码为 `"--bad name"`），
+    /// 因此此处按解码后前缀校验：必须以 `--` 开头且至少包含一个后续字符，拒绝保留的裸 `--`。
     #[must_use]
     pub fn is_valid_custom_name(name: &str) -> bool {
         name.starts_with("--") && name.len() > 2

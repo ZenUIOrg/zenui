@@ -209,7 +209,12 @@ impl CapabilityMatrix {
                 // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
                 // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
                 let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
-                let text = format!("{escaped_prop}: {val}");
+                // 自定义属性保留 `val` 自身首尾空白，避免人为插入空格把 `(--x:)` 变成 `(--x: )`。
+                let text = if prop.starts_with("--") {
+                    format!("{escaped_prop}:{val}")
+                } else {
+                    format!("{escaped_prop}: {val}")
+                };
                 let Ok(decls) = parse_inline_style(&text) else {
                     return false;
                 };

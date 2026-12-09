@@ -12,7 +12,7 @@ pub(super) use super::capability_calc::{
     TimingStatus, as_ident_lower, classify_timing_function, is_angle_value, is_border_width_token,
     is_color_value, is_finite_number, is_integer_value, is_length_percentage, is_length_unit,
     is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_number_or_percentage, is_time_unit, space_items,
+    is_number_or_percentage, is_time_unit, space_items, top_level_numbers_are_integers,
 };
 use super::capability_paint::{
     check_s01_animation, check_s01_background, check_s01_border_color, check_s01_border_radius,
@@ -315,7 +315,9 @@ pub(super) fn check_property_value(
         }
         P::AspectRatio => check_s01_aspect_ratio(value, raw_value),
         P::ZIndex => {
-            if as_ident_lower(value).as_deref() == Some("auto") || is_integer_value(value) {
+            if as_ident_lower(value).as_deref() == Some("auto")
+                || (is_integer_value(value) && top_level_numbers_are_integers(raw_value))
+            {
                 Ok(())
             } else {
                 Err(unsupported(
@@ -505,13 +507,21 @@ fn check_s01_position(value: &CssValue, raw_value: &str) -> Result<(), Capabilit
         if matches!(kw.as_str(), "static" | "relative" | "absolute") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "fixed" | "sticky") {
+        if kw == "fixed" {
             return Err(deferred(
                 "position",
                 raw_value,
                 "S02",
-                "`position: fixed` and `position: sticky` are planned for step S02",
+                "`position: fixed` is planned for step S02",
                 Some("use `position: absolute` inside an `overlay` or `relative` container in S01"),
+            ));
+        }
+        if kw == "sticky" {
+            return Err(unsupported(
+                "position",
+                raw_value,
+                "`position: sticky` is outside ZenUI's layout positioning model",
+                "use `position: relative` or `position: absolute` with explicit scroll state",
             ));
         }
     }
@@ -528,6 +538,9 @@ fn check_s01_container_type(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
+    if matches!(value, CssValue::Var { .. }) {
+        return Ok(());
+    }
     if let Some(kw) = as_ident_lower(value) {
         if matches!(kw.as_str(), "inline-size" | "size") {
             return Ok(());
@@ -580,6 +593,9 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
         ));
     }
     for item in items {
+        if matches!(item, CssValue::Var { .. }) {
+            continue;
+        }
         let Some(ident) = as_custom_ident_lower(item) else {
             return Err(unsupported(
                 "container-name",
@@ -1100,7 +1116,9 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
     if as_ident_lower(value).as_deref() == Some("none") {
         return Ok(());
     }
-    if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0) {
+    if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
+        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+    {
         return Ok(());
     }
     if as_ident_lower(value).as_deref() == Some("auto") {
@@ -1179,8 +1197,12 @@ fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), Capab
             || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
             || matches!(v, CssValue::Var { .. })
     };
+    let is_ratio_slice = |slice: &[CssValue]| match slice {
+        [single] => is_positive_num(single),
+        [num, CssValue::Delim('/'), den] => is_positive_num(num) && is_positive_num(den),
+        _ => false,
+    };
     if as_ident_lower(value).as_deref() == Some("auto")
-        || matches!(value, CssValue::Number(n) if n.is_finite() && *n > 0.0)
         || matches!(
             value,
             CssValue::Ratio {
@@ -1188,17 +1210,12 @@ fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), Capab
                 denominator
             } if numerator.is_finite() && denominator.is_finite() && *numerator > 0.0 && *denominator > 0.0
         )
-        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || space_items(value).is_some_and(is_ratio_slice)
     {
         return Ok(());
     }
     // CSS Sizing Level 4：`auto <ratio>` 与 `<ratio> auto`（替换元素优先固有比例、缺失时回退给定比例）合法，延后至 S02。
     if let Some(items) = space_items(value) {
-        let is_ratio_slice = |slice: &[CssValue]| match slice {
-            [single] => is_positive_num(single),
-            [num, CssValue::Delim('/'), den] => is_positive_num(num) && is_positive_num(den),
-            _ => false,
-        };
         let is_auto_and_ratio = match items {
             [first, rest @ ..] if as_ident_lower(first).as_deref() == Some("auto") => {
                 is_ratio_slice(rest)

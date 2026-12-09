@@ -736,4 +736,6 @@ impl<'a> AnimateInput<'a> {
 }
 
 #[cfg(test)]
+mod capability_tests;
+#[cfg(test)]
 mod tests;

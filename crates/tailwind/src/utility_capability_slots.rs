@@ -43,6 +43,8 @@ pub(crate) fn check_tailwind_internal_prop(
             check_single_axis_tw_value(property, "translate", val, matrix)?;
             Ok(true)
         }
+        // Tailwind 4 数值 `scale-*`（如 `scale-50`）在发出 2D `scale: var(--tw-scale-x) var(--tw-scale-y)` 时
+        // 会伴随写入惰性槽位 `--tw-scale-z`，因此此处与 x/y 同步按单轴 `scale` 值校验，拒绝非法任意值同时放行 `scale-*`。
         "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" => {
             check_single_axis_tw_value(property, "scale", val, matrix)?;
             Ok(true)

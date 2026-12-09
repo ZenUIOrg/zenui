@@ -8,7 +8,8 @@ use super::capability_values::{
     TimingStatus, as_ident_lower, classify_timing_function, deferred, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
     is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_number_or_percentage, is_time_unit, space_items, unsupported,
+    is_number_or_percentage, is_time_unit, space_items, top_level_numbers_are_integers,
+    unsupported,
 };
 use super::property::PropertyId;
 
@@ -388,80 +389,110 @@ fn validate_single_box_shadow_layer(
             "use `none` or `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ));
     };
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum LengthRun {
-        NotStarted,
-        Active,
-        Ended,
+    // 用 60 状态位掩码自动机精确求解单层 `box-shadow`（含任意位置 `var()`）的可满足性：
+    // `(lengths: 0..=4, run: 0=NotStarted|1=Active|2=Ended, has_color: 0..=1, has_inset: 0..=1)`。
+    // 第 3 个长度（`lengths == 2`）为模糊半径（blur-radius），CSS 禁止负字面量；
+    // 第 4 个长度（`lengths == 3`）为扩散半径（spread-radius），按 CSS Backgrounds & Borders Level 3 允许负值。
+    const fn state_bit(lengths: usize, run: usize, color: usize, inset: usize) -> u64 {
+        1u64 << (((lengths * 3 + run) * 2 + color) * 2 + inset)
     }
-    let mut length_count = 0usize;
-    let mut color_count = 0usize;
-    let mut inset_count = 0usize;
-    let mut var_count = 0usize;
-    let mut length_run = LengthRun::NotStarted;
+    fn for_each_state(mask: u64, mut f: impl FnMut(usize, usize, usize, usize)) {
+        let mut rem = mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let inset = idx & 1;
+            let color = (idx >> 1) & 1;
+            let lr = idx >> 2;
+            let run = lr % 3;
+            let lengths = lr / 3;
+            f(lengths, run, color, inset);
+        }
+    }
+    let step_inset = |mask: u64| -> u64 {
+        let mut next = 0u64;
+        for_each_state(mask, |l, run, c, i| {
+            if i == 0 {
+                let nr = if run == 1 { 2 } else { run };
+                next |= state_bit(l, nr, c, 1);
+            }
+        });
+        next
+    };
+    let step_color = |mask: u64| -> u64 {
+        let mut next = 0u64;
+        for_each_state(mask, |l, run, c, i| {
+            if c == 0 {
+                let nr = if run == 1 { 2 } else { run };
+                next |= state_bit(l, nr, 1, i);
+            }
+        });
+        next
+    };
+    let step_length = |mask: u64, is_neg_literal: bool| -> u64 {
+        let mut next = 0u64;
+        for_each_state(mask, |l, run, c, i| {
+            if run != 2 && l < 4 && !(l == 2 && is_neg_literal) {
+                next |= state_bit(l + 1, 1, c, i);
+            }
+        });
+        next
+    };
+
+    let mut states = state_bit(0, 0, 0, 0);
+    let mut explicit_color_count = 0usize;
+    let mut explicit_inset_count = 0usize;
+    let mut explicit_run = 0u8; // 0=NotStarted, 1=Active, 2=Ended
     let mut var_after_ended_run = false;
+
     for item in items {
         if as_ident_lower(item).as_deref() == Some("inset") {
-            if length_run == LengthRun::Active {
-                length_run = LengthRun::Ended;
+            if explicit_run == 1 {
+                explicit_run = 2;
             }
-            inset_count += 1;
-            if inset_count > 1 {
-                return Err(unsupported(
-                    "box-shadow",
-                    raw_value,
-                    "duplicate `inset` keyword in `box-shadow`",
-                    "specify at most one `inset` keyword per shadow layer",
-                ));
-            }
-            continue;
-        }
-        if matches!(item, CssValue::Var { .. }) {
-            if length_run == LengthRun::Ended {
+            explicit_inset_count += 1;
+            states = step_inset(states);
+        } else if matches!(item, CssValue::Var { .. }) {
+            if explicit_run == 2 {
                 var_after_ended_run = true;
             }
-            var_count += 1;
-            continue;
-        }
-        if is_length_value(item) {
-            // CSS 要求 `box-shadow` 的 2–4 个长度必须连续出现，不得被颜色或 `inset` 隔断。
-            if length_run == LengthRun::Ended {
-                return Err(unsupported(
-                    "box-shadow",
-                    raw_value,
-                    "`box-shadow` lengths must form a single contiguous run",
-                    "place the color before or after all 2–4 length offsets",
-                ));
+            // `var(...)` 可展开为任意 0 或多个合法阴影分量序列（至多 6 步即达传递闭包不动点）。
+            for _ in 0..6 {
+                let expanded =
+                    states | step_length(states, false) | step_color(states) | step_inset(states);
+                if expanded == states {
+                    break;
+                }
+                states = expanded;
             }
-            // 第三个长度分量是模糊半径（blur-radius），CSS 禁止负字面量；
-            // 第四个长度分量是扩散半径（spread-radius），按 CSS Backgrounds & Borders Level 3 允许负值。
-            if length_count == 2 && !is_non_negative_length_value(item) {
-                return Err(unsupported(
-                    "box-shadow",
-                    raw_value,
-                    "`box-shadow` blur radius cannot be negative",
-                    "use a non-negative blur radius such as `4px`",
-                ));
+        } else if is_length_value(item) {
+            let is_neg_literal = !is_non_negative_length_value(item);
+            explicit_run = 1;
+            states = step_length(states, is_neg_literal);
+        } else if is_color_value(item) {
+            if explicit_run == 1 {
+                explicit_run = 2;
             }
-            length_run = LengthRun::Active;
-            length_count += 1;
-            continue;
+            explicit_color_count += 1;
+            states = step_color(states);
+        } else {
+            return Err(unsupported(
+                "box-shadow",
+                raw_value,
+                "unsupported token in `box-shadow`",
+                "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+            ));
         }
-        if is_color_value(item) {
-            if length_run == LengthRun::Active {
-                length_run = LengthRun::Ended;
-            }
-            color_count += 1;
-            continue;
+        if states == 0 {
+            return Err(unsupported(
+                "box-shadow",
+                raw_value,
+                "`box-shadow` requires 2 to 4 contiguous lengths (non-negative blur) and at most one color",
+                "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
+            ));
         }
-        return Err(unsupported(
-            "box-shadow",
-            raw_value,
-            "unsupported token in `box-shadow`",
-            "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
-        ));
     }
-    if var_after_ended_run && color_count >= 1 {
+    if var_after_ended_run && explicit_color_count >= 1 {
         return Err(unsupported(
             "box-shadow",
             raw_value,
@@ -469,18 +500,19 @@ fn validate_single_box_shadow_layer(
             "place the color before or after all 2–4 length offsets",
         ));
     }
-    let satisfiable = if var_count > 0 {
-        length_count <= 4 && color_count <= 1
-    } else {
-        (2..=4).contains(&length_count) && color_count <= 1
-    };
+    let mut satisfiable = false;
+    for_each_state(states, |l, _, _, _| {
+        if (2..=4).contains(&l) {
+            satisfiable = true;
+        }
+    });
     if satisfiable {
-        Ok(inset_count > 0)
+        Ok(explicit_inset_count > 0)
     } else {
         Err(unsupported(
             "box-shadow",
             raw_value,
-            "`box-shadow` requires 2 to 4 lengths and at most one color",
+            "`box-shadow` requires 2 to 4 contiguous lengths and at most one color",
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ))
     }
@@ -1282,6 +1314,14 @@ pub(super) fn check_s01_grid_placement(
     raw_value: &str,
     allow_slash: bool,
 ) -> Result<(), CapabilityError> {
+    if !top_level_numbers_are_integers(raw_value) {
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "grid line numbers and spans must be CSS `<integer>` tokens",
+            "use non-zero integer line numbers such as `1`, `-1`, or `span 2`",
+        ));
+    }
     // 简写 `grid-column: 1 / -1`、`grid-row: 1 / 3` 在属性无关值解析器中被折叠为 `CssValue::Ratio`。
     if allow_slash
         && let CssValue::Ratio {

@@ -283,7 +283,7 @@ impl fmt::Debug for NamedColorId {
 pub enum CompactColor {
     /// 十六进制解码得到的 sRGB RGBA8。
     Srgba([u8; 4]),
-    /// CSS Color 4 标准命名色（无损保留原始命名拼写与 RGBA8）。
+    /// CSS Color 4 标准命名色（按规范小写名与 RGBA8 紧凑存储）。
     Named(NamedColorId),
     /// `currentColor`（在 resolve 阶段读取元素计算后的 `color`）。
     CurrentColor,
@@ -447,6 +447,7 @@ impl Value {
             | CssValue::Function { .. }
             | CssValue::ParenBlock(_)
             | CssValue::BracketBlock(_)
+            | CssValue::RawTokens(_)
             | CssValue::List { .. }
             | CssValue::Delim(_)
             | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css)?)),
@@ -736,6 +737,9 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
             out.push_str("BB[");
             encode_css_value(inner, out)?;
             out.push(']');
+        }
+        CssValue::RawTokens(raw) => {
+            let _ = write!(out, "T{}:{raw};", raw.len());
         }
         CssValue::List { separator, items } => {
             let sep = match separator {

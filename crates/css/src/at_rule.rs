@@ -1119,12 +1119,13 @@ fn parse_supports_in_parens_depth(
                 }
                 return Ok(cond);
             }
-            if let Some(colon) = trimmed
+            if let Some(colon) = inner
                 .iter()
                 .position(|t| matches!(t.token, CssToken::Colon))
             {
-                let left = trim_ws(&trimmed[..colon]);
-                let right = trim_ws(&trimmed[colon + 1..]);
+                let left = trim_ws(&inner[..colon]);
+                let raw_right = &inner[colon + 1..];
+                let right = trim_ws(raw_right);
                 let [
                     SpannedToken {
                         token: CssToken::Ident(prop),
@@ -1163,9 +1164,14 @@ fn parse_supports_in_parens_depth(
                         _ => {}
                     }
                 }
+                let value = if prop.starts_with("--") {
+                    render_tokens_raw(raw_right)
+                } else {
+                    render_tokens(right)
+                };
                 return Ok(SupportsCondition::Declaration {
                     property: prop.clone(),
-                    value: render_tokens(right),
+                    value,
                 });
             }
             Err(ParseError::new(

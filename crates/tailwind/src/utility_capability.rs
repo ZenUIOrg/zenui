@@ -982,9 +982,6 @@ pub(crate) fn check_ast_nodes_capability(
                 let Some(val) = value else {
                     continue;
                 };
-                if property == "--tw-sort" {
-                    continue;
-                }
                 if forbid_container_type
                     && (property.eq_ignore_ascii_case("container-type")
                         || property.eq_ignore_ascii_case("container"))

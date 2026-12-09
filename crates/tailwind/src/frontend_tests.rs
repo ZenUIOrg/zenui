@@ -1398,4 +1398,42 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
     assert!(order[1].1.is_some());
     assert!(order[2].1.is_some());
     assert_eq!(order[3].1, None);
+
+    // 9. Round-12：`--tw-sort` 不再绕过分号/`!important` 门禁；`aspect-*`/`flex-*` 放行 `var()`/`calc()`；
+    // `<integer>` 严格记号校验；`--tw-scale-z` 与自定义属性任意 `<declaration-value>` 边界覆盖。
+    for bad_sort in [
+        "[--tw-sort:1;]",
+        "[--tw-sort:1;display:inline-flex]",
+        "[--tw-sort:1!important]",
+        "z-[2.0]",
+        "[--tw-scale-z:bogus]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_sort, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_sort}` must be Unsupported in CURRENT"
+        );
+    }
+    for ok_r12 in [
+        "[--tw-sort:size]",
+        "size-4",
+        "scale-50",
+        "aspect-[var(--w)/var(--h)]",
+        "aspect-[calc(16)/9]",
+        "flex-[calc(1+1)]",
+        "flex-[number:calc(1+1)]",
+        "[--tokens:{color:red;}]",
+        "[--token:@foo]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_r12, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_r12}` should compile cleanly in CURRENT"
+        );
+    }
 }

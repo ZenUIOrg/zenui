@@ -4,6 +4,7 @@
 //! `transition-duration: calc(1px)`、`opacity: calc(1px)`、`width: calc(10cqw)` 或
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit};
 
 /// 调用点期望的 CSS 数学表达式结果类型。
@@ -467,6 +468,29 @@ pub(super) fn is_integer_value(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0)
         || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
         || matches!(v, CssValue::Var { .. })
+}
+
+/// 校验声明原文顶层（不含 `calc(...)`/`var(...)` 内部）的所有数字词法单元均为 `<integer>`
+/// （不含小数点或科学计数法，如拒绝 `2.0` / `1e2`，放行 `2` / `-1` / `calc(2.0)`）。
+pub(super) fn top_level_numbers_are_integers(raw_value: &str) -> bool {
+    let Ok(tokens) = tokenize(raw_value) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            CssToken::Number { is_int: false, .. } if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// 缓动函数在 S01 能力矩阵中的分类。

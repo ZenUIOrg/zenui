@@ -971,4 +971,66 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             value: "\\\na".to_owned(),
         }
     );
+
+    // Round-12：自定义属性支持任意合法 `<declaration-value>`（含 `{ ... }` 块、内嵌 `;`、`@keyword`），
+    // 且 `--x: !important` 剥离 `!important` 后为空值，不误归为 `--x: ;` 单空格值。
+    let custom_brace = parse_inline_style("--tokens: { color: red; }; --token: @foo;").unwrap();
+    assert_eq!(custom_brace.len(), 2);
+    assert_eq!(custom_brace[0].property, "--tokens");
+    assert_eq!(custom_brace[0].raw_value, "{ color: red; }");
+    assert_eq!(
+        custom_brace[0].value,
+        CssValue::RawTokens("{ color: red; }".to_owned())
+    );
+    assert_eq!(custom_brace[1].property, "--token");
+    assert_eq!(custom_brace[1].raw_value, "@foo");
+    assert_eq!(
+        custom_brace[1].value,
+        CssValue::RawTokens("@foo".to_owned())
+    );
+    assert!(parse_inline_style("--tokens: { unclosed").is_err());
+    assert!(parse_inline_style("--tokens: }").is_err());
+    assert!(parse_inline_style("color: @foo").is_err());
+    assert!(parse_inline_style("color: { red }").is_err());
+
+    let nested_custom = parse_stylesheet(
+        ".card { --tokens: { color: red; }; color: blue; }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(nested_custom.rules.len(), 1);
+    let ParsedRule::Style { declarations, .. } = &nested_custom.rules[0] else {
+        panic!("expected style rule");
+    };
+    assert_eq!(declarations.len(), 2);
+    assert_eq!(declarations[0].property, "--tokens");
+    assert_eq!(declarations[1].property, "color");
+
+    let empty_imp = parse_inline_style("--x: !important").unwrap();
+    assert_eq!(empty_imp.len(), 1);
+    assert!(empty_imp[0].important);
+    assert_eq!(empty_imp[0].raw_value, "");
+    assert_eq!(empty_imp[0].value, CssValue::Empty);
+
+    let space_only = parse_inline_style("--x: ;").unwrap();
+    assert_eq!(space_only[0].raw_value, " ");
+    let nonempty_imp = parse_inline_style("--x: 1px !important").unwrap();
+    assert_eq!(nonempty_imp[0].raw_value, "1px");
+    assert!(nonempty_imp[0].important);
+
+    // `@supports` 对自定义属性保留空值 vs 单空格区分。
+    assert_eq!(
+        parse_supports_condition("(--x:)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "--x".to_owned(),
+            value: String::new(),
+        }
+    );
+    assert_eq!(
+        parse_supports_condition("(--x: )", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "--x".to_owned(),
+            value: " ".to_owned(),
+        }
+    );
 }

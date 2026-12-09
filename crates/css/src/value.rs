@@ -493,6 +493,9 @@ pub enum CssValue {
     ParenBlock(Box<CssValue>),
     /// 保留方括号边界的 `[...]` 分组块（如自定义属性或未来网格线名，避免在标准属性中被剥离）。
     BracketBlock(Box<CssValue>),
+    /// 保留合法 `<declaration-value>` 原始记号流的任意自定义属性值（例如 `{ color: red; }`、`@foo`、`a: b`）；
+    /// 标准属性解析永不回退到此变体，且标准属性能力校验对此闭默认拒绝。
+    RawTokens(String),
 }
 
 /// CSS 值表达式允许的最大嵌套深度（括号/函数/`calc()`），防止病态输入引发栈溢出。
