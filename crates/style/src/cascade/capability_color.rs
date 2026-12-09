@@ -1,8 +1,8 @@
 //! S01 能力矩阵的 CSS Color 4/5 静态、动态 `var()` 与相对颜色通道校验。
 
 use zenui_css::value::{
-    ColorChannelSlot, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
-    check_color_legacy_comma_nfa, check_color_space_nfa,
+    ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
+    check_color_mix_nfa, check_color_space_nfa,
 };
 
 use super::capability_calc::{
@@ -242,31 +242,16 @@ fn is_relative_color_args(args: &[CssValue]) -> bool {
     })
 }
 
-fn check_opt_mix_pct(p: Option<&CssValue>) -> bool {
-    p.is_none_or(|v| {
-        matches!(v, CssValue::Percentage(pct) if pct.is_finite())
-            || matches!(v, CssValue::Var { .. })
-            || matches!(
-                v,
-                CssValue::Calc(e) if is_finite_calc_expected(e, CalcExpected::Percentage)
-            )
-    })
+fn is_mix_pct_token(v: &CssValue) -> bool {
+    matches!(v, CssValue::Percentage(pct) if pct.is_finite() && (0.0..=100.0).contains(pct))
+        || matches!(
+            v,
+            CssValue::Calc(e) if is_finite_calc_expected(e, CalcExpected::Percentage)
+        )
 }
 
-fn check_mix_stop_val(stop: &CssValue) -> bool {
-    match stop {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => match items.as_slice() {
-            [first, second] => {
-                (is_color_value(first) && check_opt_mix_pct(Some(second)))
-                    || (check_opt_mix_pct(Some(first)) && is_color_value(second))
-            }
-            _ => false,
-        },
-        other => is_color_value(other),
-    }
+fn check_opt_mix_pct(p: Option<&CssValue>) -> bool {
+    p.is_none_or(|v| matches!(v, CssValue::Var { .. }) || is_mix_pct_token(v))
 }
 
 fn has_multiple_slashes(args: &[CssValue]) -> bool {
@@ -282,75 +267,6 @@ fn has_multiple_slashes(args: &[CssValue]) -> bool {
                 .count()
                 > 1
         )
-    })
-}
-
-fn is_mix_method_keyword(v: &CssValue) -> bool {
-    as_ident_lower(v).is_some_and(|kw| {
-        kw == "in"
-            || kw == "hue"
-            || ColorSpace::from_css(&kw).is_some()
-            || HueInterpolationMethod::from_css(&kw).is_some()
-    })
-}
-
-fn is_valid_static_mix_method(v: &CssValue) -> bool {
-    let Some(items) = space_items(v) else {
-        return false;
-    };
-    match items {
-        [in_kw, space] if as_ident_lower(in_kw).as_deref() == Some("in") => as_ident_lower(space)
-            .as_deref()
-            .and_then(ColorSpace::from_css)
-            .is_some(),
-        [in_kw, space, method, hue_kw]
-            if as_ident_lower(in_kw).as_deref() == Some("in")
-                && as_ident_lower(hue_kw).as_deref() == Some("hue") =>
-        {
-            as_ident_lower(space)
-                .as_deref()
-                .and_then(ColorSpace::from_css)
-                .is_some_and(ColorSpace::is_polar)
-                && as_ident_lower(method)
-                    .as_deref()
-                    .and_then(HueInterpolationMethod::from_css)
-                    .is_some()
-        }
-        _ => false,
-    }
-}
-
-fn is_valid_var_mix_method(v: &CssValue) -> bool {
-    let Some(items) = space_items(v) else {
-        return false;
-    };
-    let has_direct = items.iter().any(|it| matches!(it, CssValue::Var { .. }));
-    let first_ok = matches!(items.first(), Some(CssValue::Var { .. }))
-        || matches!(items.first(), Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("in"));
-    has_direct
-        && first_ok
-        && items
-            .iter()
-            .all(|it| matches!(it, CssValue::Var { .. }) || is_mix_method_keyword(it))
-}
-
-fn is_mix_stop_token(it: &CssValue) -> bool {
-    is_color_value(it) || check_opt_mix_pct(Some(it))
-}
-
-fn is_valid_var_mix_stop(v: &CssValue) -> bool {
-    space_items(v).is_some_and(|items| {
-        items.iter().any(|it| matches!(it, CssValue::Var { .. }))
-            && items.iter().all(is_mix_stop_token)
-    })
-}
-
-fn is_valid_var_mix_head(v: &CssValue) -> bool {
-    space_items(v).is_some_and(|items| {
-        items.iter().any(|it| matches!(it, CssValue::Var { .. }))
-            && items
-                .iter()
-                .all(|it| is_mix_method_keyword(it) || is_mix_stop_token(it))
     })
 }
 
@@ -595,24 +511,10 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                         && no_non_finite_calc
                         && check_dynamic_space_channels(args, LCH_SPEC)
                 }
-                "color-mix" => match args.as_slice() {
-                    [method, left, right] => {
-                        no_non_finite_calc
-                            && is_valid_var_mix_method(method)
-                            && check_mix_stop_val(left)
-                            && check_mix_stop_val(right)
-                    }
-                    [single] => no_non_finite_calc && is_valid_var_mix_head(single),
-                    [first, second] => {
-                        no_non_finite_calc
-                            && (((is_valid_static_mix_method(first)
-                                || is_valid_var_mix_method(first))
-                                && is_valid_var_mix_stop(second))
-                                || (is_valid_var_mix_head(first) && check_mix_stop_val(second))
-                                || (check_mix_stop_val(first) && is_valid_var_mix_stop(second)))
-                    }
-                    _ => false,
-                },
+                "color-mix" => {
+                    no_non_finite_calc
+                        && check_color_mix_nfa(args, is_color_value, is_mix_pct_token)
+                }
                 "oklab" | "lab" => {
                     if is_relative_color_args(args) {
                         no_non_finite_calc && check_dynamic_space_channels(args, LAB_SPEC)

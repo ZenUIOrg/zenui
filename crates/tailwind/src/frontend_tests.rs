@@ -1338,4 +1338,25 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
             "standalone CompiledCandidate::check_capability must accept valid custom threshold `{cand}`"
         );
     }
+
+    for bad_mix in [
+        "text-[color-mix(in_srgb_shorter_var(--x),red,blue)]",
+        "text-[color-mix(in_oklab,red_blue_var(--x))]",
+    ] {
+        assert!(
+            good_ds
+                .compile_checked(bad_mix, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "unsatisfiable var() color-mix() must fail CURRENT: `{bad_mix}`"
+        );
+    }
+    assert!(
+        good_ds
+            .compile_checked(
+                "text-[color-mix(in_oklch_var(--m)_hue,red,blue)]",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("valid dynamic color-mix() must pass CURRENT")
+            .is_some()
+    );
 }

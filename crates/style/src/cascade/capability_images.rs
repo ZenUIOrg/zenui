@@ -2,8 +2,8 @@
 //!
 //! 静态图像入口 [`is_image_value`] 服务 `@property <image>` 等编译期完整图像文法；
 //! 延后入口 [`is_deferred_bg_image_value`] 服务 `background` 简写的 S03 延后分流，
-//! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变、`image-set()` 与 `cross-fade()`
-//! 按连续固定片段执行闭默认结构校验。
+//! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变使用精确位掩码 NFA 追踪跨 `var()`
+//! 前奏相位与色标状态，并在任意嵌套深度禁止 `image-set()` 嵌套自身。
 
 use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod, Unit};
 
@@ -41,17 +41,8 @@ fn is_angle_percentage(v: &CssValue) -> bool {
         )
 }
 
-fn is_any_color_space(v: &CssValue) -> bool {
-    as_ident_lower(v)
-        .as_deref()
-        .is_some_and(|s| ColorSpace::from_css(s).is_some())
-}
-
-fn is_polar_color_space(v: &CssValue) -> bool {
-    as_ident_lower(v)
-        .as_deref()
-        .and_then(ColorSpace::from_css)
-        .is_some_and(ColorSpace::is_polar)
+fn color_space_of(v: &CssValue) -> Option<ColorSpace> {
+    as_ident_lower(v).as_deref().and_then(ColorSpace::from_css)
 }
 
 fn is_hue_method(v: &CssValue) -> bool {
@@ -63,13 +54,13 @@ fn is_hue_method(v: &CssValue) -> bool {
 fn is_gradient_color_space_tail(items: &[CssValue]) -> bool {
     match items {
         [in_kw, space] if as_ident_lower(in_kw).as_deref() == Some("in") => {
-            is_any_color_space(space)
+            color_space_of(space).is_some()
         }
         [in_kw, space, method, hue_kw]
             if as_ident_lower(in_kw).as_deref() == Some("in")
                 && as_ident_lower(hue_kw).as_deref() == Some("hue") =>
         {
-            is_polar_color_space(space) && is_hue_method(method)
+            color_space_of(space).is_some_and(ColorSpace::is_polar) && is_hue_method(method)
         }
         _ => false,
     }
@@ -400,11 +391,12 @@ fn is_cross_fade_percentage(v: &CssValue) -> bool {
         )
 }
 
-fn is_valid_cross_fade_arg(arg: &CssValue) -> bool {
+fn is_valid_cross_fade_arg(arg: &CssValue, in_image_set: bool) -> bool {
     let Some(items) = space_items(arg) else {
         return false;
     };
-    let is_src = |v: &CssValue| is_deferred_bg_image_value(v) || is_color_value(v);
+    let is_src =
+        |v: &CssValue| is_deferred_bg_image_value_inner(v, in_image_set) || is_color_value(v);
     match items {
         [only] => is_src(only),
         [a, b] => {
@@ -414,269 +406,416 @@ fn is_valid_cross_fade_arg(arg: &CssValue) -> bool {
     }
 }
 
-fn is_interp_prefix(items: &[CssValue], followed_by_var: bool) -> bool {
-    if is_gradient_color_space_tail(items) {
-        return true;
-    }
-    if !followed_by_var {
-        return false;
-    }
-    match items {
-        [in_kw] if as_ident_lower(in_kw).as_deref() == Some("in") => true,
-        [in_kw, space, method]
-            if as_ident_lower(in_kw).as_deref() == Some("in")
-                && is_polar_color_space(space)
-                && is_hue_method(method) =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
+/// 精确 29 位（`u32`）位掩码 NFA 校验含顶层 `var()` 的渐变首段参数，同时跟踪
+/// 跨 `var()` 的前奏相位（`<interp>` 色域极性与完成态、线性方向/双轴、径向形状与半径兼容性、
+/// 圆锥 `from` 与 `at <position>` 顺序）及经逗号进入后的色标/过渡提示状态。
+///
+/// 返回 `Some(can_end_with_stop)`；若对任意 `var()` 展开均不可达完整前奏或完整色标则返回 `None`。
+fn check_var_gradient_first_arg(items: &[CssValue], kind: GradientKind) -> Option<bool> {
+    const START: u32 = 1 << 0;
+    // `<color-interpolation-method>`: `in <rect> | in <polar> [<hue-method> hue]?`
+    const I_IN: u32 = 1 << 1;
+    const I_POLAR: u32 = 1 << 2;
+    const I_METHOD: u32 = 1 << 3;
+    const I_DONE: u32 = 1 << 4;
+    const INTERP_COMPLETE: u32 = I_POLAR | I_DONE;
 
-fn strip_interp_suffix(run: &[CssValue], followed_by_var: bool) -> Option<&[CssValue]> {
-    match run {
-        [space, method, hue, rest @ ..]
-            if is_polar_color_space(space)
-                && is_hue_method(method)
-                && as_ident_lower(hue).as_deref() == Some("hue") =>
-        {
-            Some(rest)
-        }
-        [method, hue, rest @ ..]
-            if is_hue_method(method) && as_ident_lower(hue).as_deref() == Some("hue") =>
-        {
-            Some(rest)
-        }
-        [hue, rest @ ..] if as_ident_lower(hue).as_deref() == Some("hue") => Some(rest),
-        [space, method]
-            if followed_by_var && is_polar_color_space(space) && is_hue_method(method) =>
-        {
-            Some(&[])
-        }
-        [method] if followed_by_var && is_hue_method(method) => Some(&[]),
-        [space, rest @ ..] if is_any_color_space(space) => Some(rest),
-        _ => None,
-    }
-}
+    // 逗号后的色标与过渡提示状态（`S_FIRST_E` 禁裸提示，`S_NEXT_E` 允许提示）
+    const S_FIRST_E: u32 = 1 << 5;
+    const S_C: u32 = 1 << 6;
+    const S_P1: u32 = 1 << 7;
+    const S_P2: u32 = 1 << 8;
+    const S_NEXT_E: u32 = 1 << 9;
+    const S_HINT: u32 = 1 << 10;
+    const STOP_COMPLETE: u32 = S_C | S_P1 | S_P2;
 
-fn is_linear_main_fragment(
-    items: &[CssValue],
-    preceded_by_var: bool,
-    followed_by_var: bool,
-) -> bool {
-    match items {
-        [ang] if is_gradient_angle(ang) => true,
-        [to_kw, side] if as_ident_lower(to_kw).as_deref() == Some("to") => is_edge_side(side),
-        [to_kw, s1, s2] if as_ident_lower(to_kw).as_deref() == Some("to") => {
-            (is_horiz_side(s1) && is_vert_side(s2)) || (is_vert_side(s1) && is_horiz_side(s2))
-        }
-        [to_kw] if followed_by_var && as_ident_lower(to_kw).as_deref() == Some("to") => true,
-        [side] if preceded_by_var => is_edge_side(side),
-        [s1, s2] if preceded_by_var => {
-            (is_horiz_side(s1) && is_vert_side(s2)) || (is_vert_side(s1) && is_horiz_side(s2))
-        }
-        _ => false,
-    }
-}
+    // Linear 主前奏（位 11..=14）
+    const L_TO: u32 = 1 << 11;
+    const L_TO_H: u32 = 1 << 12;
+    const L_TO_V: u32 = 1 << 13;
+    const L_DONE: u32 = 1 << 14;
+    const LINEAR_COMPLETE: u32 = L_TO_H | L_TO_V | L_DONE;
 
-fn is_position_fragment(items: &[CssValue], preceded_by_var: bool, followed_by_var: bool) -> bool {
-    if items.is_empty() {
-        return false;
-    }
-    if is_valid_gradient_position(items) {
-        return true;
-    }
-    if followed_by_var {
-        match items {
-            [edge, len] if is_edge_side(edge) && is_length_percentage(len) => return true,
-            [e1, len, e2]
-                if ((is_horiz_side(e1) && is_vert_side(e2))
-                    || (is_vert_side(e1) && is_horiz_side(e2)))
-                    && is_length_percentage(len) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    if preceded_by_var {
-        match items {
-            [edge, len] if is_edge_side(edge) && is_length_percentage(len) => return true,
-            [len, edge] if followed_by_var && is_length_percentage(len) && is_edge_side(edge) => {
-                return true;
-            }
-            [len1, edge, len2]
-                if is_length_percentage(len1)
-                    && is_edge_side(edge)
-                    && is_length_percentage(len2) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
+    // Conic `from <angle>`（位 11..=12）
+    const C_FROM: u32 = 1 << 11;
+    const C_AFTER_FROM: u32 = 1 << 12;
 
-fn is_radial_shape_size_fragment(
-    items: &[CssValue],
-    preceded_by_var: bool,
-    followed_by_var: bool,
-) -> bool {
-    if items.is_empty() {
-        return false;
-    }
-    if is_valid_radial_shape_and_size(items) {
-        return true;
-    }
-    match items {
-        [lp] if (preceded_by_var || followed_by_var) && is_non_negative_length_percentage(lp) => {
-            true
-        }
-        [shape, lp]
-            if followed_by_var
-                && as_ident_lower(shape).as_deref() == Some("ellipse")
-                && is_non_negative_length_percentage(lp) =>
-        {
-            true
-        }
-        [lp, shape]
-            if preceded_by_var
-                && is_non_negative_length_percentage(lp)
-                && as_ident_lower(shape).as_deref() == Some("ellipse") =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
+    // Radial 形状与尺寸（位 11..=18）
+    const R_CIRCLE: u32 = 1 << 11;
+    const R_ELLIPSE: u32 = 1 << 12;
+    const R_ELLIPSE_1: u32 = 1 << 13;
+    const R_EXTENT: u32 = 1 << 14;
+    const R_LEN1: u32 = 1 << 15;
+    const R_PCT1: u32 = 1 << 16;
+    const R_LP2: u32 = 1 << 17;
+    const R_DONE: u32 = 1 << 18;
+    const RADIAL_SHAPE_COMPLETE: u32 = R_CIRCLE | R_ELLIPSE | R_EXTENT | R_LEN1 | R_LP2 | R_DONE;
 
-fn is_radial_main_fragment(
-    items: &[CssValue],
-    preceded_by_var: bool,
-    followed_by_var: bool,
-) -> bool {
-    let at_count = items
-        .iter()
-        .filter(|it| as_ident_lower(it).as_deref() == Some("at"))
-        .count();
-    if at_count > 1 {
-        return false;
-    }
-    if let Some(at_idx) = items
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("at"))
-    {
-        let before = &items[..at_idx];
-        let after = &items[at_idx + 1..];
-        let before_ok =
-            before.is_empty() || is_radial_shape_size_fragment(before, preceded_by_var, false);
-        let after_ok = if after.is_empty() {
-            followed_by_var
-        } else {
-            is_position_fragment(after, false, followed_by_var)
-        };
-        return before_ok && after_ok;
-    }
-    is_radial_shape_size_fragment(items, preceded_by_var, followed_by_var)
-        || (preceded_by_var && is_position_fragment(items, true, followed_by_var))
-}
+    // 共享 2D `<position>`（1/2/4 值，与 `is_valid_position(..., false)` 严格等价，位 19..=28）
+    const P_AT: u32 = 1 << 19;
+    const P_C1: u32 = 1 << 20;
+    const P_H1: u32 = 1 << 21;
+    const P_V1: u32 = 1 << 22;
+    const P_L1: u32 = 1 << 23;
+    const P_H1_L: u32 = 1 << 24;
+    const P_V1_L: u32 = 1 << 25;
+    const P_H1_L_V: u32 = 1 << 26;
+    const P_V1_L_H: u32 = 1 << 27;
+    const P_DONE: u32 = 1 << 28;
+    const POS_COMPLETE: u32 = P_C1 | P_H1 | P_V1 | P_L1 | P_H1_L | P_DONE;
 
-fn is_conic_main_fragment(
-    items: &[CssValue],
-    preceded_by_var: bool,
-    followed_by_var: bool,
-) -> bool {
-    let at_count = items
-        .iter()
-        .filter(|it| as_ident_lower(it).as_deref() == Some("at"))
-        .count();
-    if at_count > 1 {
-        return false;
-    }
-    if let Some(at_idx) = items
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("at"))
-    {
-        let before = &items[..at_idx];
-        let after = &items[at_idx + 1..];
-        let before_ok = match before {
-            [] => true,
-            [from_kw, ang] if as_ident_lower(from_kw).as_deref() == Some("from") => {
-                is_gradient_angle(ang)
-            }
-            [ang] if preceded_by_var => is_gradient_angle(ang),
-            _ => false,
-        };
-        let after_ok = if after.is_empty() {
-            followed_by_var
-        } else {
-            is_position_fragment(after, false, followed_by_var)
-        };
-        return before_ok && after_ok;
-    }
-    match items {
-        [from_kw, ang] if as_ident_lower(from_kw).as_deref() == Some("from") => {
-            is_gradient_angle(ang)
-        }
-        [from_kw] if followed_by_var && as_ident_lower(from_kw).as_deref() == Some("from") => true,
-        [ang] if preceded_by_var && is_gradient_angle(ang) => true,
-        other if preceded_by_var => is_position_fragment(other, true, followed_by_var),
-        _ => false,
-    }
-}
-
-/// 校验一段不含 `var()` 的连续固定 token 是否属于 `kind` 对应渐变前奏的合法连续片段
-/// （结合两端是否相邻 `var()` 区分前缀/后缀/中段/完整前奏）。
-fn is_valid_prelude_run(
-    run: &[CssValue],
-    kind: GradientKind,
-    preceded_by_var: bool,
-    followed_by_var: bool,
-) -> bool {
-    if run.is_empty() {
-        return false;
-    }
-    let main_ok = |slice: &[CssValue], pre: bool, fol: bool| match kind {
-        GradientKind::Linear => is_linear_main_fragment(slice, pre, fol),
-        GradientKind::Radial => is_radial_main_fragment(slice, pre, fol),
-        GradientKind::Conic => is_conic_main_fragment(slice, pre, fol),
+    let main_complete = match kind {
+        GradientKind::Linear => LINEAR_COMPLETE,
+        GradientKind::Radial => RADIAL_SHAPE_COMPLETE | POS_COMPLETE,
+        GradientKind::Conic => C_AFTER_FROM | POS_COMPLETE,
     };
-    let in_count = run
-        .iter()
-        .filter(|it| as_ident_lower(it).as_deref() == Some("in"))
-        .count();
-    if in_count > 1 {
-        return false;
-    }
-    if let Some(in_idx) = run
-        .iter()
-        .position(|it| as_ident_lower(it).as_deref() == Some("in"))
-    {
-        if in_idx == 0 {
-            if is_interp_prefix(run, followed_by_var) {
-                return true;
+
+    let run_order = |interp_first: bool| -> (bool, bool) {
+        let interp_entry = if interp_first { START } else { main_complete };
+        let main_entry = if interp_first {
+            START | INTERP_COMPLETE
+        } else {
+            START
+        };
+        let prelude_complete = if interp_first {
+            INTERP_COMPLETE | main_complete
+        } else {
+            INTERP_COMPLETE
+        };
+        let at_entry = match kind {
+            GradientKind::Linear => 0,
+            GradientKind::Radial => main_entry | RADIAL_SHAPE_COMPLETE,
+            GradientKind::Conic => main_entry | C_AFTER_FROM,
+        };
+
+        let step_any = |m: u32| -> u32 {
+            let mut out = 0u32;
+            // Interp 边
+            if m & interp_entry != 0 {
+                out |= I_IN;
             }
-            let tail = if run.len() > 4 && is_gradient_color_space_tail(&run[..4]) {
-                &run[4..]
-            } else if run.len() > 2 && is_gradient_color_space_tail(&run[..2]) {
-                &run[2..]
-            } else {
-                return false;
-            };
-            return main_ok(tail, false, followed_by_var);
+            if m & I_IN != 0 {
+                out |= I_POLAR | I_DONE;
+            }
+            if m & I_POLAR != 0 {
+                out |= I_METHOD;
+            }
+            if m & I_METHOD != 0 {
+                out |= I_DONE;
+            }
+            // Kind 主前奏边
+            match kind {
+                GradientKind::Linear => {
+                    if m & main_entry != 0 {
+                        out |= L_TO | L_DONE;
+                    }
+                    if m & L_TO != 0 {
+                        out |= L_TO_H | L_TO_V;
+                    }
+                    if m & (L_TO_H | L_TO_V) != 0 {
+                        out |= L_DONE;
+                    }
+                }
+                GradientKind::Radial => {
+                    if m & main_entry != 0 {
+                        out |= R_CIRCLE | R_ELLIPSE | R_EXTENT | R_LEN1 | R_PCT1;
+                    }
+                    if m & R_CIRCLE != 0 {
+                        out |= R_DONE;
+                    }
+                    if m & R_ELLIPSE != 0 {
+                        out |= R_DONE | R_ELLIPSE_1;
+                    }
+                    if m & R_ELLIPSE_1 != 0 {
+                        out |= R_DONE;
+                    }
+                    if m & R_EXTENT != 0 {
+                        out |= R_DONE;
+                    }
+                    if m & R_LEN1 != 0 {
+                        out |= R_DONE | R_LP2;
+                    }
+                    if m & R_PCT1 != 0 {
+                        out |= R_LP2;
+                    }
+                    if m & R_LP2 != 0 {
+                        out |= R_DONE;
+                    }
+                }
+                GradientKind::Conic => {
+                    if m & main_entry != 0 {
+                        out |= C_FROM;
+                    }
+                    if m & C_FROM != 0 {
+                        out |= C_AFTER_FROM;
+                    }
+                }
+            }
+            // 共享 `at <position>` 边（仅 Radial / Conic）
+            if at_entry != 0 {
+                if m & at_entry != 0 {
+                    out |= P_AT;
+                }
+                if m & P_AT != 0 {
+                    out |= P_C1 | P_H1 | P_V1 | P_L1;
+                }
+                if m & (P_C1 | P_L1) != 0 {
+                    out |= P_DONE;
+                }
+                if m & P_H1 != 0 {
+                    out |= P_DONE | P_H1_L;
+                }
+                if m & P_V1 != 0 {
+                    out |= P_DONE | P_V1_L;
+                }
+                if m & P_H1_L != 0 {
+                    out |= P_H1_L_V;
+                }
+                if m & P_V1_L != 0 {
+                    out |= P_V1_L_H;
+                }
+                if m & (P_H1_L_V | P_V1_L_H) != 0 {
+                    out |= P_DONE;
+                }
+            }
+            // 经 `var()` 注入逗号转入色标态及色标内推进边
+            if m & prelude_complete != 0 {
+                out |= S_FIRST_E;
+            }
+            if m & S_FIRST_E != 0 {
+                out |= S_C;
+            }
+            if m & S_NEXT_E != 0 {
+                out |= S_C | S_HINT;
+            }
+            if m & S_C != 0 {
+                out |= S_P1 | S_NEXT_E;
+            }
+            if m & S_P1 != 0 {
+                out |= S_P2 | S_NEXT_E;
+            }
+            if m & S_P2 != 0 {
+                out |= S_NEXT_E;
+            }
+            if m & S_HINT != 0 {
+                out |= S_FIRST_E;
+            }
+            out
+        };
+
+        let var_closure = |mut m: u32| -> u32 {
+            loop {
+                let next = m | step_any(m);
+                if next == m {
+                    return m;
+                }
+                m = next;
+            }
+        };
+
+        let mut state: u32 = if interp_first {
+            START | S_FIRST_E
+        } else {
+            START
+        };
+        for tok in items {
+            if matches!(tok, CssValue::Var { .. }) {
+                state = var_closure(state);
+                continue;
+            }
+            let ident = as_ident_lower(tok);
+            let kw = ident.as_deref();
+            let mut next = 0u32;
+
+            // 1. Interp 词法推进
+            if state & interp_entry != 0 && kw == Some("in") {
+                next |= I_IN;
+            }
+            if state & I_IN != 0
+                && let Some(cs) = color_space_of(tok)
+            {
+                next |= if cs.is_polar() { I_POLAR } else { I_DONE };
+            }
+            if state & I_POLAR != 0 && is_hue_method(tok) {
+                next |= I_METHOD;
+            }
+            if state & I_METHOD != 0 && kw == Some("hue") {
+                next |= I_DONE;
+            }
+
+            // 2. Kind 主前奏推进
+            match kind {
+                GradientKind::Linear => {
+                    if state & main_entry != 0 {
+                        if kw == Some("to") {
+                            next |= L_TO;
+                        }
+                        if is_gradient_angle(tok) {
+                            next |= L_DONE;
+                        }
+                    }
+                    if state & L_TO != 0 {
+                        if is_horiz_side(tok) {
+                            next |= L_TO_H;
+                        }
+                        if is_vert_side(tok) {
+                            next |= L_TO_V;
+                        }
+                    }
+                    if state & L_TO_H != 0 && is_vert_side(tok) {
+                        next |= L_DONE;
+                    }
+                    if state & L_TO_V != 0 && is_horiz_side(tok) {
+                        next |= L_DONE;
+                    }
+                }
+                GradientKind::Radial => {
+                    let is_ext = is_radial_extent(tok);
+                    let is_nn_len = is_non_negative_length_value(tok);
+                    let is_nn_lp = is_non_negative_length_percentage(tok);
+                    if state & main_entry != 0 {
+                        if kw == Some("circle") {
+                            next |= R_CIRCLE;
+                        }
+                        if kw == Some("ellipse") {
+                            next |= R_ELLIPSE;
+                        }
+                        if is_ext {
+                            next |= R_EXTENT;
+                        }
+                        if is_nn_len {
+                            next |= R_LEN1;
+                        } else if is_nn_lp {
+                            next |= R_PCT1;
+                        }
+                    }
+                    if state & R_CIRCLE != 0 && (is_ext || is_nn_len) {
+                        next |= R_DONE;
+                    }
+                    if state & R_ELLIPSE != 0 {
+                        if is_ext {
+                            next |= R_DONE;
+                        }
+                        if is_nn_lp {
+                            next |= R_ELLIPSE_1;
+                        }
+                    }
+                    if state & R_ELLIPSE_1 != 0 && is_nn_lp {
+                        next |= R_DONE;
+                    }
+                    if state & R_EXTENT != 0 && matches!(kw, Some("circle" | "ellipse")) {
+                        next |= R_DONE;
+                    }
+                    if state & R_LEN1 != 0 {
+                        if kw == Some("circle") {
+                            next |= R_DONE;
+                        }
+                        if is_nn_lp {
+                            next |= R_LP2;
+                        }
+                    }
+                    if state & R_PCT1 != 0 && is_nn_lp {
+                        next |= R_LP2;
+                    }
+                    if state & R_LP2 != 0 && kw == Some("ellipse") {
+                        next |= R_DONE;
+                    }
+                }
+                GradientKind::Conic => {
+                    if state & main_entry != 0 && kw == Some("from") {
+                        next |= C_FROM;
+                    }
+                    if state & C_FROM != 0 && is_gradient_angle(tok) {
+                        next |= C_AFTER_FROM;
+                    }
+                }
+            }
+
+            // 3. 共享 `at <position>` 推进
+            if at_entry != 0 {
+                if state & at_entry != 0 && kw == Some("at") {
+                    next |= P_AT;
+                }
+                let is_center = kw == Some("center");
+                let is_h = is_horiz_side(tok);
+                let is_v = is_vert_side(tok);
+                let is_lp = is_length_percentage(tok);
+                if state & P_AT != 0 {
+                    if is_center {
+                        next |= P_C1;
+                    }
+                    if is_h {
+                        next |= P_H1;
+                    }
+                    if is_v {
+                        next |= P_V1;
+                    }
+                    if is_lp {
+                        next |= P_L1;
+                    }
+                }
+                if state & P_C1 != 0 && (is_center || is_h || is_v || is_lp) {
+                    next |= P_DONE;
+                }
+                if state & P_H1 != 0 {
+                    if is_center || is_v {
+                        next |= P_DONE;
+                    }
+                    if is_lp {
+                        next |= P_H1_L;
+                    }
+                }
+                if state & P_V1 != 0 {
+                    if is_center || is_h {
+                        next |= P_DONE;
+                    }
+                    if is_lp {
+                        next |= P_V1_L;
+                    }
+                }
+                if state & P_L1 != 0 && (is_center || is_v || is_lp) {
+                    next |= P_DONE;
+                }
+                if state & P_H1_L != 0 && is_v {
+                    next |= P_H1_L_V;
+                }
+                if state & P_V1_L != 0 && is_h {
+                    next |= P_V1_L_H;
+                }
+                if state & (P_H1_L_V | P_V1_L_H) != 0 && is_lp {
+                    next |= P_DONE;
+                }
+            }
+
+            // 4. 色标与过渡提示推进
+            if is_color_value(tok) && state & (S_FIRST_E | S_NEXT_E) != 0 {
+                next |= S_C;
+            }
+            if is_gradient_stop_pos(tok, kind) {
+                if state & S_NEXT_E != 0 {
+                    next |= S_HINT;
+                }
+                if state & S_C != 0 {
+                    next |= S_P1;
+                }
+                if state & S_P1 != 0 {
+                    next |= S_P2;
+                }
+            }
+
+            state = next;
+            if state == 0 {
+                return (false, false);
+            }
         }
-        return main_ok(&run[..in_idx], preceded_by_var, false)
-            && is_interp_prefix(&run[in_idx..], followed_by_var);
-    }
-    if preceded_by_var
-        && let Some(rest) = strip_interp_suffix(run, followed_by_var)
-        && (rest.is_empty() || main_ok(rest, false, followed_by_var))
-    {
-        return true;
-    }
-    main_ok(run, preceded_by_var, followed_by_var)
+        (state & prelude_complete != 0, state & STOP_COMPLETE != 0)
+    };
+
+    let (p1, s1) = run_order(true);
+    let (p2, s2) = run_order(false);
+    let prelude_ok = p1 || p2;
+    let stop_ok = s1 || s2;
+    (prelude_ok || stop_ok).then_some(stop_ok)
 }
 
 fn is_valid_stop_run(
@@ -696,29 +835,9 @@ fn is_valid_stop_run(
     }
 }
 
-fn has_duplicate_prelude_keywords(items: &[CssValue]) -> bool {
-    let mut in_count = 0usize;
-    let mut to_count = 0usize;
-    let mut from_count = 0usize;
-    let mut at_count = 0usize;
-    let mut shape_count = 0usize;
-    for it in items {
-        match as_ident_lower(it).as_deref() {
-            Some("in") => in_count += 1,
-            Some("to") => to_count += 1,
-            Some("from") => from_count += 1,
-            Some("at") => at_count += 1,
-            Some("circle" | "ellipse") => shape_count += 1,
-            _ => {}
-        }
-    }
-    in_count > 1 || to_count > 1 || from_count > 1 || at_count > 1 || shape_count > 1
-}
-
 /// 校验含顶层 `var()` 的渐变参数段并返回 `Some(can_end_with_stop)`：
-/// - 若为首段（`is_first == true`）且以非 `var()` 颜色开头，则整个参数段按色标模式做连续固定片段校验；
-/// - 否则按 `var()` 切分连续固定片段，分别以严格前奏片段与色标片段校验，一旦进入色标模式不再回退到前奏；
-/// - 若末段是纯前奏片段（无尾随 `var()` 且非合法色标），返回 `Some(false)` 以阻止后续裸提示或无色标渐变通过。
+/// - 首段（`is_first == true`）使用精确 29 位 NFA 联合校验前奏与色标可达性；
+/// - 后续色标段（`is_first == false`）按 `var()` 切分连续固定片段执行色标/提示校验。
 fn check_var_gradient_arg(
     arg: &CssValue,
     kind: GradientKind,
@@ -726,20 +845,14 @@ fn check_var_gradient_arg(
     can_start_with_hint: bool,
 ) -> Option<bool> {
     let items = space_items(arg)?;
-    if is_first && has_duplicate_prelude_keywords(items) {
-        return None;
+    if is_first {
+        return check_var_gradient_first_arg(items, kind);
     }
-    let mut in_stop_mode = !is_first
-        || items
-            .first()
-            .is_some_and(|first| !matches!(first, CssValue::Var { .. }) && is_color_value(first));
     let mut idx = 0usize;
     let mut preceded_by_var = false;
-    let mut last_can_be_stop = false;
     while idx < items.len() {
         if matches!(items[idx], CssValue::Var { .. }) {
             preceded_by_var = true;
-            last_can_be_stop = true;
             idx += 1;
             continue;
         }
@@ -747,40 +860,24 @@ fn check_var_gradient_arg(
         while idx < items.len() && !matches!(items[idx], CssValue::Var { .. }) {
             idx += 1;
         }
-        let run = &items[start..idx];
-        let followed_by_var = idx < items.len();
-        if in_stop_mode {
-            if !is_valid_stop_run(run, kind, preceded_by_var, can_start_with_hint) {
-                return None;
-            }
-            last_can_be_stop = true;
-        } else {
-            let prelude_ok = is_valid_prelude_run(run, kind, preceded_by_var, followed_by_var);
-            let stop_ok = preceded_by_var && is_valid_stop_run(run, kind, true, false);
-            if !prelude_ok && !stop_ok {
-                return None;
-            }
-            if !prelude_ok {
-                in_stop_mode = true;
-            }
-            last_can_be_stop = stop_ok;
+        if !is_valid_stop_run(
+            &items[start..idx],
+            kind,
+            preceded_by_var,
+            can_start_with_hint,
+        ) {
+            return None;
         }
     }
-    Some(last_can_be_stop)
+    Some(true)
 }
 
 fn is_image_set_source_value(v: &CssValue) -> bool {
     if is_url_value(v) || matches!(v, CssValue::String(_)) {
         return true;
     }
-    // CSS Images 4 禁止 `image-set()` 嵌套自身，允许静态/动态渐变与 `cross-fade()`。
-    if matches!(
-        v,
-        CssValue::Function { name, .. } if name.eq_ignore_ascii_case("image-set")
-    ) {
-        return false;
-    }
-    is_deferred_bg_image_value(v)
+    // CSS Images 4 禁止 `image-set()` 在任意深度嵌套自身（包括经 `cross-fade()` 间接嵌套）。
+    is_deferred_bg_image_value_inner(v, true)
 }
 
 /// 校验含顶层 `var()` 的 `image-set()` 选项：拒绝无效固定兄弟 token，并按 `var()` 切分连续
@@ -829,9 +926,15 @@ fn is_valid_var_image_set_option(arg: &CssValue) -> bool {
     true
 }
 
-/// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
-/// 动态渐变、`image-set()`（含内嵌动态渐变或 `cross-fade()` 源）与 `cross-fade()` 均经结构化校验后放行。
-pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
+fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
+    if in_image_set
+        && matches!(
+            v,
+            CssValue::Function { name, .. } if name.eq_ignore_ascii_case("image-set")
+        )
+    {
+        return false;
+    }
     if is_image_value(v) {
         return true;
     }
@@ -905,7 +1008,16 @@ pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
                 is_valid_image_set_option_with(arg, true)
             }
         }),
-        "cross-fade" => args.iter().all(is_valid_cross_fade_arg),
+        "cross-fade" => args
+            .iter()
+            .all(|arg| is_valid_cross_fade_arg(arg, in_image_set)),
         _ => false,
     }
+}
+
+/// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
+/// 动态渐变、`image-set()`（含内嵌动态渐变或 `cross-fade()` 源且禁止任意深度嵌套自身）
+/// 与 `cross-fade()` 均经结构化校验后放行。
+pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
+    is_deferred_bg_image_value_inner(v, false)
 }

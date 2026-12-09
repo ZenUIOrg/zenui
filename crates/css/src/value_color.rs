@@ -835,35 +835,160 @@ fn is_valid_slot_token(
     }
 }
 
-fn is_color_mix_method_keyword(v: &CssValue) -> bool {
-    let CssValue::Ident(kw) = v else {
-        return false;
-    };
-    let lower = kw.to_ascii_lowercase();
-    lower == "in"
-        || lower == "hue"
-        || ColorSpace::from_css(&lower).is_some()
-        || HueInterpolationMethod::from_css(&lower).is_some()
-}
+/// 用 13 状态位掩码 NFA 判定含直接 `var()` 的 CSS Color 4/5 `color-mix()` 参数序列（1–3 段逗号实参）
+/// 是否存在合法展开：严格区分矩形/极坐标插值色域（禁止矩形色域携带色相插值、`in`/色域重复、缺失 `hue`）
+/// 与两段色标槽（每段至多一个 `<color>` 与一个 `[0%, 100%]` 百分比，总色标数固定为 2）。
+pub fn check_color_mix_nfa(
+    args: &[CssValue],
+    is_color: impl Fn(&CssValue) -> bool,
+    is_pct: impl Fn(&CssValue) -> bool,
+) -> bool {
+    const M_START: u16 = 1 << 0;
+    const M_IN: u16 = 1 << 1;
+    const M_POLAR: u16 = 1 << 2;
+    const M_HUE_METHOD: u16 = 1 << 3;
+    const M_DONE: u16 = 1 << 4;
+    const S1_E: u16 = 1 << 5;
+    const S1_C: u16 = 1 << 6;
+    const S1_P: u16 = 1 << 7;
+    const S1_CP: u16 = 1 << 8;
+    const S2_E: u16 = 1 << 9;
+    const S2_C: u16 = 1 << 10;
+    const S2_P: u16 = 1 << 11;
+    const S2_CP: u16 = 1 << 12;
 
-fn is_valid_var_color_mix_method_ast(v: &CssValue) -> bool {
-    let Some(items) = space_slice(v) else {
-        return false;
-    };
-    if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
+    if !(1..=3).contains(&args.len()) || !args.iter().any(has_direct_var) {
         return false;
     }
-    let first_ok = matches!(items.first(), Some(CssValue::Var { .. }))
-        || matches!(items.first(), Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("in"));
-    first_ok
-        && items
-            .iter()
-            .all(|it| matches!(it, CssValue::Var { .. }) || is_color_mix_method_keyword(it))
+
+    let step_any = |m: u16| -> u16 {
+        let mut out = 0u16;
+        if m & M_START != 0 {
+            out |= M_IN;
+        }
+        if m & M_IN != 0 {
+            out |= M_POLAR | M_DONE;
+        }
+        if m & M_POLAR != 0 {
+            out |= M_HUE_METHOD | S1_E;
+        }
+        if m & M_HUE_METHOD != 0 {
+            out |= M_DONE;
+        }
+        if m & M_DONE != 0 {
+            out |= S1_E;
+        }
+        if m & S1_E != 0 {
+            out |= S1_C | S1_P;
+        }
+        if m & S1_C != 0 {
+            out |= S1_CP | S2_E;
+        }
+        if m & S1_P != 0 {
+            out |= S1_CP;
+        }
+        if m & S1_CP != 0 {
+            out |= S2_E;
+        }
+        if m & S2_E != 0 {
+            out |= S2_C | S2_P;
+        }
+        if m & (S2_C | S2_P) != 0 {
+            out |= S2_CP;
+        }
+        out
+    };
+
+    let var_closure = |mut m: u16| -> u16 {
+        loop {
+            let next = m | step_any(m);
+            if next == m {
+                return m;
+            }
+            m = next;
+        }
+    };
+
+    let mut state: u16 = M_START | S1_E;
+    for (arg_idx, arg) in args.iter().enumerate() {
+        if arg_idx > 0 {
+            let mut after_comma = 0u16;
+            if state & (M_POLAR | M_DONE) != 0 {
+                after_comma |= S1_E;
+            }
+            if state & (S1_C | S1_CP) != 0 {
+                after_comma |= S2_E;
+            }
+            state = after_comma;
+            if state == 0 {
+                return false;
+            }
+        }
+        let Some(items) = space_slice(arg) else {
+            return false;
+        };
+        for tok in items {
+            if matches!(tok, CssValue::Var { .. }) {
+                state = var_closure(state);
+                continue;
+            }
+            let mut next = 0u16;
+            if let CssValue::Ident(kw) = tok {
+                let lower = kw.to_ascii_lowercase();
+                if state & M_START != 0 && lower == "in" {
+                    next |= M_IN;
+                }
+                if state & M_IN != 0
+                    && let Some(cs) = ColorSpace::from_css(&lower)
+                {
+                    next |= if cs.is_polar() { M_POLAR } else { M_DONE };
+                }
+                if state & M_POLAR != 0 && HueInterpolationMethod::from_css(&lower).is_some() {
+                    next |= M_HUE_METHOD;
+                }
+                if state & M_HUE_METHOD != 0 && lower == "hue" {
+                    next |= M_DONE;
+                }
+            }
+            if is_color(tok) {
+                if state & S1_E != 0 {
+                    next |= S1_C;
+                }
+                if state & S1_P != 0 {
+                    next |= S1_CP;
+                }
+                if state & S2_E != 0 {
+                    next |= S2_C;
+                }
+                if state & S2_P != 0 {
+                    next |= S2_CP;
+                }
+            }
+            if is_pct(tok) {
+                if state & S1_E != 0 {
+                    next |= S1_P;
+                }
+                if state & S1_C != 0 {
+                    next |= S1_CP;
+                }
+                if state & S2_E != 0 {
+                    next |= S2_P;
+                }
+                if state & S2_C != 0 {
+                    next |= S2_CP;
+                }
+            }
+            state = next;
+            if state == 0 {
+                return false;
+            }
+        }
+    }
+    state & (S2_C | S2_CP) != 0
 }
 
-fn is_color_mix_stop_token(v: &CssValue) -> bool {
-    is_color_mix_color_like(v)
-        || matches!(v, CssValue::Percentage(p) if p.is_finite() && (0.0..=100.0).contains(p))
+fn is_color_mix_pct_token(v: &CssValue) -> bool {
+    matches!(v, CssValue::Percentage(p) if p.is_finite() && (0.0..=100.0).contains(p))
         || matches!(
             v,
             CssValue::Calc(expr)
@@ -872,24 +997,6 @@ fn is_color_mix_stop_token(v: &CssValue) -> bool {
                     Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
                 )
         )
-}
-
-fn is_valid_var_color_mix_stop_part_ast(v: &CssValue) -> bool {
-    let Some(items) = space_slice(v) else {
-        return false;
-    };
-    items.iter().any(|it| matches!(it, CssValue::Var { .. }))
-        && items.iter().all(is_color_mix_stop_token)
-}
-
-fn is_valid_var_color_mix_head_ast(v: &CssValue) -> bool {
-    let Some(items) = space_slice(v) else {
-        return false;
-    };
-    items.iter().any(|it| matches!(it, CssValue::Var { .. }))
-        && items
-            .iter()
-            .all(|it| is_color_mix_method_keyword(it) || is_color_mix_stop_token(it))
 }
 
 /// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表或
@@ -1025,10 +1132,8 @@ pub(crate) fn parse_oklch_or_var(
     )
 }
 
-/// `color-mix()` 在 2/3 段逗号参数齐全时保持严格校验；
-/// 仅在含直接 `var()` 导致逗号段数不足（如 `color-mix(var(--all))`、`color-mix(in oklab, var(--stops))`）
-/// 或第 1 段插值方法为合理的 `var()` 形式（`var(...)` 或 `in ... var(...)` 且两侧色标均合法）时
-/// 保留符号级 `Function`。
+/// `color-mix()` 在静态语法齐全时保持严格解析；仅在含直接 `var()` 时通过精确 13 状态
+/// 位掩码 NFA 校验可达性并保留符号级 `Function`。
 pub(crate) fn parse_color_mix_or_var(
     inner: &[SpannedToken],
     offset: usize,
@@ -1042,35 +1147,10 @@ pub(crate) fn parse_color_mix_or_var(
             let CssValue::Function { ref args, .. } = generic else {
                 return Err(err);
             };
-            let parts = split_top_level_commas(inner)?;
-            match args.len() {
-                1 if is_valid_var_color_mix_head_ast(&args[0]) => Ok(generic),
-                2 if parts.len() == 2 => {
-                    let valid_header_and_var = (parse_color_mix_header(parts[0], offset).is_ok()
-                        || is_valid_var_color_mix_method_ast(&args[0]))
-                        && is_valid_var_color_mix_stop_part_ast(&args[1]);
-                    let valid_stop_and_var = (parse_color_mix_stop(parts[0], offset, depth)
-                        .is_ok()
-                        && is_valid_var_color_mix_stop_part_ast(&args[1]))
-                        || (is_valid_var_color_mix_head_ast(&args[0])
-                            && parse_color_mix_stop(parts[1], offset, depth).is_ok());
-                    if valid_header_and_var || valid_stop_and_var {
-                        Ok(generic)
-                    } else {
-                        Err(err)
-                    }
-                }
-                3 if parts.len() == 3 => {
-                    if is_valid_var_color_mix_method_ast(&args[0])
-                        && parse_color_mix_stop(parts[1], offset, depth).is_ok()
-                        && parse_color_mix_stop(parts[2], offset, depth).is_ok()
-                    {
-                        Ok(generic)
-                    } else {
-                        Err(err)
-                    }
-                }
-                _ => Err(err),
+            if check_color_mix_nfa(args, is_color_mix_color_like, is_color_mix_pct_token) {
+                Ok(generic)
+            } else {
+                Err(err)
             }
         }
         Err(err) => Err(err),
@@ -1100,6 +1180,19 @@ mod tests {
             "color-mix(in oklab, bogus(var(--x)))",
             "color-mix(in bogus(var(--x)), red, blue)",
             "color-mix(var(--x) garbage, red)",
+            "color-mix(in srgb shorter var(--x), red, blue)",
+            "color-mix(in srgb var(--x) shorter hue, red, blue)",
+            "color-mix(in in var(--x), red, blue)",
+            "color-mix(in oklab oklch var(--x), red, blue)",
+            "color-mix(in hue var(--x), red, blue)",
+            "color-mix(in oklch shorter hue var(--x) longer hue, red, blue)",
+            "color-mix(in oklab, red blue var(--x))",
+            "color-mix(in oklab, 10% 20% var(--x))",
+            "color-mix(red 50%, blue 20% 30% var(--x))",
+            "color-mix(red blue var(--x))",
+            "color-mix(red, blue var(--x) green)",
+            "color-mix(red, var(--x), blue)",
+            "color-mix(in var(--s), red 150%, blue)",
             "rgb(from bogus(var(--x)))",
             "oklch(from bogus(var(--x)) 10px 20px)",
             "rgb(from var(--c) / )",
@@ -1193,6 +1286,10 @@ mod tests {
             "color-mix(var(--all))",
             "color-mix(in oklab, var(--stops))",
             "color-mix(in var(--space), red, blue)",
+            "color-mix(in var(--s) shorter hue, red, blue)",
+            "color-mix(in oklch var(--m) hue, red, blue)",
+            "color-mix(in oklab, red var(--x) blue)",
+            "color-mix(in oklab, red 50% var(--x))",
             "color-mix(var(--method), red 20%, blue)",
         ] {
             assert!(
