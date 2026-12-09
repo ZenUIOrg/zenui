@@ -111,7 +111,7 @@ pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
             _ => {}
         }
     }
-    stack.is_empty() && quote.is_none()
+    stack.is_empty() && quote.is_none() && !escaped
 }
 
 fn contains_delimiter_char(s: &str) -> bool {
@@ -768,7 +768,7 @@ fn is_valid_custom_prop_ident(s: &str) -> bool {
         && s.len() >= 3
         && !s
             .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b'(' || b == b')')
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b';'))
 }
 
 /// Tailwind 4 任意值方括号内合法的显式 CSS 数据类型前缀（按字典序排列供二分查找）。

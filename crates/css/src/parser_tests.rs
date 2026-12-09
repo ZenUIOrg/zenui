@@ -433,7 +433,11 @@ fn rejects_invalid_at_rules_colors_and_selectors() {
     );
 
     // Color channels & color-mix hue interpolation validation.
-    assert!(parse_value("rgb(var(--ch) / 0.5)").is_err());
+    assert!(parse_value("rgb(255 / 0.5)").is_err());
+    assert!(matches!(
+        parse_value("rgb(var(--ch) / 0.5)").unwrap(),
+        CssValue::Function { name, .. } if name == "rgb"
+    ));
     assert!(parse_value("oklch(0.5 / 0.2)").is_err());
     assert!(parse_value("rgb(255, , 0)").is_err());
     assert!(parse_value("color-mix(in oklab garbage, red, blue)").is_err());

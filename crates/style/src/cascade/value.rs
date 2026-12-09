@@ -27,6 +27,7 @@ pub const MAX_INTERNED_VALUES: usize = 131_072;
 
 /// 驻留 [`Decl`] 或 [`Value`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DeclInternError {
     /// 属性名驻留表达到容量上限。
     PropertyCapacity(InternCapacityError),

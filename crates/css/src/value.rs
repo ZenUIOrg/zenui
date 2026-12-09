@@ -905,34 +905,41 @@ fn parse_function_depth(
                 Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
             )))
         }
-        "rgb" | "rgba" => crate::value_color::parse_rgb(inner, offset, depth),
-        "hsl" | "hsla" => crate::value_color::parse_hsl(inner, offset, depth),
-        "oklch" => crate::value_color::parse_oklch(inner, offset, depth),
-        "color-mix" => crate::value_color::parse_color_mix(inner, offset, depth),
-        _ => {
-            let parts = split_top_level_commas(inner)?;
-            if parts.len() == 1 && trim_ws(parts[0]).is_empty() {
-                return Ok(CssValue::Function {
-                    name: name.to_owned(),
-                    args: Vec::new(),
-                });
-            }
-            let mut args = Vec::with_capacity(parts.len());
-            for part in parts {
-                if trim_ws(part).is_empty() {
-                    return Err(ParseError::new(
-                        format!("empty comma-separated argument in `{name}()`"),
-                        offset,
-                    ));
-                }
-                args.push(parse_space_list_depth(part, depth)?);
-            }
-            Ok(CssValue::Function {
-                name: name.to_owned(),
-                args,
-            })
-        }
+        "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(name, inner, offset, depth),
+        "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(name, inner, offset, depth),
+        "oklch" => crate::value_color::parse_oklch_or_var(inner, offset, depth),
+        "color-mix" => crate::value_color::parse_color_mix_or_var(inner, offset, depth),
+        _ => parse_generic_function_args(name, inner, offset, depth),
     }
+}
+
+pub(crate) fn parse_generic_function_args(
+    name: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() == 1 && trim_ws(parts[0]).is_empty() {
+        return Ok(CssValue::Function {
+            name: name.to_owned(),
+            args: Vec::new(),
+        });
+    }
+    let mut args = Vec::with_capacity(parts.len());
+    for part in parts {
+        if trim_ws(part).is_empty() {
+            return Err(ParseError::new(
+                format!("empty comma-separated argument in `{name}()`"),
+                offset,
+            ));
+        }
+        args.push(parse_space_list_depth(part, depth)?);
+    }
+    Ok(CssValue::Function {
+        name: name.to_owned(),
+        args,
+    })
 }
 
 /// 解析加引号的 `url("...")`（未加引号的 `url(...)` 已由词法器产出为 `CssToken::Url`）。

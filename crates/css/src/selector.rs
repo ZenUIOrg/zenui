@@ -1368,7 +1368,7 @@ fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, Pa
     }
 }
 
-fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
+pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
     sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())
 }
 

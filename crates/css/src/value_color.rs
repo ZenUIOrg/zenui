@@ -469,3 +469,102 @@ fn parse_color_mix_stop(
         _ => Err(ParseError::new("invalid `color-mix()` color stop", offset)),
     }
 }
+
+fn tokens_contain_var_call(tokens: &[SpannedToken]) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("var")))
+}
+
+/// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表
+/// （如 `rgb(var(--channels))`、`rgb(var(--rg), 0)`、`rgb(var(--ch) / 0.5)`、`oklch(var(--channels))`）
+/// 时保留为符号级 `CssValue::Function`（仍严格校验全部 `var()` 语法与括号平衡）；
+/// 已写全 3/4 个显式通道参数的调用继续执行严格静态通道类型校验。
+fn parse_channel_color_or_var(
+    name: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+    strict_parse: fn(&[SpannedToken], usize, usize) -> Result<CssValue, ParseError>,
+    allow_comma_syntax: bool,
+) -> Result<CssValue, ParseError> {
+    match strict_parse(inner, offset, depth) {
+        Ok(val) => Ok(val),
+        Err(err) if tokens_contain_var_call(inner) => {
+            let generic = crate::value::parse_generic_function_args(name, inner, offset, depth)?;
+            let CssValue::Function { ref args, .. } = generic else {
+                return Err(err);
+            };
+            let fixed_arity = if args.len() > 1 {
+                allow_comma_syntax && matches!(args.len(), 3 | 4)
+            } else if let Some(CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            }) = args.first()
+            {
+                let three_channels =
+                    items.len() == 3 && !items.iter().any(|v| matches!(v, CssValue::Delim('/')));
+                let three_with_alpha = items.len() == 5
+                    && matches!(items[3], CssValue::Delim('/'))
+                    && !items[..3].iter().any(|v| matches!(v, CssValue::Delim('/')))
+                    && !matches!(items[4], CssValue::Delim('/'));
+                three_channels || three_with_alpha
+            } else {
+                false
+            };
+            if fixed_arity { Err(err) } else { Ok(generic) }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn parse_rgb_or_var(
+    name: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    parse_channel_color_or_var(name, inner, offset, depth, parse_rgb, true)
+}
+
+pub(crate) fn parse_hsl_or_var(
+    name: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    parse_channel_color_or_var(name, inner, offset, depth, parse_hsl, true)
+}
+
+pub(crate) fn parse_oklch_or_var(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    parse_channel_color_or_var("oklch", inner, offset, depth, parse_oklch, false)
+}
+
+/// `color-mix()` 在 3 段逗号参数齐全时保持严格校验（拒绝 `color-mix(in oklab, var(--c) calc(1px), transparent)`），
+/// 仅在含 `var()` 导致逗号段数少于 3（如 `color-mix(in oklab, var(--stops))`）时保留符号级 `Function`。
+pub(crate) fn parse_color_mix_or_var(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    match parse_color_mix(inner, offset, depth) {
+        Ok(val) => Ok(val),
+        Err(err) if tokens_contain_var_call(inner) => {
+            let generic =
+                crate::value::parse_generic_function_args("color-mix", inner, offset, depth)?;
+            let CssValue::Function { ref args, .. } = generic else {
+                return Err(err);
+            };
+            if args.len() < 3 {
+                Ok(generic)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}

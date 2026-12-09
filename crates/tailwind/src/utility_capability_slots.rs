@@ -1,6 +1,6 @@
 //! Tailwind 内部 `--tw-*` 组合槽与任意值显式数据类型提示的能力校验。
 
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::lexer::has_top_level_semicolon;
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
@@ -10,24 +10,7 @@ use crate::order::AstNode;
 /// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
 /// 防止尾部 `;` 在 `parse_inline_style` 拆分空切片时被静默吸收。
 pub(crate) fn value_has_top_level_semicolon(val: &str) -> bool {
-    let Ok(tokens) = tokenize(val) else {
-        return true;
-    };
-    let mut depth = 0usize;
-    for tok in &tokens {
-        match tok.token {
-            CssToken::LeftParen
-            | CssToken::Function(_)
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
-            }
-            CssToken::Semicolon if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
+    has_top_level_semicolon(val)
 }
 
 /// 校验全部 Tailwind 内部 `--tw-*` 组合槽（穷举覆盖 `TW_PROPERTIES` 全部 79 项），

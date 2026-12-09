@@ -50,6 +50,10 @@ impl ThemeLookup {
         Self { vars }
     }
 
+    pub(crate) fn has_var(&self, name: &str) -> bool {
+        self.vars.contains_key(name)
+    }
+
     pub(crate) fn get_prefix(&self, prefix: &str, suffix: &str) -> Option<&str> {
         let full = format!("{prefix}-{suffix}");
         self.vars.get(&full).map(String::as_str)

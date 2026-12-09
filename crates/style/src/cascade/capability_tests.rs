@@ -243,7 +243,7 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     ));
 
     // `transition-property` 拒绝列表内 `none`/CSS-wide/非标识符，无单位 `0` 与不连续阴影长度被拒。
-    for bad_r6 in [
+    for bad_decl in [
         "transition-property: color, initial",
         "transition-property: color, inherit",
         "transition-property: none, color",
@@ -259,11 +259,11 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     ] {
         assert!(
             matches!(
-                check_decl(bad_r6).unwrap_err().status,
+                check_decl(bad_decl).unwrap_err().status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "`{bad_r6}` must be Unsupported in S01, got {:?}",
-            check_decl(bad_r6)
+            "`{bad_decl}` must be Unsupported in S01, got {:?}",
+            check_decl(bad_decl)
         );
     }
     assert!(check_decl("transition-property: none").is_ok());
@@ -1022,7 +1022,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
 
     // 整数上下文 `calc()` 拒绝非有限/越界常量结果（保留动态 `var()` 与长度 `calc(infinity * 1px)`），
     // `animation` 拒绝明显非法字面量并保留合法延后简写。
-    for bad_r15 in [
+    for bad_calc_or_anim in [
         "z-index: calc(infinity)",
         "z-index: calc(-infinity)",
         "z-index: calc(infinity - infinity)",
@@ -1067,13 +1067,13 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     ] {
         assert!(
             matches!(
-                check_decl(bad_r15).unwrap_err().status,
+                check_decl(bad_calc_or_anim).unwrap_err().status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "`{bad_r15}` must be Unsupported in CURRENT"
+            "`{bad_calc_or_anim}` must be Unsupported in CURRENT"
         );
     }
-    for ok_r15 in [
+    for ok_calc_expr in [
         "border-radius: calc(infinity * 1px)",
         "z-index: calc(2.0)",
         "z-index: calc(var(--z) + 1)",
@@ -1082,7 +1082,10 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "grid-column-start: calc(2.5)",
         "transition-timing-function: cubic-bezier(calc(0.5), 0, 0, 1)",
     ] {
-        assert!(check_decl(ok_r15).is_ok(), "`{ok_r15}` should pass CURRENT");
+        assert!(
+            check_decl(ok_calc_expr).is_ok(),
+            "`{ok_calc_expr}` should pass CURRENT"
+        );
     }
     assert!(matches!(
         check_decl("background: 0 / 0").unwrap_err().status,
@@ -1117,7 +1120,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
 
     // 跨单位常量折叠、禁止 `<number> + <percentage>`、`flex`/`aspect-ratio`/`transition`/
     // `linear()`/`<auto-repeat>`/`<bg-position>`/`var()` 回退值与 `@supports` 全量回归。
-    for bad_r18 in [
+    for bad_cross_unit in [
         // 混合可换算单位常量 `calc()` 非有限/NaN
         "color: hsl(calc(infinity * 1deg + 0rad) 50% 50%)",
         "color: hsl(calc(infinity * 1turn + 0deg) 50% 50%)",
@@ -1181,15 +1184,15 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     ] {
         assert!(
             matches!(
-                check_decl(bad_r18).unwrap_err().status,
+                check_decl(bad_cross_unit).unwrap_err().status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "`{bad_r18}` must be Unsupported in CURRENT, got {:?}",
-            check_decl(bad_r18)
+            "`{bad_cross_unit}` must be Unsupported in CURRENT, got {:?}",
+            check_decl(bad_cross_unit)
         );
     }
 
-    for ok_r18 in [
+    for ok_grid_and_calc in [
         "opacity: calc(10%)",
         "opacity: calc(50% * 2)",
         "scale: calc(100% + 50%)",
@@ -1204,13 +1207,13 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "grid-column: 2 / 3 span",
     ] {
         assert!(
-            check_decl(ok_r18).is_ok(),
-            "`{ok_r18}` should pass CURRENT, got {:?}",
-            check_decl(ok_r18)
+            check_decl(ok_grid_and_calc).is_ok(),
+            "`{ok_grid_and_calc}` should pass CURRENT, got {:?}",
+            check_decl(ok_grid_and_calc)
         );
     }
 
-    for def_s02_r18 in [
+    for def_s02_flex in [
         "flex: 0px 1 1",
         "flex: calc(0px) 1 1",
         "flex: auto 0 0",
@@ -1221,14 +1224,14 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     ] {
         assert!(
             matches!(
-                check_decl(def_s02_r18).unwrap_err().status,
+                check_decl(def_s02_flex).unwrap_err().status,
                 CapabilityStatus::Deferred { step: "S02", .. }
             ),
-            "`{def_s02_r18}` should be Deferred(S02)"
+            "`{def_s02_flex}` should be Deferred(S02)"
         );
     }
 
-    for def_s03_r18 in [
+    for def_s03_bg in [
         "background: url(a.png) left 10px top 20px / 50% auto",
         "background: url(a.png) left 10px top",
         "background: url(a.png) center 10px",
@@ -1239,14 +1242,14 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     ] {
         assert!(
             matches!(
-                check_decl(def_s03_r18).unwrap_err().status,
+                check_decl(def_s03_bg).unwrap_err().status,
                 CapabilityStatus::Deferred { step: "S03", .. }
             ),
-            "`{def_s03_r18}` should be Deferred(S03)"
+            "`{def_s03_bg}` should be Deferred(S03)"
         );
     }
 
-    for def_s06_r18 in [
+    for def_s06_motion in [
         "transition-property: red",
         "transition-property: transparent",
         "transition-property: currentColor",
@@ -1267,11 +1270,11 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     ] {
         assert!(
             matches!(
-                check_decl(def_s06_r18).unwrap_err().status,
+                check_decl(def_s06_motion).unwrap_err().status,
                 CapabilityStatus::Deferred { step: "S06", .. }
             ),
-            "`{def_s06_r18}` should be Deferred(S06), got {:?}",
-            check_decl(def_s06_r18)
+            "`{def_s06_motion}` should be Deferred(S06), got {:?}",
+            check_decl(def_s06_motion)
         );
     }
 

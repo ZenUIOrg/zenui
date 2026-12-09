@@ -28,6 +28,7 @@ impl std::error::Error for InternCapacityError {}
 
 /// 将 CSS 属性名解析为 [`PropertyId`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PropertyInternError {
     /// 自定义属性驻留表达到容量上限。
     Capacity(InternCapacityError),

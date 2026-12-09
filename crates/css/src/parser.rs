@@ -626,29 +626,44 @@ fn parse_style_block_with_nesting(
                 let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
                 let composed_sel =
                     desugar_nested_selector_list(&selector, &raw_nested_sel, nested_offset)?;
-                composed_sel.collect_class_hooks(&mut sheet.hooks);
-                let mut sub_sheet = ParsedSheet::default();
-                parse_style_block_with_nesting(
-                    src,
-                    nested_block,
-                    composed_sel,
-                    conditions,
-                    layer,
-                    depth + 1,
-                    &mut sub_sheet,
-                )?;
-                merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
-                if !sub_sheet.rules.is_empty() {
-                    emitted_any = true;
+                if composed_sel.selectors.is_empty() {
+                    // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
+                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks。
+                    let mut ignored = ParsedSheet::default();
+                    parse_style_block_with_nesting(
+                        src,
+                        nested_block,
+                        composed_sel,
+                        conditions,
+                        layer,
+                        depth + 1,
+                        &mut ignored,
+                    )?;
+                } else {
+                    composed_sel.collect_class_hooks(&mut sheet.hooks);
+                    let mut sub_sheet = ParsedSheet::default();
+                    parse_style_block_with_nesting(
+                        src,
+                        nested_block,
+                        composed_sel,
+                        conditions,
+                        layer,
+                        depth + 1,
+                        &mut sub_sheet,
+                    )?;
+                    merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
+                    if !sub_sheet.rules.is_empty() {
+                        emitted_any = true;
+                    }
+                    sheet.rules.extend(sub_sheet.rules);
                 }
-                sheet.rules.extend(sub_sheet.rules);
             }
         } else {
             own_decl_tokens.extend_from_slice(&block[item_start..pos]);
         }
     }
     flush_own_decls(&mut own_decl_tokens, &mut emitted_any, sheet)?;
-    if !emitted_any {
+    if !emitted_any && !selector.selectors.is_empty() {
         sheet.rules.push(ParsedRule::Style {
             selector,
             declarations: Vec::new(),

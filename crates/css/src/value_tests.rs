@@ -275,4 +275,31 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
     ] {
         assert!(parse_value(ok_color).is_ok(), "`{ok_color}` should parse");
     }
+
+    // CSS Custom Properties 1：颜色函数内含 `var()` 通道列表时保留为符号级 `Function`，
+    // 同时仍严格拒绝非法 `var(--)` / `var(foo)`。
+    for (var_color, expected_fn) in [
+        ("rgb(var(--channels))", "rgb"),
+        ("rgba(var(--channels))", "rgba"),
+        ("rgb(var(--rg), 0)", "rgb"),
+        ("rgb(var(--rgb) / 50%)", "rgb"),
+        ("hsl(var(--channels))", "hsl"),
+        ("hsla(var(--h), var(--sl))", "hsla"),
+        ("oklch(var(--channels))", "oklch"),
+        ("oklch(var(--lch) / var(--a))", "oklch"),
+        ("color-mix(in oklab, var(--args))", "color-mix"),
+    ] {
+        let parsed =
+            parse_value(var_color).unwrap_or_else(|e| panic!("`{var_color}` should parse: {e}"));
+        assert!(
+            matches!(parsed, CssValue::Function { name, .. } if name == expected_fn),
+            "`{var_color}` should preserve symbolic `{expected_fn}()` function"
+        );
+    }
+    for bad_var_color in ["rgb(var(--))", "hsl(var(foo))", "oklch(var(--a;b))"] {
+        assert!(
+            parse_value(bad_var_color).is_err(),
+            "`{bad_var_color}` must reject malformed `var()`"
+        );
+    }
 }

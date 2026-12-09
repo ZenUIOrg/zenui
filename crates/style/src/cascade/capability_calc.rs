@@ -522,6 +522,29 @@ fn is_color_angle_num_channel(v: &CssValue) -> bool {
         || as_ident_lower(v).as_deref() == Some("none")
 }
 
+fn is_fixed_three_channel_arity(args: &[CssValue]) -> bool {
+    let [single] = args else {
+        return false;
+    };
+    let Some(items) = space_items(single) else {
+        return false;
+    };
+    match items {
+        [a, b, c] => {
+            !matches!(a, CssValue::Delim('/'))
+                && !matches!(b, CssValue::Delim('/'))
+                && !matches!(c, CssValue::Delim('/'))
+        }
+        [a, b, c, CssValue::Delim('/'), alpha] => {
+            !matches!(a, CssValue::Delim('/'))
+                && !matches!(b, CssValue::Delim('/'))
+                && !matches!(c, CssValue::Delim('/'))
+                && !matches!(alpha, CssValue::Delim('/'))
+        }
+        _ => false,
+    }
+}
+
 fn check_three_channel_fn(
     args: &[CssValue],
     c1: fn(&CssValue) -> bool,
@@ -538,6 +561,56 @@ fn check_three_channel_fn(
         [a, b, c] => c1(a) && c2(b) && c3(c),
         [a, b, c, CssValue::Delim('/'), alpha] => {
             c1(a) && c2(b) && c3(c) && is_color_num_pct_channel(alpha)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Var { .. } => true,
+        CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Dimension { .. } => false,
+        CalcExpr::Neg(inner) => calc_contains_var(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_contains_var(a) || calc_contains_var(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_var),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_contains_var(a) || calc_contains_var(b) || calc_contains_var(c)
+        }
+    }
+}
+
+pub(super) fn value_contains_var(v: &CssValue) -> bool {
+    match v {
+        CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => calc_contains_var(expr),
+        CssValue::List { items, .. } => items.iter().any(value_contains_var),
+        CssValue::Function { args, .. } => args.iter().any(value_contains_var),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => value_contains_var(inner),
+        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+            value_contains_var(r)
+                || value_contains_var(g)
+                || value_contains_var(b)
+                || alpha.as_deref().is_some_and(value_contains_var)
+        }
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+            value_contains_var(h)
+                || value_contains_var(s)
+                || value_contains_var(l)
+                || alpha.as_deref().is_some_and(value_contains_var)
+        }
+        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+            value_contains_var(l)
+                || value_contains_var(c)
+                || value_contains_var(h)
+                || alpha.as_deref().is_some_and(value_contains_var)
+        }
+        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+            value_contains_var(&left.color)
+                || value_contains_var(&right.color)
+                || left.percentage.as_ref().is_some_and(value_contains_var)
+                || right.percentage.as_ref().is_some_and(value_contains_var)
         }
         _ => false,
     }
@@ -581,68 +654,94 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && check_opt_alpha(alpha.as_deref())
         }
         CssValue::Color(_) | CssValue::Var { .. } => true,
-        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
-            "oklab" | "lab" => check_three_channel_fn(
-                args,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-            ),
-            "lch" => check_three_channel_fn(
-                args,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-                is_color_angle_num_channel,
-            ),
-            "hwb" => check_three_channel_fn(
-                args,
-                is_color_angle_num_channel,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-            ),
-            "color" => {
-                let [single] = args.as_slice() else {
-                    return false;
-                };
-                let Some(items) = space_items(single) else {
-                    return false;
-                };
-                let valid_space = |s: &CssValue| {
-                    matches!(
-                        as_ident_lower(s).as_deref(),
-                        Some(
-                            "srgb"
-                                | "srgb-linear"
-                                | "display-p3"
-                                | "a98-rgb"
-                                | "prophoto-rgb"
-                                | "rec2020"
-                                | "xyz"
-                                | "xyz-d50"
-                                | "xyz-d65"
-                        )
-                    )
-                };
-                match items {
-                    [space, a, b, c] => {
-                        valid_space(space)
-                            && is_color_num_pct_channel(a)
-                            && is_color_num_pct_channel(b)
-                            && is_color_num_pct_channel(c)
+        CssValue::Function { name, args } => {
+            let lower = name.to_ascii_lowercase();
+            let has_var = args.iter().any(value_contains_var);
+            match lower.as_str() {
+                "rgb" | "rgba" | "hsl" | "hsla" | "oklch" | "color-mix" => has_var,
+                "oklab" | "lab" => {
+                    if check_three_channel_fn(
+                        args,
+                        is_color_num_pct_channel,
+                        is_color_num_pct_channel,
+                        is_color_num_pct_channel,
+                    ) {
+                        true
+                    } else {
+                        has_var && !is_fixed_three_channel_arity(args)
                     }
-                    [space, a, b, c, CssValue::Delim('/'), alpha] => {
-                        valid_space(space)
-                            && is_color_num_pct_channel(a)
-                            && is_color_num_pct_channel(b)
-                            && is_color_num_pct_channel(c)
-                            && is_color_num_pct_channel(alpha)
-                    }
-                    _ => false,
                 }
+                "lch" => {
+                    if check_three_channel_fn(
+                        args,
+                        is_color_num_pct_channel,
+                        is_color_num_pct_channel,
+                        is_color_angle_num_channel,
+                    ) {
+                        true
+                    } else {
+                        has_var && !is_fixed_three_channel_arity(args)
+                    }
+                }
+                "hwb" => {
+                    if check_three_channel_fn(
+                        args,
+                        is_color_angle_num_channel,
+                        is_color_num_pct_channel,
+                        is_color_num_pct_channel,
+                    ) {
+                        true
+                    } else {
+                        has_var && !is_fixed_three_channel_arity(args)
+                    }
+                }
+                "color" => {
+                    let [single] = args.as_slice() else {
+                        return false;
+                    };
+                    let Some(items) = space_items(single) else {
+                        return false;
+                    };
+                    let valid_space = |s: &CssValue| {
+                        matches!(
+                            as_ident_lower(s).as_deref(),
+                            Some(
+                                "srgb"
+                                    | "srgb-linear"
+                                    | "display-p3"
+                                    | "a98-rgb"
+                                    | "prophoto-rgb"
+                                    | "rec2020"
+                                    | "xyz"
+                                    | "xyz-d50"
+                                    | "xyz-d65"
+                            )
+                        )
+                    };
+                    match items {
+                        [space, a, b, c] => {
+                            valid_space(space)
+                                && is_color_num_pct_channel(a)
+                                && is_color_num_pct_channel(b)
+                                && is_color_num_pct_channel(c)
+                        }
+                        [space, a, b, c, CssValue::Delim('/'), alpha] => {
+                            valid_space(space)
+                                && is_color_num_pct_channel(a)
+                                && is_color_num_pct_channel(b)
+                                && is_color_num_pct_channel(c)
+                                && is_color_num_pct_channel(alpha)
+                        }
+                        _ => has_var,
+                    }
+                }
+                "light-dark" => {
+                    (args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]))
+                        || (args.len() == 1 && has_var)
+                }
+                _ => false,
             }
-            "light-dark" => args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]),
-            _ => false,
-        },
+        }
         _ => false,
     }
 }

@@ -924,4 +924,124 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .status,
         CapabilityStatus::Deferred { step: "S09", .. }
     ));
+
+    // `FULL_CASCADE` 下的 `check_declaration_css` 仍强制单声明语法校验，仅放行能力矩阵检查。
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("backdrop-filter", "blur(8px)")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("--custom", "1px")
+            .is_ok()
+    );
+    for (bad_prop, bad_val) in [
+        ("color", "red; background: blue"),
+        ("color", "\"unterminated"),
+        ("color", "red !important"),
+        ("", ""),
+        ("--", "1"),
+        ("color: red; padding", "1px"),
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .check_declaration_css(bad_prop, bad_val)
+                .is_err(),
+            "FULL_CASCADE.check_declaration_css({bad_prop:?}, {bad_val:?}) must reject malformed input"
+        );
+    }
+
+    // `CURRENT.check_selector_css(..., true)` 允许 `&` 占位符但仍强制受限选择器结构边界。
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_selector_css("& .card:hover", true)
+            .is_ok()
+    );
+    for bad_sel in [":has(.a .b)", ":not(.a > .b)", "div&", ":has(~ .a)"] {
+        assert!(
+            matches!(
+                CapabilityMatrix::CURRENT
+                    .check_selector_css(bad_sel, true)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_sel}` must be rejected even with allow_nesting_selector=true"
+        );
+    }
+
+    // 颜色函数内含 `var()` 通道列表在 `Decl::parse_inline`、`CURRENT` 与 `FULL_CASCADE` 下均可解析并通过。
+    for var_color_decl in [
+        "color: rgb(var(--channels))",
+        "color: hsl(var(--channels))",
+        "color: oklch(var(--channels))",
+        "color: rgb(var(--rg), 0)",
+        "color: rgb(var(--ch) / 0.5)",
+        "color: color-mix(in oklab, var(--args))",
+    ] {
+        let decls = Decl::parse_inline(var_color_decl)
+            .unwrap_or_else(|e| panic!("`{var_color_decl}` should parse into Decl: {e}"));
+        assert_eq!(decls.len(), 1);
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_inline_style_css(var_color_decl)
+                .is_ok(),
+            "`{var_color_decl}` must pass CURRENT"
+        );
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .check_inline_style_css(var_color_decl)
+                .is_ok(),
+            "`{var_color_decl}` must pass FULL_CASCADE"
+        );
+    }
+
+    // `@property` 在 `CURRENT` 下按 CSS Properties & Values 1 校验 `syntax`、计算独立性与 `initial-value` 类型匹配。
+    for bad_prop_rule in [
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: red; }",
+        "@property --x { syntax: \"bogus???\"; inherits: false; initial-value: 1px; }",
+        "@property --x { syntax: \"<LENGTH>\"; inherits: false; initial-value: 1px; }",
+        "@property --x { syntax: \"<transform-list>+\"; inherits: false; initial-value: translateX(1px); }",
+        "@property --x { syntax: \"initial | <length>\"; inherits: false; initial-value: 0px; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 1rem; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc(10px + 1em); }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: var(--other); }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: var(--other); }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: initial; }",
+        "@property --x { syntax: \"<integer>\"; inherits: false; initial-value: 2.0; }",
+        "@property --x { syntax: \"<angle>\"; inherits: false; initial-value: 0; }",
+        "@property --x { syntax: \"Foo\"; inherits: false; initial-value: foo; }",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(bad_prop_rule)
+                .is_err(),
+            "invalid @property rule must be rejected in CURRENT: `{bad_prop_rule}`"
+        );
+    }
+    for ok_prop_rule in [
+        "@property --x { syntax: \"*\"; inherits: false; }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: solid; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 0; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 10px; }",
+        "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc(10px + 2px); }",
+        "@property --x { syntax: \"<color>\"; inherits: false; initial-value: #0000; }",
+        "@property --x { syntax: \"<color>\"; inherits: false; initial-value: currentColor; }",
+        "@property --x { syntax: \"<angle>\"; inherits: false; initial-value: 0deg; }",
+        "@property --x { syntax: \"<integer>\"; inherits: false; initial-value: 2; }",
+        "@property --x { syntax: \"<integer>\"; inherits: false; initial-value: calc(1 + 1); }",
+        "@property --x { syntax: \"none | <length>\"; inherits: false; initial-value: none; }",
+        "@property --x { syntax: \"Foo\"; inherits: false; initial-value: Foo; }",
+        "@property --x { syntax: \"<length>+\"; inherits: false; initial-value: 1px 2px; }",
+        "@property --x { syntax: \"<color>#\"; inherits: false; initial-value: red, blue; }",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(ok_prop_rule)
+                .is_ok(),
+            "valid @property rule must pass CURRENT: `{ok_prop_rule}`"
+        );
+    }
 }

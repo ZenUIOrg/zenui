@@ -2,7 +2,6 @@
 
 use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::parser::parse_inline_style;
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, SelectorList,
     SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
@@ -15,10 +14,8 @@ use zenui_style::cascade::{
 use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
+use crate::utility_capability_slots::check_tailwind_internal_prop;
 pub(crate) use crate::utility_capability_slots::check_utility_data_type_hints;
-use crate::utility_capability_slots::{
-    check_tailwind_internal_prop, value_has_top_level_semicolon,
-};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VariantCtx {
@@ -1052,44 +1049,11 @@ pub(crate) fn check_ast_nodes_capability(
                 if check_tailwind_internal_prop(property, val, matrix)? {
                     continue;
                 }
-                // 先按名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表。
+                // 先按名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表，
+                // 再统一由 Tier-1 `check_declaration_css` 完成单声明解析、分号/`!important` 与值级门禁。
                 let status = matrix.property_name_status(property);
                 if !status.is_supported() {
                     return Err(CapabilityError::new(property.clone(), status));
-                }
-
-                let text = format!("{property}: {val}");
-                if value_has_top_level_semicolon(val) {
-                    return Err(CapabilityError::new(
-                        text,
-                        CapabilityStatus::Unsupported {
-                            reason: "utility declaration value cannot contain a top-level `;`",
-                            suggestion: "provide a single valid CSS value without embedded `;`",
-                        },
-                    ));
-                }
-                let parsed = parse_inline_style(&text).map_err(|_| {
-                    CapabilityError::new(
-                        text.clone(),
-                        CapabilityStatus::Unsupported {
-                            reason: "malformed CSS declaration in utility",
-                            suggestion: "check the arbitrary CSS property and value syntax",
-                        },
-                    )
-                })?;
-                if parsed.len() != 1
-                    || !parsed[0].property.eq_ignore_ascii_case(property)
-                    || parsed[0].important
-                    || (!property.starts_with("--")
-                        && matches!(parsed[0].value, zenui_css::value::CssValue::Empty))
-                {
-                    return Err(CapabilityError::new(
-                        text,
-                        CapabilityStatus::Unsupported {
-                            reason: "utility declaration must contain exactly one valid CSS property value",
-                            suggestion: "provide a single valid CSS value without embedded `;` or `!important` (use Tailwind's `!` modifier instead)",
-                        },
-                    ));
                 }
                 matrix.check_declaration_css(property, val)?;
             }

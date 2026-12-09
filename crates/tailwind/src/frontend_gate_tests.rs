@@ -223,19 +223,19 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         .is_none()
     );
 
-    for pruned_r9 in [
+    for pruned_supports in [
         r"supports-[opacity:0\65_0]:p-4",
         r"[@supports_(padding:1\65_1px)]:p-4",
         "supports-[--x:1_!_bogus]:p-4",
         "supports-[--x:1_!important_bogus]:p-4",
     ] {
         let compiled = ds
-            .compile_checked(pruned_r9, CapabilityMatrix::CURRENT)
+            .compile_checked(pruned_supports, CapabilityMatrix::CURRENT)
             .unwrap()
             .unwrap();
         assert!(
             compiled.nodes.is_empty(),
-            "`{pruned_r9}` must be statically pruned in CURRENT"
+            "`{pruned_supports}` must be statically pruned in CURRENT"
         );
     }
 
@@ -426,7 +426,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{bad_sort}` must be Unsupported in CURRENT"
         );
     }
-    for ok_r12 in [
+    for ok_custom_and_calc in [
         "[--tw-sort:size]",
         "size-4",
         "scale-50",
@@ -438,16 +438,16 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--token:@foo]",
     ] {
         assert!(
-            ds.compile_checked(ok_r12, CapabilityMatrix::CURRENT)
+            ds.compile_checked(ok_custom_and_calc, CapabilityMatrix::CURRENT)
                 .unwrap()
                 .is_some(),
-            "`{ok_r12}` should compile cleanly in CURRENT"
+            "`{ok_custom_and_calc}` should compile cleanly in CURRENT"
         );
     }
 
     // 10. `repeat()`/`steps()` `<integer>` 严格校验；嵌套 `{...;}` `@supports` 变体放行且顶层/未闭合仍拒；
     //     `looks_like_length` 覆盖全量长度单位与零数值字面量；未加引号 `url(...)` 在 `@supports` 中按支持度裁剪。
-    for bad_r13 in [
+    for bad_prelude_or_int in [
         "grid-cols-[repeat(2.0,1fr)]",
         "ease-[steps(2.0)]",
         "supports-[(--tokens:{color:red;});]:p-4",
@@ -456,12 +456,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     ] {
         assert!(
             matches!(
-                ds.compile_checked(bad_r13, CapabilityMatrix::CURRENT)
+                ds.compile_checked(bad_prelude_or_int, CapabilityMatrix::CURRENT)
                     .unwrap_err()
                     .status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "`{bad_r13}` must be Unsupported in CURRENT"
+            "`{bad_prelude_or_int}` must be Unsupported in CURRENT"
         );
     }
     assert!(
@@ -472,7 +472,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         .unwrap()
         .is_none()
     );
-    for ok_r13 in [
+    for ok_supports_and_len in [
         "supports-[--tokens:{color:red;}]:p-4",
         "[@supports_(--tokens:{color:red;})]:p-4",
         "border-[10svmin]",
@@ -481,12 +481,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "border-[+0]",
     ] {
         let compiled = ds
-            .compile_checked(ok_r13, CapabilityMatrix::CURRENT)
+            .compile_checked(ok_supports_and_len, CapabilityMatrix::CURRENT)
             .unwrap()
             .unwrap();
         assert!(
             !compiled.nodes.is_empty(),
-            "`{ok_r13}` should remain active"
+            "`{ok_supports_and_len}` should remain active"
         );
     }
     let pruned_url = ds
@@ -586,7 +586,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             compiled.nodes
         );
     }
-    for bad_r15_tw in [
+    for bad_calc_and_hint in [
         "text-[absolute-size:large]",
         "auto-rows-[color:var(--row)]",
         "z-[calc(infinity)]",
@@ -606,12 +606,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     ] {
         assert!(
             matches!(
-                ds.compile_checked(bad_r15_tw, CapabilityMatrix::CURRENT)
+                ds.compile_checked(bad_calc_and_hint, CapabilityMatrix::CURRENT)
                     .unwrap_err()
                     .status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "`{bad_r15_tw}` must be Unsupported in CURRENT"
+            "`{bad_calc_and_hint}` must be Unsupported in CURRENT"
         );
     }
 
@@ -740,7 +740,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             CapabilityStatus::Unsupported { .. }
         ));
     }
-    for ok_tw_r18 in [
+    for ok_s01_util in [
         "inset-s-4",
         "inset-e-4",
         "inset-bs-2",
@@ -756,10 +756,10 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "bg-red-500/12.5",
     ] {
         assert!(
-            ds.compile_checked(ok_tw_r18, CapabilityMatrix::CURRENT)
+            ds.compile_checked(ok_s01_util, CapabilityMatrix::CURRENT)
                 .unwrap()
                 .is_some(),
-            "`{ok_tw_r18}` should compile and pass CURRENT"
+            "`{ok_s01_util}` should compile and pass CURRENT"
         );
     }
     assert!(matches!(
@@ -774,7 +774,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{scroll_tw}` should compile"
         );
     }
-    for rejected_tw_r18 in [
+    for rejected_num_util in [
         "-scroll-px-4",
         "p-04",
         "p-0.3",
@@ -786,8 +786,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "bg-red-500/0.3",
     ] {
         assert!(
-            ds.compile_candidate(rejected_tw_r18).is_none(),
-            "`{rejected_tw_r18}` must not compile as a Tailwind candidate"
+            ds.compile_candidate(rejected_num_util).is_none(),
+            "`{rejected_num_util}` must not compile as a Tailwind candidate"
         );
     }
 
@@ -890,6 +890,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "backdrop-sepia",
         "backdrop-sepia-0",
         "backdrop-sepia-50",
+        "backdrop-filter-[blur(4px)]",
+        "backdrop-filter-(--my-bf)",
     ] {
         assert!(
             ds.compile_checked(backdrop_cls, CapabilityMatrix::FULL_CASCADE)
@@ -909,11 +911,23 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     }
     for filter_cls in [
         "filter",
+        "filter-[blur(4px)]",
+        "filter-(--my-filter)",
         "blur",
         "blur-none",
         "grayscale-50",
         "invert-50",
         "sepia-50",
+        "drop-shadow",
+        "drop-shadow-none",
+        "drop-shadow-sm",
+        "drop-shadow-[0_4px_8px_#000]",
+        "drop-shadow-[shadow:0_4px_8px_#000]",
+        "drop-shadow-(--my-shadow)",
+        "drop-shadow-red-500",
+        "drop-shadow-red-500/50",
+        "drop-shadow-inherit",
+        "drop-shadow-[color:red]",
     ] {
         assert!(
             ds.compile_checked(filter_cls, CapabilityMatrix::FULL_CASCADE)
@@ -932,7 +946,101 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 多余闭括号、未闭合分隔符以及含分隔符字符的命名变体值/修饰符在候选解析阶段即被拒绝。
+    // 核对 `drop-shadow-*` / `filter-*` / `backdrop-*` 与自定义 `--blur` 主题覆盖的精确槽位声明。
+    let decl_pairs = |ds: &mut DesignSystem, cls: &str| -> Vec<(String, String)> {
+        ds.compile_candidate(cls)
+            .unwrap_or_else(|| panic!("`{cls}` should compile"))
+            .nodes
+            .into_iter()
+            .filter_map(|n| match n {
+                AstNode::Declaration {
+                    property,
+                    value: Some(v),
+                    ..
+                } => Some((property, v)),
+                _ => None,
+            })
+            .collect()
+    };
+    let ds_none = decl_pairs(&mut ds, "drop-shadow-none");
+    assert_eq!(ds_none[0], ("--tw-drop-shadow".to_owned(), " ".to_owned()));
+    assert!(ds_none[1].0 == "filter" && ds_none[1].1.contains("var(--tw-drop-shadow, )"));
+    let ds_arb = decl_pairs(&mut ds, "drop-shadow-[0_4px_8px_#000]");
+    assert_eq!(
+        ds_arb[0],
+        (
+            "--tw-drop-shadow-size".to_owned(),
+            "drop-shadow(0 4px 8px var(--tw-drop-shadow-color, #000))".to_owned()
+        )
+    );
+    assert_eq!(
+        ds_arb[1],
+        (
+            "--tw-drop-shadow".to_owned(),
+            "var(--tw-drop-shadow-size)".to_owned()
+        )
+    );
+    let ds_var = decl_pairs(&mut ds, "drop-shadow-(--my-shadow)");
+    assert_eq!(
+        ds_var[0],
+        (
+            "--tw-drop-shadow-size".to_owned(),
+            "drop-shadow(var(--my-shadow))".to_owned()
+        )
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "filter-[blur(4px)]"),
+        vec![("filter".to_owned(), "blur(4px)".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "backdrop-filter-[blur(4px)]"),
+        vec![("backdrop-filter".to_owned(), "blur(4px)".to_owned())]
+    );
+    let bd_bright = decl_pairs(&mut ds, "backdrop-brightness-50");
+    assert_eq!(
+        bd_bright[0],
+        (
+            "--tw-backdrop-brightness".to_owned(),
+            "brightness(50%)".to_owned()
+        )
+    );
+    assert!(
+        bd_bright[1].0 == "backdrop-filter"
+            && bd_bright[1].1.contains("var(--tw-backdrop-brightness, )")
+    );
+    let mut custom_blur_ds = DesignSystem::with_theme_overrides(&[("--blur", "12px")]);
+    assert_eq!(
+        decl_pairs(&mut custom_blur_ds, "blur")[0],
+        ("--tw-blur".to_owned(), "blur(var(--blur))".to_owned())
+    );
+    assert_eq!(
+        decl_pairs(&mut custom_blur_ds, "backdrop-blur")[0],
+        (
+            "--tw-backdrop-blur".to_owned(),
+            "blur(var(--blur))".to_owned()
+        )
+    );
+
+    // 全部 79 项内置 Tailwind `--tw-*` `@property` 定义均通过 `CURRENT` 样式表注册校验。
+    for def in crate::properties::TW_PROPERTIES {
+        let mut rule_css = format!(
+            "@property {} {{ syntax: {:?}; inherits: {}; ",
+            def.name, def.syntax, def.inherits
+        );
+        if let Some(init) = def.initial_value {
+            rule_css.push_str(&format!("initial-value: {init}; "));
+        }
+        rule_css.push('}');
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(&rule_css)
+                .is_ok(),
+            "built-in TW_PROPERTIES entry `{}` failed CURRENT @property check: {rule_css}",
+            def.name
+        );
+    }
+
+    // 多余闭括号、未闭合分隔符、悬空转义符、变量简写内 `;` 以及含分隔符字符的命名变体值/修饰符在候选解析阶段即被拒绝。
     for bad_delim in [
         "data-open]]:p-4",
         "p-4]",
@@ -941,7 +1049,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "p-[10px",
         "p-4}",
         "p-4{",
+        "p-4\\",
         "p-(--my-pad))",
+        "p-(--x;background:red)",
         "data-foo[bar]:p-4",
         "data-foo(bar):p-4",
         "group-hover/foo]:p-4",

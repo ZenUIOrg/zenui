@@ -168,6 +168,30 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, ParseError> {
     lexer.tokenize_all()
 }
 
+/// 检测一段原始 CSS 值文本在顶层（非括号/方括号/大括号内部）是否包含 `;` 或词法错误。
+///
+/// 供能力矩阵与前端共享，防止尾部或内嵌 `;` 在单声明校验路径被静默切分。
+pub fn has_top_level_semicolon(input: &str) -> bool {
+    let Ok(tokens) = tokenize(input) else {
+        return true;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            CssToken::Semicolon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 保留前导源码空白边界的 `css!` 过程宏词法单元。
 ///
 /// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对
