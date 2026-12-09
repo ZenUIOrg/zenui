@@ -4,6 +4,8 @@
 //! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]；
 //! S01 PR 1 引入并验证本解析器入口（`zenui-macro` 在 S01 后续 PR 随 `resolve` 引擎一同切换）。
 
+use std::collections::HashSet;
+
 use crate::at_rule::{
     ContainerQuery, KeyframeStop, KeyframesRule, MediaQueryList, PropertyRule, SupportsCondition,
     parse_container_query, parse_media_query_list, parse_supports_condition,
@@ -104,10 +106,30 @@ impl ParsedSheet {
     /// 按当前保留的样式规则（按首次出现顺序）重新收集 class hook 列表。
     pub fn rebuild_hooks(&mut self) {
         self.hooks.clear();
+        let mut seen = HashSet::new();
         for rule in &self.rules {
             if let ParsedRule::Style { selector, .. } = rule {
-                selector.collect_class_hooks(&mut self.hooks);
+                selector.collect_class_hooks_into(&mut self.hooks, &mut seen);
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SheetBuilder {
+    sheet: ParsedSheet,
+    seen_hooks: HashSet<String>,
+    seen_layers: HashSet<String>,
+}
+
+impl SheetBuilder {
+    fn record_hooks(&mut self, selector: &SelectorList) {
+        selector.collect_class_hooks_into(&mut self.sheet.hooks, &mut self.seen_hooks);
+    }
+
+    fn record_layer(&mut self, name: String) {
+        if self.seen_layers.insert(name.clone()) {
+            self.sheet.layer_order.push(name);
         }
     }
 }
@@ -133,7 +155,7 @@ pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseEr
 /// 遇到语法错误、未闭合块或不被当前 `profile` 接受的选择器/at-rule 时返回 [`ParseError`]。
 pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedSheet, ParseError> {
     let tokens = tokenize(input)?;
-    let mut sheet = ParsedSheet::default();
+    let mut builder = SheetBuilder::default();
     let mut pos = 0;
     let mut anon_layer_seq = 0usize;
     parse_rule_list(
@@ -145,9 +167,9 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
         None,
         0,
         &mut anon_layer_seq,
-        &mut sheet,
+        &mut builder,
     )?;
-    Ok(sheet)
+    Ok(builder.sheet)
 }
 
 /// 直接解析 `css!` 宏收集到的保留空白边界的 [`MacroToken`] 序列。
@@ -173,7 +195,7 @@ fn parse_rule_list(
     layer: Option<&str>,
     depth: usize,
     anon_layer_seq: &mut usize,
-    sheet: &mut ParsedSheet,
+    out: &mut SheetBuilder,
 ) -> Result<(), ParseError> {
     if depth > MAX_BLOCK_DEPTH {
         return Err(ParseError::new(
@@ -213,7 +235,7 @@ fn parse_rule_list(
                         layer,
                         depth + 1,
                         anon_layer_seq,
-                        sheet,
+                        out,
                     )?;
                 }
                 "container" => {
@@ -236,7 +258,7 @@ fn parse_rule_list(
                         layer,
                         depth + 1,
                         anon_layer_seq,
-                        sheet,
+                        out,
                     )?;
                 }
                 "supports" => {
@@ -259,7 +281,7 @@ fn parse_rule_list(
                         layer,
                         depth + 1,
                         anon_layer_seq,
-                        sheet,
+                        out,
                     )?;
                 }
                 "starting-style" => {
@@ -287,7 +309,7 @@ fn parse_rule_list(
                         layer,
                         depth + 1,
                         anon_layer_seq,
-                        sheet,
+                        out,
                     )?;
                 }
                 "keyframes" => {
@@ -337,7 +359,7 @@ fn parse_rule_list(
                         }
                     };
                     let kf = parse_keyframes_block(src, kf_name, block, at_offset)?;
-                    sheet.rules.push(ParsedRule::Keyframes {
+                    out.sheet.rules.push(ParsedRule::Keyframes {
                         rule: kf,
                         conditions: conditions.to_vec(),
                     });
@@ -364,7 +386,7 @@ fn parse_rule_list(
                         }
                     };
                     let rule = parse_property_block(src, prop_name, block, at_offset)?;
-                    sheet.rules.push(ParsedRule::Property {
+                    out.sheet.rules.push(ParsedRule::Property {
                         rule,
                         conditions: conditions.to_vec(),
                     });
@@ -391,13 +413,7 @@ fn parse_rule_list(
                             Some(parent) => format!("{parent}.{child}"),
                             None => child,
                         };
-                        if !sheet
-                            .layer_order
-                            .iter()
-                            .any(|existing| existing == &qualified)
-                        {
-                            sheet.layer_order.push(qualified.clone());
-                        }
+                        out.record_layer(qualified.clone());
                         let mut sub_pos = 0;
                         parse_rule_list(
                             src,
@@ -408,7 +424,7 @@ fn parse_rule_list(
                             Some(qualified.as_str()),
                             depth + 1,
                             anon_layer_seq,
-                            sheet,
+                            out,
                         )?;
                     } else {
                         if trimmed_prelude.is_empty() {
@@ -423,9 +439,7 @@ fn parse_rule_list(
                                 Some(parent) => format!("{parent}.{child}"),
                                 None => child,
                             };
-                            if !sheet.layer_order.iter().any(|existing| existing == &ln) {
-                                sheet.layer_order.push(ln);
-                            }
+                            out.record_layer(ln);
                         }
                     }
                 }
@@ -458,7 +472,7 @@ fn parse_rule_list(
         } else {
             raw_selector
         };
-        selector.collect_class_hooks(&mut sheet.hooks);
+        out.record_hooks(&selector);
         if profile == SelectorProfile::FullCascade {
             parse_style_block_with_nesting(
                 src,
@@ -467,11 +481,11 @@ fn parse_rule_list(
                 conditions,
                 layer,
                 depth + 1,
-                sheet,
+                out,
             )?;
         } else {
             let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
-            sheet.rules.push(ParsedRule::Style {
+            out.sheet.rules.push(ParsedRule::Style {
                 selector,
                 declarations,
                 conditions: conditions.to_vec(),
@@ -492,7 +506,7 @@ fn parse_style_block_with_nesting(
     conditions: &[RuleCondition],
     layer: Option<&str>,
     depth: usize,
-    sheet: &mut ParsedSheet,
+    out: &mut SheetBuilder,
 ) -> Result<(), ParseError> {
     if depth > MAX_BLOCK_DEPTH {
         return Err(ParseError::new(
@@ -504,7 +518,7 @@ fn parse_style_block_with_nesting(
     let mut emitted_any = false;
     let flush_own_decls = |own_tokens: &mut Vec<SpannedToken>,
                            emitted: &mut bool,
-                           out: &mut ParsedSheet|
+                           builder: &mut SheetBuilder|
      -> Result<(), ParseError> {
         if own_tokens.is_empty() {
             return Ok(());
@@ -514,7 +528,7 @@ fn parse_style_block_with_nesting(
         if !declarations.is_empty()
             && let Some(ref sel) = selector
         {
-            out.rules.push(ParsedRule::Style {
+            builder.sheet.rules.push(ParsedRule::Style {
                 selector: sel.clone(),
                 declarations,
                 conditions: conditions.to_vec(),
@@ -533,7 +547,7 @@ fn parse_style_block_with_nesting(
         // 嵌套条件 at-rule（如 `.bg-red-500\/50 { @supports (...) { background-color: ...; } }`）：
         // 继承外层选择器并叠加条件；先刷出之前累积的声明以保持严格源码顺序。
         if let CssToken::AtKeyword(name) = &block[pos].token {
-            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, sheet)?;
+            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
@@ -581,7 +595,7 @@ fn parse_style_block_with_nesting(
             };
             let mut next = conditions.to_vec();
             next.push(cond);
-            let mut sub_sheet = ParsedSheet::default();
+            let before_rules = out.sheet.rules.len();
             parse_style_block_with_nesting(
                 src,
                 at_block,
@@ -589,13 +603,11 @@ fn parse_style_block_with_nesting(
                 &next,
                 layer,
                 depth + 1,
-                &mut sub_sheet,
+                out,
             )?;
-            merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
-            if !sub_sheet.rules.is_empty() {
+            if out.sheet.rules.len() > before_rules {
                 emitted_any = true;
             }
-            sheet.rules.extend(sub_sheet.rules);
             continue;
         }
         let item_start = pos;
@@ -620,7 +632,7 @@ fn parse_style_block_with_nesting(
             pos += 1;
         }
         if saw_brace {
-            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, sheet)?;
+            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let mut nested_pos = item_start;
             let nested_offset = block[item_start].span.offset;
             let (_pt, nested_sel_text, nested_block) =
@@ -635,8 +647,8 @@ fn parse_style_block_with_nesting(
                     None => None,
                 };
                 if let Some(composed_sel) = composed_sel {
-                    composed_sel.collect_class_hooks(&mut sheet.hooks);
-                    let mut sub_sheet = ParsedSheet::default();
+                    out.record_hooks(&composed_sel);
+                    let before_rules = out.sheet.rules.len();
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -644,17 +656,15 @@ fn parse_style_block_with_nesting(
                         conditions,
                         layer,
                         depth + 1,
-                        &mut sub_sheet,
+                        out,
                     )?;
-                    merge_hooks(&mut sheet.hooks, &sub_sheet.hooks);
-                    if !sub_sheet.rules.is_empty() {
+                    if out.sheet.rules.len() > before_rules {
                         emitted_any = true;
                     }
-                    sheet.rules.extend(sub_sheet.rules);
                 } else {
                     // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
                     // 仍校验块内语法，但不产出无效规则也不污染外部 hooks。
-                    let mut ignored = ParsedSheet::default();
+                    let mut ignored = SheetBuilder::default();
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -670,9 +680,9 @@ fn parse_style_block_with_nesting(
             own_decl_tokens.extend_from_slice(&block[item_start..pos]);
         }
     }
-    flush_own_decls(&mut own_decl_tokens, &mut emitted_any, sheet)?;
+    flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
     if !emitted_any && let Some(sel) = selector {
-        sheet.rules.push(ParsedRule::Style {
+        out.sheet.rules.push(ParsedRule::Style {
             selector: sel,
             declarations: Vec::new(),
             conditions: conditions.to_vec(),
@@ -884,14 +894,6 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
         names.push(name);
     }
     Ok(names)
-}
-
-fn merge_hooks(dst: &mut Vec<String>, src: &[String]) {
-    for h in src {
-        if !dst.iter().any(|existing| existing == h) {
-            dst.push(h.clone());
-        }
-    }
 }
 
 /// 判断词法切片是否以可承载任意 `<declaration-value>`（含顶层 `{ ... }`）的声明头部开头：

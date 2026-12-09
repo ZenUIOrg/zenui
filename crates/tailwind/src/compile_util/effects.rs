@@ -95,7 +95,7 @@ fn is_shadow_var(token: &str) -> bool {
 
 /// 判断阴影值原文是否为单个顶层 `var(...)` 调用（如 `var(--my-shadow)`），
 /// 避免对 `(shadow:--my-shadow)` 或 `[shadow:var(--my-shadow)]` 误追加回退颜色。
-fn is_bare_var_call(value: &str) -> bool {
+pub(super) fn is_bare_var_call(value: &str) -> bool {
     let trimmed = value.trim_ascii();
     if !is_shadow_var(trimmed) || !trimmed.ends_with(')') {
         return false;
@@ -302,11 +302,13 @@ pub(super) fn compile_effects_and_misc(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
                 }
-                let with_inset = prepend_inset_if_missing(&value);
-                nodes.push(AstNode::decl(
-                    "--tw-inset-shadow",
-                    replace_shadow_colors(&with_inset, "--tw-inset-shadow-color", alpha.as_deref()),
-                ));
+                let expr = if is_bare_var_call(&value) {
+                    format!("inset {}", value.trim_ascii())
+                } else {
+                    let with_inset = prepend_inset_if_missing(&value);
+                    replace_shadow_colors(&with_inset, "--tw-inset-shadow-color", alpha.as_deref())
+                };
+                nodes.push(AstNode::decl("--tw-inset-shadow", expr));
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
@@ -363,14 +365,18 @@ pub(super) fn compile_effects_and_misc(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
                 }
-                nodes.push(AstNode::decl(
-                    "--tw-shadow",
-                    replace_shadow_colors(&value, "--tw-shadow-color", alpha.as_deref()),
-                ));
+                let expr = if is_bare_var_call(&value) {
+                    value.trim_ascii().to_owned()
+                } else {
+                    replace_shadow_colors(&value, "--tw-shadow-color", alpha.as_deref())
+                };
+                nodes.push(AstNode::decl("--tw-shadow", expr));
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--box-shadow-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl(
                     "--tw-shadow-color",
                     format!("color-mix(in oklab, {color} var(--tw-shadow-alpha), transparent)"),
@@ -469,7 +475,9 @@ pub(super) fn compile_effects_and_misc(
                     AstNode::decl("--tw-drop-shadow", "var(--tw-drop-shadow-size)"),
                 ]);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--drop-shadow-color", "--color"], arg, modifier)
+            {
                 return Some(vec![
                     AstNode::at_root(vec![]),
                     AstNode::decl(

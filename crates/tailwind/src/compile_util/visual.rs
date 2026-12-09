@@ -7,7 +7,7 @@
 use crate::candidate::{CandidateModifier, CandidateValue, parse_candidate_value};
 use crate::order::AstNode;
 
-use super::effects::{looks_like_shadow, replace_shadow_colors};
+use super::effects::{is_bare_var_call, looks_like_shadow, replace_shadow_colors};
 use super::static_utils::BOX_SHADOW_VALUE;
 use super::{
     OpacityModifier, ThemeLookup, is_positive_integer, negate_css, resolve_opacity_modifier,
@@ -76,9 +76,51 @@ pub(super) fn compile_borders_and_rings(
 ) -> Option<Vec<AstNode>> {
     // Border radius
     if !negative && modifier.is_none() {
-        if full == "rounded" {
-            let val = theme.resolve_var("--radius")?;
-            return Some(vec![AstNode::decl("border-radius", val)]);
+        const RADIUS_BARE: &[(&str, &[&str])] = &[
+            ("rounded", &["border-radius"]),
+            ("rounded-ss", &["border-start-start-radius"]),
+            ("rounded-se", &["border-start-end-radius"]),
+            ("rounded-ee", &["border-end-end-radius"]),
+            ("rounded-es", &["border-end-start-radius"]),
+            ("rounded-tl", &["border-top-left-radius"]),
+            ("rounded-tr", &["border-top-right-radius"]),
+            ("rounded-br", &["border-bottom-right-radius"]),
+            ("rounded-bl", &["border-bottom-left-radius"]),
+            (
+                "rounded-s",
+                &["border-start-start-radius", "border-end-start-radius"],
+            ),
+            (
+                "rounded-e",
+                &["border-start-end-radius", "border-end-end-radius"],
+            ),
+            (
+                "rounded-t",
+                &["border-top-left-radius", "border-top-right-radius"],
+            ),
+            (
+                "rounded-r",
+                &["border-top-right-radius", "border-bottom-right-radius"],
+            ),
+            (
+                "rounded-b",
+                &["border-bottom-right-radius", "border-bottom-left-radius"],
+            ),
+            (
+                "rounded-l",
+                &["border-top-left-radius", "border-bottom-left-radius"],
+            ),
+        ];
+        for &(name, props) in RADIUS_BARE {
+            if full == name {
+                let val = theme.resolve_var("--radius")?;
+                return Some(
+                    props
+                        .iter()
+                        .map(|&p| AstNode::decl(p, val.clone()))
+                        .collect(),
+                );
+            }
         }
         const RADIUS_SIDES: &[(&str, &[&str])] = &[
             ("rounded-ss-", &["border-start-start-radius"]),
@@ -131,9 +173,10 @@ pub(super) fn compile_borders_and_rings(
     // Border width & color
     if !negative {
         if full == "border" {
+            let width = theme.get_var("--default-border-width").unwrap_or("1px");
             return Some(vec![
                 AstNode::decl("border-style", "var(--tw-border-style)"),
-                AstNode::decl("border-width", "1px"),
+                AstNode::decl("border-width", width),
             ]);
         }
         const BORDER_SIDES: &[(&str, &str, &str, &str)] = &[
@@ -209,7 +252,9 @@ pub(super) fn compile_borders_and_rings(
                         ]
                     });
                 }
-                if let Some(color) = theme.resolve_color_value(arg, modifier) {
+                if let Some(color) =
+                    theme.resolve_color_value_in(&["--border-color", "--color"], arg, modifier)
+                {
                     return Some(vec![AstNode::decl(color_p, color)]);
                 }
             }
@@ -268,7 +313,8 @@ pub(super) fn compile_borders_and_rings(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("divide-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--divide-color", "--color"], arg, modifier)
         {
             return Some(vec![AstNode::rule(
                 ":where(& > :not(:last-child))",
@@ -297,6 +343,13 @@ pub(super) fn compile_borders_and_rings(
         };
         return Some(vec![AstNode::decl("outline-offset", val)]);
     }
+    if !negative && full == "outline" && modifier.is_none() {
+        let width = theme.get_var("--default-outline-width").unwrap_or("1px");
+        return Some(vec![
+            AstNode::decl("outline-style", "var(--tw-outline-style)"),
+            AstNode::decl("outline-width", width),
+        ]);
+    }
     if !negative && let Some(arg) = stem.strip_prefix("outline-") {
         if is_positive_integer(arg) {
             return modifier.is_none().then(|| {
@@ -322,13 +375,27 @@ pub(super) fn compile_borders_and_rings(
                 ]
             });
         }
-        if let Some(color) = theme.resolve_color_value(arg, modifier) {
+        if let Some(color) =
+            theme.resolve_color_value_in(&["--outline-color", "--color"], arg, modifier)
+        {
             return Some(vec![AstNode::decl("outline-color", color)]);
         }
     }
 
     // Ring width / offset / color
     if !negative {
+        if full == "ring" && modifier.is_none() {
+            let width = theme.get_var("--default-ring-width").unwrap_or("1px");
+            return Some(vec![
+                AstNode::decl(
+                    "--tw-ring-shadow",
+                    format!(
+                        "var(--tw-ring-inset,) 0 0 0 calc({width} + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
+                    ),
+                ),
+                AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+            ]);
+        }
         if let Some(arg) = stem.strip_prefix("ring-offset-") {
             if is_positive_integer(arg) {
                 return modifier.is_none().then(|| {
@@ -355,7 +422,9 @@ pub(super) fn compile_borders_and_rings(
                     ]
                 });
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--ring-offset-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("--tw-ring-offset-color", color)]);
             }
         }
@@ -389,7 +458,9 @@ pub(super) fn compile_borders_and_rings(
                     ]
                 });
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--ring-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("--tw-ring-color", color)]);
             }
         }
@@ -545,7 +616,9 @@ pub(super) fn compile_color_and_typography(
                     .is_none()
                     .then(|| vec![AstNode::decl("background-image", value)]);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("background-color", color)]);
             }
         }
@@ -576,13 +649,17 @@ pub(super) fn compile_color_and_typography(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-text-shadow-alpha", pct.clone()));
                 }
-                nodes.push(AstNode::decl(
-                    "text-shadow",
-                    replace_shadow_colors(&value, "--tw-text-shadow-color", alpha.as_deref()),
-                ));
+                let expr = if is_bare_var_call(&value) {
+                    value.trim_ascii().to_owned()
+                } else {
+                    replace_shadow_colors(&value, "--tw-text-shadow-color", alpha.as_deref())
+                };
+                nodes.push(AstNode::decl("text-shadow", expr));
                 return Some(nodes);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--text-shadow-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl(
                     "--tw-text-shadow-color",
                     format!(
@@ -618,7 +695,9 @@ pub(super) fn compile_color_and_typography(
                     return Some(out);
                 }
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--text-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("color", color)]);
             }
         }
@@ -673,14 +752,28 @@ pub(super) fn compile_color_and_typography(
                 AstNode::decl("line-height", val),
             ]);
         }
-        if let Some(arg) = full.strip_prefix("line-clamp-")
-            && is_positive_integer(arg)
-        {
+        if let Some(arg) = full.strip_prefix("line-clamp-") {
+            if arg == "none" {
+                return Some(vec![
+                    AstNode::decl("overflow", "visible"),
+                    AstNode::decl("display", "block"),
+                    AstNode::decl("-webkit-box-orient", "horizontal"),
+                    AstNode::decl("-webkit-line-clamp", "unset"),
+                ]);
+            }
+            let clamp_val = if is_positive_integer(arg) {
+                arg.to_owned()
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                value
+            } else {
+                return None;
+            };
             return Some(vec![
                 AstNode::decl("overflow", "hidden"),
                 AstNode::decl("display", "-webkit-box"),
                 AstNode::decl("-webkit-box-orient", "vertical"),
-                AstNode::decl("-webkit-line-clamp", arg),
+                AstNode::decl("-webkit-line-clamp", clamp_val),
             ]);
         }
         if let Some(arg) = stem.strip_prefix("decoration-") {
@@ -701,30 +794,27 @@ pub(super) fn compile_color_and_typography(
                     .is_none()
                     .then(|| vec![AstNode::decl("text-decoration-thickness", value)]);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--text-decoration-color", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("text-decoration-color", color)]);
             }
         }
-        if let Some(arg) = full.strip_prefix("underline-offset-")
-            && is_positive_integer(arg)
-        {
-            return Some(vec![AstNode::decl(
-                "text-underline-offset",
-                format!("{arg}px"),
-            )]);
-        }
         if let Some(arg) = stem.strip_prefix("caret-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--caret-color", "--color"], arg, modifier)
         {
             return Some(vec![AstNode::decl("caret-color", color)]);
         }
         if let Some(arg) = stem.strip_prefix("accent-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--accent-color", "--color"], arg, modifier)
         {
             return Some(vec![AstNode::decl("accent-color", color)]);
         }
         if let Some(arg) = stem.strip_prefix("placeholder-")
-            && let Some(color) = theme.resolve_color_value(arg, modifier)
+            && let Some(color) =
+                theme.resolve_color_value_in(&["--placeholder-color", "--color"], arg, modifier)
         {
             return Some(vec![AstNode::rule(
                 "&::placeholder",
@@ -738,7 +828,8 @@ pub(super) fn compile_color_and_typography(
             if arg == "none" && modifier.is_none() {
                 return Some(vec![AstNode::decl("fill", "none")]);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) = theme.resolve_color_value_in(&["--fill", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("fill", color)]);
             }
         }
@@ -766,10 +857,32 @@ pub(super) fn compile_color_and_typography(
                     .is_none()
                     .then(|| vec![AstNode::decl("stroke-width", value)]);
             }
-            if let Some(color) = theme.resolve_color_value(arg, modifier) {
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--stroke", "--color"], arg, modifier)
+            {
                 return Some(vec![AstNode::decl("stroke", color)]);
             }
         }
+    }
+
+    // Underline-offset（允许负值、auto 与任意值）
+    if modifier.is_none()
+        && let Some(arg) = stem.strip_prefix("underline-offset-")
+    {
+        let val = if arg == "auto" && !negative {
+            "auto".to_owned()
+        } else if is_positive_integer(arg) {
+            if negative {
+                format!("calc({arg}px * -1)")
+            } else {
+                format!("{arg}px")
+            }
+        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            negate_css(&value, negative)
+        } else {
+            return None;
+        };
+        return Some(vec![AstNode::decl("text-underline-offset", val)]);
     }
 
     // Tracking & Indent (allow negative; tracking supports arbitrary values)

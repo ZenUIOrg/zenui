@@ -9,7 +9,7 @@ use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
     CalcExpected, as_ident_lower, is_angle_value, is_color_value, is_finite_calc_expected,
     is_finite_number, is_length_percentage, is_length_value, is_non_negative_length_value,
-    is_number_or_percentage, is_static_length_value, top_level_numbers_are_integers,
+    is_number_or_percentage, is_static_length_value, space_items, top_level_numbers_are_integers,
     value_contains_var,
 };
 use super::capability_values::as_custom_ident_lower;
@@ -364,7 +364,12 @@ fn is_computationally_independent(val: &CssValue) -> bool {
         }
         CssValue::Calc(expr) => !calc_has_relative_length_unit(expr),
         CssValue::List { items, .. } => items.iter().all(is_computationally_independent),
-        CssValue::Function { args, .. } => args.iter().all(is_computationally_independent),
+        CssValue::Function { name, args } => {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "var" | "env" | "attr" | "if"
+            ) && args.iter().all(is_computationally_independent)
+        }
         CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
             is_computationally_independent(inner)
         }
@@ -448,20 +453,290 @@ fn is_url_value(v: &CssValue) -> bool {
     matches!(v, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
 }
 
-fn is_image_value(v: &CssValue) -> bool {
-    is_url_value(v)
+fn is_resolution_value(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Dimension { value, unit: Unit::Other(u) }
+            if value.is_finite()
+                && *value >= 0.0
+                && matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
+    )
+}
+
+fn is_angle_percentage(v: &CssValue) -> bool {
+    is_transform_angle_arg(v)
+        || matches!(v, CssValue::Percentage(p) if p.is_finite())
         || matches!(
             v,
-            CssValue::Function { name, args } if !args.is_empty() && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "linear-gradient"
-                    | "repeating-linear-gradient"
-                    | "radial-gradient"
-                    | "repeating-radial-gradient"
-                    | "conic-gradient"
-                    | "repeating-conic-gradient"
-                    | "image-set"
-            )
+            CssValue::Calc(expr)
+                if is_finite_calc_expected(expr, CalcExpected::Angle)
+                    || is_finite_calc_expected(expr, CalcExpected::Percentage)
+        )
+}
+
+fn is_gradient_color_space_tail(items: &[CssValue]) -> bool {
+    match items {
+        [in_kw, space] if as_ident_lower(in_kw).as_deref() == Some("in") => as_ident_lower(space)
+            .as_deref()
+            .is_some_and(|s| zenui_css::value::ColorSpace::from_css(s).is_some()),
+        [in_kw, space, method, hue_kw]
+            if as_ident_lower(in_kw).as_deref() == Some("in")
+                && as_ident_lower(hue_kw).as_deref() == Some("hue") =>
+        {
+            as_ident_lower(space)
+                .as_deref()
+                .and_then(zenui_css::value::ColorSpace::from_css)
+                .is_some_and(|cs| cs.is_polar())
+                && as_ident_lower(method).as_deref().is_some_and(|m| {
+                    zenui_css::value::HueInterpolationMethod::from_css(m).is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_gradient_color_stop(v: &CssValue, angular: bool) -> bool {
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    let is_pos = |p: &CssValue| {
+        if angular {
+            is_angle_percentage(p)
+        } else {
+            is_length_percentage(p)
+        }
+    };
+    match items {
+        [only] => is_color_value(only) || is_pos(only),
+        [c, p1] => is_color_value(c) && is_pos(p1),
+        [c, p1, p2] => is_color_value(c) && is_pos(p1) && is_pos(p2),
+        _ => false,
+    }
+}
+
+fn is_valid_linear_gradient_prelude(v: &CssValue) -> bool {
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    let in_idx = items
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
+    let (dir_items, space_items_slice) = match in_idx {
+        Some(idx) => (&items[..idx], Some(&items[idx..])),
+        None => (items, None),
+    };
+    if let Some(sp) = space_items_slice
+        && !is_gradient_color_space_tail(sp)
+    {
+        return false;
+    }
+    match dir_items {
+        [] => space_items_slice.is_some(),
+        [ang] => is_transform_angle_arg(ang),
+        [to_kw, side] if as_ident_lower(to_kw).as_deref() == Some("to") => matches!(
+            as_ident_lower(side).as_deref(),
+            Some("top" | "bottom" | "left" | "right")
+        ),
+        [to_kw, s1, s2] if as_ident_lower(to_kw).as_deref() == Some("to") => {
+            let horiz =
+                |s: &CssValue| matches!(as_ident_lower(s).as_deref(), Some("left" | "right"));
+            let vert =
+                |s: &CssValue| matches!(as_ident_lower(s).as_deref(), Some("top" | "bottom"));
+            (horiz(s1) && vert(s2)) || (vert(s1) && horiz(s2))
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_position_tokens(items: &[CssValue]) -> bool {
+    !items.is_empty()
+        && items.len() <= 4
+        && items.iter().all(|it| {
+            is_length_percentage(it)
+                || matches!(
+                    as_ident_lower(it).as_deref(),
+                    Some("top" | "bottom" | "left" | "right" | "center")
+                )
+        })
+}
+
+fn is_valid_radial_gradient_prelude(v: &CssValue) -> bool {
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    let in_idx = items
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
+    let (head, space_slice) = match in_idx {
+        Some(idx) => (&items[..idx], Some(&items[idx..])),
+        None => (items, None),
+    };
+    if let Some(sp) = space_slice
+        && !is_gradient_color_space_tail(sp)
+    {
+        return false;
+    }
+    let at_idx = head
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("at"));
+    let (shape_part, pos_part) = match at_idx {
+        Some(idx) => (&head[..idx], Some(&head[idx + 1..])),
+        None => (head, None),
+    };
+    if let Some(pos) = pos_part
+        && !is_valid_position_tokens(pos)
+    {
+        return false;
+    }
+    if shape_part.is_empty() {
+        return space_slice.is_some() || pos_part.is_some();
+    }
+    shape_part.len() <= 3
+        && shape_part.iter().all(|it| {
+            is_length_percentage(it)
+                || matches!(
+                    as_ident_lower(it).as_deref(),
+                    Some(
+                        "circle"
+                            | "ellipse"
+                            | "closest-side"
+                            | "farthest-side"
+                            | "closest-corner"
+                            | "farthest-corner"
+                    )
+                )
+        })
+}
+
+fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    let in_idx = items
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("in"));
+    let (head, space_slice) = match in_idx {
+        Some(idx) => (&items[..idx], Some(&items[idx..])),
+        None => (items, None),
+    };
+    if let Some(sp) = space_slice
+        && !is_gradient_color_space_tail(sp)
+    {
+        return false;
+    }
+    let at_idx = head
+        .iter()
+        .position(|it| as_ident_lower(it).as_deref() == Some("at"));
+    let (from_part, pos_part) = match at_idx {
+        Some(idx) => (&head[..idx], Some(&head[idx + 1..])),
+        None => (head, None),
+    };
+    if let Some(pos) = pos_part
+        && !is_valid_position_tokens(pos)
+    {
+        return false;
+    }
+    match from_part {
+        [] => space_slice.is_some() || pos_part.is_some(),
+        [from_kw, ang] if as_ident_lower(from_kw).as_deref() == Some("from") => {
+            is_transform_angle_arg(ang)
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_gradient_stops(stops: &[CssValue], angular: bool) -> bool {
+    if stops.is_empty() {
+        return false;
+    }
+    let mut has_color = false;
+    for stop in stops {
+        if !is_gradient_color_stop(stop, angular) {
+            return false;
+        }
+        if let Some(items) = space_items(stop)
+            && is_color_value(&items[0])
+        {
+            has_color = true;
+        }
+    }
+    has_color
+}
+
+fn is_valid_image_set_option(opt: &CssValue) -> bool {
+    let Some(items) = space_items(opt) else {
+        return false;
+    };
+    let Some((src, rest)) = items.split_first() else {
+        return false;
+    };
+    let src_ok =
+        is_url_value(src) || matches!(src, CssValue::String(_)) || is_gradient_image_value(src);
+    if !src_ok || rest.len() > 2 {
+        return false;
+    }
+    let mut saw_res = false;
+    let mut saw_type = false;
+    for extra in rest {
+        if is_resolution_value(extra) && !saw_res {
+            saw_res = true;
+        } else if matches!(
+            extra,
+            CssValue::Function { name, args }
+                if name.eq_ignore_ascii_case("type")
+                    && matches!(args.as_slice(), [CssValue::String(_)])
+        ) && !saw_type
+        {
+            saw_type = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_gradient_image_value(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "linear-gradient" | "repeating-linear-gradient" => {
+            if args.len() >= 2 && is_valid_linear_gradient_prelude(&args[0]) {
+                is_valid_gradient_stops(&args[1..], false)
+            } else {
+                is_valid_gradient_stops(args, false)
+            }
+        }
+        "radial-gradient" | "repeating-radial-gradient" => {
+            if args.len() >= 2 && is_valid_radial_gradient_prelude(&args[0]) {
+                is_valid_gradient_stops(&args[1..], false)
+            } else {
+                is_valid_gradient_stops(args, false)
+            }
+        }
+        "conic-gradient" | "repeating-conic-gradient" => {
+            if args.len() >= 2 && is_valid_conic_gradient_prelude(&args[0]) {
+                is_valid_gradient_stops(&args[1..], true)
+            } else {
+                is_valid_gradient_stops(args, true)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_image_value(v: &CssValue) -> bool {
+    is_url_value(v)
+        || is_gradient_image_value(v)
+        || matches!(
+            v,
+            CssValue::Function { name, args }
+                if name.eq_ignore_ascii_case("image-set")
+                    && !args.is_empty()
+                    && args.iter().all(is_valid_image_set_option)
         )
 }
 
@@ -511,8 +786,8 @@ fn matches_literal_ident_component(
 }
 
 /// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性：
-/// 必须可词法化、分隔符配对平衡、不含 `BadString`/`BadUrl`、不含顶层 `;`、
-/// 不含 `var()` 且顶层非 CSS-wide 关键字。
+/// 必须可词法化、分隔符配对平衡、不含顶层 `;`、不含上下文相关函数（`var()`/`env()`/`attr()`/`if()`）
+/// 且顶层非 CSS-wide 关键字。
 /// 按 CSS Properties & Values 1，通用语法以原始 token 流存储而不触发长度/字体计算，
 /// 因此 `1em` / `calc(1em + 1px)` 在 `syntax: "*"` 下属于计算独立（与 Chrome 一致）。
 fn is_valid_universal_initial_value(raw_init: &str) -> bool {
@@ -533,7 +808,10 @@ fn is_valid_universal_initial_value(raw_init: &str) -> bool {
             CssToken::Whitespace => continue,
             CssToken::Semicolon if stack.is_empty() => return false,
             CssToken::Function(f) => {
-                if f.eq_ignore_ascii_case("var") {
+                if matches!(
+                    f.to_ascii_lowercase().as_str(),
+                    "var" | "env" | "attr" | "if"
+                ) {
                     return false;
                 }
                 stack.push(Delim::Paren);

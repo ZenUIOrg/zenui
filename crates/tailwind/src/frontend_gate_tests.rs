@@ -258,14 +258,39 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             .is_some()
     );
 
-    // 8. 拒绝任意值/内部槽尾部 `;` 与内嵌 `!important`；收紧数据类型提示；
+    // 8. 顶层 `;` 在候选解析阶段即被拒绝（与 Tailwind 4.3.5 一致），内嵌 `!important` 在 `CURRENT` 被拒；
     // `@starting-style` 注释前奏按词法判空；全量 `--tw-*` 槽穷举拦截；变体缓存饱和闭默认。
-    for smuggled in [
+    for semi_rejected in [
         "p-[10px;]",
-        "p-[10px!important]",
         "[--x:1;]",
-        "[--x:1!important]",
         "duration-[150ms;]",
+        "[--tw-sort:1;]",
+        "[--tw-sort:1;display:inline-flex]",
+        "bg-red-500/[50%;]",
+        "supports-[(--tokens:{color:red;});]:p-4",
+        "supports-[display:flex;color:red]:p-4",
+        "supports-[color:red;background:blue]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(semi_rejected).is_none(),
+            "top-level `;` candidate `{semi_rejected}` must be rejected at parse time"
+        );
+        assert!(
+            ds.compile_checked(semi_rejected, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_none(),
+            "`{semi_rejected}` must return Ok(None) in FULL_CASCADE"
+        );
+        assert!(
+            ds.compile_checked(semi_rejected, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "`{semi_rejected}` must return Ok(None) in CURRENT"
+        );
+    }
+    for smuggled in [
+        "p-[10px!important]",
+        "[--x:1!important]",
         "duration-[150ms!important]",
     ] {
         assert!(
@@ -409,13 +434,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
 
     // 9. `--tw-sort` 不再绕过分号/`!important` 门禁；`aspect-*`/`flex-*` 放行 `var()`/`calc()`；
     // `<integer>` 严格记号校验；`--tw-scale-z` 与自定义属性任意 `<declaration-value>` 边界覆盖。
-    for bad_sort in [
-        "[--tw-sort:1;]",
-        "[--tw-sort:1;display:inline-flex]",
-        "[--tw-sort:1!important]",
-        "z-[2.0]",
-        "[--tw-scale-z:bogus]",
-    ] {
+    for bad_sort in ["[--tw-sort:1!important]", "z-[2.0]", "[--tw-scale-z:bogus]"] {
         assert!(
             matches!(
                 ds.compile_checked(bad_sort, CapabilityMatrix::CURRENT)
@@ -450,8 +469,6 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     for bad_prelude_or_int in [
         "grid-cols-[repeat(2.0,1fr)]",
         "ease-[steps(2.0)]",
-        "supports-[(--tokens:{color:red;});]:p-4",
-        "supports-[display:flex;color:red]:p-4",
         "[@media_screen_{_.x_{_color:red_}_}]:p-4",
     ] {
         assert!(
@@ -706,15 +723,6 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         .unwrap()
         .is_none()
     );
-    assert!(matches!(
-        ds.compile_checked(
-            "supports-[color:red;background:blue]:p-4",
-            CapabilityMatrix::CURRENT
-        )
-        .unwrap_err()
-        .status,
-        CapabilityStatus::Unsupported { .. }
-    ));
     let synthetic_unbalanced = crate::order::Variant::Functional {
         root: "supports".to_owned(),
         value: Some(crate::order::VariantValue {
@@ -1178,6 +1186,231 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         ds.compile_checked(r"[\63olor:red]", CapabilityMatrix::CURRENT)
             .expect("valid escaped standard property must pass CURRENT")
             .is_some()
+    );
+    // 已转义含字面 `/*` 或 `\` 的自定义属性名不得被二次解码误拒。
+    for escaped_custom_ok in [
+        r"[--a\/\*b\*\/c:1]",
+        r"[--foo\/\*bar:1]",
+        r"[--\2f\2a\2a\2f:1]",
+        r"[--a\5c\0a:1]",
+    ] {
+        assert!(
+            ds.compile_checked(escaped_custom_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{escaped_custom_ok}` must not double-decode: {e}"))
+                .is_some(),
+            "`{escaped_custom_ok}` must compile and pass CURRENT"
+        );
+    }
+
+    // 引号内与 `url(...)` 内的 `;` 不是顶层分号，必须保留放行。
+    assert!(ds.compile_candidate("content-['a;b']").is_some());
+    assert!(
+        ds.compile_candidate("bg-[url(data:image/svg+xml;utf8,<svg></svg>)]")
+            .is_some()
+    );
+
+    // `shadow-*` / `inset-shadow-*` / `text-shadow-*` 裸 `var(...)` 不追加重复回退颜色。
+    for (cls, expected_prop, expected_val) in [
+        (
+            "shadow-(shadow:--my-shadow)",
+            "--tw-shadow",
+            "var(--my-shadow)",
+        ),
+        (
+            "shadow-[shadow:var(--my-shadow)]",
+            "--tw-shadow",
+            "var(--my-shadow)",
+        ),
+        (
+            "inset-shadow-(shadow:--my-shadow)",
+            "--tw-inset-shadow",
+            "inset var(--my-shadow)",
+        ),
+        (
+            "inset-shadow-[shadow:var(--my-shadow)]",
+            "--tw-inset-shadow",
+            "inset var(--my-shadow)",
+        ),
+        (
+            "text-shadow-(shadow:--my-shadow)",
+            "text-shadow",
+            "var(--my-shadow)",
+        ),
+        (
+            "text-shadow-[shadow:var(--my-shadow)]",
+            "text-shadow",
+            "var(--my-shadow)",
+        ),
+    ] {
+        let pairs = decl_pairs(&mut ds, cls);
+        assert!(
+            pairs
+                .iter()
+                .any(|(p, v)| p == expected_prop && v == expected_val),
+            "`{cls}` expected `{expected_prop}: {expected_val}`, got {pairs:?}"
+        );
+    }
+
+    // 工具专用颜色主题命名空间、默认线宽与方向性裸 `rounded-*` 回归。
+    let mut ns_ds = DesignSystem::with_theme_overrides(&[
+        ("--outline-color-brand", "red"),
+        ("--background-color-brand", "blue"),
+        ("--text-color-brand", "green"),
+        ("--border-color-brand", "purple"),
+        ("--ring-color-brand", "orange"),
+        ("--box-shadow-color-brand", "pink"),
+        ("--drop-shadow-color-brand", "teal"),
+        ("--fill-brand", "cyan"),
+        ("--stroke-brand", "lime"),
+        ("--default-border-width", "2px"),
+        ("--default-outline-width", "3px"),
+        ("--default-ring-width", "4px"),
+        ("--radius", "8px"),
+    ]);
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "outline-brand"),
+        vec![(
+            "outline-color".to_owned(),
+            "var(--outline-color-brand)".to_owned()
+        )]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "bg-brand"),
+        vec![(
+            "background-color".to_owned(),
+            "var(--background-color-brand)".to_owned()
+        )]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "text-brand"),
+        vec![("color".to_owned(), "var(--text-color-brand)".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "border-brand"),
+        vec![(
+            "border-color".to_owned(),
+            "var(--border-color-brand)".to_owned()
+        )]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "ring-brand"),
+        vec![(
+            "--tw-ring-color".to_owned(),
+            "var(--ring-color-brand)".to_owned()
+        )]
+    );
+    assert!(
+        decl_pairs(&mut ns_ds, "shadow-brand")[0]
+            .1
+            .contains("var(--box-shadow-color-brand)")
+    );
+    assert!(
+        decl_pairs(&mut ns_ds, "drop-shadow-brand")[0]
+            .1
+            .contains("var(--drop-shadow-color-brand)")
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "fill-brand"),
+        vec![("fill".to_owned(), "var(--fill-brand)".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "stroke-brand"),
+        vec![("stroke".to_owned(), "var(--stroke-brand)".to_owned())]
+    );
+    assert!(
+        decl_pairs(&mut ns_ds, "border")
+            .iter()
+            .any(|(p, v)| p == "border-width" && v == "2px")
+    );
+    assert!(
+        decl_pairs(&mut ns_ds, "outline")
+            .iter()
+            .any(|(p, v)| p == "outline-width" && v == "3px")
+    );
+    assert!(
+        decl_pairs(&mut ns_ds, "ring")[0]
+            .1
+            .contains("calc(4px + var(--tw-ring-offset-width))")
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "rounded-t"),
+        vec![
+            ("border-top-left-radius".to_owned(), "0.25rem".to_owned()),
+            ("border-top-right-radius".to_owned(), "0.25rem".to_owned()),
+        ]
+    );
+    assert_eq!(
+        decl_pairs(&mut ns_ds, "rounded-tl"),
+        vec![(
+            "border-top-left-radius".to_owned(),
+            "var(--radius)".to_owned()
+        )]
+    );
+
+    // `line-clamp-none` / `line-clamp-[123]` 与 `underline-offset-*` 完整变体编译回归。
+    assert!(
+        decl_pairs(&mut ds, "line-clamp-[123]")
+            .iter()
+            .any(|(p, v)| p == "-webkit-line-clamp" && v == "123")
+    );
+    assert!(
+        decl_pairs(&mut ds, "line-clamp-none")
+            .iter()
+            .any(|(p, v)| p == "-webkit-line-clamp" && v == "unset")
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "underline-offset-auto"),
+        vec![("text-underline-offset".to_owned(), "auto".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "-underline-offset-4"),
+        vec![(
+            "text-underline-offset".to_owned(),
+            "calc(4px * -1)".to_owned()
+        )]
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "underline-offset-[var(--x)]"),
+        vec![("text-underline-offset".to_owned(), "var(--x)".to_owned())]
+    );
+
+    // 直接 `AstNode::AtRule { name: "@property", .. }` 按 `@property` 描述符规则校验，而非当作样式声明。
+    let mut prop_ds = DesignSystem::new();
+    prop_ds.register_static_utility(
+        "custom-prop-ok",
+        vec![AstNode::at_rule(
+            "@property",
+            "--custom-len",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px"),
+            ],
+        )],
+    );
+    prop_ds.register_static_utility(
+        "custom-prop-bad",
+        vec![AstNode::at_rule(
+            "@property",
+            "--custom-bad",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "red"),
+            ],
+        )],
+    );
+    assert!(
+        prop_ds
+            .compile_checked("custom-prop-ok", CapabilityMatrix::CURRENT)
+            .expect("valid @property AtRule must pass CURRENT")
+            .is_some()
+    );
+    assert!(
+        prop_ds
+            .compile_checked("custom-prop-bad", CapabilityMatrix::CURRENT)
+            .is_err(),
+        "invalid @property AtRule must fail CURRENT"
     );
 
     // 全部 79 项内置 Tailwind `--tw-*` `@property` 定义均通过 `CURRENT` 样式表注册校验。

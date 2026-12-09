@@ -971,7 +971,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         );
     }
 
-    // 颜色函数内含 `var()` 通道列表在 `Decl::parse_inline`、`CURRENT` 与 `FULL_CASCADE` 下均可解析并通过。
+    // 颜色函数内含 `var()` 通道列表与 CSS Color 5 省略方法 `color-mix()` 均可解析并通过。
     for var_color_decl in [
         "color: rgb(var(--channels))",
         "color: hsl(var(--channels))",
@@ -979,6 +979,9 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "color: rgb(var(--rg), 0)",
         "color: rgb(var(--ch) / 0.5)",
         "color: oklch(var(--x) / 0.5)",
+        "color: color(srgb var(--a) 0.5)",
+        "color: color-mix(red, blue)",
+        "color: color-mix(red 30%, blue)",
         "color: color-mix(in oklab, var(--args))",
         "color: color-mix(in oklab, hsl(var(--primary)) 50%, transparent)",
         "color: color-mix(in oklab, rgb(var(--channels)), blue)",
@@ -1005,13 +1008,24 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     for bad_var_color_decl in [
         "color: oklch(0.5, 0.1, var(--h))",
         "color: oklch(var(--a), var(--b))",
+        "color: oklch(var(--x) 1px)",
+        "color: rgb(red, var(--x))",
+        "color: rgb(var(--x) garbage)",
         "color: rgb(var(--r), 0, 0, 0, 0)",
+        "color: rgb(var(--rg), 0 / 0.5)",
+        "color: rgb(var(--rg), 0 / 0.5 / 0.5)",
         "color: rgb(var(--rg), calc(infinity))",
+        "color: hsl(var(--h), 50% / 0.5)",
         "color: oklab(var(--l), 0.1, 0.2)",
+        "color: oklab(var(--l) bogus)",
         "color: lab(var(--l), 1, 2)",
         "color: lch(var(--l), 1, 2)",
         "color: hwb(var(--h), 1%, 2%)",
+        "color: color(srgb var(--a) calc(infinity))",
+        "color: color(var(--a) / 0.5 / 0.5)",
+        "color: light-dark(var(--a) calc(infinity))",
         "color: color-mix(in oklab, oklab(var(--l), 0.1, 0.2), blue)",
+        "color: color-mix(in var(--space) calc(infinity), red, blue)",
         "color: color-mix(in var(--space), red calc(infinity * 1%), blue)",
     ] {
         assert!(
@@ -1021,11 +1035,28 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             "provably invalid color function `{bad_var_color_decl}` must fail CURRENT"
         );
     }
-    assert!(
-        CapabilityMatrix::CURRENT
-            .property_name_status(r"\63 olor")
-            .is_supported()
-    );
+    for ok_prop_name in [
+        r"\63 olor",
+        r"--a\/\*b\*\/c",
+        r"--foo\/\*bar",
+        r"--\2f\2a\2a\2f",
+        r"--a\5c\0a",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .property_name_status(ok_prop_name)
+                .is_supported(),
+            "valid escaped property `{ok_prop_name}` must be Supported"
+        );
+    }
+    for bad_prop_name in ["--foo bar", "--foo;color:red", "--foo:1", "--bad name"] {
+        assert!(
+            !CapabilityMatrix::CURRENT
+                .property_name_status(bad_prop_name)
+                .is_supported(),
+            "malformed raw property name `{bad_prop_name}` must be rejected"
+        );
+    }
 
     // `@property` 在 `CURRENT` 下按 CSS Properties & Values 1 校验 `syntax`、计算独立性与 `initial-value` 类型匹配。
     for bad_prop_rule in [
@@ -1039,6 +1070,9 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"<length>\"; inherits: false; initial-value: calc(10px + 1em); }",
         "@property --x { syntax: \"<length>\"; inherits: false; initial-value: var(--other); }",
         "@property --x { syntax: \"*\"; inherits: false; initial-value: var(--other); }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: env(safe-area-inset-top); }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: attr(data-x); }",
+        "@property --x { syntax: \"*\"; inherits: false; initial-value: if(media(width > 0): red; else: blue); }",
         "@property --x { syntax: \"*\"; inherits: false; initial-value: initial; }",
         "@property --x { syntax: \"*\"; inherits: false; initial-value: a ) b; }",
         "@property --x { syntax: \"<integer>\"; inherits: false; initial-value: 2.0; }",
@@ -1049,6 +1083,10 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"red\"; inherits: false; initial-value: RED; }",
         "@property --x { syntax: \"currentcolor\"; inherits: false; initial-value: currentColor; }",
         "@property --x { syntax: \"Canvas+\"; inherits: false; initial-value: canvas canvas; }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(bogus); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(bogus); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(bogus); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(bogus); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(bogus); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(1em); }",
     ] {
@@ -1081,7 +1119,12 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         "@property --x { syntax: \"currentColor\"; inherits: false; initial-value: currentColor; }",
         "@property --x { syntax: \"Canvas+\"; inherits: false; initial-value: Canvas Canvas; }",
         "@property --x { syntax: \"Red#\"; inherits: false; initial-value: Red, Red; }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: linear-gradient(to right, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: radial-gradient(circle at center, red, blue); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(from 45deg, red, blue); }",
         "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(url(a.png) 1x); }",
+        "@property --x { syntax: \"<image>\"; inherits: false; initial-value: image-set(\"a.png\" 2x type(\"image/png\")); }",
         "@property --x { syntax: \"<transform-function>\"; inherits: false; initial-value: translate(10px); }",
         "@property --x { syntax: \"<length>+\"; inherits: false; initial-value: 1px 2px; }",
         "@property --x { syntax: \"<color>#\"; inherits: false; initial-value: red, blue; }",

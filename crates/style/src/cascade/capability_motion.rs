@@ -256,9 +256,7 @@ pub(super) fn check_s01_transition_shorthand(
             raw_value,
             "S06",
             "multi-layer comma-separated `transition` lists land in step S06 (S01 supports one `PaintTransition`)",
-            Some(
-                "use a single paint transition declaration or Tailwind `transition-*` utility in S01",
-            ),
+            Some("use a single paint transition declaration in S01"),
         ));
     }
     check_single_transition_layer(value, raw_value, false)

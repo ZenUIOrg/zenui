@@ -5,6 +5,7 @@
 //! 解析期拒绝并给替代建议。语料核对使用 [`SelectorProfile::FullCascade`]，额外接受
 //! HTML 元素标签、通用相对选择器与 Tailwind 语料出现的标准伪元素，以便逐条比对特异性。
 
+use std::collections::HashSet;
 use std::ops::Add;
 
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
@@ -81,8 +82,17 @@ impl SelectorList {
 
     /// 收集列表中所有类选择器声明的 class hook（按首次出现去重）。
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        self.collect_class_hooks_into(out, &mut seen);
+    }
+
+    pub(crate) fn collect_class_hooks_into(
+        &self,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
         for selector in &self.selectors {
-            selector.collect_class_hooks(out);
+            selector.collect_class_hooks_into(out, seen);
         }
     }
 }
@@ -113,9 +123,18 @@ impl ComplexSelector {
 
     /// 收集本选择器中所有 `.class` 名。
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
-        self.head.collect_class_hooks(out);
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        self.collect_class_hooks_into(out, &mut seen);
+    }
+
+    pub(crate) fn collect_class_hooks_into(
+        &self,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        self.head.collect_class_hooks_into(out, seen);
         for (_, compound) in &self.tail {
-            compound.collect_class_hooks(out);
+            compound.collect_class_hooks_into(out, seen);
         }
     }
 }
@@ -162,10 +181,19 @@ impl CompoundSelector {
 
     /// 收集复合选择器及其逻辑伪类参数中的 `.class` 名。
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        self.collect_class_hooks_into(out, &mut seen);
+    }
+
+    pub(crate) fn collect_class_hooks_into(
+        &self,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
         for simple in &self.simples {
             match simple {
                 SimpleSelector::Class(name) => {
-                    if !out.iter().any(|existing| existing == name) {
+                    if seen.insert(name.clone()) {
                         out.push(name.clone());
                     }
                 }
@@ -173,12 +201,12 @@ impl CompoundSelector {
                     PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list),
                 ) => {
                     for selector in list {
-                        selector.collect_class_hooks(out);
+                        selector.collect_class_hooks_into(out, seen);
                     }
                 }
                 SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
                     for relative in list {
-                        relative.selector.collect_class_hooks(out);
+                        relative.selector.collect_class_hooks_into(out, seen);
                     }
                 }
                 _ => {}

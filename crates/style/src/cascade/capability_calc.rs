@@ -690,10 +690,22 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
             other => is_color_value(other),
         }
     };
+    let arg_has_slash = |arg: &CssValue| -> bool {
+        match arg {
+            CssValue::Delim('/') => true,
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items
+                .iter()
+                .any(|item| matches!(item, CssValue::Delim('/'))),
+            _ => false,
+        }
+    };
     let has_multiple_slashes = |args: &[CssValue]| -> bool {
-        args.first().is_some_and(|first| {
+        args.iter().any(|arg| {
             matches!(
-                first,
+                arg,
                 CssValue::List {
                     separator: ListSeparator::Space,
                     items,
@@ -704,6 +716,50 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     > 1
             )
         })
+    };
+    let check_dynamic_space_channels = |args: &[CssValue], allow_angle: bool| -> bool {
+        let [single] = args else {
+            return false;
+        };
+        let Some(items) = space_items(single) else {
+            return false;
+        };
+        let slash_positions: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| matches!(it, CssValue::Delim('/')).then_some(idx))
+            .collect();
+        if slash_positions.len() > 1 {
+            return false;
+        }
+        if matches!(
+            items.first(),
+            Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
+        ) {
+            return true;
+        }
+        let check_ch = |v: &CssValue| {
+            value_contains_var(v)
+                || if allow_angle {
+                    is_color_angle_num_channel(v) || is_color_num_pct_channel(v)
+                } else {
+                    is_color_num_pct_channel(v)
+                }
+        };
+        let check_alpha = |v: &CssValue| value_contains_var(v) || is_color_num_pct_channel(v);
+        if let Some(&slash_idx) = slash_positions.first() {
+            let before = &items[..slash_idx];
+            let after = &items[slash_idx + 1..];
+            if before.is_empty() || after.is_empty() {
+                return false;
+            }
+            let after_has_var = after.iter().any(value_contains_var);
+            before.iter().all(check_ch)
+                && (after_has_var || after.len() == 1)
+                && after.iter().all(check_alpha)
+        } else {
+            items.iter().all(check_ch)
+        }
     };
     match v {
         CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
@@ -737,17 +793,33 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
             let no_non_finite_calc = !args.iter().any(value_has_non_finite_calc);
             match lower.as_str() {
                 "rgb" | "rgba" | "hsl" | "hsla" => {
-                    has_var
-                        && matches!(args.len(), 1 | 2)
-                        && !has_multiple_slashes(args)
-                        && no_non_finite_calc
+                    let allow_angle = matches!(lower.as_str(), "hsl" | "hsla");
+                    if !has_var || !no_non_finite_calc || has_multiple_slashes(args) {
+                        false
+                    } else if args.len() == 1 {
+                        check_dynamic_space_channels(args, allow_angle)
+                    } else if args.len() == 2 {
+                        !args.iter().any(arg_has_slash)
+                            && args.iter().all(|arg| {
+                                value_contains_var(arg)
+                                    || if allow_angle {
+                                        is_color_angle_num_channel(arg)
+                                            || is_color_num_pct_channel(arg)
+                                    } else {
+                                        is_color_num_pct_channel(arg)
+                                    }
+                            })
+                    } else {
+                        false
+                    }
                 }
                 "oklch" => {
-                    has_var && args.len() == 1 && !has_multiple_slashes(args) && no_non_finite_calc
+                    has_var && no_non_finite_calc && check_dynamic_space_channels(args, true)
                 }
                 "color-mix" => match args.as_slice() {
                     [method, left, right] => {
-                        value_contains_var(method)
+                        no_non_finite_calc
+                            && value_contains_var(method)
                             && check_mix_stop_val(left)
                             && check_mix_stop_val(right)
                     }
@@ -764,10 +836,9 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                         true
                     } else {
                         has_var
-                            && args.len() == 1
-                            && !is_fixed_three_channel_arity(args)
-                            && !has_multiple_slashes(args)
                             && no_non_finite_calc
+                            && !is_fixed_three_channel_arity(args)
+                            && check_dynamic_space_channels(args, false)
                     }
                 }
                 "lch" => {
@@ -780,10 +851,9 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                         true
                     } else {
                         has_var
-                            && args.len() == 1
-                            && !is_fixed_three_channel_arity(args)
-                            && !has_multiple_slashes(args)
                             && no_non_finite_calc
+                            && !is_fixed_three_channel_arity(args)
+                            && check_dynamic_space_channels(args, true)
                     }
                 }
                 "hwb" => {
@@ -796,10 +866,9 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                         true
                     } else {
                         has_var
-                            && args.len() == 1
-                            && !is_fixed_three_channel_arity(args)
-                            && !has_multiple_slashes(args)
                             && no_non_finite_calc
+                            && !is_fixed_three_channel_arity(args)
+                            && check_dynamic_space_channels(args, true)
                     }
                 }
                 "color" => {
@@ -839,12 +908,45 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                                 && is_color_num_pct_channel(c)
                                 && is_color_num_pct_channel(alpha)
                         }
-                        _ => has_var,
+                        _ => {
+                            if !has_var || !no_non_finite_calc || has_multiple_slashes(args) {
+                                false
+                            } else if matches!(
+                                items.first(),
+                                Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
+                            ) {
+                                true
+                            } else {
+                                let Some((first, rest)) = items.split_first() else {
+                                    return false;
+                                };
+                                if !(valid_space(first) || value_contains_var(first)) {
+                                    return false;
+                                }
+                                let slash_pos = rest
+                                    .iter()
+                                    .position(|it| matches!(it, CssValue::Delim('/')));
+                                let check_ch = |it: &CssValue| {
+                                    value_contains_var(it) || is_color_num_pct_channel(it)
+                                };
+                                if let Some(si) = slash_pos {
+                                    let before = &rest[..si];
+                                    let after = &rest[si + 1..];
+                                    let after_has_var = after.iter().any(value_contains_var);
+                                    !after.is_empty()
+                                        && before.iter().all(check_ch)
+                                        && (after_has_var || after.len() == 1)
+                                        && after.iter().all(check_ch)
+                                } else {
+                                    rest.iter().all(check_ch)
+                                }
+                            }
+                        }
                     }
                 }
                 "light-dark" => {
                     (args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]))
-                        || (args.len() == 1 && has_var)
+                        || (args.len() == 1 && has_var && no_non_finite_calc)
                 }
                 _ => false,
             }

@@ -182,10 +182,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         ],
 
         // Outline static
-        "outline" => vec![
-            AstNode::decl("outline-style", "var(--tw-outline-style)"),
-            AstNode::decl("outline-width", "1px"),
-        ],
         "outline-none" => vec![
             AstNode::decl("--tw-outline-style", "none"),
             AstNode::decl("outline-style", "none"),
@@ -204,13 +200,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         ],
 
         // Ring static
-        "ring" => vec![
-            AstNode::decl(
-                "--tw-ring-shadow",
-                "var(--tw-ring-inset,) 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)",
-            ),
-            AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-        ],
         "ring-inset" => d("--tw-ring-inset", "inset"),
 
         // Background static

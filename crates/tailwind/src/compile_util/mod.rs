@@ -117,8 +117,9 @@ impl ThemeLookup {
         None
     }
 
-    pub(crate) fn color_expr(
+    pub(crate) fn color_expr_in(
         &self,
+        namespaces: &[&str],
         name: &str,
         modifier: Option<&CandidateModifier>,
     ) -> Option<String> {
@@ -126,19 +127,21 @@ impl ThemeLookup {
             "inherit" => "inherit".to_owned(),
             "current" => "currentColor".to_owned(),
             "transparent" => "transparent".to_owned(),
-            _ if self.has_prefix("--color", name) => format!("var(--color-{name})"),
-            _ => return None,
+            _ => namespaces
+                .iter()
+                .find_map(|&ns| self.resolve_prefix(ns, name))?,
         };
         apply_color_modifier(self, &base, modifier)
     }
 
-    pub(crate) fn resolve_color_value(
+    pub(crate) fn resolve_color_value_in(
         &self,
+        namespaces: &[&str],
         raw: &str,
         modifier: Option<&CandidateModifier>,
     ) -> Option<String> {
         match parse_candidate_value(raw)? {
-            CandidateValue::Named(n) => self.color_expr(&n, modifier),
+            CandidateValue::Named(n) => self.color_expr_in(namespaces, &n, modifier),
             CandidateValue::Arbitrary { value, data_type } => {
                 if let Some(dt) = data_type
                     && dt != "color"
@@ -148,6 +151,14 @@ impl ThemeLookup {
                 apply_color_modifier(self, &value, modifier)
             }
         }
+    }
+
+    pub(crate) fn resolve_color_value(
+        &self,
+        raw: &str,
+        modifier: Option<&CandidateModifier>,
+    ) -> Option<String> {
+        self.resolve_color_value_in(&["--color"], raw, modifier)
     }
 
     pub(crate) fn breakpoints(&self) -> HashMap<String, String> {

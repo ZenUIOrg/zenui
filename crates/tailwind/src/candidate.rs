@@ -526,7 +526,8 @@ where
             return None;
         }
         let selector = decode_arbitrary_value(inner);
-        if selector.trim_ascii().is_empty() {
+        if selector.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&selector)
+        {
             return None;
         }
         return Some(Variant::Arbitrary {
@@ -546,7 +547,7 @@ where
             && is_single_bracket_group(mod_raw)
         {
             let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-            if value.trim_ascii().is_empty() {
+            if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
                 return None;
             }
             VariantModifier {
@@ -554,7 +555,7 @@ where
                 value,
             }
         } else {
-            if contains_delimiter_char(mod_raw) {
+            if contains_delimiter_char(mod_raw) || mod_raw.contains(';') {
                 return None;
             }
             VariantModifier {
@@ -671,7 +672,7 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             return None;
         }
         let value = decode_arbitrary_value(inner);
-        if value.trim_ascii().is_empty() {
+        if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
             return None;
         }
         Some(VariantValue {
@@ -811,13 +812,21 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
             && !rest.is_empty()
             && BRACKET_DATA_TYPES.binary_search(&dtype).is_ok()
         {
+            let value = decode_arbitrary_value(rest);
+            if zenui_css::lexer::has_top_level_semicolon(&value) {
+                return None;
+            }
             return Some(CandidateValue::Arbitrary {
-                value: decode_arbitrary_value(rest),
+                value,
                 data_type: Some(dtype.to_owned()),
             });
         }
+        let value = decode_arbitrary_value(inner);
+        if zenui_css::lexer::has_top_level_semicolon(&value) {
+            return None;
+        }
         return Some(CandidateValue::Arbitrary {
-            value: decode_arbitrary_value(inner),
+            value,
             data_type: None,
         });
     }
@@ -902,13 +911,17 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         let inner = &arb_base[1..arb_base.len() - 1];
         let (prop, val) = inner.split_once(':')?;
         let prop = prop.trim_ascii();
-        if prop.is_empty() || val.is_empty() {
+        if prop.is_empty() || val.is_empty() || zenui_css::lexer::has_top_level_semicolon(prop) {
+            return None;
+        }
+        let decoded_val = decode_arbitrary_value(val);
+        if zenui_css::lexer::has_top_level_semicolon(&decoded_val) {
             return None;
         }
         return Some((
             UtilityCandidate::ArbitraryProperty {
                 property: prop.to_owned(),
-                value: decode_arbitrary_value(val),
+                value: decoded_val,
                 modifier: arb_modifier,
             },
             important,
@@ -949,7 +962,7 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
     }
     if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
         let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-        if value.trim_ascii().is_empty() {
+        if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
             return None;
         }
         Some(CandidateModifier {

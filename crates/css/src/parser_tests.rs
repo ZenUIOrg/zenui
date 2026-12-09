@@ -1470,4 +1470,18 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     assert!(
         crate::at_rule::parse_media_query_list("(hover)", SelectorProfile::Restricted).is_err()
     );
+
+    // 大量唯一 class hook 与 `@layer` 去重应在线性时间完成并保持首次出现顺序。
+    let mut many = String::new();
+    for i in 0..2000 {
+        use std::fmt::Write;
+        let _ = writeln!(many, ".c{i} {{ color: red; }}");
+    }
+    let mut big_sheet = parse_stylesheet(&many, SelectorProfile::Restricted).unwrap();
+    assert_eq!(big_sheet.hooks.len(), 2000);
+    assert_eq!(big_sheet.hooks[0], "c0");
+    assert_eq!(big_sheet.hooks[1999], "c1999");
+    big_sheet.rebuild_hooks();
+    assert_eq!(big_sheet.hooks.len(), 2000);
+    assert_eq!(big_sheet.hooks[1999], "c1999");
 }

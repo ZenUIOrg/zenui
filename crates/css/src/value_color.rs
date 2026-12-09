@@ -336,24 +336,16 @@ pub(crate) fn parse_oklch(
     }))
 }
 
-pub(crate) fn parse_color_mix(
-    inner: &[SpannedToken],
+fn parse_color_mix_header(
+    tokens: &[SpannedToken],
     offset: usize,
-    depth: usize,
-) -> Result<CssValue, ParseError> {
-    let parts = split_top_level_commas(inner)?;
-    if parts.len() != 3 {
-        return Err(ParseError::new(
-            "`color-mix()` expects `in <colorspace>, <color1>, <color2>`",
-            offset,
-        ));
-    }
-    let header: Vec<&CssToken> = parts[0]
+) -> Result<(ColorSpace, Option<HueInterpolationMethod>), ParseError> {
+    let header: Vec<&CssToken> = tokens
         .iter()
         .map(|t| &t.token)
         .filter(|t| !matches!(t, CssToken::Whitespace))
         .collect();
-    let (space, hue_method) = match header.as_slice() {
+    match header.as_slice() {
         [CssToken::Ident(in_kw), CssToken::Ident(space_name)]
             if in_kw.eq_ignore_ascii_case("in") =>
         {
@@ -363,7 +355,7 @@ pub(crate) fn parse_color_mix(
                     offset,
                 )
             })?;
-            (space, None)
+            Ok((space, None))
         }
         [
             CssToken::Ident(in_kw),
@@ -391,17 +383,42 @@ pub(crate) fn parse_color_mix(
                     offset,
                 )
             })?;
-            (space, Some(method))
+            Ok((space, Some(method)))
+        }
+        _ => Err(ParseError::new(
+            "`color-mix()` must start with `in <colorspace> [<shorter|longer|increasing|decreasing> hue]`",
+            offset,
+        )),
+    }
+}
+
+pub(crate) fn parse_color_mix(
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    let parts = split_top_level_commas(inner)?;
+    // CSS Color 5：`color-mix()` 的 `<color-interpolation-method>` 可省略，默认使用 `in oklab`。
+    let (space, hue_method, left, right) = match parts.as_slice() {
+        [left_toks, right_toks] => (
+            ColorSpace::Oklab,
+            None,
+            parse_color_mix_stop(left_toks, offset, depth)?,
+            parse_color_mix_stop(right_toks, offset, depth)?,
+        ),
+        [header_toks, left_toks, right_toks] => {
+            let (space, hue_method) = parse_color_mix_header(header_toks, offset)?;
+            let left = parse_color_mix_stop(left_toks, offset, depth)?;
+            let right = parse_color_mix_stop(right_toks, offset, depth)?;
+            (space, hue_method, left, right)
         }
         _ => {
             return Err(ParseError::new(
-                "`color-mix()` must start with `in <colorspace> [<shorter|longer|increasing|decreasing> hue]`",
+                "`color-mix()` expects `[in <colorspace>,] <color1>, <color2>`",
                 offset,
             ));
         }
     };
-    let left = parse_color_mix_stop(parts[1], offset, depth)?;
-    let right = parse_color_mix_stop(parts[2], offset, depth)?;
     Ok(CssValue::Color(CssColor::ColorMix {
         space,
         hue_method,
@@ -487,9 +504,101 @@ fn tokens_contain_var_call(tokens: &[SpannedToken]) -> bool {
         .any(|t| matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("var")))
 }
 
+fn value_contains_var_ast(v: &CssValue) -> bool {
+    match v {
+        CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => calc_contains_var_ast(expr),
+        CssValue::List { items, .. } => items.iter().any(value_contains_var_ast),
+        CssValue::Function { args, .. } => args.iter().any(value_contains_var_ast),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            value_contains_var_ast(inner)
+        }
+        _ => false,
+    }
+}
+
+fn calc_contains_var_ast(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Var { .. } => true,
+        CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Dimension { .. } => false,
+        CalcExpr::Neg(inner) => calc_contains_var_ast(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_contains_var_ast(a) || calc_contains_var_ast(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_var_ast),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_contains_var_ast(a) || calc_contains_var_ast(b) || calc_contains_var_ast(c)
+        }
+    }
+}
+
+fn value_has_top_level_slash(v: &CssValue) -> bool {
+    match v {
+        CssValue::Delim('/') => true,
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .any(|item| matches!(item, CssValue::Delim('/'))),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelGrammar {
+    Rgb,
+    Hsl,
+    Oklch,
+}
+
+fn is_valid_fixed_channel_token(
+    v: &CssValue,
+    grammar: ChannelGrammar,
+    after_slash: bool,
+    legacy_comma: bool,
+) -> bool {
+    if value_contains_var_ast(v) {
+        return true;
+    }
+    let allow_angle =
+        !after_slash && matches!(grammar, ChannelGrammar::Hsl | ChannelGrammar::Oklch);
+    match v {
+        CssValue::Number(n) => n.is_finite(),
+        CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Dimension { value, unit } if allow_angle => {
+            value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
+        }
+        CssValue::Ident(kw) if !legacy_comma && kw.eq_ignore_ascii_case("none") => true,
+        CssValue::Calc(expr) => match infer_color_calc_type(expr) {
+            Some(
+                CalcChannelType::Number | CalcChannelType::Percentage | CalcChannelType::Dynamic,
+            ) => true,
+            Some(CalcChannelType::Angle) => allow_angle,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_plausible_var_color_mix_method(tokens: &[SpannedToken]) -> bool {
+    if !tokens_contain_var_call(tokens) {
+        return false;
+    }
+    let first = tokens
+        .iter()
+        .map(|t| &t.token)
+        .find(|t| !matches!(t, CssToken::Whitespace));
+    match first {
+        Some(CssToken::Ident(kw)) => kw.eq_ignore_ascii_case("in"),
+        Some(CssToken::Function(f)) => f.eq_ignore_ascii_case("var"),
+        _ => false,
+    }
+}
+
 /// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表
 /// （如 `rgb(var(--channels))`、`rgb(var(--rg), 0)`、`rgb(var(--ch) / 0.5)`、`oklch(var(--channels))`）
-/// 时保留为符号级 `CssValue::Function`（仍严格校验全部 `var()` 语法与括号平衡）；
+/// 时保留为符号级 `CssValue::Function`（仍严格校验全部 `var()` 语法、固定通道合法性与括号/斜杠约束）；
 /// 已写全 3/4 个显式通道参数的调用继续执行严格静态通道类型校验。
 fn parse_channel_color_or_var(
     name: &str,
@@ -497,8 +606,9 @@ fn parse_channel_color_or_var(
     offset: usize,
     depth: usize,
     strict_parse: fn(&[SpannedToken], usize, usize) -> Result<CssValue, ParseError>,
-    allow_comma_syntax: bool,
+    grammar: ChannelGrammar,
 ) -> Result<CssValue, ParseError> {
+    let allow_comma_syntax = matches!(grammar, ChannelGrammar::Rgb | ChannelGrammar::Hsl);
     match strict_parse(inner, offset, depth) {
         Ok(val) => Ok(val),
         Err(err) if tokens_contain_var_call(inner) => {
@@ -508,35 +618,77 @@ fn parse_channel_color_or_var(
             };
             if args.len() > 1 {
                 // 仅允许传统逗号语法函数（rgb/rgba/hsl/hsla）在含 `var()` 时退化为 2 段逗号实参
-                // （如 `rgb(var(--rg), 0)`）；3–4 段已由严格解析校验，>= 5 段或非逗号函数（如 `oklch`）
-                // 含顶层逗号在任何 `var()` 替换下都无法合法。
-                return if allow_comma_syntax && args.len() == 2 {
-                    Ok(generic)
-                } else {
-                    Err(err)
-                };
-            }
-            let fixed_arity = if let Some(CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            }) = args.first()
-            {
-                let slash_count = items
-                    .iter()
-                    .filter(|v| matches!(v, CssValue::Delim('/')))
-                    .count();
-                if slash_count > 1 {
+                // （如 `rgb(var(--rg), 0)`），禁止携带 `/` 且要求每段固定实参符合通道文法；
+                // 3–4 段已由严格解析校验，>= 5 段或非逗号函数（如 `oklch`）含顶层逗号永不合法。
+                if !(allow_comma_syntax && args.len() == 2) {
                     return Err(err);
                 }
-                let three_channels = items.len() == 3 && slash_count == 0;
-                let three_with_alpha = items.len() == 5
-                    && matches!(items[3], CssValue::Delim('/'))
-                    && slash_count == 1;
-                three_channels || three_with_alpha
-            } else {
-                false
+                if args.iter().any(value_has_top_level_slash)
+                    || !args
+                        .iter()
+                        .all(|arg| is_valid_fixed_channel_token(arg, grammar, false, true))
+                {
+                    return Err(err);
+                }
+                return Ok(generic);
+            }
+            let Some(single) = args.first() else {
+                return Err(err);
             };
-            if fixed_arity { Err(err) } else { Ok(generic) }
+            let items: &[CssValue] = match single {
+                CssValue::List {
+                    separator: ListSeparator::Space,
+                    items,
+                } => items.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            let slash_positions: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, v)| matches!(v, CssValue::Delim('/')).then_some(idx))
+                .collect();
+            if slash_positions.len() > 1 {
+                return Err(err);
+            }
+            let fixed_arity = (items.len() == 3 && slash_positions.is_empty())
+                || (items.len() == 5 && slash_positions.as_slice() == [3]);
+            if fixed_arity {
+                return Err(err);
+            }
+            // CSS Color 5 相对颜色语法（如 `oklch(from var(--c) l c h / 50%)`）保留为符号函数。
+            let is_relative_color = matches!(
+                items.first(),
+                Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
+            );
+            if !is_relative_color {
+                if let Some(&slash_idx) = slash_positions.first() {
+                    let before = &items[..slash_idx];
+                    let after = &items[slash_idx + 1..];
+                    if before.is_empty() || after.is_empty() {
+                        return Err(err);
+                    }
+                    if !before
+                        .iter()
+                        .all(|it| is_valid_fixed_channel_token(it, grammar, false, false))
+                    {
+                        return Err(err);
+                    }
+                    let after_has_var = after.iter().any(value_contains_var_ast);
+                    if (!after_has_var && after.len() != 1)
+                        || !after
+                            .iter()
+                            .all(|it| is_valid_fixed_channel_token(it, grammar, true, false))
+                    {
+                        return Err(err);
+                    }
+                } else if !items
+                    .iter()
+                    .all(|it| is_valid_fixed_channel_token(it, grammar, false, false))
+                {
+                    return Err(err);
+                }
+            }
+            Ok(generic)
         }
         Err(err) => Err(err),
     }
@@ -548,7 +700,7 @@ pub(crate) fn parse_rgb_or_var(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
-    parse_channel_color_or_var(name, inner, offset, depth, parse_rgb, true)
+    parse_channel_color_or_var(name, inner, offset, depth, parse_rgb, ChannelGrammar::Rgb)
 }
 
 pub(crate) fn parse_hsl_or_var(
@@ -557,7 +709,7 @@ pub(crate) fn parse_hsl_or_var(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
-    parse_channel_color_or_var(name, inner, offset, depth, parse_hsl, true)
+    parse_channel_color_or_var(name, inner, offset, depth, parse_hsl, ChannelGrammar::Hsl)
 }
 
 pub(crate) fn parse_oklch_or_var(
@@ -565,12 +717,19 @@ pub(crate) fn parse_oklch_or_var(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
-    parse_channel_color_or_var("oklch", inner, offset, depth, parse_oklch, false)
+    parse_channel_color_or_var(
+        "oklch",
+        inner,
+        offset,
+        depth,
+        parse_oklch,
+        ChannelGrammar::Oklch,
+    )
 }
 
-/// `color-mix()` 在 3 段逗号参数齐全时保持严格校验（拒绝 `color-mix(in oklab, var(--c) calc(1px), transparent)`），
-/// 仅在含 `var()` 导致逗号段数少于 3（如 `color-mix(in oklab, var(--stops))`）或第 1 段插值方法本身含 `var()`
-/// （如 `color-mix(var(--method), red, blue)`、`color-mix(in var(--space), red, blue)`，同时仍严格校验两侧色标）时
+/// `color-mix()` 在 2/3 段逗号参数齐全时保持严格校验；
+/// 仅在含 `var()` 导致逗号段数不足（如 `color-mix(var(--all))`、`color-mix(in oklab, var(--stops))`）
+/// 或第 1 段插值方法为合理的 `var()` 形式（`var(...)` 或 `in ... var(...)` 且两侧色标均合法）时
 /// 保留符号级 `Function`。
 pub(crate) fn parse_color_mix_or_var(
     inner: &[SpannedToken],
@@ -585,21 +744,35 @@ pub(crate) fn parse_color_mix_or_var(
             let CssValue::Function { ref args, .. } = generic else {
                 return Err(err);
             };
-            if args.len() < 3 {
-                Ok(generic)
-            } else if args.len() == 3 {
-                let parts = split_top_level_commas(inner)?;
-                if parts.len() == 3
-                    && tokens_contain_var_call(parts[0])
-                    && parse_color_mix_stop(parts[1], offset, depth).is_ok()
-                    && parse_color_mix_stop(parts[2], offset, depth).is_ok()
-                {
-                    Ok(generic)
-                } else {
-                    Err(err)
+            let parts = split_top_level_commas(inner)?;
+            match args.len() {
+                1 => Ok(generic),
+                2 if parts.len() == 2 => {
+                    let valid_header_and_var = (parse_color_mix_header(parts[0], offset).is_ok()
+                        || is_plausible_var_color_mix_method(parts[0]))
+                        && tokens_contain_var_call(parts[1]);
+                    let valid_stop_and_var = (parse_color_mix_stop(parts[0], offset, depth)
+                        .is_ok()
+                        && tokens_contain_var_call(parts[1]))
+                        || (tokens_contain_var_call(parts[0])
+                            && parse_color_mix_stop(parts[1], offset, depth).is_ok());
+                    if valid_header_and_var || valid_stop_and_var {
+                        Ok(generic)
+                    } else {
+                        Err(err)
+                    }
                 }
-            } else {
-                Err(err)
+                3 if parts.len() == 3 => {
+                    if is_plausible_var_color_mix_method(parts[0])
+                        && parse_color_mix_stop(parts[1], offset, depth).is_ok()
+                        && parse_color_mix_stop(parts[2], offset, depth).is_ok()
+                    {
+                        Ok(generic)
+                    } else {
+                        Err(err)
+                    }
+                }
+                _ => Err(err),
             }
         }
         Err(err) => Err(err),

@@ -298,8 +298,10 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
             "`{var_color}` should preserve symbolic `{expected_fn}()` function"
         );
     }
-    // `color-mix()` 色标接受含 `var()` 通道列表的符号颜色函数（如 Tailwind `bg-[hsl(var(--primary))]/50`）。
+    // `color-mix()` 支持 CSS Color 5 省略插值方法（默认 `in oklab`）及含 `var()` 通道列表的符号颜色函数。
     for ok_mix in [
+        "color-mix(red, blue)",
+        "color-mix(red 30%, blue)",
         "color-mix(in oklab, hsl(var(--primary)) 50%, transparent)",
         "color-mix(in oklab, rgb(var(--channels)), blue)",
         "color-mix(in oklab, oklch(var(--brand)), transparent)",
@@ -311,6 +313,16 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
             "`{ok_mix}` should parse as ColorMix"
         );
     }
+    assert!(matches!(
+        parse_value("color-mix(red, blue)").unwrap(),
+        CssValue::Color(CssColor::ColorMix {
+            space: ColorSpace::Oklab,
+            hue_method: None,
+            ..
+        })
+    ));
+    assert!(parse_value("rgb(from var(--c) r g b / 50%)").is_ok());
+    assert!(parse_value("oklch(from var(--c) l c h / 50%)").is_ok());
     for bad_var_color in [
         "rgb(var(--))",
         "hsl(var(foo))",
@@ -318,8 +330,19 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         "oklch(0.5, 0.1, var(--h))",
         "oklch(var(--a), var(--b))",
         "oklch(var(--x) / 0.5 / 0.5)",
+        "oklch(var(--x) 1px)",
+        "oklch(var(--x) / 10px)",
+        "oklch(var(--x) / 0.5 0.5)",
+        "oklch(var(--x) /)",
+        "rgb(red, var(--x))",
+        "rgb(var(--x) garbage)",
         "rgb(var(--r), 0, 0, 0, 0)",
+        "rgb(var(--rg), 0 / 0.5)",
+        "hsl(var(--h), 50% / 0.5)",
         "hsl(var(--h), 50%, 50%, 0.5, 1)",
+        "color-mix(red, blue, green)",
+        "color-mix(red var(--x), blue, green)",
+        "color-mix(bogus, var(--x))",
         "color-mix(in var(--space), red, 1px)",
         "color-mix(in oklab, red, blue, green)",
     ] {

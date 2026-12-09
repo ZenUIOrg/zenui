@@ -191,51 +191,43 @@ impl CapabilityMatrix {
         }
     }
 
-    /// 按原始 CSS 属性名查询准入状态（不驻留未知名称，防止拒绝路径污染全局属性驻留表）。
+    /// 按原始 CSS 属性名查询准入状态（始终校验单个合法 CSS 标识符且不驻留未知名称，
+    /// 防止非法/未知属性名污染全局属性驻留表，并与 [`Self::check_declaration_css`] 保持一致）。
     pub fn property_name_status(self, property: &str) -> CapabilityStatus {
+        let Ok(tokens) = zenui_css::lexer::tokenize(property) else {
+            return CapabilityStatus::Unsupported {
+                reason: "invalid CSS property name",
+                suggestion: "provide a single valid CSS property identifier",
+            };
+        };
+        let [tok] = tokens.as_slice() else {
+            return CapabilityStatus::Unsupported {
+                reason: "CSS property name must be a single identifier",
+                suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
+            };
+        };
+        let zenui_css::lexer::CssToken::Ident(decoded) = &tok.token else {
+            return CapabilityStatus::Unsupported {
+                reason: "invalid CSS property name",
+                suggestion: "provide a single valid CSS property identifier",
+            };
+        };
+        if decoded == "--" {
+            return CapabilityStatus::Unsupported {
+                reason: "bare `--` is not a valid custom property name",
+                suggestion: "use a custom property name with at least one character after `--`",
+            };
+        }
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return CapabilityStatus::Supported;
         }
-        let decoded: std::borrow::Cow<'_, str> = if property.contains('\\')
-            || property.contains("/*")
-        {
-            match zenui_css::lexer::tokenize(property) {
-                Ok(tokens) => match tokens.as_slice() {
-                    [tok] => match &tok.token {
-                        zenui_css::lexer::CssToken::Ident(name) => {
-                            std::borrow::Cow::Owned(name.clone())
-                        }
-                        _ => {
-                            return CapabilityStatus::Unsupported {
-                                reason: "invalid CSS property name",
-                                suggestion: "provide a single valid CSS property identifier",
-                            };
-                        }
-                    },
-                    _ => {
-                        return CapabilityStatus::Unsupported {
-                            reason: "CSS property name must be a single identifier",
-                            suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
-                        };
-                    }
-                },
-                Err(_) => {
-                    return CapabilityStatus::Unsupported {
-                        reason: "invalid CSS property name",
-                        suggestion: "provide a single valid CSS property identifier",
-                    };
-                }
-            }
-        } else {
-            std::borrow::Cow::Borrowed(property)
-        };
-        if PropertyId::is_valid_custom_name(decoded.as_ref()) {
+        if PropertyId::is_valid_custom_name(decoded) {
             return CapabilityStatus::Supported;
         }
         let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
             std::borrow::Cow::Owned(decoded.to_ascii_lowercase())
         } else {
-            decoded
+            std::borrow::Cow::Borrowed(decoded.as_str())
         };
         match StandardProperty::from_css_name(lower.as_ref()) {
             Some(std_prop) => standard_property_status(std_prop),

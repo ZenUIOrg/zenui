@@ -1033,9 +1033,10 @@ pub(crate) fn check_ast_nodes_capability(
                 if check_tailwind_internal_prop(&decoded_prop, val, matrix)? {
                     continue;
                 }
-                // 先按解码后的名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表，
-                // 再统一由 Tier-1 `check_declaration_css` 完成单声明解析、分号/`!important` 与值级门禁。
-                let status = matrix.property_name_status(&decoded_prop);
+                // 传递原始属性名给 Tier-1 `property_name_status`，保证 CSS 转义/注释只解码一次
+                // （避免对已解码自定义属性名如 `--a/*b*/c` 二次词法化误拒），再由 `check_declaration_css`
+                // 完成单声明解析、分号/`!important` 与值级门禁。
+                let status = matrix.property_name_status(property);
                 if !status.is_supported() {
                     return Err(CapabilityError::new(property.clone(), status));
                 }
@@ -1102,7 +1103,35 @@ pub(crate) fn check_ast_nodes_capability(
                     )?;
                     true
                 } else if lower == "@property" {
-                    forbid_container_type
+                    // `@property` 内部是描述符（`syntax`/`inherits`/`initial-value`）而非常规样式声明，
+                    // 按完整 `@property` 规则交给 Tier-1 样式表门禁校验。
+                    let mut body = String::new();
+                    for child in nodes {
+                        match child {
+                            AstNode::Declaration {
+                                property,
+                                value: Some(val),
+                                ..
+                            } => {
+                                body.push_str(property);
+                                body.push_str(": ");
+                                body.push_str(val);
+                                body.push_str("; ");
+                            }
+                            _ => {
+                                return Err(CapabilityError::new(
+                                    format!("{name} {params}"),
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`@property` rule may only contain descriptor declarations",
+                                        suggestion: "declare `syntax`, `inherits`, and optional `initial-value` inside `@property`",
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    let css = format!("@property {params} {{ {body}}}");
+                    matrix.check_stylesheet_css(&css)?;
+                    continue;
                 } else {
                     return Err(CapabilityError::new(
                         name.clone(),
