@@ -140,12 +140,10 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "not-[.a_.b]:p-4",
         "nth-[bogus]:p-4",
         "nth-[2n_1]:p-4",
-        "nth-[2n+1):hover]:p-4",
         "min-[red]:p-4",
         "@[red]:p-4",
         "supports-[display:]:p-4",
         "data-[a|=b]:p-4",
-        "data-[x][y]:p-4",
         "inverted-colors:p-4",
         "noscript:p-4",
         "[@media(width>=red)]:p-4",
@@ -153,7 +151,6 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "[width:red]",
         "[color:NaNpx]",
         "[color:;]",
-        "[color:rgb(1,2]",
         "[color:red;filter:blur(4px)]",
     ];
     for cls in unsupported {
@@ -171,6 +168,30 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
                 .unwrap()
                 .is_some(),
             "`{cls}` should pass FULL_CASCADE"
+        );
+    }
+
+    // 括号未闭合或带多余分隔符的畸形候选在候选解析阶段即被拒绝（与 Tailwind 4.3.5 一致，两档均返回 Ok(None)）。
+    for malformed in [
+        "nth-[2n+1):hover]:p-4",
+        "data-[x][y]:p-4",
+        "[color:rgb(1,2]",
+    ] {
+        assert!(
+            ds.compile_candidate(malformed).is_none(),
+            "malformed delimiter candidate `{malformed}` must be rejected at parse time"
+        );
+        assert!(
+            ds.compile_checked(malformed, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "`{malformed}` must return Ok(None) in CURRENT"
+        );
+        assert!(
+            ds.compile_checked(malformed, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_none(),
+            "`{malformed}` must return Ok(None) in FULL_CASCADE"
         );
     }
 }
@@ -614,7 +635,7 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
 }
 
 #[test]
-fn round4_regressions_grid_container_injection_shadows_gradients_and_supports() {
+fn grid_container_injection_shadows_gradients_and_supports_regressions() {
     let mut ds = DesignSystem::new();
     let decl_val = |ds: &mut DesignSystem, cls: &str, prop: &str| -> String {
         let compiled = ds
@@ -713,33 +734,37 @@ fn round4_regressions_grid_container_injection_shadows_gradients_and_supports() 
         CapabilityStatus::Unsupported { .. }
     ));
 
-    // 3. 括号逃逸注入被拒绝（`min-[...]`、`@[...]`、`@md/[...]`）：无论在候选切分阶段拒绝
-    //    （`Ok(None)`）还是在能力门禁阶段拒绝（`Err(Unsupported)`），绝不允许返回 `Ok(Some(_))`。
-    for injected_err in [
+    // 3. 括号逃逸注入被拒绝（`min-[...]`、`@[...]`、`@md/[...]`）：未配对分隔符在候选解析阶段
+    //    直接拒绝（`Ok(None)`），配对但非法的容器名在能力门禁阶段拒绝（`Err(Unsupported)`），绝不允许返回 `Ok(Some(_))`。
+    let injected_err = "@md/[card_(width>=1px)_and]:p-4";
+    let err = ds
+        .compile_checked(injected_err, CapabilityMatrix::CURRENT)
+        .expect_err(&format!(
+            "expected injection `{injected_err}` to be rejected"
+        ));
+    assert!(
+        matches!(err.status, CapabilityStatus::Unsupported { .. }),
+        "`{injected_err}` should be Unsupported, got {:?}",
+        err.status
+    );
+    for injected_unbalanced in [
         "min-[40rem),_screen]:p-4",
         "min-[40rem)_and_screen]:p-4",
-        "@md/[card_(width>=1px)_and]:p-4",
         "@[30rem)_or_(width>=1px)]:p-4",
-    ] {
-        let err = ds
-            .compile_checked(injected_err, CapabilityMatrix::CURRENT)
-            .expect_err(&format!(
-                "expected injection `{injected_err}` to be rejected"
-            ));
-        assert!(
-            matches!(err.status, CapabilityStatus::Unsupported { .. }),
-            "`{injected_err}` should be Unsupported, got {:?}",
-            err.status
-        );
-    }
-    for injected_unbalanced in [
         "min-[40rem)_and_(prefers-color-scheme:dark]:p-4",
         "min-[40rem),_(width>=1px]:p-4",
     ] {
-        let res = ds.compile_checked(injected_unbalanced, CapabilityMatrix::CURRENT);
         assert!(
-            !matches!(res, Ok(Some(_))),
-            "injection `{injected_unbalanced}` must never compile as Ok(Some), got {res:?}"
+            ds.compile_checked(injected_unbalanced, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "unbalanced injection `{injected_unbalanced}` must return Ok(None) in CURRENT"
+        );
+        assert!(
+            ds.compile_checked(injected_unbalanced, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_none(),
+            "unbalanced injection `{injected_unbalanced}` must return Ok(None) in FULL_CASCADE"
         );
     }
 
@@ -928,7 +953,7 @@ fn round4_regressions_grid_container_injection_shadows_gradients_and_supports() 
 }
 
 #[test]
-fn round5_utf8_opacity_supports_and_s01_utility_fixes() {
+fn utf8_opacity_supports_and_s01_utility_regressions() {
     let mut ds = DesignSystem::new();
     let decl_val = |ds: &mut DesignSystem, cls: &str, prop: &str| -> String {
         let compiled = ds
@@ -1178,7 +1203,7 @@ fn round5_utf8_opacity_supports_and_s01_utility_fixes() {
 }
 
 #[test]
-fn round6_at_rule_injection_compound_and_grammar_regressions() {
+fn at_rule_injection_compound_and_grammar_regressions() {
     let mut ds = DesignSystem::new();
 
     // 1. 任意 `@` 规则花括号/分号注入绕过必须被闭默认拒绝。
@@ -1275,7 +1300,7 @@ fn round6_at_rule_injection_compound_and_grammar_regressions() {
 }
 
 #[test]
-fn round7_total_order_supports_escape_tw_props_and_data_type_gates() {
+fn total_order_supports_escape_tw_props_and_data_type_gates() {
     let mut ds = DesignSystem::new();
 
     // 1. 断点/容器变体全序排序在有限值 + `NaN` 同桶三元环下绝不触发 `sort_by` panic。

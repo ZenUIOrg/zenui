@@ -81,6 +81,44 @@ pub struct Candidate {
     pub important: bool,
 }
 
+/// 检查候选或变体文本中的 `[...]`、`(...)`、`{...}` 与引号是否严格配对闭合，
+/// 拒绝多余闭括号（如 `data-open]]:p-4`、`p-4]`、`hover):p-4`、`p-[10px]]`）或错配括号。
+pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
+    let mut stack: Vec<char> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '[' => stack.push(']'),
+            '(' => stack.push(')'),
+            '{' => stack.push('}'),
+            ']' | ')' | '}' if stack.pop() != Some(ch) => return false,
+            _ => {}
+        }
+    }
+    stack.is_empty() && quote.is_none()
+}
+
+fn contains_delimiter_char(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'[' | b']' | b'(' | b')' | b'{' | b'}'))
+}
+
 /// 在顶层按分隔符 `sep` 切分字符串，忽略 `[...]`、`(...)`、`{...}` 与引号内的分隔符。
 pub fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -477,7 +515,7 @@ pub(crate) fn parse_variant_with_resolver<F>(
 where
     F: FnMut(&VariantRegistry, &str, bool, usize) -> Option<Arc<Variant>>,
 {
-    if raw.is_empty() || depth > MAX_COMPOUND_DEPTH {
+    if raw.is_empty() || depth > MAX_COMPOUND_DEPTH || !has_balanced_delimiters(raw) {
         return None;
     }
 
@@ -516,6 +554,9 @@ where
                 value,
             }
         } else {
+            if contains_delimiter_char(mod_raw) {
+                return None;
+            }
             VariantModifier {
                 arbitrary: false,
                 value: mod_raw.to_owned(),
@@ -638,6 +679,9 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             value,
         })
     } else {
+        if contains_delimiter_char(raw) {
+            return None;
+        }
         Some(VariantValue {
             kind: VariantValueKind::Named,
             value: raw.to_owned(),
@@ -803,7 +847,10 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
 ///
 /// 任一变体非法、超出深度/层数上限或主体为空时返回 `None`。
 pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidate> {
-    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b.is_ascii_whitespace())
+        || !has_balanced_delimiters(raw)
+    {
         return None;
     }
     let parts = split_top_level(raw, ':');
@@ -919,6 +966,9 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
             value: format!("var({inner})"),
         })
     } else {
+        if contains_delimiter_char(mod_raw) {
+            return None;
+        }
         Some(CandidateModifier {
             arbitrary: false,
             value: mod_raw.to_owned(),

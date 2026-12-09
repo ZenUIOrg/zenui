@@ -747,7 +747,7 @@ fn full_cascade_rejects_unrecognized_nested_at_rules() {
 }
 
 #[test]
-fn at_rule_media_container_supports_and_round8_regressions() {
+fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     use crate::at_rule::{
         MediaType, SupportsCondition, parse_container_query, parse_media_query_list,
         parse_supports_condition,
@@ -905,7 +905,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         );
     }
 
-    // Round-8 `An+B` 词法边界、无引号数字属性选择器与非 ASCII 标识符回归。
+    // `An+B` 词法边界、无引号数字属性选择器与非 ASCII 标识符回归。
     for bad_nth in [
         ":nth-child(n-1 2)",
         ":nth-child(2n-1 2)",
@@ -941,7 +941,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     assert!(parse_selector_list(".-é", SelectorProfile::Restricted).is_ok());
     assert!(parse_selector_list(r".\é", SelectorProfile::Restricted).is_ok());
 
-    // Round-9：`render_tokens` 保留科学计数法歧义维度转义；拒绝声明值中顶层 `!` 与裸 `--`。
+    // `render_tokens` 保留科学计数法歧义维度转义；拒绝声明值中顶层 `!` 与裸 `--`。
     for (raw, expected_val) in [
         (r"(opacity: 0\65 0)", r"0\65 0"),
         (r"(padding: 1\65 1px)", r"1\65 1px"),
@@ -960,7 +960,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     assert!(parse_inline_style("--x: (!)").is_ok());
     assert!(parse_inline_style("--: 1").is_err());
 
-    // Round-10：`\<newline>` / `\<CR>` / `\<FF>` 非法转义经 `render_tokens` 往返仍保留为非法转义。
+    // `\<newline>` / `\<CR>` / `\<FF>` 非法转义经 `render_tokens` 往返仍保留为非法转义。
     for bad_esc in ["selector(.\\\na)", "selector(.\\\ra)", "selector(.\\\x0Ca)"] {
         let cond = parse_supports_condition(bad_esc, SelectorProfile::Restricted).unwrap();
         let SupportsCondition::Selector(rendered) = cond else {
@@ -979,7 +979,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         }
     );
 
-    // Round-12：自定义属性支持任意合法 `<declaration-value>`（含 `{ ... }` 块、内嵌 `;`、`@keyword`），
+    // 自定义属性支持任意合法 `<declaration-value>`（含 `{ ... }` 块、内嵌 `;`、`@keyword`），
     // 且 `--x: !important` 剥离 `!important` 后为空值，不误归为 `--x: ;` 单空格值。
     let custom_brace = parse_inline_style("--tokens: { color: red; }; --token: @foo;").unwrap();
     assert_eq!(custom_brace.len(), 2);
@@ -1041,7 +1041,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         }
     );
 
-    // Round-13：`@layer` 严格区分声明语句与块语法，拒绝空名、多段名块与空白拼接；匿名块分配独立合成段。
+    // `@layer` 严格区分声明语句与块语法，拒绝空名、多段名块与空白拼接；匿名块分配独立合成段。
     let ok_layers = parse_stylesheet(
         "@layer base, components.buttons; @layer { .anon { color: red; } } @layer a.b { .ab { color: blue; } }",
         SelectorProfile::FullCascade,
@@ -1076,7 +1076,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         );
     }
 
-    // Round-14 / Round-18：嵌套 `@layer` 限定父层名，匿名子层分配独立子层身份不与父层/无层规则合并。
+    // 嵌套 `@layer` 限定父层名，匿名子层分配独立子层身份不与父层/无层规则合并。
     let nested_layers = parse_stylesheet(
         "@layer a { @layer b, c; @layer b { .x { color: red; } } @layer { .y { color: blue; } } .p { color: green; } } @layer { .t1 { color: black; } } @layer { .t2 { color: white; } } .unlayered { color: red; }",
         SelectorProfile::FullCascade,
@@ -1129,7 +1129,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         } if name == "--x" && raw == ","
     ));
 
-    // Round-15：转义点号层名与子层分隔符互不冲突；`@supports` 前奏与括号严格校验 `{`/`}`/`[`/`]` 平衡。
+    // 转义点号层名与子层分隔符互不冲突；`@supports` 前奏与括号严格校验 `{`/`}`/`[`/`]` 平衡。
     let escaped_layers = parse_stylesheet(
         r"@layer a\.b { .x { color: red; } } @layer a.b { .y { color: blue; } }",
         SelectorProfile::FullCascade,
@@ -1176,7 +1176,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     .unwrap();
     assert_eq!(valid_brace_supports.rules.len(), 1);
 
-    // Round-18：`var()` 回退值与 `@property initial-value` 接受任意合法 `<declaration-value>`，
+    // `var()` 回退值与 `@property initial-value` 接受任意合法 `<declaration-value>`，
     // 拒绝顶层 `;`、`!` 与错配分隔符。
     for ok_decl in [
         "color: var(--x, @foo)",
@@ -1253,7 +1253,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         );
     }
 
-    // Round-19：CSS 空白仅为 ASCII 空白，NBSP（`\u{00A0}`）是非 ASCII 标识符字符而非空白。
+    // CSS 空白仅为 ASCII 空白，NBSP（`\u{00A0}`）是非 ASCII 标识符字符而非空白。
     let nbsp_custom = parse_inline_style("--x: \u{00A0}foo;").unwrap();
     assert_eq!(nbsp_custom.len(), 1);
     assert_eq!(nbsp_custom[0].raw_value, "\u{00A0}foo");
@@ -1272,7 +1272,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         );
     }
 
-    // Round-20：NUL 预处理与 `FullCascade` 下重复/非前导 `&` 嵌套选择器（拒绝 `::before&`、`&div` 与 `Restricted` 下的 `&`）。
+    // NUL 预处理与 `FullCascade` 下重复/非前导 `&` 嵌套选择器（拒绝 `::before&`、`&div` 与 `Restricted` 下的 `&`）。
     let nul_custom = parse_inline_style("--x: \0foo;").unwrap();
     assert_eq!(nul_custom[0].raw_value, "\u{FFFD}foo");
     assert_eq!(
@@ -1308,10 +1308,139 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             "`{bad_amp}` must fail to parse"
         );
     }
-    for bad_restricted_amp in ["&& { color: red; }", ".dark& { color: red; }"] {
+    for bad_restricted_amp in [
+        "&& { color: red; }",
+        ".dark& { color: red; }",
+        "& { color: red; }",
+    ] {
         assert!(
             parse_stylesheet(bad_restricted_amp, SelectorProfile::Restricted).is_err(),
             "`{bad_restricted_amp}` must fail in Restricted"
         );
     }
+
+    // CSS Nesting Level 1 相对嵌套选择器（`>`/`+`/`~`）与顶层 `&` 脱糖（与 Chrome 158 一致，
+    // 顶层 `&` 脱糖为 `:where(:scope)` 且特异度 `(0, 0, 0)`，确保输出 `ParsedSheet` 不残留未解 `&`）。
+    fn compound_has_nesting(c: &crate::selector::CompoundSelector) -> bool {
+        c.simples.iter().any(|s| match s {
+            crate::selector::SimpleSelector::Nesting => true,
+            crate::selector::SimpleSelector::PseudoClass(
+                crate::selector::PseudoClass::Is(list)
+                | crate::selector::PseudoClass::Where(list)
+                | crate::selector::PseudoClass::Not(list),
+            ) => list.iter().any(complex_has_nesting),
+            crate::selector::SimpleSelector::PseudoClass(crate::selector::PseudoClass::Has(
+                rels,
+            )) => rels.iter().any(|r| complex_has_nesting(&r.selector)),
+            _ => false,
+        })
+    }
+    fn complex_has_nesting(sel: &crate::selector::ComplexSelector) -> bool {
+        compound_has_nesting(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_nesting(c))
+    }
+    fn sheet_has_unresolved_nesting(sheet: &ParsedSheet) -> bool {
+        sheet.rules.iter().any(|r| match r {
+            ParsedRule::Style { selector, .. } => {
+                selector.selectors.iter().any(complex_has_nesting)
+            }
+            _ => false,
+        })
+    }
+
+    let top_amp = parse_stylesheet(
+        "& { color: red; } &.active { color: blue; } :is(&, .x) { color: green; }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert!(!sheet_has_unresolved_nesting(&top_amp));
+    assert_eq!(top_amp.rules.len(), 3);
+    let top_specs: Vec<[u16; 3]> = top_amp
+        .rules
+        .iter()
+        .map(|r| match r {
+            ParsedRule::Style { selector, .. } => selector.selectors[0].specificity().as_array(),
+            _ => panic!("expected style rule"),
+        })
+        .collect();
+    assert_eq!(top_specs, vec![[0, 0, 0], [0, 1, 0], [0, 1, 0]]);
+
+    let rel_sheet = parse_stylesheet(
+        ".parent { > .child { color: red; } + .sib { margin: 0; } ~ .rest { padding: 0; } > .a, + .b, &.c { opacity: 1; } > .a & { display: flex; } > .child::before { content: \"\"; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert!(!sheet_has_unresolved_nesting(&rel_sheet));
+    assert_eq!(rel_sheet.rules.len(), 6);
+    assert!(rel_sheet.hooks.contains(&"parent".to_owned()));
+    assert!(rel_sheet.hooks.contains(&"child".to_owned()));
+    assert!(rel_sheet.hooks.contains(&"sib".to_owned()));
+    assert!(rel_sheet.hooks.contains(&"rest".to_owned()));
+    let ParsedRule::Style {
+        selector: child_sel,
+        ..
+    } = &rel_sheet.rules[0]
+    else {
+        panic!("expected style rule");
+    };
+    assert_eq!(child_sel.selectors[0].tail.len(), 1);
+    assert_eq!(
+        child_sel.selectors[0].tail[0].0,
+        crate::selector::Combinator::Child
+    );
+    assert_eq!(child_sel.selectors[0].specificity().as_array(), [0, 2, 0]);
+    let ParsedRule::Style {
+        selector: sib_sel, ..
+    } = &rel_sheet.rules[1]
+    else {
+        panic!("expected style rule");
+    };
+    assert_eq!(
+        sib_sel.selectors[0].tail[0].0,
+        crate::selector::Combinator::NextSibling
+    );
+    let ParsedRule::Style {
+        selector: rest_sel, ..
+    } = &rel_sheet.rules[2]
+    else {
+        panic!("expected style rule");
+    };
+    assert_eq!(
+        rest_sel.selectors[0].tail[0].0,
+        crate::selector::Combinator::SubsequentSibling
+    );
+    let ParsedRule::Style {
+        selector: mixed_sel,
+        ..
+    } = &rel_sheet.rules[3]
+    else {
+        panic!("expected style rule");
+    };
+    assert_eq!(mixed_sel.selectors.len(), 3);
+    assert_eq!(
+        mixed_sel.selectors[0].tail[0].0,
+        crate::selector::Combinator::Child
+    );
+    assert_eq!(
+        mixed_sel.selectors[1].tail[0].0,
+        crate::selector::Combinator::NextSibling
+    );
+    assert!(mixed_sel.selectors[2].tail.is_empty());
+    let ParsedRule::Style {
+        selector: rel_and_amp,
+        ..
+    } = &rel_sheet.rules[4]
+    else {
+        panic!("expected style rule");
+    };
+    // `.parent { > .a & }` 等价于 `:is(.parent) > .a :is(.parent)`，特异度 `(0, 3, 0)`。
+    assert_eq!(rel_and_amp.selectors[0].tail.len(), 2);
+    assert_eq!(
+        rel_and_amp.selectors[0].tail[0].0,
+        crate::selector::Combinator::Child
+    );
+    assert_eq!(
+        rel_and_amp.selectors[0].tail[1].0,
+        crate::selector::Combinator::Descendant
+    );
+    assert_eq!(rel_and_amp.selectors[0].specificity().as_array(), [0, 3, 0]);
 }

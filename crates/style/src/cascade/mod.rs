@@ -32,7 +32,8 @@ pub use property::{
     CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
 };
 pub use value::{
-    CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, NamedColorId, Value, ValuePoolId,
+    CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
+    DeclParseError, F32Bits, NamedColorId, Value, ValuePoolId,
 };
 
 use std::collections::HashMap;

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 
 use crate::candidate::{
-    Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, parse_candidate_utility,
-    parse_variant_uncached, parse_variant_with_resolver, split_top_level,
+    Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, has_balanced_delimiters,
+    parse_candidate_utility, parse_variant_uncached, parse_variant_with_resolver, split_top_level,
 };
 use crate::compile_util::{ThemeLookup, compile_utility};
 use crate::order::{
@@ -334,7 +334,10 @@ impl DesignSystem {
 
     /// 解析一条候选类名，并把遇到的变体登记到缓存以供 [`Self::get_variant_order`] 排位。
     pub fn parse_candidate(&mut self, raw: &str) -> Option<Candidate> {
-        if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if raw.is_empty()
+            || raw.bytes().any(|b| b.is_ascii_whitespace())
+            || !has_balanced_delimiters(raw)
+        {
             return None;
         }
         let parts = split_top_level(raw, ':');

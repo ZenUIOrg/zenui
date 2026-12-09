@@ -8,9 +8,11 @@
 
 use std::fmt;
 
-use zenui_css::at_rule::SupportsCondition;
+use zenui_css::at_rule::{
+    SupportsCondition, parse_container_query, parse_media_query_list, parse_supports_condition,
+};
 use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style, parse_stylesheet,
 };
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile,
@@ -155,8 +157,21 @@ impl CapabilityMatrix {
         }
     }
 
+    /// 按伪元素名称（如 `"before"`、`"::before"`）查询准入状态，不暴露内部解析器 AST。
+    pub fn pseudo_element_name_status(self, name: &str) -> CapabilityStatus {
+        let stripped = name.strip_prefix("::").unwrap_or(name);
+        let pe = match stripped.to_ascii_lowercase().as_str() {
+            "before" => PseudoElement::Before,
+            "after" => PseudoElement::After,
+            "placeholder" => PseudoElement::Placeholder,
+            "selection" => PseudoElement::Selection,
+            other => PseudoElement::Other(other.to_owned()),
+        };
+        self.pseudo_element_status(&pe)
+    }
+
     /// 查询伪元素的准入状态（与落地顺序 S03 伪元素盒及永久边界一致）。
-    pub fn pseudo_element_status(self, pe: &PseudoElement) -> CapabilityStatus {
+    pub(crate) fn pseudo_element_status(self, pe: &PseudoElement) -> CapabilityStatus {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return CapabilityStatus::Supported;
         }
@@ -198,8 +213,198 @@ impl CapabilityMatrix {
         }
     }
 
+    /// 按当前能力矩阵解析并静态求值 `@supports` 条件文本。
+    ///
+    /// # Errors
+    ///
+    /// 条件文本语法非法时返回 [`CapabilityError`]。
+    pub fn evaluate_supports_css(self, condition: &str) -> Result<bool, CapabilityError> {
+        let sel_profile = match self.profile {
+            CapabilityProfile::Current => SelectorProfile::Restricted,
+            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
+        };
+        let cond = parse_supports_condition(condition, sel_profile).map_err(|_| {
+            CapabilityError::new(
+                condition,
+                CapabilityStatus::Unsupported {
+                    reason: "invalid `@supports` condition",
+                    suggestion: "provide a valid CSS declaration or `@supports` query such as `(display: flex)`",
+                },
+            )
+        })?;
+        Ok(self.evaluate_supports(&cond))
+    }
+
+    /// 按当前能力矩阵校验单条 CSS 声明（属性名 + 原始值文本）。
+    ///
+    /// # Errors
+    ///
+    /// 声明解析失败、包含多条声明/非法 `!important` 或超出能力矩阵范围时返回 [`CapabilityError`]。
+    pub fn check_declaration_css(self, property: &str, value: &str) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return Ok(());
+        }
+        if value_has_top_level_semicolon(value) {
+            return Err(CapabilityError::new(
+                format!("{property}: {value}"),
+                CapabilityStatus::Unsupported {
+                    reason: "declaration value cannot contain a top-level `;`",
+                    suggestion: "provide a single valid CSS value without embedded `;`",
+                },
+            ));
+        }
+        let escaped_prop = zenui_css::at_rule::escape_css_ident(property);
+        let text = if property.starts_with("--") {
+            format!("{escaped_prop}:{value}")
+        } else {
+            format!("{escaped_prop}: {value}")
+        };
+        let parsed = parse_inline_style(&text).map_err(|_| {
+            CapabilityError::new(
+                text.clone(),
+                CapabilityStatus::Unsupported {
+                    reason: "malformed CSS declaration",
+                    suggestion: "check the CSS property and value syntax",
+                },
+            )
+        })?;
+        if parsed.len() != 1
+            || !parsed[0].property.eq_ignore_ascii_case(property)
+            || parsed[0].important
+            || (!property.starts_with("--")
+                && matches!(parsed[0].value, zenui_css::value::CssValue::Empty))
+        {
+            return Err(CapabilityError::new(
+                text,
+                CapabilityStatus::Unsupported {
+                    reason: "declaration must contain exactly one valid CSS property value",
+                    suggestion: "provide a single valid CSS value without embedded `;` or `!important`",
+                },
+            ));
+        }
+        self.check_declaration(&parsed[0])
+    }
+
+    /// 按当前能力矩阵解析并校验内联 CSS 声明串（支持多条声明与 `!important`）。
+    ///
+    /// # Errors
+    ///
+    /// 声明解析失败或任一声明超出当前能力矩阵范围时返回 [`CapabilityError`]。
+    pub fn check_inline_style_css(self, input: &str) -> Result<(), CapabilityError> {
+        let decls = parse_inline_style(input).map_err(|_| {
+            CapabilityError::new(
+                input,
+                CapabilityStatus::Unsupported {
+                    reason: "malformed inline CSS style",
+                    suggestion: "check the inline CSS property and value syntax",
+                },
+            )
+        })?;
+        for decl in &decls {
+            self.check_declaration(decl)?;
+        }
+        Ok(())
+    }
+
+    /// 按当前能力矩阵校验选择器列表文本。
+    ///
+    /// 当 `allow_full_syntax` 为 `true` 时允许 `FullCascade` 语法（如 `&` 占位符），
+    /// 随后按当前矩阵检查伪元素与伪类准入状态。
+    ///
+    /// # Errors
+    ///
+    /// 选择器语法非法或包含超出当前矩阵的伪元素/伪类时返回 [`CapabilityError`]。
+    pub fn check_selector_css(
+        self,
+        selector: &str,
+        allow_full_syntax: bool,
+    ) -> Result<(), CapabilityError> {
+        let profile = if allow_full_syntax || matches!(self.profile, CapabilityProfile::FullCascade)
+        {
+            SelectorProfile::FullCascade
+        } else {
+            SelectorProfile::Restricted
+        };
+        let list = parse_selector_list(selector, profile).map_err(|_| {
+            CapabilityError::new(
+                selector,
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported or malformed CSS selector",
+                    suggestion: "use a valid ZenUI selector syntax",
+                },
+            )
+        })?;
+        self.check_selector_list(&list)
+    }
+
+    /// 按当前能力矩阵校验 `@media` 查询前奏文本。
+    ///
+    /// # Errors
+    ///
+    /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
+    pub fn check_media_query_css(self, query: &str) -> Result<(), CapabilityError> {
+        let profile = match self.profile {
+            CapabilityProfile::Current => SelectorProfile::Restricted,
+            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
+        };
+        let list = parse_media_query_list(query, profile).map_err(|_| {
+            CapabilityError::new(
+                query,
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported or malformed `@media` query",
+                    suggestion: "use supported `@media` range or preference features",
+                },
+            )
+        })?;
+        self.check_rule_condition(&RuleCondition::Media(list))
+    }
+
+    /// 按当前能力矩阵校验 `@container` 查询前奏文本。
+    ///
+    /// # Errors
+    ///
+    /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
+    pub fn check_container_query_css(self, query: &str) -> Result<(), CapabilityError> {
+        let profile = match self.profile {
+            CapabilityProfile::Current => SelectorProfile::Restricted,
+            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
+        };
+        let cq = parse_container_query(query, profile).map_err(|_| {
+            CapabilityError::new(
+                query,
+                CapabilityStatus::Unsupported {
+                    reason: "unsupported or malformed `@container` query",
+                    suggestion: "use a supported width/inline-size `@container` query",
+                },
+            )
+        })?;
+        self.check_rule_condition(&RuleCondition::Container(cq))
+    }
+
+    /// 按当前能力矩阵解析并校验整张 CSS 样式表文本。
+    ///
+    /// # Errors
+    ///
+    /// 样式表解析失败或任一活动规则违反当前矩阵时返回 [`CapabilityError`]。
+    pub fn check_stylesheet_css(self, css: &str) -> Result<(), CapabilityError> {
+        let profile = match self.profile {
+            CapabilityProfile::Current => SelectorProfile::Restricted,
+            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
+        };
+        let sheet = parse_stylesheet(css, profile).map_err(|_| {
+            CapabilityError::new(
+                css,
+                CapabilityStatus::Unsupported {
+                    reason: "malformed CSS stylesheet",
+                    suggestion: "check the stylesheet syntax against ZenUI's CSS grammar",
+                },
+            )
+        })?;
+        self.check_sheet(&sheet)
+    }
+
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
-    pub fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
+    pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
         let sel_profile = match self.profile {
             CapabilityProfile::Current => SelectorProfile::Restricted,
             CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
@@ -235,7 +440,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 属性或取值不在当前能力矩阵允许集合内时返回 [`CapabilityError`]。
-    pub fn check_declaration(self, decl: &ParsedDeclaration) -> Result<(), CapabilityError> {
+    pub(crate) fn check_declaration(self, decl: &ParsedDeclaration) -> Result<(), CapabilityError> {
         self.check_property_and_value(&decl.property, &decl.value, &decl.raw_value)
     }
 
@@ -277,7 +482,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 包含未支持或延后实现的伪元素/伪类时返回 [`CapabilityError`]。
-    pub fn check_selector_list(self, list: &SelectorList) -> Result<(), CapabilityError> {
+    pub(crate) fn check_selector_list(self, list: &SelectorList) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -361,7 +566,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 当条件超出当前能力矩阵允许范围时返回 [`CapabilityError`]。
-    pub fn check_rule_condition(self, cond: &RuleCondition) -> Result<(), CapabilityError> {
+    pub(crate) fn check_rule_condition(self, cond: &RuleCondition) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -372,7 +577,7 @@ impl CapabilityMatrix {
     ///
     /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。S01 展开期与下沉期
     /// 必须跳过返回 `false` 的规则，确保静态不成立的 `@supports` 分支不会被应用。
-    pub fn rule_supports_active(self, rule: &ParsedRule) -> bool {
+    pub(crate) fn rule_supports_active(self, rule: &ParsedRule) -> bool {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return true;
         }
@@ -396,7 +601,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 活动规则内任一条件、选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    pub fn check_rule(self, rule: &ParsedRule) -> Result<(), CapabilityError> {
+    pub(crate) fn check_rule(self, rule: &ParsedRule) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -468,7 +673,11 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    pub fn check_and_prune_sheet(self, sheet: &mut ParsedSheet) -> Result<(), CapabilityError> {
+    #[cfg(test)]
+    pub(crate) fn check_and_prune_sheet(
+        self,
+        sheet: &mut ParsedSheet,
+    ) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -483,7 +692,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    pub fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
+    pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
@@ -492,6 +701,31 @@ impl CapabilityMatrix {
         }
         Ok(())
     }
+}
+
+/// 检测单个 CSS 声明值在顶层（非括号/方括号/大括号内部）是否含 `;`，
+/// 避免尾部 `;` 被 `parse_inline_style` 静默切掉。
+fn value_has_top_level_semicolon(val: &str) -> bool {
+    let Ok(tokens) = zenui_css::lexer::tokenize(val) else {
+        return true;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok.token {
+            zenui_css::lexer::CssToken::LeftParen
+            | zenui_css::lexer::CssToken::Function(_)
+            | zenui_css::lexer::CssToken::LeftBracket
+            | zenui_css::lexer::CssToken::LeftBrace => depth += 1,
+            zenui_css::lexer::CssToken::RightParen
+            | zenui_css::lexer::CssToken::RightBracket
+            | zenui_css::lexer::CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            zenui_css::lexer::CssToken::Semicolon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 判断选择器列表中是否包含动态条件（非 `:scope` 伪类、属性选择器或伪元素）。

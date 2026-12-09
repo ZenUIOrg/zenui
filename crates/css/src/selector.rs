@@ -492,6 +492,39 @@ pub fn parse_complex_selector(
     Ok(list.selectors.into_iter().next().expect("checked length 1"))
 }
 
+/// 在 `FullCascade` 下解析 CSS Nesting Level 1 相对选择器列表（允许前导 `>` / `+` / `~` 及伪元素）。
+pub(crate) fn parse_nested_selector_list(input: &str) -> Result<Vec<RelativeSelector>, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = SelectorParser::new(&tokens, SelectorProfile::FullCascade, false, 0);
+    let mut out = Vec::new();
+    loop {
+        parser.skip_ws();
+        let leading = parser.parse_combinator_delim();
+        let selector = parser.parse_complex()?;
+        out.push(RelativeSelector { leading, selector });
+        parser.skip_ws();
+        if matches!(
+            parser.peek(),
+            Some(SpannedToken {
+                token: CssToken::Comma,
+                ..
+            })
+        ) {
+            parser.pos += 1;
+        } else {
+            break;
+        }
+    }
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    Ok(out)
+}
+
 struct SelectorParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
@@ -569,35 +602,36 @@ impl<'a> SelectorParser<'a> {
         Ok(SelectorList { selectors })
     }
 
+    fn parse_combinator_delim(&mut self) -> Option<Combinator> {
+        let comb = match self.peek().map(|t| &t.token) {
+            Some(CssToken::Delim('>')) => Combinator::Child,
+            Some(CssToken::Delim('+')) => Combinator::NextSibling,
+            Some(CssToken::Delim('~')) => Combinator::SubsequentSibling,
+            _ => return None,
+        };
+        self.pos += 1;
+        self.skip_ws();
+        Some(comb)
+    }
+
     fn parse_complex(&mut self) -> Result<ComplexSelector, ParseError> {
         self.skip_ws();
         let head = self.parse_compound()?;
         let mut tail = Vec::new();
         loop {
             let had_ws = self.skip_ws();
-            let combinator = match self.peek().map(|t| &t.token) {
-                Some(CssToken::Delim('>')) => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::Child)
-                }
-                Some(CssToken::Delim('+')) => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::NextSibling)
-                }
-                Some(CssToken::Delim('~')) => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::SubsequentSibling)
-                }
-                Some(CssToken::Comma | CssToken::RightParen) | None => None,
-                Some(_) if had_ws => Some(Combinator::Descendant),
-                Some(other) => {
-                    return Err(ParseError::new(
-                        format!("unexpected token `{other:?}` in selector"),
-                        self.current_offset(),
-                    ));
+            let combinator = if let Some(comb) = self.parse_combinator_delim() {
+                Some(comb)
+            } else {
+                match self.peek().map(|t| &t.token) {
+                    Some(CssToken::Comma | CssToken::RightParen) | None => None,
+                    Some(_) if had_ws => Some(Combinator::Descendant),
+                    Some(other) => {
+                        return Err(ParseError::new(
+                            format!("unexpected token `{other:?}` in selector"),
+                            self.current_offset(),
+                        ));
+                    }
                 }
             };
             let Some(combinator) = combinator else {
@@ -1044,33 +1078,19 @@ impl<'a> SelectorParser<'a> {
         let mut out = Vec::new();
         loop {
             self.skip_ws();
-            let leading = match self.peek().map(|t| &t.token) {
-                Some(CssToken::Delim('>')) => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::Child)
-                }
-                Some(CssToken::Delim('+')) => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::NextSibling)
-                }
-                Some(CssToken::Delim('~')) => {
-                    if self.profile == SelectorProfile::Restricted {
-                        return Err(ParseError::new(
-                            "`:has(~ …)` is outside the bounded `:has()` subset",
-                            self.current_offset(),
-                        )
-                        .with_suggestion(
-                            "use `:has(compound)`, `:has(> compound)`, or `:has(+ compound)`",
-                        ));
-                    }
-                    self.pos += 1;
-                    self.skip_ws();
-                    Some(Combinator::SubsequentSibling)
-                }
-                _ => None,
-            };
+            let comb_offset = self.current_offset();
+            let leading = self.parse_combinator_delim();
+            if leading == Some(Combinator::SubsequentSibling)
+                && self.profile == SelectorProfile::Restricted
+            {
+                return Err(ParseError::new(
+                    "`:has(~ …)` is outside the bounded `:has()` subset",
+                    comb_offset,
+                )
+                .with_suggestion(
+                    "use `:has(compound)`, `:has(> compound)`, or `:has(+ compound)`",
+                ));
+            }
             let selector = self.parse_complex()?;
             if selector_contains_pseudo_element(&selector) {
                 return Err(ParseError::new(

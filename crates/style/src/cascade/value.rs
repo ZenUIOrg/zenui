@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use zenui_css::parser::ParsedDeclaration;
+use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
 use zenui_css::value::{
-    CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, CssWideKeyword, ListSeparator,
-    SystemColor, Unit, canonicalize_raw_tokens, lookup_named_color_index, named_color_by_index,
+    CalcExpr, ColorMixStop, CssColor, CssValue, CssWideKeyword, ListSeparator, SystemColor, Unit,
+    canonicalize_raw_tokens, lookup_named_color_index, named_color_by_index,
 };
 
 use super::property::{
@@ -73,6 +73,165 @@ impl fmt::Display for DeclInternError {
 }
 
 impl std::error::Error for DeclInternError {}
+
+/// 解析并驻留内联 CSS 声明时的错误（Tier 1 稳定错误类型，不暴露内部解析器类型）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeclParseError {
+    /// CSS 语法解析失败。
+    Parse(String),
+    /// 声明驻留或属性名校验失败。
+    Intern(DeclInternError),
+}
+
+impl From<DeclInternError> for DeclParseError {
+    fn from(err: DeclInternError) -> Self {
+        Self::Intern(err)
+    }
+}
+
+impl fmt::Display for DeclParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(msg) => write!(f, "{msg}"),
+            Self::Intern(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for DeclParseError {}
+
+/// CSS-wide 关键字（Tier 1 级联契约值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CascadeWideKeyword {
+    /// `initial`
+    Initial,
+    /// `inherit`
+    Inherit,
+    /// `unset`
+    Unset,
+    /// `revert`
+    Revert,
+    /// `revert-layer`
+    RevertLayer,
+}
+
+impl CascadeWideKeyword {
+    pub(crate) const fn from_css(kw: CssWideKeyword) -> Self {
+        match kw {
+            CssWideKeyword::Initial => Self::Initial,
+            CssWideKeyword::Inherit => Self::Inherit,
+            CssWideKeyword::Unset => Self::Unset,
+            CssWideKeyword::Revert => Self::Revert,
+            CssWideKeyword::RevertLayer => Self::RevertLayer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn to_css(self) -> CssWideKeyword {
+        match self {
+            Self::Initial => CssWideKeyword::Initial,
+            Self::Inherit => CssWideKeyword::Inherit,
+            Self::Unset => CssWideKeyword::Unset,
+            Self::Revert => CssWideKeyword::Revert,
+            Self::RevertLayer => CssWideKeyword::RevertLayer,
+        }
+    }
+}
+
+/// CSS Color 4 系统色（Tier 1 级联契约值，供 `forced-colors` 使用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CascadeSystemColor {
+    /// `Canvas`
+    Canvas,
+    /// `CanvasText`
+    CanvasText,
+    /// `LinkText`
+    LinkText,
+    /// `VisitedText`
+    VisitedText,
+    /// `ActiveText`
+    ActiveText,
+    /// `ButtonFace`
+    ButtonFace,
+    /// `ButtonText`
+    ButtonText,
+    /// `ButtonBorder`
+    ButtonBorder,
+    /// `Field`
+    Field,
+    /// `FieldText`
+    FieldText,
+    /// `Highlight`
+    Highlight,
+    /// `HighlightText`
+    HighlightText,
+    /// `SelectedItem`
+    SelectedItem,
+    /// `SelectedItemText`
+    SelectedItemText,
+    /// `Mark`
+    Mark,
+    /// `MarkText`
+    MarkText,
+    /// `GrayText`
+    GrayText,
+    /// `AccentColor`
+    AccentColor,
+    /// `AccentColorText`
+    AccentColorText,
+}
+
+impl CascadeSystemColor {
+    pub(crate) const fn from_css(sys: SystemColor) -> Self {
+        match sys {
+            SystemColor::Canvas => Self::Canvas,
+            SystemColor::CanvasText => Self::CanvasText,
+            SystemColor::LinkText => Self::LinkText,
+            SystemColor::VisitedText => Self::VisitedText,
+            SystemColor::ActiveText => Self::ActiveText,
+            SystemColor::ButtonFace => Self::ButtonFace,
+            SystemColor::ButtonText => Self::ButtonText,
+            SystemColor::ButtonBorder => Self::ButtonBorder,
+            SystemColor::Field => Self::Field,
+            SystemColor::FieldText => Self::FieldText,
+            SystemColor::Highlight => Self::Highlight,
+            SystemColor::HighlightText => Self::HighlightText,
+            SystemColor::SelectedItem => Self::SelectedItem,
+            SystemColor::SelectedItemText => Self::SelectedItemText,
+            SystemColor::Mark => Self::Mark,
+            SystemColor::MarkText => Self::MarkText,
+            SystemColor::GrayText => Self::GrayText,
+            SystemColor::AccentColor => Self::AccentColor,
+            SystemColor::AccentColorText => Self::AccentColorText,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn to_css(self) -> SystemColor {
+        match self {
+            Self::Canvas => SystemColor::Canvas,
+            Self::CanvasText => SystemColor::CanvasText,
+            Self::LinkText => SystemColor::LinkText,
+            Self::VisitedText => SystemColor::VisitedText,
+            Self::ActiveText => SystemColor::ActiveText,
+            Self::ButtonFace => SystemColor::ButtonFace,
+            Self::ButtonText => SystemColor::ButtonText,
+            Self::ButtonBorder => SystemColor::ButtonBorder,
+            Self::Field => SystemColor::Field,
+            Self::FieldText => SystemColor::FieldText,
+            Self::Highlight => SystemColor::Highlight,
+            Self::HighlightText => SystemColor::HighlightText,
+            Self::SelectedItem => SystemColor::SelectedItem,
+            Self::SelectedItemText => SystemColor::SelectedItemText,
+            Self::Mark => SystemColor::Mark,
+            Self::MarkText => SystemColor::MarkText,
+            Self::GrayText => SystemColor::GrayText,
+            Self::AccentColor => SystemColor::AccentColor,
+            Self::AccentColorText => SystemColor::AccentColorText,
+        }
+    }
+}
 
 /// 规范化的 `f32` 位表示：`-0.0` 归并到 `+0.0`，禁止 `NaN`，支持 `Eq + Hash`。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -215,6 +374,7 @@ impl CompactUnit {
         }
     }
 
+    #[cfg(test)]
     fn to_css(self) -> Unit {
         match self {
             Self::Px => Unit::Px,
@@ -293,7 +453,7 @@ pub enum CompactColor {
     /// `currentColor`（在 resolve 阶段读取元素计算后的 `color`）。
     CurrentColor,
     /// CSS Color 4 系统色（供 `forced-colors` 使用）。
-    System(SystemColor),
+    System(CascadeSystemColor),
 }
 
 impl CompactColor {
@@ -317,8 +477,9 @@ impl ValuePoolId {
         self.0
     }
 
-    /// 取回驻留的完整 [`CssValue`]（供 resolve 与诊断使用）。
-    pub fn to_css_value(self) -> CssValue {
+    /// 取回驻留的完整 [`CssValue`]（供 crate 内部 resolve 与诊断使用）。
+    #[cfg(test)]
+    pub(crate) fn to_css_value(self) -> CssValue {
         let pool = value_pool();
         pool.values
             .get(self.0 as usize)
@@ -353,7 +514,7 @@ pub enum Value {
     /// 空值（例如 `--tw-empty:;`）。
     Empty,
     /// CSS-wide 关键字（`initial`/`inherit`/`unset`/`revert`/`revert-layer`）。
-    Wide(CssWideKeyword),
+    Wide(CascadeWideKeyword),
     /// 无单位数值。
     Number(F32Bits),
     /// 百分比数值（`50%` 存 `50.0`）。
@@ -382,10 +543,10 @@ impl Value {
     /// # Errors
     ///
     /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
-    pub fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
+    pub(crate) fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
         match css {
             CssValue::Empty => Ok(Self::Empty),
-            CssValue::Wide(kw) => Ok(Self::Wide(*kw)),
+            CssValue::Wide(kw) => Ok(Self::Wide(CascadeWideKeyword::from_css(*kw))),
             CssValue::Number(v) => {
                 if !v.is_finite() {
                     return Err(DeclInternError::NonFiniteNumber);
@@ -427,7 +588,9 @@ impl Value {
                 }
             }
             CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
-            CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(*sys))),
+            CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(
+                CascadeSystemColor::from_css(*sys),
+            ))),
             CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css)?)),
             CssValue::Ratio {
                 numerator,
@@ -466,14 +629,17 @@ impl Value {
     /// # Errors
     ///
     /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
-    pub fn try_from_custom(css: &CssValue, raw_value: &str) -> Result<Self, DeclInternError> {
+    pub(crate) fn try_from_custom(
+        css: &CssValue,
+        raw_value: &str,
+    ) -> Result<Self, DeclInternError> {
         if matches!(css, CssValue::Empty) && raw_value.is_empty() {
             return Ok(Self::Empty);
         }
         Ok(Self::CustomRaw(intern_custom_value(css, raw_value)?))
     }
 
-    /// 若本值是经 [`Self::try_from_custom`] 或 [`Decl::try_from_parsed`] 驻留的自定义属性值，
+    /// 若本值是经 [`Decl::parse_inline`] 驻留的自定义属性值，
     /// 返回其保留记号邻接与空白边界的规范化文本，供 `var()` 代换进 `calc()` 等上下文复解析。
     pub fn raw_custom_text(self) -> Option<String> {
         match self {
@@ -482,11 +648,12 @@ impl Value {
         }
     }
 
-    /// 还原为符号保留的 [`CssValue`]，供 resolve 阶段求值。
-    pub fn to_css_value(self) -> CssValue {
+    /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
+    #[cfg(test)]
+    pub(crate) fn to_css_value(self) -> CssValue {
         match self {
             Self::Empty => CssValue::Empty,
-            Self::Wide(kw) => CssValue::Wide(kw),
+            Self::Wide(kw) => CssValue::Wide(kw.to_css()),
             Self::Number(v) => CssValue::Number(f64::from(v.to_f32())),
             Self::Percentage(v) => CssValue::Percentage(f64::from(v.to_f32())),
             Self::Dimension(v, u) => CssValue::Dimension {
@@ -499,7 +666,9 @@ impl Value {
                 rgba: id.rgba(),
             }),
             Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
-            Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System(sys)),
+            Self::Color(CompactColor::System(sys)) => {
+                CssValue::Color(CssColor::System(sys.to_css()))
+            }
             Self::Ratio(n, d) => CssValue::Ratio {
                 numerator: f64::from(n.to_f32()),
                 denominator: f64::from(d.to_f32()),
@@ -534,6 +703,20 @@ impl Decl {
         }
     }
 
+    /// 直接解析内联 CSS 声明文本并转换为紧凑 [`Decl`] 列表（不暴露内部解析器 AST 类型）。
+    ///
+    /// # Errors
+    ///
+    /// 声明语法非法、属性未收录、驻留容量超限或含非法非有限字面量时返回 [`DeclParseError`]。
+    pub fn parse_inline(input: &str) -> Result<Vec<Self>, DeclParseError> {
+        let parsed = parse_inline_style(input).map_err(|e| DeclParseError::Parse(e.to_string()))?;
+        let mut out = Vec::with_capacity(parsed.len());
+        for decl in &parsed {
+            out.push(Self::try_from_parsed(decl)?);
+        }
+        Ok(out)
+    }
+
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
     ///
     /// 在写入全局自定义属性驻留表之前先完成属性校验、容量预检与值转换，
@@ -542,7 +725,7 @@ impl Decl {
     /// # Errors
     ///
     /// 属性未收录、驻留容量超限，或遇到非 `calc()` 数值上的 `NaN` / `±∞` 时返回 [`DeclInternError`]。
-    pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
+    pub(crate) fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
         let std_prop = if PropertyId::is_valid_custom_name(&decl.property) {
             CustomPropId::check_capacity_for(&decl.property)?;
             None
@@ -582,12 +765,18 @@ const _: () = {
     assert_copy_eq_hash::<Decl>();
 };
 
+/// 值池条目：保留符号级 `CssValue` 供 crate 内部级联求值还原，不向 Tier-1 公共面暴露 `zenui-css` 类型。
 enum PoolEntry {
-    Css(CssValue),
-    Custom { value: CssValue, raw: String },
+    Css(#[cfg_attr(not(test), allow(dead_code))] CssValue),
+    Custom {
+        #[cfg_attr(not(test), allow(dead_code))]
+        value: CssValue,
+        raw: String,
+    },
 }
 
 impl PoolEntry {
+    #[cfg(test)]
     fn css_value(&self) -> &CssValue {
         match self {
             Self::Css(v) | Self::Custom { value: v, .. } => v,
@@ -945,6 +1134,3 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
     }
     Ok(())
 }
-
-/// `ColorSpace` 重导出以便级联与前端直接引用。
-pub type CascadeColorSpace = ColorSpace;

@@ -2,10 +2,10 @@
 
 use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::parser::{RuleCondition, parse_inline_style};
+use zenui_css::parser::parse_inline_style;
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
-    SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
+    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, SelectorList,
+    SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
 };
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{
@@ -195,7 +195,7 @@ fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
 fn parse_supports_variant_value(
     val: &VariantValue,
     label: &str,
-) -> Result<zenui_css::at_rule::SupportsCondition, CapabilityError> {
+) -> Result<String, CapabilityError> {
     let raw_trimmed = val.value.trim_ascii();
     if raw_trimmed.is_empty() {
         return Err(CapabilityError::new(
@@ -251,7 +251,7 @@ fn parse_supports_variant_value(
             },
         ));
     }
-    parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
+    let _ = parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
         CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
@@ -259,7 +259,8 @@ fn parse_supports_variant_value(
                 suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
             },
         )
-    })
+    })?;
+    Ok(cond_str)
 }
 
 /// 统一校验并静态求值变体链上的 `@supports` 条件。
@@ -286,8 +287,8 @@ pub(crate) fn eval_variant_supports(
                 VariantValueKind::Named => format!("supports-{}", val.value),
                 VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
             };
-            let cond = parse_supports_variant_value(val, &label)?;
-            Ok(Some(matrix.evaluate_supports(&cond)))
+            let cond_str = parse_supports_variant_value(val, &label)?;
+            Ok(Some(matrix.evaluate_supports_css(&cond_str)?))
         }
         Variant::Arbitrary { selector, .. } => {
             let trimmed = selector.trim_ascii();
@@ -304,7 +305,7 @@ pub(crate) fn eval_variant_supports(
             if kw != "supports" {
                 return Ok(None);
             }
-            let cond =
+            let _ =
                 parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
                     CapabilityError::new(
                         label,
@@ -314,7 +315,7 @@ pub(crate) fn eval_variant_supports(
                         },
                     )
                 })?;
-            Ok(Some(matrix.evaluate_supports(&cond)))
+            Ok(Some(matrix.evaluate_supports_css(params)?))
         }
         Variant::Compound { root, variant, .. } => {
             let Some(inner) = eval_variant_supports(variant, matrix)? else {
@@ -348,9 +349,9 @@ pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: Capa
             nodes: children,
         } => {
             if name.eq_ignore_ascii_case("@supports") {
-                let active =
-                    parse_supports_condition(params.trim_ascii(), SelectorProfile::Restricted)
-                        .is_ok_and(|cond| matrix.evaluate_supports(&cond));
+                let active = matrix
+                    .evaluate_supports_css(params.trim_ascii())
+                    .unwrap_or(false);
                 if !active {
                     return false;
                 }
@@ -386,16 +387,9 @@ pub(crate) fn check_variant_capability_ctx(
                     suggestion: "move `*:` / `**:` outside `has-*` or `not-*`",
                 },
             )),
-            "before" => check_pe(matrix, &PseudoElement::Before, "::before"),
-            "after" => check_pe(matrix, &PseudoElement::After, "::after"),
-            "placeholder" => check_pe(matrix, &PseudoElement::Placeholder, "::placeholder"),
-            "selection" => check_pe(matrix, &PseudoElement::Selection, "::selection"),
-            "first-letter" | "first-line" | "marker" | "file" | "backdrop" | "details-content" => {
-                check_pe(
-                    matrix,
-                    &PseudoElement::Other(root.clone()),
-                    &format!("::{root}"),
-                )
+            "before" | "after" | "placeholder" | "selection" | "first-letter" | "first-line"
+            | "marker" | "file" | "backdrop" | "details-content" => {
+                check_pe(matrix, root, &format!("::{root}"))
             }
             "visited" | "target" | "autofill" | "link" | "any-link" => Err(CapabilityError::new(
                 format!("{root}:"),
@@ -532,7 +526,7 @@ fn check_single_pseudo_selector(
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
     }
-    matrix.check_selector_list(&list)?;
+    matrix.check_selector_css(wrapped, false)?;
     if in_has {
         check_restricted_selector_list(&list, label, true)?;
     }
@@ -619,20 +613,16 @@ fn check_single_at_rule_prelude(
             ))
         }
         "media" => {
-            let list =
-                parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported { reason, suggestion },
-                    )
-                })?;
-            matrix.check_rule_condition(&RuleCondition::Media(list))
-        }
-        "container" => {
-            let cq = parse_container_query(params, SelectorProfile::Restricted).map_err(|_| {
+            let _ = parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
             })?;
-            matrix.check_rule_condition(&RuleCondition::Container(cq))
+            matrix.check_media_query_css(params)
+        }
+        "container" => {
+            let _ = parse_container_query(params, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            matrix.check_container_query_css(params)
         }
         "supports" => {
             let _ =
@@ -683,7 +673,7 @@ fn check_single_length_condition(
         ));
     }
     let expr = format!("(width {op} {raw})");
-    let cond = match at_keyword {
+    match at_keyword {
         "@media" => {
             let mq = parse_media_query_list(&expr, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
@@ -694,7 +684,7 @@ fn check_single_length_condition(
                     CapabilityStatus::Unsupported { reason, suggestion },
                 ));
             }
-            RuleCondition::Media(mq)
+            matrix.check_media_query_css(&expr)
         }
         "@container" => {
             let cq = parse_container_query(&expr, SelectorProfile::Restricted).map_err(|_| {
@@ -706,16 +696,13 @@ fn check_single_length_condition(
                     CapabilityStatus::Unsupported { reason, suggestion },
                 ));
             }
-            RuleCondition::Container(cq)
+            matrix.check_container_query_css(&expr)
         }
-        _ => {
-            return Err(CapabilityError::new(
-                label,
-                CapabilityStatus::Unsupported { reason, suggestion },
-            ));
-        }
-    };
-    matrix.check_rule_condition(&cond)
+        _ => Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported { reason, suggestion },
+        )),
+    }
 }
 
 fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
@@ -880,7 +867,7 @@ fn check_functional_variant(
                     },
                 ));
             }
-            matrix.check_selector_list(&list)
+            matrix.check_selector_css(&wrapped, false)
         }
         _ => Err(CapabilityError::new(
             label,
@@ -926,7 +913,7 @@ fn check_arbitrary_variant(
             },
         )
     })?;
-    matrix.check_selector_list(&list)?;
+    matrix.check_selector_css(trimmed, true)?;
     check_restricted_selector_list(&list, selector, in_has)
 }
 
@@ -1025,12 +1012,8 @@ fn check_restricted_compound(
     Ok(())
 }
 
-fn check_pe(
-    matrix: CapabilityMatrix,
-    pe: &PseudoElement,
-    label: &str,
-) -> Result<(), CapabilityError> {
-    let status = matrix.pseudo_element_status(pe);
+fn check_pe(matrix: CapabilityMatrix, pe_name: &str, label: &str) -> Result<(), CapabilityError> {
+    let status = matrix.pseudo_element_name_status(pe_name);
     if status.is_supported() {
         Ok(())
     } else {
@@ -1108,7 +1091,7 @@ pub(crate) fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                matrix.check_declaration(&parsed[0])?;
+                matrix.check_declaration_css(property, val)?;
             }
             AstNode::Rule { selector, nodes } => {
                 let list =
@@ -1121,7 +1104,7 @@ pub(crate) fn check_ast_nodes_capability(
                             },
                         )
                     })?;
-                matrix.check_selector_list(&list)?;
+                matrix.check_selector_css(selector, true)?;
                 check_restricted_selector_list(&list, selector, false)?;
                 check_ast_nodes_capability(nodes, matrix, true)?;
             }
@@ -1154,7 +1137,7 @@ pub(crate) fn check_ast_nodes_capability(
                     ));
                 }
                 let child_forbid = if lower == "@supports" {
-                    let cond = parse_supports_condition(
+                    let _ = parse_supports_condition(
                         params.trim_ascii(),
                         SelectorProfile::Restricted,
                     )
@@ -1167,7 +1150,7 @@ pub(crate) fn check_ast_nodes_capability(
                             },
                         )
                     })?;
-                    if !matrix.evaluate_supports(&cond) {
+                    if !matrix.evaluate_supports_css(params.trim_ascii())? {
                         continue;
                     }
                     forbid_container_type

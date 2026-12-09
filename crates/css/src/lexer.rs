@@ -923,7 +923,7 @@ mod tests {
         let ff = tokenize("\\\x0Ca").unwrap();
         assert!(matches!(&ff[0].token, CssToken::Delim('\\')));
 
-        // Round-20：CSS Syntax 3 强制将输入中的 NUL（`\0`）预处理为 U+FFFD，并保持精确原始字节 Span。
+        // CSS Syntax 3 强制将输入中的 NUL（`\0`）预处理为 U+FFFD，并保持精确原始字节 Span。
         let nul_ident = tokenize("\0").unwrap();
         assert_eq!(nul_ident.len(), 1);
         assert_eq!(nul_ident[0].token, CssToken::Ident("\u{FFFD}".to_owned()));

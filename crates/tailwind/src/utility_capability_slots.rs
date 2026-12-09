@@ -1,7 +1,6 @@
 //! Tailwind 内部 `--tw-*` 组合槽与任意值显式数据类型提示的能力校验。
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
@@ -243,30 +242,15 @@ fn check_tw_slot_as_property(
             },
         ));
     }
-    let text = format!("{target_prop}: {val}");
-    let parsed = parse_inline_style(&text).map_err(|_| {
-        CapabilityError::new(
-            format!("{tw_prop}: {val}"),
-            CapabilityStatus::Unsupported {
-                reason: "malformed CSS value in Tailwind internal slot",
-                suggestion: "provide a single valid CSS value for this property",
-            },
-        )
-    })?;
-    if parsed.len() != 1
-        || !parsed[0].property.eq_ignore_ascii_case(target_prop)
-        || parsed[0].important
-        || matches!(parsed[0].value, zenui_css::value::CssValue::Empty)
-    {
-        return Err(CapabilityError::new(
-            format!("{tw_prop}: {val}"),
-            CapabilityStatus::Unsupported {
-                reason: "Tailwind internal slot must contain exactly one valid CSS value",
-                suggestion: "provide a single valid CSS value without embedded `;` or `!important`",
-            },
-        ));
-    }
-    matrix.check_declaration(&parsed[0])
+    matrix
+        .check_declaration_css(target_prop, val)
+        .map_err(|err| {
+            if matches!(err.status, CapabilityStatus::Unsupported { .. }) {
+                CapabilityError::new(format!("{tw_prop}: {val}"), err.status)
+            } else {
+                err
+            }
+        })
 }
 
 fn check_single_axis_tw_value(
@@ -299,13 +283,7 @@ fn check_single_axis_tw_value(
             },
         ));
     }
-    let probe = ParsedDeclaration {
-        property: target_prop.to_owned(),
-        value: parsed,
-        raw_value: val.to_owned(),
-        important: false,
-    };
-    matrix.check_declaration(&probe)
+    matrix.check_declaration_css(target_prop, val)
 }
 
 fn extract_trailing_arbitrary(stem: &str) -> Option<&str> {

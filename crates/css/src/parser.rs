@@ -11,8 +11,10 @@ use crate::at_rule::{
 use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
 };
-use crate::parser_nesting::desugar_nested_selector_list;
-use crate::selector::{SelectorList, SelectorProfile, parse_selector_list};
+use crate::parser_nesting::{desugar_nested_selector_list, desugar_top_level_nesting};
+use crate::selector::{
+    SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
+};
 use crate::value::{
     CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens, validate_declaration_value_tokens,
 };
@@ -450,7 +452,12 @@ fn parse_rule_list(
                 rule_start,
             ));
         };
-        let selector = parse_selector_list(selector_text.trim_ascii(), profile)?;
+        let raw_selector = parse_selector_list(selector_text.trim_ascii(), profile)?;
+        let selector = if profile == SelectorProfile::FullCascade {
+            desugar_top_level_nesting(raw_selector, rule_start)?
+        } else {
+            raw_selector
+        };
         selector.collect_class_hooks(&mut sheet.hooks);
         if profile == SelectorProfile::FullCascade {
             parse_style_block_with_nesting(
@@ -616,10 +623,7 @@ fn parse_style_block_with_nesting(
                 take_prelude_and_block(src, block, &mut nested_pos, nested_offset)?;
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
-                let raw_nested_sel = parse_selector_list(
-                    nested_sel_text.trim_ascii(),
-                    SelectorProfile::FullCascade,
-                )?;
+                let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
                 let composed_sel =
                     desugar_nested_selector_list(&selector, &raw_nested_sel, nested_offset)?;
                 composed_sel.collect_class_hooks(&mut sheet.hooks);

@@ -162,9 +162,27 @@ fn breakpoint_bucket(s: &str) -> String {
     }
 }
 
-/// 模拟 JS `parseFloat`：跳过 ECMAScript StrWhiteSpace（含 NBSP 与 BOM）后解析最长合法浮点前缀，不合法时返回 `NaN`。
+/// 按 ECMAScript `StrWhiteSpace`（WhiteSpace | LineTerminator）判断字符，明确排除 U+0085 (NEL)。
+fn is_ecmascript_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\x0B'
+            | '\x0C'
+            | ' '
+            | '\u{00A0}'
+            | '\u{FEFF}'
+            | '\n'
+            | '\r'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// 模拟 JS `parseFloat`：跳过 ECMAScript StrWhiteSpace（不含 U+0085）后解析最长合法浮点前缀，不合法时返回 `NaN`。
 fn js_parse_float(s: &str) -> f64 {
-    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let trimmed = s.trim_start_matches(is_ecmascript_whitespace);
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {

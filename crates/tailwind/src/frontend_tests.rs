@@ -460,11 +460,16 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
             for rule in &sheet.rules {
                 if let ParsedRule::Style { declarations, .. } = rule {
                     for decl in declarations {
-                        Decl::try_from_parsed(decl).unwrap_or_else(|err| {
-                            panic!(
-                                "{id}: Decl::try_from_parsed failed on `{}`: {err}",
-                                decl.property
-                            )
+                        let escaped = zenui_css::at_rule::escape_css_ident(&decl.property);
+                        let text = if decl.important {
+                            format!("{escaped}: {} !important", decl.raw_value)
+                        } else if decl.property.starts_with("--") {
+                            format!("{escaped}:{}", decl.raw_value)
+                        } else {
+                            format!("{escaped}: {}", decl.raw_value)
+                        };
+                        Decl::parse_inline(&text).unwrap_or_else(|err| {
+                            panic!("{id}: Decl::parse_inline failed on `{text}`: {err}")
                         });
                     }
                 }
@@ -795,17 +800,15 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
 
     assert_eq!(manifest["schema"].as_u64(), Some(1));
     assert_eq!(corpus["schema"].as_u64(), Some(1));
-    assert!(
-        manifest["browser"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty()),
-        "raw-css-manifest.json must pin a non-empty browser version"
+    assert_eq!(
+        manifest["browser"].as_str(),
+        Some("Chrome/158.0.8127.108"),
+        "raw-css-manifest.json must pin the expected Chrome version"
     );
-    assert!(
-        manifest["node"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty()),
-        "raw-css-manifest.json must pin a non-empty node version"
+    assert_eq!(
+        manifest["node"].as_str(),
+        Some("v26.12.1"),
+        "raw-css-manifest.json must pin the expected Node version"
     );
     assert!(
         manifest["command"]
@@ -859,12 +862,20 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
                 let sheet = parse_stylesheet(css, profile)
                     .unwrap_or_else(|err| panic!("{id}.{field} failed to parse: {err}"));
                 matrix
-                    .check_sheet(&sheet)
+                    .check_stylesheet_css(css)
                     .unwrap_or_else(|err| panic!("{id}.{field} rejected: {err}"));
                 for rule in &sheet.rules {
                     if let ParsedRule::Style { declarations, .. } = rule {
                         for decl in declarations {
-                            Decl::try_from_parsed(decl).unwrap_or_else(|err| {
+                            let escaped = zenui_css::at_rule::escape_css_ident(&decl.property);
+                            let text = if decl.important {
+                                format!("{escaped}: {} !important", decl.raw_value)
+                            } else if decl.property.starts_with("--") {
+                                format!("{escaped}:{}", decl.raw_value)
+                            } else {
+                                format!("{escaped}: {}", decl.raw_value)
+                            };
+                            Decl::parse_inline(&text).unwrap_or_else(|err| {
                                 panic!("{id}.{field} Decl intern failed: {err}")
                             });
                         }
@@ -882,12 +893,20 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             let sheet = parse_stylesheet(css, profile)
                 .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] failed to parse: {err}"));
             matrix
-                .check_sheet(&sheet)
+                .check_stylesheet_css(css)
                 .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] rejected: {err}"));
             for rule in &sheet.rules {
                 if let ParsedRule::Style { declarations, .. } = rule {
                     for decl in declarations {
-                        Decl::try_from_parsed(decl).unwrap_or_else(|err| {
+                        let escaped = zenui_css::at_rule::escape_css_ident(&decl.property);
+                        let text = if decl.important {
+                            format!("{escaped}: {} !important", decl.raw_value)
+                        } else if decl.property.starts_with("--") {
+                            format!("{escaped}:{}", decl.raw_value)
+                        } else {
+                            format!("{escaped}: {}", decl.raw_value)
+                        };
+                        Decl::parse_inline(&text).unwrap_or_else(|err| {
                             panic!("{id}.components_css[{idx}] Decl intern failed: {err}")
                         });
                     }
@@ -901,13 +920,11 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             let decls = parse_inline_style(inline)
                 .unwrap_or_else(|err| panic!("{id}.inline_style failed to parse: {err}"));
             assert!(!decls.is_empty(), "{id}.inline_style parsed 0 declarations");
-            for decl in &decls {
-                matrix
-                    .check_declaration(decl)
-                    .unwrap_or_else(|err| panic!("{id}.inline_style rejected: {err}"));
-                Decl::try_from_parsed(decl)
-                    .unwrap_or_else(|err| panic!("{id}.inline_style Decl intern failed: {err}"));
-            }
+            matrix
+                .check_inline_style_css(inline)
+                .unwrap_or_else(|err| panic!("{id}.inline_style rejected: {err}"));
+            Decl::parse_inline(inline)
+                .unwrap_or_else(|err| panic!("{id}.inline_style Decl intern failed: {err}"));
         }
         let computed_map = entry["computed"].as_object().expect("computed object");
         assert!(!computed_map.is_empty(), "{id}: computed map is empty");
@@ -997,7 +1014,8 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
         let prop_id = PropertyId::try_from_css_name(&parsed[0].property)
             .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` unknown property: {e}"));
         assert!(matches!(prop_id, PropertyId::Standard(_)));
-        let _ = Decl::try_from_parsed(&parsed[0])
+        let interned = Decl::parse_inline(&decl_text)
             .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to intern: {e}"));
+        assert_eq!(interned.len(), 1);
     }
 }

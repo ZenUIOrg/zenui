@@ -3,7 +3,7 @@
 use crate::candidate::{CandidateModifier, CandidateValue, parse_candidate_value, split_top_level};
 use crate::order::AstNode;
 
-use super::static_utils::{BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE};
+use super::static_utils::{BACKDROP_FILTER_VALUE, BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE};
 use super::visual::{is_mix_blend_mode, shadow_opacity_modifier};
 use super::{
     ThemeLookup, fraction_to_percent, is_positive_integer, is_valid_spacing_multiplier, negate_css,
@@ -332,11 +332,69 @@ pub(super) fn compile_effects_and_misc(
                 return Some(vec![
                     AstNode::at_root(vec![]),
                     AstNode::decl("--tw-backdrop-blur", format!("blur({val})")),
-                    AstNode::decl("backdrop-filter", "var(--tw-backdrop-blur,)"),
+                    AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
                 ]);
             }
-            if let Some(arg) = stem.strip_prefix("brightness-") {
-                let val = if is_positive_integer(arg) {
+            for (prefix, prop, func) in [
+                ("brightness-", "--tw-brightness", "brightness"),
+                ("contrast-", "--tw-contrast", "contrast"),
+                ("grayscale-", "--tw-grayscale", "grayscale"),
+                ("invert-", "--tw-invert", "invert"),
+                ("saturate-", "--tw-saturate", "saturate"),
+                ("sepia-", "--tw-sepia", "sepia"),
+            ] {
+                if let Some(arg) = stem.strip_prefix(prefix) {
+                    let val = if is_positive_integer(arg) {
+                        format!("{arg}%")
+                    } else if let Some(CandidateValue::Arbitrary { value, .. }) =
+                        parse_candidate_value(arg)
+                    {
+                        value
+                    } else {
+                        return None;
+                    };
+                    return Some(vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl(prop, format!("{func}({val})")),
+                        AstNode::decl("filter", FILTER_VALUE),
+                    ]);
+                }
+            }
+            for (prefix, prop, func) in [
+                (
+                    "backdrop-brightness-",
+                    "--tw-backdrop-brightness",
+                    "brightness",
+                ),
+                ("backdrop-contrast-", "--tw-backdrop-contrast", "contrast"),
+                (
+                    "backdrop-grayscale-",
+                    "--tw-backdrop-grayscale",
+                    "grayscale",
+                ),
+                ("backdrop-invert-", "--tw-backdrop-invert", "invert"),
+                ("backdrop-saturate-", "--tw-backdrop-saturate", "saturate"),
+                ("backdrop-sepia-", "--tw-backdrop-sepia", "sepia"),
+            ] {
+                if let Some(arg) = stem.strip_prefix(prefix) {
+                    let val = if is_positive_integer(arg) {
+                        format!("{arg}%")
+                    } else if let Some(CandidateValue::Arbitrary { value, .. }) =
+                        parse_candidate_value(arg)
+                    {
+                        value
+                    } else {
+                        return None;
+                    };
+                    return Some(vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl(prop, format!("{func}({val})")),
+                        AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+                    ]);
+                }
+            }
+            if let Some(arg) = stem.strip_prefix("backdrop-opacity-") {
+                let val = if is_valid_spacing_multiplier(arg) {
                     format!("{arg}%")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -347,40 +405,8 @@ pub(super) fn compile_effects_and_misc(
                 };
                 return Some(vec![
                     AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-brightness", format!("brightness({val})")),
-                    AstNode::decl("filter", FILTER_VALUE),
-                ]);
-            }
-            if let Some(arg) = stem.strip_prefix("contrast-") {
-                let val = if is_positive_integer(arg) {
-                    format!("{arg}%")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
-                };
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-contrast", format!("contrast({val})")),
-                    AstNode::decl("filter", FILTER_VALUE),
-                ]);
-            }
-            if let Some(arg) = stem.strip_prefix("saturate-") {
-                let val = if is_positive_integer(arg) {
-                    format!("{arg}%")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
-                };
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-saturate", format!("saturate({val})")),
-                    AstNode::decl("filter", FILTER_VALUE),
+                    AstNode::decl("--tw-backdrop-opacity", format!("opacity({val})")),
+                    AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("drop-shadow-")
@@ -493,7 +519,7 @@ pub(super) fn compile_effects_and_misc(
         }
     }
 
-    // `hue-rotate-*` 允许负值与任意值
+    // `hue-rotate-*` 与 `backdrop-hue-rotate-*` 允许负值与任意值
     if modifier.is_none()
         && let Some(arg) = stem.strip_prefix("hue-rotate-")
     {
@@ -512,6 +538,26 @@ pub(super) fn compile_effects_and_misc(
             AstNode::at_root(vec![]),
             AstNode::decl("--tw-hue-rotate", format!("hue-rotate({val})")),
             AstNode::decl("filter", FILTER_VALUE),
+        ]);
+    }
+    if modifier.is_none()
+        && let Some(arg) = stem.strip_prefix("backdrop-hue-rotate-")
+    {
+        let val = if is_positive_integer(arg) {
+            if negative {
+                format!("calc({arg}deg * -1)")
+            } else {
+                format!("{arg}deg")
+            }
+        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
+            negate_css(&value, negative)
+        } else {
+            return None;
+        };
+        return Some(vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-hue-rotate", format!("hue-rotate({val})")),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
         ]);
     }
 

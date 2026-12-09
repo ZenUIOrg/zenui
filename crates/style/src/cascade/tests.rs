@@ -380,7 +380,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Err(DeclInternError::NonFiniteNumber)
     );
 
-    // Round-19：`calc(NaN)` 在 CSS Values 4 中合法解析（`FULL_CASCADE`、自定义属性与 `var()` 回退值），
+    // `calc(NaN)` 在 CSS Values 4 中合法解析（`FULL_CASCADE`、自定义属性与 `var()` 回退值），
     // `Decl::try_from_parsed` 必须成功驻留并规范化去重，同时保留自定义属性中的 NBSP 非 ASCII 标识符。
     for nan_decl in [
         "--x: calc(NaN);",
@@ -402,7 +402,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
-    // Round-20：不同 NaN payload 规范化为同一 `ValuePoolId`，且 `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
+    // 不同 NaN payload 规范化为同一 `ValuePoolId`，且 `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
     let parsed_nan =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(NaN);").unwrap()[0]).unwrap();
     let payload_nan = Value::try_from_css(&CssValue::Calc(zenui_css::value::CalcExpr::Number(
@@ -822,4 +822,106 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             "rejected unknown property `{prop_name}` must not enter the global interner"
         );
     }
+
+    // Tier-1 公共 API 仅使用 `zenui-style` 自有类型，不暴露内部解析器 AST，且完整覆盖声明/选择器/查询/样式表校验。
+    let parsed_decls = Decl::parse_inline(
+        "color: CanvasText; display: inherit !important; --x: 1px+2px; --y: 1px + 2px;",
+    )
+    .unwrap();
+    assert_eq!(parsed_decls.len(), 4);
+    assert_eq!(
+        parsed_decls[0].value,
+        Value::Color(CompactColor::System(CascadeSystemColor::CanvasText))
+    );
+    assert_eq!(
+        parsed_decls[1].value,
+        Value::Wide(CascadeWideKeyword::Inherit)
+    );
+    assert!(parsed_decls[1].important);
+    assert_ne!(parsed_decls[2].value, parsed_decls[3].value);
+    assert_eq!(
+        parsed_decls[2].value.raw_custom_text().as_deref(),
+        Some("1px/**/+2px")
+    );
+    assert_eq!(
+        parsed_decls[3].value.raw_custom_text().as_deref(),
+        Some("1px + 2px")
+    );
+    assert!(matches!(
+        Decl::parse_inline("color: ;"),
+        Err(DeclParseError::Parse(_))
+    ));
+    assert!(matches!(
+        Decl::parse_inline("unknown-prop: 1px;"),
+        Err(DeclParseError::Intern(DeclInternError::UnknownProperty(_)))
+    ));
+
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.pseudo_element_name_status("before"),
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.pseudo_element_name_status("::marker"),
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert_eq!(
+        CapabilityMatrix::CURRENT.evaluate_supports_css("(display: flex)"),
+        Ok(true)
+    );
+    assert_eq!(
+        CapabilityMatrix::CURRENT.evaluate_supports_css("(backdrop-filter: blur(8px))"),
+        Ok(false)
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .evaluate_supports_css("(display: flex;")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("padding", "1rem")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("padding", "1rem;")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("display: flex; gap: 8px;")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_selector_css(".card:hover", false)
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_selector_css("&:hover", true)
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_media_query_css("(width >= 48rem)")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_container_query_css("card (width >= 30rem)")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css("@supports (backdrop-filter: blur(8px)) { .a { backdrop-filter: blur(8px); } } .b { display: flex; }")
+            .is_ok()
+    );
+    assert!(matches!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(".b { backdrop-filter: blur(8px); }")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S09", .. }
+    ));
 }

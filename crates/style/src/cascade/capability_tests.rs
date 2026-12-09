@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules() {
+fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     use zenui_css::parser::{parse_inline_style, parse_stylesheet};
     use zenui_css::selector::SelectorProfile;
 
@@ -187,10 +187,10 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     let compact = Decl::try_from_parsed(paren_decl).unwrap();
     assert_eq!(compact.value.to_css_value(), paren_decl.value);
 
-    // Round-6：事务性自定义属性驻留、剪枝后 hooks 同步、`container` 简写、
+    // 事务性自定义属性驻留、剪枝后 hooks 同步、`container` 简写、
     // `transition-property` 列表、`box-shadow` 连续长度、无单位 0 拒绝与单选择器 `@supports`。
     let nan_custom = zenui_css::parser::ParsedDeclaration {
-        property: "--poison-nan-round6".to_owned(),
+        property: "--poison-nan-txn".to_owned(),
         value: zenui_css::value::CssValue::Number(f64::NAN),
         raw_value: "NaN".to_owned(),
         important: false,
@@ -200,7 +200,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         Err(DeclInternError::NonFiniteNumber)
     );
     assert!(
-        !super::property::is_custom_interned("--poison-nan-round6"),
+        !super::property::is_custom_interned("--poison-nan-txn"),
         "failed Value conversion must not intern custom property name"
     );
 
@@ -291,7 +291,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
             .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&single_sel_sup));
 
-    // Round-7：标准简写 `font`/`list-style`/`border-inline-start` 可驻留为 `Decl`，且
+    // 标准简写 `font`/`list-style`/`border-inline-start` 可驻留为 `Decl`，且
     // `text-wrap-mode: balance` / `text-wrap: balance bogus` 闭默认返回 Unsupported。
     for std_decl in [
         "font: inherit",
@@ -315,7 +315,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         CapabilityStatus::Deferred { step: "S08", .. }
     ));
 
-    // Round-8：注释分隔 `@supports` 边界、`(not: flex)`、`!important`、`text-wrap: auto`、
+    // 注释分隔 `@supports` 边界、`(not: flex)`、`!important`、`text-wrap: auto`、
     // `text-decoration-line` / `outline-style` 精确分级与 `outline-color: auto`。
     let eval_sup = |raw: &str| {
         let c = zenui_css::at_rule::parse_supports_condition(raw, SelectorProfile::Restricted)
@@ -362,7 +362,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     ));
     assert!(check_decl("outline-color: auto").is_ok());
 
-    // Round-9：转义科学计数法维度、自定义属性顶层 `!`、裸 `--`、border/outline 简写精确分级与 `calc(-1px)` 夹紧语义。
+    // 转义科学计数法维度、自定义属性顶层 `!`、裸 `--`、border/outline 简写精确分级与 `calc(-1px)` 夹紧语义。
     assert!(!eval_sup(r"(opacity: 0\65 0)"));
     assert!(!eval_sup(r"(padding: 1\65 1px)"));
     assert!(!eval_sup(r"(opacity: 1\65 -1)"));
@@ -403,7 +403,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     assert!(check_decl("padding: calc(-1px)").is_ok());
     assert!(check_decl("transition-duration: calc(-1s)").is_ok());
 
-    // Round-10：`\<newline>` 坏转义在 `@supports` 中保持 false、裸 `--` 禁止经 `Decl::try_from_parsed`
+    // `\<newline>` 坏转义在 `@supports` 中保持 false、裸 `--` 禁止经 `Decl::try_from_parsed`
     // 驻留或作为 S01 过渡目标、`outline` `auto` 归入 `<outline-style>`、`text-decoration` 槽位唯一性，
     // 以及多值/简写非法项优先返回 `Unsupported`。
     assert!(!eval_sup("selector(.\\\na)"));
@@ -524,7 +524,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
 }
 
 #[test]
-fn round11_preserves_whitespace_boundaries_and_closes_capability_gaps() {
+fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
     use zenui_css::parser::parse_inline_style;
     use zenui_css::value::{CalcExpr, CssValue, parse_value};
 
@@ -706,7 +706,7 @@ fn round11_preserves_whitespace_boundaries_and_closes_capability_gaps() {
 }
 
 #[test]
-fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
+fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     use zenui_css::at_rule::parse_supports_condition;
     use zenui_css::parser::parse_inline_style;
     use zenui_css::selector::SelectorProfile;
@@ -863,7 +863,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         CapabilityStatus::Deferred { step: "S02", .. }
     ));
 
-    // 5. Round-13：非 `calc()` 的 `±infinity` 拒绝驻留、`calc(infinity * 1px)` 保持合法、
+    // 5. 非 `calc()` 的 `±infinity` 拒绝驻留、`calc(infinity * 1px)` 保持合法、
     // `repeat()` / `steps()` `<integer>` 严格记号校验、`transition: var(--dur) -150ms`、
     // `background` 逐层语法分级与 `color-mix(in display-p3, ...)` / `hwb(0 0 0)` 放行。
     for non_finite in [
@@ -889,7 +889,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
     let inf_custom = zenui_css::parser::ParsedDeclaration {
-        property: "--poison-inf-round13".to_owned(),
+        property: "--poison-inf-txn".to_owned(),
         raw_value: "inf".to_owned(),
         value: CssValue::Number(f64::INFINITY),
         important: false,
@@ -898,7 +898,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         Decl::try_from_parsed(&inf_custom),
         Err(DeclInternError::NonFiniteNumber)
     );
-    assert!(!super::property::is_custom_interned("--poison-inf-round13"));
+    assert!(!super::property::is_custom_interned("--poison-inf-txn"));
     let rounded_full = &parse_inline_style("border-radius: calc(infinity * 1px)").unwrap()[0];
     assert!(matches!(
         Decl::try_from_parsed(rounded_full).unwrap().value,
@@ -1020,7 +1020,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         &parse_supports_condition("(color: var(--x,,))", SelectorProfile::Restricted).unwrap()
     ));
 
-    // Round-15：整数上下文 `calc()` 拒绝非有限/越界常量结果（保留动态 `var()` 与长度 `calc(infinity * 1px)`），
+    // 整数上下文 `calc()` 拒绝非有限/越界常量结果（保留动态 `var()` 与长度 `calc(infinity * 1px)`），
     // `animation` 拒绝明显非法字面量并保留合法延后简写。
     for bad_r15 in [
         "z-index: calc(infinity)",
@@ -1040,7 +1040,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "animation: -1s -2s fade",
         "animation: default 1s",
         "animation: steps(2.0) 1s fade",
-        // Round-16：全量数值/色道/百分比 `calc()` 非有限与 `NaN`、`cubic-bezier` 常量 x 越界。
+        // 全量数值/色道/百分比 `calc()` 非有限与 `NaN`、`cubic-bezier` 常量 x 越界。
         "flex-grow: calc(infinity)",
         "flex-grow: calc(infinity - infinity)",
         "flex-shrink: calc(-infinity)",
@@ -1115,7 +1115,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
 
-    // Round-18：跨单位常量折叠、禁止 `<number> + <percentage>`、`flex`/`aspect-ratio`/`transition`/
+    // 跨单位常量折叠、禁止 `<number> + <percentage>`、`flex`/`aspect-ratio`/`transition`/
     // `linear()`/`<auto-repeat>`/`<bg-position>`/`var()` 回退值与 `@supports` 全量回归。
     for bad_r18 in [
         // 混合可换算单位常量 `calc()` 非有限/NaN

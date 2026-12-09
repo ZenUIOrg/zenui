@@ -208,7 +208,7 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
     let space_fb = parse_value("var(--x, )").unwrap();
     assert_ne!(empty_fb, space_fb);
 
-    // Round-16：CSS Values 4 `calc()` 无一元 `+`/`-` 运算符，带符号数字/维度/关键字须作为单个词法单元。
+    // CSS Values 4 `calc()` 无一元 `+`/`-` 运算符，带符号数字/维度/关键字须作为单个词法单元。
     for bad_calc in [
         "calc(- 1px)",
         "calc(+ 1px)",
@@ -236,7 +236,7 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         assert!(parse_value(ok_calc).is_ok(), "`{ok_calc}` should parse");
     }
 
-    // Round-18：传统逗号 `rgb()`/`hsl()` 中 `calc()` 的同质性/类型严格校验与 `color-mix()` 通道校验。
+    // 传统逗号 `rgb()`/`hsl()` 中 `calc()` 的同质性/类型严格校验与 `color-mix()` 通道校验。
     for bad_color in [
         "rgb(255, 0, calc(50%))",
         "rgb(255, 0, calc(50% + 10%))",

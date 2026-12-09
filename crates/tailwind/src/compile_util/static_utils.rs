@@ -508,7 +508,18 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "snap-center" => d("scroll-snap-align", "center"),
         "appearance-none" => d("appearance", "none"),
         "appearance-auto" => d("appearance", "auto"),
+        "filter" => d("filter", FILTER_VALUE),
         "filter-none" => d("filter", "none"),
+        "blur" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-blur", "blur(8px)"),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
+        "blur-none" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-blur", " "),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
         "grayscale" => vec![
             AstNode::decl("--tw-grayscale", "grayscale(100%)"),
             AstNode::decl("filter", FILTER_VALUE),
@@ -532,6 +543,48 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "sepia-0" => vec![
             AstNode::decl("--tw-sepia", "sepia(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
+        ],
+        "backdrop-filter" => d("backdrop-filter", BACKDROP_FILTER_VALUE),
+        "backdrop-filter-none" => d("backdrop-filter", "none"),
+        "backdrop-blur" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-blur", "blur(8px)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-blur-none" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-blur", " "),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-grayscale" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-grayscale", "grayscale(100%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-grayscale-0" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-grayscale", "grayscale(0%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-invert" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-invert", "invert(100%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-invert-0" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-invert", "invert(0%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-sepia" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-sepia", "sepia(100%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+        ],
+        "backdrop-sepia-0" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-backdrop-sepia", "sepia(0%)"),
+            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
         ],
         "outline-solid" => vec![
             AstNode::decl("--tw-outline-style", "solid"),
@@ -658,5 +711,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
 
 pub(super) const BOX_SHADOW_VALUE: &str = "var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)";
 pub(super) const FILTER_VALUE: &str = "var(--tw-blur, ) var(--tw-brightness, ) var(--tw-contrast, ) var(--tw-grayscale, ) var(--tw-hue-rotate, ) var(--tw-invert, ) var(--tw-saturate, ) var(--tw-sepia, ) var(--tw-drop-shadow, )";
+pub(super) const BACKDROP_FILTER_VALUE: &str = "var(--tw-backdrop-blur, ) var(--tw-backdrop-brightness, ) var(--tw-backdrop-contrast, ) var(--tw-backdrop-grayscale, ) var(--tw-backdrop-hue-rotate, ) var(--tw-backdrop-invert, ) var(--tw-backdrop-opacity, ) var(--tw-backdrop-saturate, ) var(--tw-backdrop-sepia, )";
 pub(super) const TRANSFORM_VALUE: &str = "var(--tw-rotate-x, ) var(--tw-rotate-y, ) var(--tw-rotate-z, ) var(--tw-skew-x, ) var(--tw-skew-y, )";
 const FONT_VARIANT_NUMERIC_VALUE: &str = "var(--tw-ordinal, ) var(--tw-slashed-zero, ) var(--tw-numeric-figure, ) var(--tw-numeric-spacing, ) var(--tw-numeric-fraction, )";
