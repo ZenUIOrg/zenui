@@ -3,8 +3,8 @@
 use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, SelectorList,
-    SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
+    ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
+    parse_selector_list,
 };
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{
@@ -524,8 +524,14 @@ fn check_single_pseudo_selector(
         ));
     }
     matrix.check_selector_css(wrapped, false)?;
-    if in_has {
-        check_restricted_selector_list(&list, label, true)?;
+    if in_has && selector_list_contains_has(&list) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "nested `:has()` selectors are not supported",
+                suggestion: "flatten the `:has()` condition onto a single ancestor",
+            },
+        ));
     }
     Ok(())
 }
@@ -901,112 +907,87 @@ fn check_arbitrary_variant(
         );
     }
 
-    let list = parse_selector_list(trimmed, SelectorProfile::FullCascade).map_err(|_| {
-        CapabilityError::new(
-            format!("[{selector}]"),
-            CapabilityStatus::Unsupported {
-                reason: "arbitrary variant selector is not supported in ZenUI",
-                suggestion: "use supported pseudo-classes, ZenUI element names, or data/aria attributes",
-            },
-        )
-    })?;
     matrix.check_selector_css(trimmed, true)?;
-    check_restricted_selector_list(&list, selector, in_has)
-}
-
-fn check_restricted_selector_list(
-    list: &SelectorList,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    for sel in &list.selectors {
-        check_restricted_complex(sel, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_complex(
-    sel: &ComplexSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    check_restricted_compound(&sel.head, raw_label, in_has)?;
-    for (_, compound) in &sel.tail {
-        check_restricted_compound(compound, raw_label, in_has)?;
-    }
-    Ok(())
-}
-
-fn check_restricted_compound(
-    compound: &CompoundSelector,
-    raw_label: &str,
-    in_has: bool,
-) -> Result<(), CapabilityError> {
-    if let Some(ElementSelector::Tag(tag)) = &compound.element
-        && !ZENUI_ELEMENTS.contains(&tag.as_str())
-    {
-        return Err(CapabilityError::new(
-            format!("[{raw_label}]"),
-            CapabilityStatus::Unsupported {
-                reason: "arbitrary variant references an HTML tag outside ZenUI's element vocabulary",
-                suggestion: "use a ZenUI element (`view`, `text`, `button`, `checkbox`, `text-input`, `icon`, `image`, `overlay`, `form`) or a class/data selector",
-            },
-        ));
-    }
-    for simple in &compound.simples {
-        if let SimpleSelector::PseudoClass(pc) = simple {
-            match pc {
-                PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items) => {
-                    for item in items {
-                        if !item.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                format!("[{raw_label}]"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "combinators inside `:not()`/`:is()`/`:where()` are not allowed in ZenUI's restricted selector profile",
-                                    suggestion: "move combinators outside the functional pseudo-class",
-                                },
-                            ));
-                        }
-                        check_restricted_complex(item, raw_label, in_has)?;
-                    }
-                }
-                PseudoClass::Has(rels) => {
-                    if in_has {
-                        return Err(CapabilityError::new(
-                            format!("[{raw_label}]"),
-                            CapabilityStatus::Unsupported {
-                                reason: "nested `:has()` selectors are not supported",
-                                suggestion: "flatten the `:has()` condition onto a single ancestor",
-                            },
-                        ));
-                    }
-                    for rel in rels {
-                        if matches!(rel.leading, Some(Combinator::SubsequentSibling)) {
-                            return Err(CapabilityError::new(
-                                format!("[{raw_label}]"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "general sibling `~` inside `:has()` is not supported",
-                                    suggestion: "use descendant, child `>`, or next-sibling `+` inside `:has()`",
-                                },
-                            ));
-                        }
-                        if !rel.selector.tail.is_empty() {
-                            return Err(CapabilityError::new(
-                                format!("[{raw_label}]"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`:has()` only accepts a single compound selector, `> compound`, or `+ compound` in ZenUI",
-                                    suggestion: "simplify the `:has()` argument to one compound selector",
-                                },
-                            ));
-                        }
-                        check_restricted_complex(&rel.selector, raw_label, true)?;
-                    }
-                }
-                _ => {}
-            }
+    if in_has {
+        let list = parse_selector_list(trimmed, SelectorProfile::FullCascade).map_err(|_| {
+            CapabilityError::new(
+                format!("[{selector}]"),
+                CapabilityStatus::Unsupported {
+                    reason: "arbitrary variant selector is not supported in ZenUI",
+                    suggestion: "use supported pseudo-classes, ZenUI element names, or data/aria attributes",
+                },
+            )
+        })?;
+        if selector_list_contains_has(&list) {
+            return Err(CapabilityError::new(
+                format!("[{selector}]"),
+                CapabilityStatus::Unsupported {
+                    reason: "nested `:has()` selectors are not supported",
+                    suggestion: "flatten the `:has()` condition onto a single ancestor",
+                },
+            ));
         }
     }
     Ok(())
+}
+
+fn selector_list_contains_has(list: &SelectorList) -> bool {
+    list.selectors.iter().any(complex_contains_has)
+}
+
+fn complex_contains_has(sel: &ComplexSelector) -> bool {
+    compound_contains_has(&sel.head) || sel.tail.iter().any(|(_, c)| compound_contains_has(c))
+}
+
+fn compound_contains_has(compound: &CompoundSelector) -> bool {
+    compound.simples.iter().any(|simple| match simple {
+        SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
+        SimpleSelector::PseudoClass(
+            PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items),
+        ) => items.iter().any(complex_contains_has),
+        _ => false,
+    })
+}
+
+/// 将任意声明属性名经 CSS 词法解码为单个标识符，拒绝空白/多 token/非法字符与裸 `--`。
+fn decode_single_property_ident(property: &str) -> Result<String, CapabilityError> {
+    let tokens = tokenize(property).map_err(|_| {
+        CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "invalid CSS property name",
+                suggestion: "provide a single valid CSS property identifier",
+            },
+        )
+    })?;
+    let [tok] = tokens.as_slice() else {
+        return Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "CSS property name must be a single identifier",
+                suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
+            },
+        ));
+    };
+    let CssToken::Ident(decoded) = &tok.token else {
+        return Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "CSS property name must be a single identifier",
+                suggestion: "provide a single valid CSS property identifier",
+            },
+        ));
+    };
+    if decoded == "--" {
+        return Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "bare `--` is not a valid custom property name",
+                suggestion: "use a custom property name with at least one character after `--`",
+            },
+        ));
+    }
+    Ok(decoded.clone())
 }
 
 fn check_pe(matrix: CapabilityMatrix, pe_name: &str, label: &str) -> Result<(), CapabilityError> {
@@ -1034,9 +1015,12 @@ pub(crate) fn check_ast_nodes_capability(
                 let Some(val) = value else {
                     continue;
                 };
+                // 先按 CSS 词法解码单个属性标识符，防止十六进制转义或注释拼写变体绕过
+                // `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时使合法转义标准属性按真实属性名校验。
+                let decoded_prop = decode_single_property_ident(property)?;
                 if forbid_container_type
-                    && (property.eq_ignore_ascii_case("container-type")
-                        || property.eq_ignore_ascii_case("container"))
+                    && (decoded_prop.eq_ignore_ascii_case("container-type")
+                        || decoded_prop.eq_ignore_ascii_case("container"))
                 {
                     return Err(CapabilityError::new(
                         property.clone(),
@@ -1046,30 +1030,19 @@ pub(crate) fn check_ast_nodes_capability(
                         },
                     ));
                 }
-                if check_tailwind_internal_prop(property, val, matrix)? {
+                if check_tailwind_internal_prop(&decoded_prop, val, matrix)? {
                     continue;
                 }
-                // 先按名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表，
+                // 先按解码后的名称无驻留检查属性准入状态，避免被拒的未知属性污染全局属性驻留表，
                 // 再统一由 Tier-1 `check_declaration_css` 完成单声明解析、分号/`!important` 与值级门禁。
-                let status = matrix.property_name_status(property);
+                let status = matrix.property_name_status(&decoded_prop);
                 if !status.is_supported() {
                     return Err(CapabilityError::new(property.clone(), status));
                 }
                 matrix.check_declaration_css(property, val)?;
             }
             AstNode::Rule { selector, nodes } => {
-                let list =
-                    parse_selector_list(selector, SelectorProfile::FullCascade).map_err(|_| {
-                        CapabilityError::new(
-                            selector.clone(),
-                            CapabilityStatus::Unsupported {
-                                reason: "malformed nested rule selector in utility",
-                                suggestion: "use a supported utility or selector syntax",
-                            },
-                        )
-                    })?;
                 matrix.check_selector_css(selector, true)?;
-                check_restricted_selector_list(&list, selector, false)?;
                 check_ast_nodes_capability(nodes, matrix, true)?;
             }
             AstNode::AtRule {

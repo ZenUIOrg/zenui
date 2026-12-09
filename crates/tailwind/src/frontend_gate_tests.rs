@@ -1008,7 +1008,35 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         bd_bright[1].0 == "backdrop-filter"
             && bd_bright[1].1.contains("var(--tw-backdrop-brightness, )")
     );
-    let mut custom_blur_ds = DesignSystem::with_theme_overrides(&[("--blur", "12px")]);
+    // 默认主题下 `@theme default inline reference` 变量（`--blur`、`--radius`、`--max-width-prose`、`--drop-shadow`、`--shadow`）
+    // 必须内联字面值而非引用未发出的 `var(...)`；显式覆写后才转为 `var(...)`；缺失的自定义主题返回 `None`。
+    assert_eq!(
+        decl_pairs(&mut ds, "blur")[0],
+        ("--tw-blur".to_owned(), "blur(8px)".to_owned())
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "backdrop-blur")[0],
+        ("--tw-backdrop-blur".to_owned(), "blur(8px)".to_owned())
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "rounded"),
+        vec![("border-radius".to_owned(), "0.25rem".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut ds, "max-w-prose"),
+        vec![("max-width".to_owned(), "65ch".to_owned())]
+    );
+    assert!(ds.compile_candidate("shadow").is_some());
+    assert!(ds.compile_candidate("inset-shadow").is_none());
+
+    let mut custom_blur_ds = DesignSystem::with_theme_overrides(&[
+        ("--blur", "12px"),
+        ("--radius", "8px"),
+        ("--max-width-prose", "70ch"),
+        ("--drop-shadow", "0 2px 4px #111"),
+        ("--drop-shadow-multi", "0 1px 2px #000, 0 2px 4px #111"),
+        ("--inset-shadow", "inset 0 1px 2px #000"),
+    ]);
     assert_eq!(
         decl_pairs(&mut custom_blur_ds, "blur")[0],
         ("--tw-blur".to_owned(), "blur(var(--blur))".to_owned())
@@ -1019,6 +1047,137 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "--tw-backdrop-blur".to_owned(),
             "blur(var(--blur))".to_owned()
         )
+    );
+    assert_eq!(
+        decl_pairs(&mut custom_blur_ds, "rounded"),
+        vec![("border-radius".to_owned(), "var(--radius)".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut custom_blur_ds, "max-w-prose"),
+        vec![("max-width".to_owned(), "var(--max-width-prose)".to_owned())]
+    );
+    assert_eq!(
+        decl_pairs(&mut custom_blur_ds, "drop-shadow")[1],
+        (
+            "--tw-drop-shadow".to_owned(),
+            "drop-shadow(var(--drop-shadow))".to_owned()
+        )
+    );
+    let ds_multi_named = decl_pairs(&mut custom_blur_ds, "drop-shadow-multi");
+    assert_eq!(
+        ds_multi_named[0],
+        (
+            "--tw-drop-shadow-size".to_owned(),
+            "drop-shadow(0 1px 2px var(--tw-drop-shadow-color, #000)) drop-shadow(0 2px 4px var(--tw-drop-shadow-color, #111))".to_owned()
+        )
+    );
+    assert_eq!(
+        ds_multi_named[1],
+        (
+            "--tw-drop-shadow".to_owned(),
+            "var(--tw-drop-shadow-size)".to_owned()
+        )
+    );
+    assert!(custom_blur_ds.compile_candidate("inset-shadow").is_some());
+
+    let mut minimal_theme_ds = DesignSystem::with_theme(&[("--spacing", "0.25rem")]);
+    for absent_bare in ["blur", "backdrop-blur", "rounded", "drop-shadow", "shadow"] {
+        assert!(
+            minimal_theme_ds.compile_candidate(absent_bare).is_none(),
+            "`{absent_bare}` must return None when its theme variable is absent"
+        );
+    }
+
+    // `drop-shadow-*` 透明度修饰符、多层阴影拆分与 `(shadow:--var)` / `[shadow:var(...)]` 回归。
+    let ds_md_50 = decl_pairs(&mut ds, "drop-shadow-md/50");
+    assert_eq!(
+        ds_md_50[0],
+        ("--tw-drop-shadow-alpha".to_owned(), "50%".to_owned())
+    );
+    assert_eq!(
+        ds_md_50[2],
+        (
+            "--tw-drop-shadow".to_owned(),
+            "var(--tw-drop-shadow-size)".to_owned()
+        )
+    );
+    let ds_bare_50 = decl_pairs(&mut ds, "drop-shadow/50");
+    assert_eq!(
+        ds_bare_50[0],
+        ("--tw-drop-shadow-alpha".to_owned(), "50%".to_owned())
+    );
+    assert_eq!(
+        ds_bare_50[2],
+        (
+            "--tw-drop-shadow".to_owned(),
+            "var(--tw-drop-shadow-size)".to_owned()
+        )
+    );
+    let ds_multi_arb = decl_pairs(&mut ds, "drop-shadow-[0_1px_2px_#000,0_2px_4px_#111]");
+    assert_eq!(
+        ds_multi_arb[0],
+        (
+            "--tw-drop-shadow-size".to_owned(),
+            "drop-shadow(0 1px 2px var(--tw-drop-shadow-color, #000)) drop-shadow(0 2px 4px var(--tw-drop-shadow-color, #111))".to_owned()
+        )
+    );
+    for typed_var_ds in [
+        "drop-shadow-(shadow:--my-shadow)",
+        "drop-shadow-[shadow:var(--my-shadow)]",
+    ] {
+        let pairs = decl_pairs(&mut ds, typed_var_ds);
+        assert_eq!(
+            pairs[0],
+            (
+                "--tw-drop-shadow-size".to_owned(),
+                "drop-shadow(var(--my-shadow))".to_owned()
+            ),
+            "`{typed_var_ds}` must not append a duplicate fallback color"
+        );
+    }
+
+    // `bg-[hsl(var(--primary))]/50` 生成的 `color-mix()` 在 `CURRENT` 下可完整通过。
+    assert!(
+        ds.compile_checked("bg-[hsl(var(--primary))]/50", CapabilityMatrix::CURRENT)
+            .expect("bg-[hsl(var(--primary))]/50 must pass CURRENT")
+            .is_some()
+    );
+
+    // 转义或注释拼写不能绕过 `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时合法转义标准属性放行。
+    for escaped_deferred in [
+        r"[--tw-border-\73tyle:dashed]",
+        r"[--tw-border-\000073tyle:dashed]",
+        r"[--tw-border-\style:dashed]",
+        "[--tw-border-style/**/:dashed]",
+        "[--tw-shadow/**/:0_0_#000]",
+    ] {
+        let err = ds
+            .compile_checked(escaped_deferred, CapabilityMatrix::CURRENT)
+            .expect_err(&format!(
+                "escaped/commented `{escaped_deferred}` must not bypass --tw-* gate"
+            ));
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
+            "`{escaped_deferred}` expected Deferred(S03), got {err:?}"
+        );
+    }
+    assert!(
+        ds.compile_checked(r"[--tw-border-\73tyle:solid]", CapabilityMatrix::CURRENT)
+            .expect("valid S01 value on escaped --tw-border-style must pass")
+            .is_some()
+    );
+    assert!(
+        ds.compile_checked(
+            r"hover:[\63ontainer-type:inline-size]",
+            CapabilityMatrix::CURRENT
+        )
+        .is_err(),
+        "escaped conditional container-type must remain forbidden"
+    );
+    assert!(
+        ds.compile_checked(r"[\63olor:red]", CapabilityMatrix::CURRENT)
+            .expect("valid escaped standard property must pass CURRENT")
+            .is_some()
     );
 
     // 全部 79 项内置 Tailwind `--tw-*` `@property` 定义均通过 `CURRENT` 样式表注册校验。

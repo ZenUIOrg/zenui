@@ -7,7 +7,9 @@ use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
-    CalcExpected, is_color_value, is_finite_calc_expected, is_static_length_value,
+    CalcExpected, as_ident_lower, is_angle_value, is_color_value, is_finite_calc_expected,
+    is_finite_number, is_length_percentage, is_length_value, is_non_negative_length_value,
+    is_number_or_percentage, is_static_length_value, top_level_numbers_are_integers,
     value_contains_var,
 };
 use super::capability_values::as_custom_ident_lower;
@@ -400,46 +402,46 @@ fn is_computationally_independent(val: &CssValue) -> bool {
     }
 }
 
-fn is_strict_integer_token(raw: &str) -> bool {
-    let Ok(tokens) = tokenize(raw) else {
-        return false;
-    };
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    matches!(non_ws.as_slice(), [CssToken::Number { is_int: true, .. }])
+fn is_transform_angle_arg(v: &CssValue) -> bool {
+    is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
 }
 
 fn is_transform_fn(v: &CssValue) -> bool {
-    matches!(
-        v,
-        CssValue::Function { name, .. } if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "translate"
-                | "translatex"
-                | "translatey"
-                | "translatez"
-                | "translate3d"
-                | "scale"
-                | "scalex"
-                | "scaley"
-                | "scalez"
-                | "scale3d"
-                | "rotate"
-                | "rotatex"
-                | "rotatey"
-                | "rotatez"
-                | "rotate3d"
-                | "skew"
-                | "skewx"
-                | "skewy"
-                | "matrix"
-                | "matrix3d"
-                | "perspective"
-        )
-    )
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "translate" => (1..=2).contains(&args.len()) && args.iter().all(is_length_percentage),
+        "translatex" | "translatey" => args.len() == 1 && is_length_percentage(&args[0]),
+        "translatez" => args.len() == 1 && is_length_value(&args[0]),
+        "translate3d" => {
+            args.len() == 3
+                && is_length_percentage(&args[0])
+                && is_length_percentage(&args[1])
+                && is_length_value(&args[2])
+        }
+        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
+        "scalex" | "scaley" | "scalez" => args.len() == 1 && is_number_or_percentage(&args[0]),
+        "scale3d" => args.len() == 3 && args.iter().all(is_number_or_percentage),
+        "rotate" | "rotatex" | "rotatey" | "rotatez" => {
+            args.len() == 1 && is_transform_angle_arg(&args[0])
+        }
+        "rotate3d" => {
+            args.len() == 4
+                && args[..3].iter().all(is_finite_number)
+                && is_transform_angle_arg(&args[3])
+        }
+        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
+        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
+        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
+        "matrix3d" => args.len() == 16 && args.iter().all(is_finite_number),
+        "perspective" => {
+            args.len() == 1
+                && (as_ident_lower(&args[0]).as_deref() == Some("none")
+                    || is_non_negative_length_value(&args[0]))
+        }
+        _ => false,
+    }
 }
 
 fn is_url_value(v: &CssValue) -> bool {
@@ -450,7 +452,7 @@ fn is_image_value(v: &CssValue) -> bool {
     is_url_value(v)
         || matches!(
             v,
-            CssValue::Function { name, .. } if matches!(
+            CssValue::Function { name, args } if !args.is_empty() && matches!(
                 name.to_ascii_lowercase().as_str(),
                 "linear-gradient"
                     | "repeating-linear-gradient"
@@ -458,15 +460,125 @@ fn is_image_value(v: &CssValue) -> bool {
                     | "repeating-radial-gradient"
                     | "conic-gradient"
                     | "repeating-conic-gradient"
+                    | "image-set"
             )
         )
 }
 
-fn matches_single_syntax_type(
-    dt: &SyntaxDataType,
-    v: &CssValue,
-    raw_if_single: Option<&str>,
+/// 按 CSS Properties & Values Level 1 对字面 `<custom-ident>` 执行码点级大小写敏感匹配，
+/// 直接校验原始词法流，避免 `parse_value` 对命名色/`currentColor`/系统色的小写归一化破坏匹配语义。
+fn matches_literal_ident_component(
+    expected: &str,
+    multiplier: SyntaxMultiplier,
+    raw: &str,
 ) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let non_ws: Vec<&CssToken> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, CssToken::Whitespace))
+        .collect();
+    match multiplier {
+        SyntaxMultiplier::Single => {
+            matches!(non_ws.as_slice(), [CssToken::Ident(actual)] if actual == expected)
+        }
+        SyntaxMultiplier::Plus => {
+            !non_ws.is_empty()
+                && non_ws
+                    .iter()
+                    .all(|tok| matches!(tok, CssToken::Ident(actual) if actual == expected))
+        }
+        SyntaxMultiplier::Hash => {
+            if non_ws.is_empty() {
+                return false;
+            }
+            let mut expect_ident = true;
+            for tok in &non_ws {
+                if expect_ident {
+                    if !matches!(tok, CssToken::Ident(actual) if actual == expected) {
+                        return false;
+                    }
+                } else if !matches!(tok, CssToken::Comma) {
+                    return false;
+                }
+                expect_ident = !expect_ident;
+            }
+            !expect_ident
+        }
+    }
+}
+
+/// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性：
+/// 必须可词法化、分隔符配对平衡、不含 `BadString`/`BadUrl`、不含顶层 `;`、
+/// 不含 `var()` 且顶层非 CSS-wide 关键字。
+/// 按 CSS Properties & Values 1，通用语法以原始 token 流存储而不触发长度/字体计算，
+/// 因此 `1em` / `calc(1em + 1px)` 在 `syntax: "*"` 下属于计算独立（与 Chrome 一致）。
+fn is_valid_universal_initial_value(raw_init: &str) -> bool {
+    let Ok(toks) = tokenize(raw_init) else {
+        return false;
+    };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        Paren,
+        Bracket,
+        Brace,
+    }
+    let mut stack = Vec::new();
+    let mut non_ws_count = 0usize;
+    let mut single_ident: Option<&str> = None;
+    for tok in &toks {
+        match &tok.token {
+            CssToken::Whitespace => continue,
+            CssToken::Semicolon if stack.is_empty() => return false,
+            CssToken::Function(f) => {
+                if f.eq_ignore_ascii_case("var") {
+                    return false;
+                }
+                stack.push(Delim::Paren);
+            }
+            CssToken::LeftParen => stack.push(Delim::Paren),
+            CssToken::LeftBracket => stack.push(Delim::Bracket),
+            CssToken::LeftBrace => stack.push(Delim::Brace),
+            CssToken::RightParen => {
+                if stack.pop() != Some(Delim::Paren) {
+                    return false;
+                }
+            }
+            CssToken::RightBracket => {
+                if stack.pop() != Some(Delim::Bracket) {
+                    return false;
+                }
+            }
+            CssToken::RightBrace => {
+                if stack.pop() != Some(Delim::Brace) {
+                    return false;
+                }
+            }
+            CssToken::Ident(ident) if non_ws_count == 0 => {
+                single_ident = Some(ident.as_str());
+            }
+            _ => {}
+        }
+        non_ws_count += 1;
+    }
+    if !stack.is_empty() {
+        return false;
+    }
+    if non_ws_count == 1
+        && let Some(ident) = single_ident
+        && matches!(
+            ident.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn matches_single_syntax_type(dt: &SyntaxDataType, v: &CssValue) -> bool {
     match dt {
         SyntaxDataType::Length => match v {
             CssValue::Dimension { value, unit } => {
@@ -485,8 +597,8 @@ fn matches_single_syntax_type(
             _ => false,
         },
         SyntaxDataType::LengthPercentage => {
-            matches_single_syntax_type(&SyntaxDataType::Length, v, None)
-                || matches_single_syntax_type(&SyntaxDataType::Percentage, v, None)
+            matches_single_syntax_type(&SyntaxDataType::Length, v)
+                || matches_single_syntax_type(&SyntaxDataType::Percentage, v)
                 || matches!(
                     v,
                     CssValue::Calc(expr)
@@ -500,11 +612,7 @@ fn matches_single_syntax_type(
             _ => false,
         },
         SyntaxDataType::Integer => match v {
-            CssValue::Number(n) => {
-                n.is_finite()
-                    && n.fract() == 0.0
-                    && raw_if_single.is_none_or(is_strict_integer_token)
-            }
+            CssValue::Number(n) => n.is_finite() && n.fract() == 0.0,
             CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Number),
             _ => false,
         },
@@ -543,20 +651,19 @@ fn matches_single_syntax_type(
         SyntaxDataType::CustomIdent => {
             as_custom_ident_lower(v).is_some_and(|ident| ident != "default")
         }
-        SyntaxDataType::LiteralIdent(expected) => match v {
-            CssValue::Ident(actual) => actual == expected,
-            CssValue::Color(CssColor::Named { name, .. }) => *name == expected.as_str(),
-            CssValue::Color(CssColor::CurrentColor) => {
-                expected.eq_ignore_ascii_case("currentcolor") && expected == "currentcolor"
-            }
-            _ => raw_if_single.is_some_and(|raw| raw.trim_ascii() == expected),
-        },
+        SyntaxDataType::LiteralIdent(_) => false,
     }
 }
 
 fn matches_syntax_component(comp: &SyntaxComponent, val: &CssValue, raw: &str) -> bool {
+    if let SyntaxDataType::LiteralIdent(expected) = &comp.data_type {
+        return matches_literal_ident_component(expected, comp.multiplier, raw);
+    }
+    if matches!(comp.data_type, SyntaxDataType::Integer) && !top_level_numbers_are_integers(raw) {
+        return false;
+    }
     match comp.multiplier {
-        SyntaxMultiplier::Single => matches_single_syntax_type(&comp.data_type, val, Some(raw)),
+        SyntaxMultiplier::Single => matches_single_syntax_type(&comp.data_type, val),
         SyntaxMultiplier::Plus => match val {
             CssValue::List {
                 separator: ListSeparator::Space,
@@ -565,14 +672,14 @@ fn matches_syntax_component(comp: &SyntaxComponent, val: &CssValue, raw: &str) -
                 !items.is_empty()
                     && items
                         .iter()
-                        .all(|item| matches_single_syntax_type(&comp.data_type, item, None))
+                        .all(|item| matches_single_syntax_type(&comp.data_type, item))
             }
             CssValue::List {
                 separator: ListSeparator::Comma,
                 ..
             }
             | CssValue::Empty => false,
-            other => matches_single_syntax_type(&comp.data_type, other, Some(raw)),
+            other => matches_single_syntax_type(&comp.data_type, other),
         },
         SyntaxMultiplier::Hash => match val {
             CssValue::List {
@@ -582,10 +689,10 @@ fn matches_syntax_component(comp: &SyntaxComponent, val: &CssValue, raw: &str) -
                 !items.is_empty()
                     && items
                         .iter()
-                        .all(|item| matches_single_syntax_type(&comp.data_type, item, None))
+                        .all(|item| matches_single_syntax_type(&comp.data_type, item))
             }
             CssValue::Empty => false,
-            other => matches_single_syntax_type(&comp.data_type, other, Some(raw)),
+            other => matches_single_syntax_type(&comp.data_type, other),
         },
     }
 }
@@ -631,24 +738,16 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
     };
     match parsed_syntax {
         ParsedPropertySyntax::Universal => {
-            if let Some(raw_init) = rule.initial_value.as_deref() {
-                let has_var_token = tokenize(raw_init).is_ok_and(|toks| {
-                    toks.iter().any(|t| {
-                        matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("var"))
-                    })
-                });
-                let is_wide_or_var = parse_value(raw_init).is_ok_and(|parsed_val| {
-                    value_contains_var(&parsed_val) || matches!(parsed_val, CssValue::Wide(_))
-                });
-                if has_var_token || is_wide_or_var {
-                    return Err(CapabilityError::new(
-                        format!("{target} (initial-value: {raw_init})"),
-                        CapabilityStatus::Unsupported {
-                            reason: "`@property initial-value` cannot contain `var()` or CSS-wide keywords",
-                            suggestion: "provide a static initial value or omit `initial-value` for `syntax: \"*\"`",
-                        },
-                    ));
-                }
+            if let Some(raw_init) = rule.initial_value.as_deref()
+                && !is_valid_universal_initial_value(raw_init)
+            {
+                return Err(CapabilityError::new(
+                    format!("{target} (initial-value: {raw_init})"),
+                    CapabilityStatus::Unsupported {
+                        reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
+                        suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
+                    },
+                ));
             }
             Ok(())
         }

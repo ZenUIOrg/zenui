@@ -196,13 +196,46 @@ impl CapabilityMatrix {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return CapabilityStatus::Supported;
         }
-        if PropertyId::is_valid_custom_name(property) {
-            return CapabilityStatus::Supported;
-        }
-        let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(property.to_ascii_lowercase())
+        let decoded: std::borrow::Cow<'_, str> = if property.contains('\\')
+            || property.contains("/*")
+        {
+            match zenui_css::lexer::tokenize(property) {
+                Ok(tokens) => match tokens.as_slice() {
+                    [tok] => match &tok.token {
+                        zenui_css::lexer::CssToken::Ident(name) => {
+                            std::borrow::Cow::Owned(name.clone())
+                        }
+                        _ => {
+                            return CapabilityStatus::Unsupported {
+                                reason: "invalid CSS property name",
+                                suggestion: "provide a single valid CSS property identifier",
+                            };
+                        }
+                    },
+                    _ => {
+                        return CapabilityStatus::Unsupported {
+                            reason: "CSS property name must be a single identifier",
+                            suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
+                        };
+                    }
+                },
+                Err(_) => {
+                    return CapabilityStatus::Unsupported {
+                        reason: "invalid CSS property name",
+                        suggestion: "provide a single valid CSS property identifier",
+                    };
+                }
+            }
         } else {
             std::borrow::Cow::Borrowed(property)
+        };
+        if PropertyId::is_valid_custom_name(decoded.as_ref()) {
+            return CapabilityStatus::Supported;
+        }
+        let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(decoded.to_ascii_lowercase())
+        } else {
+            decoded
         };
         match StandardProperty::from_css_name(lower.as_ref()) {
             Some(std_prop) => standard_property_status(std_prop),

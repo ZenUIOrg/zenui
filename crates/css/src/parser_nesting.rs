@@ -99,7 +99,9 @@ pub(crate) fn desugar_top_level_nesting(
 
 /// 按 CSS Nesting Level 1 把嵌套相对选择器列表相对父选择器展开：
 /// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中，
-///   全为伪元素父选择器时返回空列表表示嵌套规则不匹配任何元素）；
+///   全为伪元素父选择器时返回 `Ok(None)`，保持 [`SelectorList`] 始终非空的不变量；
+///   对于 `.a::before { .b {} }` / `&.b` / `> .b` 与 Chrome 一致不匹配，
+///   伪元素父级下的 `:not(&)` / `:is(&, .b)` 当前按死规则保守丢弃）；
 /// - 若分支带前导组合符（`>` / `+` / `~`），先替换内部 `&`，再总是前置 `:is(<parent>) <comb>`；
 /// - 否则若分支含 `&`，每处 `&` 替换为 `:is(<parent>)`（保留最大特异性）；
 /// - 否则作为隐式后代选择器前置 `:is(<parent>) `。
@@ -107,7 +109,7 @@ pub(crate) fn desugar_nested_selector_list(
     parent: &SelectorList,
     nested: &[RelativeSelector],
     offset: usize,
-) -> Result<SelectorList, ParseError> {
+) -> Result<Option<SelectorList>, ParseError> {
     let effective_selectors: Vec<ComplexSelector> = parent
         .selectors
         .iter()
@@ -115,9 +117,7 @@ pub(crate) fn desugar_nested_selector_list(
         .cloned()
         .collect();
     if effective_selectors.is_empty() {
-        return Ok(SelectorList {
-            selectors: Vec::new(),
-        });
+        return Ok(None);
     }
     let effective_parent = SelectorList {
         selectors: effective_selectors,
@@ -186,7 +186,7 @@ pub(crate) fn desugar_nested_selector_list(
             });
         }
     }
-    Ok(SelectorList { selectors })
+    Ok(Some(SelectorList { selectors }))
 }
 
 fn replace_nesting_in_complex(

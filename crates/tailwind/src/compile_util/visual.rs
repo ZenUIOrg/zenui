@@ -77,7 +77,8 @@ pub(super) fn compile_borders_and_rings(
     // Border radius
     if !negative && modifier.is_none() {
         if full == "rounded" {
-            return Some(vec![AstNode::decl("border-radius", "0.25rem")]);
+            let val = theme.resolve_var("--radius")?;
+            return Some(vec![AstNode::decl("border-radius", val)]);
         }
         const RADIUS_SIDES: &[(&str, &[&str])] = &[
             ("rounded-ss-", &["border-start-start-radius"]),

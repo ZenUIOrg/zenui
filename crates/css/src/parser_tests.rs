@@ -1447,4 +1447,27 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         crate::selector::Combinator::Descendant
     );
     assert_eq!(rel_and_amp.selectors[0].specificity().as_array(), [0, 3, 0]);
+
+    // `FullCascade` 接受 CSS Media Queries 4 布尔媒体特性（如 `(hover)`、`(prefers-reduced-motion)`），
+    // 同时拒绝保留逻辑关键字与 `Restricted` 下的无值特性。
+    let bool_mq =
+        crate::at_rule::parse_media_query_list("(hover)", SelectorProfile::FullCascade).unwrap();
+    assert_eq!(
+        bool_mq.queries[0].features,
+        vec![crate::at_rule::MediaFeature::Other {
+            name: "hover".to_owned(),
+            value: None,
+        }]
+    );
+    assert!(
+        crate::at_rule::parse_media_query_list(
+            "(prefers-reduced-motion)",
+            SelectorProfile::FullCascade
+        )
+        .is_ok()
+    );
+    assert!(crate::at_rule::parse_media_query_list("(and)", SelectorProfile::FullCascade).is_err());
+    assert!(
+        crate::at_rule::parse_media_query_list("(hover)", SelectorProfile::Restricted).is_err()
+    );
 }

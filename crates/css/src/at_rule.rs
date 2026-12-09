@@ -673,6 +673,25 @@ fn parse_media_paren_depth(
         return Ok(());
     }
 
+    // `FullCascade` 参考档位支持 CSS Media Queries 4 布尔媒体特性（如 `@media (hover)`、`@media (prefers-reduced-motion)`）。
+    if profile == SelectorProfile::FullCascade
+        && let [
+            SpannedToken {
+                token: CssToken::Ident(name),
+                ..
+            },
+        ] = trimmed
+        && !name.eq_ignore_ascii_case("not")
+        && !name.eq_ignore_ascii_case("and")
+        && !name.eq_ignore_ascii_case("or")
+    {
+        out.push(MediaFeature::Other {
+            name: name.to_ascii_lowercase(),
+            value: None,
+        });
+        return Ok(());
+    }
+
     // CSS Media Queries Level 4 范围语法：`width >= 48rem` 或 `40rem <= width < 64rem`
     parse_range_feature(trimmed, |axis, op, value, offset| match axis {
         "width" => {

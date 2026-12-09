@@ -515,18 +515,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("--tw-blur", " "),
             AstNode::decl("filter", FILTER_VALUE),
         ],
-        "drop-shadow" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl(
-                "--tw-drop-shadow-size",
-                "drop-shadow(0 1px 2px var(--tw-drop-shadow-color, rgb(0 0 0 / 0.1))) drop-shadow(0 1px 1px var(--tw-drop-shadow-color, rgb(0 0 0 / 0.06)))",
-            ),
-            AstNode::decl(
-                "--tw-drop-shadow",
-                "drop-shadow(0 1px 2px rgb(0 0 0 / 0.1)) drop-shadow(0 1px 1px rgb(0 0 0 / 0.06))",
-            ),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
         "drop-shadow-none" => vec![
             AstNode::at_root(vec![]),
             AstNode::decl("--tw-drop-shadow", " "),

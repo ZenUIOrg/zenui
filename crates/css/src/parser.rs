@@ -463,7 +463,7 @@ fn parse_rule_list(
             parse_style_block_with_nesting(
                 src,
                 block,
-                selector,
+                Some(selector),
                 conditions,
                 layer,
                 depth + 1,
@@ -483,10 +483,12 @@ fn parse_rule_list(
 }
 
 /// 在 `FullCascade` 下解析可能含嵌套 at-rule / 嵌套选择器的样式规则体（按 CSS Nesting Level 1 展开）。
+/// 当 `selector` 为 `None`（父选择器全部含伪元素导致嵌套规则不匹配任何元素）时仍校验块内语法，
+/// 但不产出规则也不写入 `hooks`，保证外部可见的 [`SelectorList`] 始终非空。
 fn parse_style_block_with_nesting(
     src: &str,
     block: &[SpannedToken],
-    selector: SelectorList,
+    selector: Option<SelectorList>,
     conditions: &[RuleCondition],
     layer: Option<&str>,
     depth: usize,
@@ -509,9 +511,11 @@ fn parse_style_block_with_nesting(
         }
         let declarations = parse_declaration_list(src, own_tokens, DeclListMode::Style)?;
         own_tokens.clear();
-        if !declarations.is_empty() {
+        if !declarations.is_empty()
+            && let Some(ref sel) = selector
+        {
             out.rules.push(ParsedRule::Style {
-                selector: selector.clone(),
+                selector: sel.clone(),
                 declarations,
                 conditions: conditions.to_vec(),
                 layer: layer.map(str::to_owned),
@@ -624,28 +628,19 @@ fn parse_style_block_with_nesting(
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
                 let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
-                let composed_sel =
-                    desugar_nested_selector_list(&selector, &raw_nested_sel, nested_offset)?;
-                if composed_sel.selectors.is_empty() {
-                    // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
-                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks。
-                    let mut ignored = ParsedSheet::default();
-                    parse_style_block_with_nesting(
-                        src,
-                        nested_block,
-                        composed_sel,
-                        conditions,
-                        layer,
-                        depth + 1,
-                        &mut ignored,
-                    )?;
-                } else {
+                let composed_sel = match selector.as_ref() {
+                    Some(parent_sel) => {
+                        desugar_nested_selector_list(parent_sel, &raw_nested_sel, nested_offset)?
+                    }
+                    None => None,
+                };
+                if let Some(composed_sel) = composed_sel {
                     composed_sel.collect_class_hooks(&mut sheet.hooks);
                     let mut sub_sheet = ParsedSheet::default();
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
-                        composed_sel,
+                        Some(composed_sel),
                         conditions,
                         layer,
                         depth + 1,
@@ -656,6 +651,19 @@ fn parse_style_block_with_nesting(
                         emitted_any = true;
                     }
                     sheet.rules.extend(sub_sheet.rules);
+                } else {
+                    // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
+                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks。
+                    let mut ignored = ParsedSheet::default();
+                    parse_style_block_with_nesting(
+                        src,
+                        nested_block,
+                        None,
+                        conditions,
+                        layer,
+                        depth + 1,
+                        &mut ignored,
+                    )?;
                 }
             }
         } else {
@@ -663,9 +671,9 @@ fn parse_style_block_with_nesting(
         }
     }
     flush_own_decls(&mut own_decl_tokens, &mut emitted_any, sheet)?;
-    if !emitted_any && !selector.selectors.is_empty() {
+    if !emitted_any && let Some(sel) = selector {
         sheet.rules.push(ParsedRule::Style {
-            selector,
+            selector: sel,
             declarations: Vec::new(),
             conditions: conditions.to_vec(),
             layer: layer.map(str::to_owned),

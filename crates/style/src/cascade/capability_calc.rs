@@ -616,6 +616,53 @@ pub(super) fn value_contains_var(v: &CssValue) -> bool {
     }
 }
 
+/// 检测颜色函数直接参数中是否出现常量非有限 `calc()`（`±infinity` / `NaN`）；
+/// 不深入 `var(..., fallback)` 内部，保留 `var()` fallback 作为任意合法 `<declaration-value>`。
+fn value_has_non_finite_calc(v: &CssValue) -> bool {
+    match v {
+        CssValue::Var { .. } => false,
+        CssValue::Calc(expr) => {
+            eval_const_calc_val(expr).is_some_and(|c| !c.raw_value().is_finite())
+        }
+        CssValue::List { items, .. } => items.iter().any(value_has_non_finite_calc),
+        CssValue::Function { args, .. } => args.iter().any(value_has_non_finite_calc),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            value_has_non_finite_calc(inner)
+        }
+        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+            value_has_non_finite_calc(r)
+                || value_has_non_finite_calc(g)
+                || value_has_non_finite_calc(b)
+                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
+        }
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+            value_has_non_finite_calc(h)
+                || value_has_non_finite_calc(s)
+                || value_has_non_finite_calc(l)
+                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
+        }
+        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+            value_has_non_finite_calc(l)
+                || value_has_non_finite_calc(c)
+                || value_has_non_finite_calc(h)
+                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
+        }
+        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+            value_has_non_finite_calc(&left.color)
+                || value_has_non_finite_calc(&right.color)
+                || left
+                    .percentage
+                    .as_ref()
+                    .is_some_and(value_has_non_finite_calc)
+                || right
+                    .percentage
+                    .as_ref()
+                    .is_some_and(value_has_non_finite_calc)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn is_color_value(v: &CssValue) -> bool {
     let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
     let check_opt_mix_pct = |p: Option<&CssValue>| {
@@ -626,6 +673,36 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     v,
                     CssValue::Calc(e) if is_finite_calc_expected(e, CalcExpected::Percentage)
                 )
+        })
+    };
+    let check_mix_stop_val = |stop: &CssValue| -> bool {
+        match stop {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => match items.as_slice() {
+                [first, second] => {
+                    (is_color_value(first) && check_opt_mix_pct(Some(second)))
+                        || (check_opt_mix_pct(Some(first)) && is_color_value(second))
+                }
+                _ => false,
+            },
+            other => is_color_value(other),
+        }
+    };
+    let has_multiple_slashes = |args: &[CssValue]| -> bool {
+        args.first().is_some_and(|first| {
+            matches!(
+                first,
+                CssValue::List {
+                    separator: ListSeparator::Space,
+                    items,
+                } if items
+                    .iter()
+                    .filter(|item| matches!(item, CssValue::Delim('/')))
+                    .count()
+                    > 1
+            )
         })
     };
     match v {
@@ -657,8 +734,26 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
         CssValue::Function { name, args } => {
             let lower = name.to_ascii_lowercase();
             let has_var = args.iter().any(value_contains_var);
+            let no_non_finite_calc = !args.iter().any(value_has_non_finite_calc);
             match lower.as_str() {
-                "rgb" | "rgba" | "hsl" | "hsla" | "oklch" | "color-mix" => has_var,
+                "rgb" | "rgba" | "hsl" | "hsla" => {
+                    has_var
+                        && matches!(args.len(), 1 | 2)
+                        && !has_multiple_slashes(args)
+                        && no_non_finite_calc
+                }
+                "oklch" => {
+                    has_var && args.len() == 1 && !has_multiple_slashes(args) && no_non_finite_calc
+                }
+                "color-mix" => match args.as_slice() {
+                    [method, left, right] => {
+                        value_contains_var(method)
+                            && check_mix_stop_val(left)
+                            && check_mix_stop_val(right)
+                    }
+                    [_] | [_, _] => has_var && no_non_finite_calc,
+                    _ => false,
+                },
                 "oklab" | "lab" => {
                     if check_three_channel_fn(
                         args,
@@ -668,7 +763,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     ) {
                         true
                     } else {
-                        has_var && !is_fixed_three_channel_arity(args)
+                        has_var
+                            && args.len() == 1
+                            && !is_fixed_three_channel_arity(args)
+                            && !has_multiple_slashes(args)
+                            && no_non_finite_calc
                     }
                 }
                 "lch" => {
@@ -680,7 +779,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     ) {
                         true
                     } else {
-                        has_var && !is_fixed_three_channel_arity(args)
+                        has_var
+                            && args.len() == 1
+                            && !is_fixed_three_channel_arity(args)
+                            && !has_multiple_slashes(args)
+                            && no_non_finite_calc
                     }
                 }
                 "hwb" => {
@@ -692,7 +795,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     ) {
                         true
                     } else {
-                        has_var && !is_fixed_three_channel_arity(args)
+                        has_var
+                            && args.len() == 1
+                            && !is_fixed_three_channel_arity(args)
+                            && !has_multiple_slashes(args)
+                            && no_non_finite_calc
                     }
                 }
                 "color" => {

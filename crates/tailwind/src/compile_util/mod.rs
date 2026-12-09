@@ -4,7 +4,7 @@
 //! 按 Tailwind 4.3.5 语义产出 [`AstNode`] 声明列表（包含 `--tw-sort`、`AtRoot` 与
 //! 嵌套规则），确保 `property-sort` 排序键、声明计数与实际 CSS 声明一致。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::candidate::{
     CandidateModifier, CandidateValue, UtilityCandidate, parse_candidate_value,
@@ -20,24 +20,33 @@ use self::static_utils::compile_static_utility;
 use self::visual::{compile_borders_and_rings, compile_color_and_typography};
 
 /// 主题变量查找视图（供工具编译按命名空间解析 `--spacing`、`--color-*`、`--text-*` 等）。
+///
+/// 区分 `@theme default inline reference` 内联默认项与显式覆写项：内联项直接展开字面值
+/// （如默认 `blur` → `blur(8px)`、`rounded` → `0.25rem`），显式覆写项则引用 `var(--...)`。
 #[derive(Clone, Debug)]
 pub(crate) struct ThemeLookup {
     vars: HashMap<String, String>,
+    inline_vars: HashSet<String>,
 }
 
 impl ThemeLookup {
     pub(crate) fn from_default_theme() -> Self {
         let mut vars = HashMap::new();
+        let mut inline_vars = HashSet::new();
         for var in crate::tables::theme::variables() {
             vars.insert(var.name.to_owned(), var.value.to_owned());
+            if var.block.contains("inline") {
+                inline_vars.insert(var.name.to_owned());
+            }
         }
-        Self { vars }
+        Self { vars, inline_vars }
     }
 
     pub(crate) fn from_default_with_overrides(overrides: &[(&str, &str)]) -> Self {
         let mut lookup = Self::from_default_theme();
         for &(k, v) in overrides {
             lookup.vars.insert(k.to_owned(), v.to_owned());
+            lookup.inline_vars.remove(k);
         }
         lookup
     }
@@ -47,11 +56,33 @@ impl ThemeLookup {
         for &(k, v) in pairs {
             vars.insert(k.to_owned(), v.to_owned());
         }
-        Self { vars }
+        Self {
+            vars,
+            inline_vars: HashSet::new(),
+        }
     }
 
-    pub(crate) fn has_var(&self, name: &str) -> bool {
-        self.vars.contains_key(name)
+    pub(crate) fn get_var(&self, name: &str) -> Option<&str> {
+        self.vars.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn is_inline(&self, name: &str) -> bool {
+        self.inline_vars.contains(name)
+    }
+
+    /// 按 Tailwind 4.3.5 `theme.resolve` 语义解析主题变量：
+    /// 内联引用项（`@theme default inline reference`）返回字面值，常规/覆写项返回 `var(<name>)`，缺失返回 `None`。
+    pub(crate) fn resolve_var(&self, name: &str) -> Option<String> {
+        let raw = self.vars.get(name)?;
+        if self.inline_vars.contains(name) {
+            Some(raw.clone())
+        } else {
+            Some(format!("var({name})"))
+        }
+    }
+
+    pub(crate) fn resolve_prefix(&self, prefix: &str, suffix: &str) -> Option<String> {
+        self.resolve_var(&format!("{prefix}-{suffix}"))
     }
 
     pub(crate) fn get_prefix(&self, prefix: &str, suffix: &str) -> Option<&str> {
@@ -669,6 +700,7 @@ enum SizingAxis {
 fn resolve_sizing_arg(
     theme: &ThemeLookup,
     arg: &str,
+    theme_ns: &str,
     axis: SizingAxis,
     allow_container: bool,
     allow_none: bool,
@@ -693,6 +725,9 @@ fn resolve_sizing_arg(
     }
     if let Some(pct) = fraction_to_percent(arg, false) {
         return Some(pct);
+    }
+    if let Some(val) = theme.resolve_prefix(theme_ns, arg) {
+        return Some(val);
     }
     if allow_container && theme.has_prefix("--container", arg) {
         return Some(format!("var(--container-{arg})"));
@@ -736,24 +771,59 @@ fn compile_layout_and_sizing(
     // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
     if !negative {
         if let Some(arg) = full.strip_prefix("size-") {
-            let val = resolve_sizing_arg(theme, arg, SizingAxis::Size, false, false)?;
+            let val = resolve_sizing_arg(theme, arg, "--size", SizingAxis::Size, false, false)?;
             return Some(vec![
                 AstNode::decl("--tw-sort", "size"),
                 AstNode::decl("width", val.clone()),
                 AstNode::decl("height", val),
             ]);
         }
-        for &(prefix, prop, axis, allow_c, allow_none) in &[
-            ("min-w-", "min-width", SizingAxis::Width, true, false),
-            ("max-w-", "max-width", SizingAxis::Width, true, true),
-            ("min-h-", "min-height", SizingAxis::Height, false, false),
-            ("max-h-", "max-height", SizingAxis::Height, false, true),
-            ("w-", "width", SizingAxis::Width, true, false),
-            ("h-", "height", SizingAxis::Height, false, false),
-            ("basis-", "flex-basis", SizingAxis::Width, true, false),
+        for &(prefix, prop, theme_ns, axis, allow_c, allow_none) in &[
+            (
+                "min-w-",
+                "min-width",
+                "--min-width",
+                SizingAxis::Width,
+                true,
+                false,
+            ),
+            (
+                "max-w-",
+                "max-width",
+                "--max-width",
+                SizingAxis::Width,
+                true,
+                true,
+            ),
+            (
+                "min-h-",
+                "min-height",
+                "--min-height",
+                SizingAxis::Height,
+                false,
+                false,
+            ),
+            (
+                "max-h-",
+                "max-height",
+                "--max-height",
+                SizingAxis::Height,
+                false,
+                true,
+            ),
+            ("w-", "width", "--width", SizingAxis::Width, true, false),
+            ("h-", "height", "--height", SizingAxis::Height, false, false),
+            (
+                "basis-",
+                "flex-basis",
+                "--flex-basis",
+                SizingAxis::Width,
+                true,
+                false,
+            ),
         ] {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_sizing_arg(theme, arg, axis, allow_c, allow_none)?;
+                let val = resolve_sizing_arg(theme, arg, theme_ns, axis, allow_c, allow_none)?;
                 return Some(vec![AstNode::decl(prop, val)]);
             }
         }

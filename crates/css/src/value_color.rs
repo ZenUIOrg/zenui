@@ -415,7 +415,18 @@ fn is_color_mix_color_like(v: &CssValue) -> bool {
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, .. } => matches!(
             name.to_ascii_lowercase().as_str(),
-            "oklab" | "lab" | "lch" | "hwb" | "color" | "light-dark"
+            "rgb"
+                | "rgba"
+                | "hsl"
+                | "hsla"
+                | "oklch"
+                | "color-mix"
+                | "oklab"
+                | "lab"
+                | "lch"
+                | "hwb"
+                | "color"
+                | "light-dark"
         ),
         _ => false,
     }
@@ -495,19 +506,32 @@ fn parse_channel_color_or_var(
             let CssValue::Function { ref args, .. } = generic else {
                 return Err(err);
             };
-            let fixed_arity = if args.len() > 1 {
-                allow_comma_syntax && matches!(args.len(), 3 | 4)
-            } else if let Some(CssValue::List {
+            if args.len() > 1 {
+                // 仅允许传统逗号语法函数（rgb/rgba/hsl/hsla）在含 `var()` 时退化为 2 段逗号实参
+                // （如 `rgb(var(--rg), 0)`）；3–4 段已由严格解析校验，>= 5 段或非逗号函数（如 `oklch`）
+                // 含顶层逗号在任何 `var()` 替换下都无法合法。
+                return if allow_comma_syntax && args.len() == 2 {
+                    Ok(generic)
+                } else {
+                    Err(err)
+                };
+            }
+            let fixed_arity = if let Some(CssValue::List {
                 separator: ListSeparator::Space,
                 items,
             }) = args.first()
             {
-                let three_channels =
-                    items.len() == 3 && !items.iter().any(|v| matches!(v, CssValue::Delim('/')));
+                let slash_count = items
+                    .iter()
+                    .filter(|v| matches!(v, CssValue::Delim('/')))
+                    .count();
+                if slash_count > 1 {
+                    return Err(err);
+                }
+                let three_channels = items.len() == 3 && slash_count == 0;
                 let three_with_alpha = items.len() == 5
                     && matches!(items[3], CssValue::Delim('/'))
-                    && !items[..3].iter().any(|v| matches!(v, CssValue::Delim('/')))
-                    && !matches!(items[4], CssValue::Delim('/'));
+                    && slash_count == 1;
                 three_channels || three_with_alpha
             } else {
                 false
@@ -545,7 +569,9 @@ pub(crate) fn parse_oklch_or_var(
 }
 
 /// `color-mix()` 在 3 段逗号参数齐全时保持严格校验（拒绝 `color-mix(in oklab, var(--c) calc(1px), transparent)`），
-/// 仅在含 `var()` 导致逗号段数少于 3（如 `color-mix(in oklab, var(--stops))`）时保留符号级 `Function`。
+/// 仅在含 `var()` 导致逗号段数少于 3（如 `color-mix(in oklab, var(--stops))`）或第 1 段插值方法本身含 `var()`
+/// （如 `color-mix(var(--method), red, blue)`、`color-mix(in var(--space), red, blue)`，同时仍严格校验两侧色标）时
+/// 保留符号级 `Function`。
 pub(crate) fn parse_color_mix_or_var(
     inner: &[SpannedToken],
     offset: usize,
@@ -561,6 +587,17 @@ pub(crate) fn parse_color_mix_or_var(
             };
             if args.len() < 3 {
                 Ok(generic)
+            } else if args.len() == 3 {
+                let parts = split_top_level_commas(inner)?;
+                if parts.len() == 3
+                    && tokens_contain_var_call(parts[0])
+                    && parse_color_mix_stop(parts[1], offset, depth).is_ok()
+                    && parse_color_mix_stop(parts[2], offset, depth).is_ok()
+                {
+                    Ok(generic)
+                } else {
+                    Err(err)
+                }
             } else {
                 Err(err)
             }

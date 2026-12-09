@@ -288,6 +288,8 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         ("oklch(var(--channels))", "oklch"),
         ("oklch(var(--lch) / var(--a))", "oklch"),
         ("color-mix(in oklab, var(--args))", "color-mix"),
+        ("color-mix(var(--method), red, blue)", "color-mix"),
+        ("color-mix(in var(--space), red, blue)", "color-mix"),
     ] {
         let parsed =
             parse_value(var_color).unwrap_or_else(|e| panic!("`{var_color}` should parse: {e}"));
@@ -296,10 +298,34 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
             "`{var_color}` should preserve symbolic `{expected_fn}()` function"
         );
     }
-    for bad_var_color in ["rgb(var(--))", "hsl(var(foo))", "oklch(var(--a;b))"] {
+    // `color-mix()` 色标接受含 `var()` 通道列表的符号颜色函数（如 Tailwind `bg-[hsl(var(--primary))]/50`）。
+    for ok_mix in [
+        "color-mix(in oklab, hsl(var(--primary)) 50%, transparent)",
+        "color-mix(in oklab, rgb(var(--channels)), blue)",
+        "color-mix(in oklab, oklch(var(--brand)), transparent)",
+        "color-mix(in oklab, color-mix(in oklab, var(--a)), transparent)",
+    ] {
+        let parsed = parse_value(ok_mix).unwrap_or_else(|e| panic!("`{ok_mix}` should parse: {e}"));
+        assert!(
+            matches!(parsed, CssValue::Color(CssColor::ColorMix { .. })),
+            "`{ok_mix}` should parse as ColorMix"
+        );
+    }
+    for bad_var_color in [
+        "rgb(var(--))",
+        "hsl(var(foo))",
+        "oklch(var(--a;b))",
+        "oklch(0.5, 0.1, var(--h))",
+        "oklch(var(--a), var(--b))",
+        "oklch(var(--x) / 0.5 / 0.5)",
+        "rgb(var(--r), 0, 0, 0, 0)",
+        "hsl(var(--h), 50%, 50%, 0.5, 1)",
+        "color-mix(in var(--space), red, 1px)",
+        "color-mix(in oklab, red, blue, green)",
+    ] {
         assert!(
             parse_value(bad_var_color).is_err(),
-            "`{bad_var_color}` must reject malformed `var()`"
+            "`{bad_var_color}` must reject invalid `var()` or comma/slash color syntax"
         );
     }
 }
