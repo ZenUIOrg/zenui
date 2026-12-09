@@ -532,6 +532,7 @@ define_standard_properties! {
     OutlineColor => ("outline-color", inherited: false, shorthand: false, logical: false),
     Filter => ("filter", inherited: false, shorthand: false, logical: false),
     BackdropFilter => ("backdrop-filter", inherited: false, shorthand: false, logical: false),
+    WebkitBackdropFilter => ("-webkit-backdrop-filter", inherited: false, shorthand: false, logical: false),
 
     // 过渡、合成提示、内容与高对比度
     Transition => ("transition", inherited: false, shorthand: true, logical: false),

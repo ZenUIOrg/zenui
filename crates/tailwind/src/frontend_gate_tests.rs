@@ -203,6 +203,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "transition-[time:var(--tw-duration,_var(--default-transition-duration))]",
         "translate-x-[color:var(--tw-translate-y)]",
         "scale-x-[length:var(--tw-scale-y)]",
+        "border-[time:var(--tw-border-style)]",
     ] {
         assert!(
             matches!(
@@ -214,14 +215,6 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{bypass}` must be rejected in CURRENT"
         );
     }
-    assert!(
-        ds.compile_checked(
-            "border-[time:var(--tw-border-style)]",
-            CapabilityMatrix::CURRENT
-        )
-        .unwrap()
-        .is_none()
-    );
 
     for pruned_supports in [
         r"supports-[opacity:0\65_0]:p-4",
@@ -318,6 +311,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "col-start-[custom-ident:var(--c)]",
         "flex-[length:var(--f)]",
         "flex-[percentage:var(--f)]",
+        "border-[number:0]",
+        "border-[number:var(--w)]",
     ] {
         assert!(
             matches!(
@@ -327,15 +322,6 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
                 CapabilityStatus::Unsupported { .. }
             ),
             "`{bad_hint}` must be Unsupported in CURRENT"
-        );
-    }
-    // `border` 仅将 `length`/`line-width` 路由至宽度，且 `resolve_color_value` 严格拒绝非 `color` 提示（返回 `None`）。
-    for unmatched_hint in ["border-[number:0]", "border-[number:var(--w)]"] {
-        assert!(
-            ds.compile_checked(unmatched_hint, CapabilityMatrix::CURRENT)
-                .unwrap()
-                .is_none(),
-            "`{unmatched_hint}` should not compile as a border width utility"
         );
     }
     for ok_hint in [
@@ -632,9 +618,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // `outline-[line-width:2px]` 不在 Tailwind 4.3.5 路由中；引号内 `_` 按 Tailwind 4.3.5 还原为空格；
-    // `cubic-bezier(calc(0.5),...)` 放行，`linear(...)` 缓动延后至 S06。
-    assert!(ds.compile_candidate("outline-[line-width:2px]").is_none());
+    // `outline-[line-width:2px]` 按 Tailwind 4.3.5 落入默认颜色分支 `outline-color: 2px`，在 CURRENT 下被闭默认拒绝；
+    // 引号内 `_` 按 Tailwind 4.3.5 还原为空格；`cubic-bezier(calc(0.5),...)` 放行，`linear(...)` 缓动延后至 S06。
+    assert!(
+        ds.compile_checked("outline-[line-width:2px]", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
     assert!(
         ds.compile_checked(
             "ease-[cubic-bezier(calc(0.5),0,0,1)]",
@@ -1002,7 +991,10 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     );
     assert_eq!(
         decl_pairs(&mut ds, "backdrop-filter-[blur(4px)]"),
-        vec![("backdrop-filter".to_owned(), "blur(4px)".to_owned())]
+        vec![
+            ("-webkit-backdrop-filter".to_owned(), "blur(4px)".to_owned()),
+            ("backdrop-filter".to_owned(), "blur(4px)".to_owned()),
+        ]
     );
     let bd_bright = decl_pairs(&mut ds, "backdrop-brightness-50");
     assert_eq!(
@@ -1013,8 +1005,12 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         )
     );
     assert!(
-        bd_bright[1].0 == "backdrop-filter"
+        bd_bright[1].0 == "-webkit-backdrop-filter"
             && bd_bright[1].1.contains("var(--tw-backdrop-brightness, )")
+    );
+    assert!(
+        bd_bright[2].0 == "backdrop-filter"
+            && bd_bright[2].1.contains("var(--tw-backdrop-brightness, )")
     );
     // 默认主题下 `@theme default inline reference` 变量（`--blur`、`--radius`、`--max-width-prose`、`--drop-shadow`、`--shadow`）
     // 必须内联字面值而非引用未发出的 `var(...)`；显式覆写后才转为 `var(...)`；缺失的自定义主题返回 `None`。

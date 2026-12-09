@@ -10,6 +10,7 @@ use crate::candidate::{
     CandidateModifier, CandidateValue, UtilityCandidate, parse_candidate_value,
 };
 mod effects;
+mod infer;
 mod static_utils;
 mod visual;
 
@@ -142,14 +143,7 @@ impl ThemeLookup {
     ) -> Option<String> {
         match parse_candidate_value(raw)? {
             CandidateValue::Named(n) => self.color_expr_in(namespaces, &n, modifier),
-            CandidateValue::Arbitrary { value, data_type } => {
-                if let Some(dt) = data_type
-                    && dt != "color"
-                {
-                    return None;
-                }
-                apply_color_modifier(self, &value, modifier)
-            }
+            CandidateValue::Arbitrary { value, .. } => apply_color_modifier(self, &value, modifier),
         }
     }
 
@@ -291,9 +285,9 @@ fn apply_color_modifier(
     }
 }
 
-/// 判断规范非负整数（匹配 Tailwind 4.3.5 `isPositiveInteger`：`"0"` 或不带前导零的十进制整数）。
+/// 判断规范非负整数（匹配 Tailwind 4.3.5 `isPositiveInteger`：`"0"`..`"9007199254740992"`，无前导零且可精确往返 `f64`）。
 pub(super) fn is_positive_integer(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    crate::candidate::is_canonical_non_negative_int(s)
 }
 
 /// 判断规范正整数（匹配 Tailwind 4.3.5 `isStrictPositiveInteger`：`>= 1` 且无前导零）。
@@ -829,12 +823,11 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix("aspect-") {
             let val = match arg {
                 "square" => "1 / 1".to_owned(),
-                "video" => "var(--aspect-video)".to_owned(),
                 "auto" => "auto".to_owned(),
                 _ if is_fraction(arg) => arg.to_owned(),
                 _ => match parse_candidate_value(arg)? {
                     CandidateValue::Arbitrary { value, .. } => value,
-                    CandidateValue::Named(_) => return None,
+                    CandidateValue::Named(n) => theme.resolve_prefix("--aspect", &n)?,
                 },
             };
             return Some(vec![AstNode::decl("aspect-ratio", val)]);

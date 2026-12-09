@@ -123,7 +123,7 @@ fn is_valid_named_value(s: &str) -> bool {
 
 /// 与 Tailwind 4.3.5 命名 `nth-*` 整数判定一致的规范非负十进制整数（接受 `"0"`..`"9007199254740992"`，
 /// 拒绝 `"01"`、`"-1"`、`"odd"`、`"even"`、`"2n+1"` 与无法由 IEEE-754 `f64` 精确往返表示的过大整数）。
-fn is_canonical_non_negative_int(s: &str) -> bool {
+pub(crate) fn is_canonical_non_negative_int(s: &str) -> bool {
     if s == "0" {
         return true;
     }

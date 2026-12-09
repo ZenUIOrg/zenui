@@ -559,3 +559,138 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         _ => false,
     }
 }
+
+/// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:is(&.a)`、`&:hover`、`& > view`、`.a &`）
+/// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)`/`:where(...)` 内层选择器文本：
+/// - 若整体形如 `&:is(<inner>)`，先剥去外层 `&:is(...)` 再继续对 `<inner>` 执行 `&` 改写；
+/// - 仅当 `&` 位于复合选择器最前端且紧接非 `&` 简单选择器（如 `&:hover`、`&.a`、`&view`）时移除；
+/// - 其余位置（独立 `&`、`& > view`、以及非法尾随/中置 `view&`/`.a&`/`.a&.b`）统一替换为 `*`，
+///   让 CSS Selectors 4 解析器如实拒绝无效的 `view*`/`.a*`/`.a*.b`。
+pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, str> {
+    let body = if let Some(rest) = selector.strip_prefix("&:is(")
+        && rest.ends_with(')')
+        && crate::candidate::is_single_paren_group(&selector[4..])
+    {
+        &rest[..rest.len() - 1]
+    } else {
+        selector
+    };
+    if !body.contains('&') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    for (i, ch) in body.char_indices() {
+        if ch != '&' {
+            out.push(ch);
+            continue;
+        }
+        let prev_is_compound = i > 0
+            && !matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
+            );
+        let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
+            !matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')' | b'&'
+            )
+        });
+        if prev_is_compound || !next_is_compound {
+            out.push('*');
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// 对应 Tailwind 4.3.5 `not` 复合变体的 at-rule 前奏取反变换：
+/// 按 `not_depth` 逐层切换 `@media`/`@supports` 的前导 `not ` 或 `@container` 的 `<name>? not (...)`，
+/// 使 `not-[@media(width>=1px)_and_(height>=1px)]`、`not-[@media_only_screen]`、`not-supports-[(a)_and_(b)]`
+/// 按真实下沉后的 CSS 前奏接受语法校验与 `@supports` 求值。
+pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usize) -> String {
+    let mut cur = params.to_owned();
+    for _ in 0..not_depth {
+        let trimmed = cur.trim();
+        if kw == "container" {
+            cur = toggle_not_container_params(trimmed);
+        } else {
+            let parts = crate::candidate::split_top_level(trimmed, ' ');
+            if parts.first().copied() == Some("not") {
+                cur = parts[1..].join(" ");
+            } else {
+                cur = format!("not {trimmed}");
+            }
+        }
+    }
+    cur
+}
+
+fn toggle_not_container_params(trimmed: &str) -> String {
+    if trimmed.starts_with('(') {
+        return format!("not {trimmed}");
+    }
+    // 拆分第一个空白前词元（容器名或 `not`）。
+    let Some(ws1) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
+        return format!("not {trimmed}");
+    };
+    let first = &trimmed[..ws1];
+    let after1 = trimmed[ws1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if first == "not" && after1.starts_with('(') {
+        return after1.to_owned();
+    }
+    if first != "not" && after1.starts_with('(') {
+        return format!("{first} not {after1}");
+    }
+    if first != "not"
+        && let Some(ws2) = after1.find(|c: char| c.is_ascii_whitespace())
+        && &after1[..ws2] == "not"
+    {
+        let after2 = after1[ws2..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if after2.starts_with('(') {
+            return format!("{first} {after2}");
+        }
+    }
+    format!("not {trimmed}")
+}
+
+/// 校验 `@container` 变体的 `/name` 必须为单个合法且非保留的 CSS 标识符。
+pub(crate) fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
+    let tokens = zenui_css::lexer::tokenize(raw).map_err(|_| {
+        CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid container query name",
+                suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
+            },
+        )
+    })?;
+    let non_ws: Vec<&zenui_css::lexer::CssToken> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, zenui_css::lexer::CssToken::Whitespace))
+        .collect();
+    if let [zenui_css::lexer::CssToken::Ident(name)] = non_ws.as_slice()
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "and"
+                | "or"
+                | "not"
+                | "none"
+                | "default"
+                | "initial"
+                | "inherit"
+                | "unset"
+                | "revert"
+                | "revert-layer"
+        )
+    {
+        return Ok(());
+    }
+    Err(CapabilityError::new(
+        label,
+        CapabilityStatus::Unsupported {
+            reason: "invalid container query name",
+            suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
+        },
+    ))
+}

@@ -465,43 +465,23 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("--tw-sepia", "sepia(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
-        "backdrop-filter" => d("backdrop-filter", BACKDROP_FILTER_VALUE),
-        "backdrop-filter-none" => d("backdrop-filter", "none"),
-        "backdrop-blur-none" => vec![
+        "backdrop-filter" => vec![
             AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-blur", " "),
+            AstNode::decl("-webkit-backdrop-filter", BACKDROP_FILTER_VALUE),
             AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
         ],
-        "backdrop-grayscale" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-grayscale", "grayscale(100%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
-        "backdrop-grayscale-0" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-grayscale", "grayscale(0%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
-        "backdrop-invert" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-invert", "invert(100%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
-        "backdrop-invert-0" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-invert", "invert(0%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
-        "backdrop-sepia" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-sepia", "sepia(100%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
-        "backdrop-sepia-0" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-sepia", "sepia(0%)"),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ],
+        "backdrop-filter-none" => backdrop_filter_pair("none"),
+        "backdrop-blur-none" => backdrop_filter_with_slot("--tw-backdrop-blur", " "),
+        "backdrop-grayscale" => {
+            backdrop_filter_with_slot("--tw-backdrop-grayscale", "grayscale(100%)")
+        }
+        "backdrop-grayscale-0" => {
+            backdrop_filter_with_slot("--tw-backdrop-grayscale", "grayscale(0%)")
+        }
+        "backdrop-invert" => backdrop_filter_with_slot("--tw-backdrop-invert", "invert(100%)"),
+        "backdrop-invert-0" => backdrop_filter_with_slot("--tw-backdrop-invert", "invert(0%)"),
+        "backdrop-sepia" => backdrop_filter_with_slot("--tw-backdrop-sepia", "sepia(100%)"),
+        "backdrop-sepia-0" => backdrop_filter_with_slot("--tw-backdrop-sepia", "sepia(0%)"),
         "outline-solid" => vec![
             AstNode::decl("--tw-outline-style", "solid"),
             AstNode::decl("outline-style", "solid"),
@@ -623,6 +603,23 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         ],
         _ => return None,
     })
+}
+
+pub(super) fn backdrop_filter_pair(val: impl Into<String>) -> Vec<AstNode> {
+    let v = val.into();
+    vec![
+        AstNode::decl("-webkit-backdrop-filter", v.clone()),
+        AstNode::decl("backdrop-filter", v),
+    ]
+}
+
+pub(super) fn backdrop_filter_with_slot(slot: &str, slot_val: impl Into<String>) -> Vec<AstNode> {
+    vec![
+        AstNode::at_root(vec![]),
+        AstNode::decl(slot, slot_val),
+        AstNode::decl("-webkit-backdrop-filter", BACKDROP_FILTER_VALUE),
+        AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
+    ]
 }
 
 pub(super) const BOX_SHADOW_VALUE: &str = "var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)";

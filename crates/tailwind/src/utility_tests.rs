@@ -1,0 +1,771 @@
+//! `DesignSystem` 候选解析、变体缓存、复合规则与能力门禁回归测试。
+
+use zenui_style::cascade::CapabilityMatrix;
+
+use super::*;
+use crate::candidate::parse_candidate;
+
+#[test]
+fn rejects_double_top_level_slash_on_nested_compounds_and_utilities() {
+    let mut ds = DesignSystem::new();
+    for bad in [
+        "group-peer-checked/a/b:p-4",
+        "group-group-checked/a/b:p-4",
+        "peer-group-checked/a/b:p-4",
+        "in-group-peer-checked/a/b:p-4",
+        "group-has-peer-checked/a/b:p-4",
+        "not-group-peer-checked/a/b:p-4",
+        "has-group-peer-checked/a/b:p-4",
+        "w-1/2/3",
+        "bg-red-500/50/50",
+    ] {
+        assert!(
+            parse_candidate(ds.variants(), bad).is_none(),
+            "standalone parse_candidate must reject double top-level `/`: `{bad}`"
+        );
+        assert!(
+            ds.compile_candidate(bad).is_none(),
+            "compile_candidate must reject double top-level `/`: `{bad}`"
+        );
+        assert_eq!(ds.get_class_order(&[bad])[0].1, None);
+    }
+}
+
+#[test]
+fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
+    let mut ds = DesignSystem::new();
+    for bad_paren in [
+        "p-(LENGTH:--x)",
+        "w-(LENGTH:--x)",
+        "gap-(LENGTH:--x)",
+        "rotate-(ANGLE:--x)",
+        "duration-(TIME:--x)",
+        "opacity-(NUMBER:--x)",
+        "z-(INTEGER:--x)",
+        "scale-(PERCENTAGE:--x)",
+        "p-(length.a:--x)",
+        "p-(123:--x)",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_paren).is_none(),
+            "non-[a-z-]+ parenthesized data-type hint must be rejected: `{bad_paren}`"
+        );
+        assert!(
+            ds.compile_checked(bad_paren, CapabilityMatrix::CURRENT)
+                .expect("non-candidate should return Ok(None)")
+                .is_none()
+        );
+    }
+    assert!(
+        ds.compile_checked("p-[LENGTH:10px]", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    for ok_bracket in [
+        "ease-[easing-function:var(--x)]",
+        "ease-[timing-function:var(--x)]",
+        "grid-cols-[track-list:var(--x)]",
+        "transition-[custom-ident:var(--x)]",
+        "text-[size:var(--x)]",
+        "border-[line-width:var(--x)]",
+    ] {
+        let compiled = ds
+            .compile_checked(ok_bracket, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("valid bracket hint `{ok_bracket}` failed: {e:?}"))
+            .unwrap_or_else(|| panic!("valid bracket hint `{ok_bracket}` must compile"));
+        assert!(
+            compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { value: Some(v), .. } if v == "var(--x)"
+            )),
+            "bracket hint prefix must be stripped to `var(--x)` for `{ok_bracket}`: {:?}",
+            compiled.nodes
+        );
+    }
+    // `font-[family-name:var(--x)]` / `font-[generic-name:var(--x)]` 在 FULL_CASCADE 下可剥离，
+    // 在 S01 CURRENT 下因 `font-family` 延后至 S02 返回 Deferred。
+    for deferred_font in [
+        "font-[family-name:var(--x)]",
+        "font-[generic-name:var(--x)]",
+    ] {
+        let compiled = ds
+            .compile_checked(deferred_font, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap();
+        assert!(compiled.nodes.iter().any(|n| matches!(
+            n,
+            AstNode::Declaration { property, value: Some(v), .. }
+                if property == "font-family" && v == "var(--x)"
+        )));
+        assert!(matches!(
+            ds.compile_checked(deferred_font, CapabilityMatrix::CURRENT),
+            Err(e) if matches!(e.status, zenui_style::cascade::CapabilityStatus::Deferred { step: "S02", .. })
+        ));
+    }
+    // 未知小写提示（如 `p-[foo-bar:10px]`）在 FULL_CASCADE 下可剥离，在 CURRENT 下闭默认拒绝。
+    assert!(
+        ds.compile_checked("p-[foo-bar:10px]", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ds.compile_checked("p-[foo-bar:10px]", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+}
+
+#[test]
+fn validates_compound_modifiers_and_blocks_injection_and_compounds_never() {
+    let mut ds = DesignSystem::new();
+    for parse_rejected in [
+        "group-hover/[a{color:red;}]:p-4",
+        "peer-checked/[a{color:red;}]:p-4",
+        "@md/[a{color:red;}]:p-4",
+        "group-*:p-4",
+        "peer-*:p-4",
+        "in-*:p-4",
+        "has-*:p-4",
+        "not-*:p-4",
+        "group-**:p-4",
+        "peer-**:p-4",
+        "in-**:p-4",
+        "in-group-*:p-4",
+        "group-before:p-4",
+        "not-before:p-4",
+        "has-before:p-4",
+        "not-starting:p-4",
+        "group-[&::before]:p-4",
+        "group-[::before]:p-4",
+        "group-[.a::after]:p-4",
+        "not-[&::before]:p-4",
+        "not-[::before]:p-4",
+        "has-[&::before]:p-4",
+        "has-[::before]:p-4",
+        "[>p]:p-4",
+        "not-[>p]:p-4",
+        "group-[>p]:p-4",
+        "peer-[>p]:p-4",
+        "nth-9007199254740993:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(parse_rejected).is_none(),
+            "Tailwind-invalid compound/modifier candidate must return None: `{parse_rejected}`"
+        );
+        assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+    }
+    // Tailwind 4.3.5 允许 `in-[>p]` 编译（但在 S01 CURRENT 下因 `:where(>p)` 非法而被拒绝）。
+    assert!(
+        ds.compile_checked("in-[>p]:p-4", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .is_some()
+    );
+    // JS `f64` 精确整数上界 `9007199254740992` 在 Tailwind 4.3.5 / FULL_CASCADE 下合法，
+    // 而 S01 `AnPlusB` 使用 `i32` 存储，因此在 `CURRENT` 下仅接受 `<= i32::MAX`。
+    assert!(
+        ds.compile_checked("nth-9007199254740992:p-4", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ds.compile_checked("nth-2147483647:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+    for current_rejected in [
+        "group-hover/[a::before]:p-4",
+        "peer-checked/[a::before]:p-4",
+        "group-hover/[a:visited]:p-4",
+        "group-hover/[a_b]:p-4",
+        "group-hover/a%b:p-4",
+        "peer-checked/a%b:p-4",
+        "group-hover/(--alpha):p-4",
+        "@md/(--card):p-4",
+        "in-[>p]:p-4",
+        "[_@media(width>=1px)]:p-4",
+        "not-[&_>_view]:p-4",
+        "has-[.a_&]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(current_rejected, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "unsafe or invalid compound/container modifier must fail CURRENT: `{current_rejected}`"
+        );
+    }
+    for current_ok in [
+        "group-hover/sidebar:p-4",
+        "group-hover/123:p-4",
+        "group-hover/foo-bar_1:p-4",
+        "group-hover/[foo]:p-4",
+        "peer-checked/nav:p-4",
+        "not-has-[>view]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(current_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid modifier `{current_ok}` failed: {e:?}"))
+                .is_some()
+        );
+    }
+    // 验证 `utility_capability` 对手动构造的 `group-*` 仍闭默认拒绝（防御纵深）。
+    let mut manual = ds.compile_candidate("p-4").unwrap();
+    manual.candidate.variants.push(Variant::Compound {
+        root: "group".to_owned(),
+        variant: Arc::new(Variant::Static {
+            root: "*".to_owned(),
+        }),
+        modifier: None,
+    });
+    assert!(manual.check_capability(CapabilityMatrix::CURRENT).is_err());
+}
+
+#[test]
+fn normalizes_equivalent_arbitrary_variants_for_cascade_order_and_rejects_non_ascii_named_utilities()
+ {
+    let mut ds1 = DesignSystem::new();
+    let ord1 = ds1.get_class_order(&["[.foo]:p-2", "[&:is(.foo)]:p-4"]);
+    assert_eq!(ord1[0].1, Some(0));
+    assert_eq!(ord1[1].1, Some(1));
+
+    let mut ds2 = DesignSystem::new();
+    let ord2 = ds2.get_class_order(&["[&:is(.foo)]:p-4", "[.foo]:p-2"]);
+    assert_eq!(ord2[0].1, Some(0));
+    assert_eq!(ord2[1].1, Some(1));
+
+    let mut ds3 = DesignSystem::new();
+    let ord3 = ds3.get_class_order(&["[:hover]:p-2", "[&:hover]:p-4", "[&:is(:hover)]:p-6"]);
+    assert_eq!(ord3[0].1, Some(1));
+    assert_eq!(ord3[1].1, Some(0));
+    assert_eq!(ord3[2].1, Some(2));
+
+    let mut themed = DesignSystem::with_theme_overrides(&[("--color-r\u{00e9}d", "red")]);
+    assert!(themed.compile_candidate("bg-r\u{00e9}d").is_none());
+    assert_eq!(themed.get_class_order(&["bg-r\u{00e9}d"])[0].1, None);
+    assert!(themed.compile_candidate("content-[\"你好\"]").is_some());
+}
+
+#[test]
+fn enforces_fraction_aspect_parity_and_var_breakpoint_rejection() {
+    let mut ds = DesignSystem::new();
+    for (cand, expected_ratio) in [
+        ("aspect-16/9", "16/9"),
+        ("aspect-4/3", "4/3"),
+        ("aspect-3/2", "3/2"),
+    ] {
+        let compiled = ds
+            .compile_checked(cand, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("valid fraction aspect `{cand}` failed: {e:?}"))
+            .unwrap_or_else(|| panic!("valid fraction aspect `{cand}` must compile"));
+        assert!(compiled.nodes.iter().any(|n| matches!(
+            n,
+            AstNode::Declaration { property, value: Some(v), .. }
+                if property == "aspect-ratio" && v == expected_ratio
+        )));
+        assert!(ds.get_class_order(&[cand])[0].1.is_some());
+    }
+    // 前导零分数与 `var(...)` 断点/容器阈值均按 Tailwind 4.3.5 在解析/编译期返回 `None`。
+    for parse_rejected in [
+        "aspect-01/2",
+        "aspect-1/02",
+        "w-01/2",
+        "w-1/02",
+        "flex-01/2",
+        "inset-01/2",
+        "translate-x-01/2",
+        "min-[var(--x)]:p-4",
+        "max-[var(--x)]:p-4",
+        "min-[calc(var(--x)_+_1px)]:p-4",
+        "@[var(--x)]:p-4",
+        "@min-[var(--x)]:p-4",
+        "@max-[var(--x)]:p-4",
+        "@[calc(var(--x)_+_1px)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(parse_rejected).is_none(),
+            "Tailwind-invalid fraction or var-threshold must return None: `{parse_rejected}`"
+        );
+        assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+    }
+    // 规范非负整数 `0` 分母分数在 Tailwind 4.3.5 / FULL_CASCADE 下可编译，但在 CURRENT 下被闭默认拒绝。
+    for zero_den in [
+        "w-0/0",
+        "w-1/0",
+        "flex-0/0",
+        "inset-0/0",
+        "translate-x-0/0",
+        "aspect-0/0",
+        "aspect-1/0",
+    ] {
+        assert!(
+            ds.compile_checked(zero_den, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "zero-denominator canonical fraction must compile in FULL_CASCADE: `{zero_den}`"
+        );
+        assert!(
+            ds.compile_checked(zero_den, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "zero-denominator fraction must fail CURRENT: `{zero_den}`"
+        );
+    }
+}
+
+#[test]
+fn preserves_has_variant_cache_identity_and_enforces_compound_not_and_in_rules() {
+    let mut ds = DesignSystem::new();
+    let ord = ds.get_class_order(&["has-[.foo]:p-2", "[&:is(.foo)]:p-4", "[.foo]:p-6"]);
+    assert_eq!(ord[0].1, Some(0));
+    assert_eq!(ord[1].1, Some(2));
+    assert_eq!(ord[2].1, Some(1));
+
+    let va = ds.parse_variant("has-group-[.foo]/a").cloned().unwrap();
+    let vb = ds.parse_variant("has-group-[.foo]/b").cloned().unwrap();
+    assert_eq!(ds.variants().compare(Some(&va), Some(&vb)), -1);
+    assert_eq!(ds.variants().compare(Some(&vb), Some(&va)), 1);
+
+    let ha = ds.parse_variant("has-group-hover/a").cloned().unwrap();
+    let hb = ds.parse_variant("has-group-hover/b").cloned().unwrap();
+    assert_eq!(ds.variants().compare(Some(&ha), Some(&hb)), -1);
+    assert_eq!(ds.variants().compare(Some(&hb), Some(&ha)), 1);
+
+    for parse_rejected in [
+        "not-[@starting-style]:p-4",
+        "not-[@layer_base]:p-4",
+        "not-[@keyframes_foo]:p-4",
+        "not-[@MEDIA(width>=1px)]:p-4",
+        "group-not-hover:p-4",
+        "peer-not-hover:p-4",
+        "has-not-hover:p-4",
+        "in-not-hover:p-4",
+        "not-not-hover:p-4",
+        "group-not-group-hover:p-4",
+        "not-not-group-hover:p-4",
+        "group-not-peer-hover:p-4",
+        "has-not-group-hover:p-4",
+        "in-not-group-hover:p-4",
+        "[@media(width>=1px)&]:p-4",
+        "[@media(width>=1px)_&]:p-4",
+        "not-[@media(width>=1px),(height>=1px)]:p-4",
+        "not-[@media_screen,_print]:p-4",
+        "not-[@supports(display:flex),(color:red)]:p-4",
+        "not-[@container(width>=1px),(height>=1px)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(parse_rejected).is_none(),
+            "Tailwind-invalid compound/@-variant must return None: `{parse_rejected}`"
+        );
+        assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+    }
+
+    // `has-`/`not-`/`in-` 合法选择器列表与前导 `&` 均在 CURRENT 下放行。
+    for ok_current in [
+        "not-hover:p-4",
+        "not-[@media(width>=1px)]:p-4",
+        "not-[.a,.b]:p-4",
+        "has-[.a,.b]:p-4",
+        "in-[.a,.b]:p-4",
+        "has-[&view]:p-4",
+        "not-[&view]:p-4",
+        "in-[&view]:p-4",
+        "in-[&.a]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(ok_current, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid variant `{ok_current}` failed: {e:?}"))
+                .is_some()
+        );
+    }
+
+    // `has-`/`not-`/`in-` 中的尾随/中置 `&`（展开为无效 `view*`/`.a*`/`.a*.b`）与 `in-[&_>_view]` 必须在 CURRENT 下拒绝。
+    for bad_current in [
+        "has-[view&]:p-4",
+        "not-[view&]:p-4",
+        "in-[view&]:p-4",
+        "has-[.a&]:p-4",
+        "not-[.a&]:p-4",
+        "in-[.a&]:p-4",
+        "not-[.a&.b]:p-4",
+        "in-[.a&.b]:p-4",
+        "in-[&_>_view]:p-4",
+        "not-[&:hover&]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(bad_current, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid `& -> *` compound variant must fail CURRENT: `{bad_current}`"
+        );
+    }
+}
+
+#[test]
+fn infers_font_shadow_and_bg_arbitrary_targets_like_tailwind_v4() {
+    let mut ds = DesignSystem::new();
+    for (cand, prop) in [
+        ("font-(--x)", "font-weight"),
+        ("font-[var(--x)]", "font-weight"),
+        ("font-[calc(600)]", "font-weight"),
+        ("font-[integer:700]", "font-weight"),
+        ("font-(integer:--w)", "font-weight"),
+    ] {
+        let compiled = ds
+            .compile_checked(cand, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("valid font-weight `{cand}` failed: {e:?}"))
+            .unwrap_or_else(|| panic!("valid font-weight `{cand}` must compile"));
+        assert!(
+            compiled
+                .nodes
+                .iter()
+                .any(|n| matches!(n, AstNode::Declaration { property, .. } if property == prop)),
+            "`{cand}` must emit `{prop}`: {:?}",
+            compiled.nodes
+        );
+    }
+
+    for (cand, expected_prop, expected_val) in [
+        ("shadow-(--x)", "--tw-shadow", "var(--x)"),
+        ("shadow-[var(--x)]", "--tw-shadow", "var(--x)"),
+        ("inset-shadow-(--x)", "--tw-inset-shadow", "inset var(--x)"),
+        (
+            "inset-shadow-[var(--x)]",
+            "--tw-inset-shadow",
+            "inset var(--x)",
+        ),
+        ("text-shadow-(--x)", "text-shadow", "var(--x)"),
+        ("text-shadow-[var(--x)]", "text-shadow", "var(--x)"),
+        (
+            "drop-shadow-[var(--x)]",
+            "--tw-drop-shadow-size",
+            "drop-shadow(var(--x))",
+        ),
+        ("bg-[length:100px]", "background-size", "100px"),
+        ("bg-[size:100px]", "background-size", "100px"),
+        ("bg-[bg-size:100px]", "background-size", "100px"),
+        ("bg-[cover]", "background-size", "cover"),
+        ("bg-[auto_10px]", "background-size", "auto 10px"),
+        ("bg-[position:center]", "background-position", "center"),
+        ("bg-[percentage:50%]", "background-position", "50%"),
+        ("bg-[10px]", "background-position", "10px"),
+        ("bg-[center]", "background-position", "center"),
+        ("bg-[50%_50%]", "background-position", "50% 50%"),
+    ] {
+        let compiled = ds
+            .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{cand}` must compile in FULL_CASCADE"));
+        assert!(
+            compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == expected_prop && v == expected_val
+            )),
+            "`{cand}` must emit `{expected_prop}: {expected_val}`, got {:?}",
+            compiled.nodes
+        );
+    }
+}
+
+#[test]
+fn enforces_not_at_rule_negation_nested_is_ampersand_and_safe_int_bounds() {
+    let mut ds = DesignSystem::new();
+    for bad_not in [
+        "not-[@media(width>=1px)_and_(height>=1px)]:p-4",
+        "not-[@media_only_screen]:p-4",
+        "not-[@container(width>=1px)_and_(height>=1px)]:p-4",
+        "not-supports-[(display:bogus)_and_(color:red)]:p-4",
+        "not-[@supports(display:bogus)_and_(color:red)]:p-4",
+        "not-[&:is(view&)]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(bad_not, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid negated at-rule or trailing-& `:is()` must fail CURRENT: `{bad_not}`"
+        );
+    }
+    for ok_current in [
+        "not-[@media((width>=1px)_and_(height>=1px))]:p-4",
+        "not-not-[@media(width>=1px)_and_(height>=1px)]:p-4",
+        "not-supports-[((display:bogus)_and_(color:red))]:p-4",
+        "not-[&:is(&.a)]:p-4",
+        "has-[&:is(&.a)]:p-4",
+        "in-[&:is(&.a)]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(ok_current, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid variant `{ok_current}` failed: {e:?}"))
+                .is_some()
+        );
+    }
+    for huge_int in [
+        "z-9007199254740993",
+        "w-9007199254740993/2",
+        "columns-9007199254740993",
+    ] {
+        assert!(ds.compile_candidate(huge_int).is_none());
+    }
+}
+
+#[test]
+fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
+    let mut ds = DesignSystem::new();
+
+    // 1. `font-*` 推导与 `get_class_order` 对齐 Tailwind 4.3.5。
+    assert!(
+        ds.compile_checked("font-[round(600)]", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == "font-weight" && v == "round(600)"
+            ))
+    );
+    for weight_cand in ["font-[var(--a),var(--b)]", "font-[10px]", "font-[foo:700]"] {
+        let c = ds
+            .compile_checked(weight_cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap();
+        assert!(c.nodes.iter().any(|n| matches!(
+            n,
+            AstNode::Declaration { property, .. } if property == "font-weight"
+        )));
+    }
+    assert!(matches!(
+        ds.compile_checked("font-[10px]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        zenui_style::cascade::CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(
+        ds.compile_checked("font-[foo:700]", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    let font_ord = ds.get_class_order(&["font-[var(--a),var(--b)]", "font-sans"]);
+    assert_eq!(font_ord[0].1, Some(1));
+    assert_eq!(font_ord[1].1, Some(0));
+
+    // 2. `bg-*` 推导（含多层 size、动态 position、cross-fade、无单位 0 落颜色）与 `get_class_order`。
+    for (cand, expected_prop) in [
+        ("bg-[cover,contain]", "background-size"),
+        ("bg-[10px,20px]", "background-size"),
+        ("bg-[10px_20px,30px_40px]", "background-size"),
+        ("bg-[0]", "background-color"),
+        ("bg-[0_0]", "background-color"),
+        ("bg-[center_var(--x)]", "background-position"),
+        ("bg-[10px_var(--y)]", "background-position"),
+        ("bg-[top_var(--y)]", "background-position"),
+        (
+            "bg-[cross-fade(50%_url(a.png),url(b.png))]",
+            "background-image",
+        ),
+        ("bg-[foo:red]", "background-color"),
+    ] {
+        let c = ds
+            .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{cand}` must compile"));
+        assert!(
+            c.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, .. } if property == expected_prop
+            )),
+            "`{cand}` must emit `{expected_prop}`, got {:?}",
+            c.nodes
+        );
+    }
+    let bg_size_ord = ds.get_class_order(&["bg-[cover,contain]", "bg-red-500"]);
+    assert_eq!((bg_size_ord[0].1, bg_size_ord[1].1), (Some(1), Some(0)));
+    let bg_zero_ord = ds.get_class_order(&["bg-[0]", "bg-red-500"]);
+    assert_eq!((bg_zero_ord[0].1, bg_zero_ord[1].1), (Some(0), Some(1)));
+    let bg_pos_ord = ds.get_class_order(&["bg-[10px_var(--y)]", "bg-red-500"]);
+    assert_eq!((bg_pos_ord[0].1, bg_pos_ord[1].1), (Some(1), Some(0)));
+    assert!(matches!(
+        ds.compile_checked("bg-[0]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        zenui_style::cascade::CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("bg-[10px_var(--y)]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        zenui_style::cascade::CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 3. 主题命名空间 `--background-image-*` 与 `--aspect-*`。
+    let mut themed = DesignSystem::with_theme_overrides(&[
+        ("--background-image-grid", "linear-gradient(red, blue)"),
+        ("--aspect-photo", "4/3"),
+    ]);
+    let bg_grid = themed
+        .compile_checked("bg-grid", CapabilityMatrix::FULL_CASCADE)
+        .unwrap()
+        .unwrap();
+    assert!(bg_grid.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "background-image" && v == "var(--background-image-grid)"
+    )));
+    let aspect_photo = themed
+        .compile_checked("aspect-photo", CapabilityMatrix::CURRENT)
+        .unwrap()
+        .unwrap();
+    assert!(aspect_photo.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "aspect-ratio" && v == "var(--aspect-photo)"
+    )));
+
+    // 4. 阴影家族默认走阴影分支、`inset-shadow-none`、`inherit`/`initial`、`currentcolor` 与 `@supports` 覆写。
+    for (cand, prop, val) in [
+        (
+            "shadow-[var(--x)_var(--y)]",
+            "--tw-shadow",
+            "var(--x) var(--y)",
+        ),
+        (
+            "shadow-[var(--x)_var(--y)_4px_red]",
+            "--tw-shadow",
+            "var(--x) var(--y) 4px var(--tw-shadow-color, red)",
+        ),
+        ("shadow-[none]", "--tw-shadow", "none"),
+        ("inset-shadow-[none]", "--tw-inset-shadow", "inset none"),
+        ("text-shadow-[none]", "text-shadow", "none"),
+        (
+            "drop-shadow-[none]",
+            "--tw-drop-shadow-size",
+            "drop-shadow(none)",
+        ),
+        ("inset-shadow-none", "--tw-inset-shadow", "inset 0 0 #0000"),
+        ("shadow-inherit", "--tw-shadow-color", "inherit"),
+        ("shadow-initial", "--tw-shadow-color", "initial"),
+        ("inset-shadow-inherit", "--tw-inset-shadow-color", "inherit"),
+        ("inset-shadow-initial", "--tw-inset-shadow-color", "initial"),
+        ("text-shadow-inherit", "--tw-text-shadow-color", "inherit"),
+        ("text-shadow-initial", "--tw-text-shadow-color", "initial"),
+        (
+            "shadow-[0_0_2px_currentcolor]/50",
+            "--tw-shadow",
+            "0 0 2px var(--tw-shadow-color, color-mix(in oklab, currentcolor 50%, transparent))",
+        ),
+    ] {
+        let c = ds
+            .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{cand}` must compile"));
+        assert!(
+            c.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == prop && v == val
+            )),
+            "`{cand}` must emit `{prop}: {val}`, got {:?}",
+            c.nodes
+        );
+    }
+    assert!(ds.compile_candidate("shadow-inherit/50").is_none());
+    let sh_ord = ds.get_class_order(&["shadow-[var(--x)_var(--y)_4px_red]", "shadow-[#000]"]);
+    assert_eq!((sh_ord[0].1, sh_ord[1].1), (Some(0), Some(1)));
+
+    for (cand, prop, base_val, ov_val) in [
+        (
+            "shadow-[0_0_2px_var(--c)]/50",
+            "--tw-shadow",
+            "0 0 2px var(--tw-shadow-color, var(--c))",
+            "0 0 2px var(--tw-shadow-color, oklab(from var(--c) l a b / 50%))",
+        ),
+        (
+            "inset-shadow-[0_0_2px_var(--c)]/50",
+            "--tw-inset-shadow",
+            "inset 0 0 2px var(--tw-inset-shadow-color, var(--c))",
+            "inset 0 0 2px var(--tw-inset-shadow-color, oklab(from var(--c) l a b / 50%))",
+        ),
+        (
+            "text-shadow-[0_0_2px_var(--c)]/50",
+            "text-shadow",
+            "0 0 2px var(--tw-text-shadow-color, var(--c))",
+            "0 0 2px var(--tw-text-shadow-color, oklab(from var(--c) l a b / 50%))",
+        ),
+        (
+            "drop-shadow-[0_0_2px_var(--c)]/50",
+            "--tw-drop-shadow-size",
+            "drop-shadow(0 0 2px var(--tw-drop-shadow-color, var(--c)))",
+            "drop-shadow(0 0 2px var(--tw-drop-shadow-color, oklab(from var(--c) l a b / 50%)))",
+        ),
+        (
+            "shadow-[0_0_2px_red]/[var(--a)]",
+            "--tw-shadow",
+            "0 0 2px var(--tw-shadow-color, red)",
+            "0 0 2px var(--tw-shadow-color, oklab(from red l a b / var(--a)))",
+        ),
+    ] {
+        let c = ds
+            .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap();
+        assert!(c.nodes.iter().any(|n| matches!(
+            n,
+            AstNode::Declaration { property, value: Some(v), .. }
+                if property == prop && v == base_val
+        )));
+        assert!(c.nodes.iter().any(|n| matches!(
+            n,
+            AstNode::AtRule { name, params, nodes }
+                if name == "@supports"
+                    && params == "(color: lab(from red l a b))"
+                    && nodes.iter().any(|inner| matches!(
+                        inner,
+                        AstNode::Declaration { property, value: Some(v), .. }
+                            if property == prop && v == ov_val
+                    ))
+        )));
+    }
+
+    // 5. 全 `backdrop-*` 家族均在 `backdrop-filter` 前紧邻发出 `-webkit-backdrop-filter` 并在 CURRENT 下归 S09。
+    for bd in [
+        "backdrop-filter",
+        "backdrop-filter-none",
+        "backdrop-filter-[blur(4px)]",
+        "backdrop-blur",
+        "backdrop-blur-md",
+        "backdrop-blur-none",
+        "backdrop-brightness-50",
+        "backdrop-contrast-125",
+        "backdrop-grayscale",
+        "backdrop-hue-rotate-90",
+        "backdrop-invert",
+        "backdrop-opacity-50",
+        "backdrop-saturate-150",
+        "backdrop-sepia",
+    ] {
+        let c = ds
+            .compile_checked(bd, CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{bd}` must compile"));
+        let props: Vec<&str> = c
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                AstNode::Declaration { property, .. } => Some(property.as_str()),
+                _ => None,
+            })
+            .collect();
+        let wk = props
+            .iter()
+            .position(|&p| p == "-webkit-backdrop-filter")
+            .unwrap_or_else(|| panic!("`{bd}` missing -webkit-backdrop-filter: {props:?}"));
+        let std = props
+            .iter()
+            .position(|&p| p == "backdrop-filter")
+            .unwrap_or_else(|| panic!("`{bd}` missing backdrop-filter: {props:?}"));
+        assert_eq!(
+            wk + 1,
+            std,
+            "`{bd}` must emit -webkit-backdrop-filter right before backdrop-filter: {props:?}"
+        );
+        assert!(matches!(
+            ds.compile_checked(bd, CapabilityMatrix::CURRENT)
+                .unwrap_err()
+                .status,
+            zenui_style::cascade::CapabilityStatus::Deferred { step: "S09", .. }
+        ));
+    }
+}

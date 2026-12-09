@@ -3,7 +3,11 @@
 use crate::candidate::{CandidateModifier, CandidateValue, parse_candidate_value, split_top_level};
 use crate::order::AstNode;
 
-use super::static_utils::{BACKDROP_FILTER_VALUE, BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE};
+use super::infer::{has_math_fn, infer_data_type, is_named_color_keyword, starts_with_color_fn};
+use super::static_utils::{
+    BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE, backdrop_filter_pair,
+    backdrop_filter_with_slot,
+};
 use super::visual::{is_mix_blend_mode, shadow_opacity_modifier};
 use super::{
     ThemeLookup, fraction_to_percent, is_positive_integer, is_valid_spacing_multiplier, negate_css,
@@ -71,65 +75,29 @@ fn split_top_level_whitespace(input: &str) -> Vec<&str> {
     parts
 }
 
-fn is_shadow_length_or_keyword(token: &str) -> bool {
-    if token.eq_ignore_ascii_case("inset") {
-        return true;
-    }
-    let lower = token.to_ascii_lowercase();
-    if lower.starts_with("calc(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
-        || lower.starts_with("clamp(")
-    {
+fn is_shadow_keyword(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "inset" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+fn is_shadow_length_token(token: &str) -> bool {
+    if has_math_fn(token) {
         return true;
     }
     let first = token.as_bytes().first().copied();
     matches!(first, Some(b'0'..=b'9' | b'-' | b'+' | b'.')) && !token.starts_with("--")
 }
 
-fn is_shadow_var(token: &str) -> bool {
-    token
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("var("))
-}
-
-/// 判断阴影值原文是否为单个顶层 `var(...)` 调用（如 `var(--my-shadow)`），
-/// 避免对 `(shadow:--my-shadow)` 或 `[shadow:var(--my-shadow)]` 误追加回退颜色。
-pub(super) fn is_bare_var_call(value: &str) -> bool {
-    let trimmed = value.trim_ascii();
-    if !is_shadow_var(trimmed) || !trimmed.ends_with(')') {
-        return false;
-    }
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' | '"' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return idx + ch.len_utf8() == trimmed.len();
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+/// 判断任意阴影参数是否应路由至 `--tw-*-shadow-color`（与 Tailwind 4.3.5 一致：
+/// 仅显式 `[color:...]`/`(color:--...)` 或 `inferDataType(val, ["color"]) == "color"` 走颜色分支，
+/// 其余所有任意值均默认走阴影分支）。
+pub(super) fn is_arbitrary_shadow_color(arg: &str, value: &str, data_type: Option<&str>) -> bool {
+    data_type == Some("color")
+        || (data_type.is_none()
+            && !arg.starts_with('(')
+            && infer_data_type(value, &["color"]) == Some("color"))
 }
 
 /// 将逗号分隔的一层或多层阴影各自包裹为独立的 CSS `drop-shadow(...)`，以空格串联。
@@ -141,78 +109,146 @@ fn wrap_drop_shadow_layers(shadow_list: &str) -> String {
         .join(" ")
 }
 
-pub(super) fn looks_like_shadow(v: &str) -> bool {
-    let layers = split_top_level(v, ',');
-    if layers.is_empty() {
-        return false;
-    }
-    let first_tokens = split_top_level_whitespace(layers[0].trim_ascii());
-    if first_tokens.len() < 2 {
-        return false;
-    }
-    if is_shadow_length_or_keyword(first_tokens[0]) {
-        return true;
-    }
-    let len_count = first_tokens
-        .iter()
-        .filter(|t| is_shadow_length_or_keyword(t) && !t.eq_ignore_ascii_case("inset"))
-        .count();
-    len_count >= 2 && first_tokens.len() <= 6
-}
-
-/// 将阴影列表中每层的原始颜色包裹为 `var(<color_var>, <color>)`（与 Tailwind 4.3.5 `replaceShadowColors` 一致）。
-pub(super) fn replace_shadow_colors(
+/// 对应 Tailwind 4.3.5 `replaceShadowColors`：逐层替换显式颜色或唯一未知颜色槽，
+/// 并在含 `var(...)` 颜色或 `var(...)` 透明度时返回基础声明与 `@supports (color: lab(from red l a b))` 覆写对。
+fn replace_shadow_colors_pair(
     shadow_list: &str,
     color_var: &str,
     alpha_pct: Option<&str>,
-) -> String {
+) -> (String, Option<String>) {
+    let mut needs_supports = false;
     let layers = split_top_level(shadow_list, ',');
-    let mut out_layers = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let mut tokens: Vec<String> = split_top_level_whitespace(layer.trim_ascii())
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        // 优先识别明确的非 `var(...)` 颜色词，避免把 `calc(...)` 或 `var(--offset)` 误包成颜色。
-        let explicit_color_idx = tokens
-            .iter()
-            .position(|tok| !is_shadow_length_or_keyword(tok) && !is_shadow_var(tok));
-        let color_idx = explicit_color_idx.or_else(|| {
-            let explicit_len_count = tokens
-                .iter()
-                .filter(|t| is_shadow_length_or_keyword(t) && !t.eq_ignore_ascii_case("inset"))
-                .count();
-            if explicit_len_count >= 2 {
-                // 颜色只能出现在长度段之外（首尾非 inset 位置），夹在长度之间的 `var(...)` 是长度。
-                let first_non_inset = tokens.iter().position(|t| !t.eq_ignore_ascii_case("inset"));
-                let last_idx = tokens.len().checked_sub(1);
-                if let Some(i) = last_idx
-                    && is_shadow_var(&tokens[i])
-                {
-                    return Some(i);
-                }
-                if let Some(i) = first_non_inset
-                    && is_shadow_var(&tokens[i])
-                {
-                    return Some(i);
-                }
-            }
-            None
-        });
-        if let Some(idx) = color_idx {
-            let tok = &tokens[idx];
-            let fallback = if let Some(pct) = alpha_pct {
-                format!("oklab(from {tok} l a b / {pct})")
-            } else {
-                tok.clone()
-            };
-            tokens[idx] = format!("var({color_var}, {fallback})");
-        } else if !tokens.is_empty() {
-            tokens.push(format!("var({color_var}, currentcolor)"));
+    let mut base_layers = Vec::with_capacity(layers.len());
+    let mut alpha_layers = Vec::with_capacity(layers.len());
+
+    let apply_color = |tok: &str, alpha: Option<&str>, needs_sup: &mut bool| -> String {
+        let Some(pct) = alpha else {
+            return format!("var({color_var}, {tok})");
+        };
+        if tok
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("current"))
+        {
+            return format!("var({color_var}, color-mix(in oklab, {tok} {pct}, transparent))");
         }
-        out_layers.push(tokens.join(" "));
+        if tok.starts_with("var(") || pct.starts_with("var(") {
+            *needs_sup = true;
+        }
+        format!("var({color_var}, oklab(from {tok} l a b / {pct}))")
+    };
+
+    for layer in layers {
+        let trimmed = layer.trim_ascii();
+        let tokens = split_top_level_whitespace(trimmed);
+        let mut explicit_color_idx = None;
+        let mut unknown_idx = None;
+        let mut unknown_count = 0usize;
+        let mut length_count = 0usize;
+
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if is_shadow_keyword(tok) {
+                continue;
+            }
+            if tok.starts_with('#') || starts_with_color_fn(tok) || is_named_color_keyword(tok) {
+                explicit_color_idx = Some(idx);
+                break;
+            }
+            if is_shadow_length_token(tok) {
+                length_count += 1;
+                continue;
+            }
+            unknown_idx = Some(idx);
+            unknown_count += 1;
+        }
+
+        if let Some(idx) = explicit_color_idx {
+            let mut base_toks: Vec<String> = tokens.iter().map(|&t| t.to_owned()).collect();
+            let mut alpha_toks = base_toks.clone();
+            let mut dummy = false;
+            base_toks[idx] = apply_color(tokens[idx], None, &mut dummy);
+            alpha_toks[idx] = apply_color(tokens[idx], alpha_pct, &mut needs_supports);
+            base_layers.push(base_toks.join(" "));
+            alpha_layers.push(alpha_toks.join(" "));
+        } else if length_count < 2 {
+            base_layers.push(trimmed.to_owned());
+            alpha_layers.push(trimmed.to_owned());
+        } else if unknown_count == 0 {
+            let mut dummy = false;
+            let base_c = apply_color("currentcolor", None, &mut dummy);
+            let alpha_c = apply_color("currentcolor", alpha_pct, &mut needs_supports);
+            base_layers.push(format!("{trimmed} {base_c}"));
+            alpha_layers.push(format!("{trimmed} {alpha_c}"));
+        } else if unknown_count == 1
+            && let Some(idx) = unknown_idx
+        {
+            let mut base_toks: Vec<String> = tokens.iter().map(|&t| t.to_owned()).collect();
+            let mut alpha_toks = base_toks.clone();
+            let mut dummy = false;
+            base_toks[idx] = apply_color(tokens[idx], None, &mut dummy);
+            alpha_toks[idx] = apply_color(tokens[idx], alpha_pct, &mut needs_supports);
+            base_layers.push(base_toks.join(" "));
+            alpha_layers.push(alpha_toks.join(" "));
+        } else {
+            base_layers.push(trimmed.to_owned());
+            alpha_layers.push(trimmed.to_owned());
+        }
     }
-    out_layers.join(", ")
+
+    if needs_supports {
+        (base_layers.join(", "), Some(alpha_layers.join(", ")))
+    } else {
+        (alpha_layers.join(", "), None)
+    }
+}
+
+/// 产出 `shadow`/`inset-shadow`/`text-shadow` 的核心声明（含必要的 `@supports (color: lab(from red l a b))` 覆写）。
+pub(super) fn push_shadow_decls(
+    nodes: &mut Vec<AstNode>,
+    prop: &str,
+    shadow_list: &str,
+    color_var: &str,
+    alpha_pct: Option<&str>,
+    prepend_inset: bool,
+) {
+    let (base_raw, supports_raw) = replace_shadow_colors_pair(shadow_list, color_var, alpha_pct);
+    let format_val = |s: String| {
+        if prepend_inset {
+            prepend_inset_if_missing(&s)
+        } else {
+            s
+        }
+    };
+    nodes.push(AstNode::decl(prop, format_val(base_raw)));
+    if let Some(ov) = supports_raw {
+        nodes.push(AstNode::at_rule(
+            "@supports",
+            "(color: lab(from red l a b))",
+            vec![AstNode::decl(prop, format_val(ov))],
+        ));
+    }
+}
+
+fn push_drop_shadow_size_decls(
+    nodes: &mut Vec<AstNode>,
+    shadow_list: &str,
+    alpha_pct: Option<&str>,
+) {
+    let (base_raw, supports_raw) =
+        replace_shadow_colors_pair(shadow_list, "--tw-drop-shadow-color", alpha_pct);
+    nodes.push(AstNode::decl(
+        "--tw-drop-shadow-size",
+        wrap_drop_shadow_layers(&base_raw),
+    ));
+    if let Some(ov) = supports_raw {
+        nodes.push(AstNode::at_rule(
+            "@supports",
+            "(color: lab(from red l a b))",
+            vec![AstNode::decl(
+                "--tw-drop-shadow-size",
+                wrap_drop_shadow_layers(&ov),
+            )],
+        ));
+    }
 }
 
 fn prepend_inset_if_missing(shadow_list: &str) -> String {
@@ -264,21 +300,34 @@ pub(super) fn compile_effects_and_misc(
             if let Some(ref pct) = alpha {
                 nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
             }
-            let with_inset = prepend_inset_if_missing(raw_shadow);
-            nodes.push(AstNode::decl(
+            push_shadow_decls(
+                &mut nodes,
                 "--tw-inset-shadow",
-                replace_shadow_colors(&with_inset, "--tw-inset-shadow-color", alpha.as_deref()),
-            ));
+                raw_shadow,
+                "--tw-inset-shadow-color",
+                alpha.as_deref(),
+                true,
+            );
             nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
             return Some(nodes);
         }
         if let Some(arg) = stem.strip_prefix("inset-shadow-") {
-            if arg == "none" && modifier.is_none() {
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-inset-shadow", "0 0 #0000"),
-                    AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                ]);
+            if arg == "none" {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl("--tw-inset-shadow", "inset 0 0 #0000"),
+                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+                    ]
+                });
+            }
+            if arg == "inherit" || arg == "initial" {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl("--tw-inset-shadow-color", arg),
+                    ]
+                });
             }
             if let Some(raw_shadow) = theme.get_prefix("--inset-shadow", arg) {
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
@@ -286,43 +335,63 @@ pub(super) fn compile_effects_and_misc(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
                 }
-                nodes.push(AstNode::decl(
+                push_shadow_decls(
+                    &mut nodes,
                     "--tw-inset-shadow",
-                    replace_shadow_colors(raw_shadow, "--tw-inset-shadow-color", alpha.as_deref()),
-                ));
+                    raw_shadow,
+                    "--tw-inset-shadow-color",
+                    alpha.as_deref(),
+                    true,
+                );
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (data_type.as_deref() == Some("shadow")
-                    || (arg.starts_with('(') && data_type.is_none())
-                    || (data_type.is_none()
-                        && (is_bare_var_call(&value) || looks_like_shadow(&value))))
             {
+                if is_arbitrary_shadow_color(arg, &value, data_type.as_deref()) {
+                    let color = theme.resolve_color_value_in(
+                        &["--box-shadow-color", "--color"],
+                        arg,
+                        modifier,
+                    )?;
+                    return Some(vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl(
+                            "--tw-inset-shadow-color",
+                            format!(
+                                "color-mix(in oklab, {color} var(--tw-inset-shadow-alpha), transparent)"
+                            ),
+                        ),
+                    ]);
+                }
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-inset-shadow-alpha", pct.clone()));
                 }
-                let expr = if is_bare_var_call(&value) {
-                    format!("inset {}", value.trim_ascii())
-                } else {
-                    let with_inset = prepend_inset_if_missing(&value);
-                    replace_shadow_colors(&with_inset, "--tw-inset-shadow-color", alpha.as_deref())
-                };
-                nodes.push(AstNode::decl("--tw-inset-shadow", expr));
+                push_shadow_decls(
+                    &mut nodes,
+                    "--tw-inset-shadow",
+                    &value,
+                    "--tw-inset-shadow-color",
+                    alpha.as_deref(),
+                    true,
+                );
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
             if let Some(color) =
                 theme.resolve_color_value_in(&["--box-shadow-color", "--color"], arg, modifier)
             {
-                return Some(vec![AstNode::decl(
-                    "--tw-inset-shadow-color",
-                    format!(
-                        "color-mix(in oklab, {color} var(--tw-inset-shadow-alpha), transparent)"
+                return Some(vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl(
+                        "--tw-inset-shadow-color",
+                        format!(
+                            "color-mix(in oklab, {color} var(--tw-inset-shadow-alpha), transparent)"
+                        ),
                     ),
-                )]);
+                ]);
             }
         }
         if stem == "shadow" {
@@ -332,20 +401,34 @@ pub(super) fn compile_effects_and_misc(
             if let Some(ref pct) = alpha {
                 nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
             }
-            nodes.push(AstNode::decl(
+            push_shadow_decls(
+                &mut nodes,
                 "--tw-shadow",
-                replace_shadow_colors(raw_shadow, "--tw-shadow-color", alpha.as_deref()),
-            ));
+                raw_shadow,
+                "--tw-shadow-color",
+                alpha.as_deref(),
+                false,
+            );
             nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
             return Some(nodes);
         }
         if let Some(arg) = stem.strip_prefix("shadow-") {
-            if arg == "none" && modifier.is_none() {
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-shadow", "0 0 #0000"),
-                    AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                ]);
+            if arg == "none" {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl("--tw-shadow", "0 0 #0000"),
+                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+                    ]
+                });
+            }
+            if arg == "inherit" || arg == "initial" {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl("--tw-shadow-color", arg),
+                    ]
+                });
             }
             if let Some(raw_shadow) = theme.get_prefix("--shadow", arg) {
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
@@ -353,40 +436,61 @@ pub(super) fn compile_effects_and_misc(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
                 }
-                nodes.push(AstNode::decl(
+                push_shadow_decls(
+                    &mut nodes,
                     "--tw-shadow",
-                    replace_shadow_colors(raw_shadow, "--tw-shadow-color", alpha.as_deref()),
-                ));
+                    raw_shadow,
+                    "--tw-shadow-color",
+                    alpha.as_deref(),
+                    false,
+                );
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (data_type.as_deref() == Some("shadow")
-                    || (arg.starts_with('(') && data_type.is_none())
-                    || (data_type.is_none()
-                        && (is_bare_var_call(&value) || looks_like_shadow(&value))))
             {
+                if is_arbitrary_shadow_color(arg, &value, data_type.as_deref()) {
+                    let color = theme.resolve_color_value_in(
+                        &["--box-shadow-color", "--color"],
+                        arg,
+                        modifier,
+                    )?;
+                    return Some(vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl(
+                            "--tw-shadow-color",
+                            format!(
+                                "color-mix(in oklab, {color} var(--tw-shadow-alpha), transparent)"
+                            ),
+                        ),
+                    ]);
+                }
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-shadow-alpha", pct.clone()));
                 }
-                let expr = if is_bare_var_call(&value) {
-                    value.trim_ascii().to_owned()
-                } else {
-                    replace_shadow_colors(&value, "--tw-shadow-color", alpha.as_deref())
-                };
-                nodes.push(AstNode::decl("--tw-shadow", expr));
+                push_shadow_decls(
+                    &mut nodes,
+                    "--tw-shadow",
+                    &value,
+                    "--tw-shadow-color",
+                    alpha.as_deref(),
+                    false,
+                );
                 nodes.push(AstNode::decl("box-shadow", BOX_SHADOW_VALUE));
                 return Some(nodes);
             }
             if let Some(color) =
                 theme.resolve_color_value_in(&["--box-shadow-color", "--color"], arg, modifier)
             {
-                return Some(vec![AstNode::decl(
-                    "--tw-shadow-color",
-                    format!("color-mix(in oklab, {color} var(--tw-shadow-alpha), transparent)"),
-                )]);
+                return Some(vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl(
+                        "--tw-shadow-color",
+                        format!("color-mix(in oklab, {color} var(--tw-shadow-alpha), transparent)"),
+                    ),
+                ]);
             }
         }
         if stem == "drop-shadow" {
@@ -396,12 +500,7 @@ pub(super) fn compile_effects_and_misc(
             if let Some(ref pct) = alpha {
                 nodes.push(AstNode::decl("--tw-drop-shadow-alpha", pct.clone()));
             }
-            let substituted =
-                replace_shadow_colors(raw_shadow, "--tw-drop-shadow-color", alpha.as_deref());
-            nodes.push(AstNode::decl(
-                "--tw-drop-shadow-size",
-                wrap_drop_shadow_layers(&substituted),
-            ));
+            push_drop_shadow_size_decls(&mut nodes, raw_shadow, alpha.as_deref());
             let is_multi_layer = split_top_level(raw_shadow, ',').len() > 1;
             let tw_drop_shadow = if alpha.is_some() {
                 "var(--tw-drop-shadow-size)".to_owned()
@@ -423,12 +522,7 @@ pub(super) fn compile_effects_and_misc(
                 if let Some(ref pct) = alpha {
                     nodes.push(AstNode::decl("--tw-drop-shadow-alpha", pct.clone()));
                 }
-                let substituted =
-                    replace_shadow_colors(raw_shadow, "--tw-drop-shadow-color", alpha.as_deref());
-                nodes.push(AstNode::decl(
-                    "--tw-drop-shadow-size",
-                    wrap_drop_shadow_layers(&substituted),
-                ));
+                push_drop_shadow_size_decls(&mut nodes, raw_shadow, alpha.as_deref());
                 let is_multi_layer = split_top_level(raw_shadow, ',').len() > 1;
                 let var_name = format!("--drop-shadow-{arg}");
                 let tw_drop_shadow = if alpha.is_some() || is_multi_layer {
@@ -443,43 +537,29 @@ pub(super) fn compile_effects_and_misc(
                 return Some(nodes);
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+                && !is_arbitrary_shadow_color(arg, &value, data_type.as_deref())
             {
-                let is_bare_var = is_bare_var_call(&value);
-                let is_var_shorthand = arg.starts_with('(') && data_type.is_none();
-                let is_shadow = data_type.as_deref() == Some("shadow")
-                    || is_var_shorthand
-                    || (data_type.is_none() && (is_bare_var || looks_like_shadow(&value)));
-                if is_shadow {
-                    let alpha = shadow_opacity_modifier(theme, modifier)?;
-                    let mut nodes = vec![AstNode::at_root(vec![])];
-                    if let Some(ref pct) = alpha {
-                        nodes.push(AstNode::decl("--tw-drop-shadow-alpha", pct.clone()));
-                    }
-                    let size_expr = if is_bare_var {
-                        format!("drop-shadow({})", value.trim_ascii())
-                    } else {
-                        let substituted = replace_shadow_colors(
-                            &value,
-                            "--tw-drop-shadow-color",
-                            alpha.as_deref(),
-                        );
-                        wrap_drop_shadow_layers(&substituted)
-                    };
-                    nodes.push(AstNode::decl("--tw-drop-shadow-size", size_expr));
-                    nodes.push(AstNode::decl(
-                        "--tw-drop-shadow",
-                        "var(--tw-drop-shadow-size)",
-                    ));
-                    nodes.push(AstNode::decl("filter", FILTER_VALUE));
-                    return Some(nodes);
+                let alpha = shadow_opacity_modifier(theme, modifier)?;
+                let mut nodes = vec![AstNode::at_root(vec![])];
+                if let Some(ref pct) = alpha {
+                    nodes.push(AstNode::decl("--tw-drop-shadow-alpha", pct.clone()));
                 }
+                push_drop_shadow_size_decls(&mut nodes, &value, alpha.as_deref());
+                nodes.push(AstNode::decl(
+                    "--tw-drop-shadow",
+                    "var(--tw-drop-shadow-size)",
+                ));
+                nodes.push(AstNode::decl("filter", FILTER_VALUE));
+                return Some(nodes);
             }
-            if arg == "inherit" && modifier.is_none() {
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-drop-shadow-color", "inherit"),
-                    AstNode::decl("--tw-drop-shadow", "var(--tw-drop-shadow-size)"),
-                ]);
+            if arg == "inherit" {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::at_root(vec![]),
+                        AstNode::decl("--tw-drop-shadow-color", "inherit"),
+                        AstNode::decl("--tw-drop-shadow", "var(--tw-drop-shadow-size)"),
+                    ]
+                });
             }
             if let Some(color) =
                 theme.resolve_color_value_in(&["--drop-shadow-color", "--color"], arg, modifier)
@@ -509,11 +589,10 @@ pub(super) fn compile_effects_and_misc(
             }
             if stem == "backdrop-blur" {
                 let val = theme.resolve_var("--blur")?;
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-backdrop-blur", format!("blur({val})")),
-                    AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-                ]);
+                return Some(backdrop_filter_with_slot(
+                    "--tw-backdrop-blur",
+                    format!("blur({val})"),
+                ));
             }
             if let Some(arg) = stem.strip_prefix("filter-")
                 && let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
@@ -523,7 +602,7 @@ pub(super) fn compile_effects_and_misc(
             if let Some(arg) = stem.strip_prefix("backdrop-filter-")
                 && let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
             {
-                return Some(vec![AstNode::decl("backdrop-filter", value)]);
+                return Some(backdrop_filter_pair(value));
             }
             if let Some(arg) = stem.strip_prefix("blur-") {
                 let val = if theme.has_prefix("--blur", arg) {
@@ -551,11 +630,10 @@ pub(super) fn compile_effects_and_misc(
                 } else {
                     return None;
                 };
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-backdrop-blur", format!("blur({val})")),
-                    AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-                ]);
+                return Some(backdrop_filter_with_slot(
+                    "--tw-backdrop-blur",
+                    format!("blur({val})"),
+                ));
             }
             for (prefix, prop, func) in [
                 ("brightness-", "--tw-brightness", "brightness"),
@@ -608,11 +686,7 @@ pub(super) fn compile_effects_and_misc(
                     } else {
                         return None;
                     };
-                    return Some(vec![
-                        AstNode::at_root(vec![]),
-                        AstNode::decl(prop, format!("{func}({val})")),
-                        AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-                    ]);
+                    return Some(backdrop_filter_with_slot(prop, format!("{func}({val})")));
                 }
             }
             if let Some(arg) = stem.strip_prefix("backdrop-opacity-") {
@@ -625,11 +699,10 @@ pub(super) fn compile_effects_and_misc(
                 } else {
                     return None;
                 };
-                return Some(vec![
-                    AstNode::at_root(vec![]),
-                    AstNode::decl("--tw-backdrop-opacity", format!("opacity({val})")),
-                    AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-                ]);
+                return Some(backdrop_filter_with_slot(
+                    "--tw-backdrop-opacity",
+                    format!("opacity({val})"),
+                ));
             }
             // Mix blend
             if let Some(arg) = stem.strip_prefix("mix-blend-")
@@ -758,11 +831,10 @@ pub(super) fn compile_effects_and_misc(
         } else {
             return None;
         };
-        return Some(vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-backdrop-hue-rotate", format!("hue-rotate({val})")),
-            AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
-        ]);
+        return Some(backdrop_filter_with_slot(
+            "--tw-backdrop-hue-rotate",
+            format!("hue-rotate({val})"),
+        ));
     }
 
     // Transforms (`translate-x-`, `translate-y-`, `scale-x-`, `scale-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`, `skew-`)

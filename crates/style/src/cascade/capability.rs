@@ -1255,7 +1255,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         },
 
         // S09：vello mask 与 backdrop-filter 扩展
-        P::BackdropFilter => CapabilityStatus::Deferred {
+        P::BackdropFilter | P::WebkitBackdropFilter => CapabilityStatus::Deferred {
             step: "S09",
             reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
             suggestion: Some("use a translucent `background-color` via `color-mix(in oklab, ...)`"),

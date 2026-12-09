@@ -14,13 +14,17 @@ use zenui_style::cascade::{
 use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
-use crate::utility_capability_slots::check_tailwind_internal_prop;
 pub(crate) use crate::utility_capability_slots::check_utility_data_type_hints;
+use crate::utility_capability_slots::{
+    check_single_container_name, check_tailwind_internal_prop, toggle_not_at_rule_prelude,
+    unwrap_compound_arbitrary_selector,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VariantCtx {
     pub(crate) in_has: bool,
     pub(crate) in_not: bool,
+    pub(crate) not_depth: usize,
     pub(crate) in_selector_compound: bool,
 }
 
@@ -359,6 +363,14 @@ pub(crate) fn eval_variant_supports(
     variant: &Variant,
     matrix: CapabilityMatrix,
 ) -> Result<Option<bool>, CapabilityError> {
+    eval_variant_supports_depth(variant, matrix, 0)
+}
+
+fn eval_variant_supports_depth(
+    variant: &Variant,
+    matrix: CapabilityMatrix,
+    not_depth: usize,
+) -> Result<Option<bool>, CapabilityError> {
     match variant {
         Variant::Functional { root, value, .. } if root == "supports" => {
             let Some(val) = value else {
@@ -375,7 +387,19 @@ pub(crate) fn eval_variant_supports(
                 VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
             };
             let cond_str = parse_supports_variant_value(val, &label)?;
-            Ok(Some(matrix.evaluate_supports_css(&cond_str)?))
+            let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
+            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
+                |_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported {
+                            reason: "invalid negated `@supports` condition in `not-supports-*` variant",
+                            suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
+                        },
+                    )
+                },
+            )?;
+            Ok(Some(matrix.evaluate_supports_css(&effective)?))
         }
         Variant::Arbitrary { selector, .. } => {
             let trimmed = selector.trim_ascii();
@@ -392,8 +416,9 @@ pub(crate) fn eval_variant_supports(
             if kw != "supports" {
                 return Ok(None);
             }
-            let _ =
-                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
+            let effective = toggle_not_at_rule_prelude("supports", params, not_depth);
+            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
+                |_| {
                     CapabilityError::new(
                         label,
                         CapabilityStatus::Unsupported {
@@ -401,16 +426,17 @@ pub(crate) fn eval_variant_supports(
                             suggestion: "provide a valid `@supports (...)` query",
                         },
                     )
-                })?;
-            Ok(Some(matrix.evaluate_supports_css(params)?))
+                },
+            )?;
+            Ok(Some(matrix.evaluate_supports_css(&effective)?))
         }
         Variant::Compound { root, variant, .. } => {
-            let Some(inner) = eval_variant_supports(variant, matrix)? else {
-                return Ok(None);
-            };
             if root == "not" {
-                Ok(Some(!inner))
+                eval_variant_supports_depth(variant, matrix, not_depth + 1)
             } else {
+                let Some(_) = eval_variant_supports_depth(variant, matrix, 0)? else {
+                    return Ok(None);
+                };
                 Err(CapabilityError::new(
                     format!("{root}-supports"),
                     CapabilityStatus::Unsupported {
@@ -615,7 +641,12 @@ pub(crate) fn check_variant_capability_ctx(
                             },
                         ));
                     }
-                    return check_arbitrary_variant(selector, matrix, ctx.in_has);
+                    return check_arbitrary_variant(
+                        selector,
+                        matrix,
+                        ctx.in_has,
+                        ctx.not_depth + 1,
+                    );
                 }
                 let inner = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
@@ -630,61 +661,28 @@ pub(crate) fn check_variant_capability_ctx(
             let next_ctx = VariantCtx {
                 in_has: ctx.in_has || root == "has",
                 in_not: ctx.in_not || root == "not",
+                not_depth: if root == "not" { ctx.not_depth + 1 } else { 0 },
                 in_selector_compound: ctx.in_selector_compound
                     || matches!(root.as_str(), "group" | "peer" | "has" | "in"),
             };
             check_variant_capability_ctx(variant, matrix, next_ctx, lookup)
         }
         Variant::Arbitrary { selector, .. } => {
-            check_arbitrary_variant(selector, matrix, ctx.in_has)
+            check_arbitrary_variant(selector, matrix, ctx.in_has, ctx.not_depth)
         }
         Variant::Functional {
             root,
             value,
             modifier,
-        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix, lookup),
+        } => check_functional_variant(
+            root,
+            value.as_ref(),
+            modifier.as_ref(),
+            matrix,
+            lookup,
+            ctx.not_depth,
+        ),
     }
-}
-
-/// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:hover`、`& > view`、`.a &`）
-/// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)`/`:where(...)` 内层选择器文本：
-/// - `&:is(<inner>)` 拆包为 `<inner>`；
-/// - 仅当 `&` 位于复合选择器最前端且紧接非 `&` 简单选择器（如 `&:hover`、`&.a`、`&view`）时移除；
-/// - 其余位置（独立 `&`、`& > view`、以及非法尾随/中置 `view&`/`.a&`/`.a&.b`）统一替换为 `*`，
-///   让 CSS Selectors 4 解析器如实拒绝无效的 `view*`/`.a*`/`.a*.b`。
-fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(rest) = selector.strip_prefix("&:is(")
-        && rest.ends_with(')')
-        && crate::candidate::is_single_paren_group(&selector[4..])
-    {
-        return std::borrow::Cow::Borrowed(&rest[..rest.len() - 1]);
-    }
-    if !selector.contains('&') {
-        return std::borrow::Cow::Borrowed(selector);
-    }
-    let bytes = selector.as_bytes();
-    let mut out = String::with_capacity(selector.len());
-    for (i, ch) in selector.char_indices() {
-        if ch != '&' {
-            out.push(ch);
-            continue;
-        }
-        let prev_is_compound = i > 0
-            && !matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
-            );
-        let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
-            !matches!(
-                b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')' | b'&'
-            )
-        });
-        if prev_is_compound || !next_is_compound {
-            out.push('*');
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// 校验 `group-*`/`peer-*` 的 `/modifier` 必须与 `.group\/<mod>` / `.peer\/<mod>` 构成单个干净的 CSS 类选择器，
@@ -815,6 +813,7 @@ fn check_single_at_rule_prelude(
     reason: &'static str,
     suggestion: &'static str,
     matrix: CapabilityMatrix,
+    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let (kw, params) = extract_at_rule_prelude(raw, label, reason, suggestion)?;
     match kw.as_str() {
@@ -844,25 +843,37 @@ fn check_single_at_rule_prelude(
             ))
         }
         "media" => {
-            let _ = parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-            })?;
-            matrix.check_media_query_css(params)
-        }
-        "container" => {
-            let _ = parse_container_query(params, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-            })?;
-            matrix.check_container_query_css(params)
-        }
-        "supports" => {
+            let effective = toggle_not_at_rule_prelude("media", params, not_depth);
             let _ =
-                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
+                parse_media_query_list(&effective, SelectorProfile::Restricted).map_err(|_| {
                     CapabilityError::new(
                         label,
                         CapabilityStatus::Unsupported { reason, suggestion },
                     )
                 })?;
+            matrix.check_media_query_css(&effective)
+        }
+        "container" => {
+            let effective = toggle_not_at_rule_prelude("container", params, not_depth);
+            let _ =
+                parse_container_query(&effective, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                })?;
+            matrix.check_container_query_css(&effective)
+        }
+        "supports" => {
+            let effective = toggle_not_at_rule_prelude("supports", params, not_depth);
+            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
+                |_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                },
+            )?;
             Ok(())
         }
         _ => Err(CapabilityError::new(
@@ -936,53 +947,13 @@ fn check_single_length_condition(
     }
 }
 
-fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
-    let tokens = tokenize(raw).map_err(|_| {
-        CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "invalid container query name",
-                suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
-            },
-        )
-    })?;
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    if let [CssToken::Ident(name)] = non_ws.as_slice()
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "and"
-                | "or"
-                | "not"
-                | "none"
-                | "default"
-                | "initial"
-                | "inherit"
-                | "unset"
-                | "revert"
-                | "revert-layer"
-        )
-    {
-        return Ok(());
-    }
-    Err(CapabilityError::new(
-        label,
-        CapabilityStatus::Unsupported {
-            reason: "invalid container query name",
-            suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
-        },
-    ))
-}
-
 fn check_functional_variant(
     root: &str,
     value: Option<&VariantValue>,
     modifier: Option<&VariantModifier>,
     matrix: CapabilityMatrix,
     lookup: VariantThresholdLookup<'_>,
+    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let Some(val) = value else {
         return Err(CapabilityError::new(
@@ -1089,7 +1060,19 @@ fn check_functional_variant(
             Ok(())
         }
         "supports" => {
-            parse_supports_variant_value(val, &label)?;
+            let cond_str = parse_supports_variant_value(val, &label)?;
+            let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
+            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
+                |_| {
+                    CapabilityError::new(
+                        label,
+                        CapabilityStatus::Unsupported {
+                            reason: "invalid negated `@supports` condition in `not-supports-*` variant",
+                            suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
+                        },
+                    )
+                },
+            )?;
             Ok(())
         }
         "data" | "aria" => {
@@ -1137,6 +1120,7 @@ fn check_arbitrary_variant(
     selector: &str,
     matrix: CapabilityMatrix,
     in_has: bool,
+    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let trimmed = selector.trim_ascii();
     if trimmed.is_empty() {
@@ -1155,6 +1139,7 @@ fn check_arbitrary_variant(
             "arbitrary at-rule variant is not supported in ZenUI",
             "use supported `@media`, `@container`, or `@supports` queries",
             matrix,
+            not_depth,
         );
     }
 
@@ -1351,6 +1336,7 @@ pub(crate) fn check_ast_nodes_capability(
                         "unsupported at-rule condition emitted by utility",
                         "use supported `@media`, `@container`, or `@supports` queries",
                         matrix,
+                        0,
                     )?;
                     true
                 } else if lower == "@property" {
