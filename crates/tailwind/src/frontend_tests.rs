@@ -1360,3 +1360,109 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
             .is_some()
     );
 }
+
+#[test]
+fn tailwind_v4_modifier_forwarding_named_charset_nth_and_property_parity() {
+    let mut ds = DesignSystem::new();
+
+    // 1. `not-`/`has-`/`in-` 透传 `/modifier` 到内层变体（与 Tailwind 4.3.5 一致）。
+    for current_ok in [
+        "in-group-hover/sidebar:p-4",
+        "in-peer-checked/name:p-4",
+        "not-@md/card:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(current_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("expected CURRENT ok for `{current_ok}`: {e:?}"))
+                .is_some(),
+            "forwarded modifier candidate must compile under CURRENT: `{current_ok}`"
+        );
+    }
+    for full_only in [
+        "not-group-hover/name:p-4",
+        "has-peer-checked/sidebar:p-4",
+        "not-in-group-hover/sidebar:p-4",
+        "not-group-hover/[foo]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(full_only, CapabilityMatrix::FULL_CASCADE)
+                .expect("FULL_CASCADE must accept forwarded modifier candidate")
+                .is_some(),
+            "forwarded modifier candidate must compile under FULL_CASCADE: `{full_only}`"
+        );
+        assert!(
+            ds.compile_checked(full_only, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`group`/`peer`/`in` inside `not`/`has` must return Unsupported under CURRENT, not Ok(None): `{full_only}`"
+        );
+    }
+    // 静态内层变体仍拒绝 `/modifier`。
+    for bad_forward in [
+        "has-checked/foo:p-4",
+        "not-hover/foo:p-4",
+        "in-focus/foo:p-4",
+        "group-hover/foo/bar:p-4",
+        "not-group-hover/foo/bar:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_forward).is_none(),
+            "modifier on static inner variant or double slash must be rejected: `{bad_forward}`"
+        );
+    }
+
+    // 2. 命名变体值、修饰符字符集、`nth-*` 规范非负整数、`(--var)` 与任意属性首字符对齐 Tailwind 4.3.5。
+    for rejected in [
+        "nth-odd:p-4",
+        "nth-even:p-4",
+        "nth-2n+1:p-4",
+        "nth--1:p-4",
+        "nth-01:p-4",
+        "nth-last-odd:p-4",
+        "nth-of-type-even:p-4",
+        "nth-last-of-type-2n+1:p-4",
+        "aria-checked=true:p-4",
+        "aria-a.b:p-4",
+        "data-a.b:p-4",
+        "group-hover/a=b:p-4",
+        "not-group-hover/a=b:p-4",
+        "@md/a=b:p-4",
+        "bg-red-500/a=b",
+        "[Color:red]",
+        "p-(--x:1)",
+        "p-(--a.b)",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "Tailwind-invalid candidate spelling must return None: `{rejected}`"
+        );
+        let order = ds.get_class_order(&[rejected]);
+        assert_eq!(
+            order[0].1, None,
+            "Tailwind-invalid candidate must get None rank: `{rejected}`"
+        );
+    }
+
+    for accepted in [
+        "nth-0:p-4",
+        "nth-2:p-4",
+        "nth-last-0:p-4",
+        "nth-of-type-3:p-4",
+        "nth-last-of-type-1:p-4",
+        "nth-[odd]:p-4",
+        "nth-[2n+1]:p-4",
+        "data-open:p-4",
+        "data-a_b:p-4",
+        "aria-checked:p-4",
+        "group-hover/sidebar:p-4",
+        "[color:red]",
+        "[--Foo:1px]",
+        "p-(--foo-bar)",
+    ] {
+        assert!(
+            ds.compile_checked(accepted, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid candidate `{accepted}` failed CURRENT: {e:?}"))
+                .is_some(),
+            "valid candidate must pass CURRENT: `{accepted}`"
+        );
+    }
+}

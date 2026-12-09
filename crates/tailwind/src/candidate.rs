@@ -114,9 +114,30 @@ pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
     stack.is_empty() && quote.is_none() && !escaped
 }
 
-fn contains_delimiter_char(s: &str) -> bool {
-    s.bytes()
-        .any(|b| matches!(b, b'[' | b']' | b'(' | b')' | b'{' | b'}'))
+/// 与 Tailwind 4.3.5 `IS_VALID_NAMED_VALUE = /^[a-zA-Z0-9_.%-]+$/` 一致的命名值与修饰符字符集。
+fn is_valid_named_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%' | b'-'))
+}
+
+/// 与 Tailwind 4.3.5 命名 `nth-*` 整数判定一致的规范非负十进制整数（接受 `"0"`、`"1"`、`"42"`，
+/// 拒绝 `"01"`、`"-1"`、`"odd"`、`"even"`、`"2n+1"`）。
+fn is_canonical_non_negative_int(s: &str) -> bool {
+    if s == "0" {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && matches!(bytes[0], b'1'..=b'9')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// 命名 `data-*`/`aria-*` 变体的合法属性名后缀字符集（不含 `.`、`%`、`=` 等非 CSS 属性标识符字符）。
+fn is_valid_named_attr_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 /// 在顶层按分隔符 `sep` 切分字符串，忽略 `[...]`、`(...)`、`{...}` 与引号内的分隔符。
@@ -539,8 +560,8 @@ where
         });
     }
 
-    // 2. 拆分顶层 `/modifier`
-    let (base, modifier) = if let Some(slash) = rfind_top_level_slash(raw) {
+    // 2. 拆分顶层 `/modifier`（同时保留原始修饰符文本，供 `not-`/`has-`/`in-` 透传至内层变体）
+    let (base, modifier, mod_raw_opt) = if let Some(slash) = rfind_top_level_slash(raw) {
         let mod_raw = &raw[slash + 1..];
         if mod_raw.is_empty() {
             return None;
@@ -558,7 +579,7 @@ where
                 value,
             }
         } else {
-            if contains_delimiter_char(mod_raw) || mod_raw.contains(';') {
+            if !is_valid_named_value(mod_raw) {
                 return None;
             }
             VariantModifier {
@@ -566,9 +587,9 @@ where
                 value: mod_raw.to_owned(),
             }
         };
-        (&raw[..slash], Some(m))
+        (&raw[..slash], Some(m), Some(mod_raw))
     } else {
-        (raw, None)
+        (raw, None, None)
     };
 
     // 3. 精确静态变体（不含 modifier）
@@ -619,9 +640,19 @@ where
             if rest.is_empty() {
                 return None;
             }
-            // Tailwind 4.3.5 中仅 `group-*` 与 `peer-*` 允许 `/modifier`（如 `group-hover/sidebar`）。
-            if modifier.is_some() && !matches!(compound_root, "group" | "peer") {
-                return None;
+            // 与 Tailwind 4.3.5 一致：`not-`/`has-`/`in-` 将顶层 `/modifier` 透传给内层变体
+            // （如 `not-group-hover/name`、`not-@md/card`、`in-group-hover/sidebar`）；
+            // 仅 `group-*` 与 `peer-*` 在自身保留 `modifier`。
+            if let Some(mod_raw) = mod_raw_opt
+                && matches!(compound_root, "not" | "has" | "in")
+            {
+                let forwarded = format!("{rest}/{mod_raw}");
+                let inner = resolve_inner(registry, &forwarded, compound_root == "has", depth + 1)?;
+                return Some(Variant::Compound {
+                    root: compound_root.to_owned(),
+                    variant: inner,
+                    modifier: None,
+                });
             }
             let inner = resolve_inner(registry, rest, compound_root == "has", depth + 1)?;
             return Some(Variant::Compound {
@@ -654,6 +685,19 @@ where
                 return None;
             }
             let val = parse_variant_value(rest)?;
+            if val.kind == VariantValueKind::Named {
+                if matches!(
+                    *func_root,
+                    "nth" | "nth-last" | "nth-of-type" | "nth-last-of-type"
+                ) && !is_canonical_non_negative_int(&val.value)
+                {
+                    return None;
+                }
+                if matches!(*func_root, "data" | "aria") && !is_valid_named_attr_suffix(&val.value)
+                {
+                    return None;
+                }
+            }
             return Some(Variant::Functional {
                 root: (*func_root).to_owned(),
                 value: Some(val),
@@ -683,7 +727,7 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             value,
         })
     } else {
-        if contains_delimiter_char(raw) || raw.contains(';') {
+        if !is_valid_named_value(raw) {
             return None;
         }
         Some(VariantValue {
@@ -768,11 +812,19 @@ pub(crate) fn is_single_paren_group(s: &str) -> bool {
 }
 
 fn is_valid_custom_prop_ident(s: &str) -> bool {
-    s.starts_with("--")
-        && s.len() >= 3
-        && !s
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b';'))
+    let Ok(tokens) = zenui_css::lexer::tokenize(s) else {
+        return false;
+    };
+    matches!(
+        tokens.as_slice(),
+        [tok]
+            if tok.span.offset == 0
+                && tok.span.len == s.len()
+                && matches!(
+                    &tok.token,
+                    zenui_css::lexer::CssToken::Ident(id) if id.starts_with("--") && id.len() > 2
+                )
+    )
 }
 
 /// Tailwind 4 任意值方括号内合法的显式 CSS 数据类型前缀（按字典序排列供二分查找）。
@@ -842,8 +894,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
             });
         }
         if let Some((dtype, var_name)) = inner.split_once(':')
-            && !dtype.is_empty()
-            && !dtype.contains(';')
+            && is_valid_named_value(dtype)
             && is_valid_custom_prop_ident(var_name)
         {
             return Some(CandidateValue::Arbitrary {
@@ -918,7 +969,11 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         let inner = &arb_base[1..arb_base.len() - 1];
         let (prop, val) = inner.split_once(':')?;
         let prop = prop.trim_ascii();
-        if prop.is_empty() || val.is_empty() || zenui_css::lexer::has_top_level_semicolon(prop) {
+        if prop.is_empty()
+            || !matches!(prop.as_bytes()[0], b'-' | b'a'..=b'z')
+            || val.is_empty()
+            || zenui_css::lexer::has_top_level_semicolon(prop)
+        {
             return None;
         }
         let decoded_val = decode_arbitrary_value(val);
@@ -1040,7 +1095,7 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
             value: format!("var({inner})"),
         })
     } else {
-        if contains_delimiter_char(mod_raw) || mod_raw.contains(';') {
+        if !is_valid_named_value(mod_raw) {
             return None;
         }
         Some(CandidateModifier {

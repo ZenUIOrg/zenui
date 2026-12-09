@@ -886,7 +886,7 @@ fn check_functional_variant(
                 &format!(":{pseudo}({})", val.value),
                 &label,
                 "invalid `An+B` syntax in `nth-*` variant",
-                "use `odd`, `even`, an integer, or `An+B` syntax such as `nth-[2n+1]`",
+                "use a non-negative integer such as `nth-2`, or bracketed `An+B` syntax such as `nth-[odd]` or `nth-[2n+1]`",
                 matrix,
                 false,
             )

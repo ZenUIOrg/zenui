@@ -1176,17 +1176,26 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     );
     assert!(
         ds.compile_checked(
-            r"hover:[\63ontainer-type:inline-size]",
+            r"hover:[c\6fntainer-type:inline-size]",
             CapabilityMatrix::CURRENT
         )
         .is_err(),
         "escaped conditional container-type must remain forbidden"
     );
     assert!(
-        ds.compile_checked(r"[\63olor:red]", CapabilityMatrix::CURRENT)
+        ds.compile_checked(r"[c\6flor:red]", CapabilityMatrix::CURRENT)
             .expect("valid escaped standard property must pass CURRENT")
             .is_some()
     );
+    // 首字符非 `-` 或小写 `a..=z` 的任意属性（如 `[\63olor:red]`、`[Color:red]`）在候选解析阶段与 Tailwind 4.3.5 一致返回 None。
+    for non_tw_prop in [r"[\63olor:red]", r"hover:[\63ontainer-type:inline-size]"] {
+        assert!(
+            ds.compile_checked(non_tw_prop, CapabilityMatrix::CURRENT)
+                .expect("non-Tailwind arbitrary property should return Ok(None)")
+                .is_none(),
+            "leading-escaped property must be ignored like Tailwind 4.3.5: `{non_tw_prop}`"
+        );
+    }
     // 已转义含字面 `/*` 或 `\` 的自定义属性名不得被二次解码误拒。
     for escaped_custom_ok in [
         r"[--a\/\*b\*\/c:1]",
