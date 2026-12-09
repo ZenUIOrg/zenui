@@ -169,6 +169,10 @@ enum DecodeFnCtx {
     Other,
 }
 
+fn is_css_ident_char(c: char) -> bool {
+    !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
 /// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
 ///
 /// 除 `url(...)`（及 `*_url(...)`）整段参数与 `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）
@@ -220,7 +224,7 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
             let ident_start = out
                 .char_indices()
                 .rev()
-                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .find(|&(_, c)| !is_css_ident_char(c))
                 .map_or(0, |(pos, c)| pos + c.len_utf8());
             let fn_lower = out[ident_start..].to_ascii_lowercase();
             let ctx = if fn_lower == "url" || fn_lower.ends_with("_url") {
@@ -323,7 +327,7 @@ fn normalize_math_operators(input: &str) -> String {
             let ident_start = out
                 .char_indices()
                 .rev()
-                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .find(|&(_, c)| !is_css_ident_char(c))
                 .map_or(0, |(pos, c)| pos + c.len_utf8());
             let fn_name = &out[ident_start..];
             let ctx = if fn_name.is_empty() {
@@ -398,7 +402,7 @@ fn normalize_math_operators(input: &str) -> String {
 
 /// 判断数学上下文中的运算符是否紧接前一个操作数结尾（而非一元符号或科学计数法指数）。
 fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
-    let trimmed = before.trim_end();
+    let trimmed = before.trim_ascii_end();
     let Some(last) = trimmed.chars().last() else {
         return false;
     };
@@ -423,7 +427,7 @@ fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
     let tok_start = trimmed
         .char_indices()
         .rev()
-        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
+        .find(|&(_, c)| !(is_css_ident_char(c) || c == '.'))
         .map_or(0, |(pos, c)| pos + c.len_utf8());
     let prev_tok = &trimmed[tok_start..];
     let unsigned = prev_tok
@@ -484,7 +488,7 @@ where
             return None;
         }
         let selector = decode_arbitrary_value(inner);
-        if selector.trim().is_empty() {
+        if selector.trim_ascii().is_empty() {
             return None;
         }
         return Some(Variant::Arbitrary {
@@ -504,7 +508,7 @@ where
             && is_single_bracket_group(mod_raw)
         {
             let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-            if value.trim().is_empty() {
+            if value.trim_ascii().is_empty() {
                 return None;
             }
             VariantModifier {
@@ -626,7 +630,7 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             return None;
         }
         let value = decode_arbitrary_value(inner);
-        if value.trim().is_empty() {
+        if value.trim_ascii().is_empty() {
             return None;
         }
         Some(VariantValue {
@@ -850,7 +854,7 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     if arb_base.starts_with('[') && arb_base.ends_with(']') && is_single_bracket_group(arb_base) {
         let inner = &arb_base[1..arb_base.len() - 1];
         let (prop, val) = inner.split_once(':')?;
-        let prop = prop.trim();
+        let prop = prop.trim_ascii();
         if prop.is_empty() || val.is_empty() {
             return None;
         }
@@ -898,7 +902,7 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
     }
     if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
         let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-        if value.trim().is_empty() {
+        if value.trim_ascii().is_empty() {
             return None;
         }
         Some(CandidateModifier {

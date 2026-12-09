@@ -152,7 +152,7 @@ pub(super) fn resolve_opacity_modifier(
     theme: &ThemeLookup,
     modifier: &CandidateModifier,
 ) -> OpacityModifier {
-    let trimmed = modifier.value.trim();
+    let trimmed = modifier.value.trim_ascii();
     if trimmed.is_empty() {
         return OpacityModifier::Invalid;
     }
@@ -633,7 +633,7 @@ fn is_zero_spacing_arg(arg: &str) -> bool {
         return true;
     }
     if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-        return match zenui_css::value::parse_value(value.trim()) {
+        return match zenui_css::value::parse_value(value.trim_ascii()) {
             Ok(zenui_css::value::CssValue::Number(n)) => n == 0.0,
             Ok(zenui_css::value::CssValue::Percentage(p)) => p == 0.0,
             Ok(zenui_css::value::CssValue::Dimension { value: v, unit }) => {
@@ -974,7 +974,7 @@ fn compile_layout_and_sizing(
             }
         }
         if let Some(arg) = full.strip_prefix("columns-")
-            && (is_strict_positive_integer(arg) || arg == "auto")
+            && (is_positive_integer(arg) || arg == "auto")
         {
             return Some(vec![AstNode::decl("columns", arg)]);
         }

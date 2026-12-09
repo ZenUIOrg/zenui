@@ -55,6 +55,8 @@ node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome
 node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus --check
 ```
 
+`manifest.json`（614 条 Tailwind utilities 语料）与 `raw-css-manifest.json`（29 条原始 CSS 语料）各自独立钉住生成时的 Chrome 构建号与 sha256，执行 `--check` 时需匹配对应清单记录的浏览器版本。
+
 可重现性测试 `corpus_reproduces_under_the_pinned_toolchain` 默认忽略；设置 `ZENUI_TAILWIND_TOOLS`、`ZENUI_TAILWIND_WORK`、`ZENUI_TAILWIND_BROWSER` 后运行。其余测试只检查入库文件的形状、内部一致性与证伪用例（特异性反例、源码顺序键、盒模型与继承、设计示例），不需要工具目录。
 
 ## 许可

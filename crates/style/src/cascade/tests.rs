@@ -380,6 +380,28 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Err(DeclInternError::NonFiniteNumber)
     );
 
+    // Round-19：`calc(NaN)` 在 CSS Values 4 中合法解析（`FULL_CASCADE`、自定义属性与 `var()` 回退值），
+    // `Decl::try_from_parsed` 必须成功驻留并规范化去重，同时保留自定义属性中的 NBSP 非 ASCII 标识符。
+    for nan_decl in [
+        "--x: calc(NaN);",
+        "color: var(--x, calc(NaN));",
+        "opacity: calc(NaN);",
+        "color: rgb(calc(NaN) 0 0);",
+    ] {
+        let parsed_a = &parse_inline_style(nan_decl).unwrap()[0];
+        let parsed_b = &parse_inline_style(nan_decl).unwrap()[0];
+        let interned_a = Decl::try_from_parsed(parsed_a)
+            .unwrap_or_else(|e| panic!("`{nan_decl}` must intern cleanly: {e}"));
+        let interned_b = Decl::try_from_parsed(parsed_b).unwrap();
+        assert_eq!(interned_a, interned_b);
+    }
+    let nbsp_decl = &parse_inline_style("--x: \u{00A0}foo;").unwrap()[0];
+    let nbsp_interned = Decl::try_from_parsed(nbsp_decl).unwrap();
+    assert_eq!(
+        nbsp_interned.value.raw_custom_text().as_deref(),
+        Some("\u{00A0}foo")
+    );
+
     // 驻留值池路径同样规范化 `-0.0 == +0.0`，且区分色相插值方向。
     let oklch_neg = Value::try_from_css(&CssValue::Color(CssColor::Oklch {
         l: Box::new(CssValue::Number(0.5)),

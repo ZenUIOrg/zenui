@@ -29,7 +29,7 @@ pub(crate) struct VariantCtx {
 
 /// 判断文本经 CSS 词法化后是否以 `@keyword` 开头（正确处理前导注释与 CSS 转义）。
 fn starts_with_at_keyword(raw: &str) -> bool {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_ascii();
     if trimmed.starts_with('@') {
         return true;
     }
@@ -81,7 +81,7 @@ fn extract_at_rule_prelude<'a>(
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
     };
-    let params = raw[first.span.offset + first.span.len..].trim();
+    let params = raw[first.span.offset + first.span.len..].trim_ascii();
     Ok((kw.to_ascii_lowercase(), params))
 }
 
@@ -133,7 +133,7 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, registry: Option<&VariantRegist
 }
 
 fn format_supports_variant_condition(val: &VariantValue) -> Option<String> {
-    let trimmed = val.value.trim();
+    let trimmed = val.value.trim_ascii();
     if trimmed.is_empty() {
         return None;
     }
@@ -196,7 +196,7 @@ fn parse_supports_variant_value(
     val: &VariantValue,
     label: &str,
 ) -> Result<zenui_css::at_rule::SupportsCondition, CapabilityError> {
-    let raw_trimmed = val.value.trim();
+    let raw_trimmed = val.value.trim_ascii();
     if raw_trimmed.is_empty() {
         return Err(CapabilityError::new(
             label,
@@ -290,7 +290,7 @@ pub(crate) fn eval_variant_supports(
             Ok(Some(matrix.evaluate_supports(&cond)))
         }
         Variant::Arbitrary { selector, .. } => {
-            let trimmed = selector.trim();
+            let trimmed = selector.trim_ascii();
             if !starts_with_at_keyword(trimmed) {
                 return Ok(None);
             }
@@ -348,8 +348,9 @@ pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: Capa
             nodes: children,
         } => {
             if name.eq_ignore_ascii_case("@supports") {
-                let active = parse_supports_condition(params.trim(), SelectorProfile::Restricted)
-                    .is_ok_and(|cond| matrix.evaluate_supports(&cond));
+                let active =
+                    parse_supports_condition(params.trim_ascii(), SelectorProfile::Restricted)
+                        .is_ok_and(|cond| matrix.evaluate_supports(&cond));
                 if !active {
                     return false;
                 }
@@ -796,7 +797,7 @@ fn check_functional_variant(
             )
         }
         "min" | "max" => {
-            if val.value.trim().is_empty() {
+            if val.value.trim_ascii().is_empty() {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -820,7 +821,7 @@ fn check_functional_variant(
             Ok(())
         }
         "@" | "@min" | "@max" => {
-            if val.value.trim().is_empty() {
+            if val.value.trim_ascii().is_empty() {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -896,7 +897,7 @@ fn check_arbitrary_variant(
     matrix: CapabilityMatrix,
     in_has: bool,
 ) -> Result<(), CapabilityError> {
-    let trimmed = selector.trim();
+    let trimmed = selector.trim_ascii();
     if trimmed.is_empty() {
         return Err(CapabilityError::new(
             format!("[{selector}]"),
@@ -1153,16 +1154,19 @@ pub(crate) fn check_ast_nodes_capability(
                     ));
                 }
                 let child_forbid = if lower == "@supports" {
-                    let cond = parse_supports_condition(params.trim(), SelectorProfile::Restricted)
-                        .map_err(|_| {
-                            CapabilityError::new(
-                                format!("{name} {params}"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "unsupported `@supports` condition emitted by utility",
-                                    suggestion: "use a valid `@supports` query",
-                                },
-                            )
-                        })?;
+                    let cond = parse_supports_condition(
+                        params.trim_ascii(),
+                        SelectorProfile::Restricted,
+                    )
+                    .map_err(|_| {
+                        CapabilityError::new(
+                            format!("{name} {params}"),
+                            CapabilityStatus::Unsupported {
+                                reason: "unsupported `@supports` condition emitted by utility",
+                                suggestion: "use a valid `@supports` query",
+                            },
+                        )
+                    })?;
                     if !matrix.evaluate_supports(&cond) {
                         continue;
                     }

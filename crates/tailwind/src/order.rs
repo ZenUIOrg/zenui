@@ -164,7 +164,7 @@ fn breakpoint_bucket(s: &str) -> String {
 
 /// 模拟 JS `parseFloat`：跳过前导空白后解析最长合法浮点前缀，不合法时返回 `NaN`。
 fn js_parse_float(s: &str) -> f64 {
-    let trimmed = s.trim_start();
+    let trimmed = s.trim_ascii_start();
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {

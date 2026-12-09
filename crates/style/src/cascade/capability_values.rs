@@ -1162,13 +1162,9 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
                     Some("auto" | "content" | "min-content" | "max-content" | "fit-content")
                 )
         };
-        // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字或纯数值 `calc()`（如 `flex: 0 1 1` 非法），
-        // 仅允许带单位长度、百分比或关键字（如 `flex: 0px 1 1`、`flex: auto 0 0`）。
-        let is_leading_basis = |v: &CssValue| {
-            !matches!(v, CssValue::Number(_))
-                && !matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
-                && is_basis(v)
-        };
+        // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字（如 `flex: 0 1 1` 非法）；
+        // 纯数值 `calc()`（如 `flex: calc(0) 1 1`）已由 `is_basis` 拒绝，同时放行动态 `flex: calc(var(--x)) 1 1`。
+        let is_leading_basis = |v: &CssValue| !matches!(v, CssValue::Number(_)) && is_basis(v);
         let is_valid_multi_flex = match items {
             [a] => is_leading_basis(a),
             [a, b] => {

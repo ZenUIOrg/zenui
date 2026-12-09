@@ -1252,4 +1252,23 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             "`{bad_prop}` must fail to parse"
         );
     }
+
+    // Round-19：CSS 空白仅为 ASCII 空白，NBSP（`\u{00A0}`）是非 ASCII 标识符字符而非空白。
+    let nbsp_custom = parse_inline_style("--x: \u{00A0}foo;").unwrap();
+    assert_eq!(nbsp_custom.len(), 1);
+    assert_eq!(nbsp_custom[0].raw_value, "\u{00A0}foo");
+    assert_eq!(
+        nbsp_custom[0].value,
+        CssValue::Ident("\u{00A0}foo".to_owned())
+    );
+    for bad_nbsp_sheet in [
+        "\u{00A0}.foo { color: red; }",
+        "@media \u{00A0}(width >= 640px) { .a { color: red; } }",
+        "@supports \u{00A0}(display: flex) { .a { color: red; } }",
+    ] {
+        assert!(
+            parse_stylesheet(bad_nbsp_sheet, SelectorProfile::Restricted).is_err(),
+            "`{bad_nbsp_sheet}` must not silently trim NBSP as CSS whitespace"
+        );
+    }
 }

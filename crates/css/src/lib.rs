@@ -1,4 +1,4 @@
-//! CSS 语法词汇、受限选择器、符号值、六种 at-rule 与 `css!` 块扫描。
+//! CSS 语法词汇、受限选择器、符号值、七种 at-rule 与 `css!` 块扫描。
 //!
 //! 本 crate 属于词汇层，不依赖任何 workspace crate。
 //!
@@ -8,8 +8,8 @@
 //!   解析器：提供 `parse_inline_style`、`parse_stylesheet` 与 `parse_css_tokens`
 //!   （`MacroToken` 空白保留重建），涵盖词法、受限/全量选择器与特异性 `(a, b, c)`、
 //!   符号保留的值语法（含 `var()`、`currentColor`、`url()`、`oklch()`、`color-mix()`、
-//!   `calc()`）以及六种受支持 at-rule（`@media`、`@container`、`@supports`、
-//!   `@starting-style`、`@keyframes`、`@property`）。parse 阶段不读取主题或环境。
+//!   `calc()`）以及受支持 at-rule（`@media`、`@container`、`@supports`、
+//!   `@starting-style`、`@keyframes`、`@property`，以及 `FullCascade` 参考档下的 `@layer`）。parse 阶段不读取主题或环境。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -198,7 +198,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let mq = parse_media_query_list(prelude.trim(), profile)?;
+                    let mq = parse_media_query_list(prelude.trim_ascii(), profile)?;
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
@@ -221,7 +221,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let cq = parse_container_query(prelude.trim(), profile)?;
+                    let cq = parse_container_query(prelude.trim_ascii(), profile)?;
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Container(cq));
                     let mut sub_pos = 0;
@@ -244,7 +244,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let sup = parse_supports_condition(prelude.trim(), profile)?;
+                    let sup = parse_supports_condition(prelude.trim_ascii(), profile)?;
                     let mut next = conditions.to_vec();
                     next.push(RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
@@ -450,7 +450,7 @@ fn parse_rule_list(
                 rule_start,
             ));
         };
-        let selector = parse_selector_list(selector_text.trim(), profile)?;
+        let selector = parse_selector_list(selector_text.trim_ascii(), profile)?;
         selector.collect_class_hooks(&mut sheet.hooks);
         if profile == SelectorProfile::FullCascade {
             parse_style_block_with_nesting(
@@ -538,15 +538,15 @@ fn parse_style_block_with_nesting(
             };
             let cond = match lower.as_str() {
                 "media" => RuleCondition::Media(parse_media_query_list(
-                    prelude.trim(),
+                    prelude.trim_ascii(),
                     SelectorProfile::FullCascade,
                 )?),
                 "container" => RuleCondition::Container(parse_container_query(
-                    prelude.trim(),
+                    prelude.trim_ascii(),
                     SelectorProfile::FullCascade,
                 )?),
                 "supports" => RuleCondition::Supports(parse_supports_condition(
-                    prelude.trim(),
+                    prelude.trim_ascii(),
                     SelectorProfile::FullCascade,
                 )?),
                 "starting-style" => {
@@ -616,8 +616,10 @@ fn parse_style_block_with_nesting(
                 take_prelude_and_block(src, block, &mut nested_pos, nested_offset)?;
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
-                let raw_nested_sel =
-                    parse_selector_list(nested_sel_text.trim(), SelectorProfile::FullCascade)?;
+                let raw_nested_sel = parse_selector_list(
+                    nested_sel_text.trim_ascii(),
+                    SelectorProfile::FullCascade,
+                )?;
                 let composed_sel =
                     desugar_nested_selector_list(&selector, &raw_nested_sel, nested_offset)?;
                 composed_sel.collect_class_hooks(&mut sheet.hooks);
@@ -708,7 +710,7 @@ fn parse_property_block(
     }
     // CSS Properties & Values Level 1：非通用语法（`syntax != "*"`）必须提供非空 `initial-value`。
     if let Some(ref syntax) = rule.syntax {
-        let trimmed_syntax = syntax.trim();
+        let trimmed_syntax = syntax.trim_ascii();
         if trimmed_syntax.is_empty() {
             return Err(ParseError::new(
                 "`@property` `syntax` descriptor cannot be empty",
@@ -719,7 +721,7 @@ fn parse_property_block(
             let missing_or_empty = rule
                 .initial_value
                 .as_deref()
-                .is_none_or(|v| v.trim().is_empty());
+                .is_none_or(|v| v.trim_ascii().is_empty());
             if missing_or_empty {
                 return Err(ParseError::new(
                     "`@property` with non-universal `syntax` requires a non-empty `initial-value`",
@@ -1191,7 +1193,7 @@ fn take_prelude_and_block<'a>(
 }
 
 fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
-    slice_source_ref(src, tokens).trim().to_owned()
+    slice_source_ref(src, tokens).trim_ascii().to_owned()
 }
 
 fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {

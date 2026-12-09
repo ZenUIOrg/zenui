@@ -34,7 +34,7 @@ pub enum DeclInternError {
     UnknownProperty(String),
     /// 复杂值驻留池达到容量上限。
     ValueCapacity,
-    /// 数值包含非有限浮点数（`NaN`，或 `calc()` 数学常量外的 `±∞`）。
+    /// 数值包含非有限浮点数（`calc()` 数学常量外的 `NaN` / `±∞`）。
     NonFiniteNumber,
 }
 
@@ -381,7 +381,7 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// 遇到 `NaN`、非 `calc()` 数值上的 `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
+    /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
     pub fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
         match css {
             CssValue::Empty => Ok(Self::Empty),
@@ -465,7 +465,7 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// 遇到 `NaN`、非 `calc()` 数值上的 `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
+    /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
     pub fn try_from_custom(css: &CssValue, raw_value: &str) -> Result<Self, DeclInternError> {
         if matches!(css, CssValue::Empty) && raw_value.is_empty() {
             return Ok(Self::Empty);
@@ -541,7 +541,7 @@ impl Decl {
     ///
     /// # Errors
     ///
-    /// 属性未收录、驻留容量超限，或遇到 `NaN` / 非 `calc()` 数值上的 `±∞` 时返回 [`DeclInternError`]。
+    /// 属性未收录、驻留容量超限，或遇到非 `calc()` 数值上的 `NaN` / `±∞` 时返回 [`DeclInternError`]。
     pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
         let std_prop = if PropertyId::is_valid_custom_name(&decl.property) {
             CustomPropId::check_capacity_for(&decl.property)?;
@@ -632,7 +632,7 @@ fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
 
 fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
     use std::fmt::Write;
-    // 先编码 AST 校验有限数值，确保含 `NaN` 的自定义属性与标准属性同样被拒绝且不污染驻留表。
+    // 先编码 AST 校验非 `calc()` 数值的有限性，确保含非法非有限字面量的自定义属性与标准属性同样被拒绝且不污染驻留表。
     let mut css_key = String::new();
     encode_css_value(value, &mut css_key)?;
     let canonical_raw = canonicalize_raw_tokens(raw_value).unwrap_or_else(|_| raw_value.to_owned());
@@ -664,16 +664,16 @@ fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError>
     Ok(())
 }
 
-/// 仅用于 `CalcExpr::Number`：CSS Values 4 允许 `calc(infinity * 1px)` / `-infinity`（如 `rounded-full`），
-/// 仅拒绝无法定义 `Eq + Hash` 的 `NaN`。
-fn write_calc_number_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
+/// 仅用于 `CalcExpr::Number`：CSS Values 4 允许 `calc()` 中的 `infinity`/`-infinity`/`NaN`，
+/// 此处将全部 `NaN` 规范化为固定键 `nan`，以在值池中稳定满足 `Copy + Eq + Hash` 驻留去重。
+fn write_calc_number_key(v: f64, out: &mut String) {
     if v.is_nan() {
-        return Err(DeclInternError::NonFiniteNumber);
+        out.push_str("nan");
+        return;
     }
     let canon = if v == 0.0 { 0.0_f64 } else { v };
     use std::fmt::Write;
     let _ = write!(out, "{:016x}", canon.to_bits());
-    Ok(())
 }
 
 fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternError> {
@@ -857,7 +857,8 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
     match expr {
         CalcExpr::Number(v) => {
             out.push('n');
-            write_calc_number_key(*v, out)?;
+            write_calc_number_key(*v, out);
+            out.push(';');
         }
         CalcExpr::Percentage(v) => {
             out.push('p');

@@ -98,7 +98,7 @@ pub(super) fn looks_like_shadow(v: &str) -> bool {
     if layers.is_empty() {
         return false;
     }
-    let first_tokens = split_top_level_whitespace(layers[0].trim());
+    let first_tokens = split_top_level_whitespace(layers[0].trim_ascii());
     if first_tokens.len() < 2 {
         return false;
     }
@@ -121,7 +121,7 @@ pub(super) fn replace_shadow_colors(
     let layers = split_top_level(shadow_list, ',');
     let mut out_layers = Vec::with_capacity(layers.len());
     for layer in layers {
-        let mut tokens: Vec<String> = split_top_level_whitespace(layer.trim())
+        let mut tokens: Vec<String> = split_top_level_whitespace(layer.trim_ascii())
             .into_iter()
             .map(str::to_owned)
             .collect();
@@ -171,7 +171,7 @@ fn prepend_inset_if_missing(shadow_list: &str) -> String {
     split_top_level(shadow_list, ',')
         .into_iter()
         .map(|layer| {
-            let trimmed = layer.trim();
+            let trimmed = layer.trim_ascii();
             let has_inset = split_top_level_whitespace(trimmed)
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case("inset"));

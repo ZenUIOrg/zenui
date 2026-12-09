@@ -35,7 +35,7 @@ fn resolve_text_line_height_modifier(
     modifier: &CandidateModifier,
 ) -> Option<String> {
     if modifier.arbitrary {
-        let trimmed = modifier.value.trim();
+        let trimmed = modifier.value.trim_ascii();
         return (!trimmed.is_empty()).then(|| modifier.value.clone());
     }
     if modifier.value == "none" {
@@ -48,7 +48,7 @@ fn resolve_text_line_height_modifier(
 }
 
 fn looks_like_font_weight(v: &str) -> bool {
-    v.trim()
+    v.trim_ascii()
         .parse::<f64>()
         .is_ok_and(|n| n.is_finite() && (1.0..=1000.0).contains(&n))
 }
@@ -401,7 +401,7 @@ fn resolve_gradient_interpolation_modifier(modifier: Option<&CandidateModifier>)
     let Some(m) = modifier else {
         return Some("in oklab".to_owned());
     };
-    let trimmed = m.value.trim();
+    let trimmed = m.value.trim_ascii();
     if trimmed.is_empty() {
         return None;
     }
@@ -888,21 +888,21 @@ fn is_css_length_item(v: &zenui_css::value::CssValue) -> bool {
 }
 
 fn looks_like_length(v: &str) -> bool {
-    zenui_css::value::parse_value(v.trim())
+    zenui_css::value::parse_value(v.trim_ascii())
         .map(|parsed| is_css_length_item(&parsed))
         .unwrap_or(false)
 }
 
 fn looks_like_number(v: &str) -> bool {
     matches!(
-        zenui_css::value::parse_value(v.trim()),
+        zenui_css::value::parse_value(v.trim_ascii()),
         Ok(zenui_css::value::CssValue::Number(n)) if n.is_finite()
     )
 }
 
 fn looks_like_percentage(v: &str) -> bool {
     matches!(
-        zenui_css::value::parse_value(v.trim()),
+        zenui_css::value::parse_value(v.trim_ascii()),
         Ok(zenui_css::value::CssValue::Percentage(p)) if p.is_finite()
     )
 }
@@ -922,7 +922,7 @@ fn looks_like_line_width(v: &str) -> bool {
                         || s.eq_ignore_ascii_case("thick")
             )
     };
-    let Ok(parsed) = parse_value(v.trim()) else {
+    let Ok(parsed) = parse_value(v.trim_ascii()) else {
         return false;
     };
     match parsed {
@@ -938,7 +938,7 @@ fn looks_like_line_width(v: &str) -> bool {
 fn looks_like_text_size(v: &str) -> bool {
     use zenui_css::value::{CssValue, parse_value};
 
-    let Ok(parsed) = parse_value(v.trim()) else {
+    let Ok(parsed) = parse_value(v.trim_ascii()) else {
         return false;
     };
     is_css_length_item(&parsed)
@@ -981,7 +981,7 @@ fn looks_like_css_angle(v: &str) -> bool {
         }
     }
 
-    match parse_value(v.trim()) {
+    match parse_value(v.trim_ascii()) {
         Ok(CssValue::Dimension { value, unit }) => {
             value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
         }
@@ -991,7 +991,7 @@ fn looks_like_css_angle(v: &str) -> bool {
 }
 
 fn looks_like_image(v: &str) -> bool {
-    let lower = v.trim().to_ascii_lowercase();
+    let lower = v.trim_ascii().to_ascii_lowercase();
     lower.starts_with("url(")
         || lower.starts_with("linear-gradient(")
         || lower.starts_with("radial-gradient(")

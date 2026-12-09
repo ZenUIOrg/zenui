@@ -1150,6 +1150,10 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "transition: color 150ms, none 150ms",
         "transition: color 150ms allow-discrete normal",
         "transition: color 150ms ease linear",
+        // Chrome 158 简写自左向右贪心匹配：`ease` 占据 easing 槽位后 `cubic-bezier(...)` 报冲突。
+        "transition: ease 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+        "animation: ease 1s cubic-bezier(0.4, 0, 0.2, 1)",
+        "animation: infinite 1s 2",
         // `linear()` 拒绝首尾分裂百分比
         "transition-timing-function: linear(10% 0 20%, 1)",
         // CSS Grid `<auto-repeat>` 必须为 `<fixed-size>`、至多一个、且列表内其余轨道均为 `<fixed-size>`
@@ -1211,6 +1215,8 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "flex: auto 0 0",
         "flex: 1 calc(0)",
         "flex: calc(0) 1",
+        "flex: calc(var(--x)) 1 1",
+        "flex: calc(var(--x) * 2) 1 1",
     ] {
         assert!(
             matches!(
@@ -1251,6 +1257,9 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "transition: allow-discrete normal 150ms",
         "transition: allow-discrete allow-discrete 150ms",
         "transition: ease ease 150ms",
+        "transition: cubic-bezier(0.4, 0, 0.2, 1) 150ms ease",
+        "animation: cubic-bezier(0.4, 0, 0.2, 1) 1s ease",
+        "animation: 2 1s infinite",
         "transition-timing-function: linear(10% 0, 1)",
         "transition-timing-function: linear(10% 20% 0, 1)",
         "transition-timing-function: linear(0 10%, 50% 1)",

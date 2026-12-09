@@ -781,6 +781,7 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "z-01",
         "grid-cols-0",
         "grid-rows-0",
+        "columns-00",
         "bg-red-500/050",
         "bg-red-500/0.3",
     ] {
@@ -789,4 +790,38 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{rejected_tw_r18}` must not compile as a Tailwind candidate"
         );
     }
+
+    // Round-19：非 ASCII 函数名解码、`columns-0` 与 Tailwind 4.3.5 `isPositiveInteger` 对齐、
+    // 以及动态 `flex-[calc(var(--x))_1_1]` 延后分级。
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("éurl(a_b.png)"),
+        "éurl(a b.png)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("évar(--my_var)"),
+        "évar(--my var)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("écalc(100%-1rem)"),
+        "écalc(100%-1rem)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("calc(épi-1px)"),
+        "calc(épi-1px)"
+    );
+    let cols_zero = ds.compile_candidate("columns-0").unwrap();
+    assert!(cols_zero.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration {
+            property,
+            value: Some(v),
+            ..
+        } if property == "columns" && v == "0"
+    )));
+    assert!(matches!(
+        ds.compile_checked("flex-[calc(var(--x))_1_1]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S02", .. }
+    ));
 }
