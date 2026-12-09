@@ -1127,6 +1127,7 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "rotate: calc(infinity * 1deg)",
         "opacity: calc(NaN)",
         "width: calc(NaN * 1px)",
+        "color: rgb(calc(NaN) 0 0)",
         // 禁止 `<number> + <percentage>`
         "opacity: calc(50% + 0.5)",
         "scale: calc(100% + 1)",

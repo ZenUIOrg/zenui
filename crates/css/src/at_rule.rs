@@ -1,7 +1,8 @@
-//! 六种受支持 at-rule 的结构化 AST 与解析器。
+//! 本模块解析的六种受支持 at-rule 的结构化 AST 与解析器。
 //!
-//! ZenUI 接受的 at-rule 封闭为六个：`@media`、`@container`、`@supports`、
-//! `@starting-style`、`@keyframes`、`@property`（ADR-0073 / ADR-0076）。
+//! 本模块覆盖作者面与 S01 接受的六种 at-rule：`@media`、`@container`、`@supports`、
+//! `@starting-style`、`@keyframes`、`@property`（ADR-0073 / ADR-0076）；`FullCascade`
+//! 参考档下的 `@layer` 声明与块由 `parser` 模块解析。
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 

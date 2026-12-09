@@ -824,4 +824,28 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             .status,
         CapabilityStatus::Deferred { step: "S02", .. }
     ));
+
+    // Round-20：重复与非前导 `&` 任意变体通过 `CURRENT`，`[::before&]` 被拒；
+    // `js_parse_float` 维持 ECMAScript StrWhiteSpace 语义。
+    for ok_amp_tw in [
+        "[&&]:p-4",
+        "[.dark&]:p-4",
+        "[[data-open]&]:p-4",
+        "[view&]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(ok_amp_tw, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_amp_tw}` should compile and pass CURRENT"
+        );
+    }
+    assert!(matches!(
+        ds.compile_checked("[::before&]:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    let nbsp_bp = ds.get_class_order(&["min-[\u{00A0}1rem]:p-4", "min-[\u{00A0}0.5rem]:p-4"]);
+    assert!(nbsp_bp[1].1 < nbsp_bp[0].1);
 }

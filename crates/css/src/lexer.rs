@@ -489,18 +489,31 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// CSS Syntax Level 3 预处理：输入流中的所有 U+0000（NUL）在词法化前统一替换为 U+FFFD，
+    /// 同时保持原始字节偏移 `Span` 精确对应源切片。
+    #[inline]
+    fn normalize_input_char(ch: char) -> char {
+        if ch == '\0' { '\u{FFFD}' } else { ch }
+    }
+
     fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
+        self.src[self.pos..]
+            .chars()
+            .next()
+            .map(Self::normalize_input_char)
     }
 
     fn peek_at(&self, offset: usize) -> Option<char> {
-        self.src[self.pos..].chars().nth(offset)
+        self.src[self.pos..]
+            .chars()
+            .nth(offset)
+            .map(Self::normalize_input_char)
     }
 
     fn bump(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.pos += ch.len_utf8();
-        Some(ch)
+        let raw = self.src[self.pos..].chars().next()?;
+        self.pos += raw.len_utf8();
+        Some(Self::normalize_input_char(raw))
     }
 
     fn tokenize_all(&mut self) -> Result<Vec<SpannedToken>, ParseError> {
@@ -909,5 +922,23 @@ mod tests {
 
         let ff = tokenize("\\\x0Ca").unwrap();
         assert!(matches!(&ff[0].token, CssToken::Delim('\\')));
+
+        // Round-20：CSS Syntax 3 强制将输入中的 NUL（`\0`）预处理为 U+FFFD，并保持精确原始字节 Span。
+        let nul_ident = tokenize("\0").unwrap();
+        assert_eq!(nul_ident.len(), 1);
+        assert_eq!(nul_ident[0].token, CssToken::Ident("\u{FFFD}".to_owned()));
+        assert_eq!(nul_ident[0].span, Span::new(0, 1));
+
+        let nul_str = tokenize("\"a\0b\"").unwrap();
+        assert_eq!(nul_str[0].token, CssToken::String("a\u{FFFD}b".to_owned()));
+        assert_eq!(nul_str[0].span, Span::new(0, 5));
+
+        let nul_url = tokenize("url(a\0b)").unwrap();
+        assert_eq!(nul_url[0].token, CssToken::Url("a\u{FFFD}b".to_owned()));
+        assert_eq!(nul_url[0].span, Span::new(0, 8));
+
+        let nul_esc = tokenize("\\\0").unwrap();
+        assert_eq!(nul_esc[0].token, CssToken::Ident("\u{FFFD}".to_owned()));
+        assert_eq!(nul_esc[0].span, Span::new(0, 2));
     }
 }

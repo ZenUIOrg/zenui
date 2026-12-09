@@ -65,7 +65,7 @@ impl fmt::Display for DeclInternError {
             Self::NonFiniteNumber => {
                 write!(
                     f,
-                    "CSS numeric value must be finite (except calc() infinity constants)"
+                    "CSS numeric value must be finite (except calc() math constants)"
                 )
             }
         }

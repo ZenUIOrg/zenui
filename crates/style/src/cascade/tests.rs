@@ -402,6 +402,25 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
+    // Round-20：不同 NaN payload 规范化为同一 `ValuePoolId`，且 `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
+    let parsed_nan =
+        Decl::try_from_parsed(&parse_inline_style("opacity: calc(NaN);").unwrap()[0]).unwrap();
+    let payload_nan = Value::try_from_css(&CssValue::Calc(zenui_css::value::CalcExpr::Number(
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    )))
+    .unwrap();
+    assert_eq!(parsed_nan.value, payload_nan);
+
+    let nul_interned =
+        Decl::try_from_parsed(&parse_inline_style("--x: \0foo;").unwrap()[0]).unwrap();
+    let fffd_interned =
+        Decl::try_from_parsed(&parse_inline_style("--x: \u{FFFD}foo;").unwrap()[0]).unwrap();
+    assert_eq!(nul_interned, fffd_interned);
+    assert_eq!(
+        nul_interned.value.raw_custom_text().as_deref(),
+        Some("\u{FFFD}foo")
+    );
+
     // 驻留值池路径同样规范化 `-0.0 == +0.0`，且区分色相插值方向。
     let oklch_neg = Value::try_from_css(&CssValue::Color(CssColor::Oklch {
         l: Box::new(CssValue::Number(0.5)),

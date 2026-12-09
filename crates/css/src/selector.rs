@@ -625,16 +625,12 @@ impl<'a> SelectorParser<'a> {
         let mut simples = Vec::new();
         let mut pseudo_element = None;
 
-        // 可选前导元素类型或 `*`（以及 Tailwind 嵌套的 `&` 占位，仅 FullCascade）。
+        // 可选前导元素类型或 `*`（不能出现在 `&` 或其他简单选择器之后）。
         if let Some(tok) = self.peek() {
             match &tok.token {
                 CssToken::Delim('*') => {
                     self.pos += 1;
                     element = Some(ElementSelector::Universal);
-                }
-                CssToken::Delim('&') if self.profile == SelectorProfile::FullCascade => {
-                    self.pos += 1;
-                    simples.push(SimpleSelector::Nesting);
                 }
                 CssToken::Ident(tag) => {
                     let lower = tag.to_ascii_lowercase();
@@ -659,6 +655,16 @@ impl<'a> SelectorParser<'a> {
 
         while let Some(tok) = self.peek() {
             match &tok.token {
+                CssToken::Delim('&') if self.profile == SelectorProfile::FullCascade => {
+                    if pseudo_element.is_some() {
+                        return Err(ParseError::new(
+                            "nesting selector `&` cannot follow a pseudo-element",
+                            tok.span.offset,
+                        ));
+                    }
+                    self.pos += 1;
+                    simples.push(SimpleSelector::Nesting);
+                }
                 CssToken::Delim('.') => {
                     if pseudo_element.is_some() {
                         return Err(ParseError::new(

@@ -1271,4 +1271,47 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             "`{bad_nbsp_sheet}` must not silently trim NBSP as CSS whitespace"
         );
     }
+
+    // Round-20：NUL 预处理与 `FullCascade` 下重复/非前导 `&` 嵌套选择器（拒绝 `::before&`、`&div` 与 `Restricted` 下的 `&`）。
+    let nul_custom = parse_inline_style("--x: \0foo;").unwrap();
+    assert_eq!(nul_custom[0].raw_value, "\u{FFFD}foo");
+    assert_eq!(
+        nul_custom[0].value,
+        CssValue::Ident("\u{FFFD}foo".to_owned())
+    );
+    for (css, expected_spec) in [
+        (".card { && { padding: 8px; } }", (0, 2, 0)),
+        (".card { .dark& { color: white; } }", (0, 2, 0)),
+        (".card { button& { color: white; } }", (0, 1, 1)),
+        (".card { [data-open]& { color: white; } }", (0, 2, 0)),
+        (".card { :hover& { color: white; } }", (0, 2, 0)),
+        (".card { .a&.b { color: white; } }", (0, 3, 0)),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("`{css}` should parse in FullCascade: {e}"));
+        assert_eq!(sheet.rules.len(), 1);
+        let ParsedRule::Style { selector, .. } = &sheet.rules[0] else {
+            panic!("expected style rule for `{css}`");
+        };
+        assert_eq!(
+            selector.selectors[0].specificity(),
+            crate::selector::Specificity::new(expected_spec.0, expected_spec.1, expected_spec.2),
+            "unexpected specificity for `{css}`"
+        );
+    }
+    for bad_amp in [
+        ".card { ::before& { color: white; } }",
+        ".card { &div { color: white; } }",
+    ] {
+        assert!(
+            parse_stylesheet(bad_amp, SelectorProfile::FullCascade).is_err(),
+            "`{bad_amp}` must fail to parse"
+        );
+    }
+    for bad_restricted_amp in ["&& { color: red; }", ".dark& { color: red; }"] {
+        assert!(
+            parse_stylesheet(bad_restricted_amp, SelectorProfile::Restricted).is_err(),
+            "`{bad_restricted_amp}` must fail in Restricted"
+        );
+    }
 }

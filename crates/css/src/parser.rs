@@ -1193,7 +1193,12 @@ fn take_prelude_and_block<'a>(
 }
 
 fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
-    slice_source_ref(src, tokens).trim_ascii().to_owned()
+    let slice = slice_source_ref(src, tokens).trim_ascii();
+    if slice.contains('\0') {
+        slice.replace('\0', "\u{FFFD}")
+    } else {
+        slice.to_owned()
+    }
 }
 
 fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {

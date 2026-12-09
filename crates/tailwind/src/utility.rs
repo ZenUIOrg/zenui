@@ -33,8 +33,8 @@ const MAX_CACHED_INVALID_VARIANTS: usize = 4_096;
 /// 单条解析并展开后的 Tailwind 候选（含变体链、工具声明 AST 与排序键）。
 ///
 /// S01 PR 1 产出候选的已解析 `candidate`（含变体链与 `!important`）、工具主体 AST `nodes`
-/// （对 `before:`/`after:` 自动补齐 `content: var(--tw-content)` 声明以保证 `property_sort`
-/// 与 `get_class_order` 对齐 Tailwind 4.3.5）与 `property_sort`；将变体链下沉为完整
+/// （对 `before:`/`after:` 在计算 `property_sort` 之后自动补齐 `content: var(--tw-content)` 声明，
+/// 与 Tailwind 4.3.5 `compileAstNodes` 一致）与 `property_sort`；将变体链下沉为完整
 /// `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配属于 S01 后续
 /// `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,9 +459,8 @@ impl DesignSystem {
     /// 解析并展开单条候选类名为 [`CompiledCandidate`]。
     ///
     /// 非法变体、未知工具或缺失主题断点（如 `min-foo:p-1`）返回 `None`。
-    /// 若变体链含 `before:` 或 `after:` 且工具自身未声明 `content`，按 Tailwind 4.3.5
-    /// 语义前置 `content: var(--tw-content)`，以保证 `property_sort` 与 `get_class_order`
-    /// 与上游一致。
+    /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 先按工具主体计算，
+    /// 再对未显式声明 `content` 的 `before:`/`after:` 候选前置 `content: var(--tw-content)`。
     pub fn compile_candidate(&mut self, raw: &str) -> Option<CompiledCandidate> {
         let candidate = self.parse_candidate(raw)?;
         if !candidate

@@ -96,7 +96,7 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         ("text-balance", "S08"),
         ("text-justify", "S08"),
         ("backdrop-blur-sm", "S09"),
-        ("[backdrop-filter:blur(8px]", "S09"),
+        ("[backdrop-filter:blur(8px)]", "S09"),
     ];
     for (cls, expected_step) in deferred {
         let err = ds
