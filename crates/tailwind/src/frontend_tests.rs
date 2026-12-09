@@ -1410,7 +1410,8 @@ fn tailwind_v4_modifier_forwarding_named_charset_nth_and_property_parity() {
         );
     }
 
-    // 2. 命名变体值、修饰符字符集、`nth-*` 规范非负整数、`(--var)` 与任意属性首字符对齐 Tailwind 4.3.5。
+    // 2. 命名变体值、修饰符字符集、`nth-*` 规范非负整数与任意属性首字符对齐 Tailwind 4.3.5；
+    //    `(--var)` 简写同时按 CSS 单 token 自定义属性名闭默认校验。
     for rejected in [
         "nth-odd:p-4",
         "nth-even:p-4",
@@ -1433,12 +1434,12 @@ fn tailwind_v4_modifier_forwarding_named_charset_nth_and_property_parity() {
     ] {
         assert!(
             ds.compile_candidate(rejected).is_none(),
-            "Tailwind-invalid candidate spelling must return None: `{rejected}`"
+            "rejected candidate spelling must return None: `{rejected}`"
         );
         let order = ds.get_class_order(&[rejected]);
         assert_eq!(
             order[0].1, None,
-            "Tailwind-invalid candidate must get None rank: `{rejected}`"
+            "rejected candidate must get None rank: `{rejected}`"
         );
     }
 

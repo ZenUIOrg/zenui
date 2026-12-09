@@ -126,6 +126,74 @@ fn ast_declares_tw_content(nodes: &[AstNode]) -> bool {
     })
 }
 
+fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
+    fn compound_has_pe(c: &zenui_css::selector::CompoundSelector) -> bool {
+        if c.pseudo_element.is_some() {
+            return true;
+        }
+        c.simples.iter().any(|s| match s {
+            zenui_css::selector::SimpleSelector::PseudoClass(
+                zenui_css::selector::PseudoClass::Is(items)
+                | zenui_css::selector::PseudoClass::Where(items)
+                | zenui_css::selector::PseudoClass::Not(items),
+            ) => items.iter().any(|sel| {
+                compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c))
+            }),
+            zenui_css::selector::SimpleSelector::PseudoClass(
+                zenui_css::selector::PseudoClass::Has(items),
+            ) => items.iter().any(|rel| {
+                compound_has_pe(&rel.selector.head)
+                    || rel.selector.tail.iter().any(|(_, c)| compound_has_pe(c))
+            }),
+            _ => false,
+        })
+    }
+    list.selectors
+        .iter()
+        .any(|sel| compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c)))
+}
+
+fn selector_tokens_have_pseudo_element(selector: &str) -> bool {
+    zenui_css::lexer::tokenize(selector).is_ok_and(|tokens| {
+        tokens.windows(2).any(|w| {
+            matches!(w[0].token, zenui_css::lexer::CssToken::Colon)
+                && matches!(w[1].token, zenui_css::lexer::CssToken::Colon)
+                && w[0].span.offset + w[0].span.len == w[1].span.offset
+        })
+    })
+}
+
+/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting` 及含伪元素的任意变体被复合变体包裹。
+fn variant_cannot_compound(v: &Variant) -> bool {
+    match v {
+        Variant::Static { root } => matches!(
+            root.as_str(),
+            "*" | "**"
+                | "first-letter"
+                | "first-line"
+                | "marker"
+                | "selection"
+                | "file"
+                | "placeholder"
+                | "backdrop"
+                | "details-content"
+                | "before"
+                | "after"
+                | "starting"
+        ),
+        Variant::Arbitrary { selector, .. } => {
+            selector_tokens_have_pseudo_element(selector)
+                || zenui_css::selector::parse_selector_list(
+                    selector,
+                    zenui_css::selector::SelectorProfile::FullCascade,
+                )
+                .is_ok_and(|list| selector_list_has_pseudo_element(&list))
+        }
+        Variant::Compound { variant, .. } => variant_cannot_compound(variant),
+        Variant::Functional { .. } => false,
+    }
+}
+
 fn variant_compound_depth(v: &Variant) -> usize {
     match v {
         Variant::Compound { variant, .. } => 1 + variant_compound_depth(variant),
@@ -440,10 +508,15 @@ impl DesignSystem {
         (cached.generation, &cached.raw_order)
     }
 
-    /// 检查候选变体链在当前主题下是否全部可编译（例如 `min-foo:p-1`、`group-supports-*:p-1` 产空规则）。
+    /// 检查候选变体链在当前主题下是否全部可编译（例如 `min-foo:p-1`、`group-supports-*:p-1`、`group-*:p-1` 产空规则）。
     fn variant_is_compilable(&self, v: &Variant) -> bool {
+        self.variant_is_compilable_in(v, false)
+    }
+
+    fn variant_is_compilable_in(&self, v: &Variant, allows_relative: bool) -> bool {
         match v {
             Variant::Static { root } => self.variants.get(root).is_some(),
+            Variant::Arbitrary { relative, .. } => !*relative || allows_relative,
             Variant::Functional { root, .. } if root == "min" || root == "max" => {
                 self.variants.resolve_breakpoint_str(v).is_some()
             }
@@ -451,6 +524,9 @@ impl DesignSystem {
                 self.variants.resolve_container_str(v).is_some()
             }
             Variant::Compound { root, variant, .. } => {
+                if variant_cannot_compound(variant) {
+                    return false;
+                }
                 if matches!(root.as_str(), "group" | "peer" | "has" | "in")
                     && variant_wraps_at_rule(
                         variant,
@@ -459,7 +535,7 @@ impl DesignSystem {
                 {
                     return false;
                 }
-                self.variant_is_compilable(variant)
+                self.variant_is_compilable_in(variant, matches!(root.as_str(), "has" | "in"))
             }
             _ => true,
         }
@@ -603,5 +679,249 @@ impl DesignSystem {
     #[cfg(test)]
     pub(crate) fn set_variant_cache_limit_for_test(&mut self, limit: usize) {
         self.variant_cache.max_entries = limit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zenui_style::cascade::CapabilityMatrix;
+
+    use super::*;
+    use crate::candidate::parse_candidate;
+
+    #[test]
+    fn rejects_double_top_level_slash_on_nested_compounds_and_utilities() {
+        let mut ds = DesignSystem::new();
+        for bad in [
+            "group-peer-checked/a/b:p-4",
+            "group-group-checked/a/b:p-4",
+            "peer-group-checked/a/b:p-4",
+            "in-group-peer-checked/a/b:p-4",
+            "group-has-peer-checked/a/b:p-4",
+            "not-group-peer-checked/a/b:p-4",
+            "has-group-peer-checked/a/b:p-4",
+            "w-1/2/3",
+            "bg-red-500/50/50",
+        ] {
+            assert!(
+                parse_candidate(ds.variants(), bad).is_none(),
+                "standalone parse_candidate must reject double top-level `/`: `{bad}`"
+            );
+            assert!(
+                ds.compile_candidate(bad).is_none(),
+                "compile_candidate must reject double top-level `/`: `{bad}`"
+            );
+            assert_eq!(ds.get_class_order(&[bad])[0].1, None);
+        }
+    }
+
+    #[test]
+    fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
+        let mut ds = DesignSystem::new();
+        for bad_paren in [
+            "p-(LENGTH:--x)",
+            "w-(LENGTH:--x)",
+            "gap-(LENGTH:--x)",
+            "rotate-(ANGLE:--x)",
+            "duration-(TIME:--x)",
+            "opacity-(NUMBER:--x)",
+            "z-(INTEGER:--x)",
+            "scale-(PERCENTAGE:--x)",
+            "p-(length.a:--x)",
+            "p-(123:--x)",
+        ] {
+            assert!(
+                ds.compile_candidate(bad_paren).is_none(),
+                "non-[a-z-]+ parenthesized data-type hint must be rejected: `{bad_paren}`"
+            );
+            assert!(
+                ds.compile_checked(bad_paren, CapabilityMatrix::CURRENT)
+                    .expect("non-candidate should return Ok(None)")
+                    .is_none()
+            );
+        }
+        assert!(
+            ds.compile_checked("p-[LENGTH:10px]", CapabilityMatrix::CURRENT)
+                .is_err()
+        );
+        for ok_bracket in [
+            "ease-[easing-function:var(--x)]",
+            "ease-[timing-function:var(--x)]",
+            "grid-cols-[track-list:var(--x)]",
+            "transition-[custom-ident:var(--x)]",
+            "text-[size:var(--x)]",
+            "border-[line-width:var(--x)]",
+        ] {
+            let compiled = ds
+                .compile_checked(ok_bracket, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid bracket hint `{ok_bracket}` failed: {e:?}"))
+                .unwrap_or_else(|| panic!("valid bracket hint `{ok_bracket}` must compile"));
+            assert!(
+                compiled.nodes.iter().any(|n| matches!(
+                    n,
+                    AstNode::Declaration { value: Some(v), .. } if v == "var(--x)"
+                )),
+                "bracket hint prefix must be stripped to `var(--x)` for `{ok_bracket}`: {:?}",
+                compiled.nodes
+            );
+        }
+        // `font-[family-name:var(--x)]` / `font-[generic-name:var(--x)]` 在 FULL_CASCADE 下可剥离，
+        // 在 S01 CURRENT 下因 `font-family` 延后至 S02 返回 Deferred。
+        for deferred_font in [
+            "font-[family-name:var(--x)]",
+            "font-[generic-name:var(--x)]",
+        ] {
+            let compiled = ds
+                .compile_checked(deferred_font, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .unwrap();
+            assert!(compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == "font-family" && v == "var(--x)"
+            )));
+            assert!(matches!(
+                ds.compile_checked(deferred_font, CapabilityMatrix::CURRENT),
+                Err(e) if matches!(e.status, zenui_style::cascade::CapabilityStatus::Deferred { step: "S02", .. })
+            ));
+        }
+        // 未知小写提示（如 `p-[foo-bar:10px]`）在 FULL_CASCADE 下可剥离，在 CURRENT 下闭默认拒绝。
+        assert!(
+            ds.compile_checked("p-[foo-bar:10px]", CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ds.compile_checked("p-[foo-bar:10px]", CapabilityMatrix::CURRENT)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_compound_modifiers_and_blocks_injection_and_compounds_never() {
+        let mut ds = DesignSystem::new();
+        for parse_rejected in [
+            "group-hover/[a{color:red;}]:p-4",
+            "peer-checked/[a{color:red;}]:p-4",
+            "@md/[a{color:red;}]:p-4",
+            "group-*:p-4",
+            "peer-*:p-4",
+            "in-*:p-4",
+            "has-*:p-4",
+            "not-*:p-4",
+            "group-**:p-4",
+            "peer-**:p-4",
+            "in-**:p-4",
+            "in-group-*:p-4",
+            "group-before:p-4",
+            "not-before:p-4",
+            "has-before:p-4",
+            "not-starting:p-4",
+            "group-[&::before]:p-4",
+            "group-[::before]:p-4",
+            "group-[.a::after]:p-4",
+            "not-[&::before]:p-4",
+            "not-[::before]:p-4",
+            "has-[&::before]:p-4",
+            "has-[::before]:p-4",
+            "[>p]:p-4",
+            "not-[>p]:p-4",
+            "group-[>p]:p-4",
+            "peer-[>p]:p-4",
+            "nth-9007199254740993:p-4",
+        ] {
+            assert!(
+                ds.compile_candidate(parse_rejected).is_none(),
+                "Tailwind-invalid compound/modifier candidate must return None: `{parse_rejected}`"
+            );
+            assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+        }
+        // Tailwind 4.3.5 允许 `in-[>p]` 编译（但在 S01 CURRENT 下因 `:where(>p)` 非法而被拒绝）。
+        assert!(
+            ds.compile_checked("in-[>p]:p-4", CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some()
+        );
+        // JS `f64` 精确整数上界 `9007199254740992` 在 Tailwind 4.3.5 / FULL_CASCADE 下合法，
+        // 而 S01 `AnPlusB` 使用 `i32` 存储，因此在 `CURRENT` 下仅接受 `<= i32::MAX`。
+        assert!(
+            ds.compile_checked("nth-9007199254740992:p-4", CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ds.compile_checked("nth-2147483647:p-4", CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some()
+        );
+        for current_rejected in [
+            "group-hover/[a::before]:p-4",
+            "peer-checked/[a::before]:p-4",
+            "group-hover/[a:visited]:p-4",
+            "group-hover/[a_b]:p-4",
+            "group-hover/a%b:p-4",
+            "peer-checked/a%b:p-4",
+            "group-hover/(--alpha):p-4",
+            "@md/(--card):p-4",
+            "in-[>p]:p-4",
+            "[_@media(width>=1px)]:p-4",
+            "not-[&_>_view]:p-4",
+            "has-[.a_&]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(current_rejected, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "unsafe or invalid compound/container modifier must fail CURRENT: `{current_rejected}`"
+            );
+        }
+        for current_ok in [
+            "group-hover/sidebar:p-4",
+            "group-hover/123:p-4",
+            "group-hover/foo-bar_1:p-4",
+            "group-hover/[foo]:p-4",
+            "peer-checked/nav:p-4",
+            "not-has-[>view]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(current_ok, CapabilityMatrix::CURRENT)
+                    .unwrap_or_else(|e| panic!("valid modifier `{current_ok}` failed: {e:?}"))
+                    .is_some()
+            );
+        }
+        // 验证 `utility_capability` 对手动构造的 `group-*` 仍闭默认拒绝（防御纵深）。
+        let mut manual = ds.compile_candidate("p-4").unwrap();
+        manual.candidate.variants.push(Variant::Compound {
+            root: "group".to_owned(),
+            variant: Arc::new(Variant::Static {
+                root: "*".to_owned(),
+            }),
+            modifier: None,
+        });
+        assert!(manual.check_capability(CapabilityMatrix::CURRENT).is_err());
+    }
+
+    #[test]
+    fn normalizes_equivalent_arbitrary_variants_for_cascade_order_and_rejects_non_ascii_named_utilities()
+     {
+        let mut ds1 = DesignSystem::new();
+        let ord1 = ds1.get_class_order(&["[.foo]:p-2", "[&:is(.foo)]:p-4"]);
+        assert_eq!(ord1[0].1, Some(0));
+        assert_eq!(ord1[1].1, Some(1));
+
+        let mut ds2 = DesignSystem::new();
+        let ord2 = ds2.get_class_order(&["[&:is(.foo)]:p-4", "[.foo]:p-2"]);
+        assert_eq!(ord2[0].1, Some(0));
+        assert_eq!(ord2[1].1, Some(1));
+
+        let mut ds3 = DesignSystem::new();
+        let ord3 = ds3.get_class_order(&["[:hover]:p-2", "[&:hover]:p-4", "[&:is(:hover)]:p-6"]);
+        assert_eq!(ord3[0].1, Some(1));
+        assert_eq!(ord3[1].1, Some(0));
+        assert_eq!(ord3[2].1, Some(2));
+
+        let mut themed = DesignSystem::with_theme_overrides(&[("--color-r\u{00e9}d", "red")]);
+        assert!(themed.compile_candidate("bg-r\u{00e9}d").is_none());
+        assert_eq!(themed.get_class_order(&["bg-r\u{00e9}d"])[0].1, None);
+        assert!(themed.compile_candidate("content-[\"你好\"]").is_some());
     }
 }

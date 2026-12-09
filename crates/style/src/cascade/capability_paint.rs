@@ -413,8 +413,8 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 saw_var_in_size = true;
             } else if !pos_ended {
                 pos_has_var = true;
+                last_was_pos_or_var = true;
             }
-            last_was_pos_or_var = true;
             continue;
         }
         if matches!(item, CssValue::Delim('/')) {

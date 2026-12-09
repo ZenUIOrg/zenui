@@ -133,8 +133,6 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         "not-in-focus:p-4",
         "has-group-hover:p-4",
         "has-peer-checked:p-4",
-        "has-*:p-4",
-        "not-*:p-4",
         "[&:has(.a_.b)]:p-4",
         "[&:has(view_>_text)]:p-4",
         "not-[.a_.b]:p-4",

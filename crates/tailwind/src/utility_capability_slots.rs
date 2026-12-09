@@ -431,7 +431,6 @@ fn collect_standard_props<'a>(nodes: &'a [AstNode], out: &mut Vec<&'a str>) {
 }
 
 fn data_type_matches_property(data_type: &str, property: &str) -> bool {
-    let dt = data_type.to_ascii_lowercase();
     let prop = property.to_ascii_lowercase();
     match prop.as_str() {
         "padding"
@@ -488,11 +487,11 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "translate"
         | "flex-basis"
         | "text-indent"
-        | "text-decoration-thickness" => matches!(dt.as_str(), "length" | "percentage"),
+        | "text-decoration-thickness" => matches!(data_type, "length" | "percentage"),
         // Tailwind 4.3.5 的 `text-*` 将 `length`/`percentage`/`size`/`absolute-size`/`relative-size` 均路由至 `font-size`；
         // S01 不支持的字面量关键字（如 `text-[absolute-size:large]`）仍由 `check_property_value` 拦截。
         "font-size" => matches!(
-            dt.as_str(),
+            data_type,
             "length" | "percentage" | "size" | "absolute-size" | "relative-size"
         ),
         "border-width"
@@ -505,28 +504,28 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "border-top-width"
         | "border-right-width"
         | "border-bottom-width"
-        | "border-left-width" => matches!(dt.as_str(), "length" | "line-width"),
+        | "border-left-width" => matches!(data_type, "length" | "line-width"),
         // Tailwind 4.3.5 的 `outline-*` 将 `length`/`number`/`percentage` 均路由至 `outline-width`；
         // 非法字面量（如 `outline-[number:2]`、`outline-[percentage:50%]`）仍由 `check_s01_border_width_list` 拦截。
-        "outline-width" => matches!(dt.as_str(), "length" | "number" | "percentage"),
-        "outline-offset" | "letter-spacing" | "text-underline-offset" => dt == "length",
+        "outline-width" => matches!(data_type, "length" | "number" | "percentage"),
+        "outline-offset" | "letter-spacing" | "text-underline-offset" => data_type == "length",
         "line-height" | "stroke-width" => {
-            matches!(dt.as_str(), "length" | "percentage" | "number")
+            matches!(data_type, "length" | "percentage" | "number")
         }
-        "flex" => dt == "number",
-        "transition-duration" | "transition-delay" => dt == "time",
+        "flex" => data_type == "number",
+        "transition-duration" | "transition-delay" => data_type == "time",
         "transition-timing-function" => {
-            matches!(dt.as_str(), "easing-function" | "timing-function")
+            matches!(data_type, "easing-function" | "timing-function")
         }
-        "transition-property" => matches!(dt.as_str(), "custom-ident" | "ident"),
-        "rotate" => dt == "angle",
-        "opacity" | "scale" => matches!(dt.as_str(), "number" | "percentage"),
+        "transition-property" => matches!(data_type, "custom-ident" | "ident"),
+        "rotate" => data_type == "angle",
+        "opacity" | "scale" => matches!(data_type, "number" | "percentage"),
         "z-index" | "order" | "grid-column-start" | "grid-column-end" | "grid-row-start"
-        | "grid-row-end" | "grid-column" | "grid-row" => dt == "integer",
-        "flex-grow" | "flex-shrink" | "font-weight" => matches!(dt.as_str(), "number" | "integer"),
-        "aspect-ratio" => matches!(dt.as_str(), "ratio" | "number"),
+        | "grid-row-end" | "grid-column" | "grid-row" => data_type == "integer",
+        "flex-grow" | "flex-shrink" | "font-weight" => matches!(data_type, "number" | "integer"),
+        "aspect-ratio" => matches!(data_type, "ratio" | "number"),
         "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {
-            matches!(dt.as_str(), "length" | "percentage" | "flex" | "track-list")
+            matches!(data_type, "length" | "percentage" | "flex" | "track-list")
         }
         "color"
         | "background-color"
@@ -546,16 +545,16 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "accent-color"
         | "fill"
         | "stroke"
-        | "text-decoration-color" => dt == "color",
-        "background-image" => matches!(dt.as_str(), "image" | "url" | "gradient"),
-        "box-shadow" | "text-shadow" => dt == "shadow",
-        "object-position" => dt == "position",
-        "background-position" => matches!(dt.as_str(), "position" | "percentage"),
-        "background-size" => matches!(dt.as_str(), "bg-size" | "length" | "size"),
-        "font-family" => matches!(dt.as_str(), "family-name" | "generic-name"),
-        "container-type" | "container-name" => matches!(dt.as_str(), "ident" | "custom-ident"),
-        "content" => matches!(dt.as_str(), "string" | "url" | "image"),
-        "animation" => matches!(dt.as_str(), "custom-ident" | "ident" | "time"),
+        | "text-decoration-color" => data_type == "color",
+        "background-image" => matches!(data_type, "image" | "url" | "gradient"),
+        "box-shadow" | "text-shadow" => data_type == "shadow",
+        "object-position" => data_type == "position",
+        "background-position" => matches!(data_type, "position" | "percentage"),
+        "background-size" => matches!(data_type, "bg-size" | "length" | "size"),
+        "font-family" => matches!(data_type, "family-name" | "generic-name"),
+        "container-type" | "container-name" => matches!(data_type, "ident" | "custom-ident"),
+        "content" => matches!(data_type, "string" | "url" | "image"),
+        "animation" => matches!(data_type, "custom-ident" | "ident" | "time"),
         // 闭默认拒绝未登记的数据类型提示（例如非 S01 专用提示或拼写错误），防止经 `var()` 绕过类型校验。
         _ => false,
     }

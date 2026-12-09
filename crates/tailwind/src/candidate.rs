@@ -121,16 +121,22 @@ fn is_valid_named_value(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%' | b'-'))
 }
 
-/// 与 Tailwind 4.3.5 命名 `nth-*` 整数判定一致的规范非负十进制整数（接受 `"0"`、`"1"`、`"42"`，
-/// 拒绝 `"01"`、`"-1"`、`"odd"`、`"even"`、`"2n+1"`）。
+/// 与 Tailwind 4.3.5 命名 `nth-*` 整数判定一致的规范非负十进制整数（接受 `"0"`..`"9007199254740992"`，
+/// 拒绝 `"01"`、`"-1"`、`"odd"`、`"even"`、`"2n+1"` 与无法由 IEEE-754 `f64` 精确往返表示的过大整数）。
 fn is_canonical_non_negative_int(s: &str) -> bool {
     if s == "0" {
         return true;
     }
     let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && matches!(bytes[0], b'1'..=b'9')
-        && bytes[1..].iter().all(u8::is_ascii_digit)
+    if bytes.is_empty()
+        || !matches!(bytes[0], b'1'..=b'9')
+        || !bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    s.parse::<u128>()
+        .ok()
+        .is_some_and(|n| n <= 9_007_199_254_740_992 && (n as f64) as u128 == n)
 }
 
 /// 命名 `data-*`/`aria-*` 变体的合法属性名后缀字符集（不含 `.`、`%`、`=` 等非 CSS 属性标识符字符）。
@@ -138,6 +144,34 @@ fn is_valid_named_attr_suffix(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Tailwind 4.3.5 任意值显式数据类型前缀（`/^[a-z-]+$/`）。
+fn is_valid_data_type_hint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase())
+}
+
+/// 命名工具主干字符集（允许 `@container` 等前导 `@`，其余须全部落入 Tailwind 命名值字符集）。
+fn is_valid_named_utility_stem(s: &str) -> bool {
+    let rest = s.strip_prefix('@').unwrap_or(s);
+    is_valid_named_value(rest)
+}
+
+/// 与 Tailwind 4.3.5 `parseVariant` 一致地归一化任意变体选择器：
+/// - 以 `@` 开头保持原样（`relative = false`）；
+/// - 以 `>`/`+`/`~` 开头的相对选择器保持原样并标 `relative = true`；
+/// - 不含 `&` 的普通选择器包裹为 `&:is(<sel>)`，使 `[.foo]` 与 `[&:is(.foo)]` 排序键等价。
+fn normalize_arbitrary_variant_selector(selector: String) -> (String, bool) {
+    if selector.starts_with('@') {
+        return (selector, false);
+    }
+    if selector.starts_with(['>', '+', '~']) {
+        return (selector, true);
+    }
+    if !selector.contains('&') {
+        return (format!("&:is({selector})"), false);
+    }
+    (selector, false)
 }
 
 /// 在顶层按分隔符 `sep` 切分字符串，忽略 `[...]`、`(...)`、`{...}` 与引号内的分隔符。
@@ -549,19 +583,20 @@ where
         if inner.is_empty() {
             return None;
         }
-        let selector = decode_arbitrary_value(inner);
-        if selector.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&selector)
-        {
+        let decoded = decode_arbitrary_value(inner);
+        if decoded.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&decoded) {
             return None;
         }
-        return Some(Variant::Arbitrary {
-            selector,
-            relative: relative_ctx,
-        });
+        let (selector, relative) = normalize_arbitrary_variant_selector(decoded);
+        let _ = relative_ctx;
+        return Some(Variant::Arbitrary { selector, relative });
     }
 
-    // 2. 拆分顶层 `/modifier`（同时保留原始修饰符文本，供 `not-`/`has-`/`in-` 透传至内层变体）
+    // 2. 拆分顶层 `/modifier`（禁止同一变体内出现多个顶层 `/`；保留原始修饰符文本供 `not-`/`has-`/`in-` 透传）
     let (base, modifier, mod_raw_opt) = if let Some(slash) = rfind_top_level_slash(raw) {
+        if rfind_top_level_slash(&raw[..slash]).is_some() {
+            return None;
+        }
         let mod_raw = &raw[slash + 1..];
         if mod_raw.is_empty() {
             return None;
@@ -571,12 +606,28 @@ where
             && is_single_bracket_group(mod_raw)
         {
             let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-            if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
+            if value.trim_ascii().is_empty()
+                || value.contains('{')
+                || value.contains('}')
+                || zenui_css::lexer::has_top_level_semicolon(&value)
+            {
                 return None;
             }
             VariantModifier {
                 arbitrary: true,
                 value,
+            }
+        } else if mod_raw.starts_with('(')
+            && mod_raw.ends_with(')')
+            && is_single_paren_group(mod_raw)
+        {
+            let inner = &mod_raw[1..mod_raw.len() - 1];
+            if !is_valid_custom_prop_ident(inner) {
+                return None;
+            }
+            VariantModifier {
+                arbitrary: true,
+                value: format!("var({inner})"),
             }
         } else {
             if !is_valid_named_value(mod_raw) {
@@ -827,31 +878,6 @@ fn is_valid_custom_prop_ident(s: &str) -> bool {
     )
 }
 
-/// Tailwind 4 任意值方括号内合法的显式 CSS 数据类型前缀（按字典序排列供二分查找）。
-const BRACKET_DATA_TYPES: &[&str] = &[
-    "absolute-size",
-    "angle",
-    "bg-position",
-    "bg-size",
-    "color",
-    "family-name",
-    "generic-name",
-    "image",
-    "integer",
-    "length",
-    "line-width",
-    "number",
-    "percentage",
-    "position",
-    "ratio",
-    "relative-size",
-    "shadow",
-    "size",
-    "string",
-    "time",
-    "url",
-];
-
 /// 解析候选的值部分：`[...]`、`[type:...]`、`(--var)`、`(type:--var)` 或普通命名值。
 pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     if raw.is_empty() {
@@ -862,10 +888,11 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         if inner.is_empty() {
             return None;
         }
-        // 支持 `[color:red]` / `[length:var(--my-fs)]` / `[shadow:0_4px_12px_black]` 数据类型提示。
+        // 与 Tailwind 4.3.5 一致：凡符合 `/^[a-z-]+$/` 的前缀均作为显式数据类型提示剥离
+        // （含 `easing-function`、`timing-function`、`track-list`、`custom-ident` 等），具体合法性由能力矩阵闭默认把关。
         if let Some((dtype, rest)) = inner.split_once(':')
             && !rest.is_empty()
-            && BRACKET_DATA_TYPES.binary_search(&dtype).is_ok()
+            && is_valid_data_type_hint(dtype)
         {
             let value = decode_arbitrary_value(rest);
             if zenui_css::lexer::has_top_level_semicolon(&value) {
@@ -894,7 +921,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
             });
         }
         if let Some((dtype, var_name)) = inner.split_once(':')
-            && is_valid_named_value(dtype)
+            && is_valid_data_type_hint(dtype)
             && is_valid_custom_prop_ident(var_name)
         {
             return Some(CandidateValue::Arbitrary {
@@ -904,7 +931,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         }
         return None;
     }
-    if raw.contains(';') {
+    if !is_valid_named_value(raw) {
         return None;
     }
     Some(CandidateValue::Named(raw.to_owned()))
@@ -1001,6 +1028,9 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     };
 
     let (stem, modifier) = if let Some(slash) = rfind_top_level_slash(body) {
+        if rfind_top_level_slash(&body[..slash]).is_some() {
+            return None;
+        }
         let m = parse_candidate_modifier(&body[slash + 1..])?;
         (body[..slash].to_owned(), Some(m))
     } else {
@@ -1009,10 +1039,14 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     if zenui_css::lexer::has_top_level_semicolon(&stem) {
         return None;
     }
-    // 同步校验尾部 `-[...]` / `-(...)` 任意值组中的顶层分号与自定义属性格式，保持独立 `parse_candidate` 与 `DesignSystem` 一致。
-    if let Some(trailing) = trailing_arbitrary_value_group(&stem)
-        && parse_candidate_value(trailing).is_none()
-    {
+    // 同步校验尾部 `-[...]` / `-(...)` 任意值组及其前缀，以及纯命名工具主干的 ASCII 字符集。
+    if let Some(trailing) = trailing_arbitrary_value_group(&stem) {
+        parse_candidate_value(trailing)?;
+        let prefix = &stem[..stem.len() - trailing.len()];
+        if !is_valid_named_utility_stem(prefix) {
+            return None;
+        }
+    } else if !is_valid_named_utility_stem(&stem) {
         return None;
     }
 

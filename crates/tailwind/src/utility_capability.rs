@@ -468,13 +468,15 @@ pub(crate) fn check_variant_capability_ctx(
     }
     match variant {
         Variant::Static { root } => match root.as_str() {
-            "*" | "**" if ctx.in_has || ctx.in_not => Err(CapabilityError::new(
-                format!("{root}:"),
-                CapabilityStatus::Unsupported {
-                    reason: "child/descendant `*`/`**` combinator variants are not allowed inside `has-*` or `not-*` in ZenUI",
-                    suggestion: "move `*:` / `**:` outside `has-*` or `not-*`",
-                },
-            )),
+            "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => {
+                Err(CapabilityError::new(
+                    format!("{root}:"),
+                    CapabilityStatus::Unsupported {
+                        reason: "child/descendant `*`/`**` combinator variants cannot be wrapped inside compound variants in ZenUI",
+                        suggestion: "place `*:` / `**:` at the outer level without `group-*`/`peer-*`/`in-*`/`has-*`/`not-*`",
+                    },
+                ))
+            }
             "before" | "after" | "placeholder" | "selection" | "first-letter" | "first-line"
             | "marker" | "file" | "backdrop" | "details-content" => {
                 check_pe(matrix, root, &format!("::{root}"))
@@ -516,7 +518,23 @@ pub(crate) fn check_variant_capability_ctx(
                 Ok(())
             }
         },
-        Variant::Compound { root, variant, .. } => {
+        Variant::Compound {
+            root,
+            variant,
+            modifier,
+        } => {
+            if let Some(m) = modifier {
+                if !matches!(root.as_str(), "group" | "peer") {
+                    return Err(CapabilityError::new(
+                        format!("{root}-*/{}", m.value),
+                        CapabilityStatus::Unsupported {
+                            reason: "only `group-*` and `peer-*` compound variants accept a `/modifier`",
+                            suggestion: "place `/modifier` on an inner `group-*`, `peer-*`, or `@*` variant instead",
+                        },
+                    ));
+                }
+                check_group_peer_modifier(root, &m.value)?;
+            }
             if matches!(root.as_str(), "group" | "peer" | "has" | "in")
                 && variant_wraps_at_rule(variant, lookup)
             {
@@ -549,9 +567,10 @@ pub(crate) fn check_variant_capability_ctx(
             if root == "has"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
+                let inner = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
-                    &format!(":has({selector})"),
-                    &format!("has-[{selector}]"),
+                    &format!(":has({inner})"),
+                    &format!("has-[{inner}]"),
                     "arbitrary `:has()` variant uses an unsupported selector or combinator in ZenUI",
                     "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
                     matrix,
@@ -573,9 +592,10 @@ pub(crate) fn check_variant_capability_ctx(
                     }
                     return check_arbitrary_variant(selector, matrix, ctx.in_has);
                 }
+                let inner = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
-                    &format!(":not({selector})"),
-                    &format!("not-[{selector}]"),
+                    &format!(":not({inner})"),
+                    &format!("not-[{inner}]"),
                     "arbitrary `:not()` variant uses an unsupported selector or combinator in ZenUI",
                     "use compound selectors without combinators inside `not-[…]`",
                     matrix,
@@ -598,6 +618,84 @@ pub(crate) fn check_variant_capability_ctx(
             value,
             modifier,
         } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix, lookup),
+    }
+}
+
+/// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:hover`、`& > view`、`.a &`）
+/// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)` 内层选择器文本：
+/// - `&:is(<inner>)` 拆包为 `<inner>`；
+/// - 附着在复合选择器上的 `&`（如 `&:hover`、`&.a`）移除；
+/// - 独立占位 `&`（如 `& > view`、`.a &`）替换为 `*`。
+fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = selector.strip_prefix("&:is(")
+        && rest.ends_with(')')
+        && crate::candidate::is_single_paren_group(&selector[4..])
+    {
+        return std::borrow::Cow::Borrowed(&rest[..rest.len() - 1]);
+    }
+    if !selector.contains('&') {
+        return std::borrow::Cow::Borrowed(selector);
+    }
+    let bytes = selector.as_bytes();
+    let mut out = String::with_capacity(selector.len());
+    for (i, ch) in selector.char_indices() {
+        if ch != '&' {
+            out.push(ch);
+            continue;
+        }
+        let prev_is_compound = i > 0
+            && !matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
+            );
+        let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
+            !matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
+            )
+        });
+        if !prev_is_compound && !next_is_compound {
+            out.push('*');
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// 校验 `group-*`/`peer-*` 的 `/modifier` 必须与 `.group\/<mod>` / `.peer\/<mod>` 构成单个干净的 CSS 类选择器，
+/// 拒绝伪元素、伪类、空白组合子、花括号块、非法字符（如 `%`）及尾反斜杠逃逸。
+fn check_group_peer_modifier(root: &str, mod_val: &str) -> Result<(), CapabilityError> {
+    let label = format!("{root}-*/{mod_val}");
+    let selector = format!(".{root}\\/{mod_val}");
+    let tokens = tokenize(&selector).map_err(|_| {
+        CapabilityError::new(
+            label.clone(),
+            CapabilityStatus::Unsupported {
+                reason: "invalid `group-*`/`peer-*` modifier",
+                suggestion: "use a plain CSS identifier modifier such as `group-hover/sidebar`",
+            },
+        )
+    })?;
+    let single_class = matches!(
+        tokens.as_slice(),
+        [first, second]
+            if matches!(first.token, CssToken::Delim('.'))
+                && matches!(second.token, CssToken::Ident(_))
+                && first.span.offset == 0
+                && second.span.offset == 1
+                && second.span.offset + second.span.len == selector.len()
+    );
+    let boundary_ok = tokenize(&format!("{selector})"))
+        .is_ok_and(|toks| toks.len() == 3 && matches!(toks[2].token, CssToken::RightParen));
+    if single_class && boundary_ok {
+        Ok(())
+    } else {
+        Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid `group-*`/`peer-*` modifier (must form a single CSS class identifier without spaces, combinators, pseudo-selectors, or blocks)",
+                suggestion: "use a plain CSS identifier modifier such as `group-hover/sidebar` or `peer-checked/nav`",
+            },
+        ))
     }
 }
 

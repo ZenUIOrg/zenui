@@ -1424,6 +1424,7 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "image-set(linear-gradient(bogus var(--x), blue) 2x)",
         "image-set(cross-fade(bogus) 1x)",
         "cross-fade(bogus)",
+        "10px red var(--x) / cover",
     ] {
         let err = CapabilityMatrix::CURRENT
             .check_declaration_css("background", bad_bg)
