@@ -34,7 +34,7 @@ pub enum DeclInternError {
     UnknownProperty(String),
     /// 复杂值驻留池达到容量上限。
     ValueCapacity,
-    /// 数值包含非有限 `NaN`（无法定义 `Eq` 与哈希语义）。
+    /// 数值包含非有限浮点数（`NaN`，或 `calc()` 数学常量外的 `±∞`）。
     NonFiniteNumber,
 }
 
@@ -62,7 +62,12 @@ impl fmt::Display for DeclInternError {
                 f,
                 "cascade value pool reached its capacity limit ({MAX_INTERNED_VALUES})"
             ),
-            Self::NonFiniteNumber => write!(f, "CSS numeric value cannot be NaN"),
+            Self::NonFiniteNumber => {
+                write!(
+                    f,
+                    "CSS numeric value must be finite (except calc() infinity constants)"
+                )
+            }
         }
     }
 }
@@ -382,7 +387,7 @@ impl Value {
             CssValue::Empty => Ok(Self::Empty),
             CssValue::Wide(kw) => Ok(Self::Wide(*kw)),
             CssValue::Number(v) => {
-                if v.is_nan() {
+                if !v.is_finite() {
                     return Err(DeclInternError::NonFiniteNumber);
                 }
                 if let Some(bits) = F32Bits::from_f64_exact(*v) {
@@ -392,7 +397,7 @@ impl Value {
                 }
             }
             CssValue::Percentage(v) => {
-                if v.is_nan() {
+                if !v.is_finite() {
                     return Err(DeclInternError::NonFiniteNumber);
                 }
                 if let Some(bits) = F32Bits::from_f64_exact(*v) {
@@ -402,7 +407,7 @@ impl Value {
                 }
             }
             CssValue::Dimension { value, unit } => {
-                if value.is_nan() {
+                if !value.is_finite() {
                     return Err(DeclInternError::NonFiniteNumber);
                 }
                 if let (Some(compact), Some(bits)) =
@@ -428,7 +433,7 @@ impl Value {
                 numerator,
                 denominator,
             } => {
-                if numerator.is_nan() || denominator.is_nan() {
+                if !numerator.is_finite() || !denominator.is_finite() {
                     return Err(DeclInternError::NonFiniteNumber);
                 }
                 if let (Some(n), Some(d)) = (
@@ -647,7 +652,19 @@ fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId,
     Ok(ValuePoolId(id))
 }
 
-fn write_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
+fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
+    if !v.is_finite() {
+        return Err(DeclInternError::NonFiniteNumber);
+    }
+    let canon = if v == 0.0 { 0.0_f64 } else { v };
+    use std::fmt::Write;
+    let _ = write!(out, "{:016x}", canon.to_bits());
+    Ok(())
+}
+
+/// 仅用于 `CalcExpr::Number`：CSS Values 4 允许 `calc(infinity * 1px)` / `-infinity`（如 `rounded-full`），
+/// 仅拒绝无法定义 `Eq + Hash` 的 `NaN`。
+fn write_calc_number_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
     if v.is_nan() {
         return Err(DeclInternError::NonFiniteNumber);
     }
@@ -672,17 +689,17 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
         }
         CssValue::Number(v) => {
             out.push('N');
-            write_f64_key(*v, out)?;
+            write_finite_f64_key(*v, out)?;
             out.push(';');
         }
         CssValue::Percentage(v) => {
             out.push('P');
-            write_f64_key(*v, out)?;
+            write_finite_f64_key(*v, out)?;
             out.push(';');
         }
         CssValue::Dimension { value, unit } => {
             out.push('D');
-            write_f64_key(*value, out)?;
+            write_finite_f64_key(*value, out)?;
             let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }
@@ -716,9 +733,9 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
             denominator,
         } => {
             out.push('R');
-            write_f64_key(*numerator, out)?;
+            write_finite_f64_key(*numerator, out)?;
             out.push('/');
-            write_f64_key(*denominator, out)?;
+            write_finite_f64_key(*denominator, out)?;
             out.push(';');
         }
         CssValue::Function { name, args } => {
@@ -838,15 +855,15 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
     match expr {
         CalcExpr::Number(v) => {
             out.push('n');
-            write_f64_key(*v, out)?;
+            write_calc_number_key(*v, out)?;
         }
         CalcExpr::Percentage(v) => {
             out.push('p');
-            write_f64_key(*v, out)?;
+            write_finite_f64_key(*v, out)?;
         }
         CalcExpr::Dimension { value, unit } => {
             out.push('d');
-            write_f64_key(*value, out)?;
+            write_finite_f64_key(*value, out)?;
             let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }

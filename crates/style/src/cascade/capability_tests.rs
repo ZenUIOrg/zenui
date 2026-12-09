@@ -856,4 +856,122 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         check_decl("position: fixed").unwrap_err().status,
         CapabilityStatus::Deferred { step: "S02", .. }
     ));
+
+    // 5. Round-13：非 `calc()` 的 `±infinity` 拒绝驻留、`calc(infinity * 1px)` 保持合法、
+    // `repeat()` / `steps()` `<integer>` 严格记号校验、`transition: var(--dur) -150ms`、
+    // `background` 逐层语法分级与 `color-mix(in display-p3, ...)` / `hwb(0 0 0)` 放行。
+    for non_finite in [
+        CssValue::Number(f64::INFINITY),
+        CssValue::Number(f64::NEG_INFINITY),
+        CssValue::Percentage(f64::INFINITY),
+        CssValue::Dimension {
+            value: f64::INFINITY,
+            unit: zenui_css::value::Unit::Px,
+        },
+        CssValue::Ratio {
+            numerator: f64::INFINITY,
+            denominator: 1.0,
+        },
+        CssValue::List {
+            separator: zenui_css::value::ListSeparator::Space,
+            items: vec![CssValue::Number(f64::INFINITY)],
+        },
+    ] {
+        assert_eq!(
+            Value::try_from_css(&non_finite),
+            Err(DeclInternError::NonFiniteNumber)
+        );
+    }
+    let inf_custom = zenui_css::parser::ParsedDeclaration {
+        property: "--poison-inf-round13".to_owned(),
+        raw_value: "inf".to_owned(),
+        value: CssValue::Number(f64::INFINITY),
+        important: false,
+    };
+    assert_eq!(
+        Decl::try_from_parsed(&inf_custom),
+        Err(DeclInternError::NonFiniteNumber)
+    );
+    assert!(!super::property::is_custom_interned("--poison-inf-round13"));
+    let rounded_full = &parse_inline_style("border-radius: calc(infinity * 1px)").unwrap()[0];
+    assert!(matches!(
+        Decl::try_from_parsed(rounded_full).unwrap().value,
+        Value::Calc(_)
+    ));
+
+    for bad_fn_int in [
+        "grid-template-columns: repeat(2.0, 1fr)",
+        "grid-template-columns: repeat(1e2, 1fr)",
+        "grid-template-rows: repeat(2.0, 1fr)",
+        "grid-template-columns: repeat(2, 1fr) repeat(2.0, 1fr)",
+        "transition-timing-function: steps(2.0)",
+        "transition-timing-function: steps(1e2)",
+        "transition: opacity 150ms steps(2.0)",
+        "transition: opacity 150ms cubic-bezier(0.4, 0.0, 0.2, 1.0), opacity 150ms steps(2.0)",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_fn_int).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_fn_int}` must be Unsupported"
+        );
+    }
+    assert!(check_decl("grid-template-columns: repeat(calc(2.0), 1fr)").is_ok());
+    assert!(check_decl("grid-template-columns: repeat(2, 0.0)").is_ok());
+    assert!(
+        !CapabilityMatrix::CURRENT.evaluate_supports(
+            &parse_supports_condition(
+                "(grid-template-columns: repeat(2.0, 1fr))",
+                SelectorProfile::Restricted
+            )
+            .unwrap()
+        )
+    );
+    assert!(
+        CapabilityMatrix::CURRENT.evaluate_supports(
+            &parse_supports_condition(
+                "(grid-template-columns: repeat(calc(2.0), 1fr))",
+                SelectorProfile::Restricted
+            )
+            .unwrap()
+        )
+    );
+    assert!(matches!(
+        check_decl("transition-timing-function: steps(calc(2.0))")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        check_decl("transition: var(--dur) -150ms")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+
+    for bad_bg in [
+        "background: red red",
+        "background: red blue",
+        "background: /",
+        "background: center /",
+        "background: red, blue",
+        "background: linear-gradient(red, blue) linear-gradient(green, yellow)",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_bg).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_bg}` must be Unsupported"
+        );
+    }
+    assert!(matches!(
+        check_decl("background: url(https://example.test/a/*b*/c.png) center / cover no-repeat, linear-gradient(red, blue) #fff")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(check_decl("color: color-mix(in display-p3, red, blue)").is_ok());
+    assert!(check_decl("color: hwb(0 0 0)").is_ok());
 }

@@ -44,7 +44,7 @@ fn starts_with_at_keyword(raw: &str) -> bool {
     })
 }
 
-/// 按 CSS 词法流提取单条 `@keyword ...` 前奏并拒绝 `{`/`}`/`;` 注入。
+/// 按 CSS 词法流提取单条 `@keyword ...` 前奏并拒绝顶层 `{`/`}`/`;` 或未配对分隔符注入。
 ///
 /// 词法化自动剥离注释并解码 CSS 转义，使 `[@supports/*x*/(...)]`、`[@sup\70_orts(...)]`
 /// 与普通 `[@supports(...)]` 走完全一致的识别与校验路径。
@@ -61,7 +61,7 @@ fn extract_at_rule_prelude<'a>(
         return Err(CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
-                reason: "at-rule prelude must not contain `{`, `}`, or `;`",
+                reason: "at-rule prelude must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
                 suggestion,
             },
         ));
@@ -201,7 +201,7 @@ pub(crate) fn eval_variant_supports(
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
-                        reason: "`supports-*` condition must not contain `{`, `}`, or `;`",
+                        reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
                         suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
                     },
                 ));
@@ -467,16 +467,51 @@ fn check_single_pseudo_selector(
     Ok(())
 }
 
+/// 检查 at-rule 前奏词法流是否含顶层 `{`/`}`/`;` 或未闭合/错配分隔符。
+///
+/// 括号内的配对 `{ ... ; ... }` 块（如 `@supports (--tokens: { color: red; })`）合法，
+/// 交由对应 at-rule 解析器按文法继续校验；顶层 `{`/`;` 与任何错配或未闭合分隔符直接拒绝。
 fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
-    tokens.iter().any(|t| {
-        matches!(
-            t.token,
-            CssToken::LeftBrace | CssToken::RightBrace | CssToken::Semicolon
-        )
-    })
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        Paren,
+        Bracket,
+        Brace,
+    }
+    let mut stack: Vec<Delim> = Vec::new();
+    for tok in tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
+            CssToken::LeftBracket => stack.push(Delim::Bracket),
+            CssToken::LeftBrace => {
+                if stack.is_empty() {
+                    return true;
+                }
+                stack.push(Delim::Brace);
+            }
+            CssToken::RightParen => {
+                if stack.pop() != Some(Delim::Paren) {
+                    return true;
+                }
+            }
+            CssToken::RightBracket => {
+                if stack.pop() != Some(Delim::Bracket) {
+                    return true;
+                }
+            }
+            CssToken::RightBrace => {
+                if stack.pop() != Some(Delim::Brace) {
+                    return true;
+                }
+            }
+            CssToken::Semicolon if stack.is_empty() => return true,
+            _ => {}
+        }
+    }
+    !stack.is_empty()
 }
 
-/// 直接按词法流校验单条 at-rule 前奏，拒绝 `{`/`}`/`;` 注入，不经字符串拼接合成样式表。
+/// 直接按词法流校验单条 at-rule 前奏，拒绝顶层 `{`/`}`/`;` 或未配对分隔符注入，不经字符串拼接合成样式表。
 fn check_single_at_rule_prelude(
     raw: &str,
     label: &str,
@@ -763,7 +798,7 @@ fn check_functional_variant(
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
-                        reason: "`supports-*` condition must not contain `{`, `}`, or `;`",
+                        reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
                         suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
                     },
                 ));

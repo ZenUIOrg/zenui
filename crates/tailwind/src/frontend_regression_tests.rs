@@ -1322,10 +1322,11 @@ fn round7_total_order_supports_escape_tw_props_and_data_type_gates() {
         .unwrap()
         .is_some()
     );
+    // 顶层 `{`/`;` 注入与声明内顶层 `;` 必须被拒；嵌套平衡 `{}` 按对应声明/选择器支持度求值。
     for bad_sup in [
-        "supports-[--a:1{}]:p-4",
-        "[@supports_(display:bogus{})]:p-4",
-        "[@supports_selector(a;b)]:p-4",
+        "supports-[--a:1;]:p-4",
+        "[@supports_(display:flex)_{_.x_{_color:red_}_}]:p-4",
+        "[@supports_(display:flex);]:p-4",
     ] {
         assert!(
             matches!(
@@ -1335,6 +1336,26 @@ fn round7_total_order_supports_escape_tw_props_and_data_type_gates() {
                 CapabilityStatus::Unsupported { .. }
             ),
             "`{bad_sup}` must be rejected as Unsupported"
+        );
+    }
+    assert!(
+        !ds.compile_checked("supports-[--a:1{}]:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap()
+            .nodes
+            .is_empty()
+    );
+    for pruned_sup in [
+        "[@supports_(display:bogus{})]:p-4",
+        "[@supports_selector(a;b)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(pruned_sup, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap();
+        assert!(
+            compiled.nodes.is_empty(),
+            "`{pruned_sup}` must evaluate false and be pruned cleanly"
         );
     }
 

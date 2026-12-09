@@ -529,7 +529,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
         ("text-decoration: underline line-through;", "S03"),
         ("box-shadow: inset 0 2px 4px #000;", "S03"),
         ("background: red no-repeat center / cover;", "S03"),
-        ("background: red, blue;", "S03"),
+        ("background: linear-gradient(red, blue), green;", "S03"),
         ("transition: 150ms ease;", "S06"),
         ("transition: opacity 1s, color 2s;", "S06"),
         ("text-wrap: wrap balance;", "S08"),

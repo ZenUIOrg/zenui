@@ -239,13 +239,27 @@ impl SystemColor {
     }
 }
 
-/// `color-mix()` 插值颜色空间。
+/// `color-mix()` 插值颜色空间（覆盖 CSS Color 4 全部直角与极坐标预定义空间）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorSpace {
     /// `srgb`
     Srgb,
     /// `srgb-linear`
     SrgbLinear,
+    /// `display-p3`
+    DisplayP3,
+    /// `a98-rgb`
+    A98Rgb,
+    /// `prophoto-rgb`
+    ProphotoRgb,
+    /// `rec2020`
+    Rec2020,
+    /// `xyz`
+    Xyz,
+    /// `xyz-d50`
+    XyzD50,
+    /// `xyz-d65`
+    XyzD65,
     /// `oklab`
     Oklab,
     /// `oklch`
@@ -266,6 +280,13 @@ impl ColorSpace {
         match name.to_ascii_lowercase().as_str() {
             "srgb" => Some(Self::Srgb),
             "srgb-linear" => Some(Self::SrgbLinear),
+            "display-p3" => Some(Self::DisplayP3),
+            "a98-rgb" => Some(Self::A98Rgb),
+            "prophoto-rgb" => Some(Self::ProphotoRgb),
+            "rec2020" => Some(Self::Rec2020),
+            "xyz" => Some(Self::Xyz),
+            "xyz-d50" => Some(Self::XyzD50),
+            "xyz-d65" => Some(Self::XyzD65),
             "oklab" => Some(Self::Oklab),
             "oklch" => Some(Self::Oklch),
             "lab" => Some(Self::Lab),
@@ -714,6 +735,17 @@ pub(crate) fn parse_component_depth(
             *pos += 1;
             Ok(CssValue::String(s.clone()))
         }
+        CssToken::Url(s) => {
+            let offset = tok.span.offset;
+            *pos += 1;
+            if s.is_empty() {
+                return Err(ParseError::new("empty `url()` argument", offset));
+            }
+            Ok(CssValue::Function {
+                name: "url".to_owned(),
+                args: vec![CssValue::String(s.clone())],
+            })
+        }
         CssToken::Number { value, .. } => {
             *pos += 1;
             Ok(CssValue::Number(*value))
@@ -928,7 +960,7 @@ fn parse_function_depth(
     }
 }
 
-/// 解析 `url("...")` 与未加引号的 `url(https://...)` / `url(#icon)` / `url(data:...)`。
+/// 解析加引号的 `url("...")`（未加引号的 `url(...)` 已由词法器产出为 `CssToken::Url`）。
 fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue, ParseError> {
     let trimmed = trim_ws(inner);
     if trimmed.is_empty() {
@@ -946,51 +978,10 @@ fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue,
             args: vec![CssValue::String(s.clone())],
         });
     }
-    let mut url = String::new();
-    for tok in trimmed {
-        match &tok.token {
-            CssToken::Ident(s) => url.push_str(s),
-            CssToken::Number { raw, .. } => url.push_str(raw),
-            CssToken::Percentage { raw, .. } => {
-                url.push_str(raw);
-                url.push('%');
-            }
-            CssToken::Dimension { raw, unit, .. } => {
-                url.push_str(raw);
-                url.push_str(unit);
-            }
-            CssToken::Hash { value, .. } => {
-                url.push('#');
-                url.push_str(value);
-            }
-            CssToken::AtKeyword(s) => {
-                url.push('@');
-                url.push_str(s);
-            }
-            CssToken::Colon => url.push(':'),
-            CssToken::Semicolon => url.push(';'),
-            CssToken::Comma => url.push(','),
-            CssToken::LeftBracket => url.push('['),
-            CssToken::RightBracket => url.push(']'),
-            CssToken::Delim(c) => url.push(*c),
-            CssToken::Whitespace
-            | CssToken::String(_)
-            | CssToken::LeftParen
-            | CssToken::RightParen
-            | CssToken::LeftBrace
-            | CssToken::RightBrace
-            | CssToken::Function(_) => {
-                return Err(ParseError::new(
-                    "invalid unquoted `url()` token (quote the URL if it contains spaces or parentheses)",
-                    tok.span.offset,
-                ));
-            }
-        }
-    }
-    Ok(CssValue::Function {
-        name: "url".to_owned(),
-        args: vec![CssValue::String(url)],
-    })
+    Err(ParseError::new(
+        "invalid `url()` argument (expected a single quoted string)",
+        trimmed[0].span.offset,
+    ))
 }
 
 fn parse_var_depth(

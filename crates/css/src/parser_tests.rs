@@ -1033,4 +1033,30 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             value: " ".to_owned(),
         }
     );
+
+    // Round-13：`@layer` 严格区分声明语句与块语法，拒绝空名、多段名块与空白拼接。
+    let ok_layers = parse_stylesheet(
+        "@layer base, components.buttons; @layer { .anon { color: red; } } @layer a.b { .ab { color: blue; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_layers.layer_order,
+        vec!["base", "components.buttons", "a.b"]
+    );
+    for bad_layer in [
+        "@layer ;",
+        "@layer foo bar;",
+        "@layer a, ;",
+        "@layer .a;",
+        "@layer a.;",
+        "@layer a..b;",
+        "@layer a . b;",
+        "@layer a, b { .x { color: red; } }",
+    ] {
+        assert!(
+            parse_stylesheet(bad_layer, SelectorProfile::FullCascade).is_err(),
+            "`{bad_layer}` must fail to parse"
+        );
+    }
 }

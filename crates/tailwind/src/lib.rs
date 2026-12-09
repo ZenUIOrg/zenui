@@ -32,4 +32,7 @@ mod corpus;
 mod frontend_regression_tests;
 
 #[cfg(test)]
+mod frontend_round_tests;
+
+#[cfg(test)]
 mod frontend_tests;

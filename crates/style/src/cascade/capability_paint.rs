@@ -1,17 +1,15 @@
-//! S01 能力矩阵的绘制（边框、背景、阴影、变换、过渡、动画、网格）校验。
+//! S01 能力矩阵的绘制（边框、背景、阴影、2D 变换与网格）校验。
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
-use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability::CapabilityError;
 use super::capability_calc::{CalcExpected, check_calc_type};
 use super::capability_values::{
-    TimingStatus, as_ident_lower, classify_timing_function, deferred, is_angle_value,
+    as_ident_lower, deferred, function_first_arg_numbers_are_integers, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
     is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_number_or_percentage, is_time_unit, space_items, top_level_numbers_are_integers,
-    unsupported,
+    is_number_or_percentage, space_items, top_level_numbers_are_integers, unsupported,
 };
-use super::property::PropertyId;
 
 pub(super) fn check_s01_border_color(
     value: &CssValue,
@@ -310,11 +308,11 @@ pub(super) fn check_s01_background(
     ))
 }
 
-fn is_deferred_s03_background_token(v: &CssValue) -> bool {
-    match v {
-        CssValue::Delim('/') => true,
-        CssValue::Function { name, .. } => {
-            matches!(
+fn is_bg_image_fn(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Function { name, .. }
+            if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "url"
                     | "linear-gradient"
@@ -325,32 +323,171 @@ fn is_deferred_s03_background_token(v: &CssValue) -> bool {
                     | "repeating-conic-gradient"
                     | "image-set"
                     | "cross-fade"
-            ) || is_color_value(v)
-        }
-        CssValue::Ident(kw) => matches!(
-            kw.to_ascii_lowercase().as_str(),
-            "none"
-                | "repeat"
-                | "repeat-x"
-                | "repeat-y"
-                | "no-repeat"
-                | "space"
-                | "round"
-                | "top"
-                | "bottom"
-                | "left"
-                | "right"
-                | "center"
-                | "cover"
-                | "contain"
-                | "auto"
-                | "border-box"
-                | "padding-box"
-                | "content-box"
-                | "text"
-        ),
-        other => is_color_value(other) || is_length_percentage(other),
+            )
+    )
+}
+
+/// 按 CSS Backgrounds & Borders Level 3 逐层校验延后至 S03 的 `background` 简写：
+/// 仅末层允许至多 1 个 `<color>`，每层至多 1 个 `<bg-image>`、1 组 `<repeat-style>`、
+/// 2 个 `<visual-box>`，且 `/` 必须紧跟在 `<position>` 之后并附带合法 `<bg-size>`。
+fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
+    let Some(items) = space_items(layer) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
     }
+    let mut images = 0usize;
+    let mut colors = 0usize;
+    let mut repeat_count = 0usize;
+    let mut repeat_locked = false;
+    let mut repeat_ended = false;
+    let mut boxes = 0usize;
+    let mut pos_count = 0usize;
+    let mut pos_ended = false;
+    let mut saw_slash = false;
+    let mut in_size = false;
+    let mut size_count = 0usize;
+    let mut size_keyword = false;
+    let mut saw_var = false;
+
+    for item in items {
+        if matches!(item, CssValue::Var { .. }) {
+            saw_var = true;
+            continue;
+        }
+        if matches!(item, CssValue::Delim('/')) {
+            if saw_slash || (pos_count == 0 && !saw_var) {
+                return false;
+            }
+            saw_slash = true;
+            pos_ended = true;
+            in_size = true;
+            if repeat_count > 0 {
+                repeat_ended = true;
+            }
+            continue;
+        }
+        if in_size {
+            if let Some(kw) = as_ident_lower(item) {
+                if matches!(kw.as_str(), "cover" | "contain") {
+                    if size_count > 0 {
+                        return false;
+                    }
+                    size_count = 1;
+                    size_keyword = true;
+                    in_size = false;
+                    continue;
+                }
+                if kw == "auto" && !size_keyword && size_count < 2 {
+                    size_count += 1;
+                    if size_count == 2 {
+                        in_size = false;
+                    }
+                    continue;
+                }
+            }
+            if !size_keyword && size_count < 2 && is_non_negative_length_percentage(item) {
+                size_count += 1;
+                if size_count == 2 {
+                    in_size = false;
+                }
+                continue;
+            }
+            if size_count == 0 && !saw_var {
+                return false;
+            }
+            in_size = false;
+        }
+        if is_bg_image_fn(item) || as_ident_lower(item).as_deref() == Some("none") {
+            images += 1;
+            if images > 1 {
+                return false;
+            }
+            if pos_count > 0 {
+                pos_ended = true;
+            }
+            if repeat_count > 0 {
+                repeat_ended = true;
+            }
+            continue;
+        }
+        if let Some(kw) = as_ident_lower(item) {
+            match kw.as_str() {
+                "repeat-x" | "repeat-y" => {
+                    if repeat_count > 0 {
+                        return false;
+                    }
+                    repeat_count = 2;
+                    repeat_locked = true;
+                    repeat_ended = true;
+                    if pos_count > 0 {
+                        pos_ended = true;
+                    }
+                    continue;
+                }
+                "repeat" | "space" | "round" | "no-repeat" => {
+                    if repeat_locked || repeat_ended || repeat_count >= 2 {
+                        return false;
+                    }
+                    repeat_count += 1;
+                    if pos_count > 0 {
+                        pos_ended = true;
+                    }
+                    continue;
+                }
+                "border-box" | "padding-box" | "content-box" | "text" => {
+                    boxes += 1;
+                    if boxes > 2 {
+                        return false;
+                    }
+                    if pos_count > 0 {
+                        pos_ended = true;
+                    }
+                    if repeat_count > 0 {
+                        repeat_ended = true;
+                    }
+                    continue;
+                }
+                "top" | "bottom" | "left" | "right" | "center" => {
+                    if pos_ended || pos_count >= 4 {
+                        return false;
+                    }
+                    pos_count += 1;
+                    if repeat_count > 0 {
+                        repeat_ended = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if is_length_percentage(item) {
+            if pos_ended || pos_count >= 4 {
+                return false;
+            }
+            pos_count += 1;
+            if repeat_count > 0 {
+                repeat_ended = true;
+            }
+            continue;
+        }
+        if is_color_value(item) {
+            if !is_final || colors >= 1 {
+                return false;
+            }
+            colors += 1;
+            if pos_count > 0 {
+                pos_ended = true;
+            }
+            if repeat_count > 0 {
+                repeat_ended = true;
+            }
+            continue;
+        }
+        return false;
+    }
+    !(saw_slash && size_count == 0 && !saw_var)
 }
 
 fn is_deferred_s03_background(v: &CssValue) -> bool {
@@ -358,12 +495,14 @@ fn is_deferred_s03_background(v: &CssValue) -> bool {
         CssValue::List {
             separator: ListSeparator::Comma,
             items,
-        } => !items.is_empty() && items.iter().all(is_deferred_s03_background),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => !items.is_empty() && items.iter().all(is_deferred_s03_background_token),
-        other => is_deferred_s03_background_token(other),
+        } => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, layer)| is_valid_deferred_bg_layer(layer, idx + 1 == items.len()))
+        }
+        other => is_valid_deferred_bg_layer(other, true),
     }
 }
 
@@ -492,6 +631,8 @@ fn validate_single_box_shadow_layer(
             ));
         }
     }
+    // 保守 S01 门禁：长度序列已由颜色收尾后不再放行尾部 `var(...)`（如 `2px 4px red var(--extra)`），
+    // 防止 S01 无法承载的尾部 `inset` 或多余令牌绕过静态校验。
     if var_after_ended_run && explicit_color_count >= 1 {
         return Err(unsupported(
             "box-shadow",
@@ -837,465 +978,6 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
     }
 }
 
-/// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标（不含 `none`）。
-fn is_s01_paint_transition_target(name: &str) -> bool {
-    if PropertyId::is_valid_custom_name(name) {
-        return true;
-    }
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "color"
-            | "background-color"
-            | "border-color"
-            | "outline-color"
-            | "text-decoration-color"
-            | "fill"
-            | "stroke"
-            | "opacity"
-            | "border-radius"
-            | "box-shadow"
-            | "transform"
-            | "translate"
-            | "scale"
-            | "rotate"
-    )
-}
-
-fn check_single_transition_property_item(
-    item: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    match item {
-        CssValue::Var { .. } => Ok(()),
-        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Err(unsupported(
-            "transition-property",
-            raw_value,
-            "`none` cannot appear inside a comma-separated `transition-property` list",
-            "use `transition-property: none` alone or list explicit property names",
-        )),
-        CssValue::Ident(kw) if is_s01_paint_transition_target(kw) => Ok(()),
-        CssValue::Ident(_) => Err(deferred(
-            "transition-property",
-            raw_value,
-            "S06",
-            "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
-            Some(
-                "use `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, or `transition-none` in S01",
-            ),
-        )),
-        _ => Err(unsupported(
-            "transition-property",
-            raw_value,
-            "invalid `transition-property` value",
-            "use `none` or a comma-separated list of CSS property names",
-        )),
-    }
-}
-
-pub(super) fn check_s01_transition_property(
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    match value {
-        CssValue::Wide(_) | CssValue::Var { .. } => Ok(()),
-        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Ok(()),
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => {
-            if items.is_empty() {
-                return Err(unsupported(
-                    "transition-property",
-                    raw_value,
-                    "invalid empty `transition-property` list",
-                    "use `none` or a comma-separated list of CSS property names",
-                ));
-            }
-            let mut deferred_err = None;
-            for item in items {
-                match check_single_transition_property_item(item, raw_value) {
-                    Ok(()) => {}
-                    Err(err) if matches!(err.status, CapabilityStatus::Deferred { .. }) => {
-                        deferred_err.get_or_insert(err);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            if let Some(err) = deferred_err {
-                return Err(err);
-            }
-            Ok(())
-        }
-        other => check_single_transition_property_item(other, raw_value),
-    }
-}
-
-fn is_valid_transition_duration_item(item: &CssValue) -> bool {
-    matches!(item, CssValue::Var { .. })
-        || matches!(item, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
-        || matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
-}
-
-pub(super) fn check_s01_transition_duration(
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    if let CssValue::List {
-        separator: ListSeparator::Comma,
-        items,
-    } = value
-    {
-        if !items.is_empty() && items.iter().all(is_valid_transition_duration_item) {
-            return Err(deferred(
-                "transition-duration",
-                raw_value,
-                "S06",
-                "multi-layer transition duration lists land in step S06",
-                Some("specify a single duration such as `150ms` in S01"),
-            ));
-        }
-        return Err(unsupported(
-            "transition-duration",
-            raw_value,
-            "`transition-duration` expects non-negative CSS times (`ms` or `s`)",
-            "use a duration such as `150ms` or `0.2s`",
-        ));
-    }
-    if is_valid_transition_duration_item(value) {
-        Ok(())
-    } else {
-        Err(unsupported(
-            "transition-duration",
-            raw_value,
-            "`transition-duration` expects a non-negative CSS time (`ms` or `s`)",
-            "use a duration such as `150ms` or `0.2s`",
-        ))
-    }
-}
-
-pub(super) fn check_s01_transition_timing(
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    if let CssValue::List {
-        separator: ListSeparator::Comma,
-        items,
-    } = value
-    {
-        if !items.is_empty()
-            && items
-                .iter()
-                .all(|it| !matches!(classify_timing_function(it), TimingStatus::Unsupported))
-        {
-            return Err(deferred(
-                "transition-timing-function",
-                raw_value,
-                "S06",
-                "multi-layer transition timing lists land in step S06",
-                Some("specify a single timing function such as `ease` or `linear` in S01"),
-            ));
-        }
-        return Err(unsupported(
-            "transition-timing-function",
-            raw_value,
-            "invalid `transition-timing-function` value",
-            "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or a valid `cubic-bezier(x1, y1, x2, y2)` with `x1, x2` in `0..=1`",
-        ));
-    }
-    match classify_timing_function(value) {
-        TimingStatus::Supported => Ok(()),
-        TimingStatus::DeferredSteps => Err(deferred(
-            "transition-timing-function",
-            raw_value,
-            "S06",
-            "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06 (S01 supports cubic-bezier easings)",
-            Some(
-                "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or `cubic-bezier(...)` in S01",
-            ),
-        )),
-        TimingStatus::Unsupported => Err(unsupported(
-            "transition-timing-function",
-            raw_value,
-            "invalid `transition-timing-function` value",
-            "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or a valid `cubic-bezier(x1, y1, x2, y2)` with `x1, x2` in `0..=1`",
-        )),
-    }
-}
-
-pub(super) fn check_s01_transition_shorthand(
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    if let CssValue::List {
-        separator: ListSeparator::Comma,
-        items,
-    } = value
-    {
-        if items.is_empty() {
-            return Err(unsupported(
-                "transition",
-                raw_value,
-                "invalid empty `transition` list",
-                "use `transition: opacity 150ms ease` or `transition: none`",
-            ));
-        }
-        for layer in items {
-            if let Err(err) = check_single_transition_layer(layer, raw_value)
-                && matches!(err.status, CapabilityStatus::Unsupported { .. })
-            {
-                return Err(err);
-            }
-        }
-        return Err(deferred(
-            "transition",
-            raw_value,
-            "S06",
-            "multi-layer comma-separated `transition` lists land in step S06 (S01 supports one `PaintTransition`)",
-            Some(
-                "use a single paint transition declaration or Tailwind `transition-*` utility in S01",
-            ),
-        ));
-    }
-    check_single_transition_layer(value, raw_value)
-}
-
-fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
-    let Some(items) = space_items(value) else {
-        return Err(unsupported(
-            "transition",
-            raw_value,
-            "invalid `transition` shorthand",
-            "use `transition: opacity 150ms ease` or `transition: none`",
-        ));
-    };
-    let mut time_count = 0usize;
-    let mut saw_property = false;
-    let mut saw_timing = false;
-    let mut saw_behavior = false;
-    let mut saw_var = false;
-    let mut deferred_err: Option<CapabilityError> = None;
-    for item in items {
-        let is_time_dim = matches!(
-            item,
-            CssValue::Dimension {
-                value: v,
-                unit: Unit::S | Unit::Ms,
-            } if v.is_finite()
-        );
-        let is_time_calc =
-            matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
-        if is_time_dim || is_time_calc {
-            // CSS Transitions Level 1：第 1 个 `<time>` 是非负 duration，第 2 个 `<time>` 是可负 delay。
-            if time_count == 0
-                && let CssValue::Dimension { value: v, .. } = item
-                && *v < 0.0
-            {
-                return Err(unsupported(
-                    "transition",
-                    raw_value,
-                    "`transition` duration cannot be negative",
-                    "use a non-negative duration such as `150ms`",
-                ));
-            }
-            time_count += 1;
-            if time_count == 2 {
-                deferred_err.get_or_insert_with(|| {
-                    deferred(
-                        "transition",
-                        raw_value,
-                        "S06",
-                        "`transition-delay` scheduling lands with extended transitions in step S06",
-                        Some("omit the delay term in S01"),
-                    )
-                });
-            } else if time_count >= 3 {
-                return Err(unsupported(
-                    "transition",
-                    raw_value,
-                    "a single `transition` layer accepts at most two CSS `<time>` values",
-                    "use `<paint-property> <duration> [<easing>]`",
-                ));
-            }
-            continue;
-        }
-        if matches!(item, CssValue::Var { .. }) {
-            saw_var = true;
-            continue;
-        }
-        if let CssValue::Ident(kw) = item {
-            let lower = kw.to_ascii_lowercase();
-            if lower == "allow-discrete" {
-                if saw_behavior {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "duplicate transition-behavior keyword in `transition` shorthand",
-                        "specify at most one transition behavior keyword",
-                    ));
-                }
-                saw_behavior = true;
-                deferred_err.get_or_insert_with(|| {
-                    deferred(
-                        "transition",
-                        raw_value,
-                        "S06",
-                        "discrete transitions (`allow-discrete`) land in step S06",
-                        None,
-                    )
-                });
-                continue;
-            }
-            if lower == "normal" {
-                if saw_behavior {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "duplicate transition-behavior keyword in `transition` shorthand",
-                        "specify at most one transition behavior keyword",
-                    ));
-                }
-                saw_behavior = true;
-                continue;
-            }
-            match classify_timing_function(item) {
-                TimingStatus::Supported => {
-                    if saw_timing {
-                        return Err(unsupported(
-                            "transition",
-                            raw_value,
-                            "multiple timing functions in a single `transition` layer",
-                            "specify at most one timing function such as `ease` or `cubic-bezier(...)`",
-                        ));
-                    }
-                    saw_timing = true;
-                    continue;
-                }
-                TimingStatus::DeferredSteps => {
-                    if saw_timing {
-                        return Err(unsupported(
-                            "transition",
-                            raw_value,
-                            "multiple timing functions in a single `transition` layer",
-                            "specify at most one timing function",
-                        ));
-                    }
-                    saw_timing = true;
-                    deferred_err.get_or_insert_with(|| {
-                        deferred(
-                            "transition",
-                            raw_value,
-                            "S06",
-                            "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
-                            Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
-                        )
-                    });
-                    continue;
-                }
-                TimingStatus::Unsupported => {}
-            }
-            if saw_property {
-                return Err(unsupported(
-                    "transition",
-                    raw_value,
-                    "multiple property names in a single `transition` layer",
-                    "separate multiple transitions with commas or specify a single property name",
-                ));
-            }
-            saw_property = true;
-            if lower != "none" && !is_s01_paint_transition_target(kw) {
-                deferred_err.get_or_insert_with(|| {
-                    deferred(
-                        "transition",
-                        raw_value,
-                        "S06",
-                        "layout, discrete, and extended property transitions land in step S06 (S01 interpolates paint colors, opacity, radius, shadow, and 2D transform)",
-                        Some(
-                            "transition paint properties (`color`, `background-color`, `opacity`, `transform`, etc.) in S01",
-                        ),
-                    )
-                });
-            }
-            continue;
-        }
-        match classify_timing_function(item) {
-            TimingStatus::Supported => {
-                if saw_timing {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "multiple timing functions in a single `transition` layer",
-                        "specify at most one timing function",
-                    ));
-                }
-                saw_timing = true;
-            }
-            TimingStatus::DeferredSteps => {
-                if saw_timing {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "multiple timing functions in a single `transition` layer",
-                        "specify at most one timing function",
-                    ));
-                }
-                saw_timing = true;
-                deferred_err.get_or_insert_with(|| {
-                    deferred(
-                        "transition",
-                        raw_value,
-                        "S06",
-                        "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
-                        Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
-                    )
-                });
-            }
-            TimingStatus::Unsupported => {
-                return Err(unsupported(
-                    "transition",
-                    raw_value,
-                    "invalid component in `transition` shorthand",
-                    "use `<paint-property> <duration> [<easing>]` or `none`",
-                ));
-            }
-        }
-    }
-    if let Some(err) = deferred_err {
-        return Err(err);
-    }
-    if !saw_property && !saw_var {
-        return Err(deferred(
-            "transition",
-            raw_value,
-            "S06",
-            "omitting the property name in `transition` implies `transition-property: all`, which lands in step S06",
-            Some(
-                "name an explicit S01 paint property (e.g. `transition: opacity 150ms ease`) in S01",
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn check_s01_animation(
-    value: &CssValue,
-    raw_value: &str,
-) -> Result<(), CapabilityError> {
-    match value {
-        CssValue::Wide(_) => Ok(()),
-        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Ok(()),
-        CssValue::Var { name, .. } if name == "--animate-spin" || name == "--animate-pulse" => {
-            Ok(())
-        }
-        _ => Err(deferred(
-            "animation",
-            raw_value,
-            "S06",
-            "arbitrary CSS `@keyframes` animations land in step S06 (S01 supports `none`, `animate-spin`, and `animate-pulse`)",
-            Some("use `animation: none`, `animate-spin`, or `animate-pulse` in S01"),
-        )),
-    }
-}
-
 fn is_nonzero_grid_integer(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0)
         || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
@@ -1450,6 +1132,14 @@ pub(super) fn check_s01_grid_tracks(
 ) -> Result<(), CapabilityError> {
     if is_template && as_ident_lower(value).as_deref() == Some("none") {
         return Ok(());
+    }
+    if is_template && !function_first_arg_numbers_are_integers(raw_value, "repeat") {
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "`repeat()` track count must be a CSS `<integer>` token",
+            "use a positive integer such as `repeat(2, 1fr)` or `repeat(auto-fit, minmax(0, 1fr))`",
+        ));
     }
     let Some(items) = space_items(value) else {
         return Err(unsupported(

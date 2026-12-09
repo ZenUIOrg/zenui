@@ -342,8 +342,20 @@ fn parse_rule_list(
                     });
                 }
                 "layer" if profile == SelectorProfile::FullCascade => {
-                    let names = parse_layer_names(prelude_tokens);
+                    let trimmed_prelude = trim_ws(prelude_tokens);
                     if let Some(block) = block {
+                        let names = if trimmed_prelude.is_empty() {
+                            Vec::new()
+                        } else {
+                            let parsed = parse_layer_names(trimmed_prelude, at_offset)?;
+                            if parsed.len() != 1 {
+                                return Err(ParseError::new(
+                                    "`@layer` block accepts at most one layer name",
+                                    at_offset,
+                                ));
+                            }
+                            parsed
+                        };
                         let next_layer = names.first().map(String::as_str).or(layer);
                         if let Some(ln) = next_layer
                             && !sheet.layer_order.iter().any(|existing| existing == ln)
@@ -362,6 +374,13 @@ fn parse_rule_list(
                             sheet,
                         )?;
                     } else {
+                        if trimmed_prelude.is_empty() {
+                            return Err(ParseError::new(
+                                "`@layer` statement requires at least one layer name",
+                                at_offset,
+                            ));
+                        }
+                        let names = parse_layer_names(trimmed_prelude, at_offset)?;
                         for ln in names {
                             if !sheet.layer_order.iter().any(|existing| existing == &ln) {
                                 sheet.layer_order.push(ln);
@@ -767,22 +786,45 @@ fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<
     Ok(offsets)
 }
 
-fn parse_layer_names(tokens: &[SpannedToken]) -> Vec<String> {
+/// 按 CSS Cascade Level 5 严格解析 `@layer` 名称列表（`<ident> [ '.' <ident> ]*`，禁止点号周围空白与杂散记号）。
+fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<String>, ParseError> {
     let mut names = Vec::new();
     for seg in tokens.split(|t| matches!(t.token, CssToken::Comma)) {
+        let trimmed = trim_ws(seg);
+        if trimmed.is_empty() {
+            return Err(ParseError::new("empty `@layer` name", offset));
+        }
         let mut name = String::new();
-        for tok in trim_ws(seg) {
-            match &tok.token {
-                CssToken::Ident(s) => name.push_str(s),
-                CssToken::Delim('.') => name.push('.'),
-                _ => {}
+        let mut expect_ident = true;
+        for tok in trimmed {
+            if expect_ident {
+                let CssToken::Ident(s) = &tok.token else {
+                    return Err(ParseError::new(
+                        "expected identifier in `@layer` name",
+                        tok.span.offset,
+                    ));
+                };
+                name.push_str(s);
+                expect_ident = false;
+            } else if matches!(tok.token, CssToken::Delim('.')) {
+                name.push('.');
+                expect_ident = true;
+            } else {
+                return Err(ParseError::new(
+                    "unexpected token in `@layer` name (use `.` for sub-layers or `,` between layer names)",
+                    tok.span.offset,
+                ));
             }
         }
-        if !name.is_empty() {
-            names.push(name);
+        if expect_ident {
+            return Err(ParseError::new(
+                "`@layer` name cannot end with `.`",
+                trimmed.last().map_or(offset, |t| t.span.offset),
+            ));
         }
+        names.push(name);
     }
-    names
+    Ok(names)
 }
 
 fn merge_hooks(dst: &mut Vec<String>, src: &[String]) {

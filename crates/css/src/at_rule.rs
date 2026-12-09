@@ -1320,6 +1320,7 @@ fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
             tok,
             CssToken::Ident(_)
                 | CssToken::Function(_)
+                | CssToken::Url(_)
                 | CssToken::Number { .. }
                 | CssToken::Percentage { .. }
                 | CssToken::Dimension { .. }
@@ -1401,6 +1402,20 @@ fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
                     }
                 }
                 out.push('"');
+            }
+            CssToken::Url(s) => {
+                out.push_str("url(\"");
+                for ch in s.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        '\n' => out.push_str("\\A "),
+                        '\r' => out.push_str("\\D "),
+                        '\x0C' => out.push_str("\\C "),
+                        c => out.push(c),
+                    }
+                }
+                out.push_str("\")");
             }
             CssToken::Number { raw, .. } => out.push_str(raw),
             CssToken::Percentage { raw, .. } => {

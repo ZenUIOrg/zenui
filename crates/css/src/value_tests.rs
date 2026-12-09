@@ -69,6 +69,39 @@ fn unquoted_url_preserves_percent_and_dimension_units() {
         "url(data:image/png;base64,0aBc=)",
         "data:image/png;base64,0aBc=",
     );
+    // CSS Syntax Level 3：未加引号的 `url(...)` 内不执行 `/* ... */` 注释剥离。
+    expect_url(
+        "url(https://example.test/a/*b*/c.png)",
+        "https://example.test/a/*b*/c.png",
+    );
+    expect_url("url(https://example.test/a/*)", "https://example.test/a/*");
+    expect_url(
+        r#"url("https://example.test/a b.png")"#,
+        "https://example.test/a b.png",
+    );
+    assert!(parse_value("url()").is_err());
+    assert!(parse_value("url(   )").is_err());
+    assert!(parse_value("url(https://example.test/a b.png)").is_err());
+
+    // `color-mix()` 支持 CSS Color 4 全部预定义直角与极坐标颜色空间。
+    for (space_name, expected_space) in [
+        ("display-p3", ColorSpace::DisplayP3),
+        ("a98-rgb", ColorSpace::A98Rgb),
+        ("prophoto-rgb", ColorSpace::ProphotoRgb),
+        ("rec2020", ColorSpace::Rec2020),
+        ("xyz", ColorSpace::Xyz),
+        ("xyz-d50", ColorSpace::XyzD50),
+        ("xyz-d65", ColorSpace::XyzD65),
+    ] {
+        let parsed = parse_value(&format!("color-mix(in {space_name}, red, blue)")).unwrap();
+        assert!(
+            matches!(
+                parsed,
+                CssValue::Color(CssColor::ColorMix { space, .. }) if space == expected_space
+            ),
+            "`color-mix(in {space_name}, ...)` should parse as {expected_space:?}"
+        );
+    }
 }
 
 #[test]

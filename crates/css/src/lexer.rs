@@ -98,6 +98,8 @@ pub enum CssToken {
     },
     /// 引号字符串（已去掉外层引号并完成反转义）。
     String(String),
+    /// 未加引号的 `url(...)` 词法单元（按 CSS Syntax Level 3 保留内部字面 `/*`、`;` 等字符，不剥离注释）。
+    Url(String),
     /// 无单位数值。
     Number {
         /// 原始拼写。
@@ -233,11 +235,12 @@ pub enum MacroTokenKind {
 
 const MAX_MACRO_GROUP_DEPTH: usize = 64;
 
-/// 把保留前导空白边界的 [`MacroToken`] 序列无损还原为 CSS 文本。
+/// 把保留前导空白边界的 [`MacroToken`] 序列还原为 CSS 文本。
 ///
-/// 空白完全由每个 token 的 `spaced_before` 决定；普通 Rust 字符串字面量按 Rust
-/// 转义规则解码后再按 CSS 字符串语法重新转义，原始字符串 `r"..."`/`r#"..."#` 保留
-/// 内部 CSS 反斜杠转义（仅转义引号与换行），字节串/C 串字面量返回 [`ParseError`]。
+/// 空白完全由每个 token 的 `spaced_before` 决定（空括号组或纯空白括号组因 `proc_macro::Group`
+/// 内部流为空，统一还原为 `{}`/`()`/`[]`）；普通 Rust 字符串字面量按 Rust 转义规则解码后再按
+/// CSS 字符串语法重新转义，原始字符串 `r"..."`/`r#"..."#` 保留内部 CSS 反斜杠转义（仅转义引号
+/// 与换行），字节串/C 串字面量返回 [`ParseError`]。
 ///
 /// # Errors
 ///
@@ -571,7 +574,19 @@ impl<'a> Lexer<'a> {
                 let name = self.consume_name()?;
                 let token = if self.peek() == Some('(') {
                     self.bump();
-                    CssToken::Function(name)
+                    if name.eq_ignore_ascii_case("url") {
+                        let mut look = self.pos;
+                        while self.bytes.get(look).is_some_and(u8::is_ascii_whitespace) {
+                            look += 1;
+                        }
+                        if matches!(self.bytes.get(look), Some(b'"' | b'\'')) {
+                            CssToken::Function(name)
+                        } else {
+                            CssToken::Url(self.consume_url(start)?)
+                        }
+                    } else {
+                        CssToken::Function(name)
+                    }
                 } else {
                     CssToken::Ident(name)
                 };
@@ -612,6 +627,51 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         Err(ParseError::new("unterminated CSS comment", start))
+    }
+
+    fn consume_url(&mut self, start: usize) -> Result<String, ParseError> {
+        while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            self.bump();
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.bump() {
+            if ch == ')' {
+                return Ok(out);
+            }
+            if ch.is_ascii_whitespace() {
+                while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    self.bump();
+                }
+                if self.peek() == Some(')') {
+                    self.bump();
+                    return Ok(out);
+                }
+                return Err(ParseError::new(
+                    "invalid unquoted `url()` token (quote the URL if it contains spaces)",
+                    start,
+                ));
+            }
+            if matches!(ch, '"' | '\'' | '(')
+                || ch <= '\x08'
+                || ch == '\x0B'
+                || ('\x0E'..='\x1F').contains(&ch)
+                || ch == '\x7F'
+            {
+                return Err(ParseError::new(
+                    "invalid character in unquoted `url()` (quote the URL instead)",
+                    start,
+                ));
+            }
+            if ch == '\\' {
+                if matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
+                    return Err(ParseError::new("invalid escape in unquoted `url()`", start));
+                }
+                out.push(self.consume_escape()?);
+            } else {
+                out.push(ch);
+            }
+        }
+        Err(ParseError::new("unterminated `url()`", start))
     }
 
     fn consume_string(&mut self, quote: char, start: usize) -> Result<String, ParseError> {

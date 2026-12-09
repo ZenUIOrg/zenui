@@ -198,10 +198,8 @@ pub(super) fn compile_borders_and_rings(
                 }
                 if let Some(CandidateValue::Arbitrary { value, data_type }) =
                     parse_candidate_value(arg)
-                    && (matches!(
-                        data_type.as_deref(),
-                        Some("length" | "line-width" | "number")
-                    ) || (data_type.is_none() && looks_like_length(&value)))
+                    && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                        || (data_type.is_none() && looks_like_length(&value)))
                 {
                     return modifier.is_none().then(|| {
                         vec![
@@ -308,10 +306,8 @@ pub(super) fn compile_borders_and_rings(
             });
         }
         if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-            && (matches!(
-                data_type.as_deref(),
-                Some("length" | "line-width" | "number")
-            ) || (data_type.is_none() && looks_like_length(&value)))
+            && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                || (data_type.is_none() && looks_like_length(&value)))
         {
             return modifier.is_none().then(|| {
                 vec![
@@ -340,10 +336,8 @@ pub(super) fn compile_borders_and_rings(
                 });
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (matches!(
-                    data_type.as_deref(),
-                    Some("length" | "line-width" | "number")
-                ) || (data_type.is_none() && looks_like_length(&value)))
+                && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                    || (data_type.is_none() && looks_like_length(&value)))
             {
                 return modifier.is_none().then(|| {
                     vec![
@@ -374,10 +368,8 @@ pub(super) fn compile_borders_and_rings(
                 });
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (matches!(
-                    data_type.as_deref(),
-                    Some("length" | "line-width" | "number")
-                ) || (data_type.is_none() && looks_like_length(&value)))
+                && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                    || (data_type.is_none() && looks_like_length(&value)))
             {
                 return modifier.is_none().then(|| {
                     vec![
@@ -821,31 +813,76 @@ pub(super) fn is_mix_blend_mode(s: &str) -> bool {
 }
 
 fn looks_like_length(v: &str) -> bool {
-    let trimmed = v.trim();
-    if trimmed == "0" || matches!(trimmed, "thin" | "medium" | "thick") {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("calc(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
-        || lower.starts_with("clamp(")
-    {
-        return true;
-    }
-    const LENGTH_UNITS: &[&str] = &[
-        "px", "rem", "em", "%", "ch", "ex", "vw", "vh", "vmin", "vmax", "cqw", "cqh", "cqi", "cqb",
-        "pt", "pc", "in", "cm", "mm", "lh", "rlh", "dvh", "svh", "lvh", "dvw", "svw", "lvw",
-    ];
-    for unit in LENGTH_UNITS {
-        if let Some(num) = lower.strip_suffix(unit)
-            && !num.is_empty()
-            && num.parse::<f64>().is_ok_and(f64::is_finite)
-        {
-            return true;
+    use zenui_css::value::{CssValue, parse_value};
+
+    let Ok(parsed) = parse_value(v.trim()) else {
+        return false;
+    };
+    match parsed {
+        CssValue::Ident(s) => {
+            s.eq_ignore_ascii_case("thin")
+                || s.eq_ignore_ascii_case("medium")
+                || s.eq_ignore_ascii_case("thick")
         }
+        CssValue::Number(n) => n == 0.0,
+        CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Calc(_) => true,
+        CssValue::Dimension { value, unit } => {
+            value.is_finite()
+                && matches!(
+                    unit.as_str(),
+                    "px" | "pt"
+                        | "pc"
+                        | "in"
+                        | "cm"
+                        | "mm"
+                        | "q"
+                        | "em"
+                        | "rem"
+                        | "ex"
+                        | "rex"
+                        | "cap"
+                        | "rcap"
+                        | "ch"
+                        | "rch"
+                        | "ic"
+                        | "ric"
+                        | "lh"
+                        | "rlh"
+                        | "vw"
+                        | "vh"
+                        | "vi"
+                        | "vb"
+                        | "vmin"
+                        | "vmax"
+                        | "svw"
+                        | "svh"
+                        | "svi"
+                        | "svb"
+                        | "svmin"
+                        | "svmax"
+                        | "lvw"
+                        | "lvh"
+                        | "lvi"
+                        | "lvb"
+                        | "lvmin"
+                        | "lvmax"
+                        | "dvw"
+                        | "dvh"
+                        | "dvi"
+                        | "dvb"
+                        | "dvmin"
+                        | "dvmax"
+                        | "cqw"
+                        | "cqh"
+                        | "cqi"
+                        | "cqb"
+                        | "cqmin"
+                        | "cqmax"
+                )
+        }
+        _ => false,
     }
-    false
 }
 
 fn looks_like_css_angle(v: &str) -> bool {

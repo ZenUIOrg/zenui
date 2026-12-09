@@ -493,6 +493,69 @@ pub(super) fn top_level_numbers_are_integers(raw_value: &str) -> bool {
     true
 }
 
+/// 校验声明原文顶层所有同名函数（如 `repeat(...)`、`steps(...)`）第 1 个实参中的直接数字记号
+/// 均为 CSS `<integer>`（不含小数点或科学计数法），同时放行嵌套在 `calc(...)`/`var(...)` 内部的浮点数值。
+pub(super) fn function_first_arg_numbers_are_integers(raw_value: &str, fn_name: &str) -> bool {
+    let Ok(tokens) = tokenize(raw_value) else {
+        return false;
+    };
+    let mut outer_depth = 0usize;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        match &tokens[idx].token {
+            CssToken::Function(name) if outer_depth == 0 && name.eq_ignore_ascii_case(fn_name) => {
+                outer_depth = 1;
+                idx += 1;
+                let mut inner_depth = 0usize;
+                while idx < tokens.len() {
+                    match &tokens[idx].token {
+                        CssToken::LeftParen
+                        | CssToken::Function(_)
+                        | CssToken::LeftBracket
+                        | CssToken::LeftBrace => {
+                            inner_depth += 1;
+                            outer_depth += 1;
+                        }
+                        CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                            if inner_depth == 0 {
+                                outer_depth = outer_depth.saturating_sub(1);
+                                idx += 1;
+                                break;
+                            }
+                            inner_depth -= 1;
+                            outer_depth = outer_depth.saturating_sub(1);
+                        }
+                        CssToken::Comma if inner_depth == 0 => {
+                            idx += 1;
+                            break;
+                        }
+                        CssToken::Number { is_int: false, .. } if inner_depth == 0 => {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+            }
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => {
+                outer_depth += 1;
+                idx += 1;
+            }
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                outer_depth = outer_depth.saturating_sub(1);
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    true
+}
+
 /// 缓动函数在 S01 能力矩阵中的分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TimingStatus {

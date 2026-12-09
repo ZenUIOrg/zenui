@@ -9,18 +9,21 @@ use zenui_css::value::{CssColor, CssValue, ListSeparator};
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{CalcExpected, check_calc_type};
 pub(super) use super::capability_calc::{
-    TimingStatus, as_ident_lower, classify_timing_function, is_angle_value, is_border_width_token,
-    is_color_value, is_finite_number, is_integer_value, is_length_percentage, is_length_unit,
-    is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_number_or_percentage, is_time_unit, space_items, top_level_numbers_are_integers,
+    TimingStatus, as_ident_lower, classify_timing_function,
+    function_first_arg_numbers_are_integers, is_angle_value, is_border_width_token, is_color_value,
+    is_finite_number, is_integer_value, is_length_percentage, is_length_unit, is_length_value,
+    is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
+    is_time_unit, space_items, top_level_numbers_are_integers,
+};
+use super::capability_motion::{
+    check_s01_animation, check_s01_transition_duration, check_s01_transition_property,
+    check_s01_transition_shorthand, check_s01_transition_timing,
 };
 use super::capability_paint::{
-    check_s01_animation, check_s01_background, check_s01_border_color, check_s01_border_radius,
+    check_s01_background, check_s01_border_color, check_s01_border_radius,
     check_s01_border_width_list, check_s01_box_shadow, check_s01_grid_placement,
     check_s01_grid_tracks, check_s01_rotate, check_s01_scale, check_s01_stroke_shorthand,
-    check_s01_stroke_style_only, check_s01_transform, check_s01_transition_duration,
-    check_s01_transition_property, check_s01_transition_shorthand, check_s01_transition_timing,
-    check_s01_translate,
+    check_s01_stroke_style_only, check_s01_transform, check_s01_translate,
 };
 use super::property::StandardProperty;
 
