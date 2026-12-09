@@ -3,7 +3,10 @@
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
-use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};
+use super::capability_calc::{
+    CalcExpected, check_calc_type, is_valid_calc_integer, value_contains_var,
+};
+use super::capability_conditions::is_image_value;
 use super::capability_values::{
     as_ident_lower, deferred, function_first_arg_numbers_are_integers, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
@@ -309,21 +312,24 @@ pub(super) fn check_s01_background(
 }
 
 fn is_bg_image_fn(v: &CssValue) -> bool {
+    if is_image_value(v) {
+        return true;
+    }
+    // 含 `var()` 的动态渐变/图像集合函数与 `cross-fade()` 延后至 S03；无 `var()` 的非法渐变保持 Unsupported。
     matches!(
         v,
-        CssValue::Function { name, .. }
-            if matches!(
+        CssValue::Function { name, args }
+            if (matches!(
                 name.to_ascii_lowercase().as_str(),
-                "url"
-                    | "linear-gradient"
+                "linear-gradient"
                     | "radial-gradient"
                     | "conic-gradient"
                     | "repeating-linear-gradient"
                     | "repeating-radial-gradient"
                     | "repeating-conic-gradient"
                     | "image-set"
-                    | "cross-fade"
-            )
+            ) && args.iter().any(value_contains_var))
+                || (name.eq_ignore_ascii_case("cross-fade") && !args.is_empty())
     )
 }
 

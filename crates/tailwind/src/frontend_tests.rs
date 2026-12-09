@@ -1033,6 +1033,10 @@ fn candidate_semicolon_injection_rejected_across_named_variants_and_modifiers() 
         "p-4;foo",
     ] {
         assert!(
+            crate::candidate::parse_candidate(ds.variants(), bad).is_none(),
+            "standalone parse_candidate must reject semicolon: `{bad}`"
+        );
+        assert!(
             ds.parse_candidate(bad).is_none(),
             "semicolon in candidate must be rejected at parse time: `{bad}`"
         );
@@ -1041,6 +1045,10 @@ fn candidate_semicolon_injection_rejected_across_named_variants_and_modifiers() 
             "semicolon in candidate must produce no rules: `{bad}`"
         );
     }
+    assert!(
+        crate::candidate::parse_candidate(ds.variants(), "content-['a;b']").is_some(),
+        "quoted semicolon inside arbitrary value remains valid"
+    );
 }
 
 #[test]
@@ -1124,6 +1132,30 @@ fn at_property_capability_gate_checks_at_root_and_rejects_splice_breakouts() {
         )],
     );
 
+    ds.register_static_utility(
+        "prop-hex-escaped-name",
+        vec![AstNode::at_rule(
+            "@property",
+            "--\\61",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px"),
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-params-trailing-backslash",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x\\",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+            ],
+        )],
+    );
+
     for bad in [
         "at-root-bad-prop",
         "prop-important-desc",
@@ -1131,6 +1163,7 @@ fn at_property_capability_gate_checks_at_root_and_rejects_splice_breakouts() {
         "prop-val-breakout",
         "prop-unclosed-comment",
         "prop-trailing-backslash",
+        "prop-params-trailing-backslash",
     ] {
         assert!(
             ds.compile_checked(bad, CapabilityMatrix::CURRENT).is_err(),
@@ -1141,6 +1174,11 @@ fn at_property_capability_gate_checks_at_root_and_rejects_splice_breakouts() {
         ds.compile_checked("at-root-good-prop", CapabilityMatrix::CURRENT)
             .is_ok(),
         "valid @property inside AtRoot must pass CURRENT"
+    );
+    assert!(
+        ds.compile_checked("prop-hex-escaped-name", CapabilityMatrix::CURRENT)
+            .is_ok(),
+        "valid hex-escaped @property name `--\\61` must pass CURRENT"
     );
 }
 

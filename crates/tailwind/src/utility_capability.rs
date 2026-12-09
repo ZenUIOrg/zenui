@@ -1110,14 +1110,14 @@ pub(crate) fn check_ast_nodes_capability(
                     let params_trimmed = params.trim_ascii();
                     let decoded_name = decode_single_property_ident(params_trimmed)?;
                     let params_boundary_ok =
-                        tokenize(&format!("{params_trimmed} {{")).is_ok_and(|toks| {
+                        tokenize(&format!("{params_trimmed}  {{")).is_ok_and(|toks| {
                             matches!(
                                 toks.iter().map(|t| &t.token).collect::<Vec<_>>().as_slice(),
                                 [
-                                    CssToken::Ident(_),
+                                    CssToken::Ident(id),
                                     CssToken::Whitespace,
                                     CssToken::LeftBrace
-                                ]
+                                ] if id == &decoded_name
                             )
                         });
                     if !decoded_name.starts_with("--") || !params_boundary_ok {
@@ -1147,7 +1147,7 @@ pub(crate) fn check_ast_nodes_capability(
                                     ));
                                 }
                                 let prop_trimmed = property.trim_ascii();
-                                let _ = decode_single_property_ident(prop_trimmed)?;
+                                let decoded_prop = decode_single_property_ident(prop_trimmed)?;
                                 let prop_boundary_ok = tokenize(&format!("{prop_trimmed}:"))
                                     .is_ok_and(|toks| {
                                         matches!(
@@ -1155,7 +1155,8 @@ pub(crate) fn check_ast_nodes_capability(
                                                 .map(|t| &t.token)
                                                 .collect::<Vec<_>>()
                                                 .as_slice(),
-                                            [CssToken::Ident(_), CssToken::Colon]
+                                            [CssToken::Ident(id), CssToken::Colon]
+                                                if id == &decoded_prop
                                         )
                                     });
                                 let val_tokens = tokenize(val).map_err(|_| {
@@ -1203,7 +1204,7 @@ pub(crate) fn check_ast_nodes_capability(
                             }
                         }
                     }
-                    let css = format!("@property {params_trimmed} {{ {body}}}");
+                    let css = format!("@property {params_trimmed}  {{ {body}}}");
                     matrix.check_stylesheet_css(&css)?;
                     continue;
                 } else {

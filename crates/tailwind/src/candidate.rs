@@ -951,6 +951,9 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     } else {
         (body.to_owned(), None)
     };
+    if zenui_css::lexer::has_top_level_semicolon(&stem) {
+        return None;
+    }
 
     Some((
         UtilityCandidate::Utility {

@@ -1190,6 +1190,36 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "color-mix(bogus(var(--x)))",
         "color-mix(in oklab, bogus(var(--x)))",
         "light-dark(bogus(var(--x)))",
+        "rgb(from bogus(var(--x)))",
+        "oklch(from bogus(var(--x)) 10px 20px)",
+        "rgb(from var(--c) / )",
+        "oklch(from var(--c) l c h / )",
+        "color(from var(--c) / )",
+        "rgb(from var(--c) 10px 20px 30px)",
+        "rgb(from red 10px 20px 30px / var(--a))",
+        "oklab(from bogus(var(--x)))",
+        "lab(from bogus(var(--x)))",
+        "lch(from bogus(var(--x)))",
+        "hwb(from bogus(var(--x)))",
+        "color(from bogus(var(--x)))",
+        "color(from red srgb x y z / var(--a))",
+        "color(from var(--c) srgb r g)",
+        "hsl(50%, var(--sl))",
+        "hsl(var(--hs), 120deg)",
+        "hsl(50% var(--sl))",
+        "hwb(50% var(--wb))",
+        "oklch(120deg var(--ch))",
+        "lch(120deg var(--ch))",
+        "rgb(1 2 3 4 var(--x))",
+        "oklch(0.5 0.1 120 0.5 var(--x))",
+        "color(srgb 1 2 3 4 var(--x))",
+        "rgb(1 2 var(--x) 3 4 / 0.5)",
+        "rgb(1 2 3 / 0.5 0.5 var(--x))",
+        "rgb(1 2 3 / 0.5 var(--x) 0.5)",
+        "oklch(0.5 0.1 120 / 0.5 0.5 var(--x))",
+        "color(srgb 1 2 3 / 0.5 0.5 var(--x))",
+        "light-dark(red blue var(--x))",
+        "light-dark(var(--x) red blue)",
     ] {
         assert!(
             CapabilityMatrix::CURRENT
@@ -1200,18 +1230,64 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
     }
     for ok in [
         "rgb(var(--rg), 0)",
+        "rgb(1 2 3 var(--x) 0.5)",
+        "rgb(1 2 3 / 0.5 var(--x))",
         "hsl(200deg, var(--sl))",
+        "hsl(var(--h) 120deg var(--sl))",
+        "hsl(var(--h), 50)",
         "oklch(var(--ch) / 0.5)",
+        "rgb(from var(--c))",
+        "rgb(from var(--c) var(--ch))",
+        "oklch(from var(--c) var(--lch))",
+        "oklch(from var(--c) var(--lch) / 50%)",
+        "oklab(from var(--c) var(--lab))",
+        "lab(from var(--c) var(--lab))",
+        "lch(from var(--c) var(--lch))",
+        "hwb(from var(--c) var(--hwb))",
+        "color(from var(--c) srgb var(--rgb))",
+        "color(from var(--c) srgb var(--rgb) / 50%)",
+        "color(from red xyz x y z / var(--a))",
         "color(srgb var(--rgb))",
         "color(var(--space) 1 0 0)",
         "color-mix(in oklab, var(--stops))",
         "light-dark(var(--pair))",
+        "light-dark(red var(--x))",
+        "light-dark(red var(--comma) blue)",
     ] {
         assert!(
             CapabilityMatrix::CURRENT
                 .check_declaration_css("color", ok)
                 .is_ok(),
             "valid dynamic var() color must pass CURRENT: `color: {ok}`"
+        );
+    }
+
+    // `background` 简写复用渐变/image-set 文法校验：非法渐变报 Unsupported，合法或含 `var()` 渐变报 Deferred(S03)。
+    for bad_bg in [
+        "linear-gradient(bogus)",
+        "radial-gradient(circle circle, red, blue)",
+        "image-set(bogus)",
+    ] {
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration_css("background", bad_bg)
+            .expect_err("invalid gradient in background must fail CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "invalid gradient `{bad_bg}` must be Unsupported, got {:?}",
+            err.status
+        );
+    }
+    for deferred_bg in [
+        "linear-gradient(red, blue)",
+        "linear-gradient(var(--tw-gradient-stops))",
+    ] {
+        let err = CapabilityMatrix::CURRENT
+            .check_declaration_css("background", deferred_bg)
+            .expect_err("gradient background must be deferred in S01");
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
+            "valid gradient `{deferred_bg}` must be Deferred(S03), got {:?}",
+            err.status
         );
     }
 }

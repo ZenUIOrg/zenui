@@ -767,7 +767,7 @@ fn is_gradient_image_value(v: &CssValue) -> bool {
     }
 }
 
-fn is_image_value(v: &CssValue) -> bool {
+pub(super) fn is_image_value(v: &CssValue) -> bool {
     is_url_value(v)
         || is_gradient_image_value(v)
         || matches!(
