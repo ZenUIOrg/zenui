@@ -331,6 +331,14 @@ fn is_bg_image_fn(v: &CssValue) -> bool {
 /// 仅末层允许至多 1 个 `<color>`，每层至多 1 个 `<bg-image>`、1 组 `<repeat-style>`、
 /// 2 个 `<visual-box>`，且 `/` 必须紧跟在 `<position>` 之后并附带合法 `<bg-size>`。
 fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
+    // 独立 `<position> / <bg-size>` 为 `0 / 0` 时会被属性无关解析器折叠为 `CssValue::Ratio`。
+    if let CssValue::Ratio {
+        numerator,
+        denominator,
+    } = layer
+    {
+        return *numerator == 0.0 && *denominator == 0.0;
+    }
     let Some(items) = space_items(layer) else {
         return false;
     };

@@ -104,25 +104,171 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
     }
 }
 
-pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
+#[derive(Clone, Debug)]
+enum ConstCalcVal<'a> {
+    Scalar(f64),
+    Dim(f64, Option<&'a Unit>),
+}
+
+impl ConstCalcVal<'_> {
+    fn raw_value(&self) -> f64 {
+        match *self {
+            Self::Scalar(v) | Self::Dim(v, _) => v,
+        }
+    }
+}
+
+fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
+    use ConstCalcVal as V;
+    match expr {
+        CalcExpr::Number(n) => Some(V::Scalar(*n)),
+        CalcExpr::Percentage(p) => Some(V::Dim(*p, None)),
+        CalcExpr::Dimension { value, unit } => Some(V::Dim(*value, Some(unit))),
+        CalcExpr::Neg(a) => Some(match eval_const_calc_val(a)? {
+            V::Scalar(v) => V::Scalar(-v),
+            V::Dim(v, u) => V::Dim(-v, u),
+        }),
+        CalcExpr::Add(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+            (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x + y)),
+            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x + y, u1)),
+            _ => None,
+        },
+        CalcExpr::Sub(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+            (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x - y)),
+            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x - y, u1)),
+            _ => None,
+        },
+        CalcExpr::Mul(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+            (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x * y)),
+            (V::Scalar(s), V::Dim(d, u)) | (V::Dim(d, u), V::Scalar(s)) => Some(V::Dim(s * d, u)),
+            _ => None,
+        },
+        CalcExpr::Div(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+            (V::Scalar(x), V::Scalar(y)) if y != 0.0 => Some(V::Scalar(x / y)),
+            (V::Dim(d, u), V::Scalar(y)) if y != 0.0 => Some(V::Dim(d / y, u)),
+            _ => None,
+        },
+        CalcExpr::Min(xs) => {
+            let mut iter = xs.iter();
+            let first = eval_const_calc_val(iter.next()?)?;
+            match first {
+                V::Scalar(mut acc) => {
+                    for x in iter {
+                        let V::Scalar(v) = eval_const_calc_val(x)? else {
+                            return None;
+                        };
+                        acc = if acc.is_nan() || v.is_nan() {
+                            f64::NAN
+                        } else {
+                            acc.min(v)
+                        };
+                    }
+                    Some(V::Scalar(acc))
+                }
+                V::Dim(mut acc, u) => {
+                    for x in iter {
+                        let V::Dim(v, u2) = eval_const_calc_val(x)? else {
+                            return None;
+                        };
+                        if u2 != u {
+                            return None;
+                        }
+                        acc = if acc.is_nan() || v.is_nan() {
+                            f64::NAN
+                        } else {
+                            acc.min(v)
+                        };
+                    }
+                    Some(V::Dim(acc, u))
+                }
+            }
+        }
+        CalcExpr::Max(xs) => {
+            let mut iter = xs.iter();
+            let first = eval_const_calc_val(iter.next()?)?;
+            match first {
+                V::Scalar(mut acc) => {
+                    for x in iter {
+                        let V::Scalar(v) = eval_const_calc_val(x)? else {
+                            return None;
+                        };
+                        acc = if acc.is_nan() || v.is_nan() {
+                            f64::NAN
+                        } else {
+                            acc.max(v)
+                        };
+                    }
+                    Some(V::Scalar(acc))
+                }
+                V::Dim(mut acc, u) => {
+                    for x in iter {
+                        let V::Dim(v, u2) = eval_const_calc_val(x)? else {
+                            return None;
+                        };
+                        if u2 != u {
+                            return None;
+                        }
+                        acc = if acc.is_nan() || v.is_nan() {
+                            f64::NAN
+                        } else {
+                            acc.max(v)
+                        };
+                    }
+                    Some(V::Dim(acc, u))
+                }
+            }
+        }
+        CalcExpr::Clamp(a, b, c) => match (
+            eval_const_calc_val(a)?,
+            eval_const_calc_val(b)?,
+            eval_const_calc_val(c)?,
+        ) {
+            (V::Scalar(lo), V::Scalar(val), V::Scalar(hi)) => {
+                if lo.is_nan() || val.is_nan() || hi.is_nan() {
+                    Some(V::Scalar(f64::NAN))
+                } else {
+                    Some(V::Scalar(lo.max(val.min(hi))))
+                }
+            }
+            (V::Dim(lo, u1), V::Dim(val, u2), V::Dim(hi, u3)) if u1 == u2 && u2 == u3 => {
+                if lo.is_nan() || val.is_nan() || hi.is_nan() {
+                    Some(V::Dim(f64::NAN, u1))
+                } else {
+                    Some(V::Dim(lo.max(val.min(hi)), u1))
+                }
+            }
+            _ => None,
+        },
+        CalcExpr::Var { .. } => None,
+    }
+}
+
+fn eval_const_scalar(expr: &CalcExpr, allow_percentage: bool) -> Option<f64> {
     match expr {
         CalcExpr::Number(n) if !n.is_nan() => Some(*n),
-        CalcExpr::Neg(a) => Some(-eval_const_number(a)?),
-        CalcExpr::Add(a, b) => Some(eval_const_number(a)? + eval_const_number(b)?),
-        CalcExpr::Sub(a, b) => Some(eval_const_number(a)? - eval_const_number(b)?),
-        CalcExpr::Mul(a, b) => Some(eval_const_number(a)? * eval_const_number(b)?),
+        CalcExpr::Percentage(p) if allow_percentage && !p.is_nan() => Some(*p / 100.0),
+        CalcExpr::Neg(a) => Some(-eval_const_scalar(a, allow_percentage)?),
+        CalcExpr::Add(a, b) => {
+            Some(eval_const_scalar(a, allow_percentage)? + eval_const_scalar(b, allow_percentage)?)
+        }
+        CalcExpr::Sub(a, b) => {
+            Some(eval_const_scalar(a, allow_percentage)? - eval_const_scalar(b, allow_percentage)?)
+        }
+        CalcExpr::Mul(a, b) => {
+            Some(eval_const_scalar(a, allow_percentage)? * eval_const_scalar(b, allow_percentage)?)
+        }
         CalcExpr::Div(a, b) => {
-            let rhs = eval_const_number(b)?;
+            let rhs = eval_const_scalar(b, allow_percentage)?;
             if rhs == 0.0 {
                 None
             } else {
-                Some(eval_const_number(a)? / rhs)
+                Some(eval_const_scalar(a, allow_percentage)? / rhs)
             }
         }
         CalcExpr::Min(xs) => {
             let mut acc = f64::INFINITY;
             for x in xs {
-                let v = eval_const_number(x)?;
+                let v = eval_const_scalar(x, allow_percentage)?;
                 if v.is_nan() {
                     return Some(f64::NAN);
                 }
@@ -133,7 +279,7 @@ pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
         CalcExpr::Max(xs) => {
             let mut acc = f64::NEG_INFINITY;
             for x in xs {
-                let v = eval_const_number(x)?;
+                let v = eval_const_scalar(x, allow_percentage)?;
                 if v.is_nan() {
                     return Some(f64::NAN);
                 }
@@ -142,9 +288,9 @@ pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
             Some(acc)
         }
         CalcExpr::Clamp(a, b, c) => {
-            let lo = eval_const_number(a)?;
-            let val = eval_const_number(b)?;
-            let hi = eval_const_number(c)?;
+            let lo = eval_const_scalar(a, allow_percentage)?;
+            let val = eval_const_scalar(b, allow_percentage)?;
+            let hi = eval_const_scalar(c, allow_percentage)?;
             if lo.is_nan() || val.is_nan() || hi.is_nan() {
                 return Some(f64::NAN);
             }
@@ -154,9 +300,27 @@ pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
     }
 }
 
-/// 按 CSS Values 4 整数舍入规则（半数向正无穷舍入）将有限数值转为整数。
+pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
+    eval_const_scalar(expr, false)
+}
+
+fn eval_const_number_or_percentage(expr: &CalcExpr) -> Option<f64> {
+    eval_const_scalar(expr, true)
+}
+
+/// 按 CSS Values 4 整数舍入规则（半数向正无穷舍入，避免 `0.5 - 1 ULP` 偏移）将有限数值转为整数。
 fn css_round_int(v: f64) -> f64 {
-    (v + 0.5).floor()
+    if v.fract().abs() == 0.5 {
+        v.ceil()
+    } else {
+        v.round()
+    }
+}
+
+/// 校验无量纲数上下文中的 `calc()`：要求类型为无量纲数，且常量求值结果必须有限（动态 `var()` 放行）。
+pub(super) fn is_finite_calc_number(expr: &CalcExpr) -> bool {
+    check_calc_type(expr, CalcExpected::Number, true)
+        && eval_const_number(expr).is_none_or(f64::is_finite)
 }
 
 /// 校验整数上下文中的 `calc()`：要求类型为无量纲数；若为常量表达式，则必须有限且满足调用方约束（动态 `var()` 放行）。
@@ -167,7 +331,7 @@ pub(super) fn is_valid_calc_integer(expr: &CalcExpr, predicate: impl Fn(f64) -> 
 
 fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     use CalcType as T;
-    match expr {
+    let ty = match expr {
         // 允许 `infinity` / `-infinity`（如 `rounded-full` 的 `calc(infinity * 1px)`），仅拒绝 `NaN`。
         CalcExpr::Number(n) => (!n.is_nan()).then_some(T::Number),
         CalcExpr::Percentage(p) => p.is_finite().then_some(T::Percentage),
@@ -227,7 +391,12 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
             let tc = infer_calc_type(c, allow_var)?;
             combine_additive(combine_additive(ta, tb)?, tc)
         }
+    }?;
+    // 拒绝常量算术产生的 `NaN`（如 `(infinity - infinity) * 1px` 或 `0 * infinity * 1px`），同时放行 `calc(infinity * 1px)`。
+    if eval_const_calc_val(expr).is_some_and(|v| v.raw_value().is_nan()) {
+        return None;
     }
+    Some(ty)
 }
 
 /// S01 放行绝对长度、根/元素字号（`rem`/`em`）与视口长度；依赖字体度量的单位
@@ -350,7 +519,12 @@ pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
 fn is_color_num_pct_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(
+            v,
+            CssValue::Calc(expr)
+                if check_calc_type(expr, CalcExpected::NumberPercentage, true)
+                    && eval_const_number_or_percentage(expr).is_none_or(f64::is_finite)
+        )
         || matches!(v, CssValue::Var { .. })
         || as_ident_lower(v).as_deref() == Some("none")
 }
@@ -358,7 +532,13 @@ fn is_color_num_pct_channel(v: &CssValue) -> bool {
 fn is_color_angle_num_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
         || matches!(v, CssValue::Dimension { value, unit } if value.is_finite() && is_angle_unit(unit))
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Angle, true) || check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(
+            v,
+            CssValue::Calc(expr)
+                if (check_calc_type(expr, CalcExpected::Angle, true)
+                    && eval_const_calc_val(expr).is_none_or(|c| c.raw_value().is_finite()))
+                    || is_finite_calc_number(expr)
+        )
         || matches!(v, CssValue::Var { .. })
         || as_ident_lower(v).as_deref() == Some("none")
 }
@@ -390,7 +570,12 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
         p.is_none_or(|v| {
             matches!(v, CssValue::Percentage(pct) if pct.is_finite())
                 || matches!(v, CssValue::Var { .. })
-                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Percentage, true))
+                || matches!(
+                    v,
+                    CssValue::Calc(e)
+                        if check_calc_type(e, CalcExpected::Percentage, true)
+                            && eval_const_number_or_percentage(e).is_none_or(f64::is_finite)
+                )
         })
     };
     match v {
@@ -495,12 +680,7 @@ pub(super) fn is_border_width_token(v: &CssValue) -> bool {
 
 pub(super) fn is_finite_number(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(
-            v,
-            CssValue::Calc(expr)
-                if check_calc_type(expr, CalcExpected::Number, true)
-                    && eval_const_number(expr).is_none_or(f64::is_finite)
-        )
+        || matches!(v, CssValue::Calc(expr) if is_finite_calc_number(expr))
         || matches!(v, CssValue::Var { .. })
 }
 
@@ -511,7 +691,7 @@ pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
             v,
             CssValue::Calc(expr)
                 if check_calc_type(expr, CalcExpected::NumberPercentage, true)
-                    && eval_const_number(expr).is_none_or(f64::is_finite)
+                    && eval_const_number_or_percentage(expr).is_none_or(f64::is_finite)
         )
         || matches!(v, CssValue::Var { .. })
 }
@@ -633,13 +813,53 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                     return TimingStatus::Unsupported;
                 }
                 for x in [&args[0], &args[2]] {
-                    if let CssValue::Number(n) = x
-                        && !(0.0..=1.0).contains(n)
-                    {
-                        return TimingStatus::Unsupported;
+                    match x {
+                        CssValue::Number(n) if !(0.0..=1.0).contains(n) => {
+                            return TimingStatus::Unsupported;
+                        }
+                        CssValue::Calc(e)
+                            if eval_const_number(e).is_some_and(|n| !(0.0..=1.0).contains(&n)) =>
+                        {
+                            return TimingStatus::Unsupported;
+                        }
+                        _ => {}
                     }
                 }
                 TimingStatus::Supported
+            }
+            "linear" => {
+                // CSS Easing Level 2：`linear(<stop>, <stop>, ...)`，每段为 `<number> <percentage>{0,2}`，延后至 S06。
+                if args.len() < 2 {
+                    return TimingStatus::Unsupported;
+                }
+                let is_pct_like = |v: &CssValue| {
+                    matches!(v, CssValue::Percentage(p) if p.is_finite())
+                        || matches!(v, CssValue::Var { .. })
+                        || matches!(
+                            v,
+                            CssValue::Calc(e)
+                                if check_calc_type(e, CalcExpected::Percentage, true)
+                                    && eval_const_number_or_percentage(e).is_none_or(f64::is_finite)
+                        )
+                };
+                let valid = args.iter().all(|arg| {
+                    let Some(parts) = space_items(arg) else {
+                        return false;
+                    };
+                    match parts {
+                        [val] => is_finite_number(val),
+                        [val, p1] => is_finite_number(val) && is_pct_like(p1),
+                        [val, p1, p2] => {
+                            is_finite_number(val) && is_pct_like(p1) && is_pct_like(p2)
+                        }
+                        _ => false,
+                    }
+                });
+                if valid {
+                    TimingStatus::DeferredSteps
+                } else {
+                    TimingStatus::Unsupported
+                }
             }
             "steps" => {
                 if !(1..=2).contains(&args.len()) {

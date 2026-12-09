@@ -592,6 +592,17 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "z-[calc(infinity)]",
         "grid-cols-[repeat(calc(infinity),1fr)]",
         "animate-[123px]",
+        // Round-16：全量数值/百分比 `calc(infinity)`、`cubic-bezier` 常量 x 越界。
+        "ease-[cubic-bezier(calc(-1),0,0,1)]",
+        "grow-[calc(infinity)]",
+        "shrink-[calc(infinity)]",
+        "flex-[calc(infinity)]",
+        "aspect-[calc(infinity)]",
+        "leading-[calc(infinity)]",
+        "font-[number:calc(infinity)]",
+        "stroke-[calc(infinity)]",
+        "scale-[calc(infinity*1%)]",
+        "opacity-[calc(infinity*1%)]",
     ] {
         assert!(
             matches!(
@@ -603,4 +614,69 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{bad_r15_tw}` must be Unsupported in CURRENT"
         );
     }
+
+    // Round-16：`outline-[line-width:2px]` 不在 Tailwind 4.3.5 路由中；引号内 `_` 按 Tailwind 4.3.5 还原为空格；
+    // `cubic-bezier(calc(0.5),...)` 放行，`linear(...)` 缓动延后至 S06。
+    assert!(ds.compile_candidate("outline-[line-width:2px]").is_none());
+    assert!(
+        ds.compile_checked(
+            "ease-[cubic-bezier(calc(0.5),0,0,1)]",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(matches!(
+        ds.compile_checked("ease-[linear(0,0.25,1)]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("'Hello_World'"),
+        "'Hello World'"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value(r"'Hello\_World'"),
+        "'Hello_World'"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("url('a_b.png')"),
+        "url('a_b.png')"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("foo_url(a_b.png)"),
+        "foo url(a_b.png)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value(r"foo\_url(a_b.png)"),
+        "foo_url(a_b.png)"
+    );
+    let content_decoded = ds.compile_candidate("content-['Hello_World']").unwrap();
+    assert!(content_decoded.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration {
+            property,
+            value: Some(v),
+            ..
+        } if property == "--tw-content" && v == "'Hello World'"
+    )));
+    let font_decoded = ds.compile_candidate("font-['Open_Sans']").unwrap();
+    assert!(font_decoded.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Declaration {
+            property,
+            value: Some(v),
+            ..
+        } if property == "font-family" && v == "'Open Sans'"
+    )));
+    let data_variant = ds.parse_variant("data-[state='in_progress']").unwrap();
+    assert!(matches!(
+        data_variant,
+        crate::order::Variant::Functional {
+            root,
+            value: Some(crate::order::VariantValue { value, .. }),
+            ..
+        } if root == "data" && value == "state='in progress'"
+    ));
 }

@@ -4,7 +4,7 @@
 //! `var()`、`currentColor`、`oklch()`、`color-mix()`、`calc()` 与列表结构的 AST，
 //! 颜色代换、变量展开与定点量化留给 `zenui-style` 的 resolve 阶段。
 
-use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
+use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
 
 /// CSS-wide 关键字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -645,30 +645,19 @@ pub(crate) fn split_top_level_commas(
     tokens: &[SpannedToken],
 ) -> Result<Vec<&[SpannedToken]>, ParseError> {
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut stack = Vec::new();
     let mut start = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
-        match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket => {
-                if depth == 0 {
-                    return Err(ParseError::new(
-                        "unexpected closing delimiter",
-                        tok.span.offset,
-                    ));
-                }
-                depth -= 1;
-            }
-            CssToken::Comma if depth == 0 => {
-                parts.push(trim_ws(&tokens[start..idx]));
-                start = idx + 1;
-            }
-            _ => {}
+        if matches!(tok.token, CssToken::Comma) && stack.is_empty() {
+            parts.push(trim_ws(&tokens[start..idx]));
+            start = idx + 1;
+            continue;
         }
+        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
     }
-    if depth != 0 {
+    if !stack.is_empty() {
         return Err(ParseError::new(
-            "unterminated `(` or `[` in CSS value",
+            "unterminated delimiter in CSS value",
             tokens.first().map_or(0, |t| t.span.offset),
         ));
     }
@@ -830,19 +819,14 @@ fn take_paren_slice<'a>(
     open_offset: usize,
 ) -> Result<&'a [SpannedToken], ParseError> {
     let start = *pos;
-    let mut depth = 1usize;
+    let mut stack = vec![DelimKind::Paren];
     while *pos < tokens.len() {
-        match tokens[*pos].token {
-            CssToken::LeftParen | CssToken::Function(_) => depth += 1,
-            CssToken::RightParen => {
-                depth -= 1;
-                if depth == 0 {
-                    let slice = &tokens[start..*pos];
-                    *pos += 1;
-                    return Ok(slice);
-                }
-            }
-            _ => {}
+        step_delim(&mut stack, &tokens[*pos].token)
+            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        if stack.is_empty() {
+            let slice = &tokens[start..*pos];
+            *pos += 1;
+            return Ok(slice);
         }
         *pos += 1;
     }
@@ -858,19 +842,14 @@ fn take_bracket_slice<'a>(
     open_offset: usize,
 ) -> Result<&'a [SpannedToken], ParseError> {
     let start = *pos;
-    let mut depth = 1usize;
+    let mut stack = vec![DelimKind::Bracket];
     while *pos < tokens.len() {
-        match tokens[*pos].token {
-            CssToken::LeftBracket => depth += 1,
-            CssToken::RightBracket => {
-                depth -= 1;
-                if depth == 0 {
-                    let slice = &tokens[start..*pos];
-                    *pos += 1;
-                    return Ok(slice);
-                }
-            }
-            _ => {}
+        step_delim(&mut stack, &tokens[*pos].token)
+            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        if stack.is_empty() {
+            let slice = &tokens[start..*pos];
+            *pos += 1;
+            return Ok(slice);
         }
         *pos += 1;
     }
@@ -1144,7 +1123,7 @@ impl<'a> CalcParser<'a> {
     }
 
     fn parse_product(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
-        let mut lhs = self.parse_unary(offset)?;
+        let mut lhs = self.parse_atom(offset)?;
         loop {
             let saved = self.pos;
             self.skip_ws();
@@ -1152,13 +1131,13 @@ impl<'a> CalcParser<'a> {
                 Some(CssToken::Delim('*')) => {
                     self.bump_op(offset)?;
                     self.pos += 1;
-                    let rhs = self.parse_unary(offset)?;
+                    let rhs = self.parse_atom(offset)?;
                     lhs = CalcExpr::Mul(Box::new(lhs), Box::new(rhs));
                 }
                 Some(CssToken::Delim('/')) => {
                     self.bump_op(offset)?;
                     self.pos += 1;
-                    let rhs = self.parse_unary(offset)?;
+                    let rhs = self.parse_atom(offset)?;
                     lhs = CalcExpr::Div(Box::new(lhs), Box::new(rhs));
                 }
                 _ => {
@@ -1169,39 +1148,6 @@ impl<'a> CalcParser<'a> {
             }
         }
         Ok(lhs)
-    }
-
-    fn parse_unary(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
-        self.skip_ws();
-        match self.peek().map(|t| &t.token) {
-            Some(CssToken::Delim('+')) => {
-                self.pos += 1;
-                if self.depth >= MAX_VALUE_DEPTH {
-                    return Err(ParseError::new(
-                        "CSS calc nesting exceeds maximum depth",
-                        offset,
-                    ));
-                }
-                self.depth += 1;
-                let expr = self.parse_unary(offset);
-                self.depth -= 1;
-                expr
-            }
-            Some(CssToken::Delim('-')) => {
-                self.pos += 1;
-                if self.depth >= MAX_VALUE_DEPTH {
-                    return Err(ParseError::new(
-                        "CSS calc nesting exceeds maximum depth",
-                        offset,
-                    ));
-                }
-                self.depth += 1;
-                let expr = self.parse_unary(offset);
-                self.depth -= 1;
-                Ok(CalcExpr::Neg(Box::new(expr?)))
-            }
-            _ => self.parse_atom(offset),
-        }
     }
 
     fn parse_atom(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {

@@ -3,7 +3,7 @@
 use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::{CalcExpected, check_calc_type, eval_const_number};
+use super::capability_calc::{CalcExpected, check_calc_type, is_finite_calc_number};
 use super::capability_values::{
     TimingStatus, classify_timing_function, deferred, function_first_arg_numbers_are_integers,
     is_time_unit, space_items, unsupported,
@@ -257,7 +257,8 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
             "use `transition: opacity 150ms ease` or `transition: none`",
         ));
     };
-    let mut time_count = 0usize;
+    let mut has_duration = false;
+    let mut has_delay = false;
     let mut saw_property = false;
     let mut saw_timing = false;
     let mut saw_behavior = false;
@@ -274,26 +275,33 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
         let is_time_calc =
             matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
         if is_time_dim || is_time_calc {
-            // CSS Transitions Level 1：第 1 个 `<time>` 是非负 duration，第 2 个 `<time>` 是可负 delay；
-            // 若前面已出现 `var(...)`（可能提供非负 duration），则负时间可作为合法 delay 归入 S06。
-            if time_count == 0
-                && let CssValue::Dimension { value: v, .. } = item
-                && *v < 0.0
-            {
-                if !saw_var {
+            // 与 Chrome 简写槽位解析一致：`<time [0s,∞]> || <time>` 将负时间匹配到 delay 槽，
+            // 非负时间优先填 duration 再填 delay；仅当两个负时间或第三个 `<time>` 出现时非法。
+            let is_negative_literal =
+                matches!(item, CssValue::Dimension { value: v, .. } if *v < 0.0);
+            if is_negative_literal {
+                if has_delay {
                     return Err(unsupported(
                         "transition",
                         raw_value,
-                        "`transition` duration cannot be negative",
-                        "use a non-negative duration such as `150ms`",
+                        "a single `transition` layer cannot contain two negative `<time>` values",
+                        "use `<paint-property> <duration> [<easing>]`",
                     ));
                 }
-                // 负时间只能占第 2 个 `<time>`（delay）槽位，隐式消耗前置 `var(...)` 承担的 duration 槽，
-                // 后续 `time_count += 1` 会将其推进到 `2`（进入 S06 延后），并阻断第 3 个 `<time>`。
-                time_count = 1;
+                has_delay = true;
+            } else if !has_duration {
+                has_duration = true;
+            } else if !has_delay {
+                has_delay = true;
+            } else {
+                return Err(unsupported(
+                    "transition",
+                    raw_value,
+                    "a single `transition` layer accepts at most two CSS `<time>` values",
+                    "use `<paint-property> <duration> [<easing>]`",
+                ));
             }
-            time_count += 1;
-            if time_count == 2 {
+            if has_delay {
                 deferred_err.get_or_insert_with(|| {
                     deferred(
                         "transition",
@@ -303,13 +311,6 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
                         Some("omit the delay term in S01"),
                     )
                 });
-            } else if time_count >= 3 {
-                return Err(unsupported(
-                    "transition",
-                    raw_value,
-                    "a single `transition` layer accepts at most two CSS `<time>` values",
-                    "use `<paint-property> <duration> [<easing>]`",
-                ));
             }
             continue;
         }
@@ -478,8 +479,8 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
     if items.is_empty() {
         return false;
     }
-    let mut time_count = 0usize;
-    let mut saw_var = false;
+    let mut has_duration = false;
+    let mut has_delay = false;
     let mut saw_timing = false;
     let mut saw_iter = false;
     let mut saw_dir = false;
@@ -489,7 +490,6 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
 
     for item in items {
         if matches!(item, CssValue::Var { .. }) {
-            saw_var = true;
             continue;
         }
         let is_time_dim = matches!(
@@ -502,17 +502,18 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         let is_time_calc =
             matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
         if is_time_dim || is_time_calc {
-            if time_count == 0
-                && let CssValue::Dimension { value: v, .. } = item
-                && *v < 0.0
-            {
-                if !saw_var {
+            let is_negative_literal =
+                matches!(item, CssValue::Dimension { value: v, .. } if *v < 0.0);
+            if is_negative_literal {
+                if has_delay {
                     return false;
                 }
-                time_count = 1;
-            }
-            time_count += 1;
-            if time_count > 2 {
+                has_delay = true;
+            } else if !has_duration {
+                has_duration = true;
+            } else if !has_delay {
+                has_delay = true;
+            } else {
                 return false;
             }
             continue;
@@ -525,8 +526,7 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
             continue;
         }
         if let CssValue::Calc(e) = item
-            && check_calc_type(e, CalcExpected::Number, true)
-            && eval_const_number(e).is_none_or(f64::is_finite)
+            && is_finite_calc_number(e)
         {
             if saw_iter {
                 return false;
@@ -579,6 +579,10 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
                 saw_play = true;
                 continue;
             }
+            // CSS Values 4 `<custom-ident>` 禁止未加引号的 `default` 作为 `@keyframes` 名称。
+            if lower == "default" {
+                return false;
+            }
             if !saw_name {
                 saw_name = true;
                 continue;
@@ -587,7 +591,8 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         }
         if matches!(
             item,
-            CssValue::Color(CssColor::Named { .. }) | CssValue::String(_)
+            CssValue::Color(CssColor::Named { .. } | CssColor::System(_) | CssColor::CurrentColor)
+                | CssValue::String(_)
         ) && !saw_name
         {
             saw_name = true;

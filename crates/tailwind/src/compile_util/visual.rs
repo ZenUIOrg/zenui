@@ -308,7 +308,7 @@ pub(super) fn compile_borders_and_rings(
         if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             && (matches!(
                 data_type.as_deref(),
-                Some("length" | "line-width" | "number" | "percentage")
+                Some("length" | "number" | "percentage")
             ) || (data_type.is_none()
                 && (looks_like_length(&value)
                     || looks_like_number(&value)

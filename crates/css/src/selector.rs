@@ -7,7 +7,7 @@
 
 use std::ops::Add;
 
-use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
+use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
 
 /// CSS 特异性 `(a, b, c)`：ID、类/属性/伪类、元素/伪元素。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1107,19 +1107,14 @@ impl<'a> SelectorParser<'a> {
         open_offset: usize,
     ) -> Result<&'a [SpannedToken], ParseError> {
         let start = self.pos;
-        let mut depth = 1usize;
+        let mut stack = vec![DelimKind::Paren];
         while let Some(tok) = self.peek() {
-            match tok.token {
-                CssToken::LeftParen | CssToken::Function(_) => depth += 1,
-                CssToken::RightParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let slice = &self.tokens[start..self.pos];
-                        self.pos += 1;
-                        return Ok(slice);
-                    }
-                }
-                _ => {}
+            step_delim(&mut stack, &tok.token)
+                .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+            if stack.is_empty() {
+                let slice = &self.tokens[start..self.pos];
+                self.pos += 1;
+                return Ok(slice);
             }
             self.pos += 1;
         }

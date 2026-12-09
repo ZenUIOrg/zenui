@@ -7,7 +7,7 @@
 use zenui_css::value::{CssColor, CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::{CalcExpected, check_calc_type};
+use super::capability_calc::is_finite_calc_number;
 pub(super) use super::capability_calc::{
     TimingStatus, as_ident_lower, classify_timing_function,
     function_first_arg_numbers_are_integers, is_angle_value, is_border_width_token, is_color_value,
@@ -304,7 +304,7 @@ pub(super) fn check_property_value(
         P::Flex => check_s01_flex(value, raw_value),
         P::FlexGrow | P::FlexShrink => {
             if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+                || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
             {
                 Ok(())
             } else {
@@ -431,7 +431,7 @@ pub(super) fn check_property_value(
         P::StrokeWidth => {
             if is_non_negative_length_percentage(value)
                 || matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+                || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
             {
                 Ok(())
             } else {
@@ -1120,7 +1120,7 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
         return Ok(());
     }
     if matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
     {
         return Ok(());
     }
@@ -1152,7 +1152,7 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
         }
         let is_non_neg_num = |v: &CssValue| {
             matches!(v, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+                || matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
                 || matches!(v, CssValue::Var { .. })
         };
         let is_basis = |v: &CssValue| {
@@ -1197,7 +1197,7 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
 fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let is_positive_num = |v: &CssValue| {
         matches!(v, CssValue::Number(n) if n.is_finite() && *n > 0.0)
-            || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+            || matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
             || matches!(v, CssValue::Var { .. })
     };
     let is_ratio_slice = |slice: &[CssValue]| match slice {
@@ -1288,7 +1288,7 @@ fn check_s01_line_height(value: &CssValue, raw_value: &str) -> Result<(), Capabi
     if as_ident_lower(value).as_deref() == Some("normal")
         || is_non_negative_length_percentage(value)
         || matches!(value, CssValue::Number(n) if n.is_finite() && *n >= 0.0)
-        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
     {
         return Ok(());
     }
@@ -1305,7 +1305,7 @@ fn check_s01_font_weight(value: &CssValue, raw_value: &str) -> Result<(), Capabi
         as_ident_lower(value).as_deref(),
         Some("normal" | "bold" | "bolder" | "lighter")
     ) || matches!(value, CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n))
-        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(value, CssValue::Calc(e) if is_finite_calc_number(e))
     {
         return Ok(());
     }

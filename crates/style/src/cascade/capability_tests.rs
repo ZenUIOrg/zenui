@@ -669,7 +669,7 @@ fn round11_preserves_whitespace_boundaries_and_closes_capability_gaps() {
         check_decl("transition: opacity -150ms 50ms")
             .unwrap_err()
             .status,
-        CapabilityStatus::Unsupported { .. }
+        CapabilityStatus::Deferred { step: "S06", .. }
     ));
     for deferred_ar in [
         "aspect-ratio: auto 16 / 9",
@@ -986,8 +986,8 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         );
     }
     for bad_tr in [
-        "transition: var(--dur) -150ms 100ms",
         "transition: var(--dur) -150ms -200ms",
+        "transition: -150ms -200ms opacity",
     ] {
         assert!(
             matches!(
@@ -1031,8 +1031,33 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "transition-timing-function: steps(calc(1), jump-none)",
         "animation: 123px",
         "animation: #fff",
-        "animation: -1s fade",
+        "animation: -1s -2s fade",
+        "animation: default 1s",
         "animation: steps(2.0) 1s fade",
+        // Round-16：全量数值/色道/百分比 `calc()` 非有限与 `NaN`、`cubic-bezier` 常量 x 越界。
+        "flex-grow: calc(infinity)",
+        "flex-grow: calc(infinity - infinity)",
+        "flex-shrink: calc(-infinity)",
+        "flex: calc(infinity)",
+        "flex: calc(infinity) 1 auto",
+        "aspect-ratio: calc(infinity)",
+        "aspect-ratio: calc(infinity) / 9",
+        "line-height: calc(infinity)",
+        "font-weight: calc(infinity)",
+        "stroke-width: calc(infinity)",
+        "color: rgb(calc(infinity) 0 0)",
+        "color: rgb(calc(infinity - infinity) 0 0)",
+        "color: hsl(calc(infinity) 50% 50%)",
+        "color: hsl(calc(infinity * 1deg) 50% 50%)",
+        "color: color-mix(in oklab, red calc(infinity * 1%), blue)",
+        "opacity: calc(infinity * 1%)",
+        "opacity: calc((infinity - infinity) * 1%)",
+        "scale: calc(infinity * 1%)",
+        "width: calc((infinity - infinity) * 1px)",
+        "width: calc(0 * infinity * 1px)",
+        "transition-timing-function: cubic-bezier(calc(-1), 0, 0, 1)",
+        "transition-timing-function: cubic-bezier(calc(2), 0, 0, 1)",
+        "transition-timing-function: linear(0)",
     ] {
         assert!(
             matches!(
@@ -1049,12 +1074,28 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "grid-template-columns: repeat(calc(2.0), 1fr)",
         "grid-template-columns: repeat(calc(var(--cols) + 1), 1fr)",
         "grid-column-start: calc(2.5)",
+        "transition-timing-function: cubic-bezier(calc(0.5), 0, 0, 1)",
     ] {
         assert!(check_decl(ok_r15).is_ok(), "`{ok_r15}` should pass CURRENT");
     }
+    assert!(matches!(
+        check_decl("background: 0 / 0").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
     for def_s06 in [
         "transition-timing-function: steps(calc(2.0))",
         "transition-timing-function: steps(calc(2), jump-none)",
+        "transition-timing-function: linear(0, 1)",
+        "transition-timing-function: linear(0, 0.25 50%, 1)",
+        "transition: opacity -150ms",
+        "transition: -150ms 300ms opacity",
+        "transition: var(--dur) -150ms 100ms",
+        "animation: -1s fade",
+        "animation: -1s 2s fade",
+        "animation: highlight 1s",
+        "animation: canvas 1s",
+        "animation: currentColor 1s",
+        r#"animation: "default" 1s"#,
         "animation: fade-in 300ms ease-in-out infinite",
         "animation: var(--animate-bounce)",
         "animation: spin 1s linear infinite, pulse 2s ease",

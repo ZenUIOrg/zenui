@@ -169,9 +169,10 @@ enum DecodeFnCtx {
     Other,
 }
 
-/// 解码 Tailwind 任意值/任意选择器中的下划线约定：
+/// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
 ///
-/// 未转义且不在引号、`url(...)` 或 `var(--name)`/`theme(--name)` 自定义属性名内的 `_` 还原为空格，`\_` 还原为 `_`。
+/// 除 `url(...)`（及 `*_url(...)`）整段参数与 `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）
+/// 第 1 个参数外，其余位置（含引号字符串内部）将未转义 `_` 还原为空格、将 `\_` 还原为 `_`。
 pub fn decode_arbitrary_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -181,13 +182,30 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
 
     while i < chars.len() {
         let ch = chars[i];
+        let in_url = fn_stack.contains(&DecodeFnCtx::Url);
+        let in_var_ident = matches!(fn_stack.last(), Some(DecodeFnCtx::VarIdent));
+
         if let Some(q) = quote {
-            out.push(ch);
             if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
-            } else if ch == q {
+                if !in_url && chars[i + 1] == '_' {
+                    out.push('_');
+                    i += 2;
+                    continue;
+                }
+                if chars[i + 1] == q || chars[i + 1] == '\\' {
+                    out.push('\\');
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+            }
+            if ch == q {
                 quote = None;
+                out.push(ch);
+            } else if ch == '_' {
+                out.push(if in_url || in_var_ident { '_' } else { ' ' });
+            } else {
+                out.push(ch);
             }
             i += 1;
             continue;
@@ -204,10 +222,14 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
                 .rev()
                 .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
                 .map_or(0, |(pos, c)| pos + c.len_utf8());
-            let fn_name = &out[ident_start..];
-            let ctx = if fn_name.eq_ignore_ascii_case("url") {
+            let fn_lower = out[ident_start..].to_ascii_lowercase();
+            let ctx = if fn_lower == "url" || fn_lower.ends_with("_url") {
                 DecodeFnCtx::Url
-            } else if fn_name.eq_ignore_ascii_case("var") || fn_name.eq_ignore_ascii_case("theme") {
+            } else if fn_lower == "var"
+                || fn_lower.ends_with("_var")
+                || fn_lower == "theme"
+                || fn_lower.ends_with("_theme")
+            {
                 DecodeFnCtx::VarIdent
             } else {
                 DecodeFnCtx::Other
@@ -233,15 +255,13 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '_' {
+        if !in_url && ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '_' {
             out.push('_');
             i += 2;
             continue;
         }
         if ch == '_' {
-            let preserve = fn_stack.contains(&DecodeFnCtx::Url)
-                || matches!(fn_stack.last(), Some(DecodeFnCtx::VarIdent));
-            out.push(if preserve { '_' } else { ' ' });
+            out.push(if in_url || in_var_ident { '_' } else { ' ' });
         } else {
             out.push(ch);
         }
