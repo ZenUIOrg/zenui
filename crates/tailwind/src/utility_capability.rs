@@ -371,6 +371,7 @@ pub(crate) fn check_variant_capability_ctx(
     variant: &Variant,
     matrix: CapabilityMatrix,
     ctx: VariantCtx,
+    registry: Option<&VariantRegistry>,
 ) -> Result<(), CapabilityError> {
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
@@ -410,11 +411,24 @@ pub(crate) fn check_variant_capability_ctx(
                     suggestion: "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
                 },
             )),
-            _ => Ok(()),
+            _ => {
+                if let Some(threshold) = registry.and_then(|reg| reg.breakpoint_value(root)) {
+                    check_single_length_condition(
+                        threshold,
+                        "@media",
+                        ">=",
+                        &format!("{root}:"),
+                        "invalid breakpoint length in theme breakpoint variant",
+                        "define `--breakpoint-*` as a single static CSS length such as `48rem` or `768px`",
+                        matrix,
+                    )?;
+                }
+                Ok(())
+            }
         },
         Variant::Compound { root, variant, .. } => {
             if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                && variant_wraps_at_rule(variant, None)
+                && variant_wraps_at_rule(variant, registry)
             {
                 return Err(CapabilityError::new(
                     format!("{root}-*"),
@@ -484,7 +498,7 @@ pub(crate) fn check_variant_capability_ctx(
                 in_selector_compound: ctx.in_selector_compound
                     || matches!(root.as_str(), "group" | "peer" | "has" | "in"),
             };
-            check_variant_capability_ctx(variant, matrix, next_ctx)
+            check_variant_capability_ctx(variant, matrix, next_ctx, registry)
         }
         Variant::Arbitrary { selector, .. } => {
             check_arbitrary_variant(selector, matrix, ctx.in_has)
@@ -493,7 +507,7 @@ pub(crate) fn check_variant_capability_ctx(
             root,
             value,
             modifier,
-        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix),
+        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix, registry),
     }
 }
 
@@ -754,6 +768,7 @@ fn check_functional_variant(
     value: Option<&VariantValue>,
     modifier: Option<&VariantModifier>,
     matrix: CapabilityMatrix,
+    registry: Option<&VariantRegistry>,
 ) -> Result<(), CapabilityError> {
     let Some(val) = value else {
         return Err(CapabilityError::new(
@@ -796,10 +811,16 @@ fn check_functional_variant(
                     },
                 ));
             }
-            if val.kind == VariantValueKind::Arbitrary {
-                let op = if root == "min" { ">=" } else { "<" };
+            let op = if root == "min" { ">=" } else { "<" };
+            let threshold = match val.kind {
+                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Named => {
+                    registry.and_then(|reg| reg.breakpoint_value(&val.value))
+                }
+            };
+            if let Some(len) = threshold {
                 check_single_length_condition(
-                    &val.value,
+                    len,
                     "@media",
                     op,
                     &label,
@@ -823,10 +844,14 @@ fn check_functional_variant(
             if let Some(m) = modifier {
                 check_single_container_name(&m.value, &label)?;
             }
-            if val.kind == VariantValueKind::Arbitrary {
-                let op = if root == "@max" { "<" } else { ">=" };
+            let op = if root == "@max" { "<" } else { ">=" };
+            let threshold = match val.kind {
+                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Named => registry.and_then(|reg| reg.container_value(&val.value)),
+            };
+            if let Some(len) = threshold {
                 check_single_length_condition(
-                    &val.value,
+                    len,
                     "@container",
                     op,
                     &label,

@@ -1220,6 +1220,21 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "color(srgb 1 2 3 / 0.5 0.5 var(--x))",
         "light-dark(red blue var(--x))",
         "light-dark(var(--x) red blue)",
+        "hsl(120deg var(--x) 120deg)",
+        "hsl(0 var(--x) 120deg)",
+        "hwb(120deg var(--x) 120deg)",
+        "hsl(120deg var(--x) 120deg, var(--y))",
+        "hsl(from var(--c) 50% 50% 120deg)",
+        "hsl(var(--x) 120deg 120deg)",
+        "oklch(var(--x) 120deg 120deg)",
+        "hsl(120deg, 50 var(--x))",
+        "rgb(1 var(--x) 2 3 4)",
+        "rgb(1 2 var(--x) 3 4)",
+        "oklch(0.5 0.1 var(--x) 120 0.5)",
+        "color(srgb 1 2 var(--x) 3 4)",
+        "color(from var(--c) r g x)",
+        "color(from var(--c) r y b)",
+        "color(from var(--c) r g b / x)",
     ] {
         assert!(
             CapabilityMatrix::CURRENT
@@ -1233,9 +1248,19 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "rgb(1 2 3 var(--x) 0.5)",
         "rgb(1 2 3 / 0.5 var(--x))",
         "hsl(200deg, var(--sl))",
+        "hsl(120deg, 50% var(--x))",
         "hsl(var(--h) 120deg var(--sl))",
         "hsl(var(--h), 50)",
         "oklch(var(--ch) / 0.5)",
+        "rgb(from red r g b)",
+        "hsl(from red h s l / 50%)",
+        "oklch(from red l c h / 50%)",
+        "oklab(from rgb(0 0 0 / 0.1) l a b / 50%)",
+        "lab(from red l a b)",
+        "lch(from red l c h)",
+        "hwb(from red h w b)",
+        "color(from red srgb r g b / 50%)",
+        "color(from red xyz x y z / 50%)",
         "rgb(from var(--c))",
         "rgb(from var(--c) var(--ch))",
         "oklch(from var(--c) var(--lch))",
@@ -1246,6 +1271,8 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
         "hwb(from var(--c) var(--hwb))",
         "color(from var(--c) srgb var(--rgb))",
         "color(from var(--c) srgb var(--rgb) / 50%)",
+        "color(from var(--c) r g b / alpha)",
+        "color(from var(--c) x y z / alpha)",
         "color(from red xyz x y z / var(--a))",
         "color(srgb var(--rgb))",
         "color(var(--space) 1 0 0)",
@@ -1258,15 +1285,48 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
             CapabilityMatrix::CURRENT
                 .check_declaration_css("color", ok)
                 .is_ok(),
-            "valid dynamic var() color must pass CURRENT: `color: {ok}`"
+            "valid dynamic/relative color must pass CURRENT: `color: {ok}`"
         );
     }
 
-    // `background` 简写复用渐变/image-set 文法校验：非法渐变报 Unsupported，合法或含 `var()` 渐变报 Deferred(S03)。
+    // 静态相对颜色在 `FULL_CASCADE`、`@supports` 与 `@property` 下保持单调一致。
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("color", "rgb(from red r g b)")
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .evaluate_supports_css("(color: rgb(from red r g b))")
+            .unwrap()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .evaluate_supports_css("(color: rgb(from red r g b))")
+            .unwrap()
+    );
+    for ok_prop in [
+        "@property --c { syntax: \"<color>\"; inherits: false; initial-value: rgb(from red r g b); }",
+        "@property --c { syntax: \"<color>\"; inherits: false; initial-value: oklab(from rgb(0 0 0 / 0.1) l a b / 50%); }",
+        "@property --c { syntax: \"<color>\"; inherits: false; initial-value: color(from red xyz x y z / 50%); }",
+        "@property --g { syntax: \"<image>\"; inherits: false; initial-value: conic-gradient(red calc(10% + 10deg), blue); }",
+    ] {
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(ok_prop)
+                .is_ok(),
+            "valid @property rule must pass CURRENT: `{ok_prop}`"
+        );
+    }
+
+    // `background` 简写复用渐变/image-set/cross-fade 文法校验：非法渐变报 Unsupported，合法或含 `var()` 渐变报 Deferred(S03)。
     for bad_bg in [
         "linear-gradient(bogus)",
+        "linear-gradient(bogus, var(--x))",
+        "linear-gradient(bogus(var(--x)))",
         "radial-gradient(circle circle, red, blue)",
         "image-set(bogus)",
+        "cross-fade(bogus)",
     ] {
         let err = CapabilityMatrix::CURRENT
             .check_declaration_css("background", bad_bg)
@@ -1280,6 +1340,8 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
     for deferred_bg in [
         "linear-gradient(red, blue)",
         "linear-gradient(var(--tw-gradient-stops))",
+        "conic-gradient(red calc(10% + 10deg), blue)",
+        "cross-fade(url(a.png) 50%, url(b.png))",
     ] {
         let err = CapabilityMatrix::CURRENT
             .check_declaration_css("background", deferred_bg)

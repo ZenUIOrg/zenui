@@ -79,6 +79,14 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
+        self.check_capability_with_registry(matrix, None)
+    }
+
+    pub(crate) fn check_capability_with_registry(
+        &self,
+        matrix: CapabilityMatrix,
+        registry: Option<&VariantRegistry>,
+    ) -> Result<(), CapabilityError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return Ok(());
         }
@@ -102,7 +110,7 @@ impl CompiledCandidate {
             return Ok(());
         }
         for variant in &self.candidate.variants {
-            check_variant_capability_ctx(variant, matrix, VariantCtx::default())?;
+            check_variant_capability_ctx(variant, matrix, VariantCtx::default(), registry)?;
         }
         check_ast_nodes_capability(&self.nodes, matrix, has_dynamic_variant)?;
         check_utility_data_type_hints(&self.candidate.utility, &self.nodes)
@@ -523,7 +531,7 @@ impl DesignSystem {
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
-        compiled.check_capability(matrix)?;
+        compiled.check_capability_with_registry(matrix, Some(&self.variants))?;
         if matrix.profile() == CapabilityProfile::Current {
             if !compiled.supports_active(matrix) {
                 compiled.nodes.clear();

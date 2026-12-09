@@ -192,6 +192,24 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
     true
 }
 
+fn is_angle_only_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
+        CssValue::Calc(expr) => {
+            is_finite_calc_expected(expr, CalcExpected::Angle) && !is_finite_calc_number(expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_legacy_hsl_percent_token(v: &CssValue) -> bool {
+    matches!(v, CssValue::Percentage(p) if p.is_finite())
+        || matches!(
+            v,
+            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::Percentage)
+        )
+}
+
 fn check_color_channel_sequence(
     channels: &[CssValue],
     spec: ColorFnSpec,
@@ -200,10 +218,36 @@ fn check_color_channel_sequence(
 ) -> bool {
     let mut saw_var = prefix_has_var;
     let mut leading_fixed = 0usize;
+    let mut non_var_seen = 0usize;
+    let mut angle_only_seen = false;
+    let mut after_last_slot_angle = false;
+    let mut saw_var_after_last_slot_angle = false;
+    let mut non_var_after_last_slot_angle = 0usize;
     for (idx, tok) in channels.iter().enumerate() {
         if matches!(tok, CssValue::Var { .. }) {
             saw_var = true;
+            if after_last_slot_angle {
+                saw_var_after_last_slot_angle = true;
+            }
             continue;
+        }
+        if after_last_slot_angle {
+            non_var_after_last_slot_angle += 1;
+            if !saw_var_after_last_slot_angle
+                || non_var_after_last_slot_angle > 1
+                || !is_valid_color_slot_token(tok, ColorSlot::NumPct, false, rel_keywords)
+            {
+                return false;
+            }
+        }
+        if is_angle_only_token(tok) {
+            if angle_only_seen || (spec.slots[0] == ColorSlot::AngleNum && non_var_seen >= 1) {
+                return false;
+            }
+            angle_only_seen = true;
+            if spec.slots[2] == ColorSlot::AngleNum {
+                after_last_slot_angle = true;
+            }
         }
         if !saw_var {
             let Some(&slot) = spec.slots.get(idx) else {
@@ -220,6 +264,7 @@ fn check_color_channel_sequence(
         } else if !is_valid_any_color_channel_token(tok, spec, false, rel_keywords) {
             return false;
         }
+        non_var_seen += 1;
     }
     true
 }
@@ -266,6 +311,37 @@ fn validate_color_space_body(
         let channels_has_var = prefix_has_var || channels.iter().any(is_var);
         if !channels_has_var && channels.len() != 3 {
             return false;
+        }
+        let non_var_indices: Vec<usize> = channels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| (!is_var(it)).then_some(i))
+            .collect();
+        if non_var_indices.len() == 4 {
+            if non_var_indices[3] <= non_var_indices[2] + 1 {
+                return false;
+            }
+            return is_valid_color_slot_token(
+                &channels[non_var_indices[0]],
+                spec.slots[0],
+                false,
+                rel_keywords,
+            ) && is_valid_color_slot_token(
+                &channels[non_var_indices[1]],
+                spec.slots[1],
+                false,
+                rel_keywords,
+            ) && is_valid_color_slot_token(
+                &channels[non_var_indices[2]],
+                spec.slots[2],
+                false,
+                rel_keywords,
+            ) && is_valid_color_slot_token(
+                &channels[non_var_indices[3]],
+                ColorSlot::NumPct,
+                false,
+                rel_keywords,
+            );
         }
         check_color_channel_sequence(channels, spec, prefix_has_var, rel_keywords)
     }
@@ -491,10 +567,18 @@ fn check_legacy_two_arg_comma(args: &[CssValue], is_hsl: bool, spec: ColorFnSpec
         return false;
     }
     let mut saw_var = false;
+    let mut non_var_seen = 0usize;
+    let mut angle_only_seen = false;
     for it in items0 {
         if matches!(it, CssValue::Var { .. }) {
             saw_var = true;
             continue;
+        }
+        if is_angle_only_token(it) {
+            if angle_only_seen || non_var_seen >= 1 {
+                return false;
+            }
+            angle_only_seen = true;
         }
         let ok = if is_hsl {
             if !saw_var {
@@ -508,6 +592,15 @@ fn check_legacy_two_arg_comma(args: &[CssValue], is_hsl: bool, spec: ColorFnSpec
         if !ok {
             return false;
         }
+        non_var_seen += 1;
+    }
+    if is_hsl
+        && !saw_var
+        && let Some(first1) = items1.first()
+        && !matches!(first1, CssValue::Var { .. })
+        && !is_legacy_hsl_percent_token(first1)
+    {
+        return false;
     }
     items1
         .iter()
@@ -525,7 +618,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
         items.first(),
         Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
     ) {
-        if !has_var || !no_non_finite_calc || has_multiple_slashes(args) {
+        if !no_non_finite_calc || has_multiple_slashes(args) {
             return false;
         }
         let Some(origin) = items.get(1) else {
@@ -562,6 +655,21 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
                 }
             }
         };
+        if spec.rel_keywords.len() == COLOR_ANY_SPEC.rel_keywords.len() {
+            // 预定义 RGB 空间（`r/g/b`）与 XYZ 空间（`x/y/z`）通道关键字互斥，禁止同式混用。
+            let mut saw_rgb = false;
+            let mut saw_xyz = false;
+            for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
+                match as_ident_lower(tok).as_deref() {
+                    Some("r" | "g" | "b") => saw_rgb = true,
+                    Some("x" | "y" | "z") => saw_xyz = true,
+                    _ => {}
+                }
+            }
+            if saw_rgb && saw_xyz {
+                return false;
+            }
+        }
         return validate_color_space_body(
             channels,
             after_slash,
@@ -646,7 +754,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 "rgb" | "rgba" | "hsl" | "hsla" => {
                     let is_hsl = matches!(lower.as_str(), "hsl" | "hsla");
                     let spec = if is_hsl { HSL_SPEC } else { RGB_SPEC };
-                    if !has_var || !no_non_finite_calc || has_multiple_slashes(args) {
+                    if !no_non_finite_calc || has_multiple_slashes(args) {
+                        false
+                    } else if is_relative_color_args(args) {
+                        check_dynamic_space_channels(args, spec)
+                    } else if !has_var {
                         false
                     } else if args.len() == 1 {
                         check_dynamic_space_channels(args, spec)
@@ -657,7 +769,9 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     }
                 }
                 "oklch" => {
-                    has_var && no_non_finite_calc && check_dynamic_space_channels(args, LCH_SPEC)
+                    (is_relative_color_args(args) || has_var)
+                        && no_non_finite_calc
+                        && check_dynamic_space_channels(args, LCH_SPEC)
                 }
                 "color-mix" => match args.as_slice() {
                     [method, left, right] => {
@@ -679,9 +793,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 },
                 "oklab" | "lab" => {
                     if is_relative_color_args(args) {
-                        has_var
-                            && no_non_finite_calc
-                            && check_dynamic_space_channels(args, LAB_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, LAB_SPEC)
                     } else if check_three_channel_fn(
                         args,
                         is_color_num_pct_channel,
@@ -697,9 +809,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 }
                 "lch" => {
                     if is_relative_color_args(args) {
-                        has_var
-                            && no_non_finite_calc
-                            && check_dynamic_space_channels(args, LCH_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, LCH_SPEC)
                     } else if check_three_channel_fn(
                         args,
                         is_color_num_pct_channel,
@@ -715,9 +825,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 }
                 "hwb" => {
                     if is_relative_color_args(args) {
-                        has_var
-                            && no_non_finite_calc
-                            && check_dynamic_space_channels(args, HWB_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, HWB_SPEC)
                     } else if check_three_channel_fn(
                         args,
                         is_color_angle_num_channel,

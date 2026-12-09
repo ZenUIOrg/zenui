@@ -471,9 +471,7 @@ fn is_angle_percentage(v: &CssValue) -> bool {
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
         || matches!(
             v,
-            CssValue::Calc(expr)
-                if is_finite_calc_expected(expr, CalcExpected::Angle)
-                    || is_finite_calc_expected(expr, CalcExpected::Percentage)
+            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::AnglePercentage)
         )
 }
 
@@ -777,6 +775,103 @@ pub(super) fn is_image_value(v: &CssValue) -> bool {
                     && !args.is_empty()
                     && args.iter().all(is_valid_image_set_option)
         )
+}
+
+fn has_direct_top_level_var(v: &CssValue) -> bool {
+    space_items(v).is_some_and(|items| items.iter().any(|it| matches!(it, CssValue::Var { .. })))
+}
+
+fn is_cross_fade_percentage(v: &CssValue) -> bool {
+    matches!(v, CssValue::Percentage(p) if p.is_finite() && (0.0..=100.0).contains(p))
+        || matches!(v, CssValue::Var { .. })
+        || matches!(
+            v,
+            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::Percentage)
+        )
+}
+
+fn is_valid_cross_fade_arg(arg: &CssValue) -> bool {
+    let Some(items) = space_items(arg) else {
+        return false;
+    };
+    let is_src = |v: &CssValue| is_deferred_bg_image_value(v) || is_color_value(v);
+    match items {
+        [only] => is_src(only),
+        [a, b] => {
+            (is_src(a) && is_cross_fade_percentage(b)) || (is_cross_fade_percentage(a) && is_src(b))
+        }
+        _ => false,
+    }
+}
+
+/// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
+/// 仅在存在顶层直接 `var()` 时放行动态渐变/`image-set()`（同时拒绝无效的固定兄弟实参）与合法 `cross-fade()`。
+pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
+    if is_image_value(v) {
+        return true;
+    }
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "linear-gradient"
+        | "repeating-linear-gradient"
+        | "radial-gradient"
+        | "repeating-radial-gradient"
+        | "conic-gradient"
+        | "repeating-conic-gradient" => {
+            if !args.iter().any(has_direct_top_level_var) {
+                return false;
+            }
+            let angular = matches!(
+                lower.as_str(),
+                "conic-gradient" | "repeating-conic-gradient"
+            );
+            let valid_prelude = |arg: &CssValue| match lower.as_str() {
+                "linear-gradient" | "repeating-linear-gradient" => {
+                    is_valid_linear_gradient_prelude(arg)
+                }
+                "radial-gradient" | "repeating-radial-gradient" => {
+                    is_valid_radial_gradient_prelude(arg)
+                }
+                _ => is_valid_conic_gradient_prelude(arg),
+            };
+            args.iter().enumerate().all(|(idx, arg)| {
+                if has_direct_top_level_var(arg) {
+                    return true;
+                }
+                if idx == 0 {
+                    valid_prelude(arg)
+                        || matches!(
+                            classify_gradient_stop(arg, angular),
+                            GradientStopKind::ColorStop
+                        )
+                } else if idx + 1 == args.len() {
+                    matches!(
+                        classify_gradient_stop(arg, angular),
+                        GradientStopKind::ColorStop
+                    )
+                } else {
+                    !matches!(
+                        classify_gradient_stop(arg, angular),
+                        GradientStopKind::Invalid
+                    )
+                }
+            })
+        }
+        "image-set" => {
+            args.iter().any(has_direct_top_level_var)
+                && args
+                    .iter()
+                    .all(|arg| has_direct_top_level_var(arg) || is_valid_image_set_option(arg))
+        }
+        "cross-fade" => args.iter().all(is_valid_cross_fade_arg),
+        _ => false,
+    }
 }
 
 /// 按 CSS Properties & Values Level 1 对字面 `<custom-ident>` 执行码点级大小写敏感匹配，

@@ -1031,6 +1031,8 @@ fn candidate_semicolon_injection_rejected_across_named_variants_and_modifiers() 
         "group-hover/foo;bar:p-4",
         "text-sm/foo;bar",
         "p-4;foo",
+        "p-[10px;color:red]",
+        "p-(--x;color:red)",
     ] {
         assert!(
             crate::candidate::parse_candidate(ds.variants(), bad).is_none(),
@@ -1266,4 +1268,53 @@ fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
         decl_value(&mut ds, "to-y", "--tw-gradient-to"),
         "var(--background-color-y)"
     );
+}
+
+#[test]
+fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths() {
+    let mut bad_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-tablet", "var(--bp)"),
+        ("--breakpoint-bad", "bogus"),
+        ("--container-box", "10cqw"),
+    ]);
+    for cand in [
+        "tablet:p-4",
+        "min-tablet:p-4",
+        "max-tablet:p-4",
+        "not-tablet:p-4",
+        "bad:p-4",
+        "@box:p-4",
+        "@min-box:p-4",
+        "@max-box:p-4",
+        "not-@box:p-4",
+    ] {
+        assert!(
+            bad_ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "custom theme variant with non-static/unsupported threshold must fail CURRENT: `{cand}`"
+        );
+    }
+
+    let mut good_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-tablet", "48rem"),
+        ("--container-box", "30rem"),
+    ]);
+    for cand in [
+        "tablet:p-4",
+        "min-tablet:p-4",
+        "max-tablet:p-4",
+        "not-tablet:p-4",
+        "@box:p-4",
+        "@min-box:p-4",
+        "@max-box:p-4",
+    ] {
+        assert!(
+            good_ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .expect("valid custom theme variant must pass CURRENT")
+                .is_some(),
+            "valid custom theme variant must compile: `{cand}`"
+        );
+    }
 }

@@ -504,6 +504,14 @@ fn tokens_contain_var_call(tokens: &[SpannedToken]) -> bool {
         .any(|t| matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("var")))
 }
 
+fn starts_with_from_ident(tokens: &[SpannedToken]) -> bool {
+    tokens
+        .iter()
+        .map(|t| &t.token)
+        .find(|t| !matches!(t, CssToken::Whitespace))
+        .is_some_and(|t| matches!(t, CssToken::Ident(kw) if kw.eq_ignore_ascii_case("from")))
+}
+
 fn space_slice(v: &CssValue) -> Option<&[CssValue]> {
     match v {
         CssValue::List {
@@ -648,6 +656,27 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
     true
 }
 
+fn is_angle_only_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
+        }
+        CssValue::Calc(expr) => matches!(infer_color_calc_type(expr), Some(CalcChannelType::Angle)),
+        _ => false,
+    }
+}
+
+fn is_legacy_hsl_percent_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Calc(expr) => matches!(
+            infer_color_calc_type(expr),
+            Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
+        ),
+        _ => false,
+    }
+}
+
 fn check_channel_sequence(
     channels: &[CssValue],
     grammar: ChannelGrammar,
@@ -657,10 +686,37 @@ fn check_channel_sequence(
     let slots = grammar.slots();
     let mut saw_var = prefix_has_var;
     let mut leading_fixed = 0usize;
+    let mut non_var_seen = 0usize;
+    let mut angle_only_seen = false;
+    let mut after_last_slot_angle = false;
+    let mut saw_var_after_last_slot_angle = false;
+    let mut non_var_after_last_slot_angle = 0usize;
     for (idx, tok) in channels.iter().enumerate() {
         if matches!(tok, CssValue::Var { .. }) {
             saw_var = true;
+            if after_last_slot_angle {
+                saw_var_after_last_slot_angle = true;
+            }
             continue;
+        }
+        if after_last_slot_angle {
+            // `oklch`/`lch` 中色相角位于第 3 槽，其后若还有非 `var()` 记号则只能是经 `var()` 引入 `/` 后的单个 alpha。
+            non_var_after_last_slot_angle += 1;
+            if !saw_var_after_last_slot_angle
+                || non_var_after_last_slot_angle > 1
+                || !is_valid_slot_token(tok, ChannelSlot::NumPct, false, rel_keywords)
+            {
+                return false;
+            }
+        }
+        if is_angle_only_token(tok) {
+            if angle_only_seen || (slots[0] == ChannelSlot::AngleNum && non_var_seen >= 1) {
+                return false;
+            }
+            angle_only_seen = true;
+            if slots[2] == ChannelSlot::AngleNum {
+                after_last_slot_angle = true;
+            }
         }
         if !saw_var {
             let Some(&slot) = slots.get(idx) else {
@@ -678,6 +734,7 @@ fn check_channel_sequence(
         } else if !is_valid_any_channel_token(tok, grammar, false, rel_keywords) {
             return false;
         }
+        non_var_seen += 1;
     }
     true
 }
@@ -726,6 +783,40 @@ fn validate_space_channel_body(
         let channels_has_var = prefix_has_var || channels.iter().any(is_var);
         if !channels_has_var && channels.len() != 3 {
             return false;
+        }
+        let non_var_indices: Vec<usize> = channels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| (!is_var(it)).then_some(i))
+            .collect();
+        if non_var_indices.len() == 4 {
+            // 无字面 `/` 却有 4 个非 `var()` 记号时，必由第 3、4 项之间的 `var()` 补出 `/`，
+            // 且 4 项分别固定对应 3 个通道槽与 alpha 槽。
+            if non_var_indices[3] <= non_var_indices[2] + 1 {
+                return false;
+            }
+            let slots = grammar.slots();
+            return is_valid_slot_token(
+                &channels[non_var_indices[0]],
+                slots[0],
+                false,
+                rel_keywords,
+            ) && is_valid_slot_token(
+                &channels[non_var_indices[1]],
+                slots[1],
+                false,
+                rel_keywords,
+            ) && is_valid_slot_token(
+                &channels[non_var_indices[2]],
+                slots[2],
+                false,
+                rel_keywords,
+            ) && is_valid_slot_token(
+                &channels[non_var_indices[3]],
+                ChannelSlot::NumPct,
+                false,
+                rel_keywords,
+            );
         }
         check_channel_sequence(channels, grammar, prefix_has_var, rel_keywords)
     }
@@ -804,7 +895,7 @@ fn parse_channel_color_or_var(
     let allow_comma_syntax = matches!(grammar, ChannelGrammar::Rgb | ChannelGrammar::Hsl);
     match strict_parse(inner, offset, depth) {
         Ok(val) => Ok(val),
-        Err(err) if tokens_contain_var_call(inner) => {
+        Err(err) if tokens_contain_var_call(inner) || starts_with_from_ident(inner) => {
             let generic = crate::value::parse_generic_function_args(name, inner, offset, depth)?;
             let CssValue::Function { ref args, .. } = generic else {
                 return Err(err);
@@ -834,10 +925,18 @@ fn parse_channel_color_or_var(
                     return Err(err);
                 }
                 let mut saw_var = false;
+                let mut non_var_seen = 0usize;
+                let mut angle_only_seen = false;
                 for it in items0 {
                     if matches!(it, CssValue::Var { .. }) {
                         saw_var = true;
                         continue;
+                    }
+                    if is_angle_only_token(it) {
+                        if angle_only_seen || non_var_seen >= 1 {
+                            return Err(err);
+                        }
+                        angle_only_seen = true;
                     }
                     let ok = if grammar == ChannelGrammar::Hsl {
                         if !saw_var {
@@ -851,6 +950,16 @@ fn parse_channel_color_or_var(
                     if !ok {
                         return Err(err);
                     }
+                    non_var_seen += 1;
+                }
+                // 当 `items0` 无 `var()` 时，`hsl()` 逗号后的首项固定为饱和度 S，必须为 `<percentage>`。
+                if grammar == ChannelGrammar::Hsl
+                    && !saw_var
+                    && let Some(first1) = items1.first()
+                    && !matches!(first1, CssValue::Var { .. })
+                    && !is_legacy_hsl_percent_token(first1)
+                {
+                    return Err(err);
                 }
                 // 逗号之后仅可能是 S/L/G/B/Alpha，绝不可能是色相角。
                 if !items1
@@ -1054,6 +1163,22 @@ mod tests {
             "oklch(0.5 0.1 120 / 0.5 0.5 var(--x))",
             "rgb(1 2 var(--x), 0)",
             "hsl(120deg 50% 50% var(--x) 120deg)",
+            "rgb(from red 10px 20px 30px)",
+            "hsl(from red 50% s l)",
+            "oklch(from red 120deg c h)",
+            "rgb(from red r g)",
+            "rgb(from red r g b / )",
+            "hsl(120deg var(--x) 120deg)",
+            "hsl(0 var(--x) 120deg)",
+            "hsl(120deg var(--x) 120deg, var(--y))",
+            "hsl(from var(--c) 50% 50% 120deg)",
+            "hsl(var(--x) 120deg 120deg)",
+            "oklch(var(--x) 120deg 120deg)",
+            "hsl(120deg, 50 var(--x))",
+            "rgb(1 var(--x) 2 3 4)",
+            "rgb(1 2 var(--x) 3 4)",
+            "oklch(0.5 0.1 var(--x) 120 0.5)",
+            "oklch(var(--l) 120deg 0.5)",
         ] {
             assert!(
                 parse_value(bad).is_err(),
@@ -1069,9 +1194,17 @@ mod tests {
             "rgb(1 2 3 var(--x) 0.5)",
             "rgb(1 2 3 / 0.5 var(--x))",
             "hsl(200deg, var(--sl))",
+            "hsl(120deg, 50% var(--x))",
             "hsl(var(--h) 120deg var(--sl))",
             "hsl(var(--h), 50)",
             "oklch(var(--channels))",
+            "oklch(var(--l) 120deg var(--slash) 0.5)",
+            "oklch(var(--l) 120deg / 50%)",
+            "rgb(from red r g b)",
+            "rgb(from rgb(0 0 0 / 0.1) r g b / 50%)",
+            "rgb(from currentcolor r g b)",
+            "hsl(from red h s l / alpha)",
+            "oklch(from red l c h / 50%)",
             "rgb(from var(--c))",
             "rgb(from var(--c) var(--ch))",
             "rgb(from var(--c) r g b / r)",

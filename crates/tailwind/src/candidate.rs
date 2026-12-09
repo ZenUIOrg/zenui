@@ -954,6 +954,12 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     if zenui_css::lexer::has_top_level_semicolon(&stem) {
         return None;
     }
+    // 同步校验尾部 `-[...]` / `-(...)` 任意值组中的顶层分号与自定义属性格式，保持独立 `parse_candidate` 与 `DesignSystem` 一致。
+    if let Some(trailing) = trailing_arbitrary_value_group(&stem)
+        && parse_candidate_value(trailing).is_none()
+    {
+        return None;
+    }
 
     Some((
         UtilityCandidate::Utility {
@@ -964,6 +970,51 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         },
         important,
     ))
+}
+
+fn trailing_arbitrary_value_group(stem: &str) -> Option<&str> {
+    if !(stem.ends_with(']') || stem.ends_with(')')) {
+        return None;
+    }
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in stem.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '-' if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => {
+                let rest = &stem[idx + 1..];
+                if (rest.starts_with('[') && is_single_bracket_group(rest))
+                    || (rest.starts_with('(') && is_single_paren_group(rest))
+                {
+                    return Some(rest);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {

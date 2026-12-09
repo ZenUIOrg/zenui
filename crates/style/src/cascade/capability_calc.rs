@@ -22,6 +22,8 @@ pub(super) enum CalcExpected {
     NumberPercentage,
     /// 角度（如 `rotate`、`skew`、色相角）。
     Angle,
+    /// 角度或百分比（如 `conic-gradient()` 色标位置）。
+    AnglePercentage,
     /// 时间（如 `transition-duration`、`transition` 简写中的时长）。
     Time,
     /// 纯百分比（如 `color-mix()` 混合比例）。
@@ -35,6 +37,7 @@ enum CalcType {
     Length,
     LengthPercentage,
     Angle,
+    AnglePercentage,
     Time,
     /// 含 `var(...)`，具体单位在 resolve 阶段展开后确定。
     Dynamic,
@@ -78,6 +81,10 @@ fn matches_expected(ty: CalcType, expected: CalcExpected) -> bool {
             )
         }
         CalcExpected::Angle => matches!(ty, CalcType::Angle | CalcType::Dynamic),
+        CalcExpected::AnglePercentage => matches!(
+            ty,
+            CalcType::Angle | CalcType::Percentage | CalcType::AnglePercentage | CalcType::Dynamic
+        ),
         CalcExpected::Time => matches!(ty, CalcType::Time | CalcType::Dynamic),
         CalcExpected::Percentage => matches!(ty, CalcType::Percentage | CalcType::Dynamic),
     }
@@ -96,6 +103,10 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
         | (T::Percentage, T::Length)
         | (T::LengthPercentage, T::Length | T::Percentage | T::LengthPercentage)
         | (T::Length | T::Percentage, T::LengthPercentage) => Some(T::LengthPercentage),
+        (T::Angle, T::Percentage)
+        | (T::Percentage, T::Angle)
+        | (T::AnglePercentage, T::Angle | T::Percentage | T::AnglePercentage)
+        | (T::Angle | T::Percentage, T::AnglePercentage) => Some(T::AnglePercentage),
         // CSS Values 4 无可加 `<number-percentage>` 类型，`number + percentage` 属于类型错误。
         _ => None,
     }
