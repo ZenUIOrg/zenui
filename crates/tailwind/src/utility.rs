@@ -19,9 +19,9 @@ use crate::order::{
     compute_property_sort,
 };
 use crate::utility_capability::{
-    VariantCtx, check_ast_nodes_capability, check_utility_data_type_hints,
-    check_variant_capability_ctx, eval_variant_supports, prune_inactive_supports_ast,
-    variant_supports_active, variant_wraps_at_rule,
+    ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
+    check_utility_data_type_hints, check_variant_capability_ctx, eval_variant_supports,
+    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
@@ -41,12 +41,14 @@ const MAX_CACHED_INVALID_VARIANTS: usize = 4_096;
 pub struct CompiledCandidate {
     /// 原始候选类名。
     pub raw: String,
-    /// 解析后的候选结构（含变体链、工具主体与 `!important`）。
+    /// 解析后的候选结构（含变体链与工具主体及 `!important`）。
     pub candidate: Candidate,
     /// 展开出的工具主体 CSS AST 节点（含 `before:`/`after:` 注入的 `content` 声明）。
     pub nodes: Vec<AstNode>,
     /// 属性排序键（供 `get_class_order` 与层内排序使用）。
     pub property_sort: PropertySort,
+    /// 编译期从设计系统主题快照的命名断点与容器查询阈值，供 `check_capability` 闭默认校验。
+    resolved_thresholds: ResolvedVariantThresholds,
 }
 
 impl CompiledCandidate {
@@ -79,14 +81,6 @@ impl CompiledCandidate {
     /// `container-type` 或活动分支展开出的任一 CSS 规则/声明不被能力矩阵接受时返回
     /// [`CapabilityError`]。
     pub fn check_capability(&self, matrix: CapabilityMatrix) -> Result<(), CapabilityError> {
-        self.check_capability_with_registry(matrix, None)
-    }
-
-    pub(crate) fn check_capability_with_registry(
-        &self,
-        matrix: CapabilityMatrix,
-        registry: Option<&VariantRegistry>,
-    ) -> Result<(), CapabilityError> {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return Ok(());
         }
@@ -109,8 +103,9 @@ impl CompiledCandidate {
         if !all_supports_active {
             return Ok(());
         }
+        let lookup = VariantThresholdLookup::Snapshot(&self.resolved_thresholds);
         for variant in &self.candidate.variants {
-            check_variant_capability_ctx(variant, matrix, VariantCtx::default(), registry)?;
+            check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
         }
         check_ast_nodes_capability(&self.nodes, matrix, has_dynamic_variant)?;
         check_utility_data_type_hints(&self.candidate.utility, &self.nodes)
@@ -457,7 +452,10 @@ impl DesignSystem {
             }
             Variant::Compound { root, variant, .. } => {
                 if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                    && variant_wraps_at_rule(variant, Some(&self.variants))
+                    && variant_wraps_at_rule(
+                        variant,
+                        VariantThresholdLookup::Registry(&self.variants),
+                    )
                 {
                     return false;
                 }
@@ -505,11 +503,14 @@ impl DesignSystem {
                 .unwrap_or(nodes.len());
             nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
         }
+        let resolved_thresholds =
+            ResolvedVariantThresholds::collect_from(&candidate.variants, &self.variants);
         Some(CompiledCandidate {
             raw: raw.to_owned(),
             candidate,
             nodes,
             property_sort,
+            resolved_thresholds,
         })
     }
 
@@ -531,7 +532,7 @@ impl DesignSystem {
         let Some(mut compiled) = self.compile_candidate(raw) else {
             return Ok(None);
         };
-        compiled.check_capability_with_registry(matrix, Some(&self.variants))?;
+        compiled.check_capability(matrix)?;
         if matrix.profile() == CapabilityProfile::Current {
             if !compiled.supports_active(matrix) {
                 compiled.nodes.clear();

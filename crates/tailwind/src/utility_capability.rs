@@ -24,6 +24,99 @@ pub(crate) struct VariantCtx {
     pub(crate) in_selector_compound: bool,
 }
 
+/// 候选编译期从 `VariantRegistry` 捕获的命名断点与容器查询阈值快照，
+/// 使独立的 `CompiledCandidate::check_capability` 与 `DesignSystem::compile_checked`
+/// 走同一套闭默认（fail-closed）校验路径。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedVariantThresholds {
+    breakpoints: Vec<(String, String)>,
+    containers: Vec<(String, String)>,
+}
+
+impl ResolvedVariantThresholds {
+    pub(crate) fn collect_from(variants: &[Variant], registry: &VariantRegistry) -> Self {
+        let mut out = Self::default();
+        for variant in variants {
+            out.collect_variant(variant, registry);
+        }
+        out
+    }
+
+    fn collect_variant(&mut self, variant: &Variant, registry: &VariantRegistry) {
+        match variant {
+            Variant::Static { root } => {
+                if let Some(val) = registry.breakpoint_value(root)
+                    && !self.breakpoints.iter().any(|(k, _)| k == root)
+                {
+                    self.breakpoints.push((root.clone(), val.to_owned()));
+                }
+            }
+            Variant::Functional {
+                root,
+                value: Some(val),
+                ..
+            } if (root == "min" || root == "max") && val.kind == VariantValueKind::Named => {
+                if let Some(threshold) = registry.breakpoint_value(&val.value)
+                    && !self.breakpoints.iter().any(|(k, _)| k == &val.value)
+                {
+                    self.breakpoints
+                        .push((val.value.clone(), threshold.to_owned()));
+                }
+            }
+            Variant::Functional {
+                root,
+                value: Some(val),
+                ..
+            } if matches!(root.as_str(), "@" | "@min" | "@max")
+                && val.kind == VariantValueKind::Named =>
+            {
+                if let Some(threshold) = registry.container_value(&val.value)
+                    && !self.containers.iter().any(|(k, _)| k == &val.value)
+                {
+                    self.containers
+                        .push((val.value.clone(), threshold.to_owned()));
+                }
+            }
+            Variant::Compound { variant, .. } => self.collect_variant(variant, registry),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn breakpoint_value(&self, key: &str) -> Option<&str> {
+        self.breakpoints
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+
+    pub(crate) fn container_value(&self, key: &str) -> Option<&str> {
+        self.containers
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VariantThresholdLookup<'a> {
+    Registry(&'a VariantRegistry),
+    Snapshot(&'a ResolvedVariantThresholds),
+}
+
+impl<'a> VariantThresholdLookup<'a> {
+    fn breakpoint_value(self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Registry(reg) => reg.breakpoint_value(key),
+            Self::Snapshot(snap) => snap.breakpoint_value(key),
+        }
+    }
+
+    fn container_value(self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Registry(reg) => reg.container_value(key),
+            Self::Snapshot(snap) => snap.container_value(key),
+        }
+    }
+}
+
 /// 判断文本经 CSS 词法化后是否以 `@keyword` 开头（正确处理前导注释与 CSS 转义）。
 fn starts_with_at_keyword(raw: &str) -> bool {
     let trimmed = raw.trim_ascii();
@@ -82,7 +175,7 @@ fn extract_at_rule_prelude<'a>(
     Ok((kw.to_ascii_lowercase(), params))
 }
 
-fn is_static_at_rule_variant_name(root: &str, registry: Option<&VariantRegistry>) -> bool {
+fn is_static_at_rule_variant_name(root: &str, lookup: VariantThresholdLookup<'_>) -> bool {
     if matches!(
         root,
         "motion-safe"
@@ -107,15 +200,12 @@ fn is_static_at_rule_variant_name(root: &str, registry: Option<&VariantRegistry>
     ) {
         return true;
     }
-    match registry {
-        Some(reg) => reg.breakpoint_value(root).is_some(),
-        None => matches!(root, "sm" | "md" | "lg" | "xl" | "2xl"),
-    }
+    lookup.breakpoint_value(root).is_some()
 }
 
 /// 判断变体或其嵌套内层是否为 at-rule 条件（`@media`/`@container`/`@supports`/`@starting-style`、
 /// 断点或媒体静态变体），用于阻止 `group-*`/`peer-*`/`has-*`/`in-*` 包裹非选择器条件。
-pub(crate) fn variant_wraps_at_rule(v: &Variant, registry: Option<&VariantRegistry>) -> bool {
+pub(crate) fn variant_wraps_at_rule(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
         Variant::Functional { root, .. } => {
             matches!(
@@ -124,8 +214,8 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, registry: Option<&VariantRegist
             )
         }
         Variant::Arbitrary { selector, .. } => starts_with_at_keyword(selector),
-        Variant::Static { root } => is_static_at_rule_variant_name(root, registry),
-        Variant::Compound { variant, .. } => variant_wraps_at_rule(variant, registry),
+        Variant::Static { root } => is_static_at_rule_variant_name(root, lookup),
+        Variant::Compound { variant, .. } => variant_wraps_at_rule(variant, lookup),
     }
 }
 
@@ -371,7 +461,7 @@ pub(crate) fn check_variant_capability_ctx(
     variant: &Variant,
     matrix: CapabilityMatrix,
     ctx: VariantCtx,
-    registry: Option<&VariantRegistry>,
+    lookup: VariantThresholdLookup<'_>,
 ) -> Result<(), CapabilityError> {
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
@@ -412,7 +502,7 @@ pub(crate) fn check_variant_capability_ctx(
                 },
             )),
             _ => {
-                if let Some(threshold) = registry.and_then(|reg| reg.breakpoint_value(root)) {
+                if let Some(threshold) = lookup.breakpoint_value(root) {
                     check_single_length_condition(
                         threshold,
                         "@media",
@@ -428,7 +518,7 @@ pub(crate) fn check_variant_capability_ctx(
         },
         Variant::Compound { root, variant, .. } => {
             if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                && variant_wraps_at_rule(variant, registry)
+                && variant_wraps_at_rule(variant, lookup)
             {
                 return Err(CapabilityError::new(
                     format!("{root}-*"),
@@ -498,7 +588,7 @@ pub(crate) fn check_variant_capability_ctx(
                 in_selector_compound: ctx.in_selector_compound
                     || matches!(root.as_str(), "group" | "peer" | "has" | "in"),
             };
-            check_variant_capability_ctx(variant, matrix, next_ctx, registry)
+            check_variant_capability_ctx(variant, matrix, next_ctx, lookup)
         }
         Variant::Arbitrary { selector, .. } => {
             check_arbitrary_variant(selector, matrix, ctx.in_has)
@@ -507,7 +597,7 @@ pub(crate) fn check_variant_capability_ctx(
             root,
             value,
             modifier,
-        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix, registry),
+        } => check_functional_variant(root, value.as_ref(), modifier.as_ref(), matrix, lookup),
     }
 }
 
@@ -768,7 +858,7 @@ fn check_functional_variant(
     value: Option<&VariantValue>,
     modifier: Option<&VariantModifier>,
     matrix: CapabilityMatrix,
-    registry: Option<&VariantRegistry>,
+    lookup: VariantThresholdLookup<'_>,
 ) -> Result<(), CapabilityError> {
     let Some(val) = value else {
         return Err(CapabilityError::new(
@@ -814,21 +904,26 @@ fn check_functional_variant(
             let op = if root == "min" { ">=" } else { "<" };
             let threshold = match val.kind {
                 VariantValueKind::Arbitrary => Some(val.value.as_str()),
-                VariantValueKind::Named => {
-                    registry.and_then(|reg| reg.breakpoint_value(&val.value))
-                }
+                VariantValueKind::Named => lookup.breakpoint_value(&val.value),
             };
-            if let Some(len) = threshold {
-                check_single_length_condition(
-                    len,
-                    "@media",
-                    op,
-                    &label,
-                    "invalid breakpoint length in `min-*`/`max-*` variant",
-                    "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
-                    matrix,
-                )?;
-            }
+            let Some(len) = threshold else {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "unresolved theme breakpoint in `min-*`/`max-*` variant",
+                        suggestion: "define `--breakpoint-*` in theme or use an arbitrary length such as `min-[40rem]`",
+                    },
+                ));
+            };
+            check_single_length_condition(
+                len,
+                "@media",
+                op,
+                &label,
+                "invalid breakpoint length in `min-*`/`max-*` variant",
+                "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
+                matrix,
+            )?;
             Ok(())
         }
         "@" | "@min" | "@max" => {
@@ -847,19 +942,26 @@ fn check_functional_variant(
             let op = if root == "@max" { "<" } else { ">=" };
             let threshold = match val.kind {
                 VariantValueKind::Arbitrary => Some(val.value.as_str()),
-                VariantValueKind::Named => registry.and_then(|reg| reg.container_value(&val.value)),
+                VariantValueKind::Named => lookup.container_value(&val.value),
             };
-            if let Some(len) = threshold {
-                check_single_length_condition(
-                    len,
-                    "@container",
-                    op,
-                    &label,
-                    "invalid container query length",
-                    "provide a single static CSS length such as `@[30rem]`",
-                    matrix,
-                )?;
-            }
+            let Some(len) = threshold else {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "unresolved theme container threshold in `@*` variant",
+                        suggestion: "define `--container-*` in theme or use an arbitrary length such as `@[30rem]`",
+                    },
+                ));
+            };
+            check_single_length_condition(
+                len,
+                "@container",
+                op,
+                &label,
+                "invalid container query length",
+                "provide a single static CSS length such as `@[30rem]`",
+                matrix,
+            )?;
             Ok(())
         }
         "supports" => {

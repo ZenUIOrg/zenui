@@ -551,35 +551,38 @@ enum ChannelGrammar {
     Oklch,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChannelSlot {
+/// CSS Color 4/5 通道槽位文法种类（供空间与逗号通道可达性 NFA 共享）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorChannelSlot {
+    /// `<number> | <percentage>`（空格语法下可含 `none` 与相对颜色关键字）。
     NumPct,
+    /// `<angle> | <number>`（`hsl`/`hwb`/`oklch`/`lch` 的色相槽）。
     AngleNum,
+    /// 纯 `<number>`（传统逗号 `rgb()` 全数值分支）。
+    NumOnly,
+    /// 纯 `<percentage>`（传统逗号 `rgb()` 全百分比分支与 `hsl()` 的 S/L 槽）。
+    PctOnly,
 }
 
 impl ChannelGrammar {
-    const fn slots(self) -> [ChannelSlot; 3] {
+    const fn slots(self) -> [ColorChannelSlot; 3] {
         match self {
             Self::Rgb => [
-                ChannelSlot::NumPct,
-                ChannelSlot::NumPct,
-                ChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
             ],
             Self::Hsl => [
-                ChannelSlot::AngleNum,
-                ChannelSlot::NumPct,
-                ChannelSlot::NumPct,
+                ColorChannelSlot::AngleNum,
+                ColorChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
             ],
             Self::Oklch => [
-                ChannelSlot::NumPct,
-                ChannelSlot::NumPct,
-                ChannelSlot::AngleNum,
+                ColorChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
+                ColorChannelSlot::AngleNum,
             ],
         }
-    }
-
-    const fn has_angle_slot(self) -> bool {
-        matches!(self, Self::Hsl | Self::Oklch)
     }
 
     const fn rel_keywords(self) -> &'static [&'static str] {
@@ -591,9 +594,197 @@ impl ChannelGrammar {
     }
 }
 
+/// 用 6 状态位掩码 NFA 判定 CSS Color 4/5 空格语法通道序列（含可选字面 `/` 与 `var()`）是否存在合法展开。
+///
+/// 状态集合 `{S0, S1, S2, DONE3, AFTER_SLASH, DONE4}` 按线性顺序编码为 6 位掩码；
+/// 每个 `var()` 沿合法槽位做传递闭包（存在字面 `/` 时禁止 `var()` 再引入第二个 `/`），
+/// 从而同时保证左端、右端、中间槽位与数量上界的完备性与可靠性。
+pub fn check_color_space_nfa(
+    channels: &[CssValue],
+    after_slash: Option<&[CssValue]>,
+    slots: [ColorChannelSlot; 3],
+    prefix_has_var: bool,
+    matches_slot: impl Fn(&CssValue, ColorChannelSlot) -> bool,
+) -> bool {
+    const S0: u8 = 1 << 0;
+    const S1: u8 = 1 << 1;
+    const S2: u8 = 1 << 2;
+    const DONE3: u8 = 1 << 3;
+    const AFTER_SLASH: u8 = 1 << 4;
+    const DONE4: u8 = 1 << 5;
+    const PRE_MASK: u8 = S0 | S1 | S2 | DONE3;
+    const ALL_MASK: u8 = PRE_MASK | AFTER_SLASH | DONE4;
+
+    let var_closure = |mask: u8, allow_slash: bool| -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        if allow_slash {
+            let low = mask.trailing_zeros();
+            mask | (ALL_MASK & !((1u8 << low) - 1))
+        } else {
+            let mut out = mask;
+            let pre = out & PRE_MASK;
+            if pre != 0 {
+                let low = pre.trailing_zeros();
+                out |= PRE_MASK & !((1u8 << low) - 1);
+            }
+            if out & AFTER_SLASH != 0 {
+                out |= DONE4;
+            }
+            out
+        }
+    };
+
+    let step_token = |mask: u8, tok: &CssValue, allow_slash: bool| -> u8 {
+        if matches!(tok, CssValue::Var { .. }) {
+            return var_closure(mask, allow_slash);
+        }
+        let mut next = 0u8;
+        if mask & S0 != 0 && matches_slot(tok, slots[0]) {
+            next |= S1;
+        }
+        if mask & S1 != 0 && matches_slot(tok, slots[1]) {
+            next |= S2;
+        }
+        if mask & S2 != 0 && matches_slot(tok, slots[2]) {
+            next |= DONE3;
+        }
+        if mask & AFTER_SLASH != 0 && matches_slot(tok, ColorChannelSlot::NumPct) {
+            next |= DONE4;
+        }
+        next
+    };
+
+    let allow_slash = after_slash.is_none();
+    let mut state = if prefix_has_var {
+        var_closure(S0, allow_slash)
+    } else {
+        S0
+    };
+    for tok in channels {
+        state = step_token(state, tok, allow_slash);
+        if state == 0 {
+            return false;
+        }
+    }
+    if let Some(after) = after_slash {
+        if after.is_empty() || state & DONE3 == 0 {
+            return false;
+        }
+        state = AFTER_SLASH;
+        for tok in after {
+            state = step_token(state, tok, false);
+            if state == 0 {
+                return false;
+            }
+        }
+        state & DONE4 != 0
+    } else {
+        state & (DONE3 | DONE4) != 0
+    }
+}
+
+/// 用 8 状态位掩码 NFA 判定传统逗号 `rgb()`/`rgba()`/`hsl()`/`hsla()`（2–4 段含直接 `var()`）
+/// 是否存在合法展开：对 `hsl` 强制 `[AngleNum, PctOnly, PctOnly, NumPct]`，对 `rgb` 分别检测
+/// 全数值与全百分比两种模式（alpha 槽均接受 `NumPct`）。
+pub fn check_color_legacy_comma_nfa(
+    args: &[CssValue],
+    is_hsl: bool,
+    matches_slot: impl Fn(&CssValue, ColorChannelSlot) -> bool,
+) -> bool {
+    const E0: u8 = 1 << 0;
+    const F0: u8 = 1 << 1;
+    const E1: u8 = 1 << 2;
+    const F1: u8 = 1 << 3;
+    const E2: u8 = 1 << 4;
+    const F2: u8 = 1 << 5;
+    const E3: u8 = 1 << 6;
+    const F3: u8 = 1 << 7;
+
+    if !(2..=4).contains(&args.len())
+        || args.iter().any(value_has_top_level_slash)
+        || !args.iter().any(has_direct_var)
+    {
+        return false;
+    }
+
+    let run_mode = |slots: [ColorChannelSlot; 4]| -> bool {
+        let mut state: u8 = E0;
+        for (arg_idx, arg) in args.iter().enumerate() {
+            if arg_idx > 0 {
+                let mut after_comma = 0u8;
+                if state & F0 != 0 {
+                    after_comma |= E1;
+                }
+                if state & F1 != 0 {
+                    after_comma |= E2;
+                }
+                if state & F2 != 0 {
+                    after_comma |= E3;
+                }
+                state = after_comma;
+                if state == 0 {
+                    return false;
+                }
+            }
+            let Some(items) = space_slice(arg) else {
+                return false;
+            };
+            for tok in items {
+                if matches!(tok, CssValue::Var { .. }) {
+                    // `var()` 可展开为空白、当前槽值、逗号及任意后续槽值，闭包即全部高位状态。
+                    let low = state.trailing_zeros();
+                    state |= !((1u8 << low) - 1);
+                } else {
+                    let mut next = 0u8;
+                    if state & E0 != 0 && matches_slot(tok, slots[0]) {
+                        next |= F0;
+                    }
+                    if state & E1 != 0 && matches_slot(tok, slots[1]) {
+                        next |= F1;
+                    }
+                    if state & E2 != 0 && matches_slot(tok, slots[2]) {
+                        next |= F2;
+                    }
+                    if state & E3 != 0 && matches_slot(tok, slots[3]) {
+                        next |= F3;
+                    }
+                    state = next;
+                    if state == 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        state & (F2 | F3) != 0
+    };
+
+    if is_hsl {
+        run_mode([
+            ColorChannelSlot::AngleNum,
+            ColorChannelSlot::PctOnly,
+            ColorChannelSlot::PctOnly,
+            ColorChannelSlot::NumPct,
+        ])
+    } else {
+        run_mode([
+            ColorChannelSlot::NumOnly,
+            ColorChannelSlot::NumOnly,
+            ColorChannelSlot::NumOnly,
+            ColorChannelSlot::NumPct,
+        ]) || run_mode([
+            ColorChannelSlot::PctOnly,
+            ColorChannelSlot::PctOnly,
+            ColorChannelSlot::PctOnly,
+            ColorChannelSlot::NumPct,
+        ])
+    }
+}
+
 fn is_valid_slot_token(
     v: &CssValue,
-    slot: ChannelSlot,
+    slot: ColorChannelSlot,
     legacy_comma: bool,
     rel_keywords: Option<&[&str]>,
 ) -> bool {
@@ -603,222 +794,44 @@ fn is_valid_slot_token(
             (!legacy_comma && kw.eq_ignore_ascii_case("none"))
                 || rel_keywords.is_some_and(|kws| kws.iter().any(|k| kw.eq_ignore_ascii_case(k)))
         }
-        CssValue::Number(n) => n.is_finite(),
-        CssValue::Percentage(p) => matches!(slot, ChannelSlot::NumPct) && p.is_finite(),
+        CssValue::Number(n) => {
+            n.is_finite()
+                && matches!(
+                    slot,
+                    ColorChannelSlot::NumPct
+                        | ColorChannelSlot::AngleNum
+                        | ColorChannelSlot::NumOnly
+                )
+        }
+        CssValue::Percentage(p) => {
+            p.is_finite() && matches!(slot, ColorChannelSlot::NumPct | ColorChannelSlot::PctOnly)
+        }
         CssValue::Dimension { value, unit } => {
-            matches!(slot, ChannelSlot::AngleNum)
+            matches!(slot, ColorChannelSlot::AngleNum)
                 && value.is_finite()
                 && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
         }
         CssValue::Calc(expr) => matches!(
             (slot, infer_color_calc_type(expr)),
             (
-                ChannelSlot::NumPct,
+                ColorChannelSlot::NumPct,
                 Some(
                     CalcChannelType::Number
                         | CalcChannelType::Percentage
                         | CalcChannelType::Dynamic,
                 ),
             ) | (
-                ChannelSlot::AngleNum,
+                ColorChannelSlot::AngleNum,
                 Some(CalcChannelType::Angle | CalcChannelType::Number | CalcChannelType::Dynamic),
+            ) | (
+                ColorChannelSlot::NumOnly,
+                Some(CalcChannelType::Number | CalcChannelType::Dynamic),
+            ) | (
+                ColorChannelSlot::PctOnly,
+                Some(CalcChannelType::Percentage | CalcChannelType::Dynamic),
             )
         ),
         _ => false,
-    }
-}
-
-fn is_valid_any_channel_token(
-    v: &CssValue,
-    grammar: ChannelGrammar,
-    legacy_comma: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    is_valid_slot_token(v, ChannelSlot::NumPct, legacy_comma, rel_keywords)
-        || (grammar.has_angle_slot()
-            && is_valid_slot_token(v, ChannelSlot::AngleNum, legacy_comma, rel_keywords))
-}
-
-fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: usize) -> bool {
-    let mut total = 0usize;
-    let mut run = 0usize;
-    for it in items {
-        if matches!(it, CssValue::Var { .. }) {
-            run = 0;
-        } else {
-            total += 1;
-            run += 1;
-            if total > max_total || run > max_contiguous {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn is_angle_only_token(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => {
-            value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
-        }
-        CssValue::Calc(expr) => matches!(infer_color_calc_type(expr), Some(CalcChannelType::Angle)),
-        _ => false,
-    }
-}
-
-fn is_legacy_hsl_percent_token(v: &CssValue) -> bool {
-    match v {
-        CssValue::Percentage(p) => p.is_finite(),
-        CssValue::Calc(expr) => matches!(
-            infer_color_calc_type(expr),
-            Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
-        ),
-        _ => false,
-    }
-}
-
-fn check_channel_sequence(
-    channels: &[CssValue],
-    grammar: ChannelGrammar,
-    prefix_has_var: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    let slots = grammar.slots();
-    let mut saw_var = prefix_has_var;
-    let mut leading_fixed = 0usize;
-    let mut non_var_seen = 0usize;
-    let mut angle_only_seen = false;
-    let mut after_last_slot_angle = false;
-    let mut saw_var_after_last_slot_angle = false;
-    let mut non_var_after_last_slot_angle = 0usize;
-    for (idx, tok) in channels.iter().enumerate() {
-        if matches!(tok, CssValue::Var { .. }) {
-            saw_var = true;
-            if after_last_slot_angle {
-                saw_var_after_last_slot_angle = true;
-            }
-            continue;
-        }
-        if after_last_slot_angle {
-            // `oklch`/`lch` 中色相角位于第 3 槽，其后若还有非 `var()` 记号则只能是经 `var()` 引入 `/` 后的单个 alpha。
-            non_var_after_last_slot_angle += 1;
-            if !saw_var_after_last_slot_angle
-                || non_var_after_last_slot_angle > 1
-                || !is_valid_slot_token(tok, ChannelSlot::NumPct, false, rel_keywords)
-            {
-                return false;
-            }
-        }
-        if is_angle_only_token(tok) {
-            if angle_only_seen || (slots[0] == ChannelSlot::AngleNum && non_var_seen >= 1) {
-                return false;
-            }
-            angle_only_seen = true;
-            if slots[2] == ChannelSlot::AngleNum {
-                after_last_slot_angle = true;
-            }
-        }
-        if !saw_var {
-            let Some(&slot) = slots.get(idx) else {
-                return false;
-            };
-            if !is_valid_slot_token(tok, slot, false, rel_keywords) {
-                return false;
-            }
-            leading_fixed += 1;
-        } else if leading_fixed == 3 {
-            // 前 3 个显式通道槽已填满，后续非 `var()` 记号仅可能是经 `var()` 引入 `/` 后的 alpha。
-            if !is_valid_slot_token(tok, ChannelSlot::NumPct, false, rel_keywords) {
-                return false;
-            }
-        } else if !is_valid_any_channel_token(tok, grammar, false, rel_keywords) {
-            return false;
-        }
-        non_var_seen += 1;
-    }
-    true
-}
-
-fn validate_space_channel_body(
-    channels: &[CssValue],
-    after_slash: Option<&[CssValue]>,
-    grammar: ChannelGrammar,
-    prefix_has_var: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    let is_var = |v: &CssValue| matches!(v, CssValue::Var { .. });
-    if let Some(after) = after_slash {
-        if after.is_empty()
-            || !check_non_var_bounds(channels, 3, 3)
-            || !check_non_var_bounds(after, 1, 1)
-        {
-            return false;
-        }
-        let channels_has_var = prefix_has_var || channels.iter().any(is_var);
-        if (!channels_has_var && channels.len() != 3)
-            || !check_channel_sequence(channels, grammar, prefix_has_var, rel_keywords)
-        {
-            return false;
-        }
-        // 含显式 `/` 时 `channels` 展开后恰为 3 槽，因此最后一个 `var()` 右侧的固定记号也具有确定槽位（自右向左 2、1、0）。
-        let slots = grammar.slots();
-        for (rev_idx, tok) in channels.iter().rev().enumerate() {
-            if matches!(tok, CssValue::Var { .. }) {
-                break;
-            }
-            let Some(slot_idx) = 2usize.checked_sub(rev_idx) else {
-                return false;
-            };
-            if !is_valid_slot_token(tok, slots[slot_idx], false, rel_keywords) {
-                return false;
-            }
-        }
-        after
-            .iter()
-            .all(|it| is_valid_slot_token(it, ChannelSlot::NumPct, false, rel_keywords))
-    } else {
-        if !check_non_var_bounds(channels, 4, 3) {
-            return false;
-        }
-        let channels_has_var = prefix_has_var || channels.iter().any(is_var);
-        if !channels_has_var && channels.len() != 3 {
-            return false;
-        }
-        let non_var_indices: Vec<usize> = channels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| (!is_var(it)).then_some(i))
-            .collect();
-        if non_var_indices.len() == 4 {
-            // 无字面 `/` 却有 4 个非 `var()` 记号时，必由第 3、4 项之间的 `var()` 补出 `/`，
-            // 且 4 项分别固定对应 3 个通道槽与 alpha 槽。
-            if non_var_indices[3] <= non_var_indices[2] + 1 {
-                return false;
-            }
-            let slots = grammar.slots();
-            return is_valid_slot_token(
-                &channels[non_var_indices[0]],
-                slots[0],
-                false,
-                rel_keywords,
-            ) && is_valid_slot_token(
-                &channels[non_var_indices[1]],
-                slots[1],
-                false,
-                rel_keywords,
-            ) && is_valid_slot_token(
-                &channels[non_var_indices[2]],
-                slots[2],
-                false,
-                rel_keywords,
-            ) && is_valid_slot_token(
-                &channels[non_var_indices[3]],
-                ChannelSlot::NumPct,
-                false,
-                rel_keywords,
-            );
-        }
-        check_channel_sequence(channels, grammar, prefix_has_var, rel_keywords)
     }
 }
 
@@ -881,9 +894,7 @@ fn is_valid_var_color_mix_head_ast(v: &CssValue) -> bool {
 
 /// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表或
 /// CSS Color 5 相对颜色语法（如 `rgb(var(--channels))`、`rgb(var(--rg), 0)`、`rgb(var(--ch) / 0.5)`、
-/// `oklch(from var(--c) l c h / 50%)`）时保留为符号级 `CssValue::Function`（仍严格校验全部
-/// `var()` 语法、源色合法性、通道位置类型、非 `var()` 数量上界与斜杠约束）；
-/// 非相对颜色下写全 3/4 个显式通道参数的调用继续执行严格静态通道类型校验。
+/// `oklch(from red l c h / 50%)`）时通过精确位掩码 NFA 校验可达性并保留为符号级 `CssValue::Function`。
 fn parse_channel_color_or_var(
     name: &str,
     inner: &[SpannedToken],
@@ -901,74 +912,15 @@ fn parse_channel_color_or_var(
                 return Err(err);
             };
             if args.len() > 1 {
-                // 仅允许传统逗号语法函数（rgb/rgba/hsl/hsla）在含直接 `var()` 时退化为 2 段逗号实参
-                // （如 `rgb(var(--rg), 0)`、`hsl(200deg, var(--sl))`），禁止携带 `/` 且严格校验位置类型与连续长度。
-                if !(allow_comma_syntax && args.len() == 2) {
+                if !allow_comma_syntax {
                     return Err(err);
                 }
-                if args.iter().any(value_has_top_level_slash) || !args.iter().any(has_direct_var) {
-                    return Err(err);
-                }
-                let (Some(items0), Some(items1)) = (space_slice(&args[0]), space_slice(&args[1]))
-                else {
-                    return Err(err);
-                };
-                if !check_non_var_bounds(items0, 4, 1) || !check_non_var_bounds(items1, 4, 1) {
-                    return Err(err);
-                }
-                let total_non_var = items0
-                    .iter()
-                    .chain(items1.iter())
-                    .filter(|it| !matches!(it, CssValue::Var { .. }))
-                    .count();
-                if total_non_var > 4 {
-                    return Err(err);
-                }
-                let mut saw_var = false;
-                let mut non_var_seen = 0usize;
-                let mut angle_only_seen = false;
-                for it in items0 {
-                    if matches!(it, CssValue::Var { .. }) {
-                        saw_var = true;
-                        continue;
-                    }
-                    if is_angle_only_token(it) {
-                        if angle_only_seen || non_var_seen >= 1 {
-                            return Err(err);
-                        }
-                        angle_only_seen = true;
-                    }
-                    let ok = if grammar == ChannelGrammar::Hsl {
-                        if !saw_var {
-                            is_valid_slot_token(it, ChannelSlot::AngleNum, true, None)
-                        } else {
-                            is_valid_any_channel_token(it, grammar, true, None)
-                        }
-                    } else {
-                        is_valid_slot_token(it, ChannelSlot::NumPct, true, None)
-                    };
-                    if !ok {
-                        return Err(err);
-                    }
-                    non_var_seen += 1;
-                }
-                // 当 `items0` 无 `var()` 时，`hsl()` 逗号后的首项固定为饱和度 S，必须为 `<percentage>`。
-                if grammar == ChannelGrammar::Hsl
-                    && !saw_var
-                    && let Some(first1) = items1.first()
-                    && !matches!(first1, CssValue::Var { .. })
-                    && !is_legacy_hsl_percent_token(first1)
-                {
-                    return Err(err);
-                }
-                // 逗号之后仅可能是 S/L/G/B/Alpha，绝不可能是色相角。
-                if !items1
-                    .iter()
-                    .all(|it| is_valid_slot_token(it, ChannelSlot::NumPct, true, None))
-                {
-                    return Err(err);
-                }
-                return Ok(generic);
+                let ok = check_color_legacy_comma_nfa(
+                    args,
+                    grammar == ChannelGrammar::Hsl,
+                    |tok, slot| is_valid_slot_token(tok, slot, true, None),
+                );
+                return if ok { Ok(generic) } else { Err(err) };
             }
             let Some(single) = args.first() else {
                 return Err(err);
@@ -988,7 +940,6 @@ fn parse_channel_color_or_var(
             if slash_positions.len() > 1 {
                 return Err(err);
             }
-            // 先于非相对定长 arity 检查识别 CSS Color 5 相对颜色（如 `oklch(from var(--c) var(--lch) / 50%)`）。
             let is_relative_color = matches!(
                 items.first(),
                 Some(CssValue::Ident(kw)) if kw.eq_ignore_ascii_case("from")
@@ -1007,16 +958,15 @@ fn parse_channel_color_or_var(
                     Some(_) => return Err(err),
                     None => (rest, None),
                 };
-                if !validate_space_channel_body(
+                let rel_kws = grammar.rel_keywords();
+                let ok = check_color_space_nfa(
                     channels,
                     after_slash,
-                    grammar,
+                    grammar.slots(),
                     origin_is_var,
-                    Some(grammar.rel_keywords()),
-                ) {
-                    return Err(err);
-                }
-                return Ok(generic);
+                    |tok, slot| is_valid_slot_token(tok, slot, false, Some(rel_kws)),
+                );
+                return if ok { Ok(generic) } else { Err(err) };
             }
             if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
                 return Err(err);
@@ -1026,10 +976,17 @@ fn parse_channel_color_or_var(
                 Some(_) => return Err(err),
                 None => (items, None),
             };
-            if !validate_space_channel_body(channels, after_slash, grammar, false, None) {
-                return Err(err);
-            }
-            Ok(generic)
+            // 若首项就是 `var()`，展开后可引入 `from <color>`，故允许该颜色函数的相对颜色通道关键字。
+            let rel_kws = matches!(items.first(), Some(CssValue::Var { .. }))
+                .then_some(grammar.rel_keywords());
+            let ok = check_color_space_nfa(
+                channels,
+                after_slash,
+                grammar.slots(),
+                false,
+                |tok, slot| is_valid_slot_token(tok, slot, false, rel_kws),
+            );
+            if ok { Ok(generic) } else { Err(err) }
         }
         Err(err) => Err(err),
     }
@@ -1179,6 +1136,20 @@ mod tests {
             "rgb(1 2 var(--x) 3 4)",
             "oklch(0.5 0.1 var(--x) 120 0.5)",
             "oklch(var(--l) 120deg 0.5)",
+            "hsl(var(--x) 120deg)",
+            "hsl(var(--x) 120deg 50%)",
+            "hsl(from var(--c) 120deg)",
+            "hsl(from var(--c) 120deg 50%)",
+            "oklch(var(--x) 0.1 50%)",
+            "oklch(var(--x) 0.5 0.1 50%)",
+            "oklch(from var(--c) 0.1 50%)",
+            "oklch(from var(--c) 0.5 0.1 50%)",
+            "hsl(var(--x) 120deg, 50%)",
+            "rgb(255, 50%, var(--b))",
+            "rgb(100%, 0.5, var(--b))",
+            "rgb(100%, 50%, 0.5, var(--a))",
+            "rgb(255 var(--x) r)",
+            "hsl(var(--x) r g b)",
         ] {
             assert!(
                 parse_value(bad).is_err(),
@@ -1197,6 +1168,13 @@ mod tests {
             "hsl(120deg, 50% var(--x))",
             "hsl(var(--h) 120deg var(--sl))",
             "hsl(var(--h), 50)",
+            "hsl(120deg, var(--s), 50)",
+            "hsl(var(--origin) h s l)",
+            "rgb(var(--a), 50%, 0.5)",
+            "rgb(100%, var(--gb), 0.5)",
+            "rgb(var(--r) 50%, 50%, 0.5)",
+            "rgb(255, var(--g), 50%)",
+            "rgb(var(--origin) r g b / alpha)",
             "oklch(var(--channels))",
             "oklch(var(--l) 120deg var(--slash) 0.5)",
             "oklch(var(--l) 120deg / 50%)",

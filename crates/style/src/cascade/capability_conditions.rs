@@ -804,8 +804,221 @@ fn is_valid_cross_fade_arg(arg: &CssValue) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GradientKind {
+    Linear,
+    Radial,
+    Conic,
+}
+
+fn is_gradient_interpolation_keyword(v: &CssValue) -> bool {
+    as_ident_lower(v).is_some_and(|kw| {
+        kw == "in"
+            || kw == "hue"
+            || zenui_css::value::ColorSpace::from_css(&kw).is_some()
+            || zenui_css::value::HueInterpolationMethod::from_css(&kw).is_some()
+    })
+}
+
+fn is_gradient_stop_pos(v: &CssValue, kind: GradientKind) -> bool {
+    match kind {
+        GradientKind::Linear | GradientKind::Radial => is_length_percentage(v),
+        GradientKind::Conic => is_angle_percentage(v),
+    }
+}
+
+fn is_valid_var_gradient_prelude_token(v: &CssValue, kind: GradientKind) -> bool {
+    if is_color_value(v) || is_gradient_stop_pos(v, kind) || is_gradient_interpolation_keyword(v) {
+        return true;
+    }
+    match kind {
+        GradientKind::Linear => {
+            is_transform_angle_arg(v)
+                || matches!(
+                    as_ident_lower(v).as_deref(),
+                    Some("to" | "top" | "bottom" | "left" | "right")
+                )
+        }
+        GradientKind::Radial => matches!(
+            as_ident_lower(v).as_deref(),
+            Some(
+                "circle"
+                    | "ellipse"
+                    | "closest-side"
+                    | "farthest-side"
+                    | "closest-corner"
+                    | "farthest-corner"
+                    | "at"
+                    | "center"
+                    | "top"
+                    | "bottom"
+                    | "left"
+                    | "right"
+            )
+        ),
+        GradientKind::Conic => {
+            is_length_percentage(v)
+                || matches!(
+                    as_ident_lower(v).as_deref(),
+                    Some("from" | "at" | "center" | "top" | "bottom" | "left" | "right")
+                )
+        }
+    }
+}
+
+fn is_valid_var_gradient_first_token(v: &CssValue, kind: GradientKind) -> bool {
+    if matches!(v, CssValue::Var { .. })
+        || is_color_value(v)
+        || as_ident_lower(v).as_deref() == Some("in")
+    {
+        return true;
+    }
+    match kind {
+        GradientKind::Linear => {
+            is_transform_angle_arg(v) || as_ident_lower(v).as_deref() == Some("to")
+        }
+        GradientKind::Radial => {
+            is_non_negative_length_percentage(v)
+                || matches!(
+                    as_ident_lower(v).as_deref(),
+                    Some(
+                        "circle"
+                            | "ellipse"
+                            | "closest-side"
+                            | "farthest-side"
+                            | "closest-corner"
+                            | "farthest-corner"
+                            | "at"
+                    )
+                )
+        }
+        GradientKind::Conic => matches!(as_ident_lower(v).as_deref(), Some("from" | "at")),
+    }
+}
+
+/// 校验含顶层 `var()` 的渐变参数段：
+/// - 首段（`is_first == true`）要求首 token 可合法开启前奏或色标，且全部固定兄弟 token 均属于该渐变的前奏或色标词法；
+/// - 后续色标段（`is_first == false`）按 `var()` 切分连续固定 token 片段，强制每段是合法
+///   `<color-stop>`（`<color> <pos>{0,2}`）或 `<color-hint>`（`<pos>`）的子串，并禁止在
+///   无前置色标或紧随过渡提示后以裸位置开头。
+fn is_plausible_var_gradient_arg(
+    arg: &CssValue,
+    kind: GradientKind,
+    is_first: bool,
+    can_start_with_hint: bool,
+) -> bool {
+    let Some(items) = space_items(arg) else {
+        return false;
+    };
+    if is_first {
+        return items
+            .first()
+            .is_some_and(|first| is_valid_var_gradient_first_token(first, kind))
+            && items.iter().all(|it| {
+                matches!(it, CssValue::Var { .. }) || is_valid_var_gradient_prelude_token(it, kind)
+            });
+    }
+    let is_pos = |v: &CssValue| is_gradient_stop_pos(v, kind);
+    let mut idx = 0usize;
+    let mut preceded_by_var = false;
+    while idx < items.len() {
+        if matches!(items[idx], CssValue::Var { .. }) {
+            preceded_by_var = true;
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < items.len() && !matches!(items[idx], CssValue::Var { .. }) {
+            idx += 1;
+        }
+        let run = &items[start..idx];
+        let run_ok = match run {
+            [a] if is_color_value(a) => true,
+            [a] if is_pos(a) => preceded_by_var || can_start_with_hint,
+            [a, b] if is_color_value(a) && is_pos(b) => true,
+            [a, b] if is_pos(a) && is_pos(b) => preceded_by_var,
+            [a, b, c] if is_color_value(a) && is_pos(b) && is_pos(c) => true,
+            _ => false,
+        };
+        if !run_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_image_set_type_fn(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Function { name, args }
+            if name.eq_ignore_ascii_case("type")
+                && matches!(args.as_slice(), [CssValue::String(_)])
+    )
+}
+
+fn is_image_set_source_value(v: &CssValue) -> bool {
+    if is_url_value(v) || matches!(v, CssValue::String(_)) {
+        return true;
+    }
+    // CSS Images 4 禁止 `image-set()` 嵌套自身，允许静态/动态渐变与 `cross-fade()`。
+    if matches!(
+        v,
+        CssValue::Function { name, .. } if name.eq_ignore_ascii_case("image-set")
+    ) {
+        return false;
+    }
+    is_deferred_bg_image_value(v)
+}
+
+/// 校验含顶层 `var()` 的 `image-set()` 选项：拒绝无效固定兄弟 token，并按 `var()` 切分连续
+/// 固定片段，确保每个片段内源图像在前、`<resolution>` 与 `type(<string>)` 各至多一次且无首部无源修饰。
+fn is_valid_var_image_set_option(arg: &CssValue) -> bool {
+    let Some(items) = space_items(arg) else {
+        return false;
+    };
+    let mut idx = 0usize;
+    let mut preceded_by_var = false;
+    while idx < items.len() {
+        if matches!(items[idx], CssValue::Var { .. }) {
+            preceded_by_var = true;
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < items.len() && !matches!(items[idx], CssValue::Var { .. }) {
+            idx += 1;
+        }
+        let run = &items[start..idx];
+        let mut saw_src = false;
+        let mut saw_res = false;
+        let mut saw_type = false;
+        for (pos, tok) in run.iter().enumerate() {
+            if is_image_set_source_value(tok) {
+                if saw_src || saw_res || saw_type {
+                    return false;
+                }
+                saw_src = true;
+            } else if is_resolution_value(tok) {
+                if saw_res || (!preceded_by_var && pos == 0) {
+                    return false;
+                }
+                saw_res = true;
+            } else if is_image_set_type_fn(tok) {
+                if saw_type || (!preceded_by_var && pos == 0) {
+                    return false;
+                }
+                saw_type = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 校验延后至 S03 的 `background` 图像函数：静态形式完全复用 [`is_image_value`]，
-/// 仅在存在顶层直接 `var()` 时放行动态渐变/`image-set()`（同时拒绝无效的固定兄弟实参）与合法 `cross-fade()`。
+/// 仅在存在顶层直接 `var()` 时放行动态渐变/`image-set()`（同时校验 `var()` 兄弟 token 与
+/// 色标/过渡提示顺序不变量）与合法 `cross-fade()`。
 pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
     if is_image_value(v) {
         return true;
@@ -827,47 +1040,57 @@ pub(super) fn is_deferred_bg_image_value(v: &CssValue) -> bool {
             if !args.iter().any(has_direct_top_level_var) {
                 return false;
             }
-            let angular = matches!(
-                lower.as_str(),
-                "conic-gradient" | "repeating-conic-gradient"
-            );
-            let valid_prelude = |arg: &CssValue| match lower.as_str() {
-                "linear-gradient" | "repeating-linear-gradient" => {
-                    is_valid_linear_gradient_prelude(arg)
-                }
-                "radial-gradient" | "repeating-radial-gradient" => {
-                    is_valid_radial_gradient_prelude(arg)
-                }
-                _ => is_valid_conic_gradient_prelude(arg),
+            let kind = match lower.as_str() {
+                "linear-gradient" | "repeating-linear-gradient" => GradientKind::Linear,
+                "radial-gradient" | "repeating-radial-gradient" => GradientKind::Radial,
+                _ => GradientKind::Conic,
             };
-            args.iter().enumerate().all(|(idx, arg)| {
+            let angular = kind == GradientKind::Conic;
+            let valid_prelude = |arg: &CssValue| match kind {
+                GradientKind::Linear => is_valid_linear_gradient_prelude(arg),
+                GradientKind::Radial => is_valid_radial_gradient_prelude(arg),
+                GradientKind::Conic => is_valid_conic_gradient_prelude(arg),
+            };
+            let mut has_stop = false;
+            let mut prev_was_hint = false;
+            for (idx, arg) in args.iter().enumerate() {
                 if has_direct_top_level_var(arg) {
-                    return true;
+                    let can_start_with_hint = has_stop && !prev_was_hint;
+                    if !is_plausible_var_gradient_arg(arg, kind, idx == 0, can_start_with_hint) {
+                        return false;
+                    }
+                    has_stop = true;
+                    prev_was_hint = false;
+                    continue;
                 }
-                if idx == 0 {
-                    valid_prelude(arg)
-                        || matches!(
-                            classify_gradient_stop(arg, angular),
-                            GradientStopKind::ColorStop
-                        )
-                } else if idx + 1 == args.len() {
-                    matches!(
-                        classify_gradient_stop(arg, angular),
-                        GradientStopKind::ColorStop
-                    )
-                } else {
-                    !matches!(
-                        classify_gradient_stop(arg, angular),
-                        GradientStopKind::Invalid
-                    )
+                if idx == 0 && valid_prelude(arg) {
+                    continue;
                 }
-            })
+                match classify_gradient_stop(arg, angular) {
+                    GradientStopKind::ColorStop => {
+                        has_stop = true;
+                        prev_was_hint = false;
+                    }
+                    GradientStopKind::Hint => {
+                        if !has_stop || prev_was_hint || idx + 1 == args.len() {
+                            return false;
+                        }
+                        prev_was_hint = true;
+                    }
+                    GradientStopKind::Invalid => return false,
+                }
+            }
+            has_stop
         }
         "image-set" => {
             args.iter().any(has_direct_top_level_var)
-                && args
-                    .iter()
-                    .all(|arg| has_direct_top_level_var(arg) || is_valid_image_set_option(arg))
+                && args.iter().all(|arg| {
+                    if has_direct_top_level_var(arg) {
+                        is_valid_var_image_set_option(arg)
+                    } else {
+                        is_valid_image_set_option(arg)
+                    }
+                })
         }
         "cross-fade" => args.iter().all(is_valid_cross_fade_arg),
         _ => false,

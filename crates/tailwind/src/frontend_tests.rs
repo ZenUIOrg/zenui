@@ -1273,16 +1273,21 @@ fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
 #[test]
 fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths() {
     let mut bad_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-sm", "bogus"),
         ("--breakpoint-tablet", "var(--bp)"),
         ("--breakpoint-bad", "bogus"),
+        ("--container-md", "bogus"),
         ("--container-box", "10cqw"),
     ]);
     for cand in [
+        "sm:p-4",
+        "min-sm:p-4",
         "tablet:p-4",
         "min-tablet:p-4",
         "max-tablet:p-4",
         "not-tablet:p-4",
         "bad:p-4",
+        "@md:p-4",
         "@box:p-4",
         "@min-box:p-4",
         "@max-box:p-4",
@@ -1292,7 +1297,16 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
             bad_ds
                 .compile_checked(cand, CapabilityMatrix::CURRENT)
                 .is_err(),
-            "custom theme variant with non-static/unsupported threshold must fail CURRENT: `{cand}`"
+            "custom theme variant with non-static/unsupported threshold must fail compile_checked: `{cand}`"
+        );
+        let compiled = bad_ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("candidate `{cand}` should still compile structurally"));
+        assert!(
+            compiled
+                .check_capability(CapabilityMatrix::CURRENT)
+                .is_err(),
+            "standalone CompiledCandidate::check_capability must match compile_checked and reject `{cand}`"
         );
     }
 
@@ -1315,6 +1329,13 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
                 .expect("valid custom theme variant must pass CURRENT")
                 .is_some(),
             "valid custom theme variant must compile: `{cand}`"
+        );
+        let compiled = good_ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("valid candidate `{cand}` must compile"));
+        assert!(
+            compiled.check_capability(CapabilityMatrix::CURRENT).is_ok(),
+            "standalone CompiledCandidate::check_capability must accept valid custom threshold `{cand}`"
         );
     }
 }

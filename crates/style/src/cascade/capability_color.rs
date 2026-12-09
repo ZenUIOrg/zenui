@@ -1,6 +1,9 @@
 //! S01 能力矩阵的 CSS Color 4/5 静态、动态 `var()` 与相对颜色通道校验。
 
-use zenui_css::value::{ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator};
+use zenui_css::value::{
+    ColorChannelSlot, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
+    check_color_legacy_comma_nfa, check_color_space_nfa,
+};
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_is_const_non_finite, is_angle_unit, is_finite_calc_expected,
@@ -97,54 +100,80 @@ fn value_has_non_finite_calc(v: &CssValue) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ColorSlot {
-    NumPct,
-    AngleNum,
-}
-
 #[derive(Clone, Copy)]
 struct ColorFnSpec {
-    slots: [ColorSlot; 3],
+    slots: [ColorChannelSlot; 3],
     rel_keywords: &'static [&'static str],
 }
 
 const RGB_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["r", "g", "b", "alpha"],
 };
 const HSL_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::AngleNum, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::AngleNum,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["h", "s", "l", "alpha"],
 };
 const HWB_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::AngleNum, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::AngleNum,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["h", "w", "b", "alpha"],
 };
 const LCH_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::AngleNum],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::AngleNum,
+    ],
     rel_keywords: &["l", "c", "h", "alpha"],
 };
 const LAB_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["l", "a", "b", "alpha"],
 };
 const COLOR_RGB_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["r", "g", "b", "alpha"],
 };
 const COLOR_XYZ_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["x", "y", "z", "alpha"],
 };
 const COLOR_ANY_SPEC: ColorFnSpec = ColorFnSpec {
-    slots: [ColorSlot::NumPct, ColorSlot::NumPct, ColorSlot::NumPct],
+    slots: [
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+        ColorChannelSlot::NumPct,
+    ],
     rel_keywords: &["r", "g", "b", "x", "y", "z", "alpha"],
 };
 
 fn is_valid_color_slot_token(
     v: &CssValue,
-    slot: ColorSlot,
+    slot: ColorChannelSlot,
     legacy_comma: bool,
     rel_keywords: Option<&[&str]>,
 ) -> bool {
@@ -158,21 +187,20 @@ fn is_valid_color_slot_token(
         return rel_keywords.is_some_and(|kws| kws.contains(&kw.as_str()));
     }
     match slot {
-        ColorSlot::NumPct => is_color_num_pct_channel(v),
-        ColorSlot::AngleNum => is_color_angle_num_channel(v),
+        ColorChannelSlot::NumPct => is_color_num_pct_channel(v),
+        ColorChannelSlot::AngleNum => is_color_angle_num_channel(v),
+        ColorChannelSlot::NumOnly => {
+            matches!(v, CssValue::Number(n) if n.is_finite())
+                || matches!(v, CssValue::Calc(expr) if is_finite_calc_number(expr))
+        }
+        ColorChannelSlot::PctOnly => {
+            matches!(v, CssValue::Percentage(p) if p.is_finite())
+                || matches!(
+                    v,
+                    CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::Percentage)
+                )
+        }
     }
-}
-
-fn is_valid_any_color_channel_token(
-    v: &CssValue,
-    spec: ColorFnSpec,
-    legacy_comma: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    let has_angle = spec.slots.contains(&ColorSlot::AngleNum);
-    is_valid_color_slot_token(v, ColorSlot::NumPct, legacy_comma, rel_keywords)
-        || (has_angle
-            && is_valid_color_slot_token(v, ColorSlot::AngleNum, legacy_comma, rel_keywords))
 }
 
 fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: usize) -> bool {
@@ -190,161 +218,6 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
         }
     }
     true
-}
-
-fn is_angle_only_token(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
-        CssValue::Calc(expr) => {
-            is_finite_calc_expected(expr, CalcExpected::Angle) && !is_finite_calc_number(expr)
-        }
-        _ => false,
-    }
-}
-
-fn is_legacy_hsl_percent_token(v: &CssValue) -> bool {
-    matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(
-            v,
-            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::Percentage)
-        )
-}
-
-fn check_color_channel_sequence(
-    channels: &[CssValue],
-    spec: ColorFnSpec,
-    prefix_has_var: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    let mut saw_var = prefix_has_var;
-    let mut leading_fixed = 0usize;
-    let mut non_var_seen = 0usize;
-    let mut angle_only_seen = false;
-    let mut after_last_slot_angle = false;
-    let mut saw_var_after_last_slot_angle = false;
-    let mut non_var_after_last_slot_angle = 0usize;
-    for (idx, tok) in channels.iter().enumerate() {
-        if matches!(tok, CssValue::Var { .. }) {
-            saw_var = true;
-            if after_last_slot_angle {
-                saw_var_after_last_slot_angle = true;
-            }
-            continue;
-        }
-        if after_last_slot_angle {
-            non_var_after_last_slot_angle += 1;
-            if !saw_var_after_last_slot_angle
-                || non_var_after_last_slot_angle > 1
-                || !is_valid_color_slot_token(tok, ColorSlot::NumPct, false, rel_keywords)
-            {
-                return false;
-            }
-        }
-        if is_angle_only_token(tok) {
-            if angle_only_seen || (spec.slots[0] == ColorSlot::AngleNum && non_var_seen >= 1) {
-                return false;
-            }
-            angle_only_seen = true;
-            if spec.slots[2] == ColorSlot::AngleNum {
-                after_last_slot_angle = true;
-            }
-        }
-        if !saw_var {
-            let Some(&slot) = spec.slots.get(idx) else {
-                return false;
-            };
-            if !is_valid_color_slot_token(tok, slot, false, rel_keywords) {
-                return false;
-            }
-            leading_fixed += 1;
-        } else if leading_fixed == 3 {
-            if !is_valid_color_slot_token(tok, ColorSlot::NumPct, false, rel_keywords) {
-                return false;
-            }
-        } else if !is_valid_any_color_channel_token(tok, spec, false, rel_keywords) {
-            return false;
-        }
-        non_var_seen += 1;
-    }
-    true
-}
-
-fn validate_color_space_body(
-    channels: &[CssValue],
-    after_slash: Option<&[CssValue]>,
-    spec: ColorFnSpec,
-    prefix_has_var: bool,
-    rel_keywords: Option<&[&str]>,
-) -> bool {
-    let is_var = |v: &CssValue| matches!(v, CssValue::Var { .. });
-    if let Some(after) = after_slash {
-        if after.is_empty()
-            || !check_non_var_bounds(channels, 3, 3)
-            || !check_non_var_bounds(after, 1, 1)
-        {
-            return false;
-        }
-        let channels_has_var = prefix_has_var || channels.iter().any(is_var);
-        if (!channels_has_var && channels.len() != 3)
-            || !check_color_channel_sequence(channels, spec, prefix_has_var, rel_keywords)
-        {
-            return false;
-        }
-        for (rev_idx, tok) in channels.iter().rev().enumerate() {
-            if matches!(tok, CssValue::Var { .. }) {
-                break;
-            }
-            let Some(slot_idx) = 2usize.checked_sub(rev_idx) else {
-                return false;
-            };
-            if !is_valid_color_slot_token(tok, spec.slots[slot_idx], false, rel_keywords) {
-                return false;
-            }
-        }
-        after
-            .iter()
-            .all(|it| is_valid_color_slot_token(it, ColorSlot::NumPct, false, rel_keywords))
-    } else {
-        if !check_non_var_bounds(channels, 4, 3) {
-            return false;
-        }
-        let channels_has_var = prefix_has_var || channels.iter().any(is_var);
-        if !channels_has_var && channels.len() != 3 {
-            return false;
-        }
-        let non_var_indices: Vec<usize> = channels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| (!is_var(it)).then_some(i))
-            .collect();
-        if non_var_indices.len() == 4 {
-            if non_var_indices[3] <= non_var_indices[2] + 1 {
-                return false;
-            }
-            return is_valid_color_slot_token(
-                &channels[non_var_indices[0]],
-                spec.slots[0],
-                false,
-                rel_keywords,
-            ) && is_valid_color_slot_token(
-                &channels[non_var_indices[1]],
-                spec.slots[1],
-                false,
-                rel_keywords,
-            ) && is_valid_color_slot_token(
-                &channels[non_var_indices[2]],
-                spec.slots[2],
-                false,
-                rel_keywords,
-            ) && is_valid_color_slot_token(
-                &channels[non_var_indices[3]],
-                ColorSlot::NumPct,
-                false,
-                rel_keywords,
-            );
-        }
-        check_color_channel_sequence(channels, spec, prefix_has_var, rel_keywords)
-    }
 }
 
 fn color_fn_space_spec(s: &CssValue) -> Option<ColorFnSpec> {
@@ -393,19 +266,6 @@ fn check_mix_stop_val(stop: &CssValue) -> bool {
             _ => false,
         },
         other => is_color_value(other),
-    }
-}
-
-fn arg_has_slash(arg: &CssValue) -> bool {
-    match arg {
-        CssValue::Delim('/') => true,
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items
-            .iter()
-            .any(|item| matches!(item, CssValue::Delim('/'))),
-        _ => false,
     }
 }
 
@@ -526,12 +386,12 @@ fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec) -> bool {
             Some(_) => return false,
             None => (rest, None),
         };
-        return validate_color_space_body(
+        return check_color_space_nfa(
             channels,
             after_slash,
-            spec,
+            spec.slots,
             origin_is_var,
-            Some(spec.rel_keywords),
+            |tok, slot| is_valid_color_slot_token(tok, slot, false, Some(spec.rel_keywords)),
         );
     }
     if !items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
@@ -542,69 +402,10 @@ fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec) -> bool {
         Some(_) => return false,
         None => (items, None),
     };
-    validate_color_space_body(channels, after_slash, spec, false, None)
-}
-
-fn check_legacy_two_arg_comma(args: &[CssValue], is_hsl: bool, spec: ColorFnSpec) -> bool {
-    let any_direct_var = args.iter().any(|arg| {
-        space_items(arg).is_some_and(|its| its.iter().any(|it| matches!(it, CssValue::Var { .. })))
-    });
-    if args.iter().any(arg_has_slash) || !any_direct_var {
-        return false;
-    }
-    let (Some(items0), Some(items1)) = (space_items(&args[0]), space_items(&args[1])) else {
-        return false;
-    };
-    if !check_non_var_bounds(items0, 4, 1) || !check_non_var_bounds(items1, 4, 1) {
-        return false;
-    }
-    let total_non_var = items0
-        .iter()
-        .chain(items1.iter())
-        .filter(|it| !matches!(it, CssValue::Var { .. }))
-        .count();
-    if total_non_var > 4 {
-        return false;
-    }
-    let mut saw_var = false;
-    let mut non_var_seen = 0usize;
-    let mut angle_only_seen = false;
-    for it in items0 {
-        if matches!(it, CssValue::Var { .. }) {
-            saw_var = true;
-            continue;
-        }
-        if is_angle_only_token(it) {
-            if angle_only_seen || non_var_seen >= 1 {
-                return false;
-            }
-            angle_only_seen = true;
-        }
-        let ok = if is_hsl {
-            if !saw_var {
-                is_valid_color_slot_token(it, ColorSlot::AngleNum, true, None)
-            } else {
-                is_valid_any_color_channel_token(it, spec, true, None)
-            }
-        } else {
-            is_valid_color_slot_token(it, ColorSlot::NumPct, true, None)
-        };
-        if !ok {
-            return false;
-        }
-        non_var_seen += 1;
-    }
-    if is_hsl
-        && !saw_var
-        && let Some(first1) = items1.first()
-        && !matches!(first1, CssValue::Var { .. })
-        && !is_legacy_hsl_percent_token(first1)
-    {
-        return false;
-    }
-    items1
-        .iter()
-        .all(|it| is_valid_color_slot_token(it, ColorSlot::NumPct, true, None))
+    let rel_kws = matches!(items.first(), Some(CssValue::Var { .. })).then_some(spec.rel_keywords);
+    check_color_space_nfa(channels, after_slash, spec.slots, false, |tok, slot| {
+        is_valid_color_slot_token(tok, slot, false, rel_kws)
+    })
 }
 
 fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) -> bool {
@@ -670,24 +471,22 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
                 return false;
             }
         }
-        return validate_color_space_body(
+        return check_color_space_nfa(
             channels,
             after_slash,
-            spec,
+            spec.slots,
             prefix_has_var,
-            Some(spec.rel_keywords),
+            |tok, slot| is_valid_color_slot_token(tok, slot, false, Some(spec.rel_keywords)),
         );
     }
     match items {
-        [space, a, b, c] => {
-            (color_fn_space_spec(space).is_some() || matches!(space, CssValue::Var { .. }))
-                && is_color_num_pct_channel(a)
+        [space, a, b, c] if color_fn_space_spec(space).is_some() => {
+            is_color_num_pct_channel(a)
                 && is_color_num_pct_channel(b)
                 && is_color_num_pct_channel(c)
         }
-        [space, a, b, c, CssValue::Delim('/'), alpha] => {
-            (color_fn_space_spec(space).is_some() || matches!(space, CssValue::Var { .. }))
-                && is_color_num_pct_channel(a)
+        [space, a, b, c, CssValue::Delim('/'), alpha] if color_fn_space_spec(space).is_some() => {
+            is_color_num_pct_channel(a)
                 && is_color_num_pct_channel(b)
                 && is_color_num_pct_channel(c)
                 && is_color_num_pct_channel(alpha)
@@ -713,7 +512,30 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
                 Some(si) => (&rest[..si], Some(&rest[si + 1..])),
                 None => (rest, None),
             };
-            validate_color_space_body(channels, after_slash, COLOR_ANY_SPEC, first_is_var, None)
+            let rel_kws = if first_is_var {
+                let mut saw_rgb = false;
+                let mut saw_xyz = false;
+                for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
+                    match as_ident_lower(tok).as_deref() {
+                        Some("r" | "g" | "b") => saw_rgb = true,
+                        Some("x" | "y" | "z") => saw_xyz = true,
+                        _ => {}
+                    }
+                }
+                if saw_rgb && saw_xyz {
+                    return false;
+                }
+                Some(COLOR_ANY_SPEC.rel_keywords)
+            } else {
+                None
+            };
+            check_color_space_nfa(
+                channels,
+                after_slash,
+                COLOR_ANY_SPEC.slots,
+                first_is_var,
+                |tok, slot| is_valid_color_slot_token(tok, slot, false, rel_kws),
+            )
         }
     }
 }
@@ -762,10 +584,10 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                         false
                     } else if args.len() == 1 {
                         check_dynamic_space_channels(args, spec)
-                    } else if args.len() == 2 {
-                        check_legacy_two_arg_comma(args, is_hsl, spec)
                     } else {
-                        false
+                        check_color_legacy_comma_nfa(args, is_hsl, |tok, slot| {
+                            is_valid_color_slot_token(tok, slot, true, None)
+                        })
                     }
                 }
                 "oklch" => {

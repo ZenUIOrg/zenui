@@ -6,6 +6,10 @@
 
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
 
+pub use crate::value_color::{
+    ColorChannelSlot, check_color_legacy_comma_nfa, check_color_space_nfa,
+};
+
 /// CSS-wide 关键字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CssWideKeyword {
