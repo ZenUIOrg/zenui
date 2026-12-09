@@ -451,7 +451,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     }
 
     // 10. `repeat()`/`steps()` `<integer>` 严格校验；嵌套 `{...;}` `@supports` 变体放行且顶层/未闭合仍拒；
-    //     `looks_like_length` 覆盖全量长度单位与零数值字面量；未加引号 `url(...)` 在 `@supports` 中按支持度裁剪。
+    //     `infer_data_type` 覆盖全量长度单位且区分无单位 `0`；未加引号 `url(...)` 在 `@supports` 中按支持度裁剪。
     for bad_prelude_or_int in [
         "grid-cols-[repeat(2.0,1fr)]",
         "ease-[steps(2.0)]",

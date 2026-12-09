@@ -121,22 +121,25 @@ fn is_valid_named_value(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%' | b'-'))
 }
 
-/// 与 Tailwind 4.3.5 命名 `nth-*` 整数判定一致的规范非负十进制整数（接受 `"0"`..`"9007199254740992"`，
-/// 拒绝 `"01"`、`"-1"`、`"odd"`、`"even"`、`"2n+1"` 与无法由 IEEE-754 `f64` 精确往返表示的过大整数）。
+/// 与 Tailwind 4.3.5 `isPositiveInteger`（`Number.isInteger(n) && n >= 0 && String(n) === s`）一致：
+/// 接受 `"0"` 及全部满足 IEEE-754 `f64` 最短十进制无指数往返的非负规范整数（含 `100000000000000000000` 等 `< 1e21` 的大整数），
+/// 拒绝 `"01"`、`"-1"`、`"9007199254740993"`、`"99999999999999990000"` 及 `>= 1e21`（JS 输出科学计数法）。
 pub(crate) fn is_canonical_non_negative_int(s: &str) -> bool {
     if s == "0" {
         return true;
     }
     let bytes = s.as_bytes();
     if bytes.is_empty()
+        || bytes.len() > 21
         || !matches!(bytes[0], b'1'..=b'9')
         || !bytes[1..].iter().all(u8::is_ascii_digit)
     {
         return false;
     }
-    s.parse::<u128>()
-        .ok()
-        .is_some_and(|n| n <= 9_007_199_254_740_992 && (n as f64) as u128 == n)
+    let Ok(f) = s.parse::<f64>() else {
+        return false;
+    };
+    f.is_finite() && (0.0..1e21).contains(&f) && f.fract() == 0.0 && format!("{f}") == s
 }
 
 /// 命名 `data-*`/`aria-*` 变体的合法属性名后缀字符集（不含 `.`、`%`、`=` 等非 CSS 属性标识符字符）。
@@ -372,7 +375,7 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MathFnCtx {
-    /// `calc()` / `min()` / `max()` / `clamp()` 或其内部的纯分组 `(...)`。
+    /// Tailwind 4.3.5 19 个 CSS 数学函数（`calc`/`min`/`max`/`clamp`/`mod`/`rem`/`round`/三角/幂指对等）或其内部的纯分组 `(...)`。
     Math,
     /// `url()` / `var()` / `theme()` / `env()` 内部不做运算符空白插值。
     Opaque,
@@ -380,17 +383,12 @@ enum MathFnCtx {
     Other,
 }
 
-/// 对应 Tailwind `addWhitespaceAroundMathOperators`：在 `calc()`/`min()`/`max()`/`clamp()`
-/// 内部为紧贴操作数的二元 `+`/`-`/`*`/`/` 补齐空白（如 `calc(100%-1rem)` -> `calc(100% - 1rem)`），
-/// 同时保留一元负号（`calc(-1rem + 2px)`）、科学计数法（`1e-3`）以及 `var(--x)`/`url(...)` 内部。
+/// 对应 Tailwind 4.3.5 `addWhitespaceAroundMathOperators`：在全部 19 个 CSS 数学函数
+/// 内部为紧贴操作数的二元 `+`/`-`/`*`/`/` 与逗号补齐空白（如 `calc(100%-1rem)` -> `calc(100% - 1rem)`、
+/// `round(1+2)` -> `round(1 + 2)`），同时保留一元负号、科学计数法（`1e-3`）以及 `var(--x)`/`url(...)` 内部。
 fn normalize_math_operators(input: &str) -> String {
-    let lower_has_math = input.as_bytes().windows(4).any(|w| {
-        w.eq_ignore_ascii_case(b"calc")
-            || w.eq_ignore_ascii_case(b"min(")
-            || w.eq_ignore_ascii_case(b"max(")
-            || w.eq_ignore_ascii_case(b"clam")
-    });
-    if !lower_has_math {
+    let math_fns = crate::compile_util::infer::MATH_FUNCTION_NAMES;
+    if !math_fns.iter().any(|&name| input.contains(name)) {
         return input.to_owned();
     }
 
@@ -433,11 +431,7 @@ fn normalize_math_operators(input: &str) -> String {
                 } else {
                     MathFnCtx::Other
                 }
-            } else if fn_name.eq_ignore_ascii_case("calc")
-                || fn_name.eq_ignore_ascii_case("min")
-                || fn_name.eq_ignore_ascii_case("max")
-                || fn_name.eq_ignore_ascii_case("clamp")
-            {
+            } else if math_fns.contains(&fn_name) {
                 MathFnCtx::Math
             } else if fn_name.eq_ignore_ascii_case("url")
                 || fn_name.eq_ignore_ascii_case("var")

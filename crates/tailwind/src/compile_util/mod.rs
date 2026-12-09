@@ -10,7 +10,7 @@ use crate::candidate::{
     CandidateModifier, CandidateValue, UtilityCandidate, parse_candidate_value,
 };
 mod effects;
-mod infer;
+pub(crate) mod infer;
 mod static_utils;
 mod visual;
 
@@ -107,7 +107,9 @@ impl ThemeLookup {
             });
         }
         if self.vars.contains_key("--spacing") && is_valid_spacing_multiplier(n) {
-            return Some(if negative {
+            return Some(if n == "0" {
+                "0px".to_owned()
+            } else if negative {
                 format!("calc(var(--spacing) * -{n})")
             } else if n == "1" {
                 "var(--spacing)".to_owned()
@@ -701,7 +703,6 @@ fn resolve_sizing_arg(
     match arg {
         "auto" => return Some("auto".to_owned()),
         "full" => return Some("100%".to_owned()),
-        "0" => return Some("0px".to_owned()),
         "screen" => {
             return match axis {
                 SizingAxis::Width => Some("100vw".to_owned()),
@@ -854,8 +855,16 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix(prefix) {
             let val = if arg == "auto" && !negative {
                 "auto".to_owned()
-            } else if arg == "0" && !negative && prefix != "start-" && prefix != "end-" {
-                "0px".to_owned()
+            } else if arg == "0"
+                && matches!(prefix, "start-" | "end-")
+                && !theme.has_prefix("--spacing", "0")
+                && theme.vars.contains_key("--spacing")
+            {
+                if negative {
+                    "calc(var(--spacing) * -0)".to_owned()
+                } else {
+                    "calc(var(--spacing) * 0)".to_owned()
+                }
             } else if arg == "full" {
                 if negative { "-100%" } else { "100%" }.to_owned()
             } else if let Some(pct) = fraction_to_percent(arg, negative) {
@@ -1027,7 +1036,9 @@ fn compile_layout_and_sizing(
                         if theme.vars.contains_key("--spacing")
                             && is_valid_spacing_multiplier(&n) =>
                     {
-                        if n == "1" {
+                        if n == "0" {
+                            "0px".to_owned()
+                        } else if n == "1" {
                             "var(--spacing)".to_owned()
                         } else {
                             format!("calc(var(--spacing) * {n})")

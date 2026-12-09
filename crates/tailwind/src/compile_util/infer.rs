@@ -6,10 +6,10 @@
 
 use crate::candidate::split_top_level;
 
-/// Tailwind 4.3.5 支持识别的 19 个 CSS 数学函数名。
-const MATH_FUNCTIONS: &[&str] = &[
-    "calc(", "min(", "max(", "clamp(", "mod(", "rem(", "sin(", "cos(", "tan(", "asin(", "acos(",
-    "atan(", "atan2(", "pow(", "sqrt(", "hypot(", "log(", "exp(", "round(",
+/// Tailwind 4.3.5 支持识别的 19 个 CSS 数学函数名（不含 `(`，供 `inferDataType` 与运算符空白插值共用）。
+pub(crate) const MATH_FUNCTION_NAMES: &[&str] = &[
+    "calc", "min", "max", "clamp", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan",
+    "atan2", "pow", "sqrt", "hypot", "log", "exp", "round",
 ];
 
 /// Tailwind 4.3.5 `isLength` 认可的 49 个长度单位（不含无单位 `0`）。
@@ -71,7 +71,19 @@ pub(super) fn infer_data_type(value: &str, types: &[&str]) -> Option<&'static st
 
 /// 对应 Tailwind 4.3.5 `hasMathFn`（含 `calc`/`min`/`max`/`clamp`/`round` 等 19 个函数）。
 pub(super) fn has_math_fn(v: &str) -> bool {
-    v.contains('(') && MATH_FUNCTIONS.iter().any(|f| v.contains(f))
+    if !v.contains('(') {
+        return false;
+    }
+    MATH_FUNCTION_NAMES.iter().any(|&name| {
+        let mut rest = v;
+        while let Some(pos) = rest.find(name) {
+            if rest[pos + name.len()..].starts_with('(') {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+        false
+    })
 }
 
 /// 精确匹配 `/^[+-]?\d*\.?\d+(?:[eE][+-]?\d+)?$/`。
@@ -231,11 +243,10 @@ fn is_image_fn(v: &str) -> bool {
         || v.starts_with("image-set(")
 }
 
-/// 对应 Tailwind 4.3.5 `isImage`（支持逗号分隔多层，跳过 `var(...)` 并要求至少 1 个具体图像项）。
+/// 对应 Tailwind 4.3.5 `isImage`（按逗号切分原始段，不做段首尾裁剪，跳过 `var(...)` 并要求至少 1 个具体图像项）。
 pub(super) fn is_image(v: &str) -> bool {
     let mut count = 0usize;
-    for raw_part in split_top_level(v, ',') {
-        let part = raw_part.trim_ascii();
+    for part in split_top_level(v, ',') {
         if part.starts_with("var(") {
             continue;
         }
@@ -268,11 +279,10 @@ pub(super) fn is_position(v: &str) -> bool {
     count > 0
 }
 
-/// 对应 Tailwind 4.3.5 `isBackgroundSize`（支持逗号分隔多层，每层为 `cover`/`contain` 或 1–2 个 `auto`/长度/百分比）。
+/// 对应 Tailwind 4.3.5 `isBackgroundSize`（按逗号切分原始段，不做段首尾裁剪，每段为 `cover`/`contain` 或 1–2 个 `auto`/长度/百分比）。
 pub(super) fn is_bg_size(v: &str) -> bool {
     let mut count = 0usize;
-    for raw_part in split_top_level(v, ',') {
-        let part = raw_part.trim_ascii();
+    for part in split_top_level(v, ',') {
         if matches!(part, "cover" | "contain") {
             count += 1;
             continue;
@@ -310,11 +320,10 @@ pub(super) fn is_generic_name(v: &str) -> bool {
     )
 }
 
-/// 对应 Tailwind 4.3.5 `isFamilyName`（逗号分隔各段不得以 ASCII 数字开头，且至少 1 段不以 `var(` 开头）。
+/// 对应 Tailwind 4.3.5 `isFamilyName`（按逗号切分原始段，不做段首尾裁剪；各段不得以 ASCII 数字开头，且至少 1 段不以 `var(` 开头）。
 pub(super) fn is_family_name(v: &str) -> bool {
     let mut count = 0usize;
-    for raw_part in split_top_level(v, ',') {
-        let part = raw_part.trim_ascii();
+    for part in split_top_level(v, ',') {
         if part.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             return false;
         }

@@ -16,8 +16,9 @@ use crate::order::{
 };
 pub(crate) use crate::utility_capability_slots::check_utility_data_type_hints;
 use crate::utility_capability_slots::{
-    check_single_container_name, check_tailwind_internal_prop, toggle_not_at_rule_prelude,
-    unwrap_compound_arbitrary_selector,
+    check_single_container_name, check_tailwind_internal_prop,
+    normalize_supports_condition_operators, starts_with_supports_fn_or_paren,
+    toggle_not_at_rule_prelude, unwrap_compound_arbitrary_selector,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -228,22 +229,22 @@ fn format_supports_variant_condition(val: &VariantValue) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(if val.kind == VariantValueKind::Named {
-        format!("({trimmed}: var(--tw))")
+    if val.kind == VariantValueKind::Named {
+        return Some(format!("({trimmed}: var(--tw))"));
+    }
+    if starts_with_supports_fn_or_paren(trimmed) {
+        return Some(normalize_supports_condition_operators(trimmed));
+    }
+    let with_val = if trimmed.contains(':') {
+        trimmed.to_owned()
     } else {
-        let lower = trimmed.to_ascii_lowercase();
-        if trimmed.starts_with('(')
-            || lower.starts_with("not ")
-            || lower.starts_with("not(")
-            || lower.starts_with("selector(")
-        {
-            trimmed.to_owned()
-        } else if trimmed.contains(':') {
-            format!("({trimmed})")
-        } else {
-            format!("({trimmed}: var(--tw))")
-        }
-    })
+        format!("{trimmed}: var(--tw)")
+    };
+    if with_val.starts_with('(') && with_val.ends_with(')') {
+        Some(with_val)
+    } else {
+        Some(format!("({with_val})"))
+    }
 }
 
 /// 检查原始 `supports-*` 值词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。

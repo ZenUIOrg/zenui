@@ -340,6 +340,9 @@ pub(crate) fn check_utility_data_type_hints(
     else {
         return Ok(());
     };
+    if stem.starts_with("bg-linear-") && dt == "angle" {
+        return Ok(());
+    }
     let mut target_props = Vec::new();
     // 对带固定伴随默认声明的多声明工具（如 `transition-*`），只校验真实承载用户值的目标属性，
     // 避免参数名恰好命中伴随默认声明 `var(--tw-duration, var(--default-transition-duration))` 而绕过门禁。
@@ -693,4 +696,102 @@ pub(crate) fn check_single_container_name(raw: &str, label: &str) -> Result<(), 
             suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
         },
     ))
+}
+
+/// 判断任意 `supports-[...]` 条件是否匹配 Tailwind 4.3.5 的 `/^[\w-]*\s*\(/`。
+pub(crate) fn starts_with_supports_fn_or_paren(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'(')
+}
+
+/// 对应 Tailwind 4.3.5 `supports` 变体的运算符空白插值：
+/// 在 `selector(...)` 之外将精确小写的 `and(`/`or(`/`not(` 函数记号改写为 ` and (`/` or (`/` not (`，
+/// 同时保留引号字符串、注释、`selector(...)` 子树以及大写 `NOT(`/`AND(`/`OR(` 不变。
+pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut quote: Option<char> = None;
+    let mut selector_skip_depth = 0usize;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push('/');
+            out.push('*');
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    out.push('*');
+                    out.push('/');
+                    i += 2;
+                    break;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if selector_skip_depth > 0 {
+            if ch == '(' {
+                selector_skip_depth += 1;
+            } else if ch == ')' {
+                selector_skip_depth -= 1;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            let word_start = out
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| {
+                    c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '"' | '\'' | '/' | ';')
+                })
+                .map_or(0, |(pos, c)| pos + c.len_utf8());
+            let fn_name = &out[word_start..];
+            if fn_name == "selector" {
+                selector_skip_depth = 1;
+                out.push('(');
+            } else if matches!(fn_name, "and" | "or" | "not") {
+                let kw = fn_name.to_owned();
+                out.truncate(word_start);
+                out.push(' ');
+                out.push_str(&kw);
+                out.push_str(" (");
+            } else {
+                out.push('(');
+            }
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }

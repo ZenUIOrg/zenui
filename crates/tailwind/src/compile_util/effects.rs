@@ -3,7 +3,7 @@
 use crate::candidate::{CandidateModifier, CandidateValue, parse_candidate_value, split_top_level};
 use crate::order::AstNode;
 
-use super::infer::{has_math_fn, infer_data_type, is_named_color_keyword, starts_with_color_fn};
+use super::infer::{infer_data_type, is_named_color_keyword};
 use super::static_utils::{
     BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE, backdrop_filter_pair,
     backdrop_filter_with_slot,
@@ -75,19 +75,50 @@ fn split_top_level_whitespace(input: &str) -> Vec<&str> {
     parts
 }
 
+/// 对应 Tailwind 4.3.5 `replaceShadowColors` 的关键字集合（不含 `revert-layer`）。
 fn is_shadow_keyword(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "inset" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        "inset" | "inherit" | "initial" | "revert" | "unset"
     )
 }
 
-fn is_shadow_length_token(token: &str) -> bool {
-    if has_math_fn(token) {
-        return true;
-    }
-    let first = token.as_bytes().first().copied();
-    matches!(first, Some(b'0'..=b'9' | b'-' | b'+' | b'.')) && !token.starts_with("--")
+/// 对应 Tailwind 4.3.5 `replaceShadowColors` 的显式颜色函数集合（含 `contrast-color`、`device-cmyk`、`--alpha`）。
+fn is_shadow_color_fn(fn_name: &str) -> bool {
+    matches!(
+        fn_name.to_ascii_lowercase().as_str(),
+        "color"
+            | "color-mix"
+            | "contrast-color"
+            | "device-cmyk"
+            | "hsl"
+            | "hsla"
+            | "hwb"
+            | "lab"
+            | "lch"
+            | "light-dark"
+            | "oklab"
+            | "oklch"
+            | "rgb"
+            | "rgba"
+            | "--alpha"
+    )
+}
+
+/// 对应 Tailwind 4.3.5 `replaceShadowColors` 的长度函数集合（仅 `calc`/`clamp`/`max`/`min`/`--spacing`）。
+fn is_shadow_length_fn(fn_name: &str) -> bool {
+    matches!(
+        fn_name.to_ascii_lowercase().as_str(),
+        "calc" | "clamp" | "max" | "min" | "--spacing"
+    )
+}
+
+/// 对应 Tailwind 4.3.5 `replaceShadowColors` 的长度字面量正则 `/^-?(\d+|\.\d+)(.*?)$/`。
+fn is_shadow_length_word(token: &str) -> bool {
+    let rest = token.strip_prefix('-').unwrap_or(token);
+    let bytes = rest.as_bytes();
+    matches!(bytes.first(), Some(b'0'..=b'9'))
+        || (bytes.first() == Some(&b'.') && matches!(bytes.get(1), Some(b'0'..=b'9')))
 }
 
 /// 判断任意阴影参数是否应路由至 `--tw-*-shadow-color`（与 Tailwind 4.3.5 一致：
@@ -125,10 +156,7 @@ fn replace_shadow_colors_pair(
         let Some(pct) = alpha else {
             return format!("var({color_var}, {tok})");
         };
-        if tok
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("current"))
-        {
+        if tok.starts_with("current") {
             return format!("var({color_var}, color-mix(in oklab, {tok} {pct}, transparent))");
         }
         if tok.starts_with("var(") || pct.starts_with("var(") {
@@ -146,16 +174,29 @@ fn replace_shadow_colors_pair(
         let mut length_count = 0usize;
 
         for (idx, &tok) in tokens.iter().enumerate() {
+            if let Some((fn_name, _)) = tok.split_once('(') {
+                if is_shadow_color_fn(fn_name) {
+                    explicit_color_idx = Some(idx);
+                    break;
+                }
+                if is_shadow_length_fn(fn_name) {
+                    length_count += 1;
+                    continue;
+                }
+                unknown_idx = Some(idx);
+                unknown_count += 1;
+                continue;
+            }
             if is_shadow_keyword(tok) {
                 continue;
             }
-            if tok.starts_with('#') || starts_with_color_fn(tok) || is_named_color_keyword(tok) {
-                explicit_color_idx = Some(idx);
-                break;
-            }
-            if is_shadow_length_token(tok) {
+            if is_shadow_length_word(tok) {
                 length_count += 1;
                 continue;
+            }
+            if tok.starts_with('#') || is_named_color_keyword(tok) {
+                explicit_color_idx = Some(idx);
+                break;
             }
             unknown_idx = Some(idx);
             unknown_count += 1;

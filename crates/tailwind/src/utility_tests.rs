@@ -769,3 +769,379 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
         ));
     }
 }
+
+#[test]
+fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_supports_and_zero_spacing()
+ {
+    let mut ds = DesignSystem::new();
+
+    let assert_decl = |ds: &mut DesignSystem, cand: &str, prop: &str, expected: &str| {
+        let compiled = ds
+            .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+            .unwrap_or_else(|e| panic!("`{cand}` failed FULL_CASCADE: {e}"))
+            .unwrap_or_else(|| panic!("`{cand}` returned None"));
+        assert!(
+            compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == prop && v == expected
+            )),
+            "`{cand}` expected `{prop}: {expected}`, got {:?}",
+            compiled.nodes
+        );
+    };
+
+    // 1. `visual.rs` 8 类工具全部统一走 `infer_data_type`：
+    //    无单位 `0`、大小写敏感单位/关键字、`round()`/`--spacing()`、颜色优先于数学函数、`bg-linear` 角度判定。
+    for (cand, prop, val) in [
+        ("text-[0]", "color", "0"),
+        ("decoration-[0]", "text-decoration-color", "0"),
+        ("ring-[0]", "--tw-ring-color", "0"),
+        ("ring-offset-[0]", "--tw-ring-offset-color", "0"),
+        ("text-[10PX]", "color", "10PX"),
+        ("text-[LARGE]", "color", "LARGE"),
+        ("border-[THIN]", "border-color", "THIN"),
+        ("border-[10PX]", "border-color", "10PX"),
+        ("text-[round(16px,2px)]", "font-size", "round(16px, 2px)"),
+        ("border-[round(2px,1px)]", "border-width", "round(2px, 1px)"),
+        ("text-[--spacing(4)]", "font-size", "--spacing(4)"),
+        ("text-[rgb(calc(10)_0_0)]", "color", "rgb(calc(10) 0 0)"),
+        (
+            "border-[rgb(calc(10)_0_0)]",
+            "border-color",
+            "rgb(calc(10) 0 0)",
+        ),
+        (
+            "outline-[rgb(calc(10)_0_0)]",
+            "outline-color",
+            "rgb(calc(10) 0 0)",
+        ),
+        (
+            "decoration-[rgb(calc(10)_0_0)]",
+            "text-decoration-color",
+            "rgb(calc(10) 0 0)",
+        ),
+        ("stroke-[rgb(calc(10)_0_0)]", "stroke", "rgb(calc(10) 0 0)"),
+        ("border-[0]", "border-width", "0"),
+        ("border-t-[0]", "border-top-width", "0"),
+        ("outline-[0]", "outline-width", "0"),
+        ("stroke-[0]", "stroke-width", "0"),
+        ("border-(--x)", "border-color", "var(--x)"),
+        ("border-(length:--x)", "border-width", "var(--x)"),
+        ("outline-(--x)", "outline-color", "var(--x)"),
+        ("ring-(--x)", "--tw-ring-color", "var(--x)"),
+        ("ring-offset-(--x)", "--tw-ring-offset-color", "var(--x)"),
+        ("text-(--x)", "color", "var(--x)"),
+        ("decoration-(--x)", "text-decoration-color", "var(--x)"),
+        ("stroke-(--x)", "stroke", "var(--x)"),
+        (
+            "-bg-linear-[45deg]",
+            "--tw-gradient-position",
+            "calc(45deg * -1)",
+        ),
+        (
+            "-bg-linear-[angle:calc(45deg+90deg)]",
+            "--tw-gradient-position",
+            "calc(calc(45deg + 90deg) * -1)",
+        ),
+        (
+            "-bg-linear-(angle:--ang)",
+            "--tw-gradient-position",
+            "calc(var(--ang) * -1)",
+        ),
+    ] {
+        assert_decl(&mut ds, cand, prop, val);
+    }
+    for invalid_color_fallback in [
+        "text-[0]",
+        "text-[10PX]",
+        "text-[LARGE]",
+        "border-[THIN]",
+        "border-[10PX]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(invalid_color_fallback, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                zenui_style::cascade::CapabilityStatus::Unsupported { .. }
+            ),
+            "`{invalid_color_fallback}` must be Unsupported in CURRENT"
+        );
+    }
+    for s03_deferred in [
+        "decoration-[0]",
+        "ring-[0]",
+        "ring-offset-[0]",
+        "border-t-[0]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(s03_deferred, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                zenui_style::cascade::CapabilityStatus::Deferred { step: "S03", .. }
+            ),
+            "`{s03_deferred}` must be Deferred(S03) in CURRENT"
+        );
+    }
+    for valid_zero_width in ["border-[0]", "outline-[0]", "stroke-[0]"] {
+        assert!(
+            ds.compile_checked(valid_zero_width, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{valid_zero_width}` must pass CURRENT"
+        );
+    }
+    for rejected_neg_linear in [
+        "-bg-linear-[calc(45deg+90deg)]",
+        "-bg-linear-[45DEG]",
+        "-bg-linear-(--ang)",
+        "-bg-linear-[to_right]",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected_neg_linear).is_none(),
+            "`{rejected_neg_linear}` must not compile"
+        );
+    }
+
+    // 2. `infer.rs` 逗号分段不做首尾空白裁剪（与 Tailwind 4.3.5 `isImage`/`isBackgroundSize`/`isFamilyName` 一致）。
+    for (cand, prop, val) in [
+        (
+            "bg-[linear-gradient(red,_blue),_url(b.png)]",
+            "background-color",
+            "linear-gradient(red, blue), url(b.png)",
+        ),
+        (
+            "bg-[linear-gradient(red,_blue),url(b.png)]",
+            "background-image",
+            "linear-gradient(red, blue),url(b.png)",
+        ),
+        (
+            "bg-[10px_10px,_20px_20px]",
+            "background-color",
+            "10px 10px, 20px 20px",
+        ),
+        (
+            "bg-[10px_10px,20px_20px]",
+            "background-size",
+            "10px 10px,20px 20px",
+        ),
+        (
+            "bg-[url(a.png),_url(b.png)]",
+            "background-image",
+            "url(a.png), url(b.png)",
+        ),
+        ("font-[Inter,_123]", "font-family", "Inter, 123"),
+        ("font-[Inter,123]", "font-weight", "Inter,123"),
+    ] {
+        assert_decl(&mut ds, cand, prop, val);
+    }
+
+    // 3. `normalize_math_operators` 覆盖全部 19 个小写 CSS 数学函数。
+    for (cand, prop, val) in [
+        ("w-[round(1+2)]", "width", "round(1 + 2)"),
+        ("w-[calc(round(1+2))]", "width", "calc(round(1 + 2))"),
+        ("w-[mod(5+1,3+1)]", "width", "mod(5 + 1, 3 + 1)"),
+        (
+            "text-[oklch(mod(0.5+0.1,1)_0.2_120)]",
+            "color",
+            "oklch(mod(0.5 + 0.1, 1) 0.2 120)",
+        ),
+        ("w-[atan2(1+2,3+4)]", "width", "atan2(1 + 2, 3 + 4)"),
+        ("w-[CALC(1+2)]", "width", "CALC(1+2)"),
+    ] {
+        assert_decl(&mut ds, cand, prop, val);
+    }
+
+    // 4. `is_canonical_non_negative_int` 精确对齐 JS `String(Number(s)) === s`。
+    for valid_int in [
+        "z-0",
+        "z-9007199254740992",
+        "z-9007199254740994",
+        "z-99999999999999980000",
+        "z-100000000000000000000",
+        "z-999999999999999900000",
+    ] {
+        let num = valid_int.strip_prefix("z-").unwrap();
+        assert_decl(&mut ds, valid_int, "z-index", num);
+    }
+    for invalid_int in [
+        "z-01",
+        "z-9007199254740993",
+        "z-99999999999999990000",
+        "z-99999999999999991808",
+        "z-1000000000000000000000",
+    ] {
+        assert!(
+            ds.compile_candidate(invalid_int).is_none(),
+            "`{invalid_int}` must be rejected"
+        );
+    }
+
+    // 5. `replaceShadowColors` 关键字/函数/长度字面量与大小写敏感 `current` 前缀对齐上游。
+    for (cand, expected) in [
+        (
+            "shadow-[0_0_2px_round(2px)]",
+            "0 0 2px var(--tw-shadow-color, round(2px))",
+        ),
+        (
+            "shadow-[0_0_2px_revert-layer]",
+            "0 0 2px var(--tw-shadow-color, revert-layer)",
+        ),
+        ("shadow-[+0_+0_2px_foo]", "+0 +0 2px foo"),
+        (
+            "shadow-[0_0_2px_CURRENTCOLOR]/50",
+            "0 0 2px var(--tw-shadow-color, oklab(from CURRENTCOLOR l a b / 50%))",
+        ),
+        (
+            "shadow-[0_0_2px_currentColor]/50",
+            "0 0 2px var(--tw-shadow-color, color-mix(in oklab, currentColor 50%, transparent))",
+        ),
+        (
+            "shadow-[0_0_2px_CALC(2px)_foo]",
+            "0 0 2px CALC(2px) var(--tw-shadow-color, foo)",
+        ),
+        (
+            "shadow-[0_0_2px_--foo]",
+            "0 0 2px var(--tw-shadow-color, --foo)",
+        ),
+        (
+            "shadow-[0_0_2px_contrast-color(red)]",
+            "0 0 2px var(--tw-shadow-color, contrast-color(red))",
+        ),
+    ] {
+        assert_decl(&mut ds, cand, "--tw-shadow", expected);
+    }
+
+    // 6. `supports` 变体对 `selector(...)` 之外的小写 `not(`/`and(`/`or(` 补齐运算符空白。
+    for pruned in [
+        "supports-[not(display:flex)]:p-4",
+        "supports-[not(display:flex)]:backdrop-blur-md",
+        "not-supports-[not(display:bogus)]:p-4",
+        "supports-[not(selector(:not(.a)))]:p-4",
+        "not-supports-[((display:flex)and(color:red))]:p-4",
+    ] {
+        let c = ds
+            .compile_checked(pruned, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{pruned}` unexpected err: {e}"))
+            .unwrap_or_else(|| panic!("`{pruned}` must still resolve as recognized candidate"));
+        assert!(
+            !c.supports_active(CapabilityMatrix::CURRENT) && c.nodes.is_empty(),
+            "`{pruned}` should evaluate false and prune nodes in CURRENT"
+        );
+    }
+    for active in [
+        "supports-[not(display:bogus)]:p-4",
+        "not-supports-[not(display:flex)]:p-4",
+        "supports-[(display:flex)and(color:red)]:p-4",
+        "supports-[(display:bogus)or(color:red)]:p-4",
+        "supports-[(display:flex)and(not(color:bogus))]:p-4",
+        "not-supports-[not(selector(:not(.a)))]:p-4",
+        "supports-[selector(:not(.a))]:p-4",
+    ] {
+        let c = ds
+            .compile_checked(active, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{active}` unexpected err: {e}"))
+            .unwrap_or_else(|| panic!("`{active}` must compile"));
+        assert!(
+            c.supports_active(CapabilityMatrix::CURRENT) && !c.nodes.is_empty(),
+            "`{active}` should evaluate true and keep nodes active in CURRENT"
+        );
+    }
+    assert!(matches!(
+        ds.compile_checked(
+            "not-supports-[not(display:flex)]:backdrop-blur-md",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap_err()
+        .status,
+        zenui_style::cascade::CapabilityStatus::Deferred { step: "S09", .. }
+    ));
+    for invalid_supports in [
+        "supports-[NOT(display:flex)]:p-4",
+        "not-supports-[(display:flex)and(color:red)]:p-4",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(invalid_supports, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                zenui_style::cascade::CapabilityStatus::Unsupported { .. }
+            ),
+            "`{invalid_supports}` must be Unsupported in CURRENT"
+        );
+    }
+
+    // 7. 零间距工具统一输出 `0px`，保留 `start-0`/`end-0` 旧式 `calc(...)` 并尊重 `--spacing-0` / 缺省 `--spacing`。
+    for (cand, prop) in [
+        ("p-0", "padding"),
+        ("-m-0", "margin"),
+        ("gap-0", "gap"),
+        ("leading-0", "line-height"),
+        ("text-sm/0", "line-height"),
+        ("indent-0", "text-indent"),
+        ("-indent-0", "text-indent"),
+        ("translate-x-0", "--tw-translate-x"),
+        ("-translate-x-0", "--tw-translate-x"),
+        ("scroll-m-0", "scroll-margin"),
+        ("-scroll-m-0", "scroll-margin"),
+        ("scroll-p-0", "scroll-padding"),
+        ("inset-0", "inset"),
+        ("-inset-0", "inset"),
+        ("top-0", "top"),
+        ("-top-0", "top"),
+        ("inset-s-0", "inset-inline-start"),
+        ("-inset-s-0", "inset-inline-start"),
+        ("auto-cols-0", "grid-auto-columns"),
+        ("auto-rows-0", "grid-auto-rows"),
+        ("w-0", "width"),
+        ("h-0", "height"),
+    ] {
+        assert_decl(&mut ds, cand, prop, "0px");
+    }
+    for (cand, prop, expected) in [
+        ("start-0", "inset-inline-start", "calc(var(--spacing) * 0)"),
+        (
+            "-start-0",
+            "inset-inline-start",
+            "calc(var(--spacing) * -0)",
+        ),
+        ("end-0", "inset-inline-end", "calc(var(--spacing) * 0)"),
+        ("-end-0", "inset-inline-end", "calc(var(--spacing) * -0)"),
+    ] {
+        assert_decl(&mut ds, cand, prop, expected);
+    }
+    let mut custom_zero = DesignSystem::with_theme_overrides(&[("--spacing-0", "4px")]);
+    assert_decl(&mut custom_zero, "p-0", "padding", "var(--spacing-0)");
+    assert_decl(
+        &mut custom_zero,
+        "-m-0",
+        "margin",
+        "calc(var(--spacing-0) * -1)",
+    );
+    assert_decl(&mut custom_zero, "inset-0", "inset", "var(--spacing-0)");
+    assert_decl(
+        &mut custom_zero,
+        "start-0",
+        "inset-inline-start",
+        "var(--spacing-0)",
+    );
+    assert_decl(&mut custom_zero, "auto-cols-0", "grid-auto-columns", "0px");
+
+    let mut no_spacing = DesignSystem::with_theme(&[]);
+    for cand in [
+        "p-0",
+        "-m-0",
+        "inset-0",
+        "start-0",
+        "auto-cols-0",
+        "w-0",
+        "leading-0",
+    ] {
+        assert!(
+            no_spacing.compile_candidate(cand).is_none(),
+            "`{cand}` must return None when `--spacing` is absent"
+        );
+    }
+}
