@@ -738,3 +738,199 @@ fn full_cascade_rejects_unrecognized_nested_at_rules() {
     assert!(parse_inline_style("content: \"a\rb\";").is_err());
     assert!(parse_inline_style("content: \"a\x0Cb\";").is_err());
 }
+
+#[test]
+fn at_rule_media_container_supports_and_round8_regressions() {
+    use crate::at_rule::{
+        MediaType, SupportsCondition, parse_container_query, parse_media_query_list,
+        parse_supports_condition,
+    };
+    use crate::selector::parse_selector_list;
+
+    let mq = parse_media_query_list(
+        "screen and (width >= 48rem) and (prefers-color-scheme: dark)",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert_eq!(mq.queries.len(), 1);
+    assert_eq!(mq.queries[0].media_type, Some(MediaType::Screen));
+    assert_eq!(mq.queries[0].features.len(), 2);
+
+    let double =
+        parse_media_query_list("(40rem <= width < 64rem)", SelectorProfile::Restricted).unwrap();
+    assert_eq!(double.queries[0].features.len(), 2);
+
+    let cq =
+        parse_container_query("sidebar (width >= 30rem)", SelectorProfile::Restricted).unwrap();
+    assert_eq!(cq.name.as_deref(), Some("sidebar"));
+    assert_eq!(cq.features.len(), 1);
+
+    let sup = parse_supports_condition(
+        "(display: flex) and (not (backdrop-filter: blur(4px)))",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert!(sup.evaluate(&|p, _| p == "display", &|_| false));
+    assert!(!sup.evaluate(&|_, _| true, &|_| false));
+
+    let quoted =
+        parse_supports_condition(r#"(content: "a\"b\\c")"#, SelectorProfile::Restricted).unwrap();
+    assert_eq!(
+        quoted,
+        SupportsCondition::Declaration {
+            property: "content".to_owned(),
+            value: r#""a\"b\\c""#.to_owned(),
+        }
+    );
+
+    let long_chain = std::iter::repeat_n("(display: flex)", 80)
+        .collect::<Vec<_>>()
+        .join(" and ");
+    assert!(parse_supports_condition(&long_chain, SelectorProfile::Restricted).is_err());
+
+    for raw in [
+        r"selector(.sm\:flex)",
+        r"selector(.a\ b)",
+        r"selector(.a\ )",
+        r#"selector(.a\"b)"#,
+        r"selector(.a\\b)",
+        r"selector(.\31 x)",
+    ] {
+        let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
+        let SupportsCondition::Selector(rendered) = cond else {
+            panic!("expected selector condition for `{raw}`");
+        };
+        let reparsed = parse_selector_list(&rendered, SelectorProfile::Restricted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
+        assert_eq!(reparsed.selectors.len(), 1);
+    }
+
+    // 注释分隔的 `@supports` token 往返保留边界，不会合并为非法假阳性或漏析假阴性。
+    assert_eq!(
+        parse_supports_condition("(display: fl/*x*/ex)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "display".to_owned(),
+            value: "fl/**/ex".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_supports_condition("(padding: 1/*x*/px)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "padding".to_owned(),
+            value: "1/**/px".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_supports_condition("(color: rgb/*x*/(0 0 0))", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "color".to_owned(),
+            value: "rgb/**/(0 0 0)".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_supports_condition("selector(vi/*x*/ew)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Selector("vi/**/ew".to_owned())
+    );
+    assert_eq!(
+        parse_supports_condition(
+            "(border: 1px/*x*/solid/*x*/red)",
+            SelectorProfile::Restricted
+        )
+        .unwrap(),
+        SupportsCondition::Declaration {
+            property: "border".to_owned(),
+            value: "1px/**/solid/**/red".to_owned(),
+        }
+    );
+    // `(not: flex)` 是声明查询而非 `not (...)` 嵌套条件。
+    assert_eq!(
+        parse_supports_condition("(not: flex)", SelectorProfile::Restricted).unwrap(),
+        SupportsCondition::Declaration {
+            property: "not".to_owned(),
+            value: "flex".to_owned(),
+        }
+    );
+
+    assert!(parse_supports_condition("(display: flex;)", SelectorProfile::Restricted).is_err());
+    assert!(
+        parse_supports_condition("(display: flex; color: red)", SelectorProfile::Restricted)
+            .is_err()
+    );
+    assert!(
+        parse_supports_condition(
+            "(display: flex) and (color: red) or (display: grid)",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_supports_condition(
+            "not (display: flex) and (color: red)",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_supports_condition(
+            "(display: flex) and not (color: red)",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
+    assert!(
+        parse_supports_condition(
+            "((display: flex) and (color: red)) or (display: grid)",
+            SelectorProfile::Restricted
+        )
+        .is_ok()
+    );
+
+    for reserved in [
+        "none", "and", "or", "default", "initial", "inherit", "unset",
+    ] {
+        assert!(
+            parse_container_query(
+                &format!("{reserved} (width >= 10px)"),
+                SelectorProfile::Restricted
+            )
+            .is_err(),
+            "`{reserved}` must be rejected as @container name"
+        );
+    }
+
+    // Round-8 `An+B` 词法边界、无引号数字属性选择器与非 ASCII 标识符回归。
+    for bad_nth in [
+        ":nth-child(n-1 2)",
+        ":nth-child(2n-1 2)",
+        ":nth-child(-/*c*/3)",
+        ":nth-child(-/*c*/n)",
+        ":nth-child(+/*c*/3)",
+        ":nth-child(2.0n)",
+        ":nth-child(2n + +1)",
+        ":nth-child(n- -1)",
+        ":nth-child(+-n)",
+    ] {
+        assert!(
+            parse_selector_list(bad_nth, SelectorProfile::Restricted).is_err(),
+            "`{bad_nth}` must be rejected"
+        );
+    }
+    for ok_nth in [
+        ":nth-child(+/*c*/n)",
+        ":nth-child(n- 1)",
+        ":nth-child(n -1)",
+        ":nth-child(n +/*c*/3)",
+        ":nth-child(n -/*c*/3)",
+        ":nth-child(2n+1)",
+        ":nth-child(-n-1)",
+    ] {
+        assert!(
+            parse_selector_list(ok_nth, SelectorProfile::Restricted).is_ok(),
+            "`{ok_nth}` should be accepted"
+        );
+    }
+    assert!(parse_selector_list("[data-count=1]", SelectorProfile::Restricted).is_err());
+    assert!(parse_selector_list("[data-count=\"1\"]", SelectorProfile::Restricted).is_ok());
+    assert!(parse_selector_list(".-é", SelectorProfile::Restricted).is_ok());
+    assert!(parse_selector_list(r".\é", SelectorProfile::Restricted).is_ok());
+}

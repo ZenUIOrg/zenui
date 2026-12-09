@@ -43,7 +43,7 @@ cd <tools>
 node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
      --browser <chrome.exe> --out <repo>/crates/tailwind/corpus
 node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
-     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus> --check
+     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus --check
 ```
 
 `--work` 必须在 `--tools` 之内：CLI 按输入文件位置解析 `tailwindcss`。`--check` 重新执行 Tailwind 与浏览器并逐字节比对入库文件，任何差异以非零状态退出。

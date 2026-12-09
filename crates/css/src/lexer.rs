@@ -491,7 +491,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek_at(&self, offset: usize) -> Option<char> {
-        self.src.get(self.pos + offset..)?.chars().next()
+        self.src[self.pos..].chars().nth(offset)
     }
 
     fn bump(&mut self) -> Option<char> {
@@ -681,7 +681,7 @@ impl<'a> Lexer<'a> {
         let Some('\\') = self.peek_at(offset) else {
             return false;
         };
-        !matches!(self.peek_at(offset + 1), None | Some('\n' | '\r'))
+        !matches!(self.peek_at(offset + 1), None | Some('\n' | '\r' | '\x0C'))
     }
 
     fn starts_ident_sequence(&self) -> bool {
@@ -805,5 +805,21 @@ mod tests {
     fn rejects_unterminated_string_and_comment() {
         assert!(tokenize("\"unterminated").is_err());
         assert!(tokenize("/* unterminated").is_err());
+    }
+
+    #[test]
+    fn tokenizes_non_ascii_identifiers_and_rejects_form_feed_escape() {
+        let dash = tokenize(".-é").unwrap();
+        assert!(matches!(&dash[0].token, CssToken::Delim('.')));
+        assert!(matches!(&dash[1].token, CssToken::Ident(s) if s == "-é"));
+
+        let escaped = tokenize(r"\é").unwrap();
+        assert!(matches!(&escaped[0].token, CssToken::Ident(s) if s == "é"));
+
+        let dash_escaped = tokenize(r"-\é").unwrap();
+        assert!(matches!(&dash_escaped[0].token, CssToken::Ident(s) if s == "-é"));
+
+        let ff = tokenize("\\\x0Ca").unwrap();
+        assert!(matches!(&ff[0].token, CssToken::Delim('\\')));
     }
 }

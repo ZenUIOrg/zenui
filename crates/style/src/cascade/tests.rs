@@ -1083,4 +1083,51 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         check_decl("text-wrap: wrap balance").unwrap_err().status,
         CapabilityStatus::Deferred { step: "S08", .. }
     ));
+
+    // Round-8：注释分隔 `@supports` 边界、`(not: flex)`、`!important`、`text-wrap: auto`、
+    // `text-decoration-line` / `outline-style` 精确分级与 `outline-color: auto`。
+    let eval_sup = |raw: &str| {
+        let c = zenui_css::at_rule::parse_supports_condition(raw, SelectorProfile::Restricted)
+            .unwrap_or_else(|e| panic!("failed to parse @supports `{raw}`: {e}"));
+        CapabilityMatrix::CURRENT.evaluate_supports(&c)
+    };
+    assert!(!eval_sup("(display: fl/*x*/ex)"));
+    assert!(!eval_sup("(padding: 1/*x*/px)"));
+    assert!(!eval_sup("(color: rgb/*x*/(0 0 0))"));
+    assert!(!eval_sup("selector(vi/*x*/ew)"));
+    assert!(eval_sup("(border: 1px/*x*/solid/*x*/red)"));
+    assert!(eval_sup("not (not: flex)"));
+    assert!(eval_sup("(display: flex !important)"));
+    assert!(!eval_sup("(display: flex !important bogus)"));
+
+    assert!(check_decl("text-wrap: auto").is_ok());
+    assert!(check_decl("text-wrap: wrap auto").is_ok());
+    assert!(check_decl("text-wrap: auto nowrap").is_ok());
+    assert!(matches!(
+        check_decl("text-wrap-mode: auto").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-decoration-line: underline red")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-decoration-line: underline none")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-decoration-line: underline overline")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        check_decl("outline-style: solid solid").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(check_decl("outline-color: auto").is_ok());
 }

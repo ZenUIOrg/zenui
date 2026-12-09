@@ -94,7 +94,8 @@ pub(super) fn check_s01_stroke_style_only(
             ));
         }
     }
-    if let Some(items) = space_items(value)
+    if prop_name != "outline-style"
+        && let Some(items) = space_items(value)
         && items.len() > 1
         && items.len() <= 4
         && items.iter().all(|it| {

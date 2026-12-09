@@ -168,3 +168,30 @@ pub(crate) fn lookup_named_color_index(name: &str) -> Option<u8> {
 pub(crate) fn named_color_by_index(idx: u8) -> Option<(&'static str, [u8; 4])> {
     NAMED_COLORS.get(usize::from(idx)).copied()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_colors_table_is_sorted_unique_and_round_trips() {
+        for pair in NAMED_COLORS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "NAMED_COLORS must be strictly sorted: `{}` >= `{}`",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        for (idx, &(name, rgba)) in NAMED_COLORS.iter().enumerate() {
+            assert_eq!(lookup_named_color(name), Some((name, rgba)));
+            assert_eq!(
+                lookup_named_color(&name.to_ascii_uppercase()),
+                Some((name, rgba))
+            );
+            assert_eq!(lookup_named_color_index(name), Some(idx as u8));
+            assert_eq!(named_color_by_index(idx as u8), Some((name, rgba)));
+        }
+        assert_eq!(lookup_named_color("not-a-color"), None);
+    }
+}

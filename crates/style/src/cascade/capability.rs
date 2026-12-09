@@ -206,6 +206,8 @@ impl CapabilityMatrix {
         };
         cond.evaluate(
             &|prop, val| {
+                // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
+                // `!important` 之后的非法尾随 token 会在 `parse_inline_style` 阶段失败并返回 false。
                 let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
                 let text = format!("{escaped_prop}: {val}");
                 let Ok(decls) = parse_inline_style(&text) else {

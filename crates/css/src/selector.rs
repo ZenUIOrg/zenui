@@ -809,7 +809,6 @@ impl<'a> SelectorParser<'a> {
         self.skip_ws();
         let val = match self.bump().map(|t| &t.token) {
             Some(CssToken::String(s) | CssToken::Ident(s)) => s.clone(),
-            Some(CssToken::Number { raw, .. }) => raw.clone(),
             _ => {
                 return Err(ParseError::new(
                     "expected attribute value string or identifier",
@@ -1145,119 +1144,207 @@ fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, Pa
 }
 
 fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
-    // 校验 `An+B` 词法边界：系数与 `n` 之间不得分离（`2 n + 1`、`2/*c*/n` 非法，`2n + 1` 合法），
-    // 不得拼接相邻标识符（`o d d`、`e v e n` 非法），前导一元正负号后不得有空白（`+ 3`、`- n` 非法）。
-    let mut text = String::new();
-    let mut prev_was_number = false;
-    let mut prev_was_ident = false;
-    let mut saw_n = false;
-    let mut prev_was_unary_sign = false;
-    for tok in tokens {
-        match &tok.token {
-            CssToken::Whitespace => {
-                if prev_was_unary_sign {
-                    return Err(ParseError::new(
-                        "unexpected whitespace after unary sign in `An+B`",
-                        tok.span.offset,
-                    ));
-                }
+    // 按 CSS Syntax Level 3 `An+B` 词法产生式逐 token 匹配，避免拼接相邻数字/标识符或接受
+    // 注释拆开的负号（如 `n-1 2`、`2n-1 2`、`2/*c*/n`、`-/*c*/3`、`-/*c*/n`）。
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+        .unwrap_or(tokens.len());
+    let end = tokens
+        .iter()
+        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
+        .map_or(start, |i| i + 1);
+    let slice = &tokens[start..end];
+    if slice.is_empty() {
+        return Err(ParseError::new("empty `An+B` expression", offset));
+    }
+
+    let parse_int_raw = |raw: &str| -> Option<i32> {
+        if raw.contains(['.', 'e', 'E']) {
+            return None;
+        }
+        raw.parse::<i32>().ok()
+    };
+    let parse_signed_int = |tok: &CssToken| -> Option<i32> {
+        match tok {
+            CssToken::Number {
+                raw, is_int: true, ..
+            } if raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
+            _ => None,
+        }
+    };
+    let parse_signless_int = |tok: &CssToken| -> Option<i32> {
+        match tok {
+            CssToken::Number {
+                raw, is_int: true, ..
+            } if !raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
+            _ => None,
+        }
+    };
+    let parse_ndashdigit = |digits: &str| -> Result<i32, ParseError> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ParseError::new("invalid `An+B` offset digits", offset));
+        }
+        digits
+            .parse::<i32>()
+            .ok()
+            .and_then(i32::checked_neg)
+            .ok_or_else(|| ParseError::new("`An+B` offset out of range", offset))
+    };
+    let parse_tail_b = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
+        let non_ws: Vec<&CssToken> = rest
+            .iter()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, CssToken::Whitespace))
+            .collect();
+        match non_ws.as_slice() {
+            [] => Ok(0),
+            [tok] => parse_signed_int(tok)
+                .ok_or_else(|| ParseError::new("invalid signed offset in `An+B`", offset)),
+            [CssToken::Delim('+'), tok] => parse_signless_int(tok)
+                .ok_or_else(|| ParseError::new("expected signless integer after `+`", offset)),
+            [CssToken::Delim('-'), tok] => parse_signless_int(tok)
+                .and_then(i32::checked_neg)
+                .ok_or_else(|| ParseError::new("expected signless integer after `-`", offset)),
+            _ => Err(ParseError::new("invalid trailing tokens in `An+B`", offset)),
+        }
+    };
+    let parse_ndash_tail = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
+        let non_ws: Vec<&CssToken> = rest
+            .iter()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, CssToken::Whitespace))
+            .collect();
+        match non_ws.as_slice() {
+            [tok] => parse_signless_int(tok)
+                .and_then(i32::checked_neg)
+                .ok_or_else(|| ParseError::new("expected signless integer after `n-`", offset)),
+            _ => Err(ParseError::new(
+                "expected signless integer after `n-`",
+                offset,
+            )),
+        }
+    };
+
+    if slice.len() == 1 {
+        match &slice[0].token {
+            CssToken::Ident(s) if s.eq_ignore_ascii_case("odd") => {
+                return Ok(AnPlusB { a: 2, b: 1 });
             }
-            CssToken::Ident(s) => {
-                if prev_was_number || prev_was_ident {
-                    return Err(ParseError::new(
-                        "unexpected token sequence in `An+B`",
-                        tok.span.offset,
-                    ));
-                }
-                prev_was_number = false;
-                prev_was_ident = true;
-                prev_was_unary_sign = false;
-                let lower = s.to_ascii_lowercase();
-                if lower.contains('n') {
-                    saw_n = true;
-                }
-                text.push_str(&lower);
+            CssToken::Ident(s) if s.eq_ignore_ascii_case("even") => {
+                return Ok(AnPlusB { a: 2, b: 0 });
             }
             CssToken::Number {
                 raw, is_int: true, ..
             } => {
-                if prev_was_number {
-                    return Err(ParseError::new(
-                        "unexpected consecutive numbers in `An+B`",
-                        tok.span.offset,
-                    ));
-                }
-                prev_was_number = true;
-                prev_was_ident = false;
-                prev_was_unary_sign = false;
-                text.push_str(raw);
+                let b = raw
+                    .parse::<i32>()
+                    .map_err(|_| ParseError::new("`An+B` integer out of range", offset))?;
+                return Ok(AnPlusB { a: 0, b });
             }
-            CssToken::Dimension { raw, unit, .. } => {
-                if prev_was_number || prev_was_ident {
-                    return Err(ParseError::new(
-                        "unexpected token after number or ident in `An+B`",
-                        tok.span.offset,
-                    ));
-                }
-                prev_was_number = false;
-                prev_was_ident = false;
-                prev_was_unary_sign = false;
-                let lower = unit.to_ascii_lowercase();
-                if lower.contains('n') {
-                    saw_n = true;
-                }
-                text.push_str(raw);
-                text.push_str(&lower);
-            }
-            CssToken::Delim(c @ ('+' | '-')) => {
-                prev_was_number = false;
-                prev_was_ident = false;
-                prev_was_unary_sign = !saw_n;
-                text.push(*c);
-            }
-            _ => {
-                return Err(ParseError::new(
-                    "invalid `An+B` syntax in `:nth-*()`",
-                    tok.span.offset,
-                ));
-            }
+            _ => {}
         }
     }
-    if text == "odd" {
-        return Ok(AnPlusB { a: 2, b: 1 });
-    }
-    if text == "even" {
-        return Ok(AnPlusB { a: 2, b: 0 });
-    }
-    if let Ok(b) = text.parse::<i32>() {
-        return Ok(AnPlusB { a: 0, b });
-    }
-    let Some((a_part, b_part)) = text.split_once('n') else {
-        return Err(ParseError::new(
-            format!("invalid `An+B` expression `{text}`"),
+
+    match &slice[0].token {
+        CssToken::Dimension { raw, unit, .. } => {
+            let a = parse_int_raw(raw)
+                .ok_or_else(|| ParseError::new("`An+B` coefficient must be an integer", offset))?;
+            let u = unit.to_ascii_lowercase();
+            let rest = &slice[1..];
+            if u == "n" {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_tail_b(rest)?,
+                });
+            }
+            if u == "n-" {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_ndash_tail(rest)?,
+                });
+            }
+            if let Some(digits) = u.strip_prefix("n-")
+                && rest.is_empty()
+            {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_ndashdigit(digits)?,
+                });
+            }
+            Err(ParseError::new("invalid `An+B` dimension syntax", offset))
+        }
+        CssToken::Delim('+') => {
+            // `+` 后不得隔空白，只允许紧接无前导负号的 `n` / `n-` / `n-<digits>` 标识符。
+            let Some(SpannedToken {
+                token: CssToken::Ident(s),
+                ..
+            }) = slice.get(1)
+            else {
+                return Err(ParseError::new("invalid `+` prefix in `An+B`", offset));
+            };
+            let lower = s.to_ascii_lowercase();
+            let rest = &slice[2..];
+            if lower == "n" {
+                return Ok(AnPlusB {
+                    a: 1,
+                    b: parse_tail_b(rest)?,
+                });
+            }
+            if lower == "n-" {
+                return Ok(AnPlusB {
+                    a: 1,
+                    b: parse_ndash_tail(rest)?,
+                });
+            }
+            if let Some(digits) = lower.strip_prefix("n-")
+                && rest.is_empty()
+            {
+                return Ok(AnPlusB {
+                    a: 1,
+                    b: parse_ndashdigit(digits)?,
+                });
+            }
+            Err(ParseError::new("invalid `+n` syntax in `An+B`", offset))
+        }
+        CssToken::Ident(s) => {
+            let lower = s.to_ascii_lowercase();
+            let (a, body) = if let Some(stripped) = lower.strip_prefix('-') {
+                (-1, stripped)
+            } else {
+                (1, lower.as_str())
+            };
+            let rest = &slice[1..];
+            if body == "n" {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_tail_b(rest)?,
+                });
+            }
+            if body == "n-" {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_ndash_tail(rest)?,
+                });
+            }
+            if let Some(digits) = body.strip_prefix("n-")
+                && rest.is_empty()
+            {
+                return Ok(AnPlusB {
+                    a,
+                    b: parse_ndashdigit(digits)?,
+                });
+            }
+            Err(ParseError::new(
+                format!("invalid `An+B` expression `{s}`"),
+                offset,
+            ))
+        }
+        _ => Err(ParseError::new(
+            "invalid `An+B` syntax in `:nth-*()`",
             offset,
-        ));
-    };
-    let a = match a_part {
-        "" | "+" => 1,
-        "-" => -1,
-        other => other
-            .parse::<i32>()
-            .map_err(|_| ParseError::new(format!("invalid `A` in `{text}`"), offset))?,
-    };
-    let b = if b_part.is_empty() {
-        0
-    } else if b_part.starts_with('+') || b_part.starts_with('-') {
-        b_part
-            .parse::<i32>()
-            .map_err(|_| ParseError::new(format!("invalid `B` in `{text}`"), offset))?
-    } else {
-        return Err(ParseError::new(
-            format!("expected `+` or `-` before offset in `{text}`"),
-            offset,
-        ));
-    };
-    Ok(AnPlusB { a, b })
+        )),
+    }
 }
 
 fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {

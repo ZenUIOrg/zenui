@@ -4,10 +4,14 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssColor, CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{CalcExpected, check_calc_type};
+pub(super) use super::capability_calc::{
+    is_angle_unit, is_angle_value, is_length_percentage, is_length_unit, is_length_value,
+    is_non_negative_length_percentage, is_non_negative_length_value, is_time_unit,
+};
 use super::capability_paint::{
     check_s01_animation, check_s01_background, check_s01_border_color, check_s01_border_radius,
     check_s01_border_width_list, check_s01_box_shadow, check_s01_grid_placement,
@@ -66,97 +70,6 @@ pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
         }
         | CssValue::Empty => None,
         other => Some(std::slice::from_ref(other)),
-    }
-}
-
-pub(super) fn is_length_unit(unit: &Unit) -> bool {
-    matches!(
-        unit,
-        Unit::Px
-            | Unit::Pt
-            | Unit::Rem
-            | Unit::Em
-            | Unit::Vw
-            | Unit::Vh
-            | Unit::Dvw
-            | Unit::Dvh
-            | Unit::Svw
-            | Unit::Svh
-            | Unit::Lvw
-            | Unit::Lvh
-    ) || matches!(
-        unit,
-        Unit::Other(u)
-            if matches!(
-                u.as_str(),
-                "cm" | "mm"
-                    | "q"
-                    | "in"
-                    | "pc"
-                    | "vmin"
-                    | "vmax"
-                    | "svmin"
-                    | "svmax"
-                    | "lvmin"
-                    | "lvmax"
-                    | "dvmin"
-                    | "dvmax"
-            )
-    )
-}
-
-pub(super) fn is_angle_unit(unit: &Unit) -> bool {
-    matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
-}
-
-pub(super) fn is_time_unit(unit: &Unit) -> bool {
-    matches!(unit, Unit::S | Unit::Ms)
-}
-
-pub(super) fn is_angle_value(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Angle, true),
-        CssValue::Var { .. } => true,
-        _ => false,
-    }
-}
-
-pub(super) fn is_length_value(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
-        CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
-        CssValue::Var { .. } => true,
-        _ => false,
-    }
-}
-
-pub(super) fn is_non_negative_length_value(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => {
-            value.is_finite() && *value >= 0.0 && is_length_unit(unit)
-        }
-        CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
-        CssValue::Var { .. } => true,
-        _ => false,
-    }
-}
-
-pub(super) fn is_length_percentage(v: &CssValue) -> bool {
-    match v {
-        CssValue::Percentage(p) => p.is_finite(),
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
-        other => is_length_value(other),
-    }
-}
-
-pub(super) fn is_non_negative_length_percentage(v: &CssValue) -> bool {
-    match v {
-        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
-        other => is_non_negative_length_value(other),
     }
 }
 
@@ -722,7 +635,7 @@ pub(super) fn check_property_value(
                 ))
             }
         }
-        P::Color | P::BackgroundColor | P::OutlineColor => {
+        P::Color | P::BackgroundColor => {
             if is_color_value(value) {
                 Ok(())
             } else {
@@ -731,6 +644,18 @@ pub(super) fn check_property_value(
                     raw_value,
                     "expected a single CSS color value",
                     "use a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
+                ))
+            }
+        }
+        P::OutlineColor => {
+            if is_color_value(value) || matches!(as_ident_lower(value).as_deref(), Some("auto")) {
+                Ok(())
+            } else {
+                Err(unsupported(
+                    prop_name,
+                    raw_value,
+                    "expected a single CSS color value or `auto`",
+                    "use `auto`, a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
                 ))
             }
         }
@@ -989,7 +914,7 @@ fn check_s01_text_wrap(
 ) -> Result<(), CapabilityError> {
     let is_mode_only = prop_name == "text-wrap-mode";
     if let Some(kw) = as_ident_lower(value) {
-        if matches!(kw.as_str(), "wrap" | "nowrap") {
+        if matches!(kw.as_str(), "wrap" | "nowrap") || (!is_mode_only && kw == "auto") {
             return Ok(());
         }
         if !is_mode_only && matches!(kw.as_str(), "balance" | "pretty" | "stable") {
@@ -998,7 +923,7 @@ fn check_s01_text_wrap(
                 raw_value,
                 "S08",
                 "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
-                Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
+                Some("use `text-wrap: wrap`, `nowrap`, or `auto` until S08"),
             ));
         }
     }
@@ -1009,17 +934,22 @@ fn check_s01_text_wrap(
         let k0 = as_ident_lower(&items[0]);
         let k1 = as_ident_lower(&items[1]);
         let is_mode = |k: Option<&str>| matches!(k, Some("wrap" | "nowrap"));
-        let is_style =
-            |k: Option<&str>| matches!(k, Some("auto" | "balance" | "pretty" | "stable"));
-        if (is_mode(k0.as_deref()) && is_style(k1.as_deref()))
-            || (is_style(k0.as_deref()) && is_mode(k1.as_deref()))
+        let is_deferred_style =
+            |k: Option<&str>| matches!(k, Some("balance" | "pretty" | "stable"));
+        if (is_mode(k0.as_deref()) && k1.as_deref() == Some("auto"))
+            || (k0.as_deref() == Some("auto") && is_mode(k1.as_deref()))
+        {
+            return Ok(());
+        }
+        if (is_mode(k0.as_deref()) && is_deferred_style(k1.as_deref()))
+            || (is_deferred_style(k0.as_deref()) && is_mode(k1.as_deref()))
         {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S08",
                 "typographic line wrapping styles (`balance`/`pretty`/`stable`) land in step S08",
-                Some("use `text-wrap: wrap` or `text-wrap: nowrap` until S08"),
+                Some("use `text-wrap: wrap`, `nowrap`, or `auto` until S08"),
             ));
         }
     }
@@ -1027,7 +957,7 @@ fn check_s01_text_wrap(
         prop_name,
         raw_value,
         "unsupported `text-wrap` value in S01",
-        "use `wrap` or `nowrap`",
+        "use `wrap`, `nowrap`, or `auto`",
     ))
 }
 
@@ -1053,6 +983,39 @@ fn check_s01_text_decoration(
     if let Some(items) = space_items(value)
         && items.len() > 1
     {
+        if prop_name == "text-decoration-line" {
+            let mut seen = [false; 4];
+            let valid_lines = items.iter().all(|it| {
+                if matches!(it, CssValue::Var { .. }) {
+                    return true;
+                }
+                let idx = match as_ident_lower(it).as_deref() {
+                    Some("underline") => 0,
+                    Some("overline") => 1,
+                    Some("line-through") => 2,
+                    Some("blink") => 3,
+                    _ => return false,
+                };
+                let dup = seen[idx];
+                seen[idx] = true;
+                !dup
+            });
+            if valid_lines {
+                return Err(deferred(
+                    prop_name,
+                    raw_value,
+                    "S03",
+                    "multi-line `text-decoration-line` combinations land in step S03 (S01 supports single `none`, `underline`, or `line-through`)",
+                    Some("use a single `underline`, `line-through`, or `none` value in S01"),
+                ));
+            }
+            return Err(unsupported(
+                prop_name,
+                raw_value,
+                "invalid `text-decoration-line` value",
+                "use `none`, `underline`, or `line-through`",
+            ));
+        }
         let valid_td_token = |it: &CssValue| -> bool {
             if matches!(it, CssValue::Var { .. }) || is_color_value(it) {
                 return true;

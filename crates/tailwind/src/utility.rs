@@ -243,6 +243,7 @@ struct CachedVariantOrder {
     generation: u64,
     parsed_count: usize,
     order: HashMap<Variant, usize>,
+    raw_order: HashMap<String, usize>,
 }
 
 impl Default for DesignSystem {
@@ -356,11 +357,7 @@ impl DesignSystem {
         })
     }
 
-    /// 计算或复用已解析变体的名次表（对应 `variant-rank.tsv` 全部 13 步）。
-    ///
-    /// 返回 `(cache_generation, &rank_map)`：当 `variant_cache` 大小未变时直接命中
-    /// 缓存并返回同一个 `cache_generation`。
-    pub fn get_variant_order(&mut self) -> (u64, &HashMap<Variant, usize>) {
+    fn ensure_variant_order(&mut self) -> &CachedVariantOrder {
         let current_size = self.variant_cache.len();
         let hit = self
             .cached_variant_order
@@ -374,16 +371,15 @@ impl DesignSystem {
                 .map(|(raw, opt)| (raw.as_str(), opt.as_deref()))
                 .collect();
             let registry = &self.variants;
-            ptrs.sort_by(|&(a_raw, a), &(z_raw, z)| {
-                registry
-                    .total_cmp_for_sort(a, z)
-                    .then_with(|| a_raw.cmp(z_raw))
-            });
+            // `slice::sort_by` 是稳定排序，与 JS `Array.prototype.sort` 一致：对归一化后文本相等
+            // 的不同任意变体实例保持原始插入顺序，再通过 `registry.compare` 的指针身份分配独立名次。
+            ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z));
 
             let mut order = HashMap::new();
+            let mut raw_order = HashMap::new();
             let mut prev: Option<&Variant> = None;
             let mut index = 0usize;
-            for (_, item) in ptrs {
+            for (raw_var, item) in ptrs {
                 let Some(variant) = item else {
                     continue;
                 };
@@ -392,6 +388,7 @@ impl DesignSystem {
                 {
                     index += 1;
                 }
+                raw_order.insert(raw_var.to_owned(), index);
                 order.entry(variant.clone()).or_insert(index);
                 prev = Some(variant);
             }
@@ -402,13 +399,27 @@ impl DesignSystem {
                 generation,
                 parsed_count: current_size,
                 order,
+                raw_order,
             });
         }
-        let cached = self
-            .cached_variant_order
+        self.cached_variant_order
             .as_ref()
-            .expect("cached_variant_order was just populated");
+            .expect("cached_variant_order was just populated")
+    }
+
+    /// 计算或复用已解析变体的名次表（对应 `variant-rank.tsv` 全部 13 步）。
+    ///
+    /// 返回 `(cache_generation, &rank_map)`：当 `variant_cache` 大小未变时直接命中
+    /// 缓存并返回同一个 `cache_generation`。
+    pub fn get_variant_order(&mut self) -> (u64, &HashMap<Variant, usize>) {
+        let cached = self.ensure_variant_order();
         (cached.generation, &cached.order)
+    }
+
+    /// 按原始变体拼写返回已解析变体的名次表（保留归一化等价任意变体的实例身份）。
+    pub fn get_variant_order_by_raw(&mut self) -> (u64, &HashMap<String, usize>) {
+        let cached = self.ensure_variant_order();
+        (cached.generation, &cached.raw_order)
     }
 
     /// 检查候选变体链在当前主题下是否全部可编译（例如 `min-foo:p-1`、`group-supports-*:p-1` 产空规则）。
@@ -524,9 +535,9 @@ impl DesignSystem {
             }
         }
 
-        // 2. 与 `variant-mask` 判定表一致：仅当有效候选数 > 1 时查 variantOrderMap。
-        let variant_order_map: Option<HashMap<Variant, usize>> = if compiled_map.len() > 1 {
-            Some(self.get_variant_order().1.clone())
+        // 2. 与 `variant-mask` 判定表一致：仅当有效候选数 > 1 时查 variantOrderMap（按原始变体实例键查找）。
+        let variant_order_map: Option<HashMap<String, usize>> = if compiled_map.len() > 1 {
+            Some(self.ensure_variant_order().raw_order.clone())
         } else {
             None
         };
@@ -537,8 +548,9 @@ impl DesignSystem {
             .map(|c| {
                 let mut mask = VariantMask::empty();
                 if let Some(ref map) = variant_order_map {
-                    for v in &c.candidate.variants {
-                        if let Some(&rank) = map.get(v) {
+                    let parts = split_top_level(&c.raw, ':');
+                    for &raw_v in &parts[..parts.len().saturating_sub(1)] {
+                        if let Some(&rank) = map.get(raw_v) {
                             mask.set_bit(rank);
                         }
                     }

@@ -1087,13 +1087,19 @@ fn parse_supports_in_parens_depth(
             *pos += 1;
             let inner = take_paren(tokens, pos, offset)?;
             let trimmed = trim_ws(inner);
-            // 区分嵌套条件 `(not (...))` / `((...) and (...))` 与声明 `(prop: val)`。
+            // 区分嵌套条件 `(not (...))` / `((...) and (...))` 与声明 `(prop: val)`；
+            // `(not: value)` 中 `not` 后紧跟冒号，按声明查询解析。
+            let second_non_ws = trimmed
+                .iter()
+                .skip(1)
+                .find(|t| !matches!(t.token, CssToken::Whitespace))
+                .map(|t| &t.token);
             let is_nested_cond =
                 matches!(trimmed.first().map(|t| &t.token), Some(CssToken::LeftParen))
-                    || matches!(
+                    || (matches!(
                         trimmed.first().map(|t| &t.token),
                         Some(CssToken::Ident(kw)) if kw.eq_ignore_ascii_case("not")
-                    )
+                    ) && !matches!(second_non_ws, Some(CssToken::Colon)))
                     || matches!(
                         trimmed.first().map(|t| &t.token),
                         Some(CssToken::Function(f)) if f.eq_ignore_ascii_case("selector")
@@ -1302,10 +1308,56 @@ fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
     }
 }
 
+fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
+    let is_ident_like_start = |tok: &CssToken| {
+        matches!(
+            tok,
+            CssToken::Ident(_)
+                | CssToken::Function(_)
+                | CssToken::Number { .. }
+                | CssToken::Percentage { .. }
+                | CssToken::Dimension { .. }
+        ) || matches!(tok, CssToken::Delim(c) if *c == '-' || *c == '\\' || c.is_ascii_alphanumeric() || *c == '_' || !c.is_ascii())
+    };
+    match prev {
+        CssToken::Ident(_)
+        | CssToken::AtKeyword(_)
+        | CssToken::Hash { .. }
+        | CssToken::Dimension { .. } => {
+            is_ident_like_start(next) || matches!(next, CssToken::LeftParen)
+        }
+        CssToken::Number { .. } => {
+            is_ident_like_start(next) || matches!(next, CssToken::Delim('%' | '.'))
+        }
+        CssToken::Delim('/') => matches!(next, CssToken::Delim('*')),
+        CssToken::Delim('#' | '@') => is_ident_like_start(next),
+        CssToken::Delim('-') => is_ident_like_start(next) || matches!(next, CssToken::Delim('.')),
+        CssToken::Delim('+') => matches!(
+            next,
+            CssToken::Number { .. }
+                | CssToken::Percentage { .. }
+                | CssToken::Dimension { .. }
+                | CssToken::Delim('.')
+        ),
+        CssToken::Delim('.') => matches!(
+            next,
+            CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
+        ),
+        CssToken::Delim('\\') => !matches!(next, CssToken::Whitespace),
+        _ => false,
+    }
+}
+
 fn render_tokens(tokens: &[SpannedToken]) -> String {
     let tokens = trim_ws(tokens);
     let mut out = String::new();
+    let mut prev: Option<&CssToken> = None;
     for tok in tokens {
+        if let Some(p) = prev
+            && needs_comment_separator(p, &tok.token)
+        {
+            out.push_str("/**/");
+        }
         match &tok.token {
             CssToken::Ident(s) => write_css_ident(&mut out, s, true),
             CssToken::Function(s) => {
@@ -1355,132 +1407,7 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             CssToken::LeftBrace => out.push('{'),
             CssToken::RightBrace => out.push('}'),
         }
+        prev = Some(&tok.token);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_media_range_and_features() {
-        let mq = parse_media_query_list(
-            "screen and (width >= 48rem) and (prefers-color-scheme: dark)",
-            SelectorProfile::Restricted,
-        )
-        .unwrap();
-        assert_eq!(mq.queries.len(), 1);
-        assert_eq!(mq.queries[0].media_type, Some(MediaType::Screen));
-        assert_eq!(mq.queries[0].features.len(), 2);
-
-        let double =
-            parse_media_query_list("(40rem <= width < 64rem)", SelectorProfile::Restricted)
-                .unwrap();
-        assert_eq!(double.queries[0].features.len(), 2);
-    }
-
-    #[test]
-    fn parses_named_container_and_supports_evaluation() {
-        let cq =
-            parse_container_query("sidebar (width >= 30rem)", SelectorProfile::Restricted).unwrap();
-        assert_eq!(cq.name.as_deref(), Some("sidebar"));
-        assert_eq!(cq.features.len(), 1);
-
-        let sup = parse_supports_condition(
-            "(display: flex) and (not (backdrop-filter: blur(4px)))",
-            SelectorProfile::Restricted,
-        )
-        .unwrap();
-        assert!(sup.evaluate(&|p, _| p == "display", &|_| false));
-        assert!(!sup.evaluate(&|_, _| true, &|_| false));
-
-        // `@supports` 中包含转义引号的字符串在序列化后仍可安全复解析。
-        let quoted =
-            parse_supports_condition(r#"(content: "a\"b\\c")"#, SelectorProfile::Restricted)
-                .unwrap();
-        assert_eq!(
-            quoted,
-            SupportsCondition::Declaration {
-                property: "content".to_owned(),
-                value: r#""a\"b\\c""#.to_owned(),
-            }
-        );
-
-        // 超长 `and` 链在操作符上限处被拒绝，防止左深递归栈溢出。
-        let long_chain = std::iter::repeat_n("(display: flex)", 80)
-            .collect::<Vec<_>>()
-            .join(" and ");
-        assert!(parse_supports_condition(&long_chain, SelectorProfile::Restricted).is_err());
-    }
-
-    #[test]
-    fn supports_selector_preserves_css_escapes_on_round_trip() {
-        for raw in [
-            r"selector(.sm\:flex)",
-            r"selector(.a\ b)",
-            r"selector(.a\ )",
-            r#"selector(.a\"b)"#,
-            r"selector(.a\\b)",
-            r"selector(.\31 x)",
-        ] {
-            let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
-            let SupportsCondition::Selector(rendered) = cond else {
-                panic!("expected selector condition for `{raw}`");
-            };
-            let reparsed =
-                crate::selector::parse_selector_list(&rendered, SelectorProfile::Restricted)
-                    .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
-            assert_eq!(reparsed.selectors.len(), 1);
-        }
-
-        // `@supports` 声明查询拒绝顶层分号注入，并禁止无括号混用 `and`/`or`/`not`。
-        assert!(parse_supports_condition("(display: flex;)", SelectorProfile::Restricted).is_err());
-        assert!(
-            parse_supports_condition("(display: flex; color: red)", SelectorProfile::Restricted)
-                .is_err()
-        );
-        assert!(
-            parse_supports_condition(
-                "(display: flex) and (color: red) or (display: grid)",
-                SelectorProfile::Restricted
-            )
-            .is_err()
-        );
-        assert!(
-            parse_supports_condition(
-                "not (display: flex) and (color: red)",
-                SelectorProfile::Restricted
-            )
-            .is_err()
-        );
-        assert!(
-            parse_supports_condition(
-                "(display: flex) and not (color: red)",
-                SelectorProfile::Restricted
-            )
-            .is_err()
-        );
-        assert!(
-            parse_supports_condition(
-                "((display: flex) and (color: red)) or (display: grid)",
-                SelectorProfile::Restricted
-            )
-            .is_ok()
-        );
-
-        // `@container` 拒绝 CSS 条件关键字与全局关键字作为容器名。
-        for reserved in [
-            "none", "and", "or", "default", "initial", "inherit", "unset",
-        ] {
-            assert!(
-                parse_container_query(
-                    &format!("{reserved} (width >= 10px)"),
-                    SelectorProfile::Restricted
-                )
-                .is_err(),
-                "`{reserved}` must be rejected as @container name"
-            );
-        }
-    }
 }

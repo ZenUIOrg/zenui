@@ -977,3 +977,163 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to intern: {e}"));
     }
 }
+
+#[test]
+fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
+    use zenui_style::cascade::CapabilityStatus;
+
+    let mut ds = DesignSystem::new();
+
+    // 1. 归一化等价的不同任意变体保留各自实例名次（与 Tailwind 4.3.5 `getClassOrder` 一致）。
+    let b = "[@media(width>=calc(100%-1rem))]";
+    let a = "[@media(width>=calc(100%_-_1rem))]";
+    let x = format!("{b}:{a}:p-4");
+    let y = format!("{b}:p-4");
+    let order_xy = ds.get_class_order(&[&x, &y]);
+    assert_eq!(order_xy[0].1, Some(1), "multi-variant `{x}` must rank 1");
+    assert_eq!(order_xy[1].1, Some(0), "single-variant `{y}` must rank 0");
+    let (_, by_raw) = ds.get_variant_order_by_raw();
+    assert_ne!(by_raw[b], by_raw[a]);
+
+    // 2. `(type:--var)` 简写与多声明 `transition-[time:var(--x)]` 显式数据类型门禁。
+    for mismatched in [
+        "p-(color:--x)",
+        "w-(time:--x)",
+        "duration-(color:--x)",
+        "opacity-(color:--x)",
+        "rotate-(color:--x)",
+        "scale-x-(length:--x)",
+        "translate-x-(color:--x)",
+        "z-(color:--x)",
+        "rounded-(color:--x)",
+        "p-(bogus:--x)",
+        "transition-[time:var(--x)]",
+        "transition-(time:--x)",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(mismatched, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{mismatched}` must be rejected by data-type check in CURRENT"
+        );
+        assert!(
+            ds.compile_checked(mismatched, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "`{mismatched}` must keep Tailwind 4.3.5 parity in FULL_CASCADE"
+        );
+    }
+    for matched in [
+        "p-(length:--x)",
+        "w-(percentage:--x)",
+        "w-[length:calc(1px_+_2px)]",
+        "duration-(time:--x)",
+        "translate-x-(length:--x)",
+        "scale-x-(number:--x)",
+        "transition-[var(--x)]",
+        "transition-(--x)",
+    ] {
+        assert!(
+            ds.compile_checked(matched, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{matched}` should pass CURRENT"
+        );
+    }
+
+    // 3. 单轴 `--tw-translate-*` / `--tw-scale-*` 拒绝 `none`，但独立 `translate-none`/`scale-none` 保持放行。
+    for bad_none in [
+        "translate-x-[none]",
+        "translate-y-[none]",
+        "translate-[none]",
+        "scale-x-[none]",
+        "scale-y-[none]",
+        "[--tw-translate-x:none]",
+        "[--tw-scale-x:none]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_none, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_none}` must be rejected in CURRENT"
+        );
+    }
+    for ok_none in ["translate-none", "scale-none"] {
+        assert!(
+            ds.compile_checked(ok_none, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // 4. 被 S01 工具通过 `var()` 消费的 `--tw-*` 槽位在直接写入时按目标属性门禁校验。
+    for (slot_cls, expected_step) in [
+        ("[--tw-border-style:dashed]", "S03"),
+        ("[--tw-outline-style:dashed]", "S03"),
+        ("[--tw-ease:steps(4,end)]", "S06"),
+    ] {
+        let err = ds
+            .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
+            .unwrap_err();
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
+            "`{slot_cls}` should be Deferred({expected_step}), got {:?}",
+            err.status
+        );
+    }
+    for invalid_slot in [
+        "[--tw-outline-style:solid_solid]",
+        "[--tw-duration:bogus]",
+        "[--tw-font-weight:bogus]",
+    ] {
+        assert!(matches!(
+            ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)
+                .unwrap_err()
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+    }
+
+    // 5. 注释分隔 `@supports` 变体不产生假阳性/假阴性，且畸形 `nth-[n-1_2]` 被拒绝。
+    for inactive in [
+        "supports-[display:fl/*x*/ex]:p-4",
+        "supports-[padding:1/*x*/px]:p-4",
+        "[@supports_(display:fl/*x*/ex)]:p-4",
+        "[@supports_selector(vi/*x*/ew)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(inactive, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap();
+        assert!(
+            compiled.nodes.is_empty(),
+            "`{inactive}` must be pruned as inactive in CURRENT"
+        );
+    }
+    let active_border = ds
+        .compile_checked(
+            "[@supports_(border:1px/*x*/solid/*x*/red)]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!active_border.nodes.is_empty());
+
+    for bad_nth in ["nth-[n-1_2]:p-4", "nth-[2n-1_2]:p-4", "nth-[-/*c*/3]:p-4"] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_nth, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_nth}` must be rejected"
+        );
+    }
+}

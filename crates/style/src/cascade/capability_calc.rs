@@ -4,9 +4,7 @@
 //! `transition-duration: calc(1px)`、`opacity: calc(1px)`、`width: calc(10cqw)` 或
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
-use zenui_css::value::{CalcExpr, CssValue};
-
-use super::capability_values::{is_angle_unit, is_length_unit, is_time_unit};
+use zenui_css::value::{CalcExpr, CssValue, Unit};
 
 /// 调用点期望的 CSS 数学表达式结果类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,5 +184,96 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
             let tc = infer_calc_type(c, allow_var)?;
             combine_additive(combine_additive(ta, tb)?, tc)
         }
+    }
+}
+
+pub(super) fn is_length_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Px
+            | Unit::Pt
+            | Unit::Rem
+            | Unit::Em
+            | Unit::Vw
+            | Unit::Vh
+            | Unit::Dvw
+            | Unit::Dvh
+            | Unit::Svw
+            | Unit::Svh
+            | Unit::Lvw
+            | Unit::Lvh
+    ) || matches!(
+        unit,
+        Unit::Other(u)
+            if matches!(
+                u.as_str(),
+                "cm" | "mm"
+                    | "q"
+                    | "in"
+                    | "pc"
+                    | "vmin"
+                    | "vmax"
+                    | "svmin"
+                    | "svmax"
+                    | "lvmin"
+                    | "lvmax"
+                    | "dvmin"
+                    | "dvmax"
+            )
+    )
+}
+
+pub(super) fn is_angle_unit(unit: &Unit) -> bool {
+    matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
+}
+
+pub(super) fn is_time_unit(unit: &Unit) -> bool {
+    matches!(unit, Unit::S | Unit::Ms)
+}
+
+pub(super) fn is_angle_value(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Angle, true),
+        CssValue::Var { .. } => true,
+        _ => false,
+    }
+}
+
+pub(super) fn is_length_value(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
+        CssValue::Number(n) => *n == 0.0,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
+        CssValue::Var { .. } => true,
+        _ => false,
+    }
+}
+
+pub(super) fn is_non_negative_length_value(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            value.is_finite() && *value >= 0.0 && is_length_unit(unit)
+        }
+        CssValue::Number(n) => *n == 0.0,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Length, true),
+        CssValue::Var { .. } => true,
+        _ => false,
+    }
+}
+
+pub(super) fn is_length_percentage(v: &CssValue) -> bool {
+    match v {
+        CssValue::Percentage(p) => p.is_finite(),
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
+        other => is_length_value(other),
+    }
+}
+
+pub(super) fn is_non_negative_length_percentage(v: &CssValue) -> bool {
+    match v {
+        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
+        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
+        other => is_non_negative_length_value(other),
     }
 }
