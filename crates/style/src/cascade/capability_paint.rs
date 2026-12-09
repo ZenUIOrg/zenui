@@ -83,8 +83,9 @@ pub(super) fn check_s01_stroke_style_only(
         }
         if matches!(
             kw.as_str(),
-            "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" | "hidden"
-        ) {
+            "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
+        ) || (kw == "hidden" && prop_name != "outline-style")
+        {
             return Err(deferred(
                 prop_name,
                 raw_value,
@@ -156,13 +157,20 @@ pub(super) fn check_s01_stroke_shorthand(
     }
     let mut saw_width = false;
     let mut saw_style = false;
+    let mut saw_deferred_style = false;
     let mut saw_color = false;
+    let is_outline = prop_name == "outline";
     for item in items {
         if matches!(item, CssValue::Var { .. }) {
             continue;
         }
         if let Some(kw) = as_ident_lower(item) {
-            if matches!(kw.as_str(), "solid" | "none") {
+            let is_supported_style = matches!(kw.as_str(), "solid" | "none");
+            let is_deferred_style = matches!(
+                kw.as_str(),
+                "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
+            ) || (!is_outline && kw == "hidden");
+            if is_supported_style || is_deferred_style {
                 if saw_style {
                     return Err(unsupported(
                         prop_name,
@@ -172,26 +180,18 @@ pub(super) fn check_s01_stroke_shorthand(
                     ));
                 }
                 saw_style = true;
+                saw_deferred_style |= is_deferred_style;
                 continue;
-            }
-            if matches!(
-                kw.as_str(),
-                "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" | "hidden"
-            ) {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S03",
-                    "non-solid border and outline strokes land in step S03",
-                    Some("use `solid` or `none` in S01"),
-                ));
             }
         }
         if !saw_width && is_border_width_token(item) {
             saw_width = true;
             continue;
         }
-        if !saw_color && is_color_value(item) {
+        if !saw_color
+            && (is_color_value(item)
+                || (is_outline && as_ident_lower(item).as_deref() == Some("auto")))
+        {
             saw_color = true;
             continue;
         }
@@ -200,6 +200,15 @@ pub(super) fn check_s01_stroke_shorthand(
             raw_value,
             "unsupported component in border/outline shorthand",
             "use `<width> solid <color>` or `none`",
+        ));
+    }
+    if saw_deferred_style {
+        return Err(deferred(
+            prop_name,
+            raw_value,
+            "S03",
+            "non-solid border and outline strokes land in step S03",
+            Some("use `solid` or `none` in S01"),
         ));
     }
     Ok(())

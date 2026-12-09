@@ -933,4 +933,23 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     assert!(parse_selector_list("[data-count=\"1\"]", SelectorProfile::Restricted).is_ok());
     assert!(parse_selector_list(".-é", SelectorProfile::Restricted).is_ok());
     assert!(parse_selector_list(r".\é", SelectorProfile::Restricted).is_ok());
+
+    // Round-9：`render_tokens` 保留科学计数法歧义维度转义；拒绝声明值中顶层 `!` 与裸 `--`。
+    for (raw, expected_val) in [
+        (r"(opacity: 0\65 0)", r"0\65 0"),
+        (r"(padding: 1\65 1px)", r"1\65 1px"),
+        (r"(opacity: 1\65 -1)", r"1\65 -1"),
+        (r"(opacity: 0\45 0)", r"0\45 0"),
+    ] {
+        let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
+        let SupportsCondition::Declaration { value, .. } = cond else {
+            panic!("expected declaration for `{raw}`");
+        };
+        assert_eq!(value, expected_val, "round-trip escaped dimension `{raw}`");
+    }
+    assert!(parse_inline_style("--x: 1 ! bogus").is_err());
+    assert!(parse_inline_style("--x: 1 !important bogus").is_err());
+    assert!(parse_inline_style("display: flex ! bogus").is_err());
+    assert!(parse_inline_style("--x: (!)").is_ok());
+    assert!(parse_inline_style("--: 1").is_err());
 }

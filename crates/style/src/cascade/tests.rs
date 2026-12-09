@@ -1130,4 +1130,46 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         CapabilityStatus::Unsupported { .. }
     ));
     assert!(check_decl("outline-color: auto").is_ok());
+
+    // Round-9：转义科学计数法维度、自定义属性顶层 `!`、裸 `--`、border/outline 简写精确分级与 `calc(-1px)` 夹紧语义。
+    assert!(!eval_sup(r"(opacity: 0\65 0)"));
+    assert!(!eval_sup(r"(padding: 1\65 1px)"));
+    assert!(!eval_sup(r"(opacity: 1\65 -1)"));
+    assert!(!eval_sup("(--x: 1 ! bogus)"));
+    assert!(!eval_sup("(--x: 1 !important bogus)"));
+    assert!(eval_sup("(--x: (!))"));
+    assert!(PropertyId::try_from_css_name("--").is_err());
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.property_name_status("--"),
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("border: 1px dashed bogus").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(check_decl("outline: 2px solid auto").is_ok());
+    assert!(matches!(
+        check_decl("outline-style: hidden").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("outline: 1px hidden red").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("border-style: hidden").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        check_decl("text-decoration: underline none")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("text-decoration: none red").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(check_decl("padding: calc(-1px)").is_ok());
+    assert!(check_decl("transition-duration: calc(-1s)").is_ok());
 }

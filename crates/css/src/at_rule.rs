@@ -1393,7 +1393,19 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             }
             CssToken::Dimension { raw, unit, .. } => {
                 out.push_str(raw);
-                write_css_ident(&mut out, unit, true);
+                // 防止 `0\65 0` / `1\65 1px` / `1\65 -1` 等维度单位在无指数的 `raw` 后被复解析为科学计数法。
+                let u = unit.as_bytes();
+                let looks_like_exponent = !raw.contains(['e', 'E'])
+                    && matches!(u.first(), Some(b'e' | b'E'))
+                    && (u.get(1).is_some_and(u8::is_ascii_digit)
+                        || (matches!(u.get(1), Some(b'+' | b'-'))
+                            && u.get(2).is_some_and(u8::is_ascii_digit)));
+                if looks_like_exponent {
+                    out.push_str(if u[0] == b'e' { "\\65 " } else { "\\45 " });
+                    write_css_ident(&mut out, &unit[1..], false);
+                } else {
+                    write_css_ident(&mut out, unit, true);
+                }
             }
             CssToken::Delim(c) => out.push(*c),
             CssToken::Colon => out.push(':'),

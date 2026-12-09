@@ -1041,6 +1041,12 @@ fn parse_single_declaration(
         ));
     };
     let property = if prop.starts_with("--") {
+        if prop.len() == 2 {
+            return Err(ParseError::new(
+                "custom property name must contain at least one character after `--`",
+                prop_span.offset,
+            ));
+        }
         prop.clone()
     } else {
         prop.to_ascii_lowercase()
@@ -1074,6 +1080,26 @@ fn parse_single_declaration(
                 important = true;
                 value_tokens = trim_ws(&value_tokens[..bang_idx]);
             }
+        }
+    }
+    // CSS Syntax Level 3 `<declaration-value>` 禁止在尾部 `!important` 之外出现顶层 `!`。
+    let mut bang_depth = 0usize;
+    for tok in value_tokens {
+        match tok.token {
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => bang_depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                bang_depth = bang_depth.saturating_sub(1);
+            }
+            CssToken::Delim('!') if bang_depth == 0 => {
+                return Err(ParseError::new(
+                    "unexpected top-level `!` in declaration value",
+                    tok.span.offset,
+                ));
+            }
+            _ => {}
         }
     }
     if value_tokens.is_empty() && !property.starts_with("--") {

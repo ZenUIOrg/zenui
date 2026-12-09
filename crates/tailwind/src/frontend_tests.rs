@@ -510,8 +510,9 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                         continue;
                     }
                     let mut expected_props = BTreeSet::new();
-                    let mut expected_decls: Vec<(String, bool, zenui_css::value::CssValue)> =
-                        Vec::new();
+                    let mut unique_rule_decls: Vec<
+                        Vec<(String, bool, zenui_css::value::CssValue)>,
+                    > = Vec::new();
                     for rule in &sheet.rules {
                         if let ParsedRule::Style {
                             selector,
@@ -522,19 +523,27 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                             let mut hooks = Vec::new();
                             selector.collect_class_hooks(&mut hooks);
                             if hooks.iter().any(|h| h == cls) {
+                                let mut rule_decls = Vec::new();
                                 for decl in declarations {
                                     if !decl.property.starts_with("--") {
                                         expected_props.insert(decl.property.clone());
-                                        expected_decls.push((
+                                        rule_decls.push((
                                             decl.property.clone(),
                                             decl.important,
                                             decl.value.clone(),
                                         ));
                                     }
                                 }
+                                if !rule_decls.is_empty()
+                                    && !unique_rule_decls.contains(&rule_decls)
+                                {
+                                    unique_rule_decls.push(rule_decls);
+                                }
                             }
                         }
                     }
+                    let expected_decls: Vec<(String, bool, zenui_css::value::CssValue)> =
+                        unique_rule_decls.into_iter().flatten().collect();
                     if expected_props.is_empty() {
                         continue;
                     }
@@ -566,18 +575,31 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                             "{id}: `{cls}` important mismatch: expected {expected_imp:?}, got {actual_imp:?}"
                         ));
                     }
-                    // 对单值声明逐项核对解析后的语义 AST（覆盖属性名之外的取值漂移）。
-                    for (prop, _, exp_val) in &expected_decls {
-                        let exp_count = expected_decls.iter().filter(|(p, _, _)| p == prop).count();
+                    // 逐属性核对解析后的语义 AST 顺序与取值；对多声明属性同样核对顺序与重数
+                    // （仅允许 `color-mix()` 单声明省略上游 fallback 的既有差异）。
+                    for prop in &expected_props {
+                        let exp_vals: Vec<&zenui_css::value::CssValue> = expected_decls
+                            .iter()
+                            .filter(|(p, _, _)| p == prop)
+                            .map(|(_, _, v)| v)
+                            .collect();
                         let act_vals: Vec<&zenui_css::value::CssValue> = actual_decls
                             .iter()
                             .filter(|(p, _, _)| p == prop)
                             .map(|(_, _, v)| v)
                             .collect();
-                        if exp_count == 1 && act_vals.len() == 1 && act_vals[0] != exp_val {
+                        let is_color_mix_fallback_pair = exp_vals.len() == 2
+                            && act_vals.len() == 1
+                            && matches!(
+                                act_vals[0],
+                                zenui_css::value::CssValue::Color(
+                                    zenui_css::value::CssColor::ColorMix { .. }
+                                )
+                            )
+                            && act_vals[0] == exp_vals[1];
+                        if !is_color_mix_fallback_pair && act_vals != exp_vals {
                             value_mismatches.push(format!(
-                                "{id}: `{cls}` `{prop}` value mismatch:\n  expected: {exp_val:?}\n  actual:   {:?}",
-                                act_vals[0]
+                                "{id}: `{cls}` `{prop}` value mismatch:\n  expected: {exp_vals:?}\n  actual:   {act_vals:?}",
                             ));
                         }
                     }
@@ -1134,6 +1156,83 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
                 CapabilityStatus::Unsupported { .. }
             ),
             "`{bad_nth}` must be rejected"
+        );
+    }
+
+    // 6. Round-9：`before:content-none` AST 与 Tailwind 4.3.5 一致，引号/转义括号与伴随默认声明无法绕过
+    //    数据类型门禁，科学计数法转义维度与自定义属性顶层 `!` 在 `@supports` 变体中被静态裁剪。
+    let before_none = ds.compile_candidate("before:content-none").unwrap();
+    let before_none_decls: Vec<(&str, Option<&str>)> = before_none
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            AstNode::Declaration {
+                property, value, ..
+            } => Some((property.as_str(), value.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        before_none_decls,
+        vec![
+            ("content", Some("var(--tw-content)")),
+            ("--tw-content", Some("none")),
+            ("content", Some("none")),
+        ]
+    );
+    let before_val = ds.compile_candidate("before:content-['x']").unwrap();
+    let before_val_contents = before_val
+        .nodes
+        .iter()
+        .filter(|n| matches!(n, AstNode::Declaration { property, .. } if property == "content"))
+        .count();
+    assert_eq!(before_val_contents, 1);
+
+    for bypass in [
+        r#"p-[color:var(--x,"]")]"#,
+        r#"p-[color:var(--x,'a]b')]"#,
+        r#"p-[color:var(--x,"[")]"#,
+        r#"p-[color:var(--x,"-[")]"#,
+        r#"p-[color:var(--x,_\])]"#,
+        "transition-(time:--default-transition-duration)",
+        "transition-[time:var(--default-transition-duration)]",
+        "transition-(easing-function:--default-transition-timing-function)",
+        "transition-[time:var(--tw-duration,_var(--default-transition-duration))]",
+        "translate-x-[color:var(--tw-translate-y)]",
+        "scale-x-[length:var(--tw-scale-y)]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bypass, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bypass}` must be rejected in CURRENT"
+        );
+    }
+    assert!(
+        ds.compile_checked(
+            "border-[time:var(--tw-border-style)]",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    for pruned_r9 in [
+        r"supports-[opacity:0\65_0]:p-4",
+        r"[@supports_(padding:1\65_1px)]:p-4",
+        "supports-[--x:1_!_bogus]:p-4",
+        "supports-[--x:1_!important_bogus]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(pruned_r9, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap();
+        assert!(
+            compiled.nodes.is_empty(),
+            "`{pruned_r9}` must be statically pruned in CURRENT"
         );
     }
 }

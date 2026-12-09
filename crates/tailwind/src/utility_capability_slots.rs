@@ -205,15 +205,45 @@ fn extract_trailing_arbitrary(stem: &str) -> Option<&str> {
     } else {
         return None;
     };
+    // 与 `candidate::is_single_bracket_group` 对齐的前向扫描：跟踪引号与反斜杠转义，
+    // 防止引号内或转义后的 `]`/`[` 破坏深度配对而绕过数据类型门禁。
     let bytes = stem.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
     let mut depth = 0usize;
-    for idx in (0..bytes.len()).rev() {
-        if bytes[idx] == close {
-            depth += 1;
-        } else if bytes[idx] == open {
-            depth -= 1;
+    let mut group_start: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+            continue;
+        }
+        if b == open {
             if depth == 0 {
-                return (idx > 0 && bytes[idx - 1] == b'-').then_some(&stem[idx..]);
+                group_start = Some(idx);
+            }
+            depth += 1;
+        } else if b == close {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+            if depth == 0 && idx + 1 == bytes.len() {
+                let start = group_start?;
+                return (start > 0 && bytes[start - 1] == b'-').then_some(&stem[start..]);
             }
         }
     }
@@ -239,9 +269,15 @@ pub(crate) fn check_utility_data_type_hints(
         return Ok(());
     };
     let mut target_props = Vec::new();
-    collect_value_carrier_props(nodes, &value, &mut target_props);
-    if target_props.is_empty() {
-        collect_standard_props(nodes, &mut target_props);
+    // 对带固定伴随默认声明的多声明工具（如 `transition-*`），只校验真实承载用户值的目标属性，
+    // 避免参数名恰好命中伴随默认声明 `var(--tw-duration, var(--default-transition-duration))` 而绕过门禁。
+    if stem.starts_with("transition-") {
+        target_props.push("transition-property");
+    } else {
+        collect_value_carrier_props(nodes, &value, &mut target_props);
+        if target_props.is_empty() {
+            collect_standard_props(nodes, &mut target_props);
+        }
     }
     if target_props.is_empty() {
         return Ok(());
@@ -261,6 +297,29 @@ pub(crate) fn check_utility_data_type_hints(
     ))
 }
 
+fn value_carries_arbitrary(decl_val: &str, needle: &str) -> bool {
+    if decl_val == needle {
+        return true;
+    }
+    if decl_val.starts_with("var(--tw-") {
+        return false;
+    }
+    if decl_val
+        .strip_prefix("calc(")
+        .and_then(|s| s.strip_suffix(" * -1)"))
+        == Some(needle)
+    {
+        return true;
+    }
+    if let Some(rest) = decl_val.strip_prefix("color-mix(in oklab, ")
+        && rest.starts_with(needle)
+        && rest.as_bytes().get(needle.len()) == Some(&b' ')
+    {
+        return true;
+    }
+    decl_val.contains(needle)
+}
+
 fn collect_value_carrier_props<'a>(nodes: &'a [AstNode], needle: &str, out: &mut Vec<&'a str>) {
     for node in nodes {
         match node {
@@ -268,7 +327,7 @@ fn collect_value_carrier_props<'a>(nodes: &'a [AstNode], needle: &str, out: &mut
                 property,
                 value: Some(v),
                 ..
-            } if v.contains(needle) => {
+            } if value_carries_arbitrary(v, needle) => {
                 if !property.starts_with("--") {
                     out.push(property.as_str());
                 } else if let Some(target) = tw_slot_target_property(property) {

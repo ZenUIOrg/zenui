@@ -565,7 +565,7 @@ impl PropertyId {
     /// 当属性名既非 `--*` 又不在标准属性集合中，或自定义属性驻留表达到上限时返回
     /// [`PropertyInternError`]。
     pub fn try_from_css_name(name: &str) -> Result<Self, PropertyInternError> {
-        if name.starts_with("--") {
+        if name.starts_with("--") && name.len() > 2 {
             return Ok(Self::Custom(CustomPropId::try_intern(name)?));
         }
         let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {

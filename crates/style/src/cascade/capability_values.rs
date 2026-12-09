@@ -1041,7 +1041,17 @@ fn check_s01_text_decoration(
                 )
             )
         };
-        if items.iter().all(valid_td_token) {
+        let none_count = items
+            .iter()
+            .filter(|it| as_ident_lower(it).as_deref() == Some("none"))
+            .count();
+        let has_line_kw = items.iter().any(|it| {
+            matches!(
+                as_ident_lower(it).as_deref(),
+                Some("underline" | "overline" | "line-through" | "blink")
+            )
+        });
+        if items.iter().all(valid_td_token) && none_count <= 1 && !(none_count > 0 && has_line_kw) {
             return Err(deferred(
                 prop_name,
                 raw_value,

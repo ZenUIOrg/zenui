@@ -109,15 +109,15 @@ impl CompiledCandidate {
     }
 }
 
-fn ast_declares_property(nodes: &[AstNode], target: &str) -> bool {
+fn ast_declares_tw_content(nodes: &[AstNode]) -> bool {
     nodes.iter().any(|n| match n {
         AstNode::Declaration {
             property,
-            value: Some(_),
+            value: Some(val),
             ..
-        } => property == target,
+        } => property == "content" && val == "var(--tw-content)",
         AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } | AstNode::AtRoot { nodes } => {
-            ast_declares_property(nodes, target)
+            ast_declares_tw_content(nodes)
         }
         AstNode::Declaration { value: None, .. } => false,
     })
@@ -410,7 +410,8 @@ impl DesignSystem {
     /// 计算或复用已解析变体的名次表（对应 `variant-rank.tsv` 全部 13 步）。
     ///
     /// 返回 `(cache_generation, &rank_map)`：当 `variant_cache` 大小未变时直接命中
-    /// 缓存并返回同一个 `cache_generation`。
+    /// 缓存并返回同一个 `cache_generation`。注意本接口以结构化 [`Variant`] 为键；若需
+    /// 为归一化后文本相等的不同任意变体保留独立实例名次，请使用 [`Self::get_variant_order_by_raw`]。
     pub fn get_variant_order(&mut self) -> (u64, &HashMap<Variant, usize>) {
         let cached = self.ensure_variant_order();
         (cached.generation, &cached.order)
@@ -475,7 +476,7 @@ impl DesignSystem {
             .variants
             .iter()
             .any(|v| matches!(v, Variant::Static { root } if root == "before" || root == "after"))
-            && !ast_declares_property(&nodes, "content")
+            && !ast_declares_tw_content(&nodes)
         {
             let insert_at = nodes
                 .iter()

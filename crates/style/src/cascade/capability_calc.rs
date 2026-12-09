@@ -187,6 +187,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     }
 }
 
+/// S01 放行绝对长度、根/元素字号（`rem`/`em`）与视口长度；依赖字体度量的单位
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）留待后续字体度量接入。
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
     matches!(
         unit,
@@ -250,6 +252,8 @@ pub(super) fn is_length_value(v: &CssValue) -> bool {
     }
 }
 
+/// 按 CSS Values & Units Level 4 范围检查规则：直接负长度在解析期非法，
+/// 而数学函数（如 `calc(-1px)`）在解析期合法并在使用值阶段夹紧到 `0`。
 pub(super) fn is_non_negative_length_value(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => {
