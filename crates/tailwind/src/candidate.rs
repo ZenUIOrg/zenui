@@ -542,36 +542,24 @@ fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
 
 /// 解析一条 Tailwind 变体（对应 `DesignSystem.parseVariant`）。
 pub fn parse_variant(registry: &VariantRegistry, raw: &str) -> Option<Variant> {
-    parse_variant_uncached(registry, raw, false, 0)
+    parse_variant_uncached(registry, raw, 0)
 }
 
-pub(crate) fn parse_variant_uncached(
-    registry: &VariantRegistry,
-    raw: &str,
-    relative_ctx: bool,
-    depth: usize,
-) -> Option<Variant> {
-    parse_variant_with_resolver(
-        registry,
-        raw,
-        relative_ctx,
-        depth,
-        &mut |reg, inner_raw, inner_rel, inner_depth| {
-            parse_variant_uncached(reg, inner_raw, inner_rel, inner_depth).map(Arc::new)
-        },
-    )
+fn parse_variant_uncached(registry: &VariantRegistry, raw: &str, depth: usize) -> Option<Variant> {
+    parse_variant_with_resolver(registry, raw, depth, &mut |reg, inner_raw, inner_depth| {
+        parse_variant_uncached(reg, inner_raw, inner_depth).map(Arc::new)
+    })
 }
 
 /// 解析一条变体，并通过 `resolve_inner` 回调解析复合变体的内层变体（供 `DesignSystem` 共享缓存 `Arc<Variant>`）。
 pub(crate) fn parse_variant_with_resolver<F>(
     registry: &VariantRegistry,
     raw: &str,
-    relative_ctx: bool,
     depth: usize,
     resolve_inner: &mut F,
 ) -> Option<Variant>
 where
-    F: FnMut(&VariantRegistry, &str, bool, usize) -> Option<Arc<Variant>>,
+    F: FnMut(&VariantRegistry, &str, usize) -> Option<Arc<Variant>>,
 {
     if raw.is_empty() || depth > MAX_COMPOUND_DEPTH || !has_balanced_delimiters(raw) {
         return None;
@@ -584,11 +572,13 @@ where
             return None;
         }
         let decoded = decode_arbitrary_value(inner);
-        if decoded.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&decoded) {
+        if decoded.trim_ascii().is_empty()
+            || (decoded.starts_with('@') && decoded.contains('&'))
+            || zenui_css::lexer::has_top_level_semicolon(&decoded)
+        {
             return None;
         }
         let (selector, relative) = normalize_arbitrary_variant_selector(decoded);
-        let _ = relative_ctx;
         return Some(Variant::Arbitrary { selector, relative });
     }
 
@@ -698,14 +688,14 @@ where
                 && matches!(compound_root, "not" | "has" | "in")
             {
                 let forwarded = format!("{rest}/{mod_raw}");
-                let inner = resolve_inner(registry, &forwarded, compound_root == "has", depth + 1)?;
+                let inner = resolve_inner(registry, &forwarded, depth + 1)?;
                 return Some(Variant::Compound {
                     root: compound_root.to_owned(),
                     variant: inner,
                     modifier: None,
                 });
             }
-            let inner = resolve_inner(registry, rest, compound_root == "has", depth + 1)?;
+            let inner = resolve_inner(registry, rest, depth + 1)?;
             return Some(Variant::Compound {
                 root: compound_root.to_owned(),
                 variant: inner,

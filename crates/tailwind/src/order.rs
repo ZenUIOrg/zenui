@@ -720,7 +720,9 @@ impl VariantRegistry {
                 value: Some(val),
                 ..
             } if root == "min" || root == "max" => match val.kind {
-                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Arbitrary => {
+                    (!val.value.contains("var(")).then_some(val.value.as_str())
+                }
                 VariantValueKind::Named => {
                     self.breakpoints.get(val.value.as_str()).map(String::as_str)
                 }
@@ -737,7 +739,9 @@ impl VariantRegistry {
                 value: Some(val),
                 ..
             } if root == "@" || root == "@min" || root == "@max" => match val.kind {
-                VariantValueKind::Arbitrary => Some(val.value.as_str()),
+                VariantValueKind::Arbitrary => {
+                    (!val.value.contains("var(")).then_some(val.value.as_str())
+                }
                 VariantValueKind::Named => {
                     self.containers.get(val.value.as_str()).map(String::as_str)
                 }

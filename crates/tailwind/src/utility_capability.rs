@@ -564,6 +564,18 @@ pub(crate) fn check_variant_capability_ctx(
                     },
                 ));
             }
+            if crate::utility::variant_cannot_compound(variant)
+                || crate::utility::variant_has_not_over_hover(variant)
+                || crate::utility::not_rejects_comma_at_rule(root, variant)
+            {
+                return Err(CapabilityError::new(
+                    format!("{root}-*"),
+                    CapabilityStatus::Unsupported {
+                        reason: "variant cannot be wrapped by this compound variant",
+                        suggestion: "place the variant at the outer level or split comma-separated queries",
+                    },
+                ));
+            }
             if root == "has"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
@@ -575,6 +587,19 @@ pub(crate) fn check_variant_capability_ctx(
                     "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
                     matrix,
                     false,
+                );
+            }
+            if root == "in"
+                && let Variant::Arbitrary { selector, .. } = variant.as_ref()
+            {
+                let inner = unwrap_compound_arbitrary_selector(selector);
+                return check_single_pseudo_selector(
+                    &format!(":where({inner})"),
+                    &format!("in-[{inner}]"),
+                    "arbitrary `in-[…]` variant uses an unsupported selector or combinator in ZenUI",
+                    "use compound selectors without combinators inside `in-[…]`",
+                    matrix,
+                    ctx.in_has,
                 );
             }
             if root == "not"
@@ -622,10 +647,11 @@ pub(crate) fn check_variant_capability_ctx(
 }
 
 /// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:hover`、`& > view`、`.a &`）
-/// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)` 内层选择器文本：
+/// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)`/`:where(...)` 内层选择器文本：
 /// - `&:is(<inner>)` 拆包为 `<inner>`；
-/// - 附着在复合选择器上的 `&`（如 `&:hover`、`&.a`）移除；
-/// - 独立占位 `&`（如 `& > view`、`.a &`）替换为 `*`。
+/// - 仅当 `&` 位于复合选择器最前端且紧接非 `&` 简单选择器（如 `&:hover`、`&.a`、`&view`）时移除；
+/// - 其余位置（独立 `&`、`& > view`、以及非法尾随/中置 `view&`/`.a&`/`.a&.b`）统一替换为 `*`，
+///   让 CSS Selectors 4 解析器如实拒绝无效的 `view*`/`.a*`/`.a*.b`。
 fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = selector.strip_prefix("&:is(")
         && rest.ends_with(')')
@@ -651,10 +677,10 @@ fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow::Cow<'_, st
         let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
             !matches!(
                 b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')' | b'&'
             )
         });
-        if !prev_is_compound && !next_is_compound {
+        if prev_is_compound || !next_is_compound {
             out.push('*');
         }
     }

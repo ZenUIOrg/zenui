@@ -48,9 +48,15 @@ fn resolve_text_line_height_modifier(
 }
 
 fn looks_like_font_weight(v: &str) -> bool {
-    v.trim_ascii()
-        .parse::<f64>()
-        .is_ok_and(|n| n.is_finite() && (1.0..=1000.0).contains(&n))
+    let trimmed = v.trim_ascii();
+    if is_bare_var_call(trimmed) {
+        return true;
+    }
+    match zenui_css::value::parse_value(trimmed) {
+        Ok(zenui_css::value::CssValue::Number(n)) => n.is_finite(),
+        Ok(zenui_css::value::CssValue::Calc(_)) => true,
+        _ => false,
+    }
 }
 
 fn resolve_radius_arg(theme: &ThemeLookup, arg: &str) -> Option<String> {
@@ -638,12 +644,28 @@ pub(super) fn compile_color_and_typography(
         }
         if let Some(arg) = stem.strip_prefix("bg-") {
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (matches!(data_type.as_deref(), Some("image" | "url"))
-                    || (data_type.is_none() && looks_like_image(&value)))
             {
-                return modifier
-                    .is_none()
-                    .then(|| vec![AstNode::decl("background-image", value)]);
+                if matches!(data_type.as_deref(), Some("image" | "url"))
+                    || (data_type.is_none() && looks_like_image(&value))
+                {
+                    return modifier
+                        .is_none()
+                        .then(|| vec![AstNode::decl("background-image", value)]);
+                }
+                if matches!(data_type.as_deref(), Some("length" | "size" | "bg-size"))
+                    || (data_type.is_none() && looks_like_bg_size(&value))
+                {
+                    return modifier
+                        .is_none()
+                        .then(|| vec![AstNode::decl("background-size", value)]);
+                }
+                if matches!(data_type.as_deref(), Some("position" | "percentage"))
+                    || (data_type.is_none() && looks_like_bg_position(&value))
+                {
+                    return modifier
+                        .is_none()
+                        .then(|| vec![AstNode::decl("background-position", value)]);
+                }
             }
             if let Some(color) =
                 theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
@@ -671,7 +693,9 @@ pub(super) fn compile_color_and_typography(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (data_type.as_deref() == Some("shadow")
-                    || (data_type.is_none() && looks_like_shadow(&value)))
+                    || (arg.starts_with('(') && data_type.is_none())
+                    || (data_type.is_none()
+                        && (is_bare_var_call(&value) || looks_like_shadow(&value))))
             {
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = Vec::new();
@@ -750,7 +774,8 @@ pub(super) fn compile_color_and_typography(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             {
-                if data_type.as_deref() == Some("number")
+                if matches!(data_type.as_deref(), Some("number" | "integer"))
+                    || (arg.starts_with('(') && data_type.is_none())
                     || (data_type.is_none() && looks_like_font_weight(&value))
                 {
                     return Some(vec![
@@ -1143,4 +1168,58 @@ fn looks_like_image(v: &str) -> bool {
         || lower.starts_with("repeating-radial-gradient(")
         || lower.starts_with("repeating-conic-gradient(")
         || lower.starts_with("image-set(")
+}
+
+fn looks_like_bg_size(v: &str) -> bool {
+    use zenui_css::value::{CssValue, ListSeparator, parse_value};
+
+    let Ok(parsed) = parse_value(v.trim_ascii()) else {
+        return false;
+    };
+    let is_auto =
+        |item: &CssValue| matches!(item, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto"));
+    let is_size_item = |item: &CssValue| {
+        is_auto(item)
+            || is_css_length_item(item)
+            || matches!(item, CssValue::Percentage(p) if p.is_finite())
+    };
+    match parsed {
+        CssValue::Ident(ref s) => {
+            s.eq_ignore_ascii_case("cover")
+                || s.eq_ignore_ascii_case("contain")
+                || s.eq_ignore_ascii_case("auto")
+        }
+        CssValue::List {
+            separator: ListSeparator::Space,
+            ref items,
+        } => items.len() == 2 && items.iter().any(is_auto) && items.iter().all(is_size_item),
+        _ => false,
+    }
+}
+
+fn looks_like_bg_position(v: &str) -> bool {
+    use zenui_css::value::{CssValue, ListSeparator, parse_value};
+
+    let Ok(parsed) = parse_value(v.trim_ascii()) else {
+        return false;
+    };
+    let is_pos_item = |item: &CssValue| {
+        is_css_length_item(item)
+            || matches!(item, CssValue::Percentage(p) if p.is_finite())
+            || matches!(
+                item,
+                CssValue::Ident(s)
+                    if matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "top" | "bottom" | "left" | "right" | "center"
+                    )
+            )
+    };
+    match parsed {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            ref items,
+        } => (1..=4).contains(&items.len()) && items.iter().all(is_pos_item),
+        ref other => is_pos_item(other),
+    }
 }

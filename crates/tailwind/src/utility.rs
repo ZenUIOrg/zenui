@@ -11,7 +11,7 @@ use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile}
 
 use crate::candidate::{
     Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, has_balanced_delimiters,
-    parse_candidate_utility, parse_variant_uncached, parse_variant_with_resolver, split_top_level,
+    parse_candidate_utility, parse_variant_with_resolver, split_top_level,
 };
 use crate::compile_util::{ThemeLookup, compile_utility};
 use crate::order::{
@@ -163,8 +163,58 @@ fn selector_tokens_have_pseudo_element(selector: &str) -> bool {
     })
 }
 
-/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting` 及含伪元素的任意变体被复合变体包裹。
-fn variant_cannot_compound(v: &Variant) -> bool {
+/// 返回可被 `not-*` 复合的精确小写 `@media`/`@supports`/`@container` 任意变体参数切片；
+/// 其余 `@` 规则（如 `@starting-style`、`@layer`、`@keyframes`、`@MEDIA`）返回 `None`。
+pub(crate) fn compoundable_at_rule_params(selector: &str) -> Option<&str> {
+    for kw in ["@media", "@supports", "@container"] {
+        if let Some(rest) = selector.strip_prefix(kw)
+            && rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn variant_contains_hover(v: &Variant) -> bool {
+    match v {
+        Variant::Static { root } => root == "hover",
+        Variant::Compound { variant, .. } => variant_contains_hover(variant),
+        _ => false,
+    }
+}
+
+/// 对应 Tailwind 4.3.5 双分支 `not-hover` 限制：凡内层包含 `not(...hover...)` 的复合链，
+/// 不得再被任何外层复合变体（`group`/`peer`/`has`/`in`/`not`）包裹。
+pub(crate) fn variant_has_not_over_hover(v: &Variant) -> bool {
+    match v {
+        Variant::Compound { root, variant, .. } => {
+            (root == "not" && variant_contains_hover(variant))
+                || variant_has_not_over_hover(variant)
+        }
+        _ => false,
+    }
+}
+
+/// 对应 Tailwind 4.3.5 `not` 复合变体对逗号分隔 `@media`/`@supports`/`@container` 查询的拒绝规则。
+pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
+    if root != "not" {
+        return false;
+    }
+    if let Variant::Arbitrary { selector, .. } = inner
+        && let Some(params) = compoundable_at_rule_params(selector)
+    {
+        return split_top_level(params, ',').len() > 1;
+    }
+    false
+}
+
+/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含伪元素的任意变体，
+/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹。
+pub(crate) fn variant_cannot_compound(v: &Variant) -> bool {
     match v {
         Variant::Static { root } => matches!(
             root.as_str(),
@@ -182,6 +232,9 @@ fn variant_cannot_compound(v: &Variant) -> bool {
                 | "starting"
         ),
         Variant::Arbitrary { selector, .. } => {
+            if selector.starts_with('@') {
+                return compoundable_at_rule_params(selector).is_none();
+            }
             selector_tokens_have_pseudo_element(selector)
                 || zenui_css::selector::parse_selector_list(
                     selector,
@@ -267,15 +320,8 @@ impl VariantCache {
         let parsed = parse_variant_with_resolver(
             registry,
             raw,
-            false,
             depth,
-            &mut |reg, inner_raw, inner_rel, inner_depth| {
-                if inner_rel {
-                    parse_variant_uncached(reg, inner_raw, true, inner_depth).map(Arc::new)
-                } else {
-                    self.parse_depth(reg, inner_raw, inner_depth)
-                }
-            },
+            &mut |reg, inner_raw, inner_depth| self.parse_depth(reg, inner_raw, inner_depth),
         )
         .map(Arc::new);
         match &parsed {
@@ -524,7 +570,10 @@ impl DesignSystem {
                 self.variants.resolve_container_str(v).is_some()
             }
             Variant::Compound { root, variant, .. } => {
-                if variant_cannot_compound(variant) {
+                if variant_cannot_compound(variant)
+                    || variant_has_not_over_hover(variant)
+                    || not_rejects_comma_at_rule(root, variant)
+                {
                     return false;
                 }
                 if matches!(root.as_str(), "group" | "peer" | "has" | "in")
@@ -923,5 +972,224 @@ mod tests {
         assert!(themed.compile_candidate("bg-r\u{00e9}d").is_none());
         assert_eq!(themed.get_class_order(&["bg-r\u{00e9}d"])[0].1, None);
         assert!(themed.compile_candidate("content-[\"你好\"]").is_some());
+    }
+
+    #[test]
+    fn enforces_fraction_aspect_parity_and_var_breakpoint_rejection() {
+        let mut ds = DesignSystem::new();
+        for (cand, expected_ratio) in [
+            ("aspect-16/9", "16/9"),
+            ("aspect-4/3", "4/3"),
+            ("aspect-3/2", "3/2"),
+        ] {
+            let compiled = ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid fraction aspect `{cand}` failed: {e:?}"))
+                .unwrap_or_else(|| panic!("valid fraction aspect `{cand}` must compile"));
+            assert!(compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == "aspect-ratio" && v == expected_ratio
+            )));
+            assert!(ds.get_class_order(&[cand])[0].1.is_some());
+        }
+        // 前导零分数与 `var(...)` 断点/容器阈值均按 Tailwind 4.3.5 在解析/编译期返回 `None`。
+        for parse_rejected in [
+            "aspect-01/2",
+            "aspect-1/02",
+            "w-01/2",
+            "w-1/02",
+            "flex-01/2",
+            "inset-01/2",
+            "translate-x-01/2",
+            "min-[var(--x)]:p-4",
+            "max-[var(--x)]:p-4",
+            "min-[calc(var(--x)_+_1px)]:p-4",
+            "@[var(--x)]:p-4",
+            "@min-[var(--x)]:p-4",
+            "@max-[var(--x)]:p-4",
+            "@[calc(var(--x)_+_1px)]:p-4",
+        ] {
+            assert!(
+                ds.compile_candidate(parse_rejected).is_none(),
+                "Tailwind-invalid fraction or var-threshold must return None: `{parse_rejected}`"
+            );
+            assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+        }
+        // 规范非负整数 `0` 分母分数在 Tailwind 4.3.5 / FULL_CASCADE 下可编译，但在 CURRENT 下被闭默认拒绝。
+        for zero_den in [
+            "w-0/0",
+            "w-1/0",
+            "flex-0/0",
+            "inset-0/0",
+            "translate-x-0/0",
+            "aspect-0/0",
+            "aspect-1/0",
+        ] {
+            assert!(
+                ds.compile_checked(zero_den, CapabilityMatrix::FULL_CASCADE)
+                    .unwrap()
+                    .is_some(),
+                "zero-denominator canonical fraction must compile in FULL_CASCADE: `{zero_den}`"
+            );
+            assert!(
+                ds.compile_checked(zero_den, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "zero-denominator fraction must fail CURRENT: `{zero_den}`"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_has_variant_cache_identity_and_enforces_compound_not_and_in_rules() {
+        let mut ds = DesignSystem::new();
+        let ord = ds.get_class_order(&["has-[.foo]:p-2", "[&:is(.foo)]:p-4", "[.foo]:p-6"]);
+        assert_eq!(ord[0].1, Some(0));
+        assert_eq!(ord[1].1, Some(2));
+        assert_eq!(ord[2].1, Some(1));
+
+        let va = ds.parse_variant("has-group-[.foo]/a").cloned().unwrap();
+        let vb = ds.parse_variant("has-group-[.foo]/b").cloned().unwrap();
+        assert_eq!(ds.variants().compare(Some(&va), Some(&vb)), -1);
+        assert_eq!(ds.variants().compare(Some(&vb), Some(&va)), 1);
+
+        let ha = ds.parse_variant("has-group-hover/a").cloned().unwrap();
+        let hb = ds.parse_variant("has-group-hover/b").cloned().unwrap();
+        assert_eq!(ds.variants().compare(Some(&ha), Some(&hb)), -1);
+        assert_eq!(ds.variants().compare(Some(&hb), Some(&ha)), 1);
+
+        for parse_rejected in [
+            "not-[@starting-style]:p-4",
+            "not-[@layer_base]:p-4",
+            "not-[@keyframes_foo]:p-4",
+            "not-[@MEDIA(width>=1px)]:p-4",
+            "group-not-hover:p-4",
+            "peer-not-hover:p-4",
+            "has-not-hover:p-4",
+            "in-not-hover:p-4",
+            "not-not-hover:p-4",
+            "group-not-group-hover:p-4",
+            "not-not-group-hover:p-4",
+            "group-not-peer-hover:p-4",
+            "has-not-group-hover:p-4",
+            "in-not-group-hover:p-4",
+            "[@media(width>=1px)&]:p-4",
+            "[@media(width>=1px)_&]:p-4",
+            "not-[@media(width>=1px),(height>=1px)]:p-4",
+            "not-[@media_screen,_print]:p-4",
+            "not-[@supports(display:flex),(color:red)]:p-4",
+            "not-[@container(width>=1px),(height>=1px)]:p-4",
+        ] {
+            assert!(
+                ds.compile_candidate(parse_rejected).is_none(),
+                "Tailwind-invalid compound/@-variant must return None: `{parse_rejected}`"
+            );
+            assert_eq!(ds.get_class_order(&[parse_rejected])[0].1, None);
+        }
+
+        // `has-`/`not-`/`in-` 合法选择器列表与前导 `&` 均在 CURRENT 下放行。
+        for ok_current in [
+            "not-hover:p-4",
+            "not-[@media(width>=1px)]:p-4",
+            "not-[.a,.b]:p-4",
+            "has-[.a,.b]:p-4",
+            "in-[.a,.b]:p-4",
+            "has-[&view]:p-4",
+            "not-[&view]:p-4",
+            "in-[&view]:p-4",
+            "in-[&.a]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(ok_current, CapabilityMatrix::CURRENT)
+                    .unwrap_or_else(|e| panic!("valid variant `{ok_current}` failed: {e:?}"))
+                    .is_some()
+            );
+        }
+
+        // `has-`/`not-`/`in-` 中的尾随/中置 `&`（展开为无效 `view*`/`.a*`/`.a*.b`）与 `in-[&_>_view]` 必须在 CURRENT 下拒绝。
+        for bad_current in [
+            "has-[view&]:p-4",
+            "not-[view&]:p-4",
+            "in-[view&]:p-4",
+            "has-[.a&]:p-4",
+            "not-[.a&]:p-4",
+            "in-[.a&]:p-4",
+            "not-[.a&.b]:p-4",
+            "in-[.a&.b]:p-4",
+            "in-[&_>_view]:p-4",
+            "not-[&:hover&]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(bad_current, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "invalid `& -> *` compound variant must fail CURRENT: `{bad_current}`"
+            );
+        }
+    }
+
+    #[test]
+    fn infers_font_shadow_and_bg_arbitrary_targets_like_tailwind_v4() {
+        let mut ds = DesignSystem::new();
+        for (cand, prop) in [
+            ("font-(--x)", "font-weight"),
+            ("font-[var(--x)]", "font-weight"),
+            ("font-[calc(600)]", "font-weight"),
+            ("font-[integer:700]", "font-weight"),
+            ("font-(integer:--w)", "font-weight"),
+        ] {
+            let compiled = ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid font-weight `{cand}` failed: {e:?}"))
+                .unwrap_or_else(|| panic!("valid font-weight `{cand}` must compile"));
+            assert!(
+                compiled.nodes.iter().any(
+                    |n| matches!(n, AstNode::Declaration { property, .. } if property == prop)
+                ),
+                "`{cand}` must emit `{prop}`: {:?}",
+                compiled.nodes
+            );
+        }
+
+        for (cand, expected_prop, expected_val) in [
+            ("shadow-(--x)", "--tw-shadow", "var(--x)"),
+            ("shadow-[var(--x)]", "--tw-shadow", "var(--x)"),
+            ("inset-shadow-(--x)", "--tw-inset-shadow", "inset var(--x)"),
+            (
+                "inset-shadow-[var(--x)]",
+                "--tw-inset-shadow",
+                "inset var(--x)",
+            ),
+            ("text-shadow-(--x)", "text-shadow", "var(--x)"),
+            ("text-shadow-[var(--x)]", "text-shadow", "var(--x)"),
+            (
+                "drop-shadow-[var(--x)]",
+                "--tw-drop-shadow-size",
+                "drop-shadow(var(--x))",
+            ),
+            ("bg-[length:100px]", "background-size", "100px"),
+            ("bg-[size:100px]", "background-size", "100px"),
+            ("bg-[bg-size:100px]", "background-size", "100px"),
+            ("bg-[cover]", "background-size", "cover"),
+            ("bg-[auto_10px]", "background-size", "auto 10px"),
+            ("bg-[position:center]", "background-position", "center"),
+            ("bg-[percentage:50%]", "background-position", "50%"),
+            ("bg-[10px]", "background-position", "10px"),
+            ("bg-[center]", "background-position", "center"),
+            ("bg-[50%_50%]", "background-position", "50% 50%"),
+        ] {
+            let compiled = ds
+                .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .unwrap_or_else(|| panic!("`{cand}` must compile in FULL_CASCADE"));
+            assert!(
+                compiled.nodes.iter().any(|n| matches!(
+                    n,
+                    AstNode::Declaration { property, value: Some(v), .. }
+                        if property == expected_prop && v == expected_val
+                )),
+                "`{cand}` must emit `{expected_prop}: {expected_val}`, got {:?}",
+                compiled.nodes
+            );
+        }
     }
 }

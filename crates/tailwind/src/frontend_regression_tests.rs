@@ -1118,8 +1118,11 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
         .is_some()
     );
 
-    // `@media` / `@container` 任意变体拒绝 `var()` 与保留容器名 `default`。
-    for bad_q in ["min-[var(--bp)]:p-4", "@[var(--bp)]:p-4", "@md/default:p-4"] {
+    // `@media` / `@container` 任意变体拒绝 `var()`（`min-[var(...)]`/`@[var(...)]` 按 Tailwind 4.3.5 归 `None`）与保留容器名 `default`。
+    for none_q in ["min-[var(--bp)]:p-4", "@[var(--bp)]:p-4"] {
+        assert!(ds.compile_candidate(none_q).is_none());
+    }
+    for bad_q in ["[@media(width>=var(--bp))]:p-4", "@md/default:p-4"] {
         assert!(
             ds.compile_checked(bad_q, CapabilityMatrix::CURRENT)
                 .is_err(),
@@ -1205,7 +1208,7 @@ fn at_rule_injection_compound_and_grammar_regressions() {
     // 1. 任意 `@` 规则花括号/分号注入绕过必须被闭默认拒绝。
     for injected in [
         "[@starting-style{}@media(width>=1px)]:p-4",
-        "not-[@starting-style{}@media(width>=1px)]:p-4",
+        "not-[@media(width>=1px){}]:p-4",
         "[@media(prefers-color-scheme:neon){}@media(width>=1px)]:p-4",
         "[@media(width>=var(--bp)){}@media(width>=1px)]:p-4",
         "[@container(width>=var(--bp)){}@media(width>=1px)]:p-4",
@@ -1235,6 +1238,7 @@ fn at_rule_injection_compound_and_grammar_regressions() {
         "in-[@media(width>=48rem)]:p-4",
         "has-not-[@media(width>=48rem)]:p-4",
         "has-[@media(width>=48rem)]:p-4",
+        "not-[@starting-style{}@media(width>=1px)]:p-4",
         "bg-red-500/[50_%]",
     ] {
         assert!(
@@ -1323,7 +1327,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
     for pruned_sup in [
         "[@supports/*x*/(display:bogus)]:p-4",
         r"[@sup\70_orts(display:bogus)]:p-4",
-        "not-[@supports/*x*/(display:flex)]:p-4",
+        "not-[@supports_/*x*/(display:flex)]:p-4",
         "[@supports/*x*/(backdrop-filter:blur(8px))]:backdrop-blur-md",
     ] {
         let compiled = ds

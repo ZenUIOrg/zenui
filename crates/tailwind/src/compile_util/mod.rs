@@ -317,11 +317,7 @@ fn is_fraction(s: &str) -> bool {
     let Some((num, den)) = s.split_once('/') else {
         return false;
     };
-    !num.is_empty()
-        && !den.is_empty()
-        && num.bytes().all(|b| b.is_ascii_digit())
-        && den.bytes().all(|b| b.is_ascii_digit())
-        && den.bytes().any(|b| b != b'0')
+    is_positive_integer(num) && is_positive_integer(den)
 }
 
 pub(super) fn fraction_to_percent(s: &str, negative: bool) -> Option<String> {
@@ -835,9 +831,9 @@ fn compile_layout_and_sizing(
                 "square" => "1 / 1".to_owned(),
                 "video" => "var(--aspect-video)".to_owned(),
                 "auto" => "auto".to_owned(),
+                _ if is_fraction(arg) => arg.to_owned(),
                 _ => match parse_candidate_value(arg)? {
                     CandidateValue::Arbitrary { value, .. } => value,
-                    CandidateValue::Named(n) if is_fraction(&n) => n.replace('/', " / "),
                     CandidateValue::Named(_) => return None,
                 },
             };

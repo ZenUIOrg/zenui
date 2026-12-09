@@ -295,7 +295,9 @@ pub(super) fn compile_effects_and_misc(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (data_type.as_deref() == Some("shadow")
-                    || (data_type.is_none() && looks_like_shadow(&value)))
+                    || (arg.starts_with('(') && data_type.is_none())
+                    || (data_type.is_none()
+                        && (is_bare_var_call(&value) || looks_like_shadow(&value))))
             {
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
@@ -360,7 +362,9 @@ pub(super) fn compile_effects_and_misc(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (data_type.as_deref() == Some("shadow")
-                    || (data_type.is_none() && looks_like_shadow(&value)))
+                    || (arg.starts_with('(') && data_type.is_none())
+                    || (data_type.is_none()
+                        && (is_bare_var_call(&value) || looks_like_shadow(&value))))
             {
                 let alpha = shadow_opacity_modifier(theme, modifier)?;
                 let mut nodes = vec![AstNode::at_root(vec![])];
@@ -444,7 +448,7 @@ pub(super) fn compile_effects_and_misc(
                 let is_var_shorthand = arg.starts_with('(') && data_type.is_none();
                 let is_shadow = data_type.as_deref() == Some("shadow")
                     || is_var_shorthand
-                    || (data_type.is_none() && looks_like_shadow(&value));
+                    || (data_type.is_none() && (is_bare_var || looks_like_shadow(&value)));
                 if is_shadow {
                     let alpha = shadow_opacity_modifier(theme, modifier)?;
                     let mut nodes = vec![AstNode::at_root(vec![])];
