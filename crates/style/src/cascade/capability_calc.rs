@@ -30,7 +30,6 @@ pub(super) enum CalcExpected {
 enum CalcType {
     Number,
     Percentage,
-    NumberPercentage,
     Length,
     LengthPercentage,
     Angle,
@@ -70,13 +69,12 @@ fn matches_expected(ty: CalcType, expected: CalcExpected) -> bool {
                 | CalcType::Dynamic
         ),
         CalcExpected::Number => matches!(ty, CalcType::Number | CalcType::Dynamic),
-        CalcExpected::NumberPercentage => matches!(
-            ty,
-            CalcType::Number
-                | CalcType::Percentage
-                | CalcType::NumberPercentage
-                | CalcType::Dynamic
-        ),
+        CalcExpected::NumberPercentage => {
+            matches!(
+                ty,
+                CalcType::Number | CalcType::Percentage | CalcType::Dynamic
+            )
+        }
         CalcExpected::Angle => matches!(ty, CalcType::Angle | CalcType::Dynamic),
         CalcExpected::Time => matches!(ty, CalcType::Time | CalcType::Dynamic),
         CalcExpected::Percentage => matches!(ty, CalcType::Percentage | CalcType::Dynamic),
@@ -96,18 +94,47 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
         | (T::Percentage, T::Length)
         | (T::LengthPercentage, T::Length | T::Percentage | T::LengthPercentage)
         | (T::Length | T::Percentage, T::LengthPercentage) => Some(T::LengthPercentage),
-        (T::Number, T::Percentage)
-        | (T::Percentage, T::Number)
-        | (T::NumberPercentage, T::Number | T::Percentage | T::NumberPercentage)
-        | (T::Number | T::Percentage, T::NumberPercentage) => Some(T::NumberPercentage),
+        // CSS Values 4 无可加 `<number-percentage>` 类型，`number + percentage` 属于类型错误。
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstUnit<'a> {
+    Percent,
+    /// 绝对长度，统一换算至 `px`（覆盖 `px`/`pt`/`pc`/`in`/`cm`/`mm`/`q`）。
+    AbsLenPx,
+    /// 角度，统一换算至 `deg`（覆盖 `deg`/`rad`/`turn`/`grad`）。
+    AngleDeg,
+    /// 时间，统一换算至 `ms`（覆盖 `ms`/`s`）。
+    TimeMs,
+    /// 相对长度（`rem`/`em`/`vw` 等），仅同单位之间静态折叠。
+    Relative(&'a Unit),
+}
+
+fn canonical_dim<'a>(value: f64, unit: &'a Unit) -> (f64, ConstUnit<'a>) {
+    match unit {
+        Unit::Px => (value, ConstUnit::AbsLenPx),
+        Unit::Pt => (value * (96.0 / 72.0), ConstUnit::AbsLenPx),
+        Unit::Other(u) if u == "pc" => (value * 16.0, ConstUnit::AbsLenPx),
+        Unit::Other(u) if u == "in" => (value * 96.0, ConstUnit::AbsLenPx),
+        Unit::Other(u) if u == "cm" => (value * (96.0 / 2.54), ConstUnit::AbsLenPx),
+        Unit::Other(u) if u == "mm" => (value * (96.0 / 25.4), ConstUnit::AbsLenPx),
+        Unit::Other(u) if u == "q" => (value * (96.0 / 101.6), ConstUnit::AbsLenPx),
+        Unit::Deg => (value, ConstUnit::AngleDeg),
+        Unit::Rad => (value * (180.0 / std::f64::consts::PI), ConstUnit::AngleDeg),
+        Unit::Turn => (value * 360.0, ConstUnit::AngleDeg),
+        Unit::Grad => (value * 0.9, ConstUnit::AngleDeg),
+        Unit::Ms => (value, ConstUnit::TimeMs),
+        Unit::S => (value * 1000.0, ConstUnit::TimeMs),
+        other => (value, ConstUnit::Relative(other)),
     }
 }
 
 #[derive(Clone, Debug)]
 enum ConstCalcVal<'a> {
     Scalar(f64),
-    Dim(f64, Option<&'a Unit>),
+    Dim(f64, ConstUnit<'a>),
 }
 
 impl ConstCalcVal<'_> {
@@ -122,8 +149,11 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
     use ConstCalcVal as V;
     match expr {
         CalcExpr::Number(n) => Some(V::Scalar(*n)),
-        CalcExpr::Percentage(p) => Some(V::Dim(*p, None)),
-        CalcExpr::Dimension { value, unit } => Some(V::Dim(*value, Some(unit))),
+        CalcExpr::Percentage(p) => Some(V::Dim(*p, ConstUnit::Percent)),
+        CalcExpr::Dimension { value, unit } => {
+            let (canon, cu) = canonical_dim(*value, unit);
+            Some(V::Dim(canon, cu))
+        }
         CalcExpr::Neg(a) => Some(match eval_const_calc_val(a)? {
             V::Scalar(v) => V::Scalar(-v),
             V::Dim(v, u) => V::Dim(-v, u),
@@ -243,69 +273,17 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
     }
 }
 
-fn eval_const_scalar(expr: &CalcExpr, allow_percentage: bool) -> Option<f64> {
-    match expr {
-        CalcExpr::Number(n) if !n.is_nan() => Some(*n),
-        CalcExpr::Percentage(p) if allow_percentage && !p.is_nan() => Some(*p / 100.0),
-        CalcExpr::Neg(a) => Some(-eval_const_scalar(a, allow_percentage)?),
-        CalcExpr::Add(a, b) => {
-            Some(eval_const_scalar(a, allow_percentage)? + eval_const_scalar(b, allow_percentage)?)
-        }
-        CalcExpr::Sub(a, b) => {
-            Some(eval_const_scalar(a, allow_percentage)? - eval_const_scalar(b, allow_percentage)?)
-        }
-        CalcExpr::Mul(a, b) => {
-            Some(eval_const_scalar(a, allow_percentage)? * eval_const_scalar(b, allow_percentage)?)
-        }
-        CalcExpr::Div(a, b) => {
-            let rhs = eval_const_scalar(b, allow_percentage)?;
-            if rhs == 0.0 {
-                None
-            } else {
-                Some(eval_const_scalar(a, allow_percentage)? / rhs)
-            }
-        }
-        CalcExpr::Min(xs) => {
-            let mut acc = f64::INFINITY;
-            for x in xs {
-                let v = eval_const_scalar(x, allow_percentage)?;
-                if v.is_nan() {
-                    return Some(f64::NAN);
-                }
-                acc = acc.min(v);
-            }
-            Some(acc)
-        }
-        CalcExpr::Max(xs) => {
-            let mut acc = f64::NEG_INFINITY;
-            for x in xs {
-                let v = eval_const_scalar(x, allow_percentage)?;
-                if v.is_nan() {
-                    return Some(f64::NAN);
-                }
-                acc = acc.max(v);
-            }
-            Some(acc)
-        }
-        CalcExpr::Clamp(a, b, c) => {
-            let lo = eval_const_scalar(a, allow_percentage)?;
-            let val = eval_const_scalar(b, allow_percentage)?;
-            let hi = eval_const_scalar(c, allow_percentage)?;
-            if lo.is_nan() || val.is_nan() || hi.is_nan() {
-                return Some(f64::NAN);
-            }
-            Some(lo.max(val.min(hi)))
-        }
-        _ => None,
+pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
+    match eval_const_calc_val(expr)? {
+        ConstCalcVal::Scalar(v) => Some(v),
+        ConstCalcVal::Dim(_, _) => None,
     }
 }
 
-pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
-    eval_const_scalar(expr, false)
-}
-
-fn eval_const_number_or_percentage(expr: &CalcExpr) -> Option<f64> {
-    eval_const_scalar(expr, true)
+/// 校验满足 `expected` 量纲且常量求值结果有限的 `calc()`（含 `var()` 的动态表达式放行）。
+pub(super) fn is_finite_calc_expected(expr: &CalcExpr, expected: CalcExpected) -> bool {
+    check_calc_type(expr, expected, true)
+        && eval_const_calc_val(expr).is_none_or(|v| v.raw_value().is_finite())
 }
 
 /// 按 CSS Values 4 整数舍入规则（半数向正无穷舍入，避免 `0.5 - 1 ULP` 偏移）将有限数值转为整数。
@@ -319,8 +297,12 @@ fn css_round_int(v: f64) -> f64 {
 
 /// 校验无量纲数上下文中的 `calc()`：要求类型为无量纲数，且常量求值结果必须有限（动态 `var()` 放行）。
 pub(super) fn is_finite_calc_number(expr: &CalcExpr) -> bool {
-    check_calc_type(expr, CalcExpected::Number, true)
-        && eval_const_number(expr).is_none_or(f64::is_finite)
+    is_finite_calc_expected(expr, CalcExpected::Number)
+}
+
+/// 校验时间上下文中的 `calc()`：要求类型为时间，且常量求值结果必须有限（动态 `var()` 放行）。
+pub(super) fn is_finite_calc_time(expr: &CalcExpr) -> bool {
+    is_finite_calc_expected(expr, CalcExpected::Time)
 }
 
 /// 校验整数上下文中的 `calc()`：要求类型为无量纲数；若为常量表达式，则必须有限且满足调用方约束（动态 `var()` 放行）。
@@ -448,7 +430,7 @@ pub(super) fn is_time_unit(unit: &Unit) -> bool {
 pub(super) fn is_angle_value(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => value.is_finite() && is_angle_unit(unit),
-        CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::Angle, true),
+        CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Angle),
         CssValue::Var { .. } => true,
         _ => false,
     }
@@ -521,9 +503,7 @@ fn is_color_num_pct_channel(v: &CssValue) -> bool {
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
         || matches!(
             v,
-            CssValue::Calc(expr)
-                if check_calc_type(expr, CalcExpected::NumberPercentage, true)
-                    && eval_const_number_or_percentage(expr).is_none_or(f64::is_finite)
+            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::NumberPercentage)
         )
         || matches!(v, CssValue::Var { .. })
         || as_ident_lower(v).as_deref() == Some("none")
@@ -535,8 +515,7 @@ fn is_color_angle_num_channel(v: &CssValue) -> bool {
         || matches!(
             v,
             CssValue::Calc(expr)
-                if (check_calc_type(expr, CalcExpected::Angle, true)
-                    && eval_const_calc_val(expr).is_none_or(|c| c.raw_value().is_finite()))
+                if is_finite_calc_expected(expr, CalcExpected::Angle)
                     || is_finite_calc_number(expr)
         )
         || matches!(v, CssValue::Var { .. })
@@ -572,9 +551,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 || matches!(v, CssValue::Var { .. })
                 || matches!(
                     v,
-                    CssValue::Calc(e)
-                        if check_calc_type(e, CalcExpected::Percentage, true)
-                            && eval_const_number_or_percentage(e).is_none_or(f64::is_finite)
+                    CssValue::Calc(e) if is_finite_calc_expected(e, CalcExpected::Percentage)
                 )
         })
     };
@@ -689,9 +666,7 @@ pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
         || matches!(
             v,
-            CssValue::Calc(expr)
-                if check_calc_type(expr, CalcExpected::NumberPercentage, true)
-                    && eval_const_number_or_percentage(expr).is_none_or(f64::is_finite)
+            CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::NumberPercentage)
         )
         || matches!(v, CssValue::Var { .. })
 }
@@ -828,7 +803,8 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                 TimingStatus::Supported
             }
             "linear" => {
-                // CSS Easing Level 2：`linear(<stop>, <stop>, ...)`，每段为 `<number> <percentage>{0,2}`，延后至 S06。
+                // CSS Easing Level 2：`linear( [ <number> && <percentage>{0,2} ]# )`，
+                // `<percentage>{0,2}` 必须连续出现在 `<number>` 之前或之后，延后至 S06。
                 if args.len() < 2 {
                     return TimingStatus::Unsupported;
                 }
@@ -838,8 +814,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                         || matches!(
                             v,
                             CssValue::Calc(e)
-                                if check_calc_type(e, CalcExpected::Percentage, true)
-                                    && eval_const_number_or_percentage(e).is_none_or(f64::is_finite)
+                                if is_finite_calc_expected(e, CalcExpected::Percentage)
                         )
                 };
                 let valid = args.iter().all(|arg| {
@@ -848,9 +823,13 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                     };
                     match parts {
                         [val] => is_finite_number(val),
-                        [val, p1] => is_finite_number(val) && is_pct_like(p1),
-                        [val, p1, p2] => {
-                            is_finite_number(val) && is_pct_like(p1) && is_pct_like(p2)
+                        [a, b] => {
+                            (is_finite_number(a) && is_pct_like(b))
+                                || (is_pct_like(a) && is_finite_number(b))
+                        }
+                        [a, b, c] => {
+                            (is_finite_number(a) && is_pct_like(b) && is_pct_like(c))
+                                || (is_pct_like(a) && is_pct_like(b) && is_finite_number(c))
                         }
                         _ => false,
                     }

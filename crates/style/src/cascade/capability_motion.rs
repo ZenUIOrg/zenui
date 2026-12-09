@@ -3,10 +3,10 @@
 use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::{CalcExpected, check_calc_type, is_finite_calc_number};
+use super::capability_calc::{is_finite_calc_number, is_finite_calc_time};
 use super::capability_values::{
-    TimingStatus, classify_timing_function, deferred, function_first_arg_numbers_are_integers,
-    is_time_unit, space_items, unsupported,
+    TimingStatus, as_custom_ident_lower, classify_timing_function, deferred,
+    function_first_arg_numbers_are_integers, is_time_unit, space_items, unsupported,
 };
 use super::property::PropertyId;
 
@@ -38,16 +38,32 @@ fn check_single_transition_property_item(
     item: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    match item {
-        CssValue::Var { .. } => Ok(()),
-        CssValue::Ident(kw) if kw.eq_ignore_ascii_case("none") => Err(unsupported(
-            "transition-property",
-            raw_value,
-            "`none` cannot appear inside a comma-separated `transition-property` list",
-            "use `transition-property: none` alone or list explicit property names",
-        )),
-        CssValue::Ident(kw) if is_s01_paint_transition_target(kw) => Ok(()),
-        CssValue::Ident(_) => Err(deferred(
+    if matches!(item, CssValue::Var { .. }) {
+        return Ok(());
+    }
+    if let Some(lower) = as_custom_ident_lower(item) {
+        if lower == "none" {
+            return Err(unsupported(
+                "transition-property",
+                raw_value,
+                "`none` cannot appear inside a comma-separated `transition-property` list",
+                "use `transition-property: none` alone or list explicit property names",
+            ));
+        }
+        if lower == "default" {
+            return Err(unsupported(
+                "transition-property",
+                raw_value,
+                "CSS `<custom-ident>` forbids `default` as a `transition-property` name",
+                "specify an explicit CSS property name such as `opacity` or `color`",
+            ));
+        }
+        if let CssValue::Ident(kw) = item
+            && is_s01_paint_transition_target(kw)
+        {
+            return Ok(());
+        }
+        return Err(deferred(
             "transition-property",
             raw_value,
             "S06",
@@ -55,14 +71,14 @@ fn check_single_transition_property_item(
             Some(
                 "use `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, or `transition-none` in S01",
             ),
-        )),
-        _ => Err(unsupported(
-            "transition-property",
-            raw_value,
-            "invalid `transition-property` value",
-            "use `none` or a comma-separated list of CSS property names",
-        )),
+        ));
     }
+    Err(unsupported(
+        "transition-property",
+        raw_value,
+        "invalid `transition-property` value",
+        "use `none` or a comma-separated list of CSS property names",
+    ))
 }
 
 pub(super) fn check_s01_transition_property(
@@ -106,7 +122,7 @@ pub(super) fn check_s01_transition_property(
 fn is_valid_transition_duration_item(item: &CssValue) -> bool {
     matches!(item, CssValue::Var { .. })
         || matches!(item, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
-        || matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
+        || matches!(item, CssValue::Calc(e) if is_finite_calc_time(e))
 }
 
 pub(super) fn check_s01_transition_duration(
@@ -229,7 +245,7 @@ pub(super) fn check_s01_transition_shorthand(
             ));
         }
         for layer in items {
-            if let Err(err) = check_single_transition_layer(layer, raw_value)
+            if let Err(err) = check_single_transition_layer(layer, raw_value, true)
                 && matches!(err.status, CapabilityStatus::Unsupported { .. })
             {
                 return Err(err);
@@ -245,10 +261,14 @@ pub(super) fn check_s01_transition_shorthand(
             ),
         ));
     }
-    check_single_transition_layer(value, raw_value)
+    check_single_transition_layer(value, raw_value, false)
 }
 
-fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+fn check_single_transition_layer(
+    value: &CssValue,
+    raw_value: &str,
+    in_multi_layer: bool,
+) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
         return Err(unsupported(
             "transition",
@@ -272,8 +292,7 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
                 unit: Unit::S | Unit::Ms,
             } if v.is_finite()
         );
-        let is_time_calc =
-            matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
+        let is_time_calc = matches!(item, CssValue::Calc(e) if is_finite_calc_time(e));
         if is_time_dim || is_time_calc {
             // 与 Chrome 简写槽位解析一致：`<time [0s,∞]> || <time>` 将负时间匹配到 delay 槽，
             // 非负时间优先填 duration 再填 delay；仅当两个负时间或第三个 `<time>` 出现时非法。
@@ -318,17 +337,17 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
             saw_var = true;
             continue;
         }
-        if let CssValue::Ident(kw) = item {
-            let lower = kw.to_ascii_lowercase();
-            if lower == "allow-discrete" {
-                if saw_behavior {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "duplicate transition-behavior keyword in `transition` shorthand",
-                        "specify at most one transition behavior keyword",
-                    ));
-                }
+        if let Some(lower) = as_custom_ident_lower(item) {
+            // CSS Values 4 `<custom-ident>` 禁止 `default`；多图层 `transition` 也禁止出现 `none`。
+            if lower == "default" {
+                return Err(unsupported(
+                    "transition",
+                    raw_value,
+                    "CSS `<custom-ident>` forbids `default` in `transition` shorthand",
+                    "use `<paint-property> <duration> [<easing>]` or `none`",
+                ));
+            }
+            if lower == "allow-discrete" && !saw_behavior {
                 saw_behavior = true;
                 deferred_err.get_or_insert_with(|| {
                     deferred(
@@ -341,64 +360,52 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
                 });
                 continue;
             }
-            if lower == "normal" {
-                if saw_behavior {
-                    return Err(unsupported(
-                        "transition",
-                        raw_value,
-                        "duplicate transition-behavior keyword in `transition` shorthand",
-                        "specify at most one transition behavior keyword",
-                    ));
-                }
+            if lower == "normal" && !saw_behavior {
                 saw_behavior = true;
                 continue;
             }
-            match classify_timing_function(item) {
-                TimingStatus::Supported => {
-                    if saw_timing {
-                        return Err(unsupported(
-                            "transition",
-                            raw_value,
-                            "multiple timing functions in a single `transition` layer",
-                            "specify at most one timing function such as `ease` or `cubic-bezier(...)`",
-                        ));
+            if !saw_timing {
+                match classify_timing_function(item) {
+                    TimingStatus::Supported => {
+                        saw_timing = true;
+                        continue;
                     }
-                    saw_timing = true;
-                    continue;
-                }
-                TimingStatus::DeferredSteps => {
-                    if saw_timing {
-                        return Err(unsupported(
-                            "transition",
-                            raw_value,
-                            "multiple timing functions in a single `transition` layer",
-                            "specify at most one timing function",
-                        ));
+                    TimingStatus::DeferredSteps => {
+                        saw_timing = true;
+                        deferred_err.get_or_insert_with(|| {
+                            deferred(
+                                "transition",
+                                raw_value,
+                                "S06",
+                                "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
+                                Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
+                            )
+                        });
+                        continue;
                     }
-                    saw_timing = true;
-                    deferred_err.get_or_insert_with(|| {
-                        deferred(
-                            "transition",
-                            raw_value,
-                            "S06",
-                            "stepped easing (`step-start`, `step-end`, `steps(...)`) lands in step S06",
-                            Some("use a cubic-bezier easing such as `ease` or `linear` in S01"),
-                        )
-                    });
-                    continue;
+                    TimingStatus::Unsupported => {}
                 }
-                TimingStatus::Unsupported => {}
+            }
+            if lower == "none" && in_multi_layer {
+                return Err(unsupported(
+                    "transition",
+                    raw_value,
+                    "`none` cannot appear inside a multi-layer `transition` list",
+                    "use `transition: none` alone or specify explicit property names per layer",
+                ));
             }
             if saw_property {
                 return Err(unsupported(
                     "transition",
                     raw_value,
-                    "multiple property names in a single `transition` layer",
+                    "multiple property names or conflicting keywords in a single `transition` layer",
                     "separate multiple transitions with commas or specify a single property name",
                 ));
             }
             saw_property = true;
-            if lower != "none" && !is_s01_paint_transition_target(kw) {
+            let is_s01_target = lower == "none"
+                || matches!(item, CssValue::Ident(kw) if is_s01_paint_transition_target(kw));
+            if !is_s01_target {
                 deferred_err.get_or_insert_with(|| {
                     deferred(
                         "transition",
@@ -499,8 +506,7 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
                 unit: Unit::S | Unit::Ms,
             } if v.is_finite()
         );
-        let is_time_calc =
-            matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
+        let is_time_calc = matches!(item, CssValue::Calc(e) if is_finite_calc_time(e));
         if is_time_dim || is_time_calc {
             let is_negative_literal =
                 matches!(item, CssValue::Dimension { value: v, .. } if *v < 0.0);

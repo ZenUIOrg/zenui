@@ -155,6 +155,113 @@ fn format_supports_variant_condition(val: &VariantValue) -> Option<String> {
     })
 }
 
+/// 检查原始 `supports-*` 值词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。
+fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        Paren,
+        Bracket,
+        Brace,
+    }
+    let mut stack: Vec<Delim> = Vec::new();
+    for tok in tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
+            CssToken::LeftBracket => stack.push(Delim::Bracket),
+            CssToken::LeftBrace => stack.push(Delim::Brace),
+            CssToken::RightParen => {
+                if stack.pop() != Some(Delim::Paren) {
+                    return true;
+                }
+            }
+            CssToken::RightBracket => {
+                if stack.pop() != Some(Delim::Bracket) {
+                    return true;
+                }
+            }
+            CssToken::RightBrace => {
+                if stack.pop() != Some(Delim::Brace) {
+                    return true;
+                }
+            }
+            CssToken::Semicolon if stack.is_empty() => return true,
+            _ => {}
+        }
+    }
+    !stack.is_empty()
+}
+
+/// 统一校验并解析 `supports-*` 变体值：在包裹 `(...)` 前先检查原始值的分隔符平衡，防止未配对 `)` 借包裹抵消。
+fn parse_supports_variant_value(
+    val: &VariantValue,
+    label: &str,
+) -> Result<zenui_css::at_rule::SupportsCondition, CapabilityError> {
+    let raw_trimmed = val.value.trim();
+    if raw_trimmed.is_empty() {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "empty `@supports` condition",
+                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+            },
+        ));
+    }
+    let raw_tokens = tokenize(raw_trimmed).map_err(|_| {
+        CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid `@supports` condition in `supports-*` variant",
+                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            },
+        )
+    })?;
+    if has_unbalanced_or_top_level_semi(&raw_tokens) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "`supports-*` condition must have balanced delimiters and no top-level `;`",
+                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            },
+        ));
+    }
+    let Some(cond_str) = format_supports_variant_condition(val) else {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "empty `@supports` condition",
+                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+            },
+        ));
+    };
+    let cond_tokens = tokenize(&cond_str).map_err(|_| {
+        CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid `@supports` condition in `supports-*` variant",
+                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            },
+        )
+    })?;
+    if has_forbidden_prelude_tokens(&cond_tokens) {
+        return Err(CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
+                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            },
+        ));
+    }
+    parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
+        CapabilityError::new(
+            label,
+            CapabilityStatus::Unsupported {
+                reason: "invalid `@supports` condition in `supports-*` variant",
+                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            },
+        )
+    })
+}
+
 /// 统一校验并静态求值变体链上的 `@supports` 条件。
 ///
 /// - 返回 `Ok(None)`：非 `@supports` 变体；
@@ -179,43 +286,7 @@ pub(crate) fn eval_variant_supports(
                 VariantValueKind::Named => format!("supports-{}", val.value),
                 VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
             };
-            let Some(cond_str) = format_supports_variant_condition(val) else {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "empty `@supports` condition",
-                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-                    },
-                ));
-            };
-            let cond_tokens = tokenize(&cond_str).map_err(|_| {
-                CapabilityError::new(
-                    label.clone(),
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid `@supports` condition in `supports-*` variant",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
-                )
-            })?;
-            if has_forbidden_prelude_tokens(&cond_tokens) {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
-                ));
-            }
-            let cond =
-                parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported {
-                            reason: "invalid `@supports` condition in `supports-*` variant",
-                            suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                        },
-                    )
-                })?;
+            let cond = parse_supports_variant_value(val, &label)?;
             Ok(Some(matrix.evaluate_supports(&cond)))
         }
         Variant::Arbitrary { selector, .. } => {
@@ -776,42 +847,7 @@ fn check_functional_variant(
             Ok(())
         }
         "supports" => {
-            let Some(cond_str) = format_supports_variant_condition(val) else {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "empty `@supports` condition",
-                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-                    },
-                ));
-            };
-            let cond_tokens = tokenize(&cond_str).map_err(|_| {
-                CapabilityError::new(
-                    label.clone(),
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid `@supports` condition in `supports-*` variant",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
-                )
-            })?;
-            if has_forbidden_prelude_tokens(&cond_tokens) {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
-                ));
-            }
-            parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid `@supports` condition in `supports-*` variant",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
-                )
-            })?;
+            parse_supports_variant_value(val, &label)?;
             Ok(())
         }
         "data" | "aria" => {

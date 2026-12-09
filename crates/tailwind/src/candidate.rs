@@ -437,6 +437,7 @@ fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
         || unsigned.eq_ignore_ascii_case("pi")
         || unsigned.eq_ignore_ascii_case("e")
         || unsigned.eq_ignore_ascii_case("infinity")
+        || unsigned.eq_ignore_ascii_case("nan")
 }
 
 /// 解析一条 Tailwind 变体（对应 `DesignSystem.parseVariant`）。

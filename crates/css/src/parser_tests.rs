@@ -1,4 +1,5 @@
 use super::*;
+use crate::selector::Combinator;
 use crate::value::{ColorSpace, CssColor};
 
 #[test]
@@ -1040,7 +1041,7 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         }
     );
 
-    // Round-13：`@layer` 严格区分声明语句与块语法，拒绝空名、多段名块与空白拼接。
+    // Round-13：`@layer` 严格区分声明语句与块语法，拒绝空名、多段名块与空白拼接；匿名块分配独立合成段。
     let ok_layers = parse_stylesheet(
         "@layer base, components.buttons; @layer { .anon { color: red; } } @layer a.b { .ab { color: blue; } }",
         SelectorProfile::FullCascade,
@@ -1048,8 +1049,17 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     .unwrap();
     assert_eq!(
         ok_layers.layer_order,
-        vec!["base", "components.buttons", "a.b"]
+        vec!["base", "components.buttons", "(anonymous#1)", "a.b"]
     );
+    let ok_rule_layers: Vec<Option<&str>> = ok_layers
+        .rules
+        .iter()
+        .filter_map(|r| match r {
+            ParsedRule::Style { layer, .. } => Some(layer.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ok_rule_layers, vec![Some("(anonymous#1)"), Some("a.b")]);
     for bad_layer in [
         "@layer ;",
         "@layer foo bar;",
@@ -1066,13 +1076,23 @@ fn at_rule_media_container_supports_and_round8_regressions() {
         );
     }
 
-    // Round-14：嵌套 `@layer` 限定父层名、匿名子层继承父层、以及 `var(--x,,)` 合法逗号回退。
+    // Round-14 / Round-18：嵌套 `@layer` 限定父层名，匿名子层分配独立子层身份不与父层/无层规则合并。
     let nested_layers = parse_stylesheet(
-        "@layer a { @layer b, c; @layer b { .x { color: red; } } @layer { .y { color: blue; } } }",
+        "@layer a { @layer b, c; @layer b { .x { color: red; } } @layer { .y { color: blue; } } .p { color: green; } } @layer { .t1 { color: black; } } @layer { .t2 { color: white; } } .unlayered { color: red; }",
         SelectorProfile::FullCascade,
     )
     .unwrap();
-    assert_eq!(nested_layers.layer_order, vec!["a", "a.b", "a.c"]);
+    assert_eq!(
+        nested_layers.layer_order,
+        vec![
+            "a",
+            "a.b",
+            "a.c",
+            "a.(anonymous#1)",
+            "(anonymous#2)",
+            "(anonymous#3)"
+        ]
+    );
     let rule_layers: Vec<Option<&str>> = nested_layers
         .rules
         .iter()
@@ -1081,7 +1101,17 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             _ => None,
         })
         .collect();
-    assert_eq!(rule_layers, vec![Some("a.b"), Some("a")]);
+    assert_eq!(
+        rule_layers,
+        vec![
+            Some("a.b"),
+            Some("a.(anonymous#1)"),
+            Some("a"),
+            Some("(anonymous#2)"),
+            Some("(anonymous#3)"),
+            None,
+        ]
+    );
     let kw_layer = parse_stylesheet(
         "@layer initial { .k { color: green; } }",
         SelectorProfile::FullCascade,
@@ -1145,4 +1175,81 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     )
     .unwrap();
     assert_eq!(valid_brace_supports.rules.len(), 1);
+
+    // Round-18：`var()` 回退值与 `@property initial-value` 接受任意合法 `<declaration-value>`，
+    // 拒绝顶层 `;`、`!` 与错配分隔符。
+    for ok_decl in [
+        "color: var(--x, @foo)",
+        "color: var(--x, {a:b})",
+        "color: var(--x, {color:red;})",
+        "color: var(--x, { color: red !important; })",
+        "color: var(--x, a:b)",
+        "color: var(--x, [a;b])",
+        "color: var(--x, (a;b))",
+        "color: var(--x, rgb(1, 2, 3, 4, 5))",
+        "color: var(--x, var(--y, { color: red !important; }))",
+        "color: var(--x, )",
+        "color: var(--x,)",
+    ] {
+        let decls =
+            parse_inline_style(ok_decl).unwrap_or_else(|e| panic!("`{ok_decl}` should parse: {e}"));
+        assert_eq!(decls.len(), 1);
+        assert!(matches!(
+            &decls[0].value,
+            CssValue::Var {
+                name,
+                fallback: Some(_),
+                fallback_raw: Some(_),
+            } if name == "--x"
+        ));
+    }
+    for bad_decl in [
+        "color: var(--x, 1;2)",
+        "color: var(--x, !foo)",
+        "color: var(--x, 1 !important)",
+        "color: var(--x, {a:b)",
+        "color: var(--x, var(--y, 1;2))",
+        "color: var(--x, var(--y, !foo))",
+        "color: var(--x, var(foo))",
+        "color: var(--x, var())",
+        "--x: var(--y, 1;2)",
+        "--x: var(foo)",
+        "--x: var()",
+        "color: rgb({a:b})",
+    ] {
+        assert!(
+            parse_inline_style(bad_decl).is_err(),
+            "`{bad_decl}` must fail to parse"
+        );
+    }
+
+    let raw_prop_sheet = parse_stylesheet(
+        "@property --p1 { syntax: \"*\"; inherits: false; initial-value: @foo; } \
+         @property --p2 { syntax: \"*\"; inherits: false; initial-value: { color: red; }; } \
+         @property --p3 { syntax: \"*\"; inherits: false; initial-value: a, ; } \
+         @property --p4 { syntax: \"*\"; inherits: false; initial-value: ; } \
+         .nested { color: var(--x, {color:red;}); &:hover { color: blue; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(raw_prop_sheet.rules.len(), 6);
+    assert!(matches!(
+        &raw_prop_sheet.rules[0],
+        ParsedRule::Property { rule, .. } if rule.initial_value.as_deref() == Some("@foo")
+    ));
+    assert!(matches!(
+        &raw_prop_sheet.rules[1],
+        ParsedRule::Property { rule, .. } if rule.initial_value.as_deref() == Some("{ color: red; }")
+    ));
+    for bad_prop in [
+        "@property --bad { syntax: \"*\"; inherits: false; initial-value: !foo; }",
+        "@property --bad2 { syntax: \"<length>\"; inherits: false; initial-value: ; }",
+        "@property --bad3 { syntax: \"*\"; inherits: false; initial-value: var(--y); }",
+        "@property --bad4 { syntax: \"*\"; inherits: false; initial-value: { var(--y) }; }",
+    ] {
+        assert!(
+            parse_stylesheet(bad_prop, SelectorProfile::Restricted).is_err(),
+            "`{bad_prop}` must fail to parse"
+        );
+    }
 }

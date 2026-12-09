@@ -327,9 +327,60 @@ fn is_bg_image_fn(v: &CssValue) -> bool {
     )
 }
 
+/// 按 CSS Backgrounds & Borders Level 3 校验 `<bg-position>`（1–4 项合法轴向与边偏移语法）。
+fn is_valid_bg_position(tokens: &[&CssValue]) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PosKind {
+        HorizEdge,
+        VertEdge,
+        Center,
+        LenPct,
+    }
+    let classify = |v: &CssValue| -> Option<PosKind> {
+        match as_ident_lower(v).as_deref() {
+            Some("left" | "right") => Some(PosKind::HorizEdge),
+            Some("top" | "bottom") => Some(PosKind::VertEdge),
+            Some("center") => Some(PosKind::Center),
+            _ if is_length_percentage(v) => Some(PosKind::LenPct),
+            _ => None,
+        }
+    };
+    let mut kinds = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let Some(k) = classify(tok) else {
+            return false;
+        };
+        kinds.push(k);
+    }
+    use PosKind as K;
+    match kinds.as_slice() {
+        [] | [_] => true,
+        [a, b] => !matches!(
+            (a, b),
+            (K::HorizEdge, K::HorizEdge)
+                | (K::VertEdge, K::VertEdge)
+                | (K::VertEdge, K::LenPct)
+                | (K::LenPct, K::HorizEdge)
+        ),
+        [a, b, c] => matches!(
+            (a, b, c),
+            (K::HorizEdge, K::LenPct, K::VertEdge | K::Center)
+                | (K::VertEdge, K::LenPct, K::HorizEdge | K::Center)
+                | (K::HorizEdge | K::Center, K::VertEdge, K::LenPct)
+                | (K::VertEdge | K::Center, K::HorizEdge, K::LenPct)
+        ),
+        [a, b, c, d] => matches!(
+            (a, b, c, d),
+            (K::HorizEdge, K::LenPct, K::VertEdge, K::LenPct)
+                | (K::VertEdge, K::LenPct, K::HorizEdge, K::LenPct)
+        ),
+        _ => false,
+    }
+}
+
 /// 按 CSS Backgrounds & Borders Level 3 逐层校验延后至 S03 的 `background` 简写：
 /// 仅末层允许至多 1 个 `<color>`，每层至多 1 个 `<bg-image>`、1 组 `<repeat-style>`、
-/// 2 个 `<visual-box>`，且 `/` 必须紧跟在 `<position>` 之后并附带合法 `<bg-size>`。
+/// 2 个 `<visual-box>`（至多 1 个 `text`），且 `/` 必须紧跟在合法 `<position>` 之后并附带合法 `<bg-size>`。
 fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     // 独立 `<position> / <bg-size>` 为 `0 / 0` 时会被属性无关解析器折叠为 `CssValue::Ratio`。
     if let CssValue::Ratio {
@@ -351,7 +402,9 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     let mut repeat_locked = false;
     let mut repeat_ended = false;
     let mut boxes = 0usize;
-    let mut pos_count = 0usize;
+    let mut saw_text_box = false;
+    let mut pos_tokens: Vec<&CssValue> = Vec::new();
+    let mut pos_has_var = false;
     let mut pos_ended = false;
     let mut saw_slash = false;
     let mut in_size = false;
@@ -364,12 +417,17 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
         if matches!(item, CssValue::Var { .. }) {
             if in_size {
                 saw_var_in_size = true;
+            } else if !pos_ended {
+                pos_has_var = true;
             }
             last_was_pos_or_var = true;
             continue;
         }
         if matches!(item, CssValue::Delim('/')) {
             if saw_slash || !last_was_pos_or_var {
+                return false;
+            }
+            if !pos_has_var && !is_valid_bg_position(&pos_tokens) {
                 return false;
             }
             saw_slash = true;
@@ -421,7 +479,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 return false;
             }
             last_was_pos_or_var = false;
-            if pos_count > 0 {
+            if !pos_tokens.is_empty() {
                 pos_ended = true;
             }
             if repeat_count > 0 {
@@ -439,7 +497,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     repeat_locked = true;
                     repeat_ended = true;
                     last_was_pos_or_var = false;
-                    if pos_count > 0 {
+                    if !pos_tokens.is_empty() {
                         pos_ended = true;
                     }
                     continue;
@@ -450,18 +508,24 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     }
                     repeat_count += 1;
                     last_was_pos_or_var = false;
-                    if pos_count > 0 {
+                    if !pos_tokens.is_empty() {
                         pos_ended = true;
                     }
                     continue;
                 }
                 "border-box" | "padding-box" | "content-box" | "text" => {
+                    if kw == "text" {
+                        if saw_text_box {
+                            return false;
+                        }
+                        saw_text_box = true;
+                    }
                     boxes += 1;
                     if boxes > 2 {
                         return false;
                     }
                     last_was_pos_or_var = false;
-                    if pos_count > 0 {
+                    if !pos_tokens.is_empty() {
                         pos_ended = true;
                     }
                     if repeat_count > 0 {
@@ -470,10 +534,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     continue;
                 }
                 "top" | "bottom" | "left" | "right" | "center" => {
-                    if pos_ended || pos_count >= 4 {
+                    if pos_ended || pos_tokens.len() >= 4 {
                         return false;
                     }
-                    pos_count += 1;
+                    pos_tokens.push(item);
                     last_was_pos_or_var = true;
                     if repeat_count > 0 {
                         repeat_ended = true;
@@ -484,10 +548,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             }
         }
         if is_length_percentage(item) {
-            if pos_ended || pos_count >= 4 {
+            if pos_ended || pos_tokens.len() >= 4 {
                 return false;
             }
-            pos_count += 1;
+            pos_tokens.push(item);
             last_was_pos_or_var = true;
             if repeat_count > 0 {
                 repeat_ended = true;
@@ -500,7 +564,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             }
             colors += 1;
             last_was_pos_or_var = false;
-            if pos_count > 0 {
+            if !pos_tokens.is_empty() {
                 pos_ended = true;
             }
             if repeat_count > 0 {
@@ -508,6 +572,9 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             }
             continue;
         }
+        return false;
+    }
+    if !pos_has_var && !is_valid_bg_position(&pos_tokens) {
         return false;
     }
     !(saw_slash && size_count == 0 && !saw_var_in_size)
@@ -730,6 +797,12 @@ fn is_scale_arg(v: &CssValue) -> bool {
     is_number_or_percentage(v)
 }
 
+/// CSS Transforms 1 函数式 `rotate(<angle> | <zero>)` / `skew(<angle> | <zero>)` 额外允许无单位 `0`
+/// （独立的 `rotate` 属性按 CSS Transforms 2 仅接受带单位 `<angle>`）。
+fn is_transform_angle(v: &CssValue) -> bool {
+    is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
+}
+
 pub(super) fn check_s01_transform(
     value: &CssValue,
     raw_value: &str,
@@ -811,7 +884,7 @@ pub(super) fn check_s01_transform(
                         if args.len() == 4 {
                             return err_3d();
                         }
-                        if args.len() != 1 || !is_angle_value(&args[0]) {
+                        if args.len() != 1 || !is_transform_angle(&args[0]) {
                             return Err(unsupported(
                                 "transform",
                                 raw_value,
@@ -823,7 +896,7 @@ pub(super) fn check_s01_transform(
                     "matrix3d" | "perspective" | "rotate3d" | "rotatex" | "rotatey" | "scale3d"
                     | "scalez" | "translate3d" | "translatez" => return err_3d(),
                     "skew" => {
-                        if (1..=2).contains(&args.len()) && args.iter().all(is_angle_value) {
+                        if (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle) {
                             deferred_err.get_or_insert_with(|| {
                                 deferred(
                                     "transform",
@@ -843,7 +916,7 @@ pub(super) fn check_s01_transform(
                         }
                     }
                     "skewx" | "skewy" => {
-                        if args.len() == 1 && is_angle_value(&args[0]) {
+                        if args.len() == 1 && is_transform_angle(&args[0]) {
                             deferred_err.get_or_insert_with(|| {
                                 deferred(
                                     "transform",
@@ -1056,7 +1129,10 @@ pub(super) fn check_s01_grid_placement(
             [v] if as_ident_lower(v).as_deref() == Some("auto") => true,
             [v] if is_nonzero_grid_integer(v) => true,
             [a, b]
-                if as_ident_lower(a).as_deref() == Some("span") && is_positive_grid_integer(b) =>
+                if (as_ident_lower(a).as_deref() == Some("span")
+                    && is_positive_grid_integer(b))
+                    || (is_positive_grid_integer(a)
+                        && as_ident_lower(b).as_deref() == Some("span")) =>
             {
                 true
             }
@@ -1112,36 +1188,81 @@ fn is_grid_track_breadth(v: &CssValue, allow_flex: bool) -> bool {
     }
 }
 
-fn is_grid_track_item(v: &CssValue, allow_repeat: bool) -> bool {
-    if is_grid_track_breadth(v, true) {
+/// CSS Grid `<fixed-breadth>`：非负 `<length-percentage>`（含 `0`、`calc()` 与 `var()`）。
+fn is_grid_fixed_breadth(v: &CssValue) -> bool {
+    is_non_negative_length_percentage(v)
+}
+
+/// CSS Grid `<fixed-size>`：`<fixed-breadth>`、`minmax(<fixed-breadth>, <track-breadth>)`
+/// 或 `minmax(<inflexible-breadth>, <fixed-breadth>)`。
+fn is_grid_fixed_size(v: &CssValue) -> bool {
+    if is_grid_fixed_breadth(v) {
+        return true;
+    }
+    if let CssValue::Function { name, args } = v
+        && name.eq_ignore_ascii_case("minmax")
+        && args.len() == 2
+    {
+        return (is_grid_fixed_breadth(&args[0]) && is_grid_track_breadth(&args[1], true))
+            || (is_grid_track_breadth(&args[0], false) && is_grid_fixed_breadth(&args[1]));
+    }
+    false
+}
+
+fn is_auto_repeat_fn(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Function { name, args }
+            if name.eq_ignore_ascii_case("repeat")
+                && args.len() == 2
+                && matches!(
+                    as_ident_lower(&args[0]).as_deref(),
+                    Some("auto-fill" | "auto-fit")
+                )
+    )
+}
+
+fn is_grid_track_item(v: &CssValue, allow_repeat: bool, fixed_only: bool) -> bool {
+    if fixed_only {
+        if is_grid_fixed_size(v) {
+            return true;
+        }
+    } else if is_grid_track_breadth(v, true) {
         return true;
     }
     let CssValue::Function { name, args } = v else {
         return false;
     };
     match name.to_ascii_lowercase().as_str() {
-        "minmax" => {
+        "minmax" if !fixed_only => {
             args.len() == 2
                 && is_grid_track_breadth(&args[0], false)
                 && is_grid_track_breadth(&args[1], true)
         }
-        "fit-content" => args.len() == 1 && is_non_negative_length_percentage(&args[0]),
+        "fit-content" if !fixed_only => {
+            args.len() == 1 && is_non_negative_length_percentage(&args[0])
+        }
         "repeat" if allow_repeat => {
             if args.len() != 2 {
                 return false;
             }
-            let valid_count = is_positive_grid_integer(&args[0])
-                || matches!(
-                    as_ident_lower(&args[0]).as_deref(),
-                    Some("auto-fill" | "auto-fit")
-                );
+            let is_auto = matches!(
+                as_ident_lower(&args[0]).as_deref(),
+                Some("auto-fill" | "auto-fit")
+            );
+            let valid_count = is_auto || is_positive_grid_integer(&args[0]);
             if !valid_count {
                 return false;
             }
             let Some(track_list) = space_items(&args[1]) else {
                 return false;
             };
-            !track_list.is_empty() && track_list.iter().all(|it| is_grid_track_item(it, false))
+            // CSS Grid 1 `<auto-repeat>` 内部轨道以及含 `<auto-repeat>` 列表中的固定 `repeat()` 都只能含 `<fixed-size>`。
+            let inner_fixed_only = fixed_only || is_auto;
+            !track_list.is_empty()
+                && track_list
+                    .iter()
+                    .all(|it| is_grid_track_item(it, false, inner_fixed_only))
         }
         _ => false,
     }
@@ -1172,7 +1293,22 @@ pub(super) fn check_s01_grid_tracks(
             "use `none`, `auto`, lengths, `fr` tracks, `minmax(...)`, or `repeat(...)`",
         ));
     };
-    if !items.is_empty() && items.iter().all(|it| is_grid_track_item(it, is_template)) {
+    let auto_repeat_count = items.iter().filter(|it| is_auto_repeat_fn(it)).count();
+    if auto_repeat_count > 1 {
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "grid track list may contain at most one `repeat(auto-fill|auto-fit, ...)`",
+            "use a single `repeat(auto-fill|auto-fit, <fixed-size>+)` combined with fixed-size tracks",
+        ));
+    }
+    // CSS Grid 1：轨道列表包含 `<auto-repeat>` 时，整条列表中其余所有轨道与固定 `repeat()` 都必须为 `<fixed-size>`。
+    let require_fixed = is_template && auto_repeat_count == 1;
+    if !items.is_empty()
+        && items
+            .iter()
+            .all(|it| is_grid_track_item(it, is_template, require_fixed))
+    {
         Ok(())
     } else {
         Err(unsupported(

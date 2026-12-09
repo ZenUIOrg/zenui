@@ -7,7 +7,6 @@
 use zenui_css::value::{CssColor, CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::is_finite_calc_number;
 pub(super) use super::capability_calc::{
     TimingStatus, as_ident_lower, classify_timing_function,
     function_first_arg_numbers_are_integers, is_angle_value, is_border_width_token, is_color_value,
@@ -15,6 +14,7 @@ pub(super) use super::capability_calc::{
     is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
     is_time_unit, space_items, top_level_numbers_are_integers,
 };
+use super::capability_calc::{eval_const_number, is_finite_calc_number};
 use super::capability_motion::{
     check_s01_animation, check_s01_transition_duration, check_s01_transition_property,
     check_s01_transition_shorthand, check_s01_transition_timing,
@@ -568,7 +568,7 @@ fn check_s01_container_type(
 
 /// 提取合法的 `<custom-ident>`（包含被属性无关值解析器归类为命名色/系统色/currentColor 的标识符，
 /// 如 `field`、`canvas`、`mark`、`red`），同时排除 CSS 全局关键字。
-fn as_custom_ident_lower(v: &CssValue) -> Option<String> {
+pub(super) fn as_custom_ident_lower(v: &CssValue) -> Option<String> {
     match v {
         CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
         CssValue::Color(CssColor::Named { name, .. }) => Some(name.to_ascii_lowercase()),
@@ -1162,15 +1162,22 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
                     Some("auto" | "content" | "min-content" | "max-content" | "fit-content")
                 )
         };
+        // CSS Flexbox 1：前置 `<flex-basis>` 不允许无单位数字或纯数值 `calc()`（如 `flex: 0 1 1` 非法），
+        // 仅允许带单位长度、百分比或关键字（如 `flex: 0px 1 1`、`flex: auto 0 0`）。
+        let is_leading_basis = |v: &CssValue| {
+            !matches!(v, CssValue::Number(_))
+                && !matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
+                && is_basis(v)
+        };
         let is_valid_multi_flex = match items {
-            [a] => is_basis(a),
+            [a] => is_leading_basis(a),
             [a, b] => {
                 (is_non_neg_num(a) && (is_non_neg_num(b) || is_basis(b)))
-                    || (is_basis(a) && is_non_neg_num(b))
+                    || (is_leading_basis(a) && is_non_neg_num(b))
             }
             [a, b, c] => {
                 (is_non_neg_num(a) && is_non_neg_num(b) && is_basis(c))
-                    || (is_basis(a) && is_non_neg_num(b) && is_non_neg_num(c))
+                    || (is_leading_basis(a) && is_non_neg_num(b) && is_non_neg_num(c))
             }
             _ => false,
         };
@@ -1197,7 +1204,11 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
 fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let is_positive_num = |v: &CssValue| {
         matches!(v, CssValue::Number(n) if n.is_finite() && *n > 0.0)
-            || matches!(v, CssValue::Calc(e) if is_finite_calc_number(e))
+            || matches!(
+                v,
+                CssValue::Calc(e)
+                    if is_finite_calc_number(e) && eval_const_number(e).is_none_or(|n| n > 0.0)
+            )
             || matches!(v, CssValue::Var { .. })
     };
     let is_ratio_slice = |slice: &[CssValue]| match slice {

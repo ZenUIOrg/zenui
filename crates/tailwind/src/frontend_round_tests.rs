@@ -679,4 +679,114 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             ..
         } if root == "data" && value == "state='in progress'"
     ));
+
+    // Round-18：`supports-*` 包裹前分隔符平衡、`var()` 任意回退值、禁止 `<number> + <percentage>`、
+    // 规范数值准入与 Tailwind 4.3.5 S01/常见工具类回归。
+    assert!(
+        ds.compile_checked(
+            "supports-[color:var(--x,@foo)]:p-4",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        ds.compile_checked(
+            "supports-[color:var(--x,{color:red;})]:p-4",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        ds.compile_checked(
+            "supports-[display:flex)and(color:red]:p-4",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(
+        ds.compile_checked(
+            "supports-[color:red;background:blue]:p-4",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap_err()
+        .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    let synthetic_unbalanced = crate::order::Variant::Functional {
+        root: "supports".to_owned(),
+        value: Some(crate::order::VariantValue {
+            kind: crate::order::VariantValueKind::Arbitrary,
+            value: "display:flex)and(color:red".to_owned(),
+        }),
+        modifier: None,
+    };
+    assert!(matches!(
+        crate::utility_capability::eval_variant_supports(
+            &synthetic_unbalanced,
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap_err()
+        .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    for bad_calc_tw in ["opacity-[calc(50%+0.5)]", "scale-[calc(100%+1)]"] {
+        assert!(matches!(
+            ds.compile_checked(bad_calc_tw, CapabilityMatrix::CURRENT)
+                .unwrap_err()
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+    }
+    for ok_tw_r18 in [
+        "inset-s-4",
+        "inset-e-4",
+        "inset-bs-2",
+        "inset-be-2",
+        "col-auto",
+        "col-2",
+        "-col-1",
+        "col-[1_/_-1]",
+        "col-span-[2]",
+        "row-2",
+        "row-span-[3]",
+        "opacity-12.5",
+        "bg-red-500/12.5",
+    ] {
+        assert!(
+            ds.compile_checked(ok_tw_r18, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_tw_r18}` should compile and pass CURRENT"
+        );
+    }
+    assert!(matches!(
+        ds.compile_checked("order-[5]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S02", .. }
+    ));
+    for scroll_tw in ["scroll-mx-4", "-scroll-mt-2", "scroll-px-4"] {
+        assert!(
+            ds.compile_candidate(scroll_tw).is_some(),
+            "`{scroll_tw}` should compile"
+        );
+    }
+    for rejected_tw_r18 in [
+        "-scroll-px-4",
+        "p-04",
+        "p-0.3",
+        "z-01",
+        "grid-cols-0",
+        "grid-rows-0",
+        "bg-red-500/050",
+        "bg-red-500/0.3",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected_tw_r18).is_none(),
+            "`{rejected_tw_r18}` must not compile as a Tailwind candidate"
+        );
+    }
 }

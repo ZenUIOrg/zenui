@@ -47,7 +47,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         "opacity: calc(1px)",
         "z-index: calc(1px)",
         "rotate: calc(10px)",
-        "color: rgb(calc(1px) 0 0)",
+        "color: oklab(calc(1px) 0 0)",
         "transition-timing-function: cubic-bezier(2, 0, -1, 1)",
         "transition-timing-function: cubic-bezier(0.4, 0, 0.2)",
         "transition-timing-function: steps(0)",
@@ -252,7 +252,8 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         "transition-property: 123px",
         "transition-duration: 0",
         "rotate: 0",
-        "transform: rotate(0)",
+        "transform: rotate(1)",
+        "transform: rotate(calc(0))",
         "box-shadow: 2px red 4px",
         "box-shadow: 2px 4px red var(--extra)",
     ] {
@@ -270,6 +271,11 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     assert!(check_decl("transition: none 150ms").is_ok());
     assert!(check_decl("transition-duration: 0ms").is_ok());
     assert!(check_decl("rotate: 0deg").is_ok());
+    assert!(check_decl("transform: rotate(0)").is_ok());
+    assert!(matches!(
+        check_decl("transform: skew(0)").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
     assert!(check_decl("box-shadow: red 2px 4px").is_ok());
     assert!(check_decl("box-shadow: 2px 4px red").is_ok());
 
@@ -1108,4 +1114,183 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             "`{def_s06}` should be Deferred(S06)"
         );
     }
+
+    // Round-18：跨单位常量折叠、禁止 `<number> + <percentage>`、`flex`/`aspect-ratio`/`transition`/
+    // `linear()`/`<auto-repeat>`/`<bg-position>`/`var()` 回退值与 `@supports` 全量回归。
+    for bad_r18 in [
+        // 混合可换算单位常量 `calc()` 非有限/NaN
+        "color: hsl(calc(infinity * 1deg + 0rad) 50% 50%)",
+        "color: hsl(calc(infinity * 1turn + 0deg) 50% 50%)",
+        "width: calc(infinity * 1pt - infinity * 1px)",
+        "transition-duration: calc(infinity * 1s - infinity * 1ms)",
+        "transition-duration: calc(infinity * 1s)",
+        "rotate: calc(infinity * 1deg)",
+        "opacity: calc(NaN)",
+        "width: calc(NaN * 1px)",
+        // 禁止 `<number> + <percentage>`
+        "opacity: calc(50% + 0.5)",
+        "scale: calc(100% + 1)",
+        "opacity: min(50%, 0.5)",
+        "transform: scale(calc(1 + 10%))",
+        // `flex` 非法前置无单位 `0` / 数值 `calc()` 基底
+        "flex: 0 1 1",
+        "flex: calc(0) 1 1",
+        "flex: 1 1 calc(0)",
+        // `aspect-ratio` 常量非正 `calc()`
+        "aspect-ratio: calc(0)",
+        "aspect-ratio: calc(-1)",
+        "aspect-ratio: calc(0) / 9",
+        "aspect-ratio: 16 / calc(0)",
+        // `transition-property` / `transition` 拒绝 `default` 与多图层 `none` 与重复槽位
+        "transition-property: default",
+        "transition-property: color, default",
+        "transition: default 150ms",
+        "transition: none, color 150ms",
+        "transition: none 150ms, color 150ms",
+        "transition: color 150ms, none 150ms",
+        "transition: color 150ms allow-discrete normal",
+        "transition: color 150ms ease linear",
+        // `linear()` 拒绝首尾分裂百分比
+        "transition-timing-function: linear(10% 0 20%, 1)",
+        // CSS Grid `<auto-repeat>` 必须为 `<fixed-size>`、至多一个、且列表内其余轨道均为 `<fixed-size>`
+        "grid-template-columns: repeat(auto-fill, 1fr)",
+        "grid-template-columns: repeat(auto-fill, 1fr 100px)",
+        "grid-template-columns: repeat(auto-fill, auto)",
+        "grid-template-columns: repeat(auto-fill, minmax(auto, 1fr))",
+        "grid-template-columns: repeat(auto-fill, minmax(1fr, 100px))",
+        "grid-template-columns: repeat(auto-fill, fit-content(100px))",
+        "grid-template-columns: repeat(auto-fill, 100px) repeat(auto-fit, 100px)",
+        "grid-template-columns: 1fr repeat(auto-fill, 100px)",
+        "grid-template-columns: repeat(2, 1fr) repeat(auto-fill, 100px)",
+        // `background` 非法 `<bg-position>` 与重复 `text` 裁剪盒
+        "background: url(a.png) left right",
+        "background: url(a.png) top bottom",
+        "background: url(a.png) top 10px",
+        "background: url(a.png) 10px left",
+        "background: url(a.png) 10px 20px 30px",
+        "background: url(a.png) 10px 20px 30px 40px",
+        "background: url(a.png) left top 10px 20px",
+        "background: url(a.png) 10px 20px left",
+        "background: url(a.png) center 10px 20px",
+        "background: url(a.png) text text",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_r18).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_r18}` must be Unsupported in CURRENT, got {:?}",
+            check_decl(bad_r18)
+        );
+    }
+
+    for ok_r18 in [
+        "opacity: calc(10%)",
+        "opacity: calc(50% * 2)",
+        "scale: calc(100% + 50%)",
+        "aspect-ratio: calc(16) / calc(9)",
+        "grid-template-columns: repeat(auto-fill, 100px 200px)",
+        "grid-template-columns: repeat(auto-fill, minmax(100px, 1fr))",
+        "grid-template-columns: repeat(auto-fill, minmax(auto, 100px))",
+        "grid-template-columns: repeat(auto-fill, 0)",
+        "grid-template-columns: 100px repeat(auto-fill, 100px)",
+        "grid-template-columns: repeat(2, 100px) repeat(auto-fill, 100px)",
+        "grid-column: 2 span",
+        "grid-column: 2 / 3 span",
+    ] {
+        assert!(
+            check_decl(ok_r18).is_ok(),
+            "`{ok_r18}` should pass CURRENT, got {:?}",
+            check_decl(ok_r18)
+        );
+    }
+
+    for def_s02_r18 in [
+        "flex: 0px 1 1",
+        "flex: calc(0px) 1 1",
+        "flex: auto 0 0",
+        "flex: 1 calc(0)",
+        "flex: calc(0) 1",
+    ] {
+        assert!(
+            matches!(
+                check_decl(def_s02_r18).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S02", .. }
+            ),
+            "`{def_s02_r18}` should be Deferred(S02)"
+        );
+    }
+
+    for def_s03_r18 in [
+        "background: url(a.png) left 10px top 20px / 50% auto",
+        "background: url(a.png) left 10px top",
+        "background: url(a.png) center 10px",
+        "background: url(a.png) 10px center",
+        "background: url(a.png) left top 10px",
+        "background: url(a.png) text border-box",
+        "background: url(a.png) border-box text",
+    ] {
+        assert!(
+            matches!(
+                check_decl(def_s03_r18).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S03", .. }
+            ),
+            "`{def_s03_r18}` should be Deferred(S03)"
+        );
+    }
+
+    for def_s06_r18 in [
+        "transition-property: red",
+        "transition-property: transparent",
+        "transition-property: currentColor",
+        "transition-property: canvas",
+        "transition: red 1s",
+        "transition: transparent 150ms",
+        "transition: currentColor 150ms ease",
+        "transition: normal normal 150ms",
+        "transition: allow-discrete normal 150ms",
+        "transition: allow-discrete allow-discrete 150ms",
+        "transition: ease ease 150ms",
+        "transition-timing-function: linear(10% 0, 1)",
+        "transition-timing-function: linear(10% 20% 0, 1)",
+        "transition-timing-function: linear(0 10%, 50% 1)",
+    ] {
+        assert!(
+            matches!(
+                check_decl(def_s06_r18).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S06", .. }
+            ),
+            "`{def_s06_r18}` should be Deferred(S06), got {:?}",
+            check_decl(def_s06_r18)
+        );
+    }
+
+    // `@supports` 中任意合法 `var()` 回退值与 `FULL_CASCADE` 下的 `calc(NaN)`。
+    for sup_ok in ["(color: var(--x, @foo))", "(color: var(--x, {color:red;}))"] {
+        let cond =
+            zenui_css::at_rule::parse_supports_condition(sup_ok, SelectorProfile::Restricted)
+                .unwrap();
+        assert!(CapabilityMatrix::CURRENT.evaluate_supports(&cond));
+    }
+    for sup_false in [
+        "(color: var(--x, 1;2))",
+        "(color: var(--x, !foo))",
+        "(color: var(--x, var(foo)))",
+        "(opacity: calc(50% + 0.5))",
+        "(opacity: calc(NaN))",
+    ] {
+        let cond =
+            zenui_css::at_rule::parse_supports_condition(sup_false, SelectorProfile::Restricted)
+                .unwrap();
+        assert!(
+            !CapabilityMatrix::CURRENT.evaluate_supports(&cond),
+            "`{sup_false}` must evaluate false in CURRENT"
+        );
+    }
+    let nan_cond = zenui_css::at_rule::parse_supports_condition(
+        "(opacity: calc(NaN))",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert!(CapabilityMatrix::FULL_CASCADE.evaluate_supports(&nan_cond));
 }

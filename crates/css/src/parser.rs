@@ -9,19 +9,24 @@ use crate::at_rule::{
     parse_container_query, parse_media_query_list, parse_supports_condition,
 };
 use crate::lexer::{
-    CssToken, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
+    CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
 };
-use crate::selector::{
-    Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
-    SelectorProfile, SimpleSelector, parse_selector_list,
+use crate::parser_nesting::desugar_nested_selector_list;
+use crate::selector::{SelectorList, SelectorProfile, parse_selector_list};
+use crate::value::{
+    CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens, validate_declaration_value_tokens,
 };
-use crate::value::{CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens};
 
 /// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
 pub const MAX_BLOCK_DEPTH: usize = 32;
 
-/// CSS 嵌套选择器展开后允许的最大复合选择器节点总数，防止 `& &` 指数膨胀。
-const MAX_DESUGARED_SELECTOR_NODES: usize = 1024;
+/// 声明列表解析模式（控制 `!important` 与 `@property initial-value` 的任意记号流准入）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclListMode {
+    Style,
+    Keyframes,
+    PropertyRule,
+}
 
 /// 附着在样式规则上的外层条件（`@media`、`@container`、`@supports`、`@starting-style`）。
 #[derive(Clone, Debug, PartialEq)]
@@ -60,7 +65,8 @@ pub enum ParsedRule {
         declarations: Vec<ParsedDeclaration>,
         /// 包围本规则的条件链（由外到内）。
         conditions: Vec<RuleCondition>,
-        /// 若规则位于 `@layer <name> { … }` 中（仅 `FullCascade`），记录层名。
+        /// 若规则位于 `@layer` 块中（仅 `FullCascade`），记录限定层名；
+        /// 匿名 `@layer { … }` 分配互不冲突的合成段 `(anonymous#N)`，与外层父层及无层规则区分。
         layer: Option<String>,
     },
     /// `@keyframes` 关键帧定义（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
@@ -86,8 +92,9 @@ pub struct ParsedSheet {
     pub rules: Vec<ParsedRule>,
     /// 样式规则选择器声明的 class hook（按首次出现去重）。
     pub hooks: Vec<String>,
-    /// `FullCascade` 下 `@layer a, b, c;` 或 `@layer name { … }` 声明的限定层名（按首次声明顺序；
-    /// 段内特殊字符经 CSS 标识符转义，消费方按未转义 `.` 切分即可重建层级优先级）。
+    /// `FullCascade` 下 `@layer a, b, c;`、`@layer name { … }` 或匿名 `@layer { … }` 声明的限定层名
+    /// （按首次声明顺序；具名段经 CSS 标识符转义，匿名块分配不可碰撞的合成段 `(anonymous#N)`，
+    /// 消费方按未转义 `.` 切分即可重建层级优先级）。
     pub layer_order: Vec<String>,
 }
 
@@ -110,7 +117,7 @@ impl ParsedSheet {
 /// 声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
 pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
     let tokens = tokenize(input)?;
-    parse_declaration_list(input, &tokens, true)
+    parse_declaration_list(input, &tokens, DeclListMode::Style)
 }
 
 /// 解析 CSS 样式表文本。
@@ -126,7 +133,18 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
     let tokens = tokenize(input)?;
     let mut sheet = ParsedSheet::default();
     let mut pos = 0;
-    parse_rule_list(input, &tokens, &mut pos, profile, &[], None, 0, &mut sheet)?;
+    let mut anon_layer_seq = 0usize;
+    parse_rule_list(
+        input,
+        &tokens,
+        &mut pos,
+        profile,
+        &[],
+        None,
+        0,
+        &mut anon_layer_seq,
+        &mut sheet,
+    )?;
     Ok(sheet)
 }
 
@@ -152,6 +170,7 @@ fn parse_rule_list(
     conditions: &[RuleCondition],
     layer: Option<&str>,
     depth: usize,
+    anon_layer_seq: &mut usize,
     sheet: &mut ParsedSheet,
 ) -> Result<(), ParseError> {
     if depth > MAX_BLOCK_DEPTH {
@@ -191,6 +210,7 @@ fn parse_rule_list(
                         &next,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         sheet,
                     )?;
                 }
@@ -213,6 +233,7 @@ fn parse_rule_list(
                         &next,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         sheet,
                     )?;
                 }
@@ -235,6 +256,7 @@ fn parse_rule_list(
                         &next,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         sheet,
                     )?;
                 }
@@ -262,6 +284,7 @@ fn parse_rule_list(
                         &next,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         sheet,
                     )?;
                 }
@@ -347,8 +370,11 @@ fn parse_rule_list(
                 "layer" if profile == SelectorProfile::FullCascade => {
                     let trimmed_prelude = trim_ws(prelude_tokens);
                     if let Some(block) = block {
-                        let names = if trimmed_prelude.is_empty() {
-                            Vec::new()
+                        let child = if trimmed_prelude.is_empty() {
+                            *anon_layer_seq += 1;
+                            // 具名段均经 `escape_css_ident` 转义括号与 `#`，未转义的 `(anonymous#N)`
+                            // 永不与任何具名 `@layer` 碰撞，同时保证匿名块独立于父层与无层规则。
+                            format!("(anonymous#{})", *anon_layer_seq)
                         } else {
                             let parsed = parse_layer_names(trimmed_prelude, at_offset)?;
                             if parsed.len() != 1 {
@@ -357,17 +383,18 @@ fn parse_rule_list(
                                     at_offset,
                                 ));
                             }
-                            parsed
+                            parsed.into_iter().next().expect("checked length 1")
                         };
-                        let qualified = names.into_iter().next().map(|child| match layer {
+                        let qualified = match layer {
                             Some(parent) => format!("{parent}.{child}"),
                             None => child,
-                        });
-                        let next_layer = qualified.as_deref().or(layer);
-                        if let Some(ln) = next_layer
-                            && !sheet.layer_order.iter().any(|existing| existing == ln)
+                        };
+                        if !sheet
+                            .layer_order
+                            .iter()
+                            .any(|existing| existing == &qualified)
                         {
-                            sheet.layer_order.push(ln.to_owned());
+                            sheet.layer_order.push(qualified.clone());
                         }
                         let mut sub_pos = 0;
                         parse_rule_list(
@@ -376,8 +403,9 @@ fn parse_rule_list(
                             &mut sub_pos,
                             profile,
                             conditions,
-                            next_layer,
+                            Some(qualified.as_str()),
                             depth + 1,
+                            anon_layer_seq,
                             sheet,
                         )?;
                     } else {
@@ -435,7 +463,7 @@ fn parse_rule_list(
                 sheet,
             )?;
         } else {
-            let declarations = parse_declaration_list(src, block, true)?;
+            let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
             sheet.rules.push(ParsedRule::Style {
                 selector,
                 declarations,
@@ -472,7 +500,7 @@ fn parse_style_block_with_nesting(
         if own_tokens.is_empty() {
             return Ok(());
         }
-        let declarations = parse_declaration_list(src, own_tokens, true)?;
+        let declarations = parse_declaration_list(src, own_tokens, DeclListMode::Style)?;
         own_tokens.clear();
         if !declarations.is_empty() {
             out.rules.push(ParsedRule::Style {
@@ -560,33 +588,24 @@ fn parse_style_block_with_nesting(
             continue;
         }
         let item_start = pos;
-        let is_custom_decl = is_custom_prop_decl_start(&block[item_start..]);
-        let mut delim_depth = 0usize;
+        let is_custom_decl = is_raw_decl_start(&block[item_start..], DeclListMode::Style);
+        let mut delim_stack: Vec<DelimKind> = Vec::new();
         let mut saw_brace = false;
         while pos < block.len() {
-            match block[pos].token {
-                CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => {
-                    delim_depth += 1;
-                }
-                CssToken::RightParen | CssToken::RightBracket => {
-                    delim_depth = delim_depth.saturating_sub(1);
-                }
-                CssToken::LeftBrace if is_custom_decl => {
-                    delim_depth += 1;
-                }
-                CssToken::RightBrace if is_custom_decl => {
-                    delim_depth = delim_depth.saturating_sub(1);
-                }
-                CssToken::LeftBrace if delim_depth == 0 => {
-                    saw_brace = true;
-                    break;
-                }
-                CssToken::Semicolon if delim_depth == 0 => {
-                    pos += 1;
-                    break;
-                }
-                _ => {}
+            if matches!(block[pos].token, CssToken::LeftBrace)
+                && delim_stack.is_empty()
+                && !is_custom_decl
+            {
+                saw_brace = true;
+                break;
             }
+            if matches!(block[pos].token, CssToken::Semicolon) && delim_stack.is_empty() {
+                pos += 1;
+                break;
+            }
+            // 对常规声明流与自定义属性统一使用配对栈（含 `var(--x, {color:red;})` 中的内嵌 `{}`），
+            // 避免未配对括号干扰语句边界判断。
+            let _ = step_delim(&mut delim_stack, &block[pos].token);
             pos += 1;
         }
         if saw_brace {
@@ -640,7 +659,7 @@ fn parse_property_block(
     block: &[SpannedToken],
     offset: usize,
 ) -> Result<PropertyRule, ParseError> {
-    let decls = parse_declaration_list(src, block, false)?;
+    let decls = parse_declaration_list(src, block, DeclListMode::PropertyRule)?;
     let mut rule = PropertyRule {
         name: name.to_owned(),
         syntax: None,
@@ -739,7 +758,7 @@ fn parse_keyframes_block(
             return Err(ParseError::new("empty keyframe stop", at_offset));
         }
         // ADR-0074：`@keyframes` 内声明不标 `!important`。
-        let decls = parse_declaration_list(src, stop_block, false)?;
+        let decls = parse_declaration_list(src, stop_block, DeclListMode::Keyframes)?;
         let declarations = decls
             .into_iter()
             .map(|d| (d.property, d.raw_value, d.value))
@@ -846,212 +865,9 @@ fn merge_hooks(dst: &mut Vec<String>, src: &[String]) {
     }
 }
 
-fn count_complex_nodes(sel: &ComplexSelector) -> usize {
-    let mut n = 1usize;
-    n = n.saturating_add(count_compound_nodes(&sel.head));
-    for (_, comp) in &sel.tail {
-        n = n.saturating_add(count_compound_nodes(comp));
-    }
-    n
-}
-
-fn count_compound_nodes(comp: &CompoundSelector) -> usize {
-    let mut n = 1usize;
-    for s in &comp.simples {
-        match s {
-            SimpleSelector::PseudoClass(
-                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
-            ) => {
-                for c in list {
-                    n = n.saturating_add(count_complex_nodes(c));
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
-                for r in rels {
-                    n = n.saturating_add(count_complex_nodes(&r.selector));
-                }
-            }
-            _ => {}
-        }
-    }
-    n
-}
-
-/// 按 CSS Nesting Level 1 把嵌套选择器相对父选择器展开：
-/// - 若子选择器含 `&`，每处 `&` 替换为 `:is(<parent>)`（保留最大特异性）；
-/// - 若子选择器不含 `&`，作为隐式后代选择器前置 `:is(<parent>) `。
-fn desugar_nested_selector_list(
-    parent: &SelectorList,
-    nested: &SelectorList,
-    offset: usize,
-) -> Result<SelectorList, ParseError> {
-    let parent_cost: usize = parent
-        .selectors
-        .iter()
-        .map(count_complex_nodes)
-        .fold(0usize, usize::saturating_add);
-    let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
-    let mut selectors = Vec::with_capacity(nested.selectors.len());
-    for sel in &nested.selectors {
-        let mut replaced = false;
-        let desugared = replace_nesting_in_complex(
-            sel,
-            parent,
-            parent_cost,
-            &mut replaced,
-            &mut remaining,
-            offset,
-        )?;
-        if replaced {
-            selectors.push(desugared);
-        } else {
-            if remaining < parent_cost.max(1) {
-                return Err(ParseError::new(
-                    "nested selector expansion exceeds maximum node budget",
-                    offset,
-                ));
-            }
-            remaining -= parent_cost.max(1);
-            let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
-            tail.push((Combinator::Descendant, desugared.head));
-            tail.extend(desugared.tail);
-            selectors.push(ComplexSelector {
-                head: CompoundSelector {
-                    element: None,
-                    simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(
-                        parent.selectors.clone(),
-                    ))],
-                    pseudo_element: None,
-                },
-                tail,
-            });
-        }
-    }
-    Ok(SelectorList { selectors })
-}
-
-fn replace_nesting_in_complex(
-    sel: &ComplexSelector,
-    parent: &SelectorList,
-    parent_cost: usize,
-    replaced: &mut bool,
-    remaining: &mut usize,
-    offset: usize,
-) -> Result<ComplexSelector, ParseError> {
-    let head =
-        replace_nesting_in_compound(&sel.head, parent, parent_cost, replaced, remaining, offset)?;
-    let mut tail = Vec::with_capacity(sel.tail.len());
-    for (comb, comp) in &sel.tail {
-        tail.push((
-            *comb,
-            replace_nesting_in_compound(comp, parent, parent_cost, replaced, remaining, offset)?,
-        ));
-    }
-    Ok(ComplexSelector { head, tail })
-}
-
-fn replace_nesting_in_compound(
-    comp: &CompoundSelector,
-    parent: &SelectorList,
-    parent_cost: usize,
-    replaced: &mut bool,
-    remaining: &mut usize,
-    offset: usize,
-) -> Result<CompoundSelector, ParseError> {
-    if *remaining == 0 {
-        return Err(ParseError::new(
-            "nested selector expansion exceeds maximum node budget",
-            offset,
-        ));
-    }
-    *remaining -= 1;
-    let mut simples = Vec::with_capacity(comp.simples.len());
-    for s in &comp.simples {
-        let next = match s {
-            SimpleSelector::Nesting => {
-                let cost = parent_cost.max(1);
-                if *remaining < cost {
-                    return Err(ParseError::new(
-                        "nested selector expansion exceeds maximum node budget",
-                        offset,
-                    ));
-                }
-                *remaining -= cost;
-                *replaced = true;
-                SimpleSelector::PseudoClass(PseudoClass::Is(parent.selectors.clone()))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Is(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Is(out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Where(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Where(out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Not(out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for rel in list {
-                    out.push(RelativeSelector {
-                        leading: rel.leading,
-                        selector: replace_nesting_in_complex(
-                            &rel.selector,
-                            parent,
-                            parent_cost,
-                            replaced,
-                            remaining,
-                            offset,
-                        )?,
-                    });
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Has(out))
-            }
-            other => other.clone(),
-        };
-        simples.push(next);
-    }
-    Ok(CompoundSelector {
-        element: comp.element.clone(),
-        simples,
-        pseudo_element: comp.pseudo_element.clone(),
-    })
-}
-
-/// 判断词法切片是否以自定义属性声明头部（`--ident :`）开头。
-fn is_custom_prop_decl_start(tokens: &[SpannedToken]) -> bool {
+/// 判断词法切片是否以可承载任意 `<declaration-value>`（含顶层 `{ ... }`）的声明头部开头：
+/// 自定义属性 `--ident :` 或 `@property` 规则内的 `initial-value :`。
+fn is_raw_decl_start(tokens: &[SpannedToken], mode: DeclListMode) -> bool {
     let mut iter = tokens
         .iter()
         .filter(|t| !matches!(t.token, CssToken::Whitespace));
@@ -1062,7 +878,9 @@ fn is_custom_prop_decl_start(tokens: &[SpannedToken]) -> bool {
     else {
         return false;
     };
-    if !name.starts_with("--") || name.len() <= 2 {
+    let allows_raw = (name.starts_with("--") && name.len() > 2)
+        || (mode == DeclListMode::PropertyRule && name.eq_ignore_ascii_case("initial-value"));
+    if !allows_raw {
         return false;
     }
     matches!(
@@ -1074,79 +892,15 @@ fn is_custom_prop_decl_start(tokens: &[SpannedToken]) -> bool {
     )
 }
 
-/// 校验自定义属性任意 `<declaration-value>` 记号流：要求 `()`/`[]`/`{}` 平衡且不超过最大嵌套深度、无顶层 `;`。
-fn validate_custom_declaration_tokens(tokens: &[SpannedToken]) -> Result<(), ParseError> {
-    let mut stack: Vec<(u8, usize)> = Vec::new();
-    for tok in tokens {
-        match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) => {
-                if stack.len() >= MAX_VALUE_DEPTH {
-                    return Err(ParseError::new(
-                        "CSS custom property nesting exceeds maximum depth",
-                        tok.span.offset,
-                    ));
-                }
-                stack.push((b')', tok.span.offset));
-            }
-            CssToken::LeftBracket => {
-                if stack.len() >= MAX_VALUE_DEPTH {
-                    return Err(ParseError::new(
-                        "CSS custom property nesting exceeds maximum depth",
-                        tok.span.offset,
-                    ));
-                }
-                stack.push((b']', tok.span.offset));
-            }
-            CssToken::LeftBrace => {
-                if stack.len() >= MAX_VALUE_DEPTH {
-                    return Err(ParseError::new(
-                        "CSS custom property nesting exceeds maximum depth",
-                        tok.span.offset,
-                    ));
-                }
-                stack.push((b'}', tok.span.offset));
-            }
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                let expected = match tok.token {
-                    CssToken::RightParen => b')',
-                    CssToken::RightBracket => b']',
-                    CssToken::RightBrace => b'}',
-                    _ => unreachable!(),
-                };
-                if stack.pop().map(|(c, _)| c) != Some(expected) {
-                    return Err(ParseError::new(
-                        format!("unexpected `{}` in custom property value", expected as char),
-                        tok.span.offset,
-                    ));
-                }
-            }
-            CssToken::Semicolon if stack.is_empty() => {
-                return Err(ParseError::new(
-                    "unexpected top-level `;` in custom property value",
-                    tok.span.offset,
-                ));
-            }
-            _ => {}
-        }
-    }
-    if let Some((_, open_offset)) = stack.last() {
-        return Err(ParseError::new(
-            "unterminated delimiter in custom property value",
-            *open_offset,
-        ));
-    }
-    Ok(())
-}
-
 fn parse_declaration_list(
     src: &str,
     tokens: &[SpannedToken],
-    allow_important: bool,
+    mode: DeclListMode,
 ) -> Result<Vec<ParsedDeclaration>, ParseError> {
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut stmt_is_custom = is_custom_prop_decl_start(tokens);
-    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut stmt_is_raw = is_raw_decl_start(tokens, mode);
+    let mut stack: Vec<(DelimKind, usize)> = Vec::new();
     for idx in 0..=tokens.len() {
         let is_end = idx == tokens.len();
         let is_semi =
@@ -1160,7 +914,7 @@ fn parse_declaration_list(
                             tokens[idx].span.offset,
                         ));
                     }
-                    stack.push((b')', tokens[idx].span.offset));
+                    stack.push((DelimKind::Paren, tokens[idx].span.offset));
                 }
                 CssToken::LeftBracket => {
                     if stack.len() >= MAX_VALUE_DEPTH {
@@ -1169,39 +923,36 @@ fn parse_declaration_list(
                             tokens[idx].span.offset,
                         ));
                     }
-                    stack.push((b']', tokens[idx].span.offset));
+                    stack.push((DelimKind::Bracket, tokens[idx].span.offset));
                 }
                 CssToken::LeftBrace => {
-                    if stmt_is_custom {
+                    // 自定义属性、`@property initial-value` 与函数/括号内部（如 `var(--x, {color:red;})`）
+                    // 允许配对 `{ ... }` 块；仅当标准属性在顶层出现 `{` 时按非法嵌套规则拒绝。
+                    if stmt_is_raw || !stack.is_empty() {
                         if stack.len() >= MAX_VALUE_DEPTH {
                             return Err(ParseError::new(
-                                "CSS custom property nesting exceeds maximum depth",
+                                "CSS declaration nesting exceeds maximum depth",
                                 tokens[idx].span.offset,
                             ));
                         }
-                        stack.push((b'}', tokens[idx].span.offset));
-                    } else if stack.is_empty() {
-                        return Err(ParseError::new(
-                            "nested rules are not allowed inside a declaration block",
-                            tokens[idx].span.offset,
-                        ));
+                        stack.push((DelimKind::Brace, tokens[idx].span.offset));
                     } else {
                         return Err(ParseError::new(
-                            "unexpected `{` inside standard CSS declaration",
+                            "nested rules are not allowed inside a declaration block",
                             tokens[idx].span.offset,
                         ));
                     }
                 }
                 CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    let expected = match tokens[idx].token {
-                        CssToken::RightParen => b')',
-                        CssToken::RightBracket => b']',
-                        CssToken::RightBrace => b'}',
+                    let (expected, ch) = match tokens[idx].token {
+                        CssToken::RightParen => (DelimKind::Paren, ')'),
+                        CssToken::RightBracket => (DelimKind::Bracket, ']'),
+                        CssToken::RightBrace => (DelimKind::Brace, '}'),
                         _ => unreachable!(),
                     };
-                    if stack.pop().map(|(c, _)| c) != Some(expected) {
+                    if stack.pop().map(|(k, _)| k) != Some(expected) {
                         return Err(ParseError::new(
-                            format!("unexpected `{}` in declaration value", expected as char),
+                            format!("unexpected `{ch}` in declaration value"),
                             tokens[idx].span.offset,
                         ));
                     }
@@ -1218,7 +969,7 @@ fn parse_declaration_list(
         }
         let raw_slice = &tokens[start..idx];
         start = idx + 1;
-        stmt_is_custom = is_custom_prop_decl_start(tokens.get(start..).unwrap_or(&[]));
+        stmt_is_raw = is_raw_decl_start(tokens.get(start..).unwrap_or(&[]), mode);
         let Some(first_non_ws) = raw_slice
             .iter()
             .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -1229,7 +980,7 @@ fn parse_declaration_list(
         out.push(parse_single_declaration(
             src,
             &raw_slice[first_non_ws..],
-            allow_important,
+            mode,
         )?);
     }
     Ok(out)
@@ -1238,8 +989,9 @@ fn parse_declaration_list(
 fn parse_single_declaration(
     src: &str,
     tokens: &[SpannedToken],
-    allow_important: bool,
+    mode: DeclListMode,
 ) -> Result<ParsedDeclaration, ParseError> {
+    let allow_important = mode == DeclListMode::Style;
     let Some(SpannedToken {
         token: CssToken::Ident(prop),
         span: prop_span,
@@ -1261,6 +1013,8 @@ fn parse_single_declaration(
     } else {
         prop.to_ascii_lowercase()
     };
+    let allow_raw_value = property.starts_with("--")
+        || (mode == DeclListMode::PropertyRule && property == "initial-value");
     let after_prop = &tokens[1..];
     let Some(colon_rel) = after_prop
         .iter()
@@ -1322,7 +1076,7 @@ fn parse_single_declaration(
             _ => {}
         }
     }
-    if value_tokens.is_empty() && !property.starts_with("--") {
+    if value_tokens.is_empty() && !allow_raw_value {
         return Err(ParseError::new(
             format!("missing value for property `{property}`"),
             prop_span.offset,
@@ -1341,15 +1095,24 @@ fn parse_single_declaration(
     } else {
         slice_source(src, value_tokens)
     };
+    let is_property_initial_value =
+        mode == DeclListMode::PropertyRule && property == "initial-value";
+    if is_property_initial_value {
+        // CSS Properties & Values Level 1：`@property` 的 `initial-value` 必须计算独立，禁止包含 `var()`，
+        // 同时允许合法任意 `<declaration-value>` 记号流。
+        validate_declaration_value_tokens(value_tokens, 0, false)?;
+    }
     let value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
-        Err(_) if property.starts_with("--") => {
-            validate_custom_declaration_tokens(value_tokens)?;
+        Err(_) if allow_raw_value => {
+            if !is_property_initial_value {
+                validate_declaration_value_tokens(value_tokens, 0, true)?;
+            }
             CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
         }
         Err(err) => return Err(err),
     };
-    if !property.starts_with("--")
+    if !allow_raw_value
         && matches!(
             &value,
             CssValue::List {

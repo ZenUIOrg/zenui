@@ -2,9 +2,63 @@
 
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 use crate::value::{
-    ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator, Unit,
-    parse_component_depth, parse_space_list_depth, split_top_level_commas,
+    CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
+    Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalcChannelType {
+    Number,
+    Percentage,
+    Angle,
+    Dynamic,
+}
+
+fn combine_calc_channel(a: CalcChannelType, b: CalcChannelType) -> Option<CalcChannelType> {
+    use CalcChannelType as T;
+    match (a, b) {
+        (T::Dynamic, x) | (x, T::Dynamic) => Some(x),
+        (x, y) if x == y => Some(x),
+        _ => None,
+    }
+}
+
+fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
+    use CalcChannelType as T;
+    match expr {
+        CalcExpr::Number(_) => Some(T::Number),
+        CalcExpr::Percentage(_) => Some(T::Percentage),
+        CalcExpr::Dimension { unit, .. } => {
+            matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad).then_some(T::Angle)
+        }
+        CalcExpr::Var { .. } => Some(T::Dynamic),
+        CalcExpr::Neg(a) => infer_color_calc_type(a),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
+            combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
+        }
+        CalcExpr::Mul(a, b) => match (infer_color_calc_type(a)?, infer_color_calc_type(b)?) {
+            (T::Number, x) | (x, T::Number) | (T::Dynamic, x) | (x, T::Dynamic) => Some(x),
+            _ => None,
+        },
+        CalcExpr::Div(a, b) => {
+            let ta = infer_color_calc_type(a)?;
+            let tb = infer_color_calc_type(b)?;
+            matches!(tb, T::Number | T::Dynamic).then_some(ta)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
+            let mut iter = xs.iter();
+            let mut acc = infer_color_calc_type(iter.next()?)?;
+            for item in iter {
+                acc = combine_calc_channel(acc, infer_color_calc_type(item)?)?;
+            }
+            Some(acc)
+        }
+        CalcExpr::Clamp(a, b, c) => combine_calc_channel(
+            combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)?,
+            infer_color_calc_type(c)?,
+        ),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelKind {
@@ -18,7 +72,27 @@ enum ChannelKind {
 
 fn is_valid_channel(value: &CssValue, kind: ChannelKind, allow_none: bool) -> bool {
     match value {
-        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => {
+            let Some(ty) = infer_color_calc_type(expr) else {
+                return false;
+            };
+            match kind {
+                ChannelKind::NumberOrPercent => matches!(
+                    ty,
+                    CalcChannelType::Number
+                        | CalcChannelType::Percentage
+                        | CalcChannelType::Dynamic
+                ),
+                ChannelKind::PercentOnly => {
+                    matches!(ty, CalcChannelType::Percentage | CalcChannelType::Dynamic)
+                }
+                ChannelKind::AngleOrNumber => matches!(
+                    ty,
+                    CalcChannelType::Angle | CalcChannelType::Number | CalcChannelType::Dynamic
+                ),
+            }
+        }
         CssValue::Ident(kw) if allow_none && kw.eq_ignore_ascii_case("none") => true,
         CssValue::Number(n) if n.is_finite() => {
             matches!(
@@ -175,10 +249,16 @@ pub(crate) fn parse_rgb(
     }
     if args.comma_syntax {
         let channels = [&args.c1, &args.c2, &args.c3];
-        let has_num = channels.iter().any(|c| matches!(c, CssValue::Number(_)));
-        let has_pct = channels
-            .iter()
-            .any(|c| matches!(c, CssValue::Percentage(_)));
+        let is_definite_num = |c: &CssValue| {
+            matches!(c, CssValue::Number(_))
+                || matches!(c, CssValue::Calc(e) if infer_color_calc_type(e) == Some(CalcChannelType::Number))
+        };
+        let is_definite_pct = |c: &CssValue| {
+            matches!(c, CssValue::Percentage(_))
+                || matches!(c, CssValue::Calc(e) if infer_color_calc_type(e) == Some(CalcChannelType::Percentage))
+        };
+        let has_num = channels.iter().any(|c| is_definite_num(c));
+        let has_pct = channels.iter().any(|c| is_definite_pct(c));
         if has_num && has_pct {
             return Err(ParseError::new(
                 "legacy comma-separated `rgb()` cannot mix numbers and percentages",
@@ -349,7 +429,11 @@ fn parse_color_mix_stop(
     let value = parse_space_list_depth(tokens, depth)?;
     let is_pct_like = |v: &CssValue| match v {
         CssValue::Percentage(p) => p.is_finite() && (0.0..=100.0).contains(p),
-        CssValue::Calc(_) | CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => matches!(
+            infer_color_calc_type(expr),
+            Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
+        ),
+        CssValue::Var { .. } => true,
         _ => false,
     };
     match value {

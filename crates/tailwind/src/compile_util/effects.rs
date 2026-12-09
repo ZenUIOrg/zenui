@@ -5,7 +5,10 @@ use crate::order::AstNode;
 
 use super::static_utils::{BOX_SHADOW_VALUE, FILTER_VALUE, TRANSFORM_VALUE};
 use super::visual::{is_mix_blend_mode, shadow_opacity_modifier};
-use super::{ThemeLookup, fraction_to_percent, is_ascii_digits, negate_css, resolve_spacing_arg};
+use super::{
+    ThemeLookup, fraction_to_percent, is_positive_integer, is_valid_spacing_multiplier, negate_css,
+    resolve_spacing_arg,
+};
 
 fn split_top_level_whitespace(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -194,7 +197,7 @@ pub(super) fn compile_effects_and_misc(
         && modifier.is_none()
         && let Some(arg) = stem.strip_prefix("opacity-")
     {
-        let val = if is_ascii_digits(arg) {
+        let val = if is_valid_spacing_multiplier(arg) {
             format!("{arg}%")
         } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
             value
@@ -333,7 +336,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("brightness-") {
-                let val = if is_ascii_digits(arg) {
+                let val = if is_positive_integer(arg) {
                     format!("{arg}%")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -349,7 +352,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("contrast-") {
-                let val = if is_ascii_digits(arg) {
+                let val = if is_positive_integer(arg) {
                     format!("{arg}%")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -365,7 +368,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("saturate-") {
-                let val = if is_ascii_digits(arg) {
+                let val = if is_positive_integer(arg) {
                     format!("{arg}%")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -422,7 +425,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("duration-") {
-                let val = if is_ascii_digits(arg) {
+                let val = if is_positive_integer(arg) {
                     format!("{arg}ms")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -437,7 +440,7 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("delay-") {
-                let val = if is_ascii_digits(arg) {
+                let val = if is_positive_integer(arg) {
                     format!("{arg}ms")
                 } else if let Some(CandidateValue::Arbitrary { value, .. }) =
                     parse_candidate_value(arg)
@@ -494,7 +497,7 @@ pub(super) fn compile_effects_and_misc(
     if modifier.is_none()
         && let Some(arg) = stem.strip_prefix("hue-rotate-")
     {
-        let val = if is_ascii_digits(arg) {
+        let val = if is_positive_integer(arg) {
             if negative {
                 format!("calc({arg}deg * -1)")
             } else {
@@ -556,7 +559,7 @@ pub(super) fn compile_effects_and_misc(
     }
     if modifier.is_none() {
         if let Some(arg) = stem.strip_prefix("scale-x-") {
-            let val = if is_ascii_digits(arg) {
+            let val = if is_positive_integer(arg) {
                 if negative {
                     format!("-{arg}%")
                 } else {
@@ -574,7 +577,7 @@ pub(super) fn compile_effects_and_misc(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("scale-y-") {
-            let val = if is_ascii_digits(arg) {
+            let val = if is_positive_integer(arg) {
                 if negative {
                     format!("-{arg}%")
                 } else {
@@ -592,7 +595,7 @@ pub(super) fn compile_effects_and_misc(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("scale-") {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 let val = if negative {
                     format!("-{arg}%")
                 } else {
@@ -610,7 +613,7 @@ pub(super) fn compile_effects_and_misc(
             }
         }
         if let Some(arg) = stem.strip_prefix("rotate-") {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 let val = if negative {
                     format!("calc({arg}deg * -1)")
                 } else {
@@ -623,7 +626,7 @@ pub(super) fn compile_effects_and_misc(
             }
         }
         if let Some(arg) = stem.strip_prefix("skew-x-") {
-            let angle = if is_ascii_digits(arg) {
+            let angle = if is_positive_integer(arg) {
                 if negative {
                     format!("-{arg}deg")
                 } else {
@@ -642,7 +645,7 @@ pub(super) fn compile_effects_and_misc(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("skew-y-") {
-            let angle = if is_ascii_digits(arg) {
+            let angle = if is_positive_integer(arg) {
                 if negative {
                     format!("-{arg}deg")
                 } else {
@@ -661,7 +664,7 @@ pub(super) fn compile_effects_and_misc(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("skew-") {
-            let angle = if is_ascii_digits(arg) {
+            let angle = if is_positive_integer(arg) {
                 if negative {
                     format!("-{arg}deg")
                 } else {

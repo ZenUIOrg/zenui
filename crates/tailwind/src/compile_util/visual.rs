@@ -10,7 +10,7 @@ use crate::order::AstNode;
 use super::effects::{looks_like_shadow, replace_shadow_colors};
 use super::static_utils::BOX_SHADOW_VALUE;
 use super::{
-    OpacityModifier, ThemeLookup, is_ascii_digits, negate_css, resolve_opacity_modifier,
+    OpacityModifier, ThemeLookup, is_positive_integer, negate_css, resolve_opacity_modifier,
     resolve_spacing_arg,
 };
 
@@ -188,7 +188,7 @@ pub(super) fn compile_borders_and_rings(
         ];
         for &(prefix, style_p, width_p, color_p) in BORDER_SIDES {
             if let Some(arg) = stem.strip_prefix(prefix) {
-                if is_ascii_digits(arg) {
+                if is_positive_integer(arg) {
                     return modifier.is_none().then(|| {
                         vec![
                             AstNode::decl(style_p, "var(--tw-border-style)"),
@@ -219,7 +219,7 @@ pub(super) fn compile_borders_and_rings(
     if !negative {
         if let Some(arg) = stem.strip_prefix("divide-x-")
             && modifier.is_none()
-            && is_ascii_digits(arg)
+            && is_positive_integer(arg)
         {
             return Some(vec![
                 AstNode::at_root(vec![]),
@@ -243,7 +243,7 @@ pub(super) fn compile_borders_and_rings(
         }
         if let Some(arg) = stem.strip_prefix("divide-y-")
             && modifier.is_none()
-            && is_ascii_digits(arg)
+            && is_positive_integer(arg)
         {
             return Some(vec![
                 AstNode::at_root(vec![]),
@@ -283,7 +283,7 @@ pub(super) fn compile_borders_and_rings(
     if let Some(arg) = stem.strip_prefix("outline-offset-")
         && modifier.is_none()
     {
-        let val = if is_ascii_digits(arg) {
+        let val = if is_positive_integer(arg) {
             if negative {
                 format!("-{arg}px")
             } else {
@@ -297,7 +297,7 @@ pub(super) fn compile_borders_and_rings(
         return Some(vec![AstNode::decl("outline-offset", val)]);
     }
     if !negative && let Some(arg) = stem.strip_prefix("outline-") {
-        if is_ascii_digits(arg) {
+        if is_positive_integer(arg) {
             return modifier.is_none().then(|| {
                 vec![
                     AstNode::decl("outline-style", "var(--tw-outline-style)"),
@@ -329,7 +329,7 @@ pub(super) fn compile_borders_and_rings(
     // Ring width / offset / color
     if !negative {
         if let Some(arg) = stem.strip_prefix("ring-offset-") {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 return modifier.is_none().then(|| {
                     vec![
                         AstNode::decl("--tw-ring-offset-width", format!("{arg}px")),
@@ -359,7 +359,7 @@ pub(super) fn compile_borders_and_rings(
             }
         }
         if let Some(arg) = stem.strip_prefix("ring-") {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 return modifier.is_none().then(|| {
                     vec![
                         AstNode::decl(
@@ -460,7 +460,7 @@ pub(super) fn compile_color_and_typography(
             "to-bl" if !negative => "to bottom left".to_owned(),
             "to-l" if !negative => "to left".to_owned(),
             "to-tl" if !negative => "to top left".to_owned(),
-            _ if is_ascii_digits(arg) => {
+            _ if is_positive_integer(arg) => {
                 if negative {
                     format!("calc({arg}deg * -1)")
                 } else {
@@ -673,7 +673,7 @@ pub(super) fn compile_color_and_typography(
             ]);
         }
         if let Some(arg) = full.strip_prefix("line-clamp-")
-            && is_ascii_digits(arg)
+            && is_positive_integer(arg)
         {
             return Some(vec![
                 AstNode::decl("overflow", "hidden"),
@@ -683,7 +683,7 @@ pub(super) fn compile_color_and_typography(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("decoration-") {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 return modifier.is_none().then(|| {
                     vec![AstNode::decl(
                         "text-decoration-thickness",
@@ -705,7 +705,7 @@ pub(super) fn compile_color_and_typography(
             }
         }
         if let Some(arg) = full.strip_prefix("underline-offset-")
-            && is_ascii_digits(arg)
+            && is_positive_integer(arg)
         {
             return Some(vec![AstNode::decl(
                 "text-underline-offset",
@@ -747,7 +747,7 @@ pub(super) fn compile_color_and_typography(
                     .is_none()
                     .then(|| vec![AstNode::decl("stroke", "none")]);
             }
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 return modifier
                     .is_none()
                     .then(|| vec![AstNode::decl("stroke-width", arg)]);

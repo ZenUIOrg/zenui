@@ -15,6 +15,7 @@
 #![deny(missing_docs)]
 
 mod named_colors;
+mod parser_nesting;
 mod value_color;
 
 pub mod at_rule;

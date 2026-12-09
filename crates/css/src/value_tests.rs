@@ -230,7 +230,49 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         "calc(1px - -1px)",
         "calc(-infinity * 1px)",
         "calc(infinity * 1px)",
+        "calc(NaN)",
+        "calc(NaN * 1px)",
     ] {
         assert!(parse_value(ok_calc).is_ok(), "`{ok_calc}` should parse");
+    }
+
+    // Round-18：传统逗号 `rgb()`/`hsl()` 中 `calc()` 的同质性/类型严格校验与 `color-mix()` 通道校验。
+    for bad_color in [
+        "rgb(255, 0, calc(50%))",
+        "rgb(255, 0, calc(50% + 10%))",
+        "rgb(100%, 0%, calc(0))",
+        "rgb(calc(10% + 5) 0 0)",
+        "rgb(calc(1px) 0 0)",
+        "rgb(255, 0, 0, calc(50% + 0.5))",
+        "rgb(255, 0, 0, calc(1px))",
+        "rgb(255, 0, none)",
+        "hsl(120, calc(50), 50%)",
+        "hsl(120, calc(50 + 10), 50%)",
+        "hsl(calc(120deg + 60), 50%, 50%)",
+        "hsl(calc(1px) 50% 50%)",
+        "hsl(120, 50%, 50%, none)",
+        "oklch(calc(50% + 0.1) 0.2 250)",
+        "oklch(0.6 0.2 calc(180 + 90deg))",
+        "oklch(calc(1px) 0 0)",
+        "color-mix(in srgb, red calc(10px), blue)",
+    ] {
+        assert!(
+            parse_value(bad_color).is_err(),
+            "`{bad_color}` must fail to parse"
+        );
+    }
+    for ok_color in [
+        "rgb(255, 0, calc(128 + 0))",
+        "rgb(100%, 0%, calc(50% + 10%))",
+        "rgb(255, 0, 0, calc(50%))",
+        "rgb(255, 0, 0, calc(0.5))",
+        "rgb(255 0 none)",
+        "hsl(120, calc(50% + 10%), 50%)",
+        "hsl(calc(1turn + 90deg), 50%, 50%)",
+        "hsl(calc(120 + 60), 50%, 50%)",
+        "oklch(calc(50% + 10%) 0.2 250)",
+        "color-mix(in srgb, red calc(50% + 10%), blue)",
+    ] {
+        assert!(parse_value(ok_color).is_ok(), "`{ok_color}` should parse");
     }
 }

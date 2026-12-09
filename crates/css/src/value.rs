@@ -959,6 +959,157 @@ fn parse_url_function(inner: &[SpannedToken], offset: usize) -> Result<CssValue,
     ))
 }
 
+fn push_delim_bounded(
+    stack: &mut Vec<(DelimKind, usize)>,
+    tok: &SpannedToken,
+    base_depth: usize,
+) -> Result<bool, ParseError> {
+    let open = match tok.token {
+        CssToken::LeftParen | CssToken::Function(_) => Some(DelimKind::Paren),
+        CssToken::LeftBracket => Some(DelimKind::Bracket),
+        CssToken::LeftBrace => Some(DelimKind::Brace),
+        _ => None,
+    };
+    if let Some(kind) = open {
+        if base_depth + stack.len() >= MAX_VALUE_DEPTH {
+            return Err(ParseError::new(
+                "CSS declaration value nesting exceeds maximum depth",
+                tok.span.offset,
+            ));
+        }
+        stack.push((kind, tok.span.offset));
+        return Ok(true);
+    }
+    let close = match tok.token {
+        CssToken::RightParen => Some((DelimKind::Paren, ')')),
+        CssToken::RightBracket => Some((DelimKind::Bracket, ']')),
+        CssToken::RightBrace => Some((DelimKind::Brace, '}')),
+        _ => None,
+    };
+    if let Some((expected, ch)) = close {
+        if stack.pop().map(|(k, _)| k) != Some(expected) {
+            return Err(ParseError::new(
+                format!("unexpected `{ch}` in CSS declaration value"),
+                tok.span.offset,
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// 校验任意 `<declaration-value>` 记号流（用于自定义属性、`var()` 回退值与 `@property initial-value`）：
+/// 要求 `()`/`[]`/`{}` 严格平衡且不超过最大嵌套深度、顶层不含 `;` 或 `!`，
+/// 并且内部任意嵌套的 `var(...)` 均满足 `<custom-property-name> [ , <declaration-value>? ]?`
+///（当 `allow_var` 为 `false` 时，如 `@property initial-value`，禁止出现 `var(...)`）。
+pub(crate) fn validate_declaration_value_tokens(
+    tokens: &[SpannedToken],
+    initial_depth: usize,
+    allow_var: bool,
+) -> Result<(), ParseError> {
+    let mut stack: Vec<(DelimKind, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("var")
+        {
+            if !allow_var {
+                return Err(ParseError::new(
+                    "`var()` is not allowed in `@property` `initial-value`",
+                    tok.span.offset,
+                ));
+            }
+            let next_depth = initial_depth + stack.len() + 1;
+            if next_depth > MAX_VALUE_DEPTH {
+                return Err(ParseError::new(
+                    "CSS declaration value nesting exceeds maximum depth",
+                    tok.span.offset,
+                ));
+            }
+            let mut inner_stack = vec![(DelimKind::Paren, tok.span.offset)];
+            let mut scan = idx + 1;
+            while scan < tokens.len() && !inner_stack.is_empty() {
+                push_delim_bounded(&mut inner_stack, &tokens[scan], initial_depth + stack.len())?;
+                scan += 1;
+            }
+            if let Some((_, open_offset)) = inner_stack.last() {
+                return Err(ParseError::new("unterminated `var(`", *open_offset));
+            }
+            let inner = &tokens[idx + 1..scan - 1];
+            let Some(name_idx) = inner
+                .iter()
+                .position(|t| !matches!(t.token, CssToken::Whitespace))
+            else {
+                return Err(ParseError::new(
+                    "`var()` expects a custom property name",
+                    tok.span.offset,
+                ));
+            };
+            let SpannedToken {
+                token: CssToken::Ident(var_name),
+                span: var_span,
+            } = &inner[name_idx]
+            else {
+                return Err(ParseError::new(
+                    "`var()` expects a custom property name",
+                    inner[name_idx].span.offset,
+                ));
+            };
+            if !var_name.starts_with("--") || var_name.len() < 3 {
+                return Err(ParseError::new(
+                    format!("invalid custom property name `{var_name}` in `var()`"),
+                    var_span.offset,
+                ));
+            }
+            let after_name = &inner[name_idx + 1..];
+            if let Some(rel_comma) = after_name
+                .iter()
+                .position(|t| !matches!(t.token, CssToken::Whitespace))
+            {
+                if !matches!(after_name[rel_comma].token, CssToken::Comma) {
+                    return Err(ParseError::new(
+                        "expected `,` or `)` after custom property name in `var()`",
+                        after_name[rel_comma].span.offset,
+                    ));
+                }
+                validate_declaration_value_tokens(
+                    &after_name[rel_comma + 1..],
+                    next_depth,
+                    allow_var,
+                )?;
+            }
+            idx = scan;
+            continue;
+        }
+        if !push_delim_bounded(&mut stack, tok, initial_depth)? {
+            match tok.token {
+                CssToken::Semicolon if stack.is_empty() => {
+                    return Err(ParseError::new(
+                        "unexpected top-level `;` in CSS declaration value",
+                        tok.span.offset,
+                    ));
+                }
+                CssToken::Delim('!') if stack.is_empty() => {
+                    return Err(ParseError::new(
+                        "unexpected top-level `!` in CSS declaration value",
+                        tok.span.offset,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    if let Some((_, open_offset)) = stack.last() {
+        return Err(ParseError::new(
+            "unterminated delimiter in CSS declaration value",
+            *open_offset,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_var_depth(
     inner: &[SpannedToken],
     offset: usize,
@@ -1007,8 +1158,14 @@ fn parse_var_depth(
         ));
     }
     let fb_tokens = &after_name[rel_comma + 1..];
-    let fallback = parse_value_tokens_depth(fb_tokens, depth + 1)?;
+    // `var()` 回退值在 CSS Custom Properties 中是任意 `<declaration-value>?`：
+    // 先校验无顶层 `;`/`!`、分组平衡且内部嵌套 `var()` 同样合法，再优先结构化解析，无法归类为常规值 AST 时保留为 `RawTokens`。
+    validate_declaration_value_tokens(fb_tokens, depth + 1, true)?;
     let fallback_raw = crate::at_rule::render_tokens_raw(fb_tokens);
+    let fallback = match parse_value_tokens_depth(fb_tokens, depth + 1) {
+        Ok(v) => v,
+        Err(_) => CssValue::RawTokens(fallback_raw.clone()),
+    };
     Ok(CssValue::Var {
         name: name.clone(),
         fallback: Some(Box::new(fallback)),
@@ -1170,6 +1327,7 @@ impl<'a> CalcParser<'a> {
                 let val = match lower.as_str() {
                     "infinity" => f64::INFINITY,
                     "-infinity" => f64::NEG_INFINITY,
+                    "nan" => f64::NAN,
                     "pi" => std::f64::consts::PI,
                     "e" => std::f64::consts::E,
                     _ => {

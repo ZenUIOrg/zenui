@@ -70,7 +70,7 @@ impl ThemeLookup {
                 format!("var(--spacing-{n})")
             });
         }
-        if self.vars.contains_key("--spacing") && is_spacing_number(n) {
+        if self.vars.contains_key("--spacing") && is_valid_spacing_multiplier(n) {
             return Some(if negative {
                 format!("calc(var(--spacing) * -{n})")
             } else if n == "1" {
@@ -160,9 +160,8 @@ pub(super) fn resolve_opacity_modifier(
         if theme.has_prefix("--opacity", trimmed) {
             return OpacityModifier::Percent(format!("var(--opacity-{trimmed})"));
         }
-        if let Ok(num) = trimmed.parse::<f64>()
-            && num.is_finite()
-            && num >= 0.0
+        if is_valid_spacing_multiplier(trimmed)
+            && let Ok(num) = trimmed.parse::<f64>()
         {
             if num == 100.0 {
                 return OpacityModifier::Opaque;
@@ -254,27 +253,26 @@ fn apply_color_modifier(
     }
 }
 
-/// 判断非空纯 ASCII 数字串（防止空后缀被 `[].iter().all(...)` 误判为合法数字）。
-pub(super) fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+/// 判断规范非负整数（匹配 Tailwind 4.3.5 `isPositiveInteger`：`"0"` 或不带前导零的十进制整数）。
+pub(super) fn is_positive_integer(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
 }
 
-fn is_spacing_number(s: &str) -> bool {
-    if s.is_empty() {
+/// 判断规范正整数（匹配 Tailwind 4.3.5 `isStrictPositiveInteger`：`>= 1` 且无前导零）。
+pub(super) fn is_strict_positive_integer(s: &str) -> bool {
+    is_positive_integer(s) && s != "0"
+}
+
+/// 判断规范 `0.25` 倍数（匹配 Tailwind 4.3.5 `isValidSpacingMultiplier` / `isValidOpacityValue`）：
+/// 接受非负整数或小数部分严格为 `.25` / `.5` / `.75` 且无多余前导/尾部零的十进制数。
+pub(super) fn is_valid_spacing_multiplier(s: &str) -> bool {
+    if is_positive_integer(s) {
+        return true;
+    }
+    let Some((int_part, frac_part)) = s.split_once('.') else {
         return false;
-    }
-    let mut saw_dot = false;
-    let mut saw_digit = false;
-    for b in s.bytes() {
-        if b.is_ascii_digit() {
-            saw_digit = true;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-        } else {
-            return false;
-        }
-    }
-    saw_digit && !s.ends_with('.')
+    };
+    is_positive_integer(int_part) && matches!(frac_part, "25" | "5" | "75")
 }
 
 fn is_fraction(s: &str) -> bool {
@@ -583,14 +581,47 @@ fn compile_spacing_utility(
         ]);
     }
 
-    // scroll-m / scroll-p
-    for &(prefix, prop) in &[
+    // scroll-margin (allows negative)
+    const SCROLL_MARGIN_PREFIXES: &[(&str, &str)] = &[
+        ("scroll-mbs-", "scroll-margin-block-start"),
+        ("scroll-mbe-", "scroll-margin-block-end"),
+        ("scroll-mx-", "scroll-margin-inline"),
+        ("scroll-my-", "scroll-margin-block"),
+        ("scroll-ms-", "scroll-margin-inline-start"),
+        ("scroll-me-", "scroll-margin-inline-end"),
+        ("scroll-mt-", "scroll-margin-top"),
+        ("scroll-mr-", "scroll-margin-right"),
+        ("scroll-mb-", "scroll-margin-bottom"),
+        ("scroll-ml-", "scroll-margin-left"),
         ("scroll-m-", "scroll-margin"),
-        ("scroll-p-", "scroll-padding"),
-    ] {
+    ];
+    for &(prefix, prop) in SCROLL_MARGIN_PREFIXES {
         if let Some(arg) = full.strip_prefix(prefix) {
             let val = resolve_spacing_arg(theme, arg, negative, false)?;
             return Some(vec![AstNode::decl(prop, val)]);
+        }
+    }
+
+    // scroll-padding (non-negative only, matching Tailwind 4.3.5 `utilities.ts`)
+    const SCROLL_PADDING_PREFIXES: &[(&str, &str)] = &[
+        ("scroll-pbs-", "scroll-padding-block-start"),
+        ("scroll-pbe-", "scroll-padding-block-end"),
+        ("scroll-px-", "scroll-padding-inline"),
+        ("scroll-py-", "scroll-padding-block"),
+        ("scroll-ps-", "scroll-padding-inline-start"),
+        ("scroll-pe-", "scroll-padding-inline-end"),
+        ("scroll-pt-", "scroll-padding-top"),
+        ("scroll-pr-", "scroll-padding-right"),
+        ("scroll-pb-", "scroll-padding-bottom"),
+        ("scroll-pl-", "scroll-padding-left"),
+        ("scroll-p-", "scroll-padding"),
+    ];
+    if !negative {
+        for &(prefix, prop) in SCROLL_PADDING_PREFIXES {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = resolve_spacing_arg(theme, arg, false, false)?;
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
         }
     }
 
@@ -737,10 +768,14 @@ fn compile_layout_and_sizing(
         }
     }
 
-    // Inset / Top / Right / Bottom / Left / Start / End
+    // Inset / Top / Right / Bottom / Left / Logical Inset (`inset-s`/`e`/`bs`/`be` 与兼容 `start`/`end`)
     const INSET_PREFIXES: &[(&str, &str)] = &[
+        ("inset-bs-", "inset-block-start"),
+        ("inset-be-", "inset-block-end"),
         ("inset-x-", "inset-inline"),
         ("inset-y-", "inset-block"),
+        ("inset-s-", "inset-inline-start"),
+        ("inset-e-", "inset-inline-end"),
         ("inset-", "inset"),
         ("start-", "inset-inline-start"),
         ("end-", "inset-inline-end"),
@@ -770,7 +805,7 @@ fn compile_layout_and_sizing(
     if let Some(arg) = full.strip_prefix("z-") {
         let val = if arg == "auto" && !negative {
             "auto".to_owned()
-        } else if is_ascii_digits(arg) {
+        } else if is_positive_integer(arg) {
             if negative {
                 format!("-{arg}")
             } else {
@@ -788,30 +823,61 @@ fn compile_layout_and_sizing(
             "first" if !negative => "-9999".to_owned(),
             "last" if !negative => "9999".to_owned(),
             "none" if !negative => "0".to_owned(),
-            _ if is_ascii_digits(arg) => {
+            _ if is_positive_integer(arg) => {
                 if negative {
                     format!("-{arg}")
                 } else {
                     arg.to_owned()
                 }
             }
-            _ => return None,
+            _ => match parse_candidate_value(arg) {
+                Some(CandidateValue::Arbitrary { value, .. }) => negate_css(&value, negative),
+                _ => return None,
+            },
         };
         return Some(vec![AstNode::decl("order", val)]);
     }
 
-    // Grid templates / spans / start-end / flex / object-position / columns
+    // Grid templates / spans / start-end / placement / flex / object-position / columns
     if modifier.is_none() {
+        if !negative && let Some(arg) = full.strip_prefix("col-span-") {
+            let val = if arg == "full" {
+                "1 / -1".to_owned()
+            } else if is_positive_integer(arg) {
+                format!("span {arg} / span {arg}")
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                format!("span {value} / span {value}")
+            } else {
+                return None;
+            };
+            return Some(vec![AstNode::decl("grid-column", val)]);
+        }
+        if !negative && let Some(arg) = full.strip_prefix("row-span-") {
+            let val = if arg == "full" {
+                "1 / -1".to_owned()
+            } else if is_positive_integer(arg) {
+                format!("span {arg} / span {arg}")
+            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
+            {
+                format!("span {value} / span {value}")
+            } else {
+                return None;
+            };
+            return Some(vec![AstNode::decl("grid-row", val)]);
+        }
         for &(prefix, prop) in &[
             ("col-start-", "grid-column-start"),
             ("col-end-", "grid-column-end"),
             ("row-start-", "grid-row-start"),
             ("row-end-", "grid-row-end"),
+            ("col-", "grid-column"),
+            ("row-", "grid-row"),
         ] {
             if let Some(arg) = stem.strip_prefix(prefix) {
                 let val = if arg == "auto" && !negative {
                     "auto".to_owned()
-                } else if is_ascii_digits(arg) {
+                } else if is_positive_integer(arg) {
                     if negative {
                         format!("-{arg}")
                     } else {
@@ -834,7 +900,7 @@ fn compile_layout_and_sizing(
             return Some(vec![AstNode::decl("flex", pct)]);
         }
         if modifier.is_none() {
-            if is_ascii_digits(arg) {
+            if is_positive_integer(arg) {
                 return Some(vec![AstNode::decl("flex", arg)]);
             }
             if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
@@ -845,7 +911,7 @@ fn compile_layout_and_sizing(
     if !negative && modifier.is_none() {
         for &(prefix, prop) in &[("grow-", "flex-grow"), ("shrink-", "flex-shrink")] {
             if let Some(arg) = stem.strip_prefix(prefix) {
-                if is_ascii_digits(arg) {
+                if is_positive_integer(arg) {
                     return Some(vec![AstNode::decl(prop, arg)]);
                 }
                 if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
@@ -862,7 +928,7 @@ fn compile_layout_and_sizing(
             let val = match parse_candidate_value(arg)? {
                 CandidateValue::Named(n) if n == "none" => "none".to_owned(),
                 CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if is_ascii_digits(&n) => {
+                CandidateValue::Named(n) if is_strict_positive_integer(&n) => {
                     format!("repeat({n}, minmax(0, 1fr))")
                 }
                 CandidateValue::Arbitrary { value, .. } => value,
@@ -874,7 +940,7 @@ fn compile_layout_and_sizing(
             let val = match parse_candidate_value(arg)? {
                 CandidateValue::Named(n) if n == "none" => "none".to_owned(),
                 CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if is_ascii_digits(&n) => {
+                CandidateValue::Named(n) if is_strict_positive_integer(&n) => {
                     format!("repeat({n}, minmax(0, 1fr))")
                 }
                 CandidateValue::Arbitrary { value, .. } => value,
@@ -892,7 +958,8 @@ fn compile_layout_and_sizing(
                         format!("var({theme_prefix}-{n})")
                     }
                     CandidateValue::Named(n)
-                        if theme.vars.contains_key("--spacing") && is_spacing_number(&n) =>
+                        if theme.vars.contains_key("--spacing")
+                            && is_valid_spacing_multiplier(&n) =>
                     {
                         if n == "1" {
                             "var(--spacing)".to_owned()
@@ -906,28 +973,8 @@ fn compile_layout_and_sizing(
                 return Some(vec![AstNode::decl(prop, val)]);
             }
         }
-        if let Some(arg) = full.strip_prefix("col-span-") {
-            let val = if arg == "full" {
-                "1 / -1".to_owned()
-            } else if is_ascii_digits(arg) {
-                format!("span {arg} / span {arg}")
-            } else {
-                return None;
-            };
-            return Some(vec![AstNode::decl("grid-column", val)]);
-        }
-        if let Some(arg) = full.strip_prefix("row-span-") {
-            let val = if arg == "full" {
-                "1 / -1".to_owned()
-            } else if is_ascii_digits(arg) {
-                format!("span {arg} / span {arg}")
-            } else {
-                return None;
-            };
-            return Some(vec![AstNode::decl("grid-row", val)]);
-        }
         if let Some(arg) = full.strip_prefix("columns-")
-            && (is_ascii_digits(arg) || arg == "auto")
+            && (is_strict_positive_integer(arg) || arg == "auto")
         {
             return Some(vec![AstNode::decl("columns", arg)]);
         }
