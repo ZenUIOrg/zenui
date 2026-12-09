@@ -4,7 +4,7 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};
-use super::capability_conditions::is_deferred_bg_image_value;
+use super::capability_images::is_deferred_bg_image_value;
 use super::capability_values::{
     as_ident_lower, deferred, function_first_arg_numbers_are_integers, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
