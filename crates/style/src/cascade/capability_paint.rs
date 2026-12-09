@@ -349,20 +349,25 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
     let mut in_size = false;
     let mut size_count = 0usize;
     let mut size_keyword = false;
-    let mut saw_var = false;
+    let mut last_was_pos_or_var = false;
+    let mut saw_var_in_size = false;
 
     for item in items {
         if matches!(item, CssValue::Var { .. }) {
-            saw_var = true;
+            if in_size {
+                saw_var_in_size = true;
+            }
+            last_was_pos_or_var = true;
             continue;
         }
         if matches!(item, CssValue::Delim('/')) {
-            if saw_slash || (pos_count == 0 && !saw_var) {
+            if saw_slash || !last_was_pos_or_var {
                 return false;
             }
             saw_slash = true;
             pos_ended = true;
             in_size = true;
+            last_was_pos_or_var = false;
             if repeat_count > 0 {
                 repeat_ended = true;
             }
@@ -377,6 +382,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     size_count = 1;
                     size_keyword = true;
                     in_size = false;
+                    last_was_pos_or_var = false;
                     continue;
                 }
                 if kw == "auto" && !size_keyword && size_count < 2 {
@@ -384,6 +390,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     if size_count == 2 {
                         in_size = false;
                     }
+                    last_was_pos_or_var = false;
                     continue;
                 }
             }
@@ -392,9 +399,10 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 if size_count == 2 {
                     in_size = false;
                 }
+                last_was_pos_or_var = false;
                 continue;
             }
-            if size_count == 0 && !saw_var {
+            if size_count == 0 && !saw_var_in_size {
                 return false;
             }
             in_size = false;
@@ -404,6 +412,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
             if images > 1 {
                 return false;
             }
+            last_was_pos_or_var = false;
             if pos_count > 0 {
                 pos_ended = true;
             }
@@ -421,6 +430,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     repeat_count = 2;
                     repeat_locked = true;
                     repeat_ended = true;
+                    last_was_pos_or_var = false;
                     if pos_count > 0 {
                         pos_ended = true;
                     }
@@ -431,6 +441,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                         return false;
                     }
                     repeat_count += 1;
+                    last_was_pos_or_var = false;
                     if pos_count > 0 {
                         pos_ended = true;
                     }
@@ -441,6 +452,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                     if boxes > 2 {
                         return false;
                     }
+                    last_was_pos_or_var = false;
                     if pos_count > 0 {
                         pos_ended = true;
                     }
@@ -454,6 +466,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                         return false;
                     }
                     pos_count += 1;
+                    last_was_pos_or_var = true;
                     if repeat_count > 0 {
                         repeat_ended = true;
                     }
@@ -467,6 +480,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 return false;
             }
             pos_count += 1;
+            last_was_pos_or_var = true;
             if repeat_count > 0 {
                 repeat_ended = true;
             }
@@ -477,6 +491,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
                 return false;
             }
             colors += 1;
+            last_was_pos_or_var = false;
             if pos_count > 0 {
                 pos_ended = true;
             }
@@ -487,7 +502,7 @@ fn is_valid_deferred_bg_layer(layer: &CssValue, is_final: bool) -> bool {
         }
         return false;
     }
-    !(saw_slash && size_count == 0 && !saw_var)
+    !(saw_slash && size_count == 0 && !saw_var_in_size)
 }
 
 fn is_deferred_s03_background(v: &CssValue) -> bool {

@@ -484,7 +484,13 @@ fn rejects_invalid_at_rules_colors_and_selectors() {
         parse_value("#clip-1").unwrap(),
         CssValue::Hash("clip-1".to_owned())
     );
-    assert!(parse_value("url()").is_err());
+    assert_eq!(
+        parse_value("url()").unwrap(),
+        CssValue::Function {
+            name: "url".to_owned(),
+            args: vec![CssValue::String(String::new())],
+        }
+    );
     assert!(parse_value("url(a b.png)").is_err());
     assert!(
         parse_stylesheet(
@@ -1059,4 +1065,37 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             "`{bad_layer}` must fail to parse"
         );
     }
+
+    // Round-14：嵌套 `@layer` 限定父层名、匿名子层继承父层、以及 `var(--x,,)` 合法逗号回退。
+    let nested_layers = parse_stylesheet(
+        "@layer a { @layer b, c; @layer b { .x { color: red; } } @layer { .y { color: blue; } } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(nested_layers.layer_order, vec!["a", "a.b", "a.c"]);
+    let rule_layers: Vec<Option<&str>> = nested_layers
+        .rules
+        .iter()
+        .filter_map(|r| match r {
+            ParsedRule::Style { layer, .. } => Some(layer.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rule_layers, vec![Some("a.b"), Some("a")]);
+    let kw_layer = parse_stylesheet(
+        "@layer initial { .k { color: green; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(kw_layer.layer_order, vec!["initial"]);
+
+    let comma_var = parse_inline_style("color: var(--x,,)").unwrap();
+    assert!(matches!(
+        &comma_var[0].value,
+        CssValue::Var {
+            name,
+            fallback_raw: Some(raw),
+            ..
+        } if name == "--x" && raw == ","
+    ));
 }

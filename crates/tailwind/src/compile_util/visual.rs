@@ -199,7 +199,7 @@ pub(super) fn compile_borders_and_rings(
                 if let Some(CandidateValue::Arbitrary { value, data_type }) =
                     parse_candidate_value(arg)
                     && (matches!(data_type.as_deref(), Some("length" | "line-width"))
-                        || (data_type.is_none() && looks_like_length(&value)))
+                        || (data_type.is_none() && looks_like_line_width(&value)))
                 {
                     return modifier.is_none().then(|| {
                         vec![
@@ -306,8 +306,13 @@ pub(super) fn compile_borders_and_rings(
             });
         }
         if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-            && (matches!(data_type.as_deref(), Some("length" | "line-width"))
-                || (data_type.is_none() && looks_like_length(&value)))
+            && (matches!(
+                data_type.as_deref(),
+                Some("length" | "line-width" | "number" | "percentage")
+            ) || (data_type.is_none()
+                && (looks_like_length(&value)
+                    || looks_like_number(&value)
+                    || looks_like_percentage(&value))))
         {
             return modifier.is_none().then(|| {
                 vec![
@@ -336,7 +341,7 @@ pub(super) fn compile_borders_and_rings(
                 });
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                && (data_type.as_deref() == Some("length")
                     || (data_type.is_none() && looks_like_length(&value)))
             {
                 return modifier.is_none().then(|| {
@@ -368,7 +373,7 @@ pub(super) fn compile_borders_and_rings(
                 });
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && (matches!(data_type.as_deref(), Some("length" | "line-width"))
+                && (data_type.as_deref() == Some("length")
                     || (data_type.is_none() && looks_like_length(&value)))
             {
                 return modifier.is_none().then(|| {
@@ -599,9 +604,11 @@ pub(super) fn compile_color_and_typography(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             {
-                let is_length = data_type.as_deref() == Some("length")
-                    || (data_type.is_none() && looks_like_length(&value));
-                if is_length {
+                let is_font_size = matches!(
+                    data_type.as_deref(),
+                    Some("length" | "percentage" | "size" | "absolute-size" | "relative-size")
+                ) || (data_type.is_none() && looks_like_text_size(&value));
+                if is_font_size {
                     let mut out = vec![AstNode::decl("font-size", value)];
                     if let Some(m) = modifier {
                         let lh = resolve_text_line_height_modifier(theme, m)?;
@@ -686,7 +693,8 @@ pub(super) fn compile_color_and_typography(
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && (matches!(data_type.as_deref(), Some("length" | "percentage"))
-                    || (data_type.is_none() && looks_like_length(&value)))
+                    || (data_type.is_none()
+                        && (looks_like_length(&value) || looks_like_percentage(&value))))
             {
                 return modifier
                     .is_none()
@@ -748,7 +756,10 @@ pub(super) fn compile_color_and_typography(
                 && (matches!(
                     data_type.as_deref(),
                     Some("length" | "number" | "percentage")
-                ) || (data_type.is_none() && looks_like_length(&value)))
+                ) || (data_type.is_none()
+                    && (looks_like_length(&value)
+                        || looks_like_number(&value)
+                        || looks_like_percentage(&value))))
             {
                 return modifier
                     .is_none()
@@ -812,20 +823,11 @@ pub(super) fn is_mix_blend_mode(s: &str) -> bool {
     is_background_blend_mode(s) || matches!(s, "plus-darker" | "plus-lighter")
 }
 
-fn looks_like_length(v: &str) -> bool {
-    use zenui_css::value::{CssValue, parse_value};
+fn is_css_length_item(v: &zenui_css::value::CssValue) -> bool {
+    use zenui_css::value::CssValue;
 
-    let Ok(parsed) = parse_value(v.trim()) else {
-        return false;
-    };
-    match parsed {
-        CssValue::Ident(s) => {
-            s.eq_ignore_ascii_case("thin")
-                || s.eq_ignore_ascii_case("medium")
-                || s.eq_ignore_ascii_case("thick")
-        }
-        CssValue::Number(n) => n == 0.0,
-        CssValue::Percentage(p) => p.is_finite(),
+    match v {
+        CssValue::Number(n) => *n == 0.0,
         CssValue::Calc(_) => true,
         CssValue::Dimension { value, unit } => {
             value.is_finite()
@@ -883,6 +885,81 @@ fn looks_like_length(v: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn looks_like_length(v: &str) -> bool {
+    zenui_css::value::parse_value(v.trim())
+        .map(|parsed| is_css_length_item(&parsed))
+        .unwrap_or(false)
+}
+
+fn looks_like_number(v: &str) -> bool {
+    matches!(
+        zenui_css::value::parse_value(v.trim()),
+        Ok(zenui_css::value::CssValue::Number(n)) if n.is_finite()
+    )
+}
+
+fn looks_like_percentage(v: &str) -> bool {
+    matches!(
+        zenui_css::value::parse_value(v.trim()),
+        Ok(zenui_css::value::CssValue::Percentage(p)) if p.is_finite()
+    )
+}
+
+/// 匹配 Tailwind 4.3.5 `isLineWidth`：空白分隔的 1 项或多项 `<length> | <number> | thin | medium | thick`。
+fn looks_like_line_width(v: &str) -> bool {
+    use zenui_css::value::{CssValue, ListSeparator, parse_value};
+
+    let is_item = |item: &CssValue| -> bool {
+        is_css_length_item(item)
+            || matches!(item, CssValue::Number(n) if n.is_finite())
+            || matches!(
+                item,
+                CssValue::Ident(s)
+                    if s.eq_ignore_ascii_case("thin")
+                        || s.eq_ignore_ascii_case("medium")
+                        || s.eq_ignore_ascii_case("thick")
+            )
+    };
+    let Ok(parsed) = parse_value(v.trim()) else {
+        return false;
+    };
+    match parsed {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => !items.is_empty() && items.iter().all(is_item),
+        other => is_item(&other),
+    }
+}
+
+/// 匹配 Tailwind 4.3.5 `text-*` 字号推导：`<length> | <percentage> | <absolute-size> | <relative-size>`。
+fn looks_like_text_size(v: &str) -> bool {
+    use zenui_css::value::{CssValue, parse_value};
+
+    let Ok(parsed) = parse_value(v.trim()) else {
+        return false;
+    };
+    is_css_length_item(&parsed)
+        || matches!(parsed, CssValue::Percentage(p) if p.is_finite())
+        || matches!(
+            parsed,
+            CssValue::Ident(s)
+                if matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "xx-small"
+                        | "x-small"
+                        | "small"
+                        | "medium"
+                        | "large"
+                        | "x-large"
+                        | "xx-large"
+                        | "xxx-large"
+                        | "larger"
+                        | "smaller"
+                )
+        )
 }
 
 fn looks_like_css_angle(v: &str) -> bool {

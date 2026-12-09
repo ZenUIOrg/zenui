@@ -79,8 +79,9 @@ fn unquoted_url_preserves_percent_and_dimension_units() {
         r#"url("https://example.test/a b.png")"#,
         "https://example.test/a b.png",
     );
-    assert!(parse_value("url()").is_err());
-    assert!(parse_value("url(   )").is_err());
+    expect_url("url()", "");
+    expect_url("url(   )", "");
+    expect_url(r#"url("")"#, "");
     assert!(parse_value("url(https://example.test/a b.png)").is_err());
 
     // `color-mix()` 支持 CSS Color 4 全部预定义直角与极坐标颜色空间。
@@ -142,10 +143,10 @@ fn validates_channel_color_grammars_strictly() {
     assert!(parse_value("hsl(120, 50, 50)").is_err());
     assert!(parse_value("hsl(10px 50% 50%)").is_err());
 
-    // `color-mix()` 百分比界限与 0%+0% 组合校验
+    // `color-mix()` 百分比界限校验（允许两项均为 `0%`，与 CSS Color 5 / Chrome 一致）
     assert!(parse_value("color-mix(in oklab, red -50%, blue 50%)").is_err());
     assert!(parse_value("color-mix(in oklab, red 200%, blue)").is_err());
-    assert!(parse_value("color-mix(in oklab, red 0%, blue 0%)").is_err());
+    assert!(parse_value("color-mix(in oklab, red 0%, blue 0%)").is_ok());
     assert!(parse_value("color-mix(in oklab, red 0%, blue 100%)").is_ok());
 
     // 函数空逗号实参与裸括号/方括号分组保留

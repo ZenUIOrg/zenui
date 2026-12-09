@@ -957,6 +957,11 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "background: center /",
         "background: red, blue",
         "background: linear-gradient(red, blue) linear-gradient(green, yellow)",
+        "background: center no-repeat / cover",
+        "background: center red / cover",
+        "background: var(--img) center /",
+        "background: var(--img) center / no-repeat",
+        "background: var(--img) url(a.png) / cover",
     ] {
         assert!(
             matches!(
@@ -966,12 +971,46 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             "`{bad_bg}` must be Unsupported"
         );
     }
-    assert!(matches!(
-        check_decl("background: url(https://example.test/a/*b*/c.png) center / cover no-repeat, linear-gradient(red, blue) #fff")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Deferred { step: "S03", .. }
-    ));
+    for deferred_bg in [
+        "background: url(https://example.test/a/*b*/c.png) center / cover no-repeat, linear-gradient(red, blue) #fff",
+        "background: center / var(--sz) no-repeat",
+        "background: var(--pos) / cover",
+        "background-image: url()",
+    ] {
+        assert!(
+            matches!(
+                check_decl(deferred_bg).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S03", .. }
+            ),
+            "`{deferred_bg}` should be Deferred(S03)"
+        );
+    }
+    for bad_tr in [
+        "transition: var(--dur) -150ms 100ms",
+        "transition: var(--dur) -150ms -200ms",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_tr).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_tr}` must be Unsupported"
+        );
+    }
     assert!(check_decl("color: color-mix(in display-p3, red, blue)").is_ok());
+    assert!(check_decl("color: color-mix(in oklab, red 0%, blue 0%)").is_ok());
     assert!(check_decl("color: hwb(0 0 0)").is_ok());
+    assert!(check_decl("color: var(--x,,)").is_ok());
+    assert!(
+        CapabilityMatrix::CURRENT.evaluate_supports(
+            &parse_supports_condition(
+                "(color: color-mix(in oklab, red 0%, blue 0%))",
+                SelectorProfile::Restricted
+            )
+            .unwrap()
+        )
+    );
+    assert!(CapabilityMatrix::CURRENT.evaluate_supports(
+        &parse_supports_condition("(color: var(--x,,))", SelectorProfile::Restricted).unwrap()
+    ));
 }

@@ -381,7 +381,7 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// 遇到 `NaN` 数值或复杂值驻留池满时返回 [`DeclInternError`]。
+    /// 遇到 `NaN`、非 `calc()` 数值上的 `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
     pub fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
         match css {
             CssValue::Empty => Ok(Self::Empty),
@@ -459,11 +459,13 @@ impl Value {
         }
     }
 
-    /// 把自定义属性的 [`CssValue`] 与原始声明文本一起驻留，保留记号间空白边界（如 `1px+2px` 与 `1px + 2px`）。
+    /// 把自定义属性的 [`CssValue`] 与规范化后的声明文本一起驻留，保留内部记号邻接边界
+    /// （如 `1px+2px` 与 `1px + 2px`）及纯空白值 `" "`（非纯空白值的首尾空白按 CSS Syntax 3
+    /// 声明消费规则剥离）。
     ///
     /// # Errors
     ///
-    /// 遇到 `NaN` 数值或复杂值驻留池满时返回 [`DeclInternError`]。
+    /// 遇到 `NaN`、非 `calc()` 数值上的 `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
     pub fn try_from_custom(css: &CssValue, raw_value: &str) -> Result<Self, DeclInternError> {
         if matches!(css, CssValue::Empty) && raw_value.is_empty() {
             return Ok(Self::Empty);
@@ -535,11 +537,11 @@ impl Decl {
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
     ///
     /// 在写入全局自定义属性驻留表之前先完成属性校验、容量预检与值转换，
-    /// 避免被拒绝的声明（如含 `NaN` 或触发值池上限）污染全局属性驻留表。
+    /// 避免被拒绝的声明（如含非有限数值或触发值池上限）污染全局属性驻留表。
     ///
     /// # Errors
     ///
-    /// 属性未收录、驻留容量超限或遇到 `NaN` 数值时返回 [`DeclInternError`]。
+    /// 属性未收录、驻留容量超限，或遇到 `NaN` / 非 `calc()` 数值上的 `±∞` 时返回 [`DeclInternError`]。
     pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
         let std_prop = if PropertyId::is_valid_custom_name(&decl.property) {
             CustomPropId::check_capacity_for(&decl.property)?;

@@ -322,14 +322,6 @@ pub(crate) fn parse_color_mix(
     };
     let left = parse_color_mix_stop(parts[1], offset, depth)?;
     let right = parse_color_mix_stop(parts[2], offset, depth)?;
-    if matches!(left.percentage, Some(CssValue::Percentage(p)) if p == 0.0)
-        && matches!(right.percentage, Some(CssValue::Percentage(p)) if p == 0.0)
-    {
-        return Err(ParseError::new(
-            "`color-mix()` stop percentages cannot both be `0%`",
-            offset,
-        ));
-    }
     Ok(CssValue::Color(CssColor::ColorMix {
         space,
         hue_method,

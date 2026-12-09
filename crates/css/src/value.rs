@@ -736,11 +736,7 @@ pub(crate) fn parse_component_depth(
             Ok(CssValue::String(s.clone()))
         }
         CssToken::Url(s) => {
-            let offset = tok.span.offset;
             *pos += 1;
-            if s.is_empty() {
-                return Err(ParseError::new("empty `url()` argument", offset));
-            }
             Ok(CssValue::Function {
                 name: "url".to_owned(),
                 args: vec![CssValue::String(s.clone())],

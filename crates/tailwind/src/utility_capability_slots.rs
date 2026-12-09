@@ -539,8 +539,13 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "border-top-width"
         | "border-right-width"
         | "border-bottom-width"
-        | "border-left-width"
-        | "outline-width" => matches!(dt.as_str(), "length" | "line-width"),
+        | "border-left-width" => matches!(dt.as_str(), "length" | "line-width"),
+        // Tailwind 4.3.5 的 `outline-*` 将 `length`/`number`/`percentage` 均路由至 `outline-width`；
+        // 非法字面量（如 `outline-[number:2]`、`outline-[percentage:50%]`）仍由 `check_s01_border_width_list` 拦截。
+        "outline-width" => matches!(
+            dt.as_str(),
+            "length" | "line-width" | "number" | "percentage"
+        ),
         "outline-offset" | "letter-spacing" | "text-underline-offset" => dt == "length",
         "line-height" | "stroke-width" => {
             matches!(dt.as_str(), "length" | "percentage" | "number")

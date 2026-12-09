@@ -356,7 +356,11 @@ fn parse_rule_list(
                             }
                             parsed
                         };
-                        let next_layer = names.first().map(String::as_str).or(layer);
+                        let qualified = names.into_iter().next().map(|child| match layer {
+                            Some(parent) => format!("{parent}.{child}"),
+                            None => child,
+                        });
+                        let next_layer = qualified.as_deref().or(layer);
                         if let Some(ln) = next_layer
                             && !sheet.layer_order.iter().any(|existing| existing == ln)
                         {
@@ -381,7 +385,11 @@ fn parse_rule_list(
                             ));
                         }
                         let names = parse_layer_names(trimmed_prelude, at_offset)?;
-                        for ln in names {
+                        for child in names {
+                            let ln = match layer {
+                                Some(parent) => format!("{parent}.{child}"),
+                                None => child,
+                            };
                             if !sheet.layer_order.iter().any(|existing| existing == &ln) {
                                 sheet.layer_order.push(ln);
                             }

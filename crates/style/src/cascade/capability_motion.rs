@@ -288,15 +288,9 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
                         "use a non-negative duration such as `150ms`",
                     ));
                 }
-                deferred_err.get_or_insert_with(|| {
-                    deferred(
-                        "transition",
-                        raw_value,
-                        "S06",
-                        "`transition-delay` scheduling lands with extended transitions in step S06",
-                        Some("omit the delay term in S01"),
-                    )
-                });
+                // 负时间只能占第 2 个 `<time>`（delay）槽位，隐式消耗前置 `var(...)` 承担的 duration 槽，
+                // 后续 `time_count += 1` 会将其推进到 `2`（进入 S06 延后），并阻断第 3 个 `<time>`。
+                time_count = 1;
             }
             time_count += 1;
             if time_count == 2 {

@@ -304,18 +304,13 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{bad_hint}` must be Unsupported in CURRENT"
         );
     }
-    // `border`/`outline` 仅接受 `length`/`line-width`（与 Tailwind 4.3.5 一致），`number` 提示直接不匹配候选。
-    for unmatched_hint in [
-        "border-[number:0]",
-        "border-[number:var(--w)]",
-        "outline-[number:0]",
-        "outline-[number:var(--w)]",
-    ] {
+    // `border` 仅将 `length`/`line-width` 路由至宽度，且 `resolve_color_value` 严格拒绝非 `color` 提示（返回 `None`）。
+    for unmatched_hint in ["border-[number:0]", "border-[number:var(--w)]"] {
         assert!(
             ds.compile_checked(unmatched_hint, CapabilityMatrix::CURRENT)
                 .unwrap()
                 .is_none(),
-            "`{unmatched_hint}` should not compile as a border/outline width utility"
+            "`{unmatched_hint}` should not compile as a border width utility"
         );
     }
     for ok_hint in [
@@ -505,4 +500,52 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
         pruned_url.nodes.is_empty(),
         "data-URL background-image `@supports` variant must be pruned cleanly in CURRENT"
     );
+
+    // 11. Round-14：与 Tailwind 4.3.5 对齐 `outline-*`/`stroke-*`/`text-*`/`border-*` 的任意值类型路由。
+    for (cls, expected_prop, expected_val) in [
+        ("outline-[number:0]", "outline-width", "0"),
+        ("outline-[number:var(--w)]", "outline-width", "var(--w)"),
+        ("outline-[percentage:var(--w)]", "outline-width", "var(--w)"),
+        ("stroke-[2]", "stroke-width", "2"),
+        ("stroke-[1.5]", "stroke-width", "1.5"),
+        ("text-[percentage:var(--fs)]", "font-size", "var(--fs)"),
+        ("text-(percentage:--fs)", "font-size", "var(--fs)"),
+        ("border-[1px_2px]", "border-width", "1px 2px"),
+    ] {
+        let compiled = ds
+            .compile_checked(cls, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{cls}` should compile in CURRENT"));
+        assert!(
+            compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == expected_prop && v == expected_val
+            )),
+            "`{cls}` should emit `{expected_prop}: {expected_val}`, got {:?}",
+            compiled.nodes
+        );
+    }
+    assert!(
+        ds.compile_checked("stroke-[2]/50", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_none()
+    );
+    for invalid_outline_literal in ["outline-[number:2]", "outline-[percentage:50%]"] {
+        assert!(
+            ds.compile_checked(invalid_outline_literal, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "`{invalid_outline_literal}` should keep Tailwind 4.3.5 parity in FULL_CASCADE"
+        );
+        assert!(
+            matches!(
+                ds.compile_checked(invalid_outline_literal, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{invalid_outline_literal}` must be rejected in CURRENT"
+        );
+    }
 }
