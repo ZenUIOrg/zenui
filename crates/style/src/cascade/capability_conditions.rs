@@ -1,0 +1,191 @@
+//! S01 能力矩阵的 `@media`、`@container` 与 `@starting-style` 规则条件校验。
+
+use zenui_css::at_rule::{ContainerFeature, MediaFeature};
+use zenui_css::parser::RuleCondition;
+
+use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability_calc::is_static_length_value;
+
+pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
+    match cond {
+        RuleCondition::StartingStyle => Err(CapabilityError::new(
+            "@starting-style",
+            CapabilityStatus::Deferred {
+                step: "S06",
+                reason: "`@starting-style` entry transitions land in step S06",
+                suggestion: None,
+            },
+        )),
+        RuleCondition::Media(list) => {
+            for query in &list.queries {
+                for feat in &query.features {
+                    match feat {
+                        MediaFeature::Width { value, .. } | MediaFeature::Height { value, .. } => {
+                            if !is_static_length_value(value) {
+                                return Err(CapabilityError::new(
+                                    "@media",
+                                    CapabilityStatus::Unsupported {
+                                        reason: "`@media` width/height conditions require a static CSS length (no `var()`)",
+                                        suggestion: "use a static length such as `48rem`, `640px`, or `calc(...)`",
+                                    },
+                                ));
+                            }
+                        }
+                        MediaFeature::Orientation(v)
+                            if !matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "portrait" | "landscape"
+                            ) =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (orientation: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`orientation` only accepts `portrait` or `landscape`",
+                                    suggestion: "use `(orientation: portrait)` or `(orientation: landscape)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::PrefersColorScheme(v)
+                            if !matches!(v.to_ascii_lowercase().as_str(), "light" | "dark") =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (prefers-color-scheme: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`prefers-color-scheme` only accepts `light` or `dark`",
+                                    suggestion: "use `(prefers-color-scheme: light)` or `(prefers-color-scheme: dark)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::PrefersReducedMotion(v)
+                            if !matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "no-preference" | "reduce"
+                            ) =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (prefers-reduced-motion: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`prefers-reduced-motion` only accepts `no-preference` or `reduce`",
+                                    suggestion: "use `(prefers-reduced-motion: reduce)` or `(prefers-reduced-motion: no-preference)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::PrefersContrast(v)
+                            if !matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "no-preference" | "more" | "less" | "custom"
+                            ) =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (prefers-contrast: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`prefers-contrast` only accepts `no-preference`, `more`, `less`, or `custom`",
+                                    suggestion: "use `(prefers-contrast: more)` or `(prefers-contrast: less)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::ForcedColors(v)
+                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "active") =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (forced-colors: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`forced-colors` only accepts `none` or `active`",
+                                    suggestion: "use `(forced-colors: active)` or `(forced-colors: none)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::Pointer(v) | MediaFeature::AnyPointer(v)
+                            if !matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "none" | "coarse" | "fine"
+                            ) =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (pointer: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`pointer`/`any-pointer` only accept `none`, `coarse`, or `fine`",
+                                    suggestion: "use `none`, `coarse`, or `fine`",
+                                },
+                            ));
+                        }
+                        MediaFeature::Hover(v) | MediaFeature::AnyHover(v)
+                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "hover") =>
+                        {
+                            return Err(CapabilityError::new(
+                                format!("@media (hover: {v})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "`hover`/`any-hover` only accept `none` or `hover`",
+                                    suggestion: "use `(hover: hover)` or `(hover: none)`",
+                                },
+                            ));
+                        }
+                        MediaFeature::Other { name, .. } => {
+                            return Err(CapabilityError::new(
+                                format!("@media ({name})"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "unsupported `@media` feature in ZenUI",
+                                    suggestion: "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries",
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        RuleCondition::Container(cq) => {
+            if let Some(name) = &cq.name
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "none"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "default"
+                        | "initial"
+                        | "inherit"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                )
+            {
+                return Err(CapabilityError::new(
+                    format!("@container {name}"),
+                    CapabilityStatus::Unsupported {
+                        reason: "reserved keyword cannot be used as an `@container` query name",
+                        suggestion: "choose a valid container identifier such as `card` or `sidebar`",
+                    },
+                ));
+            }
+            for feat in &cq.features {
+                match feat {
+                    ContainerFeature::InlineSize { value, .. }
+                    | ContainerFeature::BlockSize { value, .. } => {
+                        if !is_static_length_value(value) {
+                            return Err(CapabilityError::new(
+                                "@container",
+                                CapabilityStatus::Unsupported {
+                                    reason: "`@container` size conditions require a static CSS length (no `var()`)",
+                                    suggestion: "use a static length such as `30rem`, `480px`, or `calc(...)`",
+                                },
+                            ));
+                        }
+                    }
+                    ContainerFeature::Other(name) => {
+                        return Err(CapabilityError::new(
+                            format!("@container {name}(…)"),
+                            CapabilityStatus::Unsupported {
+                                reason: "unsupported `@container` query function in ZenUI",
+                                suggestion: "use inline-size or block-size range conditions",
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        RuleCondition::Supports(_) => Ok(()),
+    }
+}

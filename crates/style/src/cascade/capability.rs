@@ -18,7 +18,7 @@ use zenui_css::selector::{
 };
 use zenui_css::value::CssValue;
 
-use super::capability_paint::check_rule_condition;
+use super::capability_conditions::check_rule_condition;
 use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
 
@@ -181,7 +181,7 @@ impl CapabilityMatrix {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return CapabilityStatus::Supported;
         }
-        if property.starts_with("--") && property.len() > 2 {
+        if PropertyId::is_valid_custom_name(property) {
             return CapabilityStatus::Supported;
         }
         let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -243,7 +243,7 @@ impl CapabilityMatrix {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
-        if property.starts_with("--") && property.len() > 2 {
+        if PropertyId::is_valid_custom_name(property) {
             return Ok(());
         }
         let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {

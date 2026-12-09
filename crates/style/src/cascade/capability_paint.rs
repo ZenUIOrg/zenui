@@ -1,17 +1,16 @@
-//! S01 能力矩阵的绘制（边框、背景、阴影、变换、过渡、动画、网格）与规则条件校验。
+//! S01 能力矩阵的绘制（边框、背景、阴影、变换、过渡、动画、网格）校验。
 
-use zenui_css::at_rule::{ContainerFeature, MediaFeature};
-use zenui_css::parser::RuleCondition;
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::{CalcExpected, check_calc_type, is_static_length_value};
+use super::capability_calc::{CalcExpected, check_calc_type};
 use super::capability_values::{
     TimingStatus, as_ident_lower, classify_timing_function, deferred, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
     is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
     is_number_or_percentage, is_time_unit, space_items, unsupported,
 };
+use super::property::PropertyId;
 
 pub(super) fn check_s01_border_color(
     value: &CssValue,
@@ -51,9 +50,19 @@ pub(super) fn check_s01_border_radius(
     if let Some(items) = space_items(value)
         && items.len() > 1
     {
-        let valid_multi = items
+        let slashes: Vec<usize> = items
             .iter()
-            .all(|it| is_non_negative_length_percentage(it) || matches!(it, CssValue::Delim('/')));
+            .enumerate()
+            .filter_map(|(i, it)| matches!(it, CssValue::Delim('/')).then_some(i))
+            .collect();
+        let valid_side = |side: &[CssValue]| {
+            (1..=4).contains(&side.len()) && side.iter().all(is_non_negative_length_percentage)
+        };
+        let valid_multi = match slashes.as_slice() {
+            [] => valid_side(items),
+            &[slash] => valid_side(&items[..slash]) && valid_side(&items[slash + 1..]),
+            _ => false,
+        };
         if valid_multi {
             return Err(deferred(
                 "border-radius",
@@ -85,6 +94,7 @@ pub(super) fn check_s01_stroke_style_only(
             kw.as_str(),
             "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
         ) || (kw == "hidden" && prop_name != "outline-style")
+            || (kw == "auto" && prop_name == "outline-style")
         {
             return Err(deferred(
                 prop_name,
@@ -166,10 +176,13 @@ pub(super) fn check_s01_stroke_shorthand(
         }
         if let Some(kw) = as_ident_lower(item) {
             let is_supported_style = matches!(kw.as_str(), "solid" | "none");
+            // 按 CSS UI Level 4 与 Chrome：`outline` 简写中的 `auto` 属于 `<outline-style>`（如 `outline: auto` / `outline: 2px auto red`），
+            // 而 `hidden` 仅对 `border` 有效。
             let is_deferred_style = matches!(
                 kw.as_str(),
                 "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-            ) || (!is_outline && kw == "hidden");
+            ) || (!is_outline && kw == "hidden")
+                || (is_outline && kw == "auto");
             if is_supported_style || is_deferred_style {
                 if saw_style {
                     return Err(unsupported(
@@ -188,10 +201,7 @@ pub(super) fn check_s01_stroke_shorthand(
             saw_width = true;
             continue;
         }
-        if !saw_color
-            && (is_color_value(item)
-                || (is_outline && as_ident_lower(item).as_deref() == Some("auto")))
-        {
+        if !saw_color && is_color_value(item) {
             saw_color = true;
             continue;
         }
@@ -350,29 +360,11 @@ fn contains_ident_recursive(v: &CssValue, targets: &[&str]) -> bool {
     }
 }
 
-pub(super) fn check_s01_box_shadow(
-    value: &CssValue,
+fn validate_single_box_shadow_layer(
+    layer: &CssValue,
     raw_value: &str,
-) -> Result<(), CapabilityError> {
-    if as_ident_lower(value).as_deref() == Some("none") {
-        return Ok(());
-    }
-    if matches!(
-        value,
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            ..
-        }
-    ) {
-        return Err(deferred(
-            "box-shadow",
-            raw_value,
-            "S03",
-            "multi-layer shadow lists land in step S03 (S01 supports a single non-inset shadow)",
-            Some("use a single `box-shadow` value in S01"),
-        ));
-    }
-    let Some(items) = space_items(value) else {
+) -> Result<bool, CapabilityError> {
+    let Some(items) = space_items(layer) else {
         return Err(unsupported(
             "box-shadow",
             raw_value,
@@ -388,18 +380,25 @@ pub(super) fn check_s01_box_shadow(
     }
     let mut length_count = 0usize;
     let mut color_count = 0usize;
+    let mut inset_count = 0usize;
     let mut var_count = 0usize;
     let mut length_run = LengthRun::NotStarted;
     let mut var_after_ended_run = false;
     for item in items {
         if as_ident_lower(item).as_deref() == Some("inset") {
-            return Err(deferred(
-                "box-shadow",
-                raw_value,
-                "S03",
-                "`inset` box shadows land in step S03 (S01 `Shadow` paints outer shadows only)",
-                Some("use an outer `box-shadow` without `inset` in S01"),
-            ));
+            if length_run == LengthRun::Active {
+                length_run = LengthRun::Ended;
+            }
+            inset_count += 1;
+            if inset_count > 1 {
+                return Err(unsupported(
+                    "box-shadow",
+                    raw_value,
+                    "duplicate `inset` keyword in `box-shadow`",
+                    "specify at most one `inset` keyword per shadow layer",
+                ));
+            }
+            continue;
         }
         if matches!(item, CssValue::Var { .. }) {
             if length_run == LengthRun::Ended {
@@ -409,7 +408,7 @@ pub(super) fn check_s01_box_shadow(
             continue;
         }
         if is_length_value(item) {
-            // CSS 要求 `box-shadow` 的 2–4 个长度必须连续出现，不得被颜色隔断（如 `2px red 4px`）。
+            // CSS 要求 `box-shadow` 的 2–4 个长度必须连续出现，不得被颜色或 `inset` 隔断。
             if length_run == LengthRun::Ended {
                 return Err(unsupported(
                     "box-shadow",
@@ -445,7 +444,7 @@ pub(super) fn check_s01_box_shadow(
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ));
     }
-    if var_after_ended_run && color_count >= 1 {
+    if var_after_ended_run && color_count >= 1 && inset_count == 0 {
         return Err(unsupported(
             "box-shadow",
             raw_value,
@@ -453,13 +452,13 @@ pub(super) fn check_s01_box_shadow(
             "place the color before or after all 2–4 length offsets",
         ));
     }
-    let satisfiable = (0..=var_count).any(|v_len| {
-        let total_lengths = length_count + v_len;
-        let total_colors = color_count + (var_count - v_len);
-        (2..=4).contains(&total_lengths) && total_colors <= 1
-    });
+    let satisfiable = if var_count > 0 {
+        length_count <= 4 && color_count <= 1
+    } else {
+        (2..=4).contains(&length_count) && color_count <= 1
+    };
     if satisfiable {
-        Ok(())
+        Ok(inset_count > 0)
     } else {
         Err(unsupported(
             "box-shadow",
@@ -468,6 +467,50 @@ pub(super) fn check_s01_box_shadow(
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ))
     }
+}
+
+pub(super) fn check_s01_box_shadow(
+    value: &CssValue,
+    raw_value: &str,
+) -> Result<(), CapabilityError> {
+    if as_ident_lower(value).as_deref() == Some("none") {
+        return Ok(());
+    }
+    if let CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    } = value
+    {
+        if items.is_empty() {
+            return Err(unsupported(
+                "box-shadow",
+                raw_value,
+                "invalid empty `box-shadow` list",
+                "use `none` or a valid shadow layer",
+            ));
+        }
+        for layer in items {
+            validate_single_box_shadow_layer(layer, raw_value)?;
+        }
+        return Err(deferred(
+            "box-shadow",
+            raw_value,
+            "S03",
+            "multi-layer shadow lists land in step S03 (S01 supports a single non-inset shadow)",
+            Some("use a single `box-shadow` value in S01"),
+        ));
+    }
+    let has_inset = validate_single_box_shadow_layer(value, raw_value)?;
+    if has_inset {
+        return Err(deferred(
+            "box-shadow",
+            raw_value,
+            "S03",
+            "`inset` box shadows land in step S03 (S01 `Shadow` paints outer shadows only)",
+            Some("use an outer `box-shadow` without `inset` in S01"),
+        ));
+    }
+    Ok(())
 }
 
 fn is_scale_arg(v: &CssValue) -> bool {
@@ -734,7 +777,7 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
 
 /// 判断单个属性名是否属于 S01 `interpolate_paint` 可处理的 paint 过渡目标（不含 `none`）。
 fn is_s01_paint_transition_target(name: &str) -> bool {
-    if name.starts_with("--") {
+    if PropertyId::is_valid_custom_name(name) {
         return true;
     }
     matches!(
@@ -825,28 +868,38 @@ pub(super) fn check_s01_transition_property(
     }
 }
 
+fn is_valid_transition_duration_item(item: &CssValue) -> bool {
+    matches!(item, CssValue::Var { .. })
+        || matches!(item, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
+        || matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
+}
+
 pub(super) fn check_s01_transition_duration(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    if matches!(
-        value,
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            ..
+    if let CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    } = value
+    {
+        if !items.is_empty() && items.iter().all(is_valid_transition_duration_item) {
+            return Err(deferred(
+                "transition-duration",
+                raw_value,
+                "S06",
+                "multi-layer transition duration lists land in step S06",
+                Some("specify a single duration such as `150ms` in S01"),
+            ));
         }
-    ) {
-        return Err(deferred(
+        return Err(unsupported(
             "transition-duration",
             raw_value,
-            "S06",
-            "multi-layer transition duration lists land in step S06",
-            Some("specify a single duration such as `150ms` in S01"),
+            "`transition-duration` expects non-negative CSS times (`ms` or `s`)",
+            "use a duration such as `150ms` or `0.2s`",
         ));
     }
-    if matches!(value, CssValue::Dimension { value: v, unit } if v.is_finite() && *v >= 0.0 && is_time_unit(unit))
-        || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true))
-    {
+    if is_valid_transition_duration_item(value) {
         Ok(())
     } else {
         Err(unsupported(
@@ -862,19 +915,29 @@ pub(super) fn check_s01_transition_timing(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    if matches!(
-        value,
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            ..
+    if let CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    } = value
+    {
+        if !items.is_empty()
+            && items
+                .iter()
+                .all(|it| !matches!(classify_timing_function(it), TimingStatus::Unsupported))
+        {
+            return Err(deferred(
+                "transition-timing-function",
+                raw_value,
+                "S06",
+                "multi-layer transition timing lists land in step S06",
+                Some("specify a single timing function such as `ease` or `linear` in S01"),
+            ));
         }
-    ) {
-        return Err(deferred(
+        return Err(unsupported(
             "transition-timing-function",
             raw_value,
-            "S06",
-            "multi-layer transition timing lists land in step S06",
-            Some("specify a single timing function such as `ease` or `linear` in S01"),
+            "invalid `transition-timing-function` value",
+            "use `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or a valid `cubic-bezier(x1, y1, x2, y2)` with `x1, x2` in `0..=1`",
         ));
     }
     match classify_timing_function(value) {
@@ -901,13 +964,26 @@ pub(super) fn check_s01_transition_shorthand(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    if matches!(
-        value,
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            ..
+    if let CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    } = value
+    {
+        if items.is_empty() {
+            return Err(unsupported(
+                "transition",
+                raw_value,
+                "invalid empty `transition` list",
+                "use `transition: opacity 150ms ease` or `transition: none`",
+            ));
         }
-    ) {
+        for layer in items {
+            if let Err(err) = check_single_transition_layer(layer, raw_value)
+                && matches!(err.status, CapabilityStatus::Unsupported { .. })
+            {
+                return Err(err);
+            }
+        }
         return Err(deferred(
             "transition",
             raw_value,
@@ -918,6 +994,10 @@ pub(super) fn check_s01_transition_shorthand(
             ),
         ));
     }
+    check_single_transition_layer(value, raw_value)
+}
+
+fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
         return Err(unsupported(
             "transition",
@@ -1304,189 +1384,5 @@ pub(super) fn check_s01_grid_tracks(
             "invalid grid track sizing token",
             "use `none`, `auto`, non-negative lengths/`fr` tracks, `minmax(...)`, or `repeat(...)`",
         ))
-    }
-}
-
-pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
-    match cond {
-        RuleCondition::StartingStyle => Err(CapabilityError::new(
-            "@starting-style",
-            CapabilityStatus::Deferred {
-                step: "S06",
-                reason: "`@starting-style` entry transitions land in step S06",
-                suggestion: None,
-            },
-        )),
-        RuleCondition::Media(list) => {
-            for query in &list.queries {
-                for feat in &query.features {
-                    match feat {
-                        MediaFeature::Width { value, .. } | MediaFeature::Height { value, .. } => {
-                            if !is_static_length_value(value) {
-                                return Err(CapabilityError::new(
-                                    "@media",
-                                    CapabilityStatus::Unsupported {
-                                        reason: "`@media` width/height conditions require a static CSS length (no `var()`)",
-                                        suggestion: "use a static length such as `48rem`, `640px`, or `calc(...)`",
-                                    },
-                                ));
-                            }
-                        }
-                        MediaFeature::Orientation(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "portrait" | "landscape"
-                            ) =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (orientation: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`orientation` only accepts `portrait` or `landscape`",
-                                    suggestion: "use `(orientation: portrait)` or `(orientation: landscape)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::PrefersColorScheme(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "light" | "dark") =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (prefers-color-scheme: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`prefers-color-scheme` only accepts `light` or `dark`",
-                                    suggestion: "use `(prefers-color-scheme: light)` or `(prefers-color-scheme: dark)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::PrefersReducedMotion(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "no-preference" | "reduce"
-                            ) =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (prefers-reduced-motion: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`prefers-reduced-motion` only accepts `no-preference` or `reduce`",
-                                    suggestion: "use `(prefers-reduced-motion: reduce)` or `(prefers-reduced-motion: no-preference)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::PrefersContrast(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "no-preference" | "more" | "less" | "custom"
-                            ) =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (prefers-contrast: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`prefers-contrast` only accepts `no-preference`, `more`, `less`, or `custom`",
-                                    suggestion: "use `(prefers-contrast: more)` or `(prefers-contrast: less)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::ForcedColors(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "active") =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (forced-colors: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`forced-colors` only accepts `none` or `active`",
-                                    suggestion: "use `(forced-colors: active)` or `(forced-colors: none)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::Pointer(v) | MediaFeature::AnyPointer(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "none" | "coarse" | "fine"
-                            ) =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (pointer: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`pointer`/`any-pointer` only accept `none`, `coarse`, or `fine`",
-                                    suggestion: "use `none`, `coarse`, or `fine`",
-                                },
-                            ));
-                        }
-                        MediaFeature::Hover(v) | MediaFeature::AnyHover(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "hover") =>
-                        {
-                            return Err(CapabilityError::new(
-                                format!("@media (hover: {v})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "`hover`/`any-hover` only accept `none` or `hover`",
-                                    suggestion: "use `(hover: hover)` or `(hover: none)`",
-                                },
-                            ));
-                        }
-                        MediaFeature::Other { name, .. } => {
-                            return Err(CapabilityError::new(
-                                format!("@media ({name})"),
-                                CapabilityStatus::Unsupported {
-                                    reason: "unsupported `@media` feature in ZenUI",
-                                    suggestion: "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries",
-                                },
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(())
-        }
-        RuleCondition::Container(cq) => {
-            if let Some(name) = &cq.name
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "none"
-                        | "and"
-                        | "or"
-                        | "not"
-                        | "default"
-                        | "initial"
-                        | "inherit"
-                        | "unset"
-                        | "revert"
-                        | "revert-layer"
-                )
-            {
-                return Err(CapabilityError::new(
-                    format!("@container {name}"),
-                    CapabilityStatus::Unsupported {
-                        reason: "reserved keyword cannot be used as an `@container` query name",
-                        suggestion: "choose a valid container identifier such as `card` or `sidebar`",
-                    },
-                ));
-            }
-            for feat in &cq.features {
-                match feat {
-                    ContainerFeature::InlineSize { value, .. }
-                    | ContainerFeature::BlockSize { value, .. } => {
-                        if !is_static_length_value(value) {
-                            return Err(CapabilityError::new(
-                                "@container",
-                                CapabilityStatus::Unsupported {
-                                    reason: "`@container` size conditions require a static CSS length (no `var()`)",
-                                    suggestion: "use a static length such as `30rem`, `480px`, or `calc(...)`",
-                                },
-                            ));
-                        }
-                    }
-                    ContainerFeature::Other(name) => {
-                        return Err(CapabilityError::new(
-                            format!("@container {name}(…)"),
-                            CapabilityStatus::Unsupported {
-                                reason: "unsupported `@container` query function in ZenUI",
-                                suggestion: "use inline-size or block-size range conditions",
-                            },
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        }
-        RuleCondition::Supports(_) => Ok(()),
     }
 }

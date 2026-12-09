@@ -20,6 +20,7 @@
 
 pub mod capability;
 mod capability_calc;
+mod capability_conditions;
 mod capability_paint;
 mod capability_values;
 pub mod property;

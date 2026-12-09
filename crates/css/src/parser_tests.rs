@@ -952,4 +952,23 @@ fn at_rule_media_container_supports_and_round8_regressions() {
     assert!(parse_inline_style("display: flex ! bogus").is_err());
     assert!(parse_inline_style("--x: (!)").is_ok());
     assert!(parse_inline_style("--: 1").is_err());
+
+    // Round-10：`\<newline>` / `\<CR>` / `\<FF>` 非法转义经 `render_tokens` 往返仍保留为非法转义。
+    for bad_esc in ["selector(.\\\na)", "selector(.\\\ra)", "selector(.\\\x0Ca)"] {
+        let cond = parse_supports_condition(bad_esc, SelectorProfile::Restricted).unwrap();
+        let SupportsCondition::Selector(rendered) = cond else {
+            panic!("expected selector condition for `{bad_esc:?}`");
+        };
+        assert_eq!(rendered, ".\\\na");
+        assert!(parse_selector_list(&rendered, SelectorProfile::Restricted).is_err());
+    }
+    let bad_decl_esc =
+        parse_supports_condition("(container-name: \\\na)", SelectorProfile::Restricted).unwrap();
+    assert_eq!(
+        bad_decl_esc,
+        SupportsCondition::Declaration {
+            property: "container-name".to_owned(),
+            value: "\\\na".to_owned(),
+        }
+    );
 }

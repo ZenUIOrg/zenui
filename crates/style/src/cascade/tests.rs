@@ -1147,7 +1147,6 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         check_decl("border: 1px dashed bogus").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(check_decl("outline: 2px solid auto").is_ok());
     assert!(matches!(
         check_decl("outline-style: hidden").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
@@ -1172,4 +1171,123 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
     ));
     assert!(check_decl("padding: calc(-1px)").is_ok());
     assert!(check_decl("transition-duration: calc(-1s)").is_ok());
+
+    // Round-10：`\<newline>` 坏转义在 `@supports` 中保持 false、裸 `--` 禁止经 `Decl::try_from_parsed`
+    // 驻留或作为 S01 过渡目标、`outline` `auto` 归入 `<outline-style>`、`text-decoration` 槽位唯一性，
+    // 以及多值/简写非法项优先返回 `Unsupported`。
+    assert!(!eval_sup("selector(.\\\na)"));
+    assert!(!eval_sup("(container-name: \\\na)"));
+    let synthetic_bare = zenui_css::parser::ParsedDeclaration {
+        property: "--".to_owned(),
+        raw_value: "1".to_owned(),
+        value: zenui_css::value::CssValue::Number(1.0),
+        important: false,
+    };
+    assert!(matches!(
+        Decl::try_from_parsed(&synthetic_bare),
+        Err(DeclInternError::UnknownProperty(p)) if p == "--"
+    ));
+    assert!(!super::property::CustomPropId::is_interned("--"));
+    assert!(matches!(
+        check_decl("transition-property: --").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        check_decl("transition: -- 150ms").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+
+    for deferred_outline in [
+        "outline-style: auto",
+        "outline: auto",
+        "outline: auto 1px",
+        "outline: 1px auto",
+        "outline: 2px auto red",
+        "outline: auto red",
+    ] {
+        assert!(
+            matches!(
+                check_decl(deferred_outline).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S03", .. }
+            ),
+            "`{deferred_outline}` should be Deferred(S03)"
+        );
+    }
+    for bad_outline in [
+        "outline: auto solid",
+        "outline: solid auto",
+        "outline: 2px solid auto",
+        "outline: 2px auto auto",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_outline).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_outline}` must be Unsupported"
+        );
+    }
+
+    for deferred_td in [
+        "text-decoration: red",
+        "text-decoration: dashed",
+        "text-decoration: wavy",
+        "text-decoration: solid",
+        "text-decoration: 2px",
+        "text-decoration: from-font",
+        "text-decoration: underline wavy red 2px",
+    ] {
+        assert!(
+            matches!(
+                check_decl(deferred_td).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S03", .. }
+            ),
+            "`{deferred_td}` should be Deferred(S03)"
+        );
+    }
+    for bad_td in [
+        "text-decoration: underline underline",
+        "text-decoration: solid dashed",
+        "text-decoration: red blue",
+        "text-decoration: 2px 4px",
+        "text-decoration: auto from-font",
+        "text-decoration: none none",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_td).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_td}` must be Unsupported"
+        );
+    }
+
+    for bad_multi in [
+        "box-shadow: inset bogus",
+        "box-shadow: inset 0 2px -4px #000",
+        "box-shadow: bogus, invalid",
+        "overflow: clip bogus",
+        "border-radius: / 1px",
+        "border-radius: 1px / 2px / 3px",
+        "border-radius: 1px 2px 3px 4px 5px",
+        "transition-duration: bogus, invalid",
+        "transition-timing-function: bogus, invalid",
+        "transition: 10px, 20px",
+        "transition: opacity color, transform 150ms",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_multi).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_multi}` must be Unsupported"
+        );
+    }
+    assert!(matches!(
+        check_decl("transition: opacity 150ms, transform 200ms")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(check_decl("box-shadow: red var(--a)"), Ok(())));
 }

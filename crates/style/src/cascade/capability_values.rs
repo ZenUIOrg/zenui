@@ -980,10 +980,16 @@ fn check_s01_text_decoration(
             ));
         }
     }
-    if let Some(items) = space_items(value)
-        && items.len() > 1
-    {
-        if prop_name == "text-decoration-line" {
+    let Some(items) = space_items(value) else {
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "unsupported `text-decoration` value in S01",
+            "use `none`, `underline`, or `line-through`",
+        ));
+    };
+    if prop_name == "text-decoration-line" {
+        if items.len() > 1 {
             let mut seen = [false; 4];
             let valid_lines = items.iter().all(|it| {
                 if matches!(it, CssValue::Var { .. }) {
@@ -1009,63 +1015,106 @@ fn check_s01_text_decoration(
                     Some("use a single `underline`, `line-through`, or `none` value in S01"),
                 ));
             }
-            return Err(unsupported(
-                prop_name,
-                raw_value,
-                "invalid `text-decoration-line` value",
-                "use `none`, `underline`, or `line-through`",
-            ));
         }
-        let valid_td_token = |it: &CssValue| -> bool {
-            if matches!(it, CssValue::Var { .. }) || is_color_value(it) {
-                return true;
-            }
-            if is_non_negative_length_percentage(it) {
-                return true;
-            }
-            matches!(
-                as_ident_lower(it).as_deref(),
-                Some(
-                    "none"
-                        | "underline"
-                        | "overline"
-                        | "line-through"
-                        | "blink"
-                        | "solid"
-                        | "double"
-                        | "dotted"
-                        | "dashed"
-                        | "wavy"
-                        | "auto"
-                        | "from-font"
-                )
-            )
-        };
-        let none_count = items
-            .iter()
-            .filter(|it| as_ident_lower(it).as_deref() == Some("none"))
-            .count();
-        let has_line_kw = items.iter().any(|it| {
-            matches!(
-                as_ident_lower(it).as_deref(),
-                Some("underline" | "overline" | "line-through" | "blink")
-            )
-        });
-        if items.iter().all(valid_td_token) && none_count <= 1 && !(none_count > 0 && has_line_kw) {
-            return Err(deferred(
-                prop_name,
-                raw_value,
-                "S03",
-                "multi-line and styled/colored `text-decoration` shorthands land in step S03 (S01 supports single `none`, `underline`, or `line-through`)",
-                Some("use a single `underline`, `line-through`, or `none` value in S01"),
-            ));
-        }
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "invalid `text-decoration-line` value",
+            "use `none`, `underline`, or `line-through`",
+        ));
     }
-    Err(unsupported(
+
+    // `text-decoration` 简写按槽位唯一性校验（不重复的 line 关键字或单个 `none`、至多一个 style/color/thickness）。
+    let mut seen_lines = [false; 4];
+    let mut saw_none = false;
+    let mut saw_style = false;
+    let mut saw_color = false;
+    let mut saw_thickness = false;
+    for it in items {
+        if matches!(it, CssValue::Var { .. }) {
+            continue;
+        }
+        if let Some(kw) = as_ident_lower(it) {
+            match kw.as_str() {
+                "none" => {
+                    if saw_none || seen_lines.iter().any(|&b| b) {
+                        return Err(unsupported(
+                            prop_name,
+                            raw_value,
+                            "`none` cannot combine with other line keywords in `text-decoration`",
+                            "use `none`, `underline`, or `line-through`",
+                        ));
+                    }
+                    saw_none = true;
+                    continue;
+                }
+                "underline" | "overline" | "line-through" | "blink" => {
+                    let idx = match kw.as_str() {
+                        "underline" => 0,
+                        "overline" => 1,
+                        "line-through" => 2,
+                        "blink" => 3,
+                        _ => unreachable!(),
+                    };
+                    if saw_none || seen_lines[idx] {
+                        return Err(unsupported(
+                            prop_name,
+                            raw_value,
+                            "duplicate or conflicting line keyword in `text-decoration`",
+                            "use `none`, `underline`, or `line-through`",
+                        ));
+                    }
+                    seen_lines[idx] = true;
+                    continue;
+                }
+                "solid" | "double" | "dotted" | "dashed" | "wavy" => {
+                    if saw_style {
+                        return Err(unsupported(
+                            prop_name,
+                            raw_value,
+                            "duplicate style keyword in `text-decoration`",
+                            "specify at most one decoration style",
+                        ));
+                    }
+                    saw_style = true;
+                    continue;
+                }
+                "auto" | "from-font" => {
+                    if saw_thickness {
+                        return Err(unsupported(
+                            prop_name,
+                            raw_value,
+                            "duplicate thickness component in `text-decoration`",
+                            "specify at most one decoration thickness",
+                        ));
+                    }
+                    saw_thickness = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !saw_color && is_color_value(it) {
+            saw_color = true;
+            continue;
+        }
+        if !saw_thickness && is_non_negative_length_percentage(it) {
+            saw_thickness = true;
+            continue;
+        }
+        return Err(unsupported(
+            prop_name,
+            raw_value,
+            "unsupported `text-decoration` value in S01",
+            "use `none`, `underline`, or `line-through`",
+        ));
+    }
+    Err(deferred(
         prop_name,
         raw_value,
-        "unsupported `text-decoration` value in S01",
-        "use `none`, `underline`, or `line-through`",
+        "S03",
+        "multi-line and styled/colored/thick `text-decoration` shorthands land in step S03 (S01 supports single `none`, `underline`, or `line-through`)",
+        Some("use a single `underline`, `line-through`, or `none` value in S01"),
     ))
 }
 
@@ -1091,21 +1140,14 @@ fn check_s01_overflow(
             "use 1 or 2 values from `visible`, `hidden`, `scroll`, `auto`",
         ));
     }
+    let mut saw_clip = false;
     for item in items {
         if matches!(item, CssValue::Var { .. }) {
             continue;
         }
         match as_ident_lower(item).as_deref() {
             Some("visible" | "hidden" | "scroll" | "auto") => {}
-            Some("clip") => {
-                return Err(deferred(
-                    prop_name,
-                    raw_value,
-                    "S02",
-                    "`overflow: clip` lands in step S02 (S01 supports `visible`, `hidden`, `scroll`, and `auto`)",
-                    Some("use `overflow: hidden` in S01"),
-                ));
-            }
+            Some("clip") => saw_clip = true,
             _ => {
                 return Err(unsupported(
                     prop_name,
@@ -1115,6 +1157,15 @@ fn check_s01_overflow(
                 ));
             }
         }
+    }
+    if saw_clip {
+        return Err(deferred(
+            prop_name,
+            raw_value,
+            "S02",
+            "`overflow: clip` lands in step S02 (S01 supports `visible`, `hidden`, `scroll`, and `auto`)",
+            Some("use `overflow: hidden` in S01"),
+        ));
     }
     Ok(())
 }

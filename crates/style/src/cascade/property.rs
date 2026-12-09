@@ -97,6 +97,11 @@ impl CustomPropId {
     pub const fn raw(self) -> u32 {
         self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_interned(name: &str) -> bool {
+        prop_interner().by_name.contains_key(name)
+    }
 }
 
 impl fmt::Debug for CustomPropId {
@@ -555,6 +560,12 @@ pub enum PropertyId {
 }
 
 impl PropertyId {
+    /// 判断 CSS 属性名是否为合法的自定义属性名（以 `--` 开头且至少包含一个后续字符，拒绝保留的裸 `--`）。
+    #[must_use]
+    pub fn is_valid_custom_name(name: &str) -> bool {
+        name.starts_with("--") && name.len() > 2
+    }
+
     /// 把 CSS 属性名转换为 [`PropertyId`]。
     ///
     /// 自定义属性（`--*`）保留原大小写并驻留；标准属性按 ASCII 小写匹配固定枚举；
@@ -565,7 +576,7 @@ impl PropertyId {
     /// 当属性名既非 `--*` 又不在标准属性集合中，或自定义属性驻留表达到上限时返回
     /// [`PropertyInternError`]。
     pub fn try_from_css_name(name: &str) -> Result<Self, PropertyInternError> {
-        if name.starts_with("--") && name.len() > 2 {
+        if Self::is_valid_custom_name(name) {
             return Ok(Self::Custom(CustomPropId::try_intern(name)?));
         }
         let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {

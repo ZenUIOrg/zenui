@@ -496,7 +496,7 @@ impl Decl {
     ///
     /// 属性未收录、驻留容量超限或遇到 `NaN` 数值时返回 [`DeclInternError`]。
     pub fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
-        let std_prop = if decl.property.starts_with("--") {
+        let std_prop = if PropertyId::is_valid_custom_name(&decl.property) {
             CustomPropId::check_capacity_for(&decl.property)?;
             None
         } else {

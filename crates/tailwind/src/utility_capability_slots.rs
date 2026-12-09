@@ -471,9 +471,8 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "text-decoration-color" => dt == "color",
         "background-image" => matches!(dt.as_str(), "image" | "url" | "gradient"),
         "box-shadow" | "text-shadow" => dt == "shadow",
-        "object-position" | "background-position" => {
-            matches!(dt.as_str(), "position" | "length" | "percentage")
-        }
+        "object-position" => dt == "position",
+        "background-position" => matches!(dt.as_str(), "position" | "length" | "percentage"),
         "font-family" => matches!(dt.as_str(), "family-name" | "generic-name"),
         "container-type" | "container-name" => matches!(dt.as_str(), "ident" | "custom-ident"),
         "content" => matches!(dt.as_str(), "string" | "url" | "image"),

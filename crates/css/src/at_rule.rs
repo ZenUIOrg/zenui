@@ -1343,7 +1343,6 @@ fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
             next,
             CssToken::Number { .. } | CssToken::Percentage { .. } | CssToken::Dimension { .. }
         ),
-        CssToken::Delim('\\') => !matches!(next, CssToken::Whitespace),
         _ => false,
     }
 }
@@ -1411,7 +1410,15 @@ fn render_tokens(tokens: &[SpannedToken]) -> String {
             CssToken::Colon => out.push(':'),
             CssToken::Semicolon => out.push(';'),
             CssToken::Comma => out.push(','),
-            CssToken::Whitespace => out.push(' '),
+            CssToken::Whitespace => {
+                // `Delim('\\')` 后紧跟空白来自 CSS 非法换行转义（`\<newline>`），
+                // 必须输出 `\n` 保持非法转义边界，避免变成合法空格转义 `\ `。
+                if matches!(prev, Some(CssToken::Delim('\\'))) {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
             CssToken::LeftParen => out.push('('),
             CssToken::RightParen => out.push(')'),
             CssToken::LeftBracket => out.push('['),

@@ -1235,4 +1235,18 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{pruned_r9}` must be statically pruned in CURRENT"
         );
     }
+
+    // 7. Round-10：`transition-[--]` 延后至 S06；`object-[length:var(--x)]` 在 S01 中被拒绝。
+    assert!(matches!(
+        ds.compile_checked("transition-[--]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("object-[length:var(--x)]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
 }
