@@ -1347,11 +1347,22 @@ fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
     }
 }
 
-fn render_tokens(tokens: &[SpannedToken]) -> String {
-    let tokens = trim_ws(tokens);
+pub(crate) fn render_tokens(tokens: &[SpannedToken]) -> String {
+    render_tokens_inner(trim_ws(tokens))
+}
+
+/// 保留首尾空白与记号邻接边界的 CSS 记号序列化，供自定义属性值与 `var()` 回退值保真使用。
+pub(crate) fn render_tokens_raw(tokens: &[SpannedToken]) -> String {
+    render_tokens_inner(tokens)
+}
+
+fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
     let mut out = String::new();
     let mut prev: Option<&CssToken> = None;
     for tok in tokens {
+        if matches!(prev, Some(CssToken::Whitespace)) && matches!(tok.token, CssToken::Whitespace) {
+            continue;
+        }
         if let Some(p) = prev
             && needs_comment_separator(p, &tok.token)
         {

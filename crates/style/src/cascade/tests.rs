@@ -338,7 +338,15 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
     );
     assert!(converted[2].important);
     assert!(converted[3].property.is_custom());
-    assert!(matches!(converted[3].value, Value::Complex(_)));
+    assert!(matches!(converted[3].value, Value::CustomRaw(_)));
+    assert_eq!(
+        converted[3].value.raw_custom_text().as_deref(),
+        Some("oklch(1 0 0 / 0.35)")
+    );
+    assert!(matches!(
+        converted[3].value.to_css_value(),
+        CssValue::Color(zenui_css::value::CssColor::Oklch { .. })
+    ));
 
     // 同一符号表达式驻留到同一 ValuePoolId，且 -0.0 与 +0.0 相等。
     let neg_zero = Value::try_from_css(&CssValue::Dimension {
@@ -1187,7 +1195,7 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         Decl::try_from_parsed(&synthetic_bare),
         Err(DeclInternError::UnknownProperty(p)) if p == "--"
     ));
-    assert!(!super::property::CustomPropId::is_interned("--"));
+    assert!(!super::property::is_custom_interned("--"));
     assert!(matches!(
         check_decl("transition-property: --").unwrap_err().status,
         CapabilityStatus::Deferred { step: "S06", .. }
@@ -1290,4 +1298,186 @@ fn capability_matrix_enforces_round5_calc_timing_container_and_nested_at_rules()
         CapabilityStatus::Deferred { step: "S06", .. }
     ));
     assert!(matches!(check_decl("box-shadow: red var(--a)"), Ok(())));
+}
+
+#[test]
+fn round11_preserves_whitespace_boundaries_and_closes_capability_gaps() {
+    use zenui_css::parser::parse_inline_style;
+    use zenui_css::value::{CalcExpr, CssValue, parse_value};
+
+    // 1. 保留自定义属性与 `var()` 回退值中的记号邻接/空白边界（避免 `1px+2px` 与 `1px + 2px` 在驻留池合流）。
+    let calc_unspaced =
+        Decl::try_from_parsed(&parse_inline_style("width: calc(var(--x, 1px+2px))").unwrap()[0])
+            .unwrap();
+    let calc_spaced =
+        Decl::try_from_parsed(&parse_inline_style("width: calc(var(--x, 1px + 2px))").unwrap()[0])
+            .unwrap();
+    assert_ne!(calc_unspaced, calc_spaced);
+    let CssValue::Calc(CalcExpr::Var {
+        fallback_raw: Some(fb_u),
+        ..
+    }) = calc_unspaced.value.to_css_value()
+    else {
+        panic!("expected CalcExpr::Var");
+    };
+    let CssValue::Calc(CalcExpr::Var {
+        fallback_raw: Some(fb_s),
+        ..
+    }) = calc_spaced.value.to_css_value()
+    else {
+        panic!("expected CalcExpr::Var");
+    };
+    assert!(parse_value(&format!("calc({fb_u})")).is_err());
+    assert!(parse_value(&format!("calc({fb_s})")).is_ok());
+
+    let custom_unspaced =
+        Decl::try_from_parsed(&parse_inline_style("--x: 1px+2px").unwrap()[0]).unwrap();
+    let custom_commented =
+        Decl::try_from_parsed(&parse_inline_style("--x: 1px/*c*/+2px").unwrap()[0]).unwrap();
+    let custom_spaced =
+        Decl::try_from_parsed(&parse_inline_style("--x: 1px + 2px").unwrap()[0]).unwrap();
+    let custom_empty = Decl::try_from_parsed(&parse_inline_style("--x:;").unwrap()[0]).unwrap();
+    let custom_space = Decl::try_from_parsed(&parse_inline_style("--x: ;").unwrap()[0]).unwrap();
+    assert_eq!(custom_unspaced, custom_commented);
+    assert_ne!(custom_unspaced, custom_spaced);
+    assert_ne!(custom_empty, custom_space);
+    assert_eq!(
+        custom_spaced.value.raw_custom_text().as_deref(),
+        Some("1px + 2px")
+    );
+    assert_eq!(
+        zenui_css::lexer::tokenize(&custom_unspaced.value.raw_custom_text().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>(),
+        zenui_css::lexer::tokenize("1px+2px")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        parse_value(&format!(
+            "calc({})",
+            custom_unspaced.value.raw_custom_text().unwrap()
+        ))
+        .is_err()
+    );
+    assert!(
+        parse_value(&format!(
+            "calc({})",
+            custom_spaced.value.raw_custom_text().unwrap()
+        ))
+        .is_ok()
+    );
+
+    let check_decl = |css: &str| {
+        let parsed = parse_inline_style(css).expect("declaration parses");
+        CapabilityMatrix::CURRENT.check_declaration(&parsed[0])
+    };
+
+    // 2. `transform` 遇延后函数时不早退，后续非法或 3D 项必须返回 Unsupported。
+    for bad_transform in [
+        "transform: skew(10deg) bogus()",
+        "transform: skew(10deg) translateZ(1px)",
+        "transform: matrix(1, 0, 0, 1, 0, 0) scale(1, 2, 3)",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_transform).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_transform}` must be Unsupported"
+        );
+    }
+    assert!(matches!(
+        check_decl("transform: skew(10deg) translateX(4px)")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 3. `box-shadow` 拒绝 `inset 2px 4px red var(--extra)`，保留负 spread-radius 放行。
+    assert!(matches!(
+        check_decl("box-shadow: inset 2px 4px red var(--extra)")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(check_decl("box-shadow: 0 0 0 -1px red").is_ok());
+    assert!(matches!(
+        check_decl("box-shadow: 2px 4px inset var(--color)")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 4. `text-decoration` 要求 line 关键字连续；`border-radius: 0 / 0` 为 Deferred(S03)；
+    // `transition` 第 2 个 `<time>`（delay）允许负值；`aspect-ratio: auto <ratio>` 为 Deferred(S02)。
+    for split_td in [
+        "text-decoration: underline red overline",
+        "text-decoration: underline solid overline",
+        "text-decoration: underline 2px overline",
+    ] {
+        assert!(
+            matches!(
+                check_decl(split_td).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{split_td}` must be Unsupported"
+        );
+    }
+    assert!(matches!(
+        check_decl("text-decoration: underline overline red")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        check_decl("border-radius: 0 / 0").unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        check_decl("border-radius: 1 / 2").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    assert!(matches!(
+        check_decl("transition: opacity 150ms -50ms")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        check_decl("transition: opacity -150ms 50ms")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+    for deferred_ar in [
+        "aspect-ratio: auto 16 / 9",
+        "aspect-ratio: 16 / 9 auto",
+        "aspect-ratio: auto 1.5",
+    ] {
+        assert!(
+            matches!(
+                check_decl(deferred_ar).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S02", .. }
+            ),
+            "`{deferred_ar}` should be Deferred(S02)"
+        );
+    }
+    for bad_ar in [
+        "aspect-ratio: auto auto",
+        "aspect-ratio: auto -1 / 2",
+        "aspect-ratio: auto 16 / 0",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_ar).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_ar}` must be Unsupported"
+        );
+    }
 }

@@ -521,7 +521,7 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
             "bg-linear-[90deg,transparent,var(--sheen),transparent]",
             "background-image"
         ),
-        "linear-gradient(var(--tw-gradient-stops, 90deg,transparent,var(--sheen),transparent))"
+        "linear-gradient(var(--tw-gradient-stops,90deg,transparent,var(--sheen),transparent))"
     );
 
     // 8. 端到端编译 `SettingsCard`（完整语义主题覆盖 + 全部工具类）。

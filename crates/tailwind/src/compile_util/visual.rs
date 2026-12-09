@@ -450,7 +450,7 @@ pub(super) fn compile_color_and_typography(
                 AstNode::decl("--tw-gradient-position", final_val.clone()),
                 AstNode::decl(
                     "background-image",
-                    format!("linear-gradient(var(--tw-gradient-stops, {final_val}))"),
+                    format!("linear-gradient(var(--tw-gradient-stops,{final_val}))"),
                 ),
             ]);
         }

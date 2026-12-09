@@ -4,7 +4,7 @@
 //! `transition-duration: calc(1px)`、`opacity: calc(1px)`、`width: calc(10cqw)` 或
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
-use zenui_css::value::{CalcExpr, CssValue, Unit};
+use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit};
 
 /// 调用点期望的 CSS 数学表达式结果类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,5 +279,263 @@ pub(super) fn is_non_negative_length_percentage(v: &CssValue) -> bool {
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Calc(expr) => check_calc_type(expr, CalcExpected::LengthPercentage, true),
         other => is_non_negative_length_value(other),
+    }
+}
+
+pub(super) fn as_ident_lower(v: &CssValue) -> Option<String> {
+    match v {
+        CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
+    match v {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => Some(items.as_slice()),
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            ..
+        }
+        | CssValue::Empty => None,
+        other => Some(std::slice::from_ref(other)),
+    }
+}
+
+fn is_color_num_pct_channel(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite())
+        || matches!(v, CssValue::Percentage(p) if p.is_finite())
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(v, CssValue::Var { .. })
+        || as_ident_lower(v).as_deref() == Some("none")
+}
+
+fn is_color_angle_num_channel(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite())
+        || matches!(v, CssValue::Dimension { value, unit } if value.is_finite() && is_angle_unit(unit))
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Angle, true) || check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
+        || as_ident_lower(v).as_deref() == Some("none")
+}
+
+fn check_three_channel_fn(
+    args: &[CssValue],
+    c1: fn(&CssValue) -> bool,
+    c2: fn(&CssValue) -> bool,
+    c3: fn(&CssValue) -> bool,
+) -> bool {
+    let [single] = args else {
+        return false;
+    };
+    let Some(items) = space_items(single) else {
+        return false;
+    };
+    match items {
+        [a, b, c] => c1(a) && c2(b) && c3(c),
+        [a, b, c, CssValue::Delim('/'), alpha] => {
+            c1(a) && c2(b) && c3(c) && is_color_num_pct_channel(alpha)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_color_value(v: &CssValue) -> bool {
+    let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
+    let check_opt_mix_pct = |p: Option<&CssValue>| {
+        p.is_none_or(|v| {
+            matches!(v, CssValue::Percentage(pct) if pct.is_finite())
+                || matches!(v, CssValue::Var { .. })
+                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Percentage, true))
+        })
+    };
+    match v {
+        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+            is_color_value(&left.color)
+                && is_color_value(&right.color)
+                && check_opt_mix_pct(left.percentage.as_ref())
+                && check_opt_mix_pct(right.percentage.as_ref())
+        }
+        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+            is_color_num_pct_channel(r)
+                && is_color_num_pct_channel(g)
+                && is_color_num_pct_channel(b)
+                && check_opt_alpha(alpha.as_deref())
+        }
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+            is_color_angle_num_channel(h)
+                && is_color_num_pct_channel(s)
+                && is_color_num_pct_channel(l)
+                && check_opt_alpha(alpha.as_deref())
+        }
+        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+            is_color_num_pct_channel(l)
+                && is_color_num_pct_channel(c)
+                && is_color_angle_num_channel(h)
+                && check_opt_alpha(alpha.as_deref())
+        }
+        CssValue::Color(_) | CssValue::Var { .. } => true,
+        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
+            "oklab" | "lab" => check_three_channel_fn(
+                args,
+                is_color_num_pct_channel,
+                is_color_num_pct_channel,
+                is_color_num_pct_channel,
+            ),
+            "lch" => check_three_channel_fn(
+                args,
+                is_color_num_pct_channel,
+                is_color_num_pct_channel,
+                is_color_angle_num_channel,
+            ),
+            "hwb" => check_three_channel_fn(
+                args,
+                is_color_angle_num_channel,
+                is_color_num_pct_channel,
+                is_color_num_pct_channel,
+            ),
+            "color" => {
+                let [single] = args.as_slice() else {
+                    return false;
+                };
+                let Some(items) = space_items(single) else {
+                    return false;
+                };
+                let valid_space = |s: &CssValue| {
+                    matches!(
+                        as_ident_lower(s).as_deref(),
+                        Some(
+                            "srgb"
+                                | "srgb-linear"
+                                | "display-p3"
+                                | "a98-rgb"
+                                | "prophoto-rgb"
+                                | "rec2020"
+                                | "xyz"
+                                | "xyz-d50"
+                                | "xyz-d65"
+                        )
+                    )
+                };
+                match items {
+                    [space, a, b, c] => {
+                        valid_space(space)
+                            && is_color_num_pct_channel(a)
+                            && is_color_num_pct_channel(b)
+                            && is_color_num_pct_channel(c)
+                    }
+                    [space, a, b, c, CssValue::Delim('/'), alpha] => {
+                        valid_space(space)
+                            && is_color_num_pct_channel(a)
+                            && is_color_num_pct_channel(b)
+                            && is_color_num_pct_channel(c)
+                            && is_color_num_pct_channel(alpha)
+                    }
+                    _ => false,
+                }
+            }
+            "light-dark" => args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub(super) fn is_border_width_token(v: &CssValue) -> bool {
+    is_non_negative_length_value(v)
+        || matches!(
+            as_ident_lower(v).as_deref(),
+            Some("thin" | "medium" | "thick")
+        )
+}
+
+pub(super) fn is_finite_number(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite())
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
+}
+
+pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite())
+        || matches!(v, CssValue::Percentage(p) if p.is_finite())
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(v, CssValue::Var { .. })
+}
+
+pub(super) fn is_integer_value(v: &CssValue) -> bool {
+    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0)
+        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Var { .. })
+}
+
+/// 缓动函数在 S01 能力矩阵中的分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimingStatus {
+    /// S01 支持的连续缓动曲线（关键字、`cubic-bezier(...)` 或 `var(...)`）。
+    Supported,
+    /// 语法合法的阶跃缓动（`step-start`、`step-end`、`steps(...)`），延后至 S06。
+    DeferredSteps,
+    /// 非法缓动语法或越界参数。
+    Unsupported,
+}
+
+pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
+    match v {
+        CssValue::Var { .. } => TimingStatus::Supported,
+        CssValue::Ident(kw) => match kw.to_ascii_lowercase().as_str() {
+            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" => TimingStatus::Supported,
+            "step-start" | "step-end" => TimingStatus::DeferredSteps,
+            _ => TimingStatus::Unsupported,
+        },
+        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
+            "cubic-bezier" => {
+                if args.len() != 4 || !args.iter().all(is_finite_number) {
+                    return TimingStatus::Unsupported;
+                }
+                for x in [&args[0], &args[2]] {
+                    if let CssValue::Number(n) = x
+                        && !(0.0..=1.0).contains(n)
+                    {
+                        return TimingStatus::Unsupported;
+                    }
+                }
+                TimingStatus::Supported
+            }
+            "steps" => {
+                if !(1..=2).contains(&args.len()) {
+                    return TimingStatus::Unsupported;
+                }
+                let count_ok = match &args[0] {
+                    CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 1.0,
+                    CssValue::Calc(e) => check_calc_type(e, CalcExpected::Number, true),
+                    CssValue::Var { .. } => true,
+                    _ => false,
+                };
+                if !count_ok {
+                    return TimingStatus::Unsupported;
+                }
+                if let Some(pos) = args.get(1) {
+                    let Some(kw) = as_ident_lower(pos) else {
+                        return TimingStatus::Unsupported;
+                    };
+                    if !matches!(
+                        kw.as_str(),
+                        "jump-start" | "jump-end" | "jump-none" | "jump-both" | "start" | "end"
+                    ) {
+                        return TimingStatus::Unsupported;
+                    }
+                    if kw == "jump-none"
+                        && let CssValue::Number(n) = &args[0]
+                        && *n < 2.0
+                    {
+                        return TimingStatus::Unsupported;
+                    }
+                }
+                TimingStatus::DeferredSteps
+            }
+            _ => TimingStatus::Unsupported,
+        },
+        _ => TimingStatus::Unsupported,
     }
 }

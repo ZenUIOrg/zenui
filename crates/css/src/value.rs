@@ -399,6 +399,8 @@ pub enum CalcExpr {
         name: String,
         /// 可选回退。
         fallback: Option<Box<CssValue>>,
+        /// 可选回退的记号保真文本（保留空白与邻接边界，供 `var()` 代换进 `calc()` 等上下文复解析）。
+        fallback_raw: Option<String>,
     },
     /// 取反。
     Neg(Box<CalcExpr>),
@@ -457,6 +459,8 @@ pub enum CssValue {
         name: String,
         /// 可选回退值。
         fallback: Option<Box<CssValue>>,
+        /// 可选回退值的记号保真文本（保留空白与邻接边界，避免 `1px+2px` 与 `1px + 2px` 合流）。
+        fallback_raw: Option<String>,
     },
     /// 数学函数表达式（`calc`/`min`/`max`/`clamp`）。
     Calc(CalcExpr),
@@ -506,6 +510,19 @@ pub const MAX_CALC_OPS: usize = 64;
 pub fn parse_value(input: &str) -> Result<CssValue, ParseError> {
     let tokens = tokenize(input)?;
     parse_value_tokens(&tokens)
+}
+
+/// 将原始 CSS 值片段规范化为保留记号邻接与空白边界的文本。
+///
+/// 注释与连续空白会按 CSS 词法折叠，但记号之间是否存在空白（例如 `1px+2px` 与 `1px + 2px`）
+/// 以及首尾空白都会被无损保留，供自定义属性与 `var()` 回退值在 resolve 阶段代换复解析。
+///
+/// # Errors
+///
+/// 输入词法非法（如未闭合字符串或注释）时返回 [`ParseError`]。
+pub fn canonicalize_raw_tokens(input: &str) -> Result<String, ParseError> {
+    let tokens = tokenize(input)?;
+    Ok(crate::at_rule::render_tokens_raw(&tokens))
 }
 
 /// 直接解析词法单元序列为 [`CssValue`]。
@@ -978,15 +995,23 @@ fn parse_var_depth(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
-    let trimmed = trim_ws(inner);
-    let Some(SpannedToken {
-        token: CssToken::Ident(name),
-        span,
-    }) = trimmed.first()
+    let Some(name_idx) = inner
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
     else {
         return Err(ParseError::new(
             "`var()` expects a custom property name",
             offset,
+        ));
+    };
+    let SpannedToken {
+        token: CssToken::Ident(name),
+        span,
+    } = &inner[name_idx]
+    else {
+        return Err(ParseError::new(
+            "`var()` expects a custom property name",
+            inner[name_idx].span.offset,
         ));
     };
     if !name.starts_with("--") || name.len() < 3 {
@@ -995,23 +1020,30 @@ fn parse_var_depth(
             span.offset,
         ));
     }
-    let rest = trim_ws(&trimmed[1..]);
-    if rest.is_empty() {
+    let after_name = &inner[name_idx + 1..];
+    let Some(rel_comma) = after_name
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+    else {
         return Ok(CssValue::Var {
             name: name.clone(),
             fallback: None,
+            fallback_raw: None,
         });
-    }
-    if !matches!(rest[0].token, CssToken::Comma) {
+    };
+    if !matches!(after_name[rel_comma].token, CssToken::Comma) {
         return Err(ParseError::new(
             "expected `,` or `)` after custom property name in `var()`",
-            rest[0].span.offset,
+            after_name[rel_comma].span.offset,
         ));
     }
-    let fallback = parse_value_tokens_depth(&rest[1..], depth + 1)?;
+    let fb_tokens = &after_name[rel_comma + 1..];
+    let fallback = parse_value_tokens_depth(fb_tokens, depth + 1)?;
+    let fallback_raw = crate::at_rule::render_tokens_raw(fb_tokens);
     Ok(CssValue::Var {
         name: name.clone(),
         fallback: Some(Box::new(fallback)),
+        fallback_raw: Some(fallback_raw),
     })
 }
 
@@ -1237,7 +1269,15 @@ impl<'a> CalcParser<'a> {
                 match lower.as_str() {
                     "calc" => parse_calc_expr_depth(inner, tok_offset, self.depth + 1),
                     "var" => match parse_var_depth(inner, tok_offset, self.depth + 1)? {
-                        CssValue::Var { name, fallback } => Ok(CalcExpr::Var { name, fallback }),
+                        CssValue::Var {
+                            name,
+                            fallback,
+                            fallback_raw,
+                        } => Ok(CalcExpr::Var {
+                            name,
+                            fallback,
+                            fallback_raw,
+                        }),
                         _ => unreachable!(),
                     },
                     "min" => {

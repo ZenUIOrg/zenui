@@ -47,6 +47,22 @@ pub(super) fn check_s01_border_radius(
     if is_non_negative_length_percentage(value) {
         return Ok(());
     }
+    // `0 / 0` 会被值解析器折叠为 `CssValue::Ratio { 0.0, 0.0 }`，按 CSS 背景与边框规范属于合法椭圆圆角。
+    if matches!(
+        value,
+        CssValue::Ratio {
+            numerator,
+            denominator
+        } if *numerator == 0.0 && *denominator == 0.0
+    ) {
+        return Err(deferred(
+            "border-radius",
+            raw_value,
+            "S03",
+            "per-corner and elliptical `border-radius` values land in step S03 (S01 supports one uniform corner radius)",
+            Some("use a single uniform `border-radius` such as `8px` or `rounded-lg` in S01"),
+        ));
+    }
     if let Some(items) = space_items(value)
         && items.len() > 1
     {
@@ -417,7 +433,8 @@ fn validate_single_box_shadow_layer(
                     "place the color before or after all 2–4 length offsets",
                 ));
             }
-            // 第三个长度分量是模糊半径（blur-radius），CSS 禁止负字面量。
+            // 第三个长度分量是模糊半径（blur-radius），CSS 禁止负字面量；
+            // 第四个长度分量是扩散半径（spread-radius），按 CSS Backgrounds & Borders Level 3 允许负值。
             if length_count == 2 && !is_non_negative_length_value(item) {
                 return Err(unsupported(
                     "box-shadow",
@@ -444,7 +461,7 @@ fn validate_single_box_shadow_layer(
             "use `<offset-x> <offset-y> [<blur> [<spread>]] [<color>]`",
         ));
     }
-    if var_after_ended_run && color_count >= 1 && inset_count == 0 {
+    if var_after_ended_run && color_count >= 1 {
         return Err(unsupported(
             "box-shadow",
             raw_value,
@@ -532,6 +549,7 @@ pub(super) fn check_s01_transform(
             "use `none` or 2D `translate`, `scale`, and `rotate` functions",
         ));
     };
+    let mut deferred_err: Option<CapabilityError> = None;
     for item in items {
         match item {
             CssValue::Var { .. } => {}
@@ -610,54 +628,63 @@ pub(super) fn check_s01_transform(
                     | "scalez" | "translate3d" | "translatez" => return err_3d(),
                     "skew" => {
                         if (1..=2).contains(&args.len()) && args.iter().all(is_angle_value) {
-                            return Err(deferred(
+                            deferred_err.get_or_insert_with(|| {
+                                deferred(
+                                    "transform",
+                                    raw_value,
+                                    "S03",
+                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                )
+                            });
+                        } else {
+                            return Err(unsupported(
                                 "transform",
                                 raw_value,
-                                "S03",
-                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                "`skew()` expects 1 or 2 CSS angles",
+                                "use 2D `translate`, `scale`, or `rotate` in S01",
                             ));
                         }
-                        return Err(unsupported(
-                            "transform",
-                            raw_value,
-                            "`skew()` expects 1 or 2 CSS angles",
-                            "use 2D `translate`, `scale`, or `rotate` in S01",
-                        ));
                     }
                     "skewx" | "skewy" => {
                         if args.len() == 1 && is_angle_value(&args[0]) {
-                            return Err(deferred(
+                            deferred_err.get_or_insert_with(|| {
+                                deferred(
+                                    "transform",
+                                    raw_value,
+                                    "S03",
+                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                )
+                            });
+                        } else {
+                            return Err(unsupported(
                                 "transform",
                                 raw_value,
-                                "S03",
-                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                "`skewX()`/`skewY()` expects a single CSS angle",
+                                "use 2D `translate`, `scale`, or `rotate` in S01",
                             ));
                         }
-                        return Err(unsupported(
-                            "transform",
-                            raw_value,
-                            "`skewX()`/`skewY()` expects a single CSS angle",
-                            "use 2D `translate`, `scale`, or `rotate` in S01",
-                        ));
                     }
                     "matrix" => {
                         if args.len() == 6 && args.iter().all(is_finite_number) {
-                            return Err(deferred(
+                            deferred_err.get_or_insert_with(|| {
+                                deferred(
+                                    "transform",
+                                    raw_value,
+                                    "S03",
+                                    "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                                    Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                )
+                            });
+                        } else {
+                            return Err(unsupported(
                                 "transform",
                                 raw_value,
-                                "S03",
-                                "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
-                                Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                                "`matrix()` expects 6 finite numbers",
+                                "use 2D `translate`, `scale`, or `rotate` in S01",
                             ));
                         }
-                        return Err(unsupported(
-                            "transform",
-                            raw_value,
-                            "`matrix()` expects 6 finite numbers",
-                            "use 2D `translate`, `scale`, or `rotate` in S01",
-                        ));
                     }
                     _ => {
                         return Err(unsupported(
@@ -678,6 +705,9 @@ pub(super) fn check_s01_transform(
                 ));
             }
         }
+    }
+    if let Some(err) = deferred_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1013,14 +1043,28 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
     let mut saw_var = false;
     let mut deferred_err: Option<CapabilityError> = None;
     for item in items {
-        let is_time = matches!(
+        let is_time_dim = matches!(
             item,
             CssValue::Dimension {
                 value: v,
                 unit: Unit::S | Unit::Ms,
-            } if v.is_finite() && *v >= 0.0
-        ) || matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
-        if is_time {
+            } if v.is_finite()
+        );
+        let is_time_calc =
+            matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
+        if is_time_dim || is_time_calc {
+            // CSS Transitions Level 1：第 1 个 `<time>` 是非负 duration，第 2 个 `<time>` 是可负 delay。
+            if time_count == 0
+                && let CssValue::Dimension { value: v, .. } = item
+                && *v < 0.0
+            {
+                return Err(unsupported(
+                    "transition",
+                    raw_value,
+                    "`transition` duration cannot be negative",
+                    "use a non-negative duration such as `150ms`",
+                ));
+            }
             time_count += 1;
             if time_count == 2 {
                 deferred_err.get_or_insert_with(|| {

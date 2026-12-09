@@ -1015,12 +1015,20 @@ fn parse_declaration_list(
             }
             continue;
         }
-        let slice = trim_ws(&tokens[start..idx]);
+        let raw_slice = &tokens[start..idx];
         start = idx + 1;
-        if slice.is_empty() {
+        let Some(first_non_ws) = raw_slice
+            .iter()
+            .position(|t| !matches!(t.token, CssToken::Whitespace))
+        else {
             continue;
-        }
-        out.push(parse_single_declaration(src, slice, allow_important)?);
+        };
+        // 保留尾部空白供自定义属性区分 `--x:;`（空）与 `--x: ;`（单空格记号）。
+        out.push(parse_single_declaration(
+            src,
+            &raw_slice[first_non_ws..],
+            allow_important,
+        )?);
     }
     Ok(out)
 }
@@ -1051,14 +1059,24 @@ fn parse_single_declaration(
     } else {
         prop.to_ascii_lowercase()
     };
-    let rest = trim_ws(&tokens[1..]);
-    if !matches!(rest.first().map(|t| &t.token), Some(CssToken::Colon)) {
+    let after_prop = &tokens[1..];
+    let Some(colon_rel) = after_prop
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+    else {
+        return Err(ParseError::new(
+            format!("expected `:` after property `{property}`"),
+            prop_span.offset,
+        ));
+    };
+    if !matches!(after_prop[colon_rel].token, CssToken::Colon) {
         return Err(ParseError::new(
             format!("expected `:` after property `{property}`"),
             prop_span.offset,
         ));
     }
-    let mut value_tokens = trim_ws(&rest[1..]);
+    let raw_after_colon = &after_prop[colon_rel + 1..];
+    let mut value_tokens = trim_ws(raw_after_colon);
     let mut important = false;
     if value_tokens.len() >= 2 {
         let len = value_tokens.len();
@@ -1108,7 +1126,17 @@ fn parse_single_declaration(
             prop_span.offset,
         ));
     }
-    let raw_value = slice_source(src, value_tokens);
+    // 自定义属性中 `--x: ;`（含空白）是合法单空格记号，与完全空的 `--x:;` 语义不同。
+    let raw_value = if property.starts_with("--")
+        && value_tokens.is_empty()
+        && raw_after_colon
+            .first()
+            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
+    {
+        " ".to_owned()
+    } else {
+        slice_source(src, value_tokens)
+    };
     let value = parse_value_tokens(value_tokens)?;
     if !property.starts_with("--")
         && matches!(

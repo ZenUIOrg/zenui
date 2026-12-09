@@ -1,5 +1,6 @@
 //! Tailwind 内部 `--tw-*` 组合槽与任意值显式数据类型提示的能力校验。
 
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
@@ -7,7 +8,31 @@ use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value};
 use crate::order::AstNode;
 
-/// 校验 Tailwind 内部 `--tw-*` 组合槽，防止非法任意轴值或延后步骤配套工具借自定义属性绕过 S01 门禁。
+/// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
+/// 防止尾部 `;` 在 `parse_inline_style` 拆分空切片时被静默吸收。
+pub(crate) fn value_has_top_level_semicolon(val: &str) -> bool {
+    let Ok(tokens) = tokenize(val) else {
+        return true;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            CssToken::Semicolon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 校验全部 Tailwind 内部 `--tw-*` 组合槽（穷举覆盖 `TW_PROPERTIES` 全部 79 项），
+/// 防止非法任意轴值或延后/不支持特性借自定义属性绕过 S01 门禁。
 pub(crate) fn check_tailwind_internal_prop(
     property: &str,
     val: &str,
@@ -100,12 +125,86 @@ pub(crate) fn check_tailwind_internal_prop(
                 suggestion: None,
             },
         )),
+        "--tw-content" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "generated content (`content` / `::before` / `::after`) lands in step S03",
+                suggestion: Some("render an explicit child element in S01"),
+            },
+        )),
+        "--tw-ordinal"
+        | "--tw-slashed-zero"
+        | "--tw-numeric-figure"
+        | "--tw-numeric-spacing"
+        | "--tw-numeric-fraction" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S03",
+                reason: "`font-variant-numeric` typographic features land in step S03",
+                suggestion: None,
+            },
+        )),
+        "--tw-blur"
+        | "--tw-brightness"
+        | "--tw-contrast"
+        | "--tw-grayscale"
+        | "--tw-hue-rotate"
+        | "--tw-invert"
+        | "--tw-opacity"
+        | "--tw-saturate"
+        | "--tw-sepia"
+        | "--tw-drop-shadow"
+        | "--tw-drop-shadow-alpha"
+        | "--tw-drop-shadow-color"
+        | "--tw-drop-shadow-size" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S05",
+                reason: "filter layers and drop-shadow effects land in step S05",
+                suggestion: Some("use `opacity` or `color-mix()` in S01"),
+            },
+        )),
         "--tw-scroll-snap-strictness" => Err(CapabilityError::new(
             property.to_owned(),
             CapabilityStatus::Deferred {
                 step: "S06",
                 reason: "scroll-snap behaviors land in step S06",
                 suggestion: None,
+            },
+        )),
+        "--tw-backdrop-blur"
+        | "--tw-backdrop-brightness"
+        | "--tw-backdrop-contrast"
+        | "--tw-backdrop-grayscale"
+        | "--tw-backdrop-hue-rotate"
+        | "--tw-backdrop-invert"
+        | "--tw-backdrop-opacity"
+        | "--tw-backdrop-saturate"
+        | "--tw-backdrop-sepia" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S09",
+                reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
+                suggestion: Some(
+                    "use a translucent `background-color` via `color-mix(in oklab, ...)`",
+                ),
+            },
+        )),
+        "--tw-translate-z" | "--tw-rotate-x" | "--tw-rotate-y" | "--tw-rotate-z" => {
+            Err(CapabilityError::new(
+                property.to_owned(),
+                CapabilityStatus::Unsupported {
+                    reason: "3D transform composition slots are outside ZenUI's 2D paint transform model",
+                    suggestion: "use 2D `translate-x-*`/`translate-y-*`, `scale-*`, or `rotate-*` in S01",
+                },
+            ))
+        }
+        "--tw-pan-x" | "--tw-pan-y" | "--tw-pinch-zoom" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "browser `touch-action` gesture slots are not supported in ZenUI",
+                suggestion: "handle pointer and scroll gestures explicitly in ZenUI",
             },
         )),
         _ => Ok(false),
@@ -133,6 +232,15 @@ fn check_tw_slot_as_property(
     val: &str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
+    if value_has_top_level_semicolon(val) {
+        return Err(CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason: "Tailwind internal slot value cannot contain a top-level `;`",
+                suggestion: "provide a single valid CSS value without embedded `;`",
+            },
+        ));
+    }
     let text = format!("{target_prop}: {val}");
     let parsed = parse_inline_style(&text).map_err(|_| {
         CapabilityError::new(
@@ -145,13 +253,14 @@ fn check_tw_slot_as_property(
     })?;
     if parsed.len() != 1
         || !parsed[0].property.eq_ignore_ascii_case(target_prop)
+        || parsed[0].important
         || matches!(parsed[0].value, zenui_css::value::CssValue::Empty)
     {
         return Err(CapabilityError::new(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
                 reason: "Tailwind internal slot must contain exactly one valid CSS value",
-                suggestion: "provide a single valid CSS value without embedded `;`",
+                suggestion: "provide a single valid CSS value without embedded `;` or `!important`",
             },
         ));
     }
@@ -429,11 +538,12 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "border-right-width"
         | "border-bottom-width"
         | "border-left-width"
-        | "outline-width" => matches!(dt.as_str(), "length" | "line-width" | "number"),
+        | "outline-width" => matches!(dt.as_str(), "length" | "line-width"),
         "outline-offset" | "letter-spacing" | "text-underline-offset" => dt == "length",
-        "line-height" | "stroke-width" | "flex" => {
+        "line-height" | "stroke-width" => {
             matches!(dt.as_str(), "length" | "percentage" | "number")
         }
+        "flex" => dt == "number",
         "transition-duration" | "transition-delay" => dt == "time",
         "transition-timing-function" => {
             matches!(dt.as_str(), "easing-function" | "timing-function")
@@ -442,9 +552,7 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         "rotate" => dt == "angle",
         "opacity" | "scale" => matches!(dt.as_str(), "number" | "percentage"),
         "z-index" | "order" | "grid-column-start" | "grid-column-end" | "grid-row-start"
-        | "grid-row-end" | "grid-column" | "grid-row" => {
-            matches!(dt.as_str(), "integer" | "number" | "custom-ident")
-        }
+        | "grid-row-end" | "grid-column" | "grid-row" => dt == "integer",
         "flex-grow" | "flex-shrink" | "font-weight" => matches!(dt.as_str(), "number" | "integer"),
         "aspect-ratio" => matches!(dt.as_str(), "ratio" | "number"),
         "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {

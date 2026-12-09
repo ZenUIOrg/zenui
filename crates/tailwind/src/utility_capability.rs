@@ -15,8 +15,10 @@ use zenui_style::cascade::{
 use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
-use crate::utility_capability_slots::check_tailwind_internal_prop;
 pub(crate) use crate::utility_capability_slots::check_utility_data_type_hints;
+use crate::utility_capability_slots::{
+    check_tailwind_internal_prop, value_has_top_level_semicolon,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VariantCtx {
@@ -485,7 +487,13 @@ fn check_single_at_rule_prelude(
     let (kw, params) = extract_at_rule_prelude(raw, label, reason, suggestion)?;
     match kw.as_str() {
         "starting-style" => {
-            if !params.is_empty() {
+            let has_non_ws = tokenize(params)
+                .map(|toks| {
+                    toks.iter()
+                        .any(|t| !matches!(t.token, CssToken::Whitespace))
+                })
+                .unwrap_or(true);
+            if has_non_ws {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -999,6 +1007,15 @@ pub(crate) fn check_ast_nodes_capability(
                 }
 
                 let text = format!("{property}: {val}");
+                if value_has_top_level_semicolon(val) {
+                    return Err(CapabilityError::new(
+                        text,
+                        CapabilityStatus::Unsupported {
+                            reason: "utility declaration value cannot contain a top-level `;`",
+                            suggestion: "provide a single valid CSS value without embedded `;`",
+                        },
+                    ));
+                }
                 let parsed = parse_inline_style(&text).map_err(|_| {
                     CapabilityError::new(
                         text.clone(),
@@ -1010,6 +1027,7 @@ pub(crate) fn check_ast_nodes_capability(
                 })?;
                 if parsed.len() != 1
                     || !parsed[0].property.eq_ignore_ascii_case(property)
+                    || parsed[0].important
                     || (!property.starts_with("--")
                         && matches!(parsed[0].value, zenui_css::value::CssValue::Empty))
                 {
@@ -1017,7 +1035,7 @@ pub(crate) fn check_ast_nodes_capability(
                         text,
                         CapabilityStatus::Unsupported {
                             reason: "utility declaration must contain exactly one valid CSS property value",
-                            suggestion: "provide a single valid CSS value without embedded `;`",
+                            suggestion: "provide a single valid CSS value without embedded `;` or `!important` (use Tailwind's `!` modifier instead)",
                         },
                     ));
                 }

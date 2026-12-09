@@ -97,11 +97,6 @@ impl CustomPropId {
     pub const fn raw(self) -> u32 {
         self.0
     }
-
-    #[cfg(test)]
-    pub(crate) fn is_interned(name: &str) -> bool {
-        prop_interner().by_name.contains_key(name)
-    }
 }
 
 impl fmt::Debug for CustomPropId {

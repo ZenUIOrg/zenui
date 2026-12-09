@@ -135,6 +135,7 @@ struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
     index: HashMap<String, usize>,
     invalid_count: usize,
+    max_entries: usize,
 }
 
 impl VariantCache {
@@ -143,6 +144,7 @@ impl VariantCache {
             entries: Vec::new(),
             index: HashMap::new(),
             invalid_count: 0,
+            max_entries: MAX_CACHED_VARIANTS,
         }
     }
 
@@ -187,6 +189,10 @@ impl VariantCache {
             }
             return Some(Arc::clone(cached));
         }
+        // 缓存饱和后对未缓存的新变体闭默认返回 `None`，避免绕过 `raw_order` 导致级联排序丢失变体位掩码。
+        if self.entries.len() >= self.max_entries {
+            return None;
+        }
         let parsed = parse_variant_with_resolver(
             registry,
             raw,
@@ -201,21 +207,26 @@ impl VariantCache {
             },
         )
         .map(Arc::new);
-        let should_cache = match &parsed {
-            Some(_) => self.entries.len() < MAX_CACHED_VARIANTS,
+        match &parsed {
+            Some(_) => {
+                if self.entries.len() >= self.max_entries {
+                    return None;
+                }
+                let idx = self.entries.len();
+                self.entries.push((raw.to_owned(), parsed.clone()));
+                self.index.insert(raw.to_owned(), idx);
+            }
             None => {
-                depth == 0
-                    && self.entries.len() < MAX_CACHED_VARIANTS
+                if depth == 0
+                    && self.entries.len() < self.max_entries
                     && self.invalid_count < MAX_CACHED_INVALID_VARIANTS
+                {
+                    self.invalid_count += 1;
+                    let idx = self.entries.len();
+                    self.entries.push((raw.to_owned(), None));
+                    self.index.insert(raw.to_owned(), idx);
+                }
             }
-        };
-        if should_cache {
-            if parsed.is_none() {
-                self.invalid_count += 1;
-            }
-            let idx = self.entries.len();
-            self.entries.push((raw.to_owned(), parsed.clone()));
-            self.index.insert(raw.to_owned(), idx);
         }
         parsed
     }
@@ -576,5 +587,10 @@ impl DesignSystem {
             .iter()
             .map(|&raw| (raw.to_owned(), ranks.get(raw).copied()))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_variant_cache_limit_for_test(&mut self, limit: usize) {
+        self.variant_cache.max_entries = limit;
     }
 }

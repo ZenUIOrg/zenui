@@ -844,6 +844,8 @@ fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
             "duplicate raw-css id `{id}`"
         );
         let restricted = entry["restricted_css"].as_bool().unwrap();
+        // `restricted_css: false` 条目（例如 `raw-where-zero-specificity`）用于验证 `FullCascade`
+        // 档位下的完整选择器/特异性语义，有意不纳入 `css!` 受限选择器子集。
         let (profile, matrix) = if restricted {
             (SelectorProfile::Restricted, CapabilityMatrix::CURRENT)
         } else {
@@ -1249,4 +1251,151 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             .status,
         CapabilityStatus::Unsupported { .. }
     ));
+    assert!(
+        ds.compile_checked("object-[position:var(--x)]", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+
+    // 8. Round-11：拒绝任意值/内部槽尾部 `;` 与内嵌 `!important`；收紧数据类型提示；
+    // `@starting-style` 注释前奏按词法判空；全量 `--tw-*` 槽穷举拦截；变体缓存饱和闭默认。
+    for smuggled in [
+        "p-[10px;]",
+        "p-[10px!important]",
+        "[--x:1;]",
+        "[--x:1!important]",
+        "duration-[150ms;]",
+        "duration-[150ms!important]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(smuggled, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{smuggled}` must be Unsupported"
+        );
+    }
+    for valid_imp in ["p-4!", "p-[10px]!", "duration-[150ms]!", "[--x:1]!"] {
+        assert!(
+            ds.compile_checked(valid_imp, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{valid_imp}` should compile cleanly"
+        );
+    }
+
+    for bad_hint in [
+        "z-[number:var(--z)]",
+        "z-[custom-ident:var(--z)]",
+        "col-start-[custom-ident:var(--c)]",
+        "border-[number:var(--w)]",
+        "outline-[number:var(--w)]",
+        "flex-[length:var(--f)]",
+        "flex-[percentage:var(--f)]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_hint, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_hint}` must be Unsupported in CURRENT"
+        );
+    }
+    for ok_hint in [
+        "z-[integer:var(--z)]",
+        "border-[line-width:var(--w)]",
+        "flex-[number:var(--f)]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_hint, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_hint}` should be accepted in CURRENT"
+        );
+    }
+
+    assert!(matches!(
+        ds.compile_checked("[@starting-style/*note*/]:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("[@starting-style_screen]:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+
+    // 全量 79 个 `TW_PROPERTIES` 槽位均由 `check_tailwind_internal_prop` 显式分类，禁止落入未分类默认放行分支。
+    for def in crate::properties::TW_PROPERTIES {
+        let probe_val = def.initial_value.unwrap_or("1px");
+        let res = crate::utility_capability_slots::check_tailwind_internal_prop(
+            def.name,
+            probe_val,
+            CapabilityMatrix::CURRENT,
+        );
+        assert!(
+            !matches!(res, Ok(false)),
+            "Tailwind internal property `{}` fell through unclassified",
+            def.name
+        );
+    }
+    assert!(matches!(
+        ds.compile_checked("[--tw-saturate:50%]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S05", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("[--tw-backdrop-blur:4px]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S09", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("[--tw-content:'x']", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    assert!(matches!(
+        ds.compile_checked("[--tw-ordinal:ordinal]", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    for unsupported_tw_slot in [
+        "[--tw-translate-z:4px]",
+        "[--tw-rotate-x:45deg]",
+        "[--tw-pan-x:pan-x]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(unsupported_tw_slot, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{unsupported_tw_slot}` must be Unsupported in CURRENT"
+        );
+    }
+
+    // 变体缓存达到容量上限时，新未缓存变体闭默认返回 `None`，不会静默丢失变体位掩码并改写级联排序。
+    let mut capped = DesignSystem::new();
+    capped.set_variant_cache_limit_for_test(2);
+    assert!(capped.parse_variant("hover").is_some());
+    assert!(capped.parse_variant("focus").is_some());
+    assert!(capped.parse_variant("active").is_none());
+    assert!(capped.compile_candidate("active:p-4").is_none());
+    assert!(capped.compile_candidate("[&>.a]:p-4").is_none());
+    let order = capped.get_class_order(&["p-4", "hover:p-4", "focus:p-4", "active:p-4"]);
+    assert_eq!(order[0].1, Some(0));
+    assert!(order[1].1.is_some());
+    assert!(order[2].1.is_some());
+    assert_eq!(order[3].1, None);
 }

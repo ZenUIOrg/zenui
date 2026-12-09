@@ -25,8 +25,9 @@ fn parses_color_mix_oklch_var_and_calc() {
         fallback,
         CssValue::Var {
             ref name,
-            fallback: Some(_)
-        } if name == "--radius"
+            fallback: Some(_),
+            fallback_raw: Some(ref raw),
+        } if name == "--radius" && raw == " 8px"
     ));
 }
 
@@ -135,4 +136,41 @@ fn validates_channel_color_grammars_strictly() {
     assert!(parse_value("calc(10px+ 5px)").is_err());
     assert!(parse_value("calc(10px +(5px))").is_err());
     assert!(parse_value("calc((10px)-(5px))").is_err());
+}
+
+#[test]
+fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
+    let unspaced = parse_value("calc(var(--x, 1px+2px))").unwrap();
+    let spaced = parse_value("calc(var(--x, 1px + 2px))").unwrap();
+    let commented = parse_value("calc(var(--x, 1px/*c*/+2px))").unwrap();
+    assert_ne!(unspaced, spaced);
+    assert_eq!(unspaced, commented);
+
+    let CssValue::Calc(CalcExpr::Var {
+        fallback_raw: Some(raw_unspaced),
+        ..
+    }) = &unspaced
+    else {
+        panic!("expected CalcExpr::Var with fallback_raw");
+    };
+    let CssValue::Calc(CalcExpr::Var {
+        fallback_raw: Some(raw_spaced),
+        ..
+    }) = &spaced
+    else {
+        panic!("expected CalcExpr::Var with fallback_raw");
+    };
+    assert_eq!(raw_spaced, " 1px + 2px");
+    assert_eq!(
+        tokenize(raw_unspaced).unwrap().len(),
+        tokenize(" 1px+2px").unwrap().len()
+    );
+    // 代换回 `calc(...)` 时未留白版本非法、留白版本合法。
+    assert!(parse_value(&format!("calc({raw_unspaced})")).is_err());
+    assert!(parse_value(&format!("calc({raw_spaced})")).is_ok());
+
+    // 区分 `var(--x,)`（空回退）与 `var(--x, )`（单空格回退）。
+    let empty_fb = parse_value("var(--x,)").unwrap();
+    let space_fb = parse_value("var(--x, )").unwrap();
+    assert_ne!(empty_fb, space_fb);
 }

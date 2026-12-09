@@ -1,4 +1,4 @@
-//! S01 能力矩阵的属性值级、简写分量与规则条件校验。
+//! S01 能力矩阵的属性值级与简写分量校验。
 //!
 //! 本模块对 [`super::capability::CapabilityMatrix::CURRENT`] 放行的全部 S01 标准属性执行
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
@@ -9,8 +9,10 @@ use zenui_css::value::{CssColor, CssValue, ListSeparator};
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{CalcExpected, check_calc_type};
 pub(super) use super::capability_calc::{
-    is_angle_unit, is_angle_value, is_length_percentage, is_length_unit, is_length_value,
-    is_non_negative_length_percentage, is_non_negative_length_value, is_time_unit,
+    TimingStatus, as_ident_lower, classify_timing_function, is_angle_value, is_border_width_token,
+    is_color_value, is_finite_number, is_integer_value, is_length_percentage, is_length_unit,
+    is_length_value, is_non_negative_length_percentage, is_non_negative_length_value,
+    is_number_or_percentage, is_time_unit, space_items,
 };
 use super::capability_paint::{
     check_s01_animation, check_s01_background, check_s01_border_color, check_s01_border_radius,
@@ -49,264 +51,6 @@ pub(super) fn deferred(
             suggestion,
         },
     )
-}
-
-pub(super) fn as_ident_lower(v: &CssValue) -> Option<String> {
-    match v {
-        CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
-        _ => None,
-    }
-}
-
-pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
-    match v {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => Some(items.as_slice()),
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            ..
-        }
-        | CssValue::Empty => None,
-        other => Some(std::slice::from_ref(other)),
-    }
-}
-
-fn is_color_num_pct_channel(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
-        || matches!(v, CssValue::Var { .. })
-        || as_ident_lower(v).as_deref() == Some("none")
-}
-
-fn is_color_angle_num_channel(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Dimension { value, unit } if value.is_finite() && is_angle_unit(unit))
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Angle, true) || check_calc_type(expr, CalcExpected::Number, true))
-        || matches!(v, CssValue::Var { .. })
-        || as_ident_lower(v).as_deref() == Some("none")
-}
-
-fn check_three_channel_fn(
-    args: &[CssValue],
-    c1: fn(&CssValue) -> bool,
-    c2: fn(&CssValue) -> bool,
-    c3: fn(&CssValue) -> bool,
-) -> bool {
-    let [single] = args else {
-        return false;
-    };
-    let Some(items) = space_items(single) else {
-        return false;
-    };
-    match items {
-        [a, b, c] => c1(a) && c2(b) && c3(c),
-        [a, b, c, CssValue::Delim('/'), alpha] => {
-            c1(a) && c2(b) && c3(c) && is_color_num_pct_channel(alpha)
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn is_color_value(v: &CssValue) -> bool {
-    let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
-    let check_opt_mix_pct = |p: Option<&CssValue>| {
-        p.is_none_or(|v| {
-            matches!(v, CssValue::Percentage(pct) if pct.is_finite())
-                || matches!(v, CssValue::Var { .. })
-                || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Percentage, true))
-        })
-    };
-    match v {
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            is_color_value(&left.color)
-                && is_color_value(&right.color)
-                && check_opt_mix_pct(left.percentage.as_ref())
-                && check_opt_mix_pct(right.percentage.as_ref())
-        }
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            is_color_num_pct_channel(r)
-                && is_color_num_pct_channel(g)
-                && is_color_num_pct_channel(b)
-                && check_opt_alpha(alpha.as_deref())
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
-            is_color_angle_num_channel(h)
-                && is_color_num_pct_channel(s)
-                && is_color_num_pct_channel(l)
-                && check_opt_alpha(alpha.as_deref())
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            is_color_num_pct_channel(l)
-                && is_color_num_pct_channel(c)
-                && is_color_angle_num_channel(h)
-                && check_opt_alpha(alpha.as_deref())
-        }
-        CssValue::Color(_) | CssValue::Var { .. } => true,
-        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
-            "oklab" | "lab" => check_three_channel_fn(
-                args,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-            ),
-            "lch" => check_three_channel_fn(
-                args,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-                is_color_angle_num_channel,
-            ),
-            "hwb" => check_three_channel_fn(
-                args,
-                is_color_angle_num_channel,
-                is_color_num_pct_channel,
-                is_color_num_pct_channel,
-            ),
-            "color" => {
-                let [single] = args.as_slice() else {
-                    return false;
-                };
-                let Some(items) = space_items(single) else {
-                    return false;
-                };
-                let valid_space = |s: &CssValue| {
-                    matches!(
-                        as_ident_lower(s).as_deref(),
-                        Some(
-                            "srgb"
-                                | "srgb-linear"
-                                | "display-p3"
-                                | "a98-rgb"
-                                | "prophoto-rgb"
-                                | "rec2020"
-                                | "xyz"
-                                | "xyz-d50"
-                                | "xyz-d65"
-                        )
-                    )
-                };
-                match items {
-                    [space, a, b, c] => {
-                        valid_space(space)
-                            && is_color_num_pct_channel(a)
-                            && is_color_num_pct_channel(b)
-                            && is_color_num_pct_channel(c)
-                    }
-                    [space, a, b, c, CssValue::Delim('/'), alpha] => {
-                        valid_space(space)
-                            && is_color_num_pct_channel(a)
-                            && is_color_num_pct_channel(b)
-                            && is_color_num_pct_channel(c)
-                            && is_color_num_pct_channel(alpha)
-                    }
-                    _ => false,
-                }
-            }
-            "light-dark" => args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-pub(super) fn is_border_width_token(v: &CssValue) -> bool {
-    is_non_negative_length_value(v)
-        || matches!(
-            as_ident_lower(v).as_deref(),
-            Some("thin" | "medium" | "thick")
-        )
-}
-
-pub(super) fn is_finite_number(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
-        || matches!(v, CssValue::Var { .. })
-}
-
-pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
-        || matches!(v, CssValue::Var { .. })
-}
-
-pub(super) fn is_integer_value(v: &CssValue) -> bool {
-    matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0)
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
-        || matches!(v, CssValue::Var { .. })
-}
-
-/// 缓动函数在 S01 能力矩阵中的分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TimingStatus {
-    /// S01 支持的连续缓动曲线（关键字、`cubic-bezier(...)` 或 `var(...)`）。
-    Supported,
-    /// 语法合法的阶跃缓动（`step-start`、`step-end`、`steps(...)`），延后至 S06。
-    DeferredSteps,
-    /// 非法缓动语法或越界参数。
-    Unsupported,
-}
-
-pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
-    match v {
-        CssValue::Var { .. } => TimingStatus::Supported,
-        CssValue::Ident(kw) => match kw.to_ascii_lowercase().as_str() {
-            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" => TimingStatus::Supported,
-            "step-start" | "step-end" => TimingStatus::DeferredSteps,
-            _ => TimingStatus::Unsupported,
-        },
-        CssValue::Function { name, args } => match name.to_ascii_lowercase().as_str() {
-            "cubic-bezier" => {
-                if args.len() != 4 || !args.iter().all(is_finite_number) {
-                    return TimingStatus::Unsupported;
-                }
-                for x in [&args[0], &args[2]] {
-                    if let CssValue::Number(n) = x
-                        && !(0.0..=1.0).contains(n)
-                    {
-                        return TimingStatus::Unsupported;
-                    }
-                }
-                TimingStatus::Supported
-            }
-            "steps" => {
-                if !(1..=2).contains(&args.len()) {
-                    return TimingStatus::Unsupported;
-                }
-                let count_ok = match &args[0] {
-                    CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 1.0,
-                    CssValue::Calc(e) => check_calc_type(e, CalcExpected::Number, true),
-                    CssValue::Var { .. } => true,
-                    _ => false,
-                };
-                if !count_ok {
-                    return TimingStatus::Unsupported;
-                }
-                if let Some(pos) = args.get(1) {
-                    let Some(kw) = as_ident_lower(pos) else {
-                        return TimingStatus::Unsupported;
-                    };
-                    if !matches!(
-                        kw.as_str(),
-                        "jump-start" | "jump-end" | "jump-none" | "jump-both" | "start" | "end"
-                    ) {
-                        return TimingStatus::Unsupported;
-                    }
-                    if kw == "jump-none"
-                        && let CssValue::Number(n) = &args[0]
-                        && *n < 2.0
-                    {
-                        return TimingStatus::Unsupported;
-                    }
-                }
-                TimingStatus::DeferredSteps
-            }
-            _ => TimingStatus::Unsupported,
-        },
-        _ => TimingStatus::Unsupported,
-    }
 }
 
 fn check_keyword_allowlist(
@@ -1024,8 +768,16 @@ fn check_s01_text_decoration(
         ));
     }
 
-    // `text-decoration` 简写按槽位唯一性校验（不重复的 line 关键字或单个 `none`、至多一个 style/color/thickness）。
+    // `text-decoration` 简写按槽位唯一性与 line 连续性校验：
+    // CSS Text Decoration 要求 `<'text-decoration-line'>` 关键字必须构成连续片段，不可被 style/color/thickness 拆散。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LineRun {
+        NotStarted,
+        Active,
+        Ended,
+    }
     let mut seen_lines = [false; 4];
+    let mut line_run = LineRun::NotStarted;
     let mut saw_none = false;
     let mut saw_style = false;
     let mut saw_color = false;
@@ -1049,6 +801,14 @@ fn check_s01_text_decoration(
                     continue;
                 }
                 "underline" | "overline" | "line-through" | "blink" => {
+                    if line_run == LineRun::Ended {
+                        return Err(unsupported(
+                            prop_name,
+                            raw_value,
+                            "`text-decoration` line keywords must form a single contiguous run",
+                            "place line keywords adjacent to each other without splitting them by style, color, or thickness",
+                        ));
+                    }
                     let idx = match kw.as_str() {
                         "underline" => 0,
                         "overline" => 1,
@@ -1065,6 +825,7 @@ fn check_s01_text_decoration(
                         ));
                     }
                     seen_lines[idx] = true;
+                    line_run = LineRun::Active;
                     continue;
                 }
                 "solid" | "double" | "dotted" | "dashed" | "wavy" => {
@@ -1075,6 +836,9 @@ fn check_s01_text_decoration(
                             "duplicate style keyword in `text-decoration`",
                             "specify at most one decoration style",
                         ));
+                    }
+                    if line_run == LineRun::Active {
+                        line_run = LineRun::Ended;
                     }
                     saw_style = true;
                     continue;
@@ -1088,6 +852,9 @@ fn check_s01_text_decoration(
                             "specify at most one decoration thickness",
                         ));
                     }
+                    if line_run == LineRun::Active {
+                        line_run = LineRun::Ended;
+                    }
                     saw_thickness = true;
                     continue;
                 }
@@ -1095,10 +862,16 @@ fn check_s01_text_decoration(
             }
         }
         if !saw_color && is_color_value(it) {
+            if line_run == LineRun::Active {
+                line_run = LineRun::Ended;
+            }
             saw_color = true;
             continue;
         }
         if !saw_thickness && is_non_negative_length_percentage(it) {
+            if line_run == LineRun::Active {
+                line_run = LineRun::Ended;
+            }
             saw_thickness = true;
             continue;
         }
@@ -1401,6 +1174,11 @@ fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), CapabilityErr
 }
 
 fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+    let is_positive_num = |v: &CssValue| {
+        matches!(v, CssValue::Number(n) if n.is_finite() && *n > 0.0)
+            || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+            || matches!(v, CssValue::Var { .. })
+    };
     if as_ident_lower(value).as_deref() == Some("auto")
         || matches!(value, CssValue::Number(n) if n.is_finite() && *n > 0.0)
         || matches!(
@@ -1413,6 +1191,32 @@ fn check_s01_aspect_ratio(value: &CssValue, raw_value: &str) -> Result<(), Capab
         || matches!(value, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
     {
         return Ok(());
+    }
+    // CSS Sizing Level 4：`auto <ratio>` 与 `<ratio> auto`（替换元素优先固有比例、缺失时回退给定比例）合法，延后至 S02。
+    if let Some(items) = space_items(value) {
+        let is_ratio_slice = |slice: &[CssValue]| match slice {
+            [single] => is_positive_num(single),
+            [num, CssValue::Delim('/'), den] => is_positive_num(num) && is_positive_num(den),
+            _ => false,
+        };
+        let is_auto_and_ratio = match items {
+            [first, rest @ ..] if as_ident_lower(first).as_deref() == Some("auto") => {
+                is_ratio_slice(rest)
+            }
+            [rest @ .., last] if as_ident_lower(last).as_deref() == Some("auto") => {
+                is_ratio_slice(rest)
+            }
+            _ => false,
+        };
+        if is_auto_and_ratio {
+            return Err(deferred(
+                "aspect-ratio",
+                raw_value,
+                "S02",
+                "`auto <ratio>` intrinsic-fallback `aspect-ratio` lands in step S02 (S01 supports `auto` or a single ratio)",
+                Some("use `auto` or an explicit ratio such as `16 / 9` in S01"),
+            ));
+        }
     }
     Err(unsupported(
         "aspect-ratio",

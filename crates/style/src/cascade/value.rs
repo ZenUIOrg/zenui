@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use zenui_css::parser::ParsedDeclaration;
 use zenui_css::value::{
     CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, CssWideKeyword, ListSeparator,
-    SystemColor, Unit, lookup_named_color_index, named_color_by_index,
+    SystemColor, Unit, canonicalize_raw_tokens, lookup_named_color_index, named_color_by_index,
 };
 
 use super::property::{
@@ -317,8 +317,22 @@ impl ValuePoolId {
         let pool = value_pool();
         pool.values
             .get(self.0 as usize)
-            .cloned()
             .expect("ValuePoolId is always minted by the pool")
+            .css_value()
+            .clone()
+    }
+
+    /// 若本槽位驻留的是带记号保真文本的自定义属性值，取回规范化后的原始记号串。
+    pub fn raw_custom_text(self) -> Option<String> {
+        let pool = value_pool();
+        match pool
+            .values
+            .get(self.0 as usize)
+            .expect("ValuePoolId is always minted by the pool")
+        {
+            PoolEntry::Css(_) => None,
+            PoolEntry::Custom { raw, .. } => Some(raw.clone()),
+        }
     }
 }
 
@@ -353,6 +367,8 @@ pub enum Value {
     Calc(ValuePoolId),
     /// 驻留的复合值（`oklch()`、`color-mix()`、列表、字符串、函数或自定义单位）。
     Complex(ValuePoolId),
+    /// 驻留的自定义属性值（同时保留解析后的 [`CssValue`] 与记号邻接保真原文，供 `var()` 代换使用）。
+    CustomRaw(ValuePoolId),
 }
 
 impl Value {
@@ -437,6 +453,27 @@ impl Value {
         }
     }
 
+    /// 把自定义属性的 [`CssValue`] 与原始声明文本一起驻留，保留记号间空白边界（如 `1px+2px` 与 `1px + 2px`）。
+    ///
+    /// # Errors
+    ///
+    /// 遇到 `NaN` 数值或复杂值驻留池满时返回 [`DeclInternError`]。
+    pub fn try_from_custom(css: &CssValue, raw_value: &str) -> Result<Self, DeclInternError> {
+        if matches!(css, CssValue::Empty) && raw_value.is_empty() {
+            return Ok(Self::Empty);
+        }
+        Ok(Self::CustomRaw(intern_custom_value(css, raw_value)?))
+    }
+
+    /// 若本值是经 [`Self::try_from_custom`] 或 [`Decl::try_from_parsed`] 驻留的自定义属性值，
+    /// 返回其保留记号邻接与空白边界的规范化文本，供 `var()` 代换进 `calc()` 等上下文复解析。
+    pub fn raw_custom_text(self) -> Option<String> {
+        match self {
+            Self::CustomRaw(id) => id.raw_custom_text(),
+            _ => None,
+        }
+    }
+
     /// 还原为符号保留的 [`CssValue`]，供 resolve 阶段求值。
     pub fn to_css_value(self) -> CssValue {
         match self {
@@ -459,9 +496,11 @@ impl Value {
                 numerator: f64::from(n.to_f32()),
                 denominator: f64::from(d.to_f32()),
             },
-            Self::Ident(id) | Self::Var(id) | Self::Calc(id) | Self::Complex(id) => {
-                id.to_css_value()
-            }
+            Self::Ident(id)
+            | Self::Var(id)
+            | Self::Calc(id)
+            | Self::Complex(id)
+            | Self::CustomRaw(id) => id.to_css_value(),
         }
     }
 }
@@ -510,7 +549,11 @@ impl Decl {
             };
             Some(std_prop)
         };
-        let value = Value::try_from_css(&decl.value)?;
+        let value = if std_prop.is_none() {
+            Value::try_from_custom(&decl.value, &decl.raw_value)?
+        } else {
+            Value::try_from_css(&decl.value)?
+        };
         let property = match std_prop {
             Some(p) => PropertyId::Standard(p),
             None => PropertyId::Custom(CustomPropId::try_intern(&decl.property)?),
@@ -531,9 +574,22 @@ const _: () = {
     assert_copy_eq_hash::<Decl>();
 };
 
+enum PoolEntry {
+    Css(CssValue),
+    Custom { value: CssValue, raw: String },
+}
+
+impl PoolEntry {
+    fn css_value(&self) -> &CssValue {
+        match self {
+            Self::Css(v) | Self::Custom { value: v, .. } => v,
+        }
+    }
+}
+
 struct ValuePool {
     by_key: HashMap<String, u32>,
-    values: Vec<CssValue>,
+    values: Vec<PoolEntry>,
 }
 
 static VALUE_POOL: OnceLock<Mutex<ValuePool>> = OnceLock::new();
@@ -561,7 +617,31 @@ fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
         return Err(DeclInternError::ValueCapacity);
     }
     let id = pool.values.len() as u32;
-    pool.values.push(value.clone());
+    pool.values.push(PoolEntry::Css(value.clone()));
+    pool.by_key.insert(key, id);
+    Ok(ValuePoolId(id))
+}
+
+fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
+    use std::fmt::Write;
+    // 先编码 AST 校验有限数值，确保含 `NaN` 的自定义属性与标准属性同样被拒绝且不污染驻留表。
+    let mut css_key = String::new();
+    encode_css_value(value, &mut css_key)?;
+    let canonical_raw = canonicalize_raw_tokens(raw_value).unwrap_or_else(|_| raw_value.to_owned());
+    let mut key = String::with_capacity(canonical_raw.len() + css_key.len() + 16);
+    let _ = write!(key, "RAW:{}:{canonical_raw}|{css_key}", canonical_raw.len());
+    let mut pool = value_pool();
+    if let Some(&id) = pool.by_key.get(&key) {
+        return Ok(ValuePoolId(id));
+    }
+    if pool.values.len() >= MAX_INTERNED_VALUES {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    let id = pool.values.len() as u32;
+    pool.values.push(PoolEntry::Custom {
+        value: value.clone(),
+        raw: canonical_raw,
+    });
     pool.by_key.insert(key, id);
     Ok(ValuePoolId(id))
 }
@@ -606,13 +686,22 @@ fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternEr
             let _ = write!(out, ":{}:{u};", u.len());
         }
         CssValue::Color(c) => encode_color(c, out)?,
-        CssValue::Var { name, fallback } => {
+        CssValue::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
             let _ = write!(out, "V{}:{name}(", name.len());
             if let Some(fb) = fallback {
                 out.push('1');
                 encode_css_value(fb, out)?;
             } else {
                 out.push('0');
+            }
+            if let Some(raw) = fallback_raw {
+                let _ = write!(out, "|R{}:{raw}", raw.len());
+            } else {
+                out.push_str("|R0");
             }
             out.push(')');
         }
@@ -757,9 +846,18 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
             let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }
-        CalcExpr::Var { name, fallback } => {
+        CalcExpr::Var {
+            name,
+            fallback,
+            fallback_raw,
+        } => {
             let _ = write!(out, "v{}:{name}(", name.len());
             encode_opt_value(fallback.as_deref(), out)?;
+            if let Some(raw) = fallback_raw {
+                let _ = write!(out, "|R{}:{raw}", raw.len());
+            } else {
+                out.push_str("|R0");
+            }
             out.push(')');
         }
         CalcExpr::Neg(a) => {

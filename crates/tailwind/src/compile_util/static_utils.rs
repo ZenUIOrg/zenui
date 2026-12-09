@@ -496,7 +496,7 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("--tw-pan-x", "pan-x"),
             AstNode::decl(
                 "touch-action",
-                "var(--tw-pan-x,) var(--tw-pan-y,) var(--tw-pinch-zoom,)",
+                "var(--tw-pan-x, ) var(--tw-pan-y, ) var(--tw-pinch-zoom, )",
             ),
         ],
         "snap-x" => d("scroll-snap-type", "x var(--tw-scroll-snap-strictness)"),
@@ -551,7 +551,7 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         ],
         "transform-gpu" => d(
             "transform",
-            "translateZ(0) var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,)",
+            "translateZ(0) var(--tw-rotate-x, ) var(--tw-rotate-y, ) var(--tw-rotate-z, ) var(--tw-skew-x, ) var(--tw-skew-y, )",
         ),
         "transform-none" => d("transform", "none"),
         "translate-none" => d("translate", "none"),
@@ -657,6 +657,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
 }
 
 pub(super) const BOX_SHADOW_VALUE: &str = "var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)";
-pub(super) const FILTER_VALUE: &str = "var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,)";
-pub(super) const TRANSFORM_VALUE: &str = "var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,)";
-const FONT_VARIANT_NUMERIC_VALUE: &str = "var(--tw-ordinal,) var(--tw-slashed-zero,) var(--tw-numeric-figure,) var(--tw-numeric-spacing,) var(--tw-numeric-fraction,)";
+pub(super) const FILTER_VALUE: &str = "var(--tw-blur, ) var(--tw-brightness, ) var(--tw-contrast, ) var(--tw-grayscale, ) var(--tw-hue-rotate, ) var(--tw-invert, ) var(--tw-saturate, ) var(--tw-sepia, ) var(--tw-drop-shadow, )";
+pub(super) const TRANSFORM_VALUE: &str = "var(--tw-rotate-x, ) var(--tw-rotate-y, ) var(--tw-rotate-z, ) var(--tw-skew-x, ) var(--tw-skew-y, )";
+const FONT_VARIANT_NUMERIC_VALUE: &str = "var(--tw-ordinal, ) var(--tw-slashed-zero, ) var(--tw-numeric-figure, ) var(--tw-numeric-spacing, ) var(--tw-numeric-fraction, )";
