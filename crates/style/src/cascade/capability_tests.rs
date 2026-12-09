@@ -1013,4 +1013,58 @@ fn round12_box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(
         &parse_supports_condition("(color: var(--x,,))", SelectorProfile::Restricted).unwrap()
     ));
+
+    // Round-15：整数上下文 `calc()` 拒绝非有限/越界常量结果（保留动态 `var()` 与长度 `calc(infinity * 1px)`），
+    // `animation` 拒绝明显非法字面量并保留合法延后简写。
+    for bad_r15 in [
+        "z-index: calc(infinity)",
+        "z-index: calc(-infinity)",
+        "z-index: calc(infinity - infinity)",
+        "grid-template-columns: repeat(calc(infinity), 1fr)",
+        "grid-template-columns: repeat(calc(0), 1fr)",
+        "grid-template-columns: repeat(calc(-1), 1fr)",
+        "grid-column-start: calc(infinity)",
+        "grid-column-start: calc(0)",
+        "grid-column: span calc(0)",
+        "transition-timing-function: steps(calc(infinity))",
+        "transition-timing-function: steps(calc(0))",
+        "transition-timing-function: steps(calc(1), jump-none)",
+        "animation: 123px",
+        "animation: #fff",
+        "animation: -1s fade",
+        "animation: steps(2.0) 1s fade",
+    ] {
+        assert!(
+            matches!(
+                check_decl(bad_r15).unwrap_err().status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_r15}` must be Unsupported in CURRENT"
+        );
+    }
+    for ok_r15 in [
+        "border-radius: calc(infinity * 1px)",
+        "z-index: calc(2.0)",
+        "z-index: calc(var(--z) + 1)",
+        "grid-template-columns: repeat(calc(2.0), 1fr)",
+        "grid-template-columns: repeat(calc(var(--cols) + 1), 1fr)",
+        "grid-column-start: calc(2.5)",
+    ] {
+        assert!(check_decl(ok_r15).is_ok(), "`{ok_r15}` should pass CURRENT");
+    }
+    for def_s06 in [
+        "transition-timing-function: steps(calc(2.0))",
+        "transition-timing-function: steps(calc(2), jump-none)",
+        "animation: fade-in 300ms ease-in-out infinite",
+        "animation: var(--animate-bounce)",
+        "animation: spin 1s linear infinite, pulse 2s ease",
+    ] {
+        assert!(
+            matches!(
+                check_decl(def_s06).unwrap_err().status,
+                CapabilityStatus::Deferred { step: "S06", .. }
+            ),
+            "`{def_s06}` should be Deferred(S06)"
+        );
+    }
 }

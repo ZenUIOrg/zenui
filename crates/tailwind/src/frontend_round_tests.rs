@@ -548,4 +548,59 @@ fn round8_variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{invalid_outline_literal}` must be rejected in CURRENT"
         );
     }
+
+    // 12. Round-15：`text-*` 全部字号提示在 CURRENT 与前端路由一致；`auto-rows-*`/`auto-cols-*` 任意值与间距倍率可用；
+    //     整数 `calc(infinity)` 与非法 `animate-[123px]` 在 CURRENT 被拒绝。
+    for (cls, expected_prop, expected_val) in [
+        ("text-[size:16px]", "font-size", "16px"),
+        ("text-(size:--fs)", "font-size", "var(--fs)"),
+        ("text-[absolute-size:var(--fs)]", "font-size", "var(--fs)"),
+        ("text-(absolute-size:--fs)", "font-size", "var(--fs)"),
+        ("text-[relative-size:var(--fs)]", "font-size", "var(--fs)"),
+        ("text-(relative-size:--fs)", "font-size", "var(--fs)"),
+        ("auto-rows-[200px]", "grid-auto-rows", "200px"),
+        ("auto-cols-[200px]", "grid-auto-columns", "200px"),
+        (
+            "auto-rows-[minmax(0,2fr)]",
+            "grid-auto-rows",
+            "minmax(0,2fr)",
+        ),
+        ("auto-rows-(--row)", "grid-auto-rows", "var(--row)"),
+        (
+            "auto-cols-4",
+            "grid-auto-columns",
+            "calc(var(--spacing) * 4)",
+        ),
+    ] {
+        let compiled = ds
+            .compile_checked(cls, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{cls}` should compile in CURRENT"));
+        assert!(
+            compiled.nodes.iter().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == expected_prop && v == expected_val
+            )),
+            "`{cls}` should emit `{expected_prop}: {expected_val}`, got {:?}",
+            compiled.nodes
+        );
+    }
+    for bad_r15_tw in [
+        "text-[absolute-size:large]",
+        "auto-rows-[color:var(--row)]",
+        "z-[calc(infinity)]",
+        "grid-cols-[repeat(calc(infinity),1fr)]",
+        "animate-[123px]",
+    ] {
+        assert!(
+            matches!(
+                ds.compile_checked(bad_r15_tw, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{bad_r15_tw}` must be Unsupported in CURRENT"
+        );
+    }
 }

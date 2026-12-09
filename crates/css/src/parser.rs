@@ -8,7 +8,9 @@ use crate::at_rule::{
     ContainerQuery, KeyframeStop, KeyframesRule, MediaQueryList, PropertyRule, SupportsCondition,
     parse_container_query, parse_media_query_list, parse_supports_condition,
 };
-use crate::lexer::{CssToken, MacroToken, ParseError, SpannedToken, tokenize, tokens_to_css};
+use crate::lexer::{
+    CssToken, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
+};
 use crate::selector::{
     Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
     SelectorProfile, SimpleSelector, parse_selector_list,
@@ -84,7 +86,8 @@ pub struct ParsedSheet {
     pub rules: Vec<ParsedRule>,
     /// 样式规则选择器声明的 class hook（按首次出现去重）。
     pub hooks: Vec<String>,
-    /// `FullCascade` 下 `@layer a, b, c;` 或 `@layer name { … }` 声明的层顺序。
+    /// `FullCascade` 下 `@layer a, b, c;` 或 `@layer name { … }` 声明的限定层名（按首次声明顺序；
+    /// 段内特殊字符经 CSS 标识符转义，消费方按未转义 `.` 切分即可重建层级优先级）。
     pub layer_order: Vec<String>,
 }
 
@@ -812,7 +815,7 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
                         tok.span.offset,
                     ));
                 };
-                name.push_str(s);
+                name.push_str(&crate::at_rule::escape_css_ident(s));
                 expect_ident = false;
             } else if matches!(tok.token, CssToken::Delim('.')) {
                 name.push('.');
@@ -1377,43 +1380,45 @@ fn take_prelude_and_block<'a>(
     start_offset: usize,
 ) -> Result<PreludeAndBlock<'a>, ParseError> {
     let prelude_start = *pos;
-    let mut depth = 0usize;
+    let mut stack = Vec::new();
     while *pos < tokens.len() {
-        match tokens[*pos].token {
-            CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
-            CssToken::Semicolon if depth == 0 => {
-                let prelude_tokens = &tokens[prelude_start..*pos];
-                let prelude = slice_source_ref(src, prelude_tokens);
-                *pos += 1;
-                return Ok((prelude_tokens, prelude, None));
-            }
-            CssToken::LeftBrace if depth == 0 => {
-                let prelude_tokens = &tokens[prelude_start..*pos];
-                let prelude = slice_source_ref(src, prelude_tokens);
-                let brace_offset = tokens[*pos].span.offset;
-                *pos += 1;
-                let body_start = *pos;
-                let mut brace_depth = 1usize;
-                while *pos < tokens.len() {
-                    match tokens[*pos].token {
-                        CssToken::LeftBrace => brace_depth += 1,
-                        CssToken::RightBrace => {
-                            brace_depth -= 1;
-                            if brace_depth == 0 {
-                                let block = &tokens[body_start..*pos];
-                                *pos += 1;
-                                return Ok((prelude_tokens, prelude, Some(block)));
-                            }
-                        }
-                        _ => {}
-                    }
+        if stack.is_empty() {
+            match tokens[*pos].token {
+                CssToken::Semicolon => {
+                    let prelude_tokens = &tokens[prelude_start..*pos];
+                    let prelude = slice_source_ref(src, prelude_tokens);
                     *pos += 1;
+                    return Ok((prelude_tokens, prelude, None));
                 }
-                return Err(ParseError::new("unterminated `{` block", brace_offset));
+                CssToken::LeftBrace => {
+                    let prelude_tokens = &tokens[prelude_start..*pos];
+                    let prelude = slice_source_ref(src, prelude_tokens);
+                    let brace_offset = tokens[*pos].span.offset;
+                    *pos += 1;
+                    let body_start = *pos;
+                    let mut brace_depth = 1usize;
+                    while *pos < tokens.len() {
+                        match tokens[*pos].token {
+                            CssToken::LeftBrace => brace_depth += 1,
+                            CssToken::RightBrace => {
+                                brace_depth -= 1;
+                                if brace_depth == 0 {
+                                    let block = &tokens[body_start..*pos];
+                                    *pos += 1;
+                                    return Ok((prelude_tokens, prelude, Some(block)));
+                                }
+                            }
+                            _ => {}
+                        }
+                        *pos += 1;
+                    }
+                    return Err(ParseError::new("unterminated `{` block", brace_offset));
+                }
+                _ => {}
             }
-            _ => {}
         }
+        step_delim(&mut stack, &tokens[*pos].token)
+            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
         *pos += 1;
     }
     Err(ParseError::new(

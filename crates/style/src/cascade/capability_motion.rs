@@ -1,9 +1,9 @@
 //! S01 能力矩阵的动效（`transition*` 与 `animation`）校验。
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityError, CapabilityStatus};
-use super::capability_calc::{CalcExpected, check_calc_type};
+use super::capability_calc::{CalcExpected, check_calc_type, eval_const_number};
 use super::capability_values::{
     TimingStatus, classify_timing_function, deferred, function_first_arg_numbers_are_integers,
     is_time_unit, space_items, unsupported,
@@ -471,6 +471,133 @@ fn check_single_transition_layer(value: &CssValue, raw_value: &str) -> Result<()
     Ok(())
 }
 
+fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
+    let Some(items) = space_items(layer) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let mut time_count = 0usize;
+    let mut saw_var = false;
+    let mut saw_timing = false;
+    let mut saw_iter = false;
+    let mut saw_dir = false;
+    let mut saw_fill = false;
+    let mut saw_play = false;
+    let mut saw_name = false;
+
+    for item in items {
+        if matches!(item, CssValue::Var { .. }) {
+            saw_var = true;
+            continue;
+        }
+        let is_time_dim = matches!(
+            item,
+            CssValue::Dimension {
+                value: v,
+                unit: Unit::S | Unit::Ms,
+            } if v.is_finite()
+        );
+        let is_time_calc =
+            matches!(item, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Time, true));
+        if is_time_dim || is_time_calc {
+            if time_count == 0
+                && let CssValue::Dimension { value: v, .. } = item
+                && *v < 0.0
+            {
+                if !saw_var {
+                    return false;
+                }
+                time_count = 1;
+            }
+            time_count += 1;
+            if time_count > 2 {
+                return false;
+            }
+            continue;
+        }
+        if let CssValue::Number(n) = item {
+            if !n.is_finite() || *n < 0.0 || saw_iter {
+                return false;
+            }
+            saw_iter = true;
+            continue;
+        }
+        if let CssValue::Calc(e) = item
+            && check_calc_type(e, CalcExpected::Number, true)
+            && eval_const_number(e).is_none_or(f64::is_finite)
+        {
+            if saw_iter {
+                return false;
+            }
+            saw_iter = true;
+            continue;
+        }
+        if !matches!(item, CssValue::Ident(_))
+            && classify_timing_function(item) != TimingStatus::Unsupported
+        {
+            if saw_timing {
+                return false;
+            }
+            saw_timing = true;
+            continue;
+        }
+        if let CssValue::Ident(kw) = item {
+            let lower = kw.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "linear"
+                    | "ease"
+                    | "ease-in"
+                    | "ease-out"
+                    | "ease-in-out"
+                    | "step-start"
+                    | "step-end"
+            ) && !saw_timing
+            {
+                saw_timing = true;
+                continue;
+            }
+            if lower == "infinite" && !saw_iter {
+                saw_iter = true;
+                continue;
+            }
+            if matches!(
+                lower.as_str(),
+                "normal" | "reverse" | "alternate" | "alternate-reverse"
+            ) && !saw_dir
+            {
+                saw_dir = true;
+                continue;
+            }
+            if matches!(lower.as_str(), "none" | "forwards" | "backwards" | "both") && !saw_fill {
+                saw_fill = true;
+                continue;
+            }
+            if matches!(lower.as_str(), "running" | "paused") && !saw_play {
+                saw_play = true;
+                continue;
+            }
+            if !saw_name {
+                saw_name = true;
+                continue;
+            }
+            return false;
+        }
+        if matches!(
+            item,
+            CssValue::Color(CssColor::Named { .. }) | CssValue::String(_)
+        ) && !saw_name
+        {
+            saw_name = true;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 pub(super) fn check_s01_animation(
     value: &CssValue,
     raw_value: &str,
@@ -481,12 +608,38 @@ pub(super) fn check_s01_animation(
         CssValue::Var { name, .. } if name == "--animate-spin" || name == "--animate-pulse" => {
             Ok(())
         }
-        _ => Err(deferred(
-            "animation",
-            raw_value,
-            "S06",
-            "arbitrary CSS `@keyframes` animations land in step S06 (S01 supports `none`, `animate-spin`, and `animate-pulse`)",
-            Some("use `animation: none`, `animate-spin`, or `animate-pulse` in S01"),
-        )),
+        other => {
+            if !function_first_arg_numbers_are_integers(raw_value, "steps") {
+                return Err(unsupported(
+                    "animation",
+                    raw_value,
+                    "`steps()` count in `animation` must be a CSS `<integer>` token",
+                    "use `animation: none`, `animate-spin`, or `animate-pulse` in S01",
+                ));
+            }
+            let valid_deferred = match other {
+                CssValue::List {
+                    separator: ListSeparator::Comma,
+                    items,
+                } => !items.is_empty() && items.iter().all(is_valid_deferred_animation_layer),
+                layer => is_valid_deferred_animation_layer(layer),
+            };
+            if valid_deferred {
+                Err(deferred(
+                    "animation",
+                    raw_value,
+                    "S06",
+                    "arbitrary CSS `@keyframes` animations land in step S06 (S01 supports `none`, `animate-spin`, and `animate-pulse`)",
+                    Some("use `animation: none`, `animate-spin`, or `animate-pulse` in S01"),
+                ))
+            } else {
+                Err(unsupported(
+                    "animation",
+                    raw_value,
+                    "invalid `animation` shorthand value",
+                    "use `animation: none`, `animate-spin`, or `animate-pulse` in S01",
+                ))
+            }
+        }
     }
 }

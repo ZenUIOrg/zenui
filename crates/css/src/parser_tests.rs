@@ -1098,4 +1098,51 @@ fn at_rule_media_container_supports_and_round8_regressions() {
             ..
         } if name == "--x" && raw == ","
     ));
+
+    // Round-15：转义点号层名与子层分隔符互不冲突；`@supports` 前奏与括号严格校验 `{`/`}`/`[`/`]` 平衡。
+    let escaped_layers = parse_stylesheet(
+        r"@layer a\.b { .x { color: red; } } @layer a.b { .y { color: blue; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    assert_eq!(escaped_layers.layer_order, vec![r"a\.b", "a.b"]);
+    let escaped_rule_layers: Vec<Option<&str>> = escaped_layers
+        .rules
+        .iter()
+        .filter_map(|r| match r {
+            ParsedRule::Style { layer, .. } => Some(layer.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(escaped_rule_layers, vec![Some(r"a\.b"), Some("a.b")]);
+
+    for bad_supports in [
+        "not (display: flex})",
+        "not (display: flex])",
+        "not (--x: {)",
+        "not (--x: [)",
+        "not (--x: { ;)",
+        "not selector([a)",
+        "(--x: { ;)",
+    ] {
+        assert!(
+            parse_supports_condition(bad_supports, SelectorProfile::Restricted).is_err(),
+            "`{bad_supports}` must fail to parse"
+        );
+    }
+    for bad_sheet in [
+        "@supports not (--x: {) { .a { color: red; } }",
+        "@supports not (display: flex}) { .a { color: red; } }",
+    ] {
+        assert!(
+            parse_stylesheet(bad_sheet, SelectorProfile::Restricted).is_err(),
+            "`{bad_sheet}` must fail to parse"
+        );
+    }
+    let valid_brace_supports = parse_stylesheet(
+        "@supports (--tokens: { color: red; }) { .a { color: red; } }",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
+    assert_eq!(valid_brace_supports.rules.len(), 1);
 }

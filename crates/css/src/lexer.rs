@@ -842,6 +842,34 @@ fn is_name_char(ch: char) -> bool {
     is_ident_start(ch) || ch.is_ascii_digit() || ch == '-'
 }
 
+/// 词法分组分隔符类型（供前奏、括号切片与声明流校验配对平衡）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DelimKind {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+/// 按单个词法单元推进分组栈；遇到未配对或错配的闭合分隔符时返回错误说明。
+pub(crate) fn step_delim(stack: &mut Vec<DelimKind>, token: &CssToken) -> Result<(), &'static str> {
+    match token {
+        CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+        CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+        CssToken::LeftBrace => stack.push(DelimKind::Brace),
+        CssToken::RightParen if stack.pop() != Some(DelimKind::Paren) => {
+            return Err("unexpected or mismatched `)`");
+        }
+        CssToken::RightBracket if stack.pop() != Some(DelimKind::Bracket) => {
+            return Err("unexpected or mismatched `]`");
+        }
+        CssToken::RightBrace if stack.pop() != Some(DelimKind::Brace) => {
+            return Err("unexpected or mismatched `}`");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

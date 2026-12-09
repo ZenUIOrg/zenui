@@ -882,6 +882,30 @@ fn compile_layout_and_sizing(
             };
             return Some(vec![AstNode::decl("grid-template-rows", val)]);
         }
+        for &(prefix, prop, theme_prefix) in &[
+            ("auto-cols-", "grid-auto-columns", "--grid-auto-columns"),
+            ("auto-rows-", "grid-auto-rows", "--grid-auto-rows"),
+        ] {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Named(n) if theme.has_prefix(theme_prefix, &n) => {
+                        format!("var({theme_prefix}-{n})")
+                    }
+                    CandidateValue::Named(n)
+                        if theme.vars.contains_key("--spacing") && is_spacing_number(&n) =>
+                    {
+                        if n == "1" {
+                            "var(--spacing)".to_owned()
+                        } else {
+                            format!("calc(var(--spacing) * {n})")
+                        }
+                    }
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(_) => return None,
+                };
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+        }
         if let Some(arg) = full.strip_prefix("col-span-") {
             let val = if arg == "full" {
                 "1 / -1".to_owned()

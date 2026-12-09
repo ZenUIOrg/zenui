@@ -5,7 +5,7 @@
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 
-use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
+use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
 use crate::selector::SelectorProfile;
 use crate::value::{CssValue, parse_value_tokens};
 
@@ -1144,25 +1144,23 @@ fn parse_supports_in_parens_depth(
                         offset,
                     ));
                 }
-                // `@supports (prop: val)` 只包含单条声明，不允许顶层分号（如 `(display: flex;)`）。
-                let mut depth_brace = 0usize;
+                // `@supports (prop: val)` 只包含单条声明，不允许顶层分号（如 `(display: flex;)`）或错配分组。
+                let mut stack = Vec::new();
                 for tok in right {
-                    match tok.token {
-                        CssToken::LeftParen
-                        | CssToken::Function(_)
-                        | CssToken::LeftBracket
-                        | CssToken::LeftBrace => depth_brace += 1,
-                        CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                            depth_brace = depth_brace.saturating_sub(1);
-                        }
-                        CssToken::Semicolon if depth_brace == 0 => {
-                            return Err(ParseError::new(
-                                "unexpected `;` inside `@supports (prop: val)`",
-                                tok.span.offset,
-                            ));
-                        }
-                        _ => {}
+                    if matches!(tok.token, CssToken::Semicolon) && stack.is_empty() {
+                        return Err(ParseError::new(
+                            "unexpected `;` inside `@supports (prop: val)`",
+                            tok.span.offset,
+                        ));
                     }
+                    step_delim(&mut stack, &tok.token)
+                        .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+                }
+                if !stack.is_empty() {
+                    return Err(ParseError::new(
+                        "unterminated delimiter inside `@supports (prop: val)`",
+                        offset,
+                    ));
                 }
                 let value = if prop.starts_with("--") {
                     render_tokens_raw(raw_right)
@@ -1226,19 +1224,14 @@ fn take_paren<'a>(
     open_offset: usize,
 ) -> Result<&'a [SpannedToken], ParseError> {
     let start = *pos;
-    let mut depth = 1usize;
+    let mut stack = vec![DelimKind::Paren];
     while *pos < tokens.len() {
-        match tokens[*pos].token {
-            CssToken::LeftParen | CssToken::Function(_) => depth += 1,
-            CssToken::RightParen => {
-                depth -= 1;
-                if depth == 0 {
-                    let slice = &tokens[start..*pos];
-                    *pos += 1;
-                    return Ok(slice);
-                }
-            }
-            _ => {}
+        step_delim(&mut stack, &tokens[*pos].token)
+            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        if stack.is_empty() {
+            let slice = &tokens[start..*pos];
+            *pos += 1;
+            return Ok(slice);
         }
         *pos += 1;
     }
@@ -1250,29 +1243,18 @@ fn take_paren<'a>(
 
 fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]>, ParseError> {
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut stack = Vec::new();
     let mut start = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
-        match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) => depth += 1,
-            CssToken::RightParen => {
-                if depth == 0 {
-                    return Err(ParseError::new(
-                        "unexpected `)` in at-rule",
-                        tok.span.offset,
-                    ));
-                }
-                depth -= 1;
-            }
-            CssToken::Comma if depth == 0 => {
-                parts.push(&tokens[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
+        if matches!(tok.token, CssToken::Comma) && stack.is_empty() {
+            parts.push(&tokens[start..idx]);
+            start = idx + 1;
+            continue;
         }
+        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
     }
-    if depth != 0 {
-        return Err(ParseError::new("unterminated `(` in at-rule", 0));
+    if !stack.is_empty() {
+        return Err(ParseError::new("unterminated delimiter in at-rule", 0));
     }
     parts.push(&tokens[start..]);
     Ok(parts)

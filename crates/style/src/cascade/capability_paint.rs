@@ -3,7 +3,7 @@
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
-use super::capability_calc::{CalcExpected, check_calc_type};
+use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};
 use super::capability_values::{
     as_ident_lower, deferred, function_first_arg_numbers_are_integers, is_angle_value,
     is_border_width_token, is_color_value, is_finite_number, is_length_percentage, is_length_unit,
@@ -995,13 +995,13 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
 
 fn is_nonzero_grid_integer(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0)
-        || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, |n| n != 0.0))
         || matches!(v, CssValue::Var { .. })
 }
 
 fn is_positive_grid_integer(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
-        || matches!(v, CssValue::Calc(e) if check_calc_type(e, CalcExpected::Number, true))
+        || matches!(v, CssValue::Calc(e) if is_valid_calc_integer(e, |n| n >= 1.0))
         || matches!(v, CssValue::Var { .. })
 }
 

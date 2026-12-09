@@ -524,11 +524,16 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         | "border-start-end-radius"
         | "border-end-start-radius"
         | "border-end-end-radius"
-        | "font-size"
         | "translate"
         | "flex-basis"
         | "text-indent"
         | "text-decoration-thickness" => matches!(dt.as_str(), "length" | "percentage"),
+        // Tailwind 4.3.5 的 `text-*` 将 `length`/`percentage`/`size`/`absolute-size`/`relative-size` 均路由至 `font-size`；
+        // S01 不支持的字面量关键字（如 `text-[absolute-size:large]`）仍由 `check_property_value` 拦截。
+        "font-size" => matches!(
+            dt.as_str(),
+            "length" | "percentage" | "size" | "absolute-size" | "relative-size"
+        ),
         "border-width"
         | "border-inline-width"
         | "border-block-width"

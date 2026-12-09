@@ -104,7 +104,7 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
     }
 }
 
-fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
+pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
     match expr {
         CalcExpr::Number(n) if !n.is_nan() => Some(*n),
         CalcExpr::Neg(a) => Some(-eval_const_number(a)?),
@@ -119,8 +119,50 @@ fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
                 Some(eval_const_number(a)? / rhs)
             }
         }
+        CalcExpr::Min(xs) => {
+            let mut acc = f64::INFINITY;
+            for x in xs {
+                let v = eval_const_number(x)?;
+                if v.is_nan() {
+                    return Some(f64::NAN);
+                }
+                acc = acc.min(v);
+            }
+            Some(acc)
+        }
+        CalcExpr::Max(xs) => {
+            let mut acc = f64::NEG_INFINITY;
+            for x in xs {
+                let v = eval_const_number(x)?;
+                if v.is_nan() {
+                    return Some(f64::NAN);
+                }
+                acc = acc.max(v);
+            }
+            Some(acc)
+        }
+        CalcExpr::Clamp(a, b, c) => {
+            let lo = eval_const_number(a)?;
+            let val = eval_const_number(b)?;
+            let hi = eval_const_number(c)?;
+            if lo.is_nan() || val.is_nan() || hi.is_nan() {
+                return Some(f64::NAN);
+            }
+            Some(lo.max(val.min(hi)))
+        }
         _ => None,
     }
+}
+
+/// 按 CSS Values 4 整数舍入规则（半数向正无穷舍入）将有限数值转为整数。
+fn css_round_int(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
+
+/// 校验整数上下文中的 `calc()`：要求类型为无量纲数；若为常量表达式，则必须有限且满足调用方约束（动态 `var()` 放行）。
+pub(super) fn is_valid_calc_integer(expr: &CalcExpr, predicate: impl Fn(f64) -> bool) -> bool {
+    check_calc_type(expr, CalcExpected::Number, true)
+        && eval_const_number(expr).is_none_or(|v| v.is_finite() && predicate(css_round_int(v)))
 }
 
 fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
@@ -453,20 +495,30 @@ pub(super) fn is_border_width_token(v: &CssValue) -> bool {
 
 pub(super) fn is_finite_number(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(
+            v,
+            CssValue::Calc(expr)
+                if check_calc_type(expr, CalcExpected::Number, true)
+                    && eval_const_number(expr).is_none_or(f64::is_finite)
+        )
         || matches!(v, CssValue::Var { .. })
 }
 
 pub(super) fn is_number_or_percentage(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::NumberPercentage, true))
+        || matches!(
+            v,
+            CssValue::Calc(expr)
+                if check_calc_type(expr, CalcExpected::NumberPercentage, true)
+                    && eval_const_number(expr).is_none_or(f64::is_finite)
+        )
         || matches!(v, CssValue::Var { .. })
 }
 
 pub(super) fn is_integer_value(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite() && n.fract() == 0.0)
-        || matches!(v, CssValue::Calc(expr) if check_calc_type(expr, CalcExpected::Number, true))
+        || matches!(v, CssValue::Calc(expr) if is_valid_calc_integer(expr, |_| true))
         || matches!(v, CssValue::Var { .. })
 }
 
@@ -593,15 +645,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                 if !(1..=2).contains(&args.len()) {
                     return TimingStatus::Unsupported;
                 }
-                let count_ok = match &args[0] {
-                    CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 1.0,
-                    CssValue::Calc(e) => check_calc_type(e, CalcExpected::Number, true),
-                    CssValue::Var { .. } => true,
-                    _ => false,
-                };
-                if !count_ok {
-                    return TimingStatus::Unsupported;
-                }
+                let mut min_steps = 1.0_f64;
                 if let Some(pos) = args.get(1) {
                     let Some(kw) = as_ident_lower(pos) else {
                         return TimingStatus::Unsupported;
@@ -612,12 +656,18 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
                     ) {
                         return TimingStatus::Unsupported;
                     }
-                    if kw == "jump-none"
-                        && let CssValue::Number(n) = &args[0]
-                        && *n < 2.0
-                    {
-                        return TimingStatus::Unsupported;
+                    if kw == "jump-none" {
+                        min_steps = 2.0;
                     }
+                }
+                let count_ok = match &args[0] {
+                    CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= min_steps,
+                    CssValue::Calc(e) => is_valid_calc_integer(e, |n| n >= min_steps),
+                    CssValue::Var { .. } => true,
+                    _ => false,
+                };
+                if !count_ok {
+                    return TimingStatus::Unsupported;
                 }
                 TimingStatus::DeferredSteps
             }
