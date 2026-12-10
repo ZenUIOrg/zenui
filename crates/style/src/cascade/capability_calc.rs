@@ -370,6 +370,7 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
             if matches!(eval_const_number(b), Some(v) if v == 0.0) {
                 return None;
             }
+            // S01 CURRENT 仅支持除以无量纲 `<number>`（CSS Values 4 同维度相除如 `10px / 2px` 在 CURRENT 保持闭默认拒绝）。
             match tb {
                 T::Number | T::Dynamic => Some(ta),
                 _ => None,

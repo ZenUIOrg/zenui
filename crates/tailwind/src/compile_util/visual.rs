@@ -12,7 +12,7 @@ use super::infer::infer_data_type;
 use super::static_utils::BOX_SHADOW_VALUE;
 use super::{
     OpacityModifier, ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
-    resolve_opacity_modifier, resolve_spacing_arg,
+    resolve_opacity_modifier, resolve_spacing_values_in,
 };
 
 pub(super) fn shadow_opacity_modifier(
@@ -39,8 +39,8 @@ fn resolve_text_line_height_modifier(
         let trimmed = modifier.value.trim_ascii();
         return (!trimmed.is_empty()).then(|| modifier.value.clone());
     }
-    if theme.has_prefix("--leading", &modifier.value) {
-        return Some(format!("var(--leading-{})", modifier.value));
+    if let Some(val) = theme.resolve_prefix("--leading", &modifier.value) {
+        return Some(val);
     }
     if theme.vars.contains_key("--spacing") && is_valid_spacing_multiplier(&modifier.value) {
         return Some(match modifier.value.as_str() {
@@ -56,16 +56,17 @@ fn resolve_text_line_height_modifier(
 }
 
 fn resolve_radius_arg(theme: &ThemeLookup, arg: &str) -> Option<String> {
-    match arg {
-        "none" => Some("0".to_owned()),
-        "full" => Some("calc(infinity * 1px)".to_owned()),
-        _ => match parse_candidate_value(arg)? {
-            CandidateValue::Named(n) if theme.has_prefix("--radius", &n) => {
-                Some(format!("var(--radius-{n})"))
-            }
-            CandidateValue::Arbitrary { value, .. } => Some(value),
-            CandidateValue::Named(_) => None,
-        },
+    match parse_candidate_value(arg)? {
+        CandidateValue::Named(n) => {
+            theme
+                .resolve_prefix("--radius", &n)
+                .or_else(|| match n.as_str() {
+                    "none" => Some("0".to_owned()),
+                    "full" => Some("calc(infinity * 1px)".to_owned()),
+                    _ => None,
+                })
+        }
+        CandidateValue::Arbitrary { value, .. } => Some(value),
     }
 }
 
@@ -362,16 +363,21 @@ pub(super) fn compile_borders_and_rings(
     if let Some(arg) = stem.strip_prefix("outline-offset-")
         && modifier.is_none()
     {
-        let val = if is_positive_integer(arg) {
-            if negative {
-                format!("-{arg}px")
-            } else {
-                format!("{arg}px")
+        let val = match parse_candidate_value(arg)? {
+            CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+            CandidateValue::Named(n) => {
+                if let Some(v) = theme.resolve_prefix("--outline-offset", &n) {
+                    negate_css(&v, negative)
+                } else if is_positive_integer(&n) {
+                    if negative {
+                        format!("-{n}px")
+                    } else {
+                        format!("{n}px")
+                    }
+                } else {
+                    return None;
+                }
             }
-        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-            negate_css(&value, negative)
-        } else {
-            return None;
         };
         return Some(vec![AstNode::decl("outline-offset", val)]);
     }
@@ -862,12 +868,11 @@ pub(super) fn compile_color_and_typography(
 
         // Leading / Line-clamp / Decoration / Underline-offset / Caret / Accent / Placeholder / Fill / Stroke
         if let Some(arg) = full.strip_prefix("leading-") {
-            let val = if theme.has_prefix("--leading", arg) {
-                format!("var(--leading-{arg})")
-            } else if arg == "none" {
-                "1".to_owned()
-            } else {
-                resolve_spacing_arg(theme, arg, false, false)?
+            let val = match parse_candidate_value(arg)? {
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(n) => theme
+                    .spacing_expr_in(&["--leading", "--spacing"], &n, false)
+                    .or_else(|| (n == "none").then(|| "1".to_owned()))?,
             };
             return Some(vec![
                 AstNode::decl("--tw-leading", val.clone()),
@@ -1028,8 +1033,23 @@ pub(super) fn compile_color_and_typography(
     if modifier.is_none()
         && let Some(arg) = stem.strip_prefix("indent-")
     {
-        let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        return Some(vec![AstNode::decl("text-indent", val)]);
+        let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--text-indent", "--spacing"],
+            negative,
+            false,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        return Some(
+            vals.into_iter()
+                .map(|v| AstNode::decl("text-indent", v))
+                .collect(),
+        );
     }
 
     None

@@ -178,9 +178,13 @@ fn lookup_css_var_for_segments(
     theme: &ThemeLookup,
     segments: &[String],
 ) -> Option<(LegacyValue, bool)> {
-    // `fontSize.<key>[0]` 对应 `Oa` 构建的 `[--text-<key>, { lineHeight: ... }]` 第 0 项。
+    // 仅当 `--text-<key>--*` 子属性存在时，`Oa` 才将 `fontSize.<key>` 构造成 2 元组 `[size, { ... }]`。
     if segments.len() == 3 && segments[0] == "fontSize" && segments[2] == "0" {
-        let var_name = format!("--text-{}", segments[1].replace('.', "_"));
+        let norm_key = segments[1].replace('.', "_");
+        if !theme.has_subprop_prefix("--text", &norm_key) {
+            return None;
+        }
+        let var_name = format!("--text-{norm_key}");
         return theme.get_var(&var_name).map(|v| {
             (
                 LegacyValue::Scalar(v.to_owned()),
@@ -448,49 +452,32 @@ fn resolve_font_size(theme: &ThemeLookup, rest: &[String]) -> Option<LegacyValue
     }
     let key = &rest[0];
     let norm_key = key.replace('.', "_");
-    match rest.len() {
-        1 => {
-            let val = theme
-                .get_prefix("--text", &norm_key)
-                .map(str::to_owned)
-                .or_else(|| {
-                    FONT_SIZE
-                        .iter()
-                        .find(|&&(k, _, _)| k == key)
-                        .map(|t| t.1.to_owned())
-                })?;
-            let is_tuple = FONT_SIZE.iter().any(|&(k, _, _)| k == key)
-                || theme.has_subprop_prefix("--text", &norm_key);
-            Some(if is_tuple {
-                LegacyValue::Aggregate(val)
+    // 当 CSS `@theme` 中存在 `--text-<key>` 时，`Oa` 会完整覆盖 `Vr.fontSize.<key>`：
+    // 无 `--text-<key>--*` 子属性时为标量字符串（拒绝 `[0]` / `.1.*`），有子属性时仅为元组且不回退静态 `FONT_SIZE`。
+    if let Some(val) = theme.get_prefix("--text", &norm_key) {
+        let has_sub = theme.has_subprop_prefix("--text", &norm_key);
+        return match rest.len() {
+            1 => Some(if has_sub {
+                LegacyValue::Aggregate(val.to_owned())
             } else {
-                LegacyValue::Scalar(val)
-            })
-        }
-        2 if rest[1] == "0" => theme
-            .get_prefix("--text", &norm_key)
-            .map(|v| LegacyValue::Scalar(v.to_owned()))
-            .or_else(|| {
-                FONT_SIZE
-                    .iter()
-                    .find(|&&(k, _, _)| k == key)
-                    .map(|t| LegacyValue::Scalar(t.1.to_owned()))
+                LegacyValue::Scalar(val.to_owned())
             }),
-        3 if rest[1] == "1" => {
-            let subprop = camel_to_kebab(&rest[2]);
-            theme
-                .get_var(&format!("--text-{norm_key}--{subprop}"))
-                .map(|v| LegacyValue::Scalar(v.to_owned()))
-                .or_else(|| {
-                    (rest[2] == "lineHeight")
-                        .then(|| {
-                            FONT_SIZE
-                                .iter()
-                                .find(|&&(k, _, _)| k == key)
-                                .map(|t| LegacyValue::Scalar(t.2.to_owned()))
-                        })
-                        .flatten()
-                })
+            2 if rest[1] == "0" && has_sub => Some(LegacyValue::Scalar(val.to_owned())),
+            3 if rest[1] == "1" && has_sub => {
+                let subprop = camel_to_kebab(&rest[2]);
+                theme
+                    .get_var(&format!("--text-{norm_key}--{subprop}"))
+                    .map(|v| LegacyValue::Scalar(v.to_owned()))
+            }
+            _ => None,
+        };
+    }
+    let entry = FONT_SIZE.iter().find(|&&(k, _, _)| k == key)?;
+    match rest.len() {
+        1 => Some(LegacyValue::Aggregate(entry.1.to_owned())),
+        2 if rest[1] == "0" => Some(LegacyValue::Scalar(entry.1.to_owned())),
+        3 if rest[1] == "1" && rest[2] == "lineHeight" => {
+            Some(LegacyValue::Scalar(entry.2.to_owned()))
         }
         _ => None,
     }

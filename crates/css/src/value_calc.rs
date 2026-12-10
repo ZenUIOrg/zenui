@@ -291,14 +291,20 @@ pub(crate) fn parse_math_function_depth(
                     }
                 }
                 [a, b, c] => {
-                    let Some(kw) = parse_round_strategy(a) else {
+                    let first = if let Some(kw) = parse_round_strategy(a) {
+                        CalcMathArg::Keyword(kw)
+                    } else if let Ok(expr @ CalcExpr::Var { .. }) =
+                        parse_calc_expr_depth(a, offset, depth)
+                    {
+                        CalcMathArg::Expr(expr)
+                    } else {
                         return Err(ParseError::new(
                             "`round()` with 3 arguments requires a rounding strategy keyword",
                             offset,
                         ));
                     };
                     vec![
-                        CalcMathArg::Keyword(kw),
+                        first,
                         CalcMathArg::Expr(parse_calc_expr_depth(b, offset, depth)?),
                         CalcMathArg::Expr(parse_calc_expr_depth(c, offset, depth)?),
                     ]

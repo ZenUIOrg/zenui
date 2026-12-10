@@ -439,12 +439,27 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         parse_value("URL(\"a.png\")").unwrap(),
         parse_value("url(\"a.png\")").unwrap()
     );
+    for ok_dynamic_math in [
+        "rgb(calc(10px / var(--x)) 0 0)",
+        "oklch(calc(10px / var(--x)) 0.2 120)",
+        "hsl(120deg calc(10px / var(--x)) 50%)",
+        "round(var(--strategy), 10px, 2px)",
+        "round(var(--strategy, up), 10px, 2px)",
+        "rgb(round(var(--s), 100, 10) 0 0)",
+        "rgb(round(var(--s), 100%, 10%) 0 0)",
+    ] {
+        assert!(
+            parse_value(ok_dynamic_math).is_ok(),
+            "`{ok_dynamic_math}` should parse cleanly"
+        );
+    }
 
     for bad_math in [
         "calc(round())",
         "calc(round(nearest))",
         "calc(round(bogus, 10px, 2px))",
         "calc(round(10px, 2px, 3px))",
+        "round(calc(1 + 2), 10px, 2px)",
         "calc(round(nearest, 10px, 2px, 1px))",
         "calc(mod(10px))",
         "calc(mod(10px, 3px, 1px))",
@@ -459,6 +474,7 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         "calc(sign(1, 2))",
         "calc(foo(1px))",
         "rgb(round(nearest, 10px, 2px) 0 0)",
+        "rgb(round(var(--s), 10px, 2px) 0 0)",
         "rgb(calc(abs(10px) * 100) 0 0)",
         "rgb(round(50%) 0 0)",
         "rgb(round(up, 50%) 0 0)",

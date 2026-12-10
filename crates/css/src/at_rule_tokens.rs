@@ -3,7 +3,9 @@
 //! 供 `at_rule`、`value` 与 `parser` 在 `@supports` 复解析、自定义属性值与 `var()` 回退值
 //! 保真序列化时共享，保证记号邻接边界（`/**/`）与换行转义边界不发生词法合并。
 
-use crate::lexer::{CssToken, SpannedToken};
+use crate::at_rule::RangeOp;
+use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim};
+use crate::value::{CssValue, parse_value_tokens};
 
 /// 按 CSSOM 规则转义单个 CSS 标识符，供序列化与 `@supports` 复解析安全往返。
 pub fn escape_css_ident(ident: &str) -> String {
@@ -81,7 +83,7 @@ fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
     }
 }
 
-fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
+pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
     let start = tokens
         .iter()
         .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -91,6 +93,237 @@ fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
         .rposition(|t| !matches!(t.token, CssToken::Whitespace))
         .map_or(start, |i| i + 1);
     &tokens[start..end]
+}
+
+pub(crate) fn skip_ws(tokens: &[SpannedToken], pos: &mut usize) {
+    while matches!(
+        tokens.get(*pos),
+        Some(SpannedToken {
+            token: CssToken::Whitespace,
+            ..
+        })
+    ) {
+        *pos += 1;
+    }
+}
+
+pub(crate) fn take_paren<'a>(
+    tokens: &'a [SpannedToken],
+    pos: &mut usize,
+    open_offset: usize,
+) -> Result<&'a [SpannedToken], ParseError> {
+    let start = *pos;
+    let mut stack = vec![DelimKind::Paren];
+    while *pos < tokens.len() {
+        step_delim(&mut stack, &tokens[*pos].token)
+            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        if stack.is_empty() {
+            let slice = &tokens[start..*pos];
+            *pos += 1;
+            return Ok(slice);
+        }
+        *pos += 1;
+    }
+    Err(ParseError::new(
+        "unterminated `(` in at-rule prelude",
+        open_offset,
+    ))
+}
+
+pub(crate) fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken]>, ParseError> {
+    let mut parts = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.token, CssToken::Comma) && stack.is_empty() {
+            parts.push(&tokens[start..idx]);
+            start = idx + 1;
+            continue;
+        }
+        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+    }
+    if !stack.is_empty() {
+        return Err(ParseError::new("unterminated delimiter in at-rule", 0));
+    }
+    parts.push(&tokens[start..]);
+    Ok(parts)
+}
+
+/// 检查记号流在顶层（括号深度为 0）是否包含范围比较符 `<` / `>` / `=`。
+pub(crate) fn has_top_level_range_op(tokens: &[SpannedToken]) -> bool {
+    let mut stack = Vec::new();
+    for tok in tokens {
+        if stack.is_empty() && matches!(tok.token, CssToken::Delim('<' | '>' | '=')) {
+            return true;
+        }
+        if step_delim(&mut stack, &tok.token).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
+/// 返回记号流在顶层（括号深度为 0）首个 `:` 的索引。
+pub(crate) fn find_top_level_colon(tokens: &[SpannedToken]) -> Option<usize> {
+    let mut stack = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if stack.is_empty() && matches!(tok.token, CssToken::Colon) {
+            return Some(idx);
+        }
+        if step_delim(&mut stack, &tok.token).is_err() {
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_range_feature(
+    tokens: &[SpannedToken],
+    mut emit: impl FnMut(&str, RangeOp, CssValue, usize) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
+    // 把区间按顶层比较符切片，支持 `width >= 48rem`、`calc(10rem + 2rem) <= width` 与 `40rem <= width < 64rem`。
+    let mut ops: Vec<(usize, usize, RangeOp)> = Vec::new();
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if stack.is_empty() {
+            match tokens[i].token {
+                CssToken::Delim('<') => {
+                    if matches!(
+                        tokens.get(i + 1).map(|t| &t.token),
+                        Some(CssToken::Delim('='))
+                    ) {
+                        ops.push((i, i + 2, RangeOp::Le));
+                        i += 2;
+                    } else {
+                        ops.push((i, i + 1, RangeOp::Lt));
+                        i += 1;
+                    }
+                    continue;
+                }
+                CssToken::Delim('>') => {
+                    if matches!(
+                        tokens.get(i + 1).map(|t| &t.token),
+                        Some(CssToken::Delim('='))
+                    ) {
+                        ops.push((i, i + 2, RangeOp::Ge));
+                        i += 2;
+                    } else {
+                        ops.push((i, i + 1, RangeOp::Gt));
+                        i += 1;
+                    }
+                    continue;
+                }
+                CssToken::Delim('=') => {
+                    ops.push((i, i + 1, RangeOp::Eq));
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        step_delim(&mut stack, &tokens[i].token)
+            .map_err(|msg| ParseError::new(msg, tokens[i].span.offset))?;
+        i += 1;
+    }
+    if !stack.is_empty() {
+        return Err(ParseError::new(
+            "unterminated delimiter in range query",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
+    let flip = |op: RangeOp| match op {
+        RangeOp::Lt => RangeOp::Gt,
+        RangeOp::Le => RangeOp::Ge,
+        RangeOp::Gt => RangeOp::Lt,
+        RangeOp::Ge => RangeOp::Le,
+        RangeOp::Eq => RangeOp::Eq,
+    };
+    match ops.as_slice() {
+        [(s, e, op)] => {
+            let lhs = trim_ws(&tokens[..*s]);
+            let rhs = trim_ws(&tokens[*e..]);
+            if let [
+                SpannedToken {
+                    token: CssToken::Ident(axis),
+                    span,
+                },
+            ] = lhs
+            {
+                if rhs.is_empty() {
+                    return Err(ParseError::new(
+                        format!("missing comparison value for `{axis}`"),
+                        span.offset,
+                    ));
+                }
+                let val = parse_value_tokens(rhs)?;
+                emit(&axis.to_ascii_lowercase(), *op, val, span.offset)
+            } else if let [
+                SpannedToken {
+                    token: CssToken::Ident(axis),
+                    span,
+                },
+            ] = rhs
+            {
+                if lhs.is_empty() {
+                    return Err(ParseError::new(
+                        format!("missing comparison value for `{axis}`"),
+                        span.offset,
+                    ));
+                }
+                let val = parse_value_tokens(lhs)?;
+                emit(&axis.to_ascii_lowercase(), flip(*op), val, span.offset)
+            } else {
+                Err(ParseError::new(
+                    "invalid range query: expected feature name on one side of comparison",
+                    tokens.first().map_or(0, |t| t.span.offset),
+                ))
+            }
+        }
+        [(s1, e1, op1), (s2, e2, op2)] => {
+            let compatible = matches!(
+                (op1, op2),
+                (RangeOp::Lt | RangeOp::Le, RangeOp::Lt | RangeOp::Le)
+                    | (RangeOp::Gt | RangeOp::Ge, RangeOp::Gt | RangeOp::Ge)
+            );
+            if !compatible {
+                return Err(ParseError::new(
+                    "contradictory comparison operators in double-ended range query",
+                    tokens.first().map_or(0, |t| t.span.offset),
+                ));
+            }
+            let left = trim_ws(&tokens[..*s1]);
+            let mid = trim_ws(&tokens[*e1..*s2]);
+            let right = trim_ws(&tokens[*e2..]);
+            let [
+                SpannedToken {
+                    token: CssToken::Ident(axis),
+                    span,
+                },
+            ] = mid
+            else {
+                return Err(ParseError::new(
+                    "invalid double-ended range query: feature name must be in the middle",
+                    tokens.first().map_or(0, |t| t.span.offset),
+                ));
+            };
+            if left.is_empty() || right.is_empty() {
+                return Err(ParseError::new(
+                    format!("missing bound in double-ended range query for `{axis}`"),
+                    span.offset,
+                ));
+            }
+            let lower_axis = axis.to_ascii_lowercase();
+            let v1 = parse_value_tokens(left)?;
+            let v2 = parse_value_tokens(right)?;
+            emit(&lower_axis, flip(*op1), v1, span.offset)?;
+            emit(&lower_axis, *op2, v2, span.offset)
+        }
+        _ => Err(ParseError::new(
+            "expected `feature: value` or range comparison in query",
+            tokens.first().map_or(0, |t| t.span.offset),
+        )),
+    }
 }
 
 pub(crate) fn render_tokens(tokens: &[SpannedToken]) -> String {
@@ -239,10 +472,48 @@ mod tests {
             SelectorProfile::FullCascade,
         )
         .unwrap();
+        // 顶层 `not` 仅由 `negated` 表达，不再重复包裹 `MediaCondition::Not`，避免求值双重取反。
         assert!(mq_not_or.queries[0].negated);
         assert!(matches!(
             mq_not_or.queries[0].condition,
-            Some(MediaCondition::Not(ref inner)) if matches!(**inner, MediaCondition::Or(_))
+            Some(MediaCondition::Or(_))
+        ));
+
+        let mq_double_not =
+            parse_media_query_list("not (not (width > 100px))", SelectorProfile::FullCascade)
+                .unwrap();
+        assert!(mq_double_not.queries[0].negated);
+        assert!(matches!(
+            mq_double_not.queries[0].condition,
+            Some(MediaCondition::Not(ref inner)) if matches!(**inner, MediaCondition::Feature(_))
+        ));
+
+        // MQ4 `<media-type> and not <media-in-parens>`（含 `screen`/`print`/`all`/`only`/`not`）。
+        for valid_type_not in [
+            "screen and not (width >= 40rem)",
+            "only screen and not (width >= 40rem)",
+            "all and not (width >= 40rem)",
+            "print and not (width >= 40rem)",
+            "screen and not ((width >= 40rem) or (height >= 20rem))",
+        ] {
+            let mq = parse_media_query_list(valid_type_not, SelectorProfile::Restricted)
+                .unwrap_or_else(|e| panic!("`@media {valid_type_not}` should parse: {e}"));
+            assert!(!mq.queries[0].negated, "`{valid_type_not}`");
+            assert!(mq.queries[0].media_type.is_some(), "`{valid_type_not}`");
+            assert!(
+                matches!(mq.queries[0].condition, Some(MediaCondition::Not(_))),
+                "`{valid_type_not}`"
+            );
+        }
+        let mq_not_screen_and_not = parse_media_query_list(
+            "not screen and not (width > 100px)",
+            SelectorProfile::Restricted,
+        )
+        .unwrap();
+        assert!(mq_not_screen_and_not.queries[0].negated);
+        assert!(matches!(
+            mq_not_screen_and_not.queries[0].condition,
+            Some(MediaCondition::Not(ref inner)) if matches!(**inner, MediaCondition::Feature(_))
         ));
 
         let mq_screen_paren_or = parse_media_query_list(
@@ -269,6 +540,8 @@ mod tests {
         for bad_media in [
             "(width > 100px) and (height > 200px) or (width > 800px)",
             "screen and (width > 100px) or (height > 200px)",
+            "screen and not (width > 100px) and (height > 50px)",
+            "screen and not (width > 100px) or (height > 50px)",
             "not (width > 100px) or (height > 200px)",
             "(width > 100px) or",
         ] {
@@ -311,7 +584,54 @@ mod tests {
                 if matches!(xs.as_slice(), [ContainerCondition::Not(_), ContainerCondition::Feature(_)])
         ));
 
+        let cq_top_not = parse_container_query(
+            "sidebar not ((width > 100px) or (height > 200px))",
+            SelectorProfile::FullCascade,
+        )
+        .unwrap();
+        assert_eq!(cq_top_not.name.as_deref(), Some("sidebar"));
+        assert!(cq_top_not.negated);
+        assert!(matches!(
+            cq_top_not.condition,
+            Some(ContainerCondition::Or(_))
+        ));
+
+        let cq_double_not =
+            parse_container_query("not (not (width > 100px))", SelectorProfile::FullCascade)
+                .unwrap();
+        assert!(cq_double_not.negated);
+        assert!(matches!(
+            cq_double_not.condition,
+            Some(ContainerCondition::Not(ref inner)) if matches!(**inner, ContainerCondition::Feature(_))
+        ));
+
+        // `@container` 范围查询左操作数为 CSS 数学函数（`calc()`/`min()`/`max()`）。
+        for math_range in [
+            "(calc(10rem + 2rem) <= width)",
+            "(min(30rem, 500px) <= width <= max(40rem, 800px))",
+            "((calc(10px + 20px) <= width) or (height >= 10px))",
+        ] {
+            for profile in [SelectorProfile::Restricted, SelectorProfile::FullCascade] {
+                let cq = parse_container_query(math_range, profile).unwrap_or_else(|e| {
+                    panic!("`@container {math_range}` failed in {profile:?}: {e}")
+                });
+                assert!(!cq.features.is_empty(), "`{math_range}`");
+            }
+        }
+
+        // CSS Conditional 5 仅具名容器查询在 FullCascade 放行，在 Restricted 保持拒绝。
+        let cq_name_only = parse_container_query("sidebar", SelectorProfile::FullCascade).unwrap();
+        assert_eq!(cq_name_only.name.as_deref(), Some("sidebar"));
+        assert!(!cq_name_only.negated);
+        assert!(cq_name_only.features.is_empty());
+        assert!(cq_name_only.condition.is_none());
+        assert!(parse_container_query("sidebar", SelectorProfile::Restricted).is_err());
+
         for bad_container in [
+            "",
+            "not",
+            "sidebar not",
+            "none",
             "(width > 100px) and (height > 200px) or (width > 800px)",
             "not (width > 100px) or (height > 200px)",
             "(width > 100px) or",

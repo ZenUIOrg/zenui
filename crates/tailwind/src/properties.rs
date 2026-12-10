@@ -32,7 +32,7 @@ impl TwPropertyDef {
     }
 }
 
-/// 全部 Tailwind 4.3.5 `--tw-*` `@property` 定义（覆盖语料全部 69 项及 backdrop/divide 槽位）。
+/// 全部 Tailwind 4.3.5 `--tw-*` `@property` 定义（共 79 项，覆盖语料与 backdrop/divide 等组合槽位）。
 pub const TW_PROPERTIES: &[TwPropertyDef] = &[
     TwPropertyDef {
         name: "--tw-backdrop-blur",

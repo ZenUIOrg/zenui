@@ -881,6 +881,7 @@ fn check_single_length_condition(
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
             })?;
             if mq.queries.len() != 1
+                || mq.queries[0].negated
                 || mq.queries[0].features.len() != 1
                 || !matches!(mq.queries[0].condition, Some(MediaCondition::Feature(_)))
             {
@@ -896,6 +897,7 @@ fn check_single_length_condition(
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
             })?;
             if cq.name.is_some()
+                || cq.negated
                 || cq.features.len() != 1
                 || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
             {

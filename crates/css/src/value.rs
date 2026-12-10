@@ -881,7 +881,7 @@ fn take_bracket_slice<'a>(
 }
 
 fn parse_function_depth(
-    name: &str,
+    lower: &str,
     inner: &[SpannedToken],
     offset: usize,
     depth: usize,
@@ -892,20 +892,19 @@ fn parse_function_depth(
             offset,
         ));
     }
-    let lower = name.to_ascii_lowercase();
     if let Some(math_res) =
-        crate::value_calc::parse_math_function_depth(&lower, inner, offset, depth)
+        crate::value_calc::parse_math_function_depth(lower, inner, offset, depth)
     {
         return math_res.map(CssValue::Calc);
     }
-    match lower.as_str() {
+    match lower {
         "url" => parse_url_function(inner, offset),
         "var" => parse_var_depth(inner, offset, depth),
-        "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(&lower, inner, offset, depth),
-        "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(&lower, inner, offset, depth),
+        "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(lower, inner, offset, depth),
+        "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(lower, inner, offset, depth),
         "oklch" => crate::value_color::parse_oklch_or_var(inner, offset, depth),
         "color-mix" => crate::value_color::parse_color_mix_or_var(inner, offset, depth),
-        _ => parse_generic_function_args(name, inner, offset, depth),
+        _ => parse_generic_function_args(lower, inner, offset, depth),
     }
 }
 

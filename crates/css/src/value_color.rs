@@ -77,8 +77,9 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
             let ta = infer_color_calc_type(a)?;
             let tb = infer_color_calc_type(b)?;
             match (ta, tb) {
-                (_, T::Number | T::Dynamic) => Some(ta),
-                (T::Dynamic, _) => Some(T::Dynamic),
+                (_, T::Number) => Some(ta),
+                // CSS Values 4: 任一侧含 `var()` 时，分母可能为与分子同维度的量并消去单位产出 `<number>`。
+                (T::Dynamic, _) | (_, T::Dynamic) => Some(T::Dynamic),
                 // CSS Values 4: 同维度相除（如 `10px / 2px`）产出无量纲 `<number>`。
                 (x, y) if x == y => Some(T::Number),
                 _ => None,
@@ -114,6 +115,10 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
                     },
                     [a, b] => {
                         combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
+                    }
+                    // 3 参数 `round(var(--strategy), b, c)` 中首参为动态舍入策略，结果维度由 `b`/`c` 决定。
+                    [CalcExpr::Var { .. }, b, c] => {
+                        combine_calc_channel(infer_color_calc_type(b)?, infer_color_calc_type(c)?)
                     }
                     _ => None,
                 },

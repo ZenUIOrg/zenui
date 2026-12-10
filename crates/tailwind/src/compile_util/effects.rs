@@ -10,8 +10,8 @@ use super::static_utils::{
 };
 use super::visual::{is_mix_blend_mode, shadow_opacity_modifier};
 use super::{
-    ThemeLookup, fraction_to_percent, is_positive_integer, is_valid_spacing_multiplier, negate_css,
-    resolve_spacing_arg,
+    ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
+    resolve_spacing_values_in,
 };
 
 fn split_top_level_whitespace(input: &str) -> Vec<&str> {
@@ -880,45 +880,87 @@ pub(super) fn compile_effects_and_misc(
 
     // Transforms (`translate-x-`, `translate-y-`, `scale-x-`, `scale-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`, `skew-`)
     if let Some(arg) = full.strip_prefix("translate-x-") {
-        let val = if arg == "full" {
-            negate_css("100%", negative)
-        } else if let Some(pct) = fraction_to_percent(arg, negative) {
-            pct
-        } else {
-            resolve_spacing_arg(theme, arg, negative, false)?
+        let static_val = match arg {
+            "full" => Some(negate_css("100%", negative)),
+            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+            _ => None,
         };
-        return Some(vec![
-            AstNode::decl("--tw-translate-x", val),
-            AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
-        ]);
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--translate", "--spacing"],
+            negative,
+            true,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(vals.len() * 2);
+        for val in vals {
+            nodes.push(AstNode::decl("--tw-translate-x", val));
+            nodes.push(AstNode::decl(
+                "translate",
+                "var(--tw-translate-x) var(--tw-translate-y)",
+            ));
+        }
+        return Some(nodes);
     }
     if let Some(arg) = full.strip_prefix("translate-y-") {
-        let val = if arg == "full" {
-            negate_css("100%", negative)
-        } else if let Some(pct) = fraction_to_percent(arg, negative) {
-            pct
-        } else {
-            resolve_spacing_arg(theme, arg, negative, false)?
+        let static_val = match arg {
+            "full" => Some(negate_css("100%", negative)),
+            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+            _ => None,
         };
-        return Some(vec![
-            AstNode::decl("--tw-translate-y", val),
-            AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
-        ]);
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--translate", "--spacing"],
+            negative,
+            true,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(vals.len() * 2);
+        for val in vals {
+            nodes.push(AstNode::decl("--tw-translate-y", val));
+            nodes.push(AstNode::decl(
+                "translate",
+                "var(--tw-translate-x) var(--tw-translate-y)",
+            ));
+        }
+        return Some(nodes);
     }
     if let Some(arg) = full.strip_prefix("translate-") {
-        let val = if arg == "full" {
-            negate_css("100%", negative)
-        } else if let Some(pct) = fraction_to_percent(arg, negative) {
-            pct
-        } else {
-            resolve_spacing_arg(theme, arg, negative, false)?
+        let static_val = match arg {
+            "full" => Some(negate_css("100%", negative)),
+            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+            _ => None,
         };
-        return Some(vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-translate-x", val.clone()),
-            AstNode::decl("--tw-translate-y", val),
-            AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
-        ]);
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--translate", "--spacing"],
+            negative,
+            true,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(1 + vals.len() * 3);
+        nodes.push(AstNode::at_root(vec![]));
+        for val in vals {
+            nodes.push(AstNode::decl("--tw-translate-x", val.clone()));
+            nodes.push(AstNode::decl("--tw-translate-y", val));
+            nodes.push(AstNode::decl(
+                "translate",
+                "var(--tw-translate-x) var(--tw-translate-y)",
+            ));
+        }
+        return Some(nodes);
     }
     if modifier.is_none() {
         if let Some(arg) = stem.strip_prefix("scale-x-") {

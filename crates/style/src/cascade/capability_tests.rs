@@ -1357,4 +1357,72 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         r_up.value.to_css_value(),
         zenui_css::value::parse_value("round(up, 10px, 2px)").unwrap()
     );
+
+    // `@property` 在 S01 CURRENT 下拒绝 3D 变换初值（Unsupported）并延后 2D `skew`/`matrix`（S03），
+    // 防止通过 `transform: var(--t)` 绕过 2D 能力边界；`FULL_CASCADE` 正常放行。
+    for prop_3d in [
+        "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: perspective(1px); } .a { transform: var(--t); }",
+        "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: translateZ(4px); } .a { transform: var(--t); }",
+        "@property --t { syntax: \"<transform-list>\"; inherits: false; initial-value: translateX(4px) rotateX(45deg); } .a { transform: var(--t); }",
+        "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1); }",
+    ] {
+        let err = CapabilityMatrix::CURRENT
+            .check_stylesheet_css(prop_3d)
+            .expect_err("3D @property transform must be rejected in CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { reason, .. } if reason.contains("3D")),
+            "expected 3D Unsupported for `{prop_3d}`, got {:?}",
+            err.status
+        );
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .check_stylesheet_css(prop_3d)
+                .is_ok(),
+            "FULL_CASCADE must accept valid CSS `{prop_3d}`"
+        );
+    }
+    let err_skew = CapabilityMatrix::CURRENT
+        .check_stylesheet_css(
+            "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: skew(10deg); } .a { transform: var(--t); }",
+        )
+        .expect_err("skew @property transform must be deferred to S03 in CURRENT");
+    assert!(matches!(
+        err_skew.status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+    let err_skew_bogus = CapabilityMatrix::CURRENT
+        .check_stylesheet_css(
+            "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: skew(10deg) bogus; }",
+        )
+        .expect_err("malformed skew @property initial-value must be Unsupported");
+    assert!(matches!(
+        err_skew_bogus.status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+
+    // `@media <type> and not (...)`、含数学函数范围查询的 `@container` 与仅具名 `@container` 的能力边界。
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(
+                "@media screen and not (width >= 40rem) { .a { display: flex; } }"
+            )
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(
+                "@container (calc(10rem + 2rem) <= width) { .a { display: flex; } }"
+            )
+            .is_ok()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css("@container sidebar { .inner { color: red; } }")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_stylesheet_css("@container sidebar { .inner { color: red; } }")
+            .is_ok()
+    );
 }

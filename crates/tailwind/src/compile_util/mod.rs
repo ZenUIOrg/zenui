@@ -14,6 +14,8 @@ pub(crate) mod infer;
 mod legacy_theme;
 mod static_utils;
 mod theme_fn;
+#[cfg(test)]
+mod theme_fn_tests;
 mod visual;
 
 pub(crate) use self::theme_fn::expand_theme_functions_in_at_rule;
@@ -101,17 +103,62 @@ impl ThemeLookup {
         }
     }
 
+    /// 对应 Tailwind 4.3.5 `Theme` 子命名空间排除表，防止 `--inset-shadow-*`、`--font-weight-*`、
+    /// `--text-shadow-*` 等独立命名空间被更短前缀错误吞并。
+    fn is_excluded_sub_namespace(key: &str, ns: &str) -> bool {
+        let excluded: &[&str] = match ns {
+            "--font" => &["--font-weight", "--font-size"],
+            "--inset" => &["--inset-shadow", "--inset-ring"],
+            "--text" => &[
+                "--text-color",
+                "--text-decoration-color",
+                "--text-decoration-thickness",
+                "--text-indent",
+                "--text-shadow",
+                "--text-underline-offset",
+            ],
+            "--grid-column" => &["--grid-column-start", "--grid-column-end"],
+            "--grid-row" => &["--grid-row-start", "--grid-row-end"],
+            _ => return false,
+        };
+        excluded.iter().any(|&ex| {
+            key == ex
+                || (key.len() > ex.len() && key.starts_with(ex) && key.as_bytes()[ex.len()] == b'-')
+        })
+    }
+
+    fn find_prefix_key(&self, prefix: &str, suffix: &str) -> Option<String> {
+        let direct = format!("{prefix}-{suffix}");
+        if self.vars.contains_key(&direct) && !Self::is_excluded_sub_namespace(&direct, prefix) {
+            return Some(direct);
+        }
+        if suffix.contains('.') {
+            let norm = format!("{prefix}-{}", suffix.replace('.', "_"));
+            if self.vars.contains_key(&norm) && !Self::is_excluded_sub_namespace(&norm, prefix) {
+                return Some(norm);
+            }
+        }
+        None
+    }
+
     pub(crate) fn resolve_prefix(&self, prefix: &str, suffix: &str) -> Option<String> {
-        self.resolve_var(&format!("{prefix}-{suffix}"))
+        let key = self.find_prefix_key(prefix, suffix)?;
+        self.resolve_var(&key)
+    }
+
+    pub(crate) fn resolve_namespaces(&self, namespaces: &[&str], suffix: &str) -> Option<String> {
+        namespaces
+            .iter()
+            .find_map(|&ns| self.resolve_prefix(ns, suffix))
     }
 
     pub(crate) fn get_prefix(&self, prefix: &str, suffix: &str) -> Option<&str> {
-        let full = format!("{prefix}-{suffix}");
-        self.vars.get(&full).map(String::as_str)
+        let key = self.find_prefix_key(prefix, suffix)?;
+        self.vars.get(&key).map(String::as_str)
     }
 
     pub(crate) fn has_prefix(&self, prefix: &str, suffix: &str) -> bool {
-        self.get_prefix(prefix, suffix).is_some()
+        self.find_prefix_key(prefix, suffix).is_some()
     }
 
     pub(crate) fn has_subprop_prefix(&self, prefix: &str, key: &str) -> bool {
@@ -119,16 +166,14 @@ impl ThemeLookup {
         self.vars.keys().any(|k| k.starts_with(&needle))
     }
 
-    pub(crate) fn spacing_expr(&self, n: &str, negative: bool) -> Option<String> {
-        if self.has_prefix("--spacing", n) {
-            return Some(if negative {
-                format!("calc(var(--spacing-{n}) * -1)")
-            } else {
-                format!("var(--spacing-{n})")
-            });
-        }
-        if n == "px" {
-            return Some(if negative { "-1px" } else { "1px" }.to_owned());
+    pub(crate) fn spacing_expr_in(
+        &self,
+        namespaces: &[&str],
+        n: &str,
+        negative: bool,
+    ) -> Option<String> {
+        if let Some(val) = self.resolve_namespaces(namespaces, n) {
+            return Some(negate_css(&val, negative));
         }
         if self.vars.contains_key("--spacing") && is_valid_spacing_multiplier(n) {
             return Some(if n == "0" {
@@ -483,19 +528,37 @@ fn compile_named_utility(
     compile_effects_and_misc(theme, negative, full, stem, modifier)
 }
 
-pub(super) fn resolve_spacing_arg(
+/// 对应 Tailwind 4.3.5 `i.static(...)` + `l(stem, namespaces, ...)` 双轨展开：
+/// 若同时命中静态关键字（如 `px`/`auto`/`full`）与主题命名空间覆写，先产出静态声明再追加功能声明。
+pub(super) fn resolve_spacing_values_in(
     theme: &ThemeLookup,
     arg: &str,
+    namespaces: &[&str],
     negative: bool,
-    allow_auto: bool,
-) -> Option<String> {
-    if allow_auto && arg == "auto" && !negative {
-        return Some("auto".to_owned());
+    supports_fractions: bool,
+    static_val: Option<String>,
+) -> Vec<String> {
+    let mut vals = Vec::with_capacity(2);
+    if let Some(s) = static_val {
+        vals.push(s);
     }
-    match parse_candidate_value(arg)? {
-        CandidateValue::Named(n) => theme.spacing_expr(&n, negative),
-        CandidateValue::Arbitrary { value, .. } => Some(negate_css(&value, negative)),
+    let is_arbitrary_syntax = arg.starts_with('[') || arg.starts_with('(');
+    let func_val =
+        if !is_arbitrary_syntax && let Some(val) = theme.resolve_namespaces(namespaces, arg) {
+            Some(negate_css(&val, negative))
+        } else if supports_fractions && let Some(pct) = fraction_to_percent(arg, negative) {
+            Some(pct)
+        } else {
+            match parse_candidate_value(arg) {
+                Some(CandidateValue::Named(n)) => theme.spacing_expr_in(namespaces, &n, negative),
+                Some(CandidateValue::Arbitrary { value, .. }) => Some(negate_css(&value, negative)),
+                None => None,
+            }
+        };
+    if let Some(f) = func_val {
+        vals.push(f);
     }
+    vals
 }
 
 fn compile_spacing_utility(
@@ -526,8 +589,19 @@ fn compile_spacing_utility(
     if !negative {
         for &(prefix, prop) in PADDING_PREFIXES {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_spacing_arg(theme, arg, false, false)?;
-                return Some(vec![AstNode::decl(prop, val)]);
+                let static_val = (arg == "px").then(|| "1px".to_owned());
+                let vals = resolve_spacing_values_in(
+                    theme,
+                    arg,
+                    &["--padding", "--spacing"],
+                    false,
+                    false,
+                    static_val,
+                );
+                if vals.is_empty() {
+                    return None;
+                }
+                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
             }
         }
     }
@@ -548,8 +622,23 @@ fn compile_spacing_utility(
     ];
     for &(prefix, prop) in MARGIN_PREFIXES {
         if let Some(arg) = full.strip_prefix(prefix) {
-            let val = resolve_spacing_arg(theme, arg, negative, true)?;
-            return Some(vec![AstNode::decl(prop, val)]);
+            let static_val = match arg {
+                "auto" if !negative => Some("auto".to_owned()),
+                "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+                _ => None,
+            };
+            let vals = resolve_spacing_values_in(
+                theme,
+                arg,
+                &["--margin", "--spacing"],
+                negative,
+                false,
+                static_val,
+            );
+            if vals.is_empty() {
+                return None;
+            }
+            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
         }
     }
 
@@ -561,8 +650,19 @@ fn compile_spacing_utility(
             ("gap-", "gap"),
         ] {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_spacing_arg(theme, arg, false, false)?;
-                return Some(vec![AstNode::decl(prop, val)]);
+                let static_val = (arg == "px").then(|| "1px".to_owned());
+                let vals = resolve_spacing_values_in(
+                    theme,
+                    arg,
+                    &["--gap", "--spacing"],
+                    false,
+                    false,
+                    static_val,
+                );
+                if vals.is_empty() {
+                    return None;
+                }
+                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
             }
         }
     }
@@ -593,21 +693,32 @@ fn compile_spacing_utility(
         ]);
     }
     if let Some(arg) = full.strip_prefix("space-x-") {
-        let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = is_zero_space_value(&val);
-        let start_val = if zero {
-            "0".to_owned()
-        } else {
-            format!("calc({val} * var(--tw-space-x-reverse))")
-        };
-        let end_val = if zero {
-            "0".to_owned()
-        } else {
-            format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))")
-        };
-        return Some(vec![
-            AstNode::at_root(vec![]),
-            AstNode::rule(
+        let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--space", "--spacing"],
+            negative,
+            false,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let mut nodes = vec![AstNode::at_root(vec![])];
+        for val in vals {
+            let zero = is_zero_space_value(&val);
+            let start_val = if zero {
+                "0".to_owned()
+            } else {
+                format!("calc({val} * var(--tw-space-x-reverse))")
+            };
+            let end_val = if zero {
+                "0".to_owned()
+            } else {
+                format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))")
+            };
+            nodes.push(AstNode::rule(
                 ":where(& > :not(:last-child))",
                 vec![
                     AstNode::decl("--tw-sort", "row-gap"),
@@ -615,25 +726,37 @@ fn compile_spacing_utility(
                     AstNode::decl("margin-inline-start", start_val),
                     AstNode::decl("margin-inline-end", end_val),
                 ],
-            ),
-        ]);
+            ));
+        }
+        return Some(nodes);
     }
     if let Some(arg) = full.strip_prefix("space-y-") {
-        let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = is_zero_space_value(&val);
-        let start_val = if zero {
-            "0".to_owned()
-        } else {
-            format!("calc({val} * var(--tw-space-y-reverse))")
-        };
-        let end_val = if zero {
-            "0".to_owned()
-        } else {
-            format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))")
-        };
-        return Some(vec![
-            AstNode::at_root(vec![]),
-            AstNode::rule(
+        let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--space", "--spacing"],
+            negative,
+            false,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let mut nodes = vec![AstNode::at_root(vec![])];
+        for val in vals {
+            let zero = is_zero_space_value(&val);
+            let start_val = if zero {
+                "0".to_owned()
+            } else {
+                format!("calc({val} * var(--tw-space-y-reverse))")
+            };
+            let end_val = if zero {
+                "0".to_owned()
+            } else {
+                format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))")
+            };
+            nodes.push(AstNode::rule(
                 ":where(& > :not(:last-child))",
                 vec![
                     AstNode::decl("--tw-sort", "column-gap"),
@@ -641,8 +764,9 @@ fn compile_spacing_utility(
                     AstNode::decl("margin-block-start", start_val),
                     AstNode::decl("margin-block-end", end_val),
                 ],
-            ),
-        ]);
+            ));
+        }
+        return Some(nodes);
     }
 
     // scroll-margin (allows negative)
@@ -661,8 +785,20 @@ fn compile_spacing_utility(
     ];
     for &(prefix, prop) in SCROLL_MARGIN_PREFIXES {
         if let Some(arg) = full.strip_prefix(prefix) {
-            let val = resolve_spacing_arg(theme, arg, negative, false)?;
-            return Some(vec![AstNode::decl(prop, val)]);
+            let static_val =
+                (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
+            let vals = resolve_spacing_values_in(
+                theme,
+                arg,
+                &["--scroll-margin", "--spacing"],
+                negative,
+                false,
+                static_val,
+            );
+            if vals.is_empty() {
+                return None;
+            }
+            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
         }
     }
 
@@ -683,8 +819,19 @@ fn compile_spacing_utility(
     if !negative {
         for &(prefix, prop) in SCROLL_PADDING_PREFIXES {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_spacing_arg(theme, arg, false, false)?;
-                return Some(vec![AstNode::decl(prop, val)]);
+                let static_val = (arg == "px").then(|| "1px".to_owned());
+                let vals = resolve_spacing_values_in(
+                    theme,
+                    arg,
+                    &["--scroll-padding", "--spacing"],
+                    false,
+                    false,
+                    static_val,
+                );
+                if vals.is_empty() {
+                    return None;
+                }
+                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
             }
         }
     }
@@ -711,45 +858,50 @@ enum SizingAxis {
     Width,
     Height,
     Size,
+    Basis,
 }
 
-fn resolve_sizing_arg(
+fn static_sizing_keyword(
+    arg: &str,
+    axis: SizingAxis,
+    allow_auto: bool,
+    allow_none: bool,
+) -> Option<&'static str> {
+    match arg {
+        "px" => Some("1px"),
+        "full" => Some("100%"),
+        "auto" if allow_auto => Some("auto"),
+        _ if axis == SizingAxis::Basis => None,
+        "svw" => Some("100svw"),
+        "lvw" => Some("100lvw"),
+        "dvw" => Some("100dvw"),
+        "svh" => Some("100svh"),
+        "lvh" => Some("100lvh"),
+        "dvh" => Some("100dvh"),
+        "min" => Some("min-content"),
+        "max" => Some("max-content"),
+        "fit" => Some("fit-content"),
+        "lh" if axis == SizingAxis::Height => Some("1lh"),
+        "screen" => match axis {
+            SizingAxis::Width => Some("100vw"),
+            SizingAxis::Height => Some("100vh"),
+            SizingAxis::Size | SizingAxis::Basis => None,
+        },
+        "none" if allow_none => Some("none"),
+        _ => None,
+    }
+}
+
+fn resolve_sizing_values(
     theme: &ThemeLookup,
     arg: &str,
-    theme_ns: &str,
+    namespaces: &[&str],
     axis: SizingAxis,
-    allow_container: bool,
+    allow_auto: bool,
     allow_none: bool,
-) -> Option<String> {
-    match arg {
-        "auto" => return Some("auto".to_owned()),
-        "full" => return Some("100%".to_owned()),
-        "screen" => {
-            return match axis {
-                SizingAxis::Width => Some("100vw".to_owned()),
-                SizingAxis::Height => Some("100vh".to_owned()),
-                SizingAxis::Size => None,
-            };
-        }
-        "min" => return Some("min-content".to_owned()),
-        "max" => return Some("max-content".to_owned()),
-        "fit" => return Some("fit-content".to_owned()),
-        "none" => return allow_none.then(|| "none".to_owned()),
-        _ => {}
-    }
-    if let Some(pct) = fraction_to_percent(arg, false) {
-        return Some(pct);
-    }
-    if let Some(val) = theme.resolve_prefix(theme_ns, arg) {
-        return Some(val);
-    }
-    if allow_container && theme.has_prefix("--container", arg) {
-        return Some(format!("var(--container-{arg})"));
-    }
-    match parse_candidate_value(arg)? {
-        CandidateValue::Named(n) => theme.spacing_expr(&n, false),
-        CandidateValue::Arbitrary { value, .. } => Some(value),
-    }
+) -> Vec<String> {
+    let static_val = static_sizing_keyword(arg, axis, allow_auto, allow_none).map(str::to_owned);
+    resolve_spacing_values_in(theme, arg, namespaces, false, true, static_val)
 }
 
 fn compile_layout_and_sizing(
@@ -785,18 +937,30 @@ fn compile_layout_and_sizing(
     // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
     if !negative {
         if let Some(arg) = full.strip_prefix("size-") {
-            let val = resolve_sizing_arg(theme, arg, "--size", SizingAxis::Size, false, false)?;
-            return Some(vec![
-                AstNode::decl("--tw-sort", "size"),
-                AstNode::decl("width", val.clone()),
-                AstNode::decl("height", val),
-            ]);
+            let vals = resolve_sizing_values(
+                theme,
+                arg,
+                &["--size", "--spacing"],
+                SizingAxis::Size,
+                true,
+                false,
+            );
+            if vals.is_empty() {
+                return None;
+            }
+            let mut nodes = Vec::with_capacity(1 + vals.len() * 2);
+            nodes.push(AstNode::decl("--tw-sort", "size"));
+            for val in vals {
+                nodes.push(AstNode::decl("width", val.clone()));
+                nodes.push(AstNode::decl("height", val));
+            }
+            return Some(nodes);
         }
-        for &(prefix, prop, theme_ns, axis, allow_c, allow_none) in &[
+        for &(prefix, prop, namespaces, axis, allow_auto, allow_none) in &[
             (
                 "min-w-",
                 "min-width",
-                "--min-width",
+                &["--min-width", "--spacing", "--container"][..],
                 SizingAxis::Width,
                 true,
                 false,
@@ -804,52 +968,77 @@ fn compile_layout_and_sizing(
             (
                 "max-w-",
                 "max-width",
-                "--max-width",
+                &["--max-width", "--spacing", "--container"][..],
                 SizingAxis::Width,
-                true,
+                false,
                 true,
             ),
             (
                 "min-h-",
                 "min-height",
-                "--min-height",
+                &["--min-height", "--height", "--spacing"][..],
                 SizingAxis::Height,
-                false,
+                true,
                 false,
             ),
             (
                 "max-h-",
                 "max-height",
-                "--max-height",
+                &["--max-height", "--height", "--spacing"][..],
                 SizingAxis::Height,
                 false,
                 true,
             ),
-            ("w-", "width", "--width", SizingAxis::Width, true, false),
-            ("h-", "height", "--height", SizingAxis::Height, false, false),
+            (
+                "w-",
+                "width",
+                &["--width", "--spacing", "--container"][..],
+                SizingAxis::Width,
+                true,
+                false,
+            ),
+            (
+                "h-",
+                "height",
+                &["--height", "--spacing"][..],
+                SizingAxis::Height,
+                true,
+                false,
+            ),
             (
                 "basis-",
                 "flex-basis",
-                "--flex-basis",
-                SizingAxis::Width,
+                &["--flex-basis", "--spacing", "--container"][..],
+                SizingAxis::Basis,
                 true,
                 false,
             ),
         ] {
             if let Some(arg) = full.strip_prefix(prefix) {
-                let val = resolve_sizing_arg(theme, arg, theme_ns, axis, allow_c, allow_none)?;
-                return Some(vec![AstNode::decl(prop, val)]);
+                let vals =
+                    resolve_sizing_values(theme, arg, namespaces, axis, allow_auto, allow_none);
+                if vals.is_empty() {
+                    return None;
+                }
+                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
             }
         }
         if let Some(arg) = full.strip_prefix("aspect-") {
-            let val = match arg {
-                "square" => "1 / 1".to_owned(),
-                "auto" => "auto".to_owned(),
-                _ if is_fraction(arg) => arg.to_owned(),
-                _ => match parse_candidate_value(arg)? {
+            let is_arbitrary_syntax = arg.starts_with('[') || arg.starts_with('(');
+            let val = if !is_arbitrary_syntax && let Some(v) = theme.resolve_prefix("--aspect", arg)
+            {
+                v
+            } else if is_fraction(arg) {
+                arg.to_owned()
+            } else {
+                match parse_candidate_value(arg)? {
                     CandidateValue::Arbitrary { value, .. } => value,
-                    CandidateValue::Named(n) => theme.resolve_prefix("--aspect", &n)?,
-                },
+                    CandidateValue::Named(n) => match n.as_str() {
+                        "square" => "1 / 1".to_owned(),
+                        "auto" => "auto".to_owned(),
+                        _ => return None,
+                    },
+                }
             };
             return Some(vec![AstNode::decl("aspect-ratio", val)]);
         }
@@ -873,43 +1062,55 @@ fn compile_layout_and_sizing(
     ];
     for &(prefix, prop) in INSET_PREFIXES {
         if let Some(arg) = full.strip_prefix(prefix) {
-            let val = if arg == "auto" && !negative {
-                "auto".to_owned()
-            } else if matches!(arg, "0" | "1")
+            if matches!(arg, "0" | "1")
                 && matches!(prefix, "start-" | "end-")
+                && !theme.has_prefix("--inset", arg)
                 && !theme.has_prefix("--spacing", arg)
                 && theme.vars.contains_key("--spacing")
             {
-                if negative {
+                let val = if negative {
                     format!("calc(var(--spacing) * -{arg})")
                 } else {
                     format!("calc(var(--spacing) * {arg})")
-                }
-            } else if arg == "full" {
-                if negative { "-100%" } else { "100%" }.to_owned()
-            } else if let Some(pct) = fraction_to_percent(arg, negative) {
-                pct
-            } else {
-                resolve_spacing_arg(theme, arg, negative, false)?
+                };
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
+            let static_val = match arg {
+                "auto" if !negative => Some("auto".to_owned()),
+                "full" => Some(if negative { "-100%" } else { "100%" }.to_owned()),
+                "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+                _ => None,
             };
-            return Some(vec![AstNode::decl(prop, val)]);
+            let vals = resolve_spacing_values_in(
+                theme,
+                arg,
+                &["--inset", "--spacing"],
+                negative,
+                true,
+                static_val,
+            );
+            if vals.is_empty() {
+                return None;
+            }
+            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
         }
     }
 
     // z-index & order
     if let Some(arg) = full.strip_prefix("z-") {
-        let val = if arg == "auto" && !negative {
-            "auto".to_owned()
-        } else if is_positive_integer(arg) {
-            if negative {
-                format!("-{arg}")
-            } else {
-                arg.to_owned()
+        let val = match parse_candidate_value(arg)? {
+            CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+            CandidateValue::Named(n) => {
+                if let Some(v) = theme.resolve_prefix("--z-index", &n) {
+                    negate_css(&v, negative)
+                } else if n == "auto" && !negative {
+                    "auto".to_owned()
+                } else if is_positive_integer(&n) {
+                    if negative { format!("-{n}") } else { n }
+                } else {
+                    return None;
+                }
             }
-        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-            negate_css(&value, negative)
-        } else {
-            return None;
         };
         return Some(vec![AstNode::decl("z-index", val)]);
     }

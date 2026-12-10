@@ -258,128 +258,240 @@ fn rfind_top_level_slash(input: &str) -> Option<usize> {
     found
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DecodeFnCtx {
-    /// `url(...)` 内原样保留下划线。
-    Url,
-    /// `var(--my_var, ...)` / `theme(--my_var, ...)` 第一个参数（自定义属性名）内保留下划线，遇到 `,` 后恢复转换。
-    VarIdent,
-    /// 其他函数调用。
-    Other,
+enum ValueAstNode {
+    Word(String),
+    Separator(String),
+    Function {
+        value: String,
+        nodes: Vec<ValueAstNode>,
+        closed: bool,
+    },
 }
 
 fn is_css_ident_char(c: char) -> bool {
     !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
-/// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
-///
-/// 除 `url(...)`（及 `*_url(...)`）整段参数与 `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）
-/// 第 1 个参数外，其余位置（含引号字符串内部）将未转义 `_` 还原为空格、将 `\_` 还原为 `_`。
-pub fn decode_arbitrary_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
+fn is_value_ast_separator(c: char) -> bool {
+    matches!(c, ',' | ':' | '=' | '>' | '<' | '\n' | ' ' | '\t')
+}
+
+/// 对应 Tailwind 4.3.5 值词法树 `Y(e)`：按分隔符、引号、反斜杠转义与函数调用切分为 AST。
+fn parse_value_ast(raw: &str) -> Vec<ValueAstNode> {
+    let normalized = if raw.contains("\r\n") {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut root: Vec<ValueAstNode> = Vec::new();
+    let mut stack: Vec<(String, Vec<ValueAstNode>)> = Vec::new();
+    let mut word = String::new();
     let mut i = 0;
-    let mut quote: Option<char> = None;
-    let mut fn_stack: Vec<DecodeFnCtx> = Vec::new();
+
+    let push_node = |stack: &mut [(String, Vec<ValueAstNode>)],
+                     root: &mut Vec<ValueAstNode>,
+                     node: ValueAstNode| {
+        if let Some((_, nodes)) = stack.last_mut() {
+            nodes.push(node);
+        } else {
+            root.push(node);
+        }
+    };
 
     while i < chars.len() {
         let ch = chars[i];
-        let in_url = fn_stack.contains(&DecodeFnCtx::Url);
-        let in_var_ident = matches!(fn_stack.last(), Some(DecodeFnCtx::VarIdent));
-
-        if let Some(q) = quote {
-            if ch == '\\' && i + 1 < chars.len() {
-                if !in_url && chars[i + 1] == '_' {
-                    out.push('_');
+        match ch {
+            '\\' => {
+                word.push('\\');
+                if let Some(&next) = chars.get(i + 1) {
+                    word.push(next);
                     i += 2;
-                    continue;
-                }
-                if chars[i + 1] == q || chars[i + 1] == '\\' {
-                    out.push('\\');
-                    out.push(chars[i + 1]);
-                    i += 2;
-                    continue;
+                } else {
+                    i += 1;
                 }
             }
-            if ch == q {
-                quote = None;
-                out.push(ch);
-            } else if ch == '_' {
-                out.push(if in_url || in_var_ident { '_' } else { ' ' });
-            } else {
-                out.push(ch);
+            '/' => {
+                if !word.is_empty() {
+                    push_node(
+                        &mut stack,
+                        &mut root,
+                        ValueAstNode::Word(std::mem::take(&mut word)),
+                    );
+                }
+                push_node(&mut stack, &mut root, ValueAstNode::Word("/".to_owned()));
+                i += 1;
             }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '(' {
-            // Tailwind 4.3.5 `rr` + `Y`：嵌套 `(` 会截断 `var(...)`/`theme(...)` 首个 word 节点，
-            // 先把外层 `VarIdent` 降级为 `Other` 再压入内层帧。
-            if let Some(top) = fn_stack.last_mut()
-                && *top == DecodeFnCtx::VarIdent
-            {
-                *top = DecodeFnCtx::Other;
+            c if is_value_ast_separator(c) => {
+                if !word.is_empty() {
+                    push_node(
+                        &mut stack,
+                        &mut root,
+                        ValueAstNode::Word(std::mem::take(&mut word)),
+                    );
+                }
+                let start = i;
+                i += 1;
+                while i < chars.len() && is_value_ast_separator(chars[i]) {
+                    i += 1;
+                }
+                let sep: String = chars[start..i].iter().collect();
+                push_node(&mut stack, &mut root, ValueAstNode::Separator(sep));
             }
-            let ident_start = out
-                .char_indices()
-                .rev()
-                .find(|&(_, c)| !is_css_ident_char(c))
-                .map_or(0, |(pos, c)| pos + c.len_utf8());
-            let fn_lower = out[ident_start..].to_ascii_lowercase();
-            let ctx = if fn_lower == "url" || fn_lower.ends_with("_url") {
-                DecodeFnCtx::Url
-            } else if fn_lower == "var"
-                || fn_lower.ends_with("_var")
-                || fn_lower == "theme"
-                || fn_lower.ends_with("_theme")
-            {
-                DecodeFnCtx::VarIdent
-            } else {
-                DecodeFnCtx::Other
-            };
-            fn_stack.push(ctx);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ')' {
-            fn_stack.pop();
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if matches!(
-            ch,
-            '/' | ':' | ',' | '=' | '>' | '<' | ' ' | '\t' | '\n' | '\r'
-        ) {
-            if let Some(top) = fn_stack.last_mut()
-                && *top == DecodeFnCtx::VarIdent
-            {
-                *top = DecodeFnCtx::Other;
+            '\'' | '"' => {
+                let q = ch;
+                let start = i;
+                let mut end = i;
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == q {
+                        end = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                for &c in &chars[start..=end] {
+                    word.push(c);
+                }
+                i = end + 1;
             }
-            out.push(ch);
-            i += 1;
-            continue;
+            '(' => {
+                let fn_name = std::mem::take(&mut word);
+                stack.push((fn_name, Vec::new()));
+                i += 1;
+            }
+            ')' => {
+                if let Some((fn_name, mut nodes)) = stack.pop() {
+                    if !word.is_empty() {
+                        nodes.push(ValueAstNode::Word(std::mem::take(&mut word)));
+                    }
+                    push_node(
+                        &mut stack,
+                        &mut root,
+                        ValueAstNode::Function {
+                            value: fn_name,
+                            nodes,
+                            closed: true,
+                        },
+                    );
+                } else {
+                    if !word.is_empty() {
+                        root.push(ValueAstNode::Word(std::mem::take(&mut word)));
+                    }
+                    root.push(ValueAstNode::Word(")".to_owned()));
+                }
+                i += 1;
+            }
+            _ => {
+                word.push(ch);
+                i += 1;
+            }
         }
-        if !in_url && ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '_' {
-            out.push('_');
-            i += 2;
-            continue;
-        }
-        if ch == '_' {
-            out.push(if in_url || in_var_ident { '_' } else { ' ' });
-        } else {
-            out.push(ch);
-        }
-        i += 1;
     }
+    if !word.is_empty() {
+        push_node(&mut stack, &mut root, ValueAstNode::Word(word));
+    }
+    while let Some((fn_name, nodes)) = stack.pop() {
+        push_node(
+            &mut stack,
+            &mut root,
+            ValueAstNode::Function {
+                value: fn_name,
+                nodes,
+                closed: false,
+            },
+        );
+    }
+    root
+}
+
+fn decode_underscores(s: &str, skip_underscore: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'_') {
+            out.push('_');
+            chars.next();
+        } else if c == '_' && !skip_underscore {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 对应 Tailwind 4.3.5 `rr(ast)`：精确小写匹配 `url`/`var`/`theme`（含 `_*` 前缀），
+/// 仅在 `var`/`theme` 首子节点为 `Word` 时保留其未转义 `_`。
+fn decode_value_ast(nodes: &mut [ValueAstNode]) {
+    for node in nodes {
+        match node {
+            ValueAstNode::Function { value, nodes, .. } => {
+                if value == "url" || value.ends_with("_url") {
+                    *value = decode_underscores(value, false);
+                    continue;
+                }
+                if value == "var"
+                    || value.ends_with("_var")
+                    || value == "theme"
+                    || value.ends_with("_theme")
+                {
+                    *value = decode_underscores(value, false);
+                    for (idx, child) in nodes.iter_mut().enumerate() {
+                        if idx == 0
+                            && let ValueAstNode::Word(w) = child
+                        {
+                            *w = decode_underscores(w, true);
+                            continue;
+                        }
+                        decode_value_ast(std::slice::from_mut(child));
+                    }
+                    continue;
+                }
+                *value = decode_underscores(value, false);
+                decode_value_ast(nodes);
+            }
+            ValueAstNode::Separator(s) | ValueAstNode::Word(s) => {
+                *s = decode_underscores(s, false);
+            }
+        }
+    }
+}
+
+fn serialize_value_ast(nodes: &[ValueAstNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            ValueAstNode::Word(w) | ValueAstNode::Separator(w) => out.push_str(w),
+            ValueAstNode::Function {
+                value,
+                nodes,
+                closed,
+            } => {
+                out.push_str(value);
+                out.push('(');
+                serialize_value_ast(nodes, out);
+                if *closed {
+                    out.push(')');
+                }
+            }
+        }
+    }
+}
+
+/// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
+///
+/// 除小写 `url(...)`（及 `*_url(...)`）整段参数与小写 `var(...)`/`theme(...)`
+/// （及 `*_var(...)`/`*_theme(...)`）首个 word 子节点外，其余位置（含引号字符串内部）
+/// 将未转义 `_` 还原为空格、将 `\_` 还原为 `_`。
+pub fn decode_arbitrary_value(raw: &str) -> String {
+    let mut ast = parse_value_ast(raw);
+    decode_value_ast(&mut ast);
+    let mut out = String::with_capacity(raw.len());
+    serialize_value_ast(&ast, &mut out);
     normalize_math_operators(&out)
 }
 
@@ -1137,5 +1249,36 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
             arbitrary: false,
             value: mod_raw.to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_arbitrary_value;
+
+    #[test]
+    fn decode_arbitrary_value_matches_tailwind_value_ast_rules() {
+        for (raw, expected) in [
+            ("var(--a_b(c_d)_e_f)", "var(--a b(c d) e f)"),
+            ("URL(a_b.png)", "URL(a b.png)"),
+            ("VAR(--a_b)", "VAR(--a b)"),
+            ("THEME(colors.red.500_a)", "THEME(colors.red.500 a)"),
+            ("a+url(a_b.png)", "a+url(a b.png)"),
+            ("a+var(--a_b)", "a+var(--a b)"),
+            ("foo_url(a_b.png)", "foo url(a_b.png)"),
+            ("foo_var(--a_b,c_d)", "foo var(--a_b,c d)"),
+            ("var(--a_b_c)", "var(--a_b_c)"),
+            ("var(_--a_b_)", "var(_--a_b_)"),
+            ("var(--a_b/_c_d)", "var(--a_b/ c d)"),
+            ("var(--a_b:c_d)", "var(--a_b:c d)"),
+            ("var('a_b')", "var('a_b')"),
+            ("var(--a,'b_c')", "var(--a,'b c')"),
+            ("url(a\\_b)", "url(a\\_b)"),
+            ("var(--a\\_b)", "var(--a_b)"),
+            ("'a_b'", "'a b'"),
+            ("'a\\_b'", "'a_b'"),
+        ] {
+            assert_eq!(decode_arbitrary_value(raw), expected, "{raw}");
+        }
     }
 }

@@ -169,6 +169,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                     },
                 ));
             }
+            if cq.condition.is_none() {
+                return Err(CapabilityError::new(
+                    "@container",
+                    CapabilityStatus::Unsupported {
+                        reason: "name-only `@container` queries require a size condition in S01",
+                        suggestion: "add a size condition such as `@container sidebar (width >= 30rem)`",
+                    },
+                ));
+            }
             for feat in &cq.features {
                 match feat {
                     ContainerFeature::InlineSize { value, .. }
@@ -418,13 +427,27 @@ fn is_transform_angle_arg(v: &CssValue) -> bool {
     is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
 }
 
-fn is_transform_fn(v: &CssValue) -> bool {
+/// 判定 CSS Transform 函数是否属于 S01 2D 能力子集（`translate`/`scale`/`rotate`）。
+fn is_s01_2d_transform_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };
     match name.to_ascii_lowercase().as_str() {
         "translate" => (1..=2).contains(&args.len()) && args.iter().all(is_length_percentage),
         "translatex" | "translatey" => args.len() == 1 && is_length_percentage(&args[0]),
+        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
+        "scalex" | "scaley" => args.len() == 1 && is_number_or_percentage(&args[0]),
+        "rotate" | "rotatez" => args.len() == 1 && is_transform_angle_arg(&args[0]),
+        _ => false,
+    }
+}
+
+/// 判定是否为 3D 变换函数（不在 ZenUI 2D 绘制变换模型内）。
+fn is_3d_transform_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
         "translatez" => args.len() == 1 && is_length_value(&args[0]),
         "translate3d" => {
             args.len() == 3
@@ -432,20 +455,14 @@ fn is_transform_fn(v: &CssValue) -> bool {
                 && is_length_percentage(&args[1])
                 && is_length_value(&args[2])
         }
-        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
-        "scalex" | "scaley" | "scalez" => args.len() == 1 && is_number_or_percentage(&args[0]),
+        "scalez" => args.len() == 1 && is_number_or_percentage(&args[0]),
         "scale3d" => args.len() == 3 && args.iter().all(is_number_or_percentage),
-        "rotate" | "rotatex" | "rotatey" | "rotatez" => {
-            args.len() == 1 && is_transform_angle_arg(&args[0])
-        }
+        "rotatex" | "rotatey" => args.len() == 1 && is_transform_angle_arg(&args[0]),
         "rotate3d" => {
             args.len() == 4
                 && args[..3].iter().all(is_finite_number)
                 && is_transform_angle_arg(&args[3])
         }
-        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
-        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
         "matrix3d" => args.len() == 16 && args.iter().all(is_finite_number),
         "perspective" => {
             args.len() == 1
@@ -453,6 +470,77 @@ fn is_transform_fn(v: &CssValue) -> bool {
                     || is_non_negative_length_value(&args[0]))
         }
         _ => false,
+    }
+}
+
+/// 判定是否为延后到 S03 的 2D `skew` / `matrix` 变换函数。
+fn is_s03_2d_transform_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
+        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
+        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
+        _ => false,
+    }
+}
+
+fn matches_transform_component_with(
+    comp: &SyntaxComponent,
+    v: &CssValue,
+    pred: fn(&CssValue) -> bool,
+) -> bool {
+    let check_single = |item: &CssValue| match comp.data_type {
+        SyntaxDataType::TransformFunction => pred(item),
+        SyntaxDataType::TransformList => match item {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => !items.is_empty() && items.iter().all(pred),
+            other => pred(other),
+        },
+        _ => false,
+    };
+    match comp.multiplier {
+        SyntaxMultiplier::Single => check_single(v),
+        SyntaxMultiplier::Plus => match v {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => !items.is_empty() && items.iter().all(check_single),
+            CssValue::List {
+                separator: ListSeparator::Comma,
+                ..
+            }
+            | CssValue::Empty => false,
+            other => check_single(other),
+        },
+        SyntaxMultiplier::Hash => match v {
+            CssValue::List {
+                separator: ListSeparator::Comma,
+                items,
+            } => !items.is_empty() && items.iter().all(check_single),
+            CssValue::Empty => false,
+            other => check_single(other),
+        },
+    }
+}
+
+fn is_any_2d_transform_fn(v: &CssValue) -> bool {
+    is_s01_2d_transform_fn(v) || is_s03_2d_transform_fn(v)
+}
+
+fn is_any_transform_fn(v: &CssValue) -> bool {
+    is_any_2d_transform_fn(v) || is_3d_transform_fn(v)
+}
+
+fn value_contains_transform_kind(v: &CssValue, pred: fn(&CssValue) -> bool) -> bool {
+    match v {
+        CssValue::List { items, .. } => items
+            .iter()
+            .any(|item| value_contains_transform_kind(item, pred)),
+        other => pred(other),
     }
 }
 
@@ -634,13 +722,13 @@ fn matches_single_syntax_type(dt: &SyntaxDataType, v: &CssValue) -> bool {
         SyntaxDataType::Color => is_color_value(v),
         SyntaxDataType::Url => is_url_value(v),
         SyntaxDataType::Image => is_image_value(v),
-        SyntaxDataType::TransformFunction => is_transform_fn(v),
+        SyntaxDataType::TransformFunction => is_s01_2d_transform_fn(v),
         SyntaxDataType::TransformList => match v {
             CssValue::List {
                 separator: ListSeparator::Space,
                 items,
-            } => !items.is_empty() && items.iter().all(is_transform_fn),
-            other => is_transform_fn(other),
+            } => !items.is_empty() && items.iter().all(is_s01_2d_transform_fn),
+            other => is_s01_2d_transform_fn(other),
         },
         SyntaxDataType::String => matches!(v, CssValue::String(_)),
         SyntaxDataType::CustomIdent => {
@@ -778,6 +866,35 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
                 .iter()
                 .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init))
             {
+                let matches_any_transform = components.iter().any(|comp| {
+                    matches_transform_component_with(comp, &parsed_val, is_any_transform_fn)
+                });
+                if matches_any_transform
+                    && value_contains_transform_kind(&parsed_val, is_3d_transform_fn)
+                {
+                    return Err(CapabilityError::new(
+                        format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
+                        CapabilityStatus::Unsupported {
+                            reason: "3D transforms are outside ZenUI's 2D paint transform model",
+                            suggestion: "use 2D `translate`, `scale`, or `rotate`",
+                        },
+                    ));
+                }
+                let matches_2d_transform = components.iter().any(|comp| {
+                    matches_transform_component_with(comp, &parsed_val, is_any_2d_transform_fn)
+                });
+                if matches_2d_transform
+                    && value_contains_transform_kind(&parsed_val, is_s03_2d_transform_fn)
+                {
+                    return Err(CapabilityError::new(
+                        format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
+                        CapabilityStatus::Deferred {
+                            step: "S03",
+                            reason: "skew and arbitrary 2D matrix transforms land in step S03 (S01 supports 2D translate, scale, and rotate)",
+                            suggestion: Some("use 2D `translate`, `scale`, or `rotate` in S01"),
+                        },
+                    ));
+                }
                 return Err(CapabilityError::new(
                     format!("{target} (syntax: {syntax_str:?}, initial-value: {raw_init})"),
                     CapabilityStatus::Unsupported {
