@@ -1,8 +1,7 @@
 //! Tailwind CSS 4.3.5 前端与参考数据层。
 //!
-//! 本 crate 负责 Tailwind 语法到 CSS 声明与排序键的前端展开，依赖零依赖的
-//! `zenui-css` 与 `zenui-style`（读取能力矩阵），绝不反向侵入 `zenui-style` 的
-//! 级联引擎核心：
+//! 本 crate 负责 Tailwind 语法到 CSS 声明与排序键的前端展开，依赖 `zenui-css` 与
+//! `zenui-style`（读取能力矩阵），绝不反向侵入 `zenui-style` 的级联引擎核心：
 //! - [`tables`]：钉住的 Tailwind 4.3.5 顺序表、主题表、preflight 与参考向量；
 //! - [`order`]：八套判定表的 Rust 比较器实现（自然比较、断点比较、变体比较、
 //!   变体名次、变体位掩码、属性排序键与规则排序）；

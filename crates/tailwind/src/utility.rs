@@ -712,18 +712,20 @@ impl DesignSystem {
             )?);
         }
         candidate.variants = expanded_variants;
-        let mut nodes = compile_utility(
+        let compiled = compile_utility(
             &self.theme,
             &self.custom_utilities,
             &candidate.utility,
             candidate.important,
         )?;
-        if nodes.is_empty() {
+        if compiled.nodes.is_empty() {
             return None;
         }
-        // 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 必须在变体注入 `content` 之前计算，
-        // 避免 `before:[--foo:1]` 被注入的 `content` 污染排序键而与 `before:content-['x']` 倒序。
-        let property_sort = compute_property_sort(&nodes);
+        // 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 必须在变体注入 `content` 之前按单次发射计算，
+        // 避免 `before:[--foo:1]` 被注入的 `content` 或双轨静/动合并声明污染排序键。
+        let property_sort =
+            compute_property_sort(compiled.sort_nodes.as_deref().unwrap_or(&compiled.nodes));
+        let mut nodes = compiled.nodes;
         if candidate
             .variants
             .iter()

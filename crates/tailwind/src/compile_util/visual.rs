@@ -11,8 +11,9 @@ use super::effects::{is_arbitrary_shadow_color, push_shadow_decls};
 use super::infer::infer_data_type;
 use super::static_utils::BOX_SHADOW_VALUE;
 use super::{
-    OpacityModifier, ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
-    resolve_opacity_modifier, resolve_spacing_values_in,
+    CompiledUtility, OpacityModifier, ThemeLookup, apply_color_modifier, is_positive_integer,
+    is_valid_spacing_multiplier, negate_css, resolve_opacity_modifier, resolve_spacing_values_in,
+    single_prop_compiled,
 };
 
 pub(super) fn shadow_opacity_modifier(
@@ -247,34 +248,47 @@ pub(super) fn compile_borders_and_rings(
         ];
         for &(prefix, style_p, width_p, color_p) in BORDER_SIDES {
             if let Some(arg) = stem.strip_prefix(prefix) {
-                if is_positive_integer(arg) {
-                    return modifier.is_none().then(|| {
-                        vec![
-                            AstNode::decl(style_p, "var(--tw-border-style)"),
-                            AstNode::decl(width_p, format!("{arg}px")),
-                        ]
-                    });
-                }
                 if let Some(CandidateValue::Arbitrary { value, data_type }) =
                     parse_candidate_value(arg)
-                    && matches!(
+                {
+                    if matches!(
                         data_type.as_deref().or_else(|| {
                             infer_data_type(&value, &["color", "line-width", "length"])
                         }),
                         Some("line-width" | "length")
-                    )
-                {
-                    return modifier.is_none().then(|| {
-                        vec![
-                            AstNode::decl(style_p, "var(--tw-border-style)"),
-                            AstNode::decl(width_p, value),
-                        ]
-                    });
+                    ) {
+                        return modifier.is_none().then(|| {
+                            vec![
+                                AstNode::decl(style_p, "var(--tw-border-style)"),
+                                AstNode::decl(width_p, value),
+                            ]
+                        });
+                    }
+                    if let Some(color) =
+                        theme.resolve_color_value_in(&["--border-color", "--color"], arg, modifier)
+                    {
+                        return Some(vec![AstNode::decl(color_p, color)]);
+                    }
+                    return None;
                 }
                 if let Some(color) =
-                    theme.resolve_color_value_in(&["--border-color", "--color"], arg, modifier)
+                    theme.color_expr_in(&["--border-color", "--color"], arg, modifier)
                 {
                     return Some(vec![AstNode::decl(color_p, color)]);
+                }
+                if modifier.is_none() {
+                    if let Some(width) = theme.resolve_prefix("--border-width", arg) {
+                        return Some(vec![
+                            AstNode::decl(style_p, "var(--tw-border-style)"),
+                            AstNode::decl(width_p, width),
+                        ]);
+                    }
+                    if is_positive_integer(arg) {
+                        return Some(vec![
+                            AstNode::decl(style_p, "var(--tw-border-style)"),
+                            AstNode::decl(width_p, format!("{arg}px")),
+                        ]);
+                    }
                 }
             }
         }
@@ -335,15 +349,27 @@ pub(super) fn compile_borders_and_rings(
         }
         if let Some(arg) = stem.strip_prefix("divide-x-")
             && modifier.is_none()
-            && is_positive_integer(arg)
+            && let Some(width) = match parse_candidate_value(arg) {
+                Some(CandidateValue::Arbitrary { value, .. }) => Some(value),
+                Some(CandidateValue::Named(n)) => theme
+                    .resolve_namespaces(&["--divide-width", "--border-width"], &n)
+                    .or_else(|| is_positive_integer(&n).then(|| format!("{n}px"))),
+                None => None,
+            }
         {
-            return Some(build_divide_x(&format!("{arg}px")));
+            return Some(build_divide_x(&width));
         }
         if let Some(arg) = stem.strip_prefix("divide-y-")
             && modifier.is_none()
-            && is_positive_integer(arg)
+            && let Some(width) = match parse_candidate_value(arg) {
+                Some(CandidateValue::Arbitrary { value, .. }) => Some(value),
+                Some(CandidateValue::Named(n)) => theme
+                    .resolve_namespaces(&["--divide-width", "--border-width"], &n)
+                    .or_else(|| is_positive_integer(&n).then(|| format!("{n}px"))),
+                None => None,
+            }
         {
-            return Some(build_divide_y(&format!("{arg}px")));
+            return Some(build_divide_y(&width));
         }
         if let Some(arg) = stem.strip_prefix("divide-")
             && let Some(color) =
@@ -389,33 +415,43 @@ pub(super) fn compile_borders_and_rings(
         ]);
     }
     if !negative && let Some(arg) = stem.strip_prefix("outline-") {
-        if is_positive_integer(arg) {
-            return modifier.is_none().then(|| {
-                vec![
-                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
-                    AstNode::decl("outline-width", format!("{arg}px")),
-                ]
-            });
-        }
-        if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-            && matches!(
+        if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg) {
+            if matches!(
                 data_type.as_deref().or_else(|| {
                     infer_data_type(&value, &["color", "length", "number", "percentage"])
                 }),
                 Some("length" | "number" | "percentage")
-            )
-        {
-            return modifier.is_none().then(|| {
-                vec![
-                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
-                    AstNode::decl("outline-width", value),
-                ]
-            });
+            ) {
+                return modifier.is_none().then(|| {
+                    vec![
+                        AstNode::decl("outline-style", "var(--tw-outline-style)"),
+                        AstNode::decl("outline-width", value),
+                    ]
+                });
+            }
+            if let Some(color) =
+                theme.resolve_color_value_in(&["--outline-color", "--color"], arg, modifier)
+            {
+                return Some(vec![AstNode::decl("outline-color", color)]);
+            }
+            return None;
         }
-        if let Some(color) =
-            theme.resolve_color_value_in(&["--outline-color", "--color"], arg, modifier)
-        {
+        if let Some(color) = theme.color_expr_in(&["--outline-color", "--color"], arg, modifier) {
             return Some(vec![AstNode::decl("outline-color", color)]);
+        }
+        if modifier.is_none() {
+            if let Some(width) = theme.resolve_prefix("--outline-width", arg) {
+                return Some(vec![
+                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
+                    AstNode::decl("outline-width", width),
+                ]);
+            }
+            if is_positive_integer(arg) {
+                return Some(vec![
+                    AstNode::decl("outline-style", "var(--tw-outline-style)"),
+                    AstNode::decl("outline-width", format!("{arg}px")),
+                ]);
+            }
         }
     }
 
@@ -434,16 +470,25 @@ pub(super) fn compile_borders_and_rings(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("ring-offset-") {
-            if is_positive_integer(arg) {
-                return modifier.is_none().then(|| {
-                    vec![
+            if modifier.is_none() {
+                if let Some(width) = theme.resolve_prefix("--ring-offset-width", arg) {
+                    return Some(vec![
+                        AstNode::decl("--tw-ring-offset-width", width),
+                        AstNode::decl(
+                            "--tw-ring-offset-shadow",
+                            "var(--tw-ring-inset, ) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)",
+                        ),
+                    ]);
+                }
+                if is_positive_integer(arg) {
+                    return Some(vec![
                         AstNode::decl("--tw-ring-offset-width", format!("{arg}px")),
                         AstNode::decl(
                             "--tw-ring-offset-shadow",
                             "var(--tw-ring-inset, ) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)",
                         ),
-                    ]
-                });
+                    ]);
+                }
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
                 && data_type
@@ -468,41 +513,43 @@ pub(super) fn compile_borders_and_rings(
             }
         }
         if let Some(arg) = stem.strip_prefix("ring-") {
-            if is_positive_integer(arg) {
-                return modifier.is_none().then(|| {
-                    vec![
-                        AstNode::decl(
-                            "--tw-ring-shadow",
-                            format!(
-                                "var(--tw-ring-inset, ) 0 0 0 calc({arg}px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
-                            ),
+            let build_ring = |width: String| {
+                vec![
+                    AstNode::decl(
+                        "--tw-ring-shadow",
+                        format!(
+                            "var(--tw-ring-inset, ) 0 0 0 calc({width} + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
                         ),
-                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                    ]
-                });
-            }
+                    ),
+                    AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
+                ]
+            };
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && data_type
+            {
+                if data_type
                     .as_deref()
                     .or_else(|| infer_data_type(&value, &["color", "length"]))
                     == Some("length")
-            {
-                return modifier.is_none().then(|| {
-                    vec![
-                        AstNode::decl(
-                            "--tw-ring-shadow",
-                            format!(
-                                "var(--tw-ring-inset, ) 0 0 0 calc({value} + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor)"
-                            ),
-                        ),
-                        AstNode::decl("box-shadow", BOX_SHADOW_VALUE),
-                    ]
-                });
+                {
+                    return modifier.is_none().then(|| build_ring(value));
+                }
+                if let Some(color) =
+                    theme.resolve_color_value_in(&["--ring-color", "--color"], arg, modifier)
+                {
+                    return Some(vec![AstNode::decl("--tw-ring-color", color)]);
+                }
+                return None;
             }
-            if let Some(color) =
-                theme.resolve_color_value_in(&["--ring-color", "--color"], arg, modifier)
-            {
+            if let Some(color) = theme.color_expr_in(&["--ring-color", "--color"], arg, modifier) {
                 return Some(vec![AstNode::decl("--tw-ring-color", color)]);
+            }
+            if modifier.is_none() {
+                if let Some(width) = theme.resolve_prefix("--ring-width", arg) {
+                    return Some(build_ring(width));
+                }
+                if is_positive_integer(arg) {
+                    return Some(build_ring(format!("{arg}px")));
+                }
             }
         }
     }
@@ -534,6 +581,103 @@ fn resolve_gradient_interpolation_modifier(modifier: Option<&CandidateModifier>)
 }
 
 pub(super) fn compile_color_and_typography(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+    stem: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<CompiledUtility> {
+    // Leading（`l("leading", ["--leading", "--spacing"], ..., { staticValues: { none } })`）
+    if !negative
+        && modifier.is_none()
+        && let Some(arg) = full.strip_prefix("leading-")
+    {
+        let static_val = (arg == "px").then(|| "1px".to_owned());
+        let mut vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--leading", "--spacing"],
+            false,
+            false,
+            static_val,
+        );
+        if vals.is_empty() && arg == "none" {
+            vals.push("1".to_owned());
+        }
+        if vals.is_empty() {
+            return None;
+        }
+        let sort_nodes = (vals.len() > 1).then(|| {
+            vec![
+                AstNode::at_root(vec![]),
+                AstNode::decl("--tw-leading", vals[0].clone()),
+                AstNode::decl("line-height", vals[0].clone()),
+            ]
+        });
+        let mut nodes = Vec::with_capacity(1 + vals.len() * 2);
+        nodes.push(AstNode::at_root(vec![]));
+        for val in vals {
+            nodes.push(AstNode::decl("--tw-leading", val.clone()));
+            nodes.push(AstNode::decl("line-height", val));
+        }
+        return Some(CompiledUtility { nodes, sort_nodes });
+    }
+    if modifier.is_none()
+        && let Some(arg) = stem.strip_prefix("indent-")
+    {
+        let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--text-indent", "--spacing"],
+            negative,
+            false,
+            static_val,
+        );
+        return single_prop_compiled("text-indent", vals);
+    }
+    compile_color_and_typography_single(theme, negative, full, stem, modifier)
+        .map(CompiledUtility::single)
+}
+
+enum GradientStopArg {
+    Color(String),
+    Position(String),
+}
+
+fn resolve_gradient_stop_arg(
+    theme: &ThemeLookup,
+    arg: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<GradientStopArg> {
+    if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg) {
+        let inferred = data_type.as_deref().or_else(|| {
+            (!arg.starts_with('('))
+                .then(|| infer_data_type(&value, &["color", "length", "percentage"]))
+                .flatten()
+        });
+        if matches!(inferred, Some("length" | "percentage")) {
+            return modifier
+                .is_none()
+                .then_some(GradientStopArg::Position(value));
+        }
+        return apply_color_modifier(theme, &value, modifier).map(GradientStopArg::Color);
+    }
+    if let Some(color) = theme.color_expr_in(&["--background-color", "--color"], arg, modifier) {
+        return Some(GradientStopArg::Color(color));
+    }
+    if modifier.is_none() {
+        if let Some(pos) = theme.resolve_prefix("--gradient-color-stop-positions", arg) {
+            return Some(GradientStopArg::Position(pos));
+        }
+        if arg.strip_suffix('%').is_some_and(is_positive_integer) {
+            return Some(GradientStopArg::Position(arg.to_owned()));
+        }
+    }
+    None
+}
+
+fn compile_color_and_typography_single(
     theme: &ThemeLookup,
     negative: bool,
     full: &str,
@@ -602,48 +746,66 @@ pub(super) fn compile_color_and_typography(
         ]);
     }
     if !negative {
+        if full == "via-none" && modifier.is_none() {
+            return Some(vec![AstNode::decl("--tw-gradient-via-stops", "initial")]);
+        }
         if let Some(arg) = stem.strip_prefix("from-")
-            && let Some(color) =
-                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
+            && let Some(stop) = resolve_gradient_stop_arg(theme, arg, modifier)
         {
-            return Some(vec![
-                AstNode::at_root(vec![]),
-                AstNode::decl("--tw-sort", "--tw-gradient-from"),
-                AstNode::decl("--tw-gradient-from", color),
-                AstNode::decl(
-                    "--tw-gradient-stops",
-                    "var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))",
-                ),
-            ]);
+            return Some(match stop {
+                GradientStopArg::Color(color) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-sort", "--tw-gradient-from"),
+                    AstNode::decl("--tw-gradient-from", color),
+                    AstNode::decl(
+                        "--tw-gradient-stops",
+                        "var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))",
+                    ),
+                ],
+                GradientStopArg::Position(pos) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-gradient-from-position", pos),
+                ],
+            });
         }
         if let Some(arg) = stem.strip_prefix("via-")
-            && let Some(color) =
-                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
+            && let Some(stop) = resolve_gradient_stop_arg(theme, arg, modifier)
         {
-            return Some(vec![
-                AstNode::at_root(vec![]),
-                AstNode::decl("--tw-sort", "--tw-gradient-via"),
-                AstNode::decl("--tw-gradient-via", color),
-                AstNode::decl(
-                    "--tw-gradient-via-stops",
-                    "var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position)",
-                ),
-                AstNode::decl("--tw-gradient-stops", "var(--tw-gradient-via-stops)"),
-            ]);
+            return Some(match stop {
+                GradientStopArg::Color(color) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-sort", "--tw-gradient-via"),
+                    AstNode::decl("--tw-gradient-via", color),
+                    AstNode::decl(
+                        "--tw-gradient-via-stops",
+                        "var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position)",
+                    ),
+                    AstNode::decl("--tw-gradient-stops", "var(--tw-gradient-via-stops)"),
+                ],
+                GradientStopArg::Position(pos) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-gradient-via-position", pos),
+                ],
+            });
         }
         if let Some(arg) = stem.strip_prefix("to-")
-            && let Some(color) =
-                theme.resolve_color_value_in(&["--background-color", "--color"], arg, modifier)
+            && let Some(stop) = resolve_gradient_stop_arg(theme, arg, modifier)
         {
-            return Some(vec![
-                AstNode::at_root(vec![]),
-                AstNode::decl("--tw-sort", "--tw-gradient-to"),
-                AstNode::decl("--tw-gradient-to", color),
-                AstNode::decl(
-                    "--tw-gradient-stops",
-                    "var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))",
-                ),
-            ]);
+            return Some(match stop {
+                GradientStopArg::Color(color) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-sort", "--tw-gradient-to"),
+                    AstNode::decl("--tw-gradient-to", color),
+                    AstNode::decl(
+                        "--tw-gradient-stops",
+                        "var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))",
+                    ),
+                ],
+                GradientStopArg::Position(pos) => vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-gradient-to-position", pos),
+                ],
+            });
         }
 
         // Background color / image / blend
@@ -783,17 +945,6 @@ pub(super) fn compile_color_and_typography(
             }
         }
         if let Some(arg) = stem.strip_prefix("text-") {
-            if theme.has_prefix("--text", arg) {
-                let lh = if let Some(m) = modifier {
-                    resolve_text_line_height_modifier(theme, m)?
-                } else {
-                    format!("var(--tw-leading, var(--text-{arg}--line-height))")
-                };
-                return Some(vec![
-                    AstNode::decl("font-size", format!("var(--text-{arg})")),
-                    AstNode::decl("line-height", lh),
-                ]);
-            }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             {
                 let is_font_size = matches!(
@@ -819,30 +970,47 @@ pub(super) fn compile_color_and_typography(
                     }
                     return Some(out);
                 }
+                return theme
+                    .resolve_color_value_in(&["--text-color", "--color"], arg, modifier)
+                    .map(|color| vec![AstNode::decl("color", color)]);
             }
-            if let Some(color) =
-                theme.resolve_color_value_in(&["--text-color", "--color"], arg, modifier)
-            {
+            // 对齐 Tailwind 4.3.5 `text-*`：命名颜色（`--text-color`/`--color`）优先于字号（`--text-*`）。
+            if let Some(color) = theme.color_expr_in(&["--text-color", "--color"], arg, modifier) {
                 return Some(vec![AstNode::decl("color", color)]);
+            }
+            if let Some((key, size_val)) = theme.resolve_prefix_with_key("--text", arg) {
+                let mut out = vec![AstNode::decl("font-size", size_val)];
+                if let Some(m) = modifier {
+                    let lh = resolve_text_line_height_modifier(theme, m)?;
+                    out.push(AstNode::decl("line-height", lh));
+                } else {
+                    if let Some(lh) = theme.resolve_var(&format!("{key}--line-height")) {
+                        out.push(AstNode::decl(
+                            "line-height",
+                            format!("var(--tw-leading, {lh})"),
+                        ));
+                    }
+                    if let Some(ls) = theme.resolve_var(&format!("{key}--letter-spacing")) {
+                        out.push(AstNode::decl(
+                            "letter-spacing",
+                            format!("var(--tw-tracking, {ls})"),
+                        ));
+                    }
+                    if let Some(fw) = theme.resolve_var(&format!("{key}--font-weight")) {
+                        out.push(AstNode::decl(
+                            "font-weight",
+                            format!("var(--tw-font-weight, {fw})"),
+                        ));
+                    }
+                }
+                return Some(out);
             }
         }
 
-        // Font family / weight（拒绝任何 `/modifier`，与 Tailwind 4.3.5 一致）
+        // Font family / weight（拒绝任何 `/modifier`，先查 `--font` 再查 `--font-weight`，与 Tailwind 4.3.5 一致）
         if let Some(arg) = stem.strip_prefix("font-") {
             if modifier.is_some() {
                 return None;
-            }
-            if theme.has_prefix("--font-weight", arg) {
-                return Some(vec![
-                    AstNode::decl("--tw-font-weight", format!("var(--font-weight-{arg})")),
-                    AstNode::decl("font-weight", format!("var(--font-weight-{arg})")),
-                ]);
-            }
-            if theme.has_prefix("--font", arg) {
-                return Some(vec![AstNode::decl(
-                    "font-family",
-                    format!("var(--font-{arg})"),
-                )]);
             }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
             {
@@ -864,21 +1032,26 @@ pub(super) fn compile_color_and_typography(
                     ]),
                 };
             }
+            if let Some((key, fam_val)) = theme.resolve_prefix_with_key("--font", arg) {
+                let mut out = vec![AstNode::decl("font-family", fam_val)];
+                if let Some(ffs) = theme.resolve_var(&format!("{key}--font-feature-settings")) {
+                    out.push(AstNode::decl("font-feature-settings", ffs));
+                }
+                if let Some(fvs) = theme.resolve_var(&format!("{key}--font-variation-settings")) {
+                    out.push(AstNode::decl("font-variation-settings", fvs));
+                }
+                return Some(out);
+            }
+            if let Some(weight_val) = theme.resolve_prefix("--font-weight", arg) {
+                return Some(vec![
+                    AstNode::at_root(vec![]),
+                    AstNode::decl("--tw-font-weight", weight_val.clone()),
+                    AstNode::decl("font-weight", weight_val),
+                ]);
+            }
         }
 
-        // Leading / Line-clamp / Decoration / Underline-offset / Caret / Accent / Placeholder / Fill / Stroke
-        if let Some(arg) = full.strip_prefix("leading-") {
-            let val = match parse_candidate_value(arg)? {
-                CandidateValue::Arbitrary { value, .. } => value,
-                CandidateValue::Named(n) => theme
-                    .spacing_expr_in(&["--leading", "--spacing"], &n, false)
-                    .or_else(|| (n == "none").then(|| "1".to_owned()))?,
-            };
-            return Some(vec![
-                AstNode::decl("--tw-leading", val.clone()),
-                AstNode::decl("line-height", val),
-            ]);
-        }
+        // Line-clamp / Decoration / Underline-offset / Caret / Accent / Placeholder / Fill / Stroke
         if let Some(arg) = full.strip_prefix("line-clamp-") {
             if arg == "none" {
                 return Some(vec![
@@ -1014,42 +1187,20 @@ pub(super) fn compile_color_and_typography(
         return Some(vec![AstNode::decl("text-underline-offset", val)]);
     }
 
-    // Tracking & Indent (allow negative; tracking supports arbitrary values)
+    // Tracking (allow negative; tracking supports arbitrary values)
     if modifier.is_none()
         && let Some(arg) = stem.strip_prefix("tracking-")
     {
-        let val = if theme.has_prefix("--tracking", arg) {
-            negate_css(&format!("var(--tracking-{arg})"), negative)
-        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-            negate_css(&value, negative)
-        } else {
-            return None;
+        let val = match parse_candidate_value(arg)? {
+            CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+            CandidateValue::Named(n) => {
+                negate_css(&theme.resolve_prefix("--tracking", &n)?, negative)
+            }
         };
         return Some(vec![
             AstNode::decl("--tw-tracking", val.clone()),
             AstNode::decl("letter-spacing", val),
         ]);
-    }
-    if modifier.is_none()
-        && let Some(arg) = stem.strip_prefix("indent-")
-    {
-        let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
-        let vals = resolve_spacing_values_in(
-            theme,
-            arg,
-            &["--text-indent", "--spacing"],
-            negative,
-            false,
-            static_val,
-        );
-        if vals.is_empty() {
-            return None;
-        }
-        return Some(
-            vals.into_iter()
-                .map(|v| AstNode::decl("text-indent", v))
-                .collect(),
-        );
     }
 
     None

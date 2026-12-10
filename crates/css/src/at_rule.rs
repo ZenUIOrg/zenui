@@ -1265,10 +1265,7 @@ fn parse_supports_in_parens_depth(
                 }
                 return Ok(cond);
             }
-            if let Some(colon) = inner
-                .iter()
-                .position(|t| matches!(t.token, CssToken::Colon))
-            {
+            if let Some(colon) = find_top_level_colon(inner) {
                 let left = trim_ws(&inner[..colon]);
                 let raw_right = &inner[colon + 1..];
                 let right = trim_ws(raw_right);

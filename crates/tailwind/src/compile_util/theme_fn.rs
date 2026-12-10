@@ -382,9 +382,18 @@ fn resolve_theme_expr(theme: &ThemeLookup, expr: &str, force_inline: bool) -> Op
     }
 }
 
+const MAX_VAR_FALLBACK_DEPTH: usize = 64;
+
 /// 对应 Tailwind 4.3.5 `substituteFallback`：仅向配对完整的 `var()`/`theme()`/`--theme()` 调用注入回退值，
-/// 不破坏多段复合值（如 `var(--a) calc(1px + 2px)`）。
-pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> String {
+/// 不破坏多段复合值（如 `var(--a) calc(1px + 2px)`）；超出递归深度上限返回 `None` 避免栈溢出。
+pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> Option<String> {
+    inject_var_fallbacks_depth(input, fallback, 0)
+}
+
+fn inject_var_fallbacks_depth(input: &str, fallback: &str, depth: usize) -> Option<String> {
+    if depth > MAX_VAR_FALLBACK_DEPTH {
+        return None;
+    }
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len() + fallback.len() + 4);
     let mut word_start = 0usize;
@@ -442,18 +451,17 @@ pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> String {
                 let rewritten = if parts.len() == 1 {
                     format!("{inner}, {fallback}")
                 } else if parts.last().map(|p| p.trim_ascii()) == Some("initial") {
-                    let head = parts[..parts.len() - 1]
-                        .iter()
-                        .map(|p| inject_var_fallbacks(p, fallback))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!("{head}, {fallback}")
+                    let mut head_parts = Vec::with_capacity(parts.len() - 1);
+                    for p in &parts[..parts.len() - 1] {
+                        head_parts.push(inject_var_fallbacks_depth(p, fallback, depth + 1)?);
+                    }
+                    format!("{}, {fallback}", head_parts.join(","))
                 } else {
-                    parts
-                        .iter()
-                        .map(|p| inject_var_fallbacks(p, fallback))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    let mut all_parts = Vec::with_capacity(parts.len());
+                    for p in &parts {
+                        all_parts.push(inject_var_fallbacks_depth(p, fallback, depth + 1)?);
+                    }
+                    all_parts.join(",")
                 };
                 out.push('(');
                 out.push_str(&rewritten);
@@ -473,7 +481,7 @@ pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> String {
         }
         i += 1;
     }
-    out
+    Some(out)
 }
 
 /// 对应 Tailwind 4.3.5 `--theme(--var[/alpha] [inline][, fallback...])`。
@@ -504,7 +512,7 @@ fn eval_css_theme_fn(theme: &ThemeLookup, args: &[&str], in_at_rule: bool) -> Op
                 || val.starts_with("theme(")
                 || val.starts_with("--theme(")
             {
-                Some(inject_var_fallbacks(&val, &fb))
+                inject_var_fallbacks(&val, &fb)
             } else {
                 Some(val)
             }

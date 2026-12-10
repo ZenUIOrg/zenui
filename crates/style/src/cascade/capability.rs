@@ -118,7 +118,7 @@ impl std::error::Error for CapabilityError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityProfile {
     /// 生产作者面：匹配 S01 引擎核心（现有 `zenui-render` 绘制/布局原语 + S01 resolve
-    /// 的固定 `1rem = 16pt` 与具名 `@container` 查询）的实际能力边界。
+    /// 的固定 `1rem = 16pt` 与带尺寸条件的具名 `@container` 查询）的实际能力边界。
     Current,
     /// 完整 CSS 级联档位：放行语料核对所需的全部标准 CSS 属性、值与伪元素。
     FullCascade,
@@ -429,11 +429,7 @@ impl CapabilityMatrix {
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
     pub fn check_container_query_css(self, query: &str) -> Result<(), CapabilityError> {
-        let profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
-        let cq = parse_container_query(query, profile).map_err(|_| {
+        let cq = parse_container_query(query, SelectorProfile::FullCascade).map_err(|_| {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {

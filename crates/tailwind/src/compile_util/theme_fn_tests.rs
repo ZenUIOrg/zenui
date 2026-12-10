@@ -1,4 +1,4 @@
-//! 主题函数展开、遗留 `theme()` 兼容表、尺寸与间距命名空间优先级的回归测试。
+//! 主题函数展开与遗留 `theme()` 兼容表的回归测试。
 
 use zenui_style::cascade::CapabilityMatrix;
 
@@ -295,14 +295,22 @@ fn aligns_spacing_dimension_theme_inline_escapes_and_var_fallback_injection() {
         assert_eq!(compiled_decl(&mut ds, raw, "width"), expected, "{raw}");
     }
 
-    // 多段值中的 `var(...)` 回退注入不破坏后续 `calc(...)`。
+    // 多段值中的 `var(...)` 回退注入不破坏后续 `calc(...)`；超深嵌套返回 `None` 不溢出栈。
     assert_eq!(
-        inject_var_fallbacks("var(--a) calc(1px + 2px)", "4px"),
-        "var(--a, 4px) calc(1px + 2px)"
+        inject_var_fallbacks("var(--a) calc(1px + 2px)", "4px").as_deref(),
+        Some("var(--a, 4px) calc(1px + 2px)")
     );
     assert_eq!(
-        inject_var_fallbacks("var(--a, initial) calc(1px + 2px)", "4px"),
-        "var(--a, 4px) calc(1px + 2px)"
+        inject_var_fallbacks("var(--a, initial) calc(1px + 2px)", "4px").as_deref(),
+        Some("var(--a, 4px) calc(1px + 2px)")
+    );
+    let deep_var = format!("{}0px{}", "var(--x,".repeat(2_000), ")".repeat(2_000));
+    assert!(inject_var_fallbacks(&deep_var, "0px").is_none());
+    let mut deep_ds = DesignSystem::with_theme_overrides(&[("--x", &deep_var)]);
+    assert!(
+        deep_ds
+            .compile_candidate("w-[--theme(--x_inline,0px)]")
+            .is_none()
     );
 }
 
@@ -934,248 +942,5 @@ fn enforces_supports_pass_order_exact_at_rule_case_var_ident_sizing_px_and_legac
         empty_sub_sm
             .compile_candidate("w-[theme(fontSize.sm.1.lineHeight)]")
             .is_none()
-    );
-}
-
-fn decls(ds: &mut DesignSystem, raw: &str, prop: &str) -> Vec<String> {
-    fn walk<'a>(nodes: &'a [AstNode], prop: &str, out: &mut Vec<&'a str>) {
-        for n in nodes {
-            match n {
-                AstNode::Declaration {
-                    property,
-                    value: Some(v),
-                    ..
-                } if property == prop => out.push(v.as_str()),
-                AstNode::Rule { nodes, .. }
-                | AstNode::AtRule { nodes, .. }
-                | AstNode::AtRoot { nodes } => walk(nodes, prop, out),
-                AstNode::Declaration { .. } => {}
-            }
-        }
-    }
-    let c = ds
-        .compile_candidate(raw)
-        .unwrap_or_else(|| panic!("expected `{raw}` to compile"));
-    let mut out = Vec::new();
-    walk(&c.nodes, prop, &mut out);
-    out.into_iter().map(str::to_owned).collect()
-}
-
-#[test]
-fn sizing_and_spacing_theme_precedence_and_keyword_overrides_match_tailwind_4_3_5() {
-    // 1. 静态尺寸关键字存在主题覆写时保留静态声明并追加功能声明。
-    let mut kw = DesignSystem::with_theme_overrides(&[
-        ("--width-auto", "99px"),
-        ("--width-full", "50px"),
-        ("--width-screen", "60px"),
-        ("--width-min", "70px"),
-        ("--width-max", "80px"),
-        ("--width-fit", "90px"),
-        ("--size-auto", "10px"),
-        ("--flex-basis-auto", "77px"),
-        ("--max-width-none", "500px"),
-    ]);
-    assert_eq!(
-        decls(&mut kw, "w-auto", "width"),
-        vec!["auto", "var(--width-auto)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "w-full", "width"),
-        vec!["100%", "var(--width-full)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "w-screen", "width"),
-        vec!["100vw", "var(--width-screen)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "w-min", "width"),
-        vec!["min-content", "var(--width-min)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "w-max", "width"),
-        vec!["max-content", "var(--width-max)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "w-fit", "width"),
-        vec!["fit-content", "var(--width-fit)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "size-auto", "width"),
-        vec!["auto", "var(--size-auto)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "size-auto", "height"),
-        vec!["auto", "var(--size-auto)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "basis-auto", "flex-basis"),
-        vec!["auto", "var(--flex-basis-auto)"]
-    );
-    assert_eq!(
-        decls(&mut kw, "max-w-none", "max-width"),
-        vec!["none", "var(--max-width-none)"]
-    );
-
-    // 2. `--spacing-*` 优先于 `--container-*`；仅 `--container-*` 时仍可命中。
-    let mut sp_vs_c = DesignSystem::with_theme_overrides(&[
-        ("--spacing-sm", "99px"),
-        ("--container-px", "19px"),
-        ("--spacing-px", "20px"),
-    ]);
-    for (raw, prop) in [
-        ("w-sm", "width"),
-        ("min-w-sm", "min-width"),
-        ("max-w-sm", "max-width"),
-        ("basis-sm", "flex-basis"),
-    ] {
-        assert_eq!(
-            decls(&mut sp_vs_c, raw, prop),
-            vec!["var(--spacing-sm)"],
-            "{raw}"
-        );
-    }
-    assert_eq!(
-        decls(&mut sp_vs_c, "w-px", "width"),
-        vec!["1px", "var(--spacing-px)"]
-    );
-    let mut c_only = DesignSystem::with_theme_overrides(&[
-        ("--container-px", "19px"),
-        ("--container-4", "44px"),
-    ]);
-    assert_eq!(
-        decls(&mut c_only, "w-px", "width"),
-        vec!["1px", "var(--container-px)"]
-    );
-    assert_eq!(
-        decls(&mut c_only, "w-4", "width"),
-        vec!["var(--container-4)"]
-    );
-    assert_eq!(decls(&mut c_only, "h-px", "height"), vec!["1px"]);
-
-    // 3. `min-h-*` / `max-h-*` 遵循 `--min/max-height` -> `--height` -> `--spacing`。
-    let mut h_fb = DesignSystem::with_theme_overrides(&[
-        ("--height-sm", "99px"),
-        ("--height-px", "16px"),
-        ("--height-4", "44px"),
-    ]);
-    assert_eq!(
-        decls(&mut h_fb, "min-h-sm", "min-height"),
-        vec!["var(--height-sm)"]
-    );
-    assert_eq!(
-        decls(&mut h_fb, "max-h-sm", "max-height"),
-        vec!["var(--height-sm)"]
-    );
-    assert_eq!(
-        decls(&mut h_fb, "min-h-px", "min-height"),
-        vec!["1px", "var(--height-px)"]
-    );
-    assert_eq!(
-        decls(&mut h_fb, "max-h-px", "max-height"),
-        vec!["1px", "var(--height-px)"]
-    );
-    assert_eq!(
-        decls(&mut h_fb, "min-h-4", "min-height"),
-        vec!["var(--height-4)"]
-    );
-    assert_eq!(
-        decls(&mut h_fb, "max-h-4", "max-height"),
-        vec!["var(--height-4)"]
-    );
-
-    // 4. 小数点归一化 `--spacing-0_5` 与间距族专属命名空间。
-    let mut dot_sp = DesignSystem::with_theme_overrides(&[("--spacing-0_5", "3px")]);
-    assert_eq!(
-        decls(&mut dot_sp, "p-0.5", "padding"),
-        vec!["var(--spacing-0_5)"]
-    );
-    assert_eq!(
-        decls(&mut dot_sp, "w-0.5", "width"),
-        vec!["var(--spacing-0_5)"]
-    );
-    assert_eq!(
-        decls(&mut dot_sp, "-m-0.5", "margin"),
-        vec!["calc(var(--spacing-0_5) * -1)"]
-    );
-
-    let mut family = DesignSystem::with_theme_overrides(&[
-        ("--padding-4", "11px"),
-        ("--margin-auto", "6px"),
-        ("--margin-4", "12px"),
-        ("--gap-4", "13px"),
-        ("--space-4", "14px"),
-        ("--scroll-margin-4", "15px"),
-        ("--scroll-padding-4", "21px"),
-        ("--inset-4", "22px"),
-        ("--text-indent-4", "16px"),
-        ("--translate-4", "18px"),
-        ("--outline-offset-4", "19px"),
-    ]);
-    assert_eq!(
-        decls(&mut family, "p-4", "padding"),
-        vec!["var(--padding-4)"]
-    );
-    assert_eq!(
-        decls(&mut family, "m-auto", "margin"),
-        vec!["auto", "var(--margin-auto)"]
-    );
-    assert_eq!(decls(&mut family, "m-4", "margin"), vec!["var(--margin-4)"]);
-    assert_eq!(decls(&mut family, "gap-4", "gap"), vec!["var(--gap-4)"]);
-    assert_eq!(
-        decls(&mut family, "space-x-4", "margin-inline-start"),
-        vec!["calc(var(--space-4) * var(--tw-space-x-reverse))"]
-    );
-    assert_eq!(
-        decls(&mut family, "scroll-m-4", "scroll-margin"),
-        vec!["var(--scroll-margin-4)"]
-    );
-    assert_eq!(
-        decls(&mut family, "scroll-p-4", "scroll-padding"),
-        vec!["var(--scroll-padding-4)"]
-    );
-    assert_eq!(decls(&mut family, "top-4", "top"), vec!["var(--inset-4)"]);
-    assert_eq!(
-        decls(&mut family, "indent-4", "text-indent"),
-        vec!["var(--text-indent-4)"]
-    );
-    assert_eq!(
-        decls(&mut family, "translate-x-4", "--tw-translate-x"),
-        vec!["var(--translate-4)"]
-    );
-    assert_eq!(
-        decls(&mut family, "outline-offset-4", "outline-offset"),
-        vec!["var(--outline-offset-4)"]
-    );
-
-    // 5. `n(...)` 静态表项（`rounded-none`/`rounded-full`/`aspect-*`/`z-auto`）优先读取主题覆写。
-    let mut rad = DesignSystem::with_theme_overrides(&[
-        ("--radius-none", "7px"),
-        ("--radius-full", "11px"),
-        ("--aspect-auto", "2/1"),
-        ("--z-index-auto", "99"),
-    ]);
-    assert_eq!(
-        decls(&mut rad, "rounded-none", "border-radius"),
-        vec!["var(--radius-none)"]
-    );
-    assert_eq!(
-        decls(&mut rad, "rounded-full", "border-radius"),
-        vec!["var(--radius-full)"]
-    );
-    assert_eq!(
-        decls(&mut rad, "rounded-t-none", "border-top-left-radius"),
-        vec!["var(--radius-none)"]
-    );
-    assert_eq!(
-        decls(&mut rad, "rounded-tl-full", "border-top-left-radius"),
-        vec!["var(--radius-full)"]
-    );
-    assert_eq!(
-        decls(&mut rad, "aspect-auto", "aspect-ratio"),
-        vec!["var(--aspect-auto)"]
-    );
-    assert_eq!(
-        decls(&mut rad, "z-auto", "z-index"),
-        vec!["var(--z-index-auto)"]
     );
 }

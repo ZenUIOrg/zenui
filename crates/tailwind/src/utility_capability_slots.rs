@@ -608,8 +608,8 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
 
 /// 对应 Tailwind 4.3.5 `not` 复合变体的 at-rule 前奏取反变换：
 /// 按 `not_depth` 逐层切换 `@media`/`@supports` 的前导 `not ` 或 `@container` 的 `<name>? not (...)`，
-/// 使 `not-[@media(width>=1px)_and_(height>=1px)]`、`not-[@media_only_screen]`、`not-supports-[(a)_and_(b)]`
-/// 按真实下沉后的 CSS 前奏接受语法校验与 `@supports` 求值。
+/// 使 `not-[@media(width>=1px)_and_(height>=1px)]`、`not-supports-[(a)_and_(b)]` 与会被展开为非法
+/// `@media not only screen` 的 `not-[@media_only_screen]` 均按真实下沉后的 CSS 前奏接受校验与求值。
 pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usize) -> String {
     let mut cur = params.to_owned();
     for _ in 0..not_depth {

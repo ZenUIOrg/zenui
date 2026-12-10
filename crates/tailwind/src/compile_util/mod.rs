@@ -12,6 +12,8 @@ use crate::candidate::{
 mod effects;
 pub(crate) mod infer;
 mod legacy_theme;
+#[cfg(test)]
+mod parity_tests;
 mod static_utils;
 mod theme_fn;
 #[cfg(test)]
@@ -93,13 +95,15 @@ impl ThemeLookup {
     }
 
     /// 按 Tailwind 4.3.5 `theme.resolve` 语义解析主题变量：
-    /// 内联引用项（`@theme default inline reference`）返回字面值，常规/覆写项返回 `var(<name>)`，缺失返回 `None`。
+    /// 内联引用项（`@theme default inline reference`）返回字面值，常规/覆写项返回经 CSSOM 转义的
+    /// `var(<escaped-name>)`，缺失返回 `None`。
     pub(crate) fn resolve_var(&self, name: &str) -> Option<String> {
         let raw = self.vars.get(name)?;
         if self.inline_vars.contains(name) {
             Some(raw.clone())
         } else {
-            Some(format!("var({name})"))
+            let escaped = zenui_css::at_rule::escape_css_ident(name);
+            Some(format!("var({escaped})"))
         }
     }
 
@@ -127,9 +131,14 @@ impl ThemeLookup {
         })
     }
 
-    fn find_prefix_key(&self, prefix: &str, suffix: &str) -> Option<String> {
+    fn find_exact_prefix_key(&self, prefix: &str, suffix: &str) -> Option<String> {
         let direct = format!("{prefix}-{suffix}");
-        if self.vars.contains_key(&direct) && !Self::is_excluded_sub_namespace(&direct, prefix) {
+        (self.vars.contains_key(&direct) && !Self::is_excluded_sub_namespace(&direct, prefix))
+            .then_some(direct)
+    }
+
+    fn find_resolve_key(&self, prefix: &str, suffix: &str) -> Option<String> {
+        if let Some(direct) = self.find_exact_prefix_key(prefix, suffix) {
             return Some(direct);
         }
         if suffix.contains('.') {
@@ -141,8 +150,18 @@ impl ThemeLookup {
         None
     }
 
+    pub(crate) fn resolve_prefix_with_key(
+        &self,
+        prefix: &str,
+        suffix: &str,
+    ) -> Option<(String, String)> {
+        let key = self.find_resolve_key(prefix, suffix)?;
+        let val = self.resolve_var(&key)?;
+        Some((key, val))
+    }
+
     pub(crate) fn resolve_prefix(&self, prefix: &str, suffix: &str) -> Option<String> {
-        let key = self.find_prefix_key(prefix, suffix)?;
+        let key = self.find_resolve_key(prefix, suffix)?;
         self.resolve_var(&key)
     }
 
@@ -152,13 +171,15 @@ impl ThemeLookup {
             .find_map(|&ns| self.resolve_prefix(ns, suffix))
     }
 
+    /// 精确读取主题变量原始值（对应 Tailwind 4.3.5 `Theme.get`：不做 `.` → `_` 归一化）。
     pub(crate) fn get_prefix(&self, prefix: &str, suffix: &str) -> Option<&str> {
-        let key = self.find_prefix_key(prefix, suffix)?;
+        let key = self.find_exact_prefix_key(prefix, suffix)?;
         self.vars.get(&key).map(String::as_str)
     }
 
+    /// 精确检查主题变量是否存在（对应 Tailwind 4.3.5 `Theme.get`：不做 `.` → `_` 归一化）。
     pub(crate) fn has_prefix(&self, prefix: &str, suffix: &str) -> bool {
-        self.find_prefix_key(prefix, suffix).is_some()
+        self.find_exact_prefix_key(prefix, suffix).is_some()
     }
 
     pub(crate) fn has_subprop_prefix(&self, prefix: &str, key: &str) -> bool {
@@ -260,8 +281,8 @@ pub(super) fn resolve_opacity_modifier(
         return OpacityModifier::Invalid;
     }
     if !modifier.arbitrary {
-        if theme.has_prefix("--opacity", trimmed) {
-            return OpacityModifier::Percent(format!("var(--opacity-{trimmed})"));
+        if let Some(val) = theme.resolve_prefix("--opacity", trimmed) {
+            return OpacityModifier::Percent(val);
         }
         if is_valid_spacing_multiplier(trimmed)
             && let Ok(num) = trimmed.parse::<f64>()
@@ -342,7 +363,7 @@ pub(super) fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String
     pct.is_finite().then(|| format!("{pct}%"))
 }
 
-fn apply_color_modifier(
+pub(super) fn apply_color_modifier(
     theme: &ThemeLookup,
     base: &str,
     modifier: Option<&CandidateModifier>,
@@ -433,21 +454,50 @@ fn mark_important(nodes: &mut [AstNode], important: bool) {
     }
 }
 
-/// 把工具主体编译成 Tailwind 4.3.5 风格的 [`AstNode`] 列表；未识别的工具返回 `None`。
+/// 工具主体编译产物：分离完整输出 AST 与用于 `property-sort` 的单次发射代表 AST。
+///
+/// Tailwind 4.3.5 对静态+功能双轨命中的工具（如 `p-px`、`size-auto`、`space-x-px`、
+/// `translate-px`、`leading-px`）合并声明列表时，排序键仍按单次发射计数；拆分 `sort_nodes`
+/// 可同时保持声明完全展开与 `get_class_order` 精确对齐。
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledUtility {
+    pub(crate) nodes: Vec<AstNode>,
+    pub(crate) sort_nodes: Option<Vec<AstNode>>,
+}
+
+impl CompiledUtility {
+    pub(super) fn single(nodes: Vec<AstNode>) -> Self {
+        Self {
+            nodes,
+            sort_nodes: None,
+        }
+    }
+}
+
+pub(super) fn single_prop_compiled(prop: &str, vals: Vec<String>) -> Option<CompiledUtility> {
+    if vals.is_empty() {
+        return None;
+    }
+    let sort_nodes = (vals.len() > 1).then(|| vec![AstNode::decl(prop, vals[0].clone())]);
+    let nodes = vals.into_iter().map(|v| AstNode::decl(prop, v)).collect();
+    Some(CompiledUtility { nodes, sort_nodes })
+}
+
+/// 把工具主体编译成 Tailwind 4.3.5 风格的 [`CompiledUtility`]；未识别的工具返回 `None`。
 pub(crate) fn compile_utility(
     theme: &ThemeLookup,
     custom: &HashMap<String, Vec<AstNode>>,
     utility: &UtilityCandidate,
     important: bool,
-) -> Option<Vec<AstNode>> {
-    let mut nodes = match utility {
+) -> Option<CompiledUtility> {
+    let mut compiled = match utility {
         UtilityCandidate::ArbitraryProperty {
             property,
             value,
             modifier,
         } => {
             let final_val = apply_color_modifier(theme, value, modifier.as_ref())?;
-            vec![AstNode::decl(property.as_str(), final_val)]
+            CompiledUtility::single(vec![AstNode::decl(property.as_str(), final_val)])
         }
         UtilityCandidate::Utility {
             negative,
@@ -459,15 +509,15 @@ pub(crate) fn compile_utility(
                 && modifier.is_none()
                 && let Some(probe) = custom.get(full.as_str())
             {
-                probe.clone()
+                CompiledUtility::single(probe.clone())
             } else {
                 compile_named_utility(theme, *negative, full, stem, modifier.as_ref())?
             }
         }
     };
-    theme_fn::expand_theme_functions_in_ast(theme, &mut nodes)?;
-    mark_important(&mut nodes, important);
-    Some(nodes)
+    theme_fn::expand_theme_functions_in_ast(theme, &mut compiled.nodes)?;
+    mark_important(&mut compiled.nodes, important);
+    Some(compiled)
 }
 
 fn compile_container_component(theme: &ThemeLookup) -> Vec<AstNode> {
@@ -494,34 +544,34 @@ fn compile_named_utility(
     full: &str,
     stem: &str,
     modifier: Option<&CandidateModifier>,
-) -> Option<Vec<AstNode>> {
+) -> Option<CompiledUtility> {
     if !negative && modifier.is_none() {
         if full == "container" {
-            return Some(compile_container_component(theme));
+            return Some(CompiledUtility::single(compile_container_component(theme)));
         }
         if let Some(nodes) = compile_static_utility(full) {
-            return Some(nodes);
+            return Some(CompiledUtility::single(nodes));
         }
     }
 
     // 1. 间距与内/外边距（p/m/gap/space/scroll-m/scroll-p）
-    if let Some(nodes) = compile_spacing_utility(theme, negative, full, stem, modifier) {
-        return Some(nodes);
+    if let Some(compiled) = compile_spacing_utility(theme, negative, full, stem, modifier) {
+        return Some(compiled);
     }
 
     // 2. 尺寸、定位、z-index、order、aspect、flex/grid
-    if let Some(nodes) = compile_layout_and_sizing(theme, negative, full, stem, modifier) {
-        return Some(nodes);
+    if let Some(compiled) = compile_layout_and_sizing(theme, negative, full, stem, modifier) {
+        return Some(compiled);
     }
 
     // 3. 边框、圆角、divide、outline、ring
     if let Some(nodes) = compile_borders_and_rings(theme, negative, full, stem, modifier) {
-        return Some(nodes);
+        return Some(CompiledUtility::single(nodes));
     }
 
     // 4. 背景、渐变、文字颜色与排版
-    if let Some(nodes) = compile_color_and_typography(theme, negative, full, stem, modifier) {
-        return Some(nodes);
+    if let Some(compiled) = compile_color_and_typography(theme, negative, full, stem, modifier) {
+        return Some(compiled);
     }
 
     // 5. 阴影、滤镜、混合、变换、过渡、动画与杂项
@@ -561,13 +611,69 @@ pub(super) fn resolve_spacing_values_in(
     vals
 }
 
+fn compile_space_axis(
+    vals: Vec<String>,
+    sort_key: &str,
+    reverse_var: &str,
+    start_prop: &str,
+    end_prop: &str,
+) -> Option<CompiledUtility> {
+    if vals.is_empty() {
+        return None;
+    }
+    let build_pair = |val: &str| {
+        let zero = is_zero_space_value(val);
+        let start_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * var({reverse_var}))")
+        };
+        let end_val = if zero {
+            "0".to_owned()
+        } else {
+            format!("calc({val} * calc(1 - var({reverse_var})))")
+        };
+        (start_val, end_val)
+    };
+    let sort_nodes = (vals.len() > 1).then(|| {
+        let (start_val, end_val) = build_pair(&vals[0]);
+        vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", sort_key),
+                    AstNode::decl(reverse_var, "0"),
+                    AstNode::decl(start_prop, start_val),
+                    AstNode::decl(end_prop, end_val),
+                ],
+            ),
+        ]
+    });
+    let mut inner = Vec::with_capacity(2 + vals.len() * 2);
+    inner.push(AstNode::decl("--tw-sort", sort_key));
+    inner.push(AstNode::decl(reverse_var, "0"));
+    for val in &vals {
+        let (start_val, end_val) = build_pair(val);
+        inner.push(AstNode::decl(start_prop, start_val));
+        inner.push(AstNode::decl(end_prop, end_val));
+    }
+    Some(CompiledUtility {
+        nodes: vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(":where(& > :not(:last-child))", inner),
+        ],
+        sort_nodes,
+    })
+}
+
 fn compile_spacing_utility(
     theme: &ThemeLookup,
     negative: bool,
     full: &str,
     _stem: &str,
     modifier: Option<&CandidateModifier>,
-) -> Option<Vec<AstNode>> {
+) -> Option<CompiledUtility> {
     if modifier.is_some() {
         return None;
     }
@@ -598,10 +704,7 @@ fn compile_spacing_utility(
                     false,
                     static_val,
                 );
-                if vals.is_empty() {
-                    return None;
-                }
-                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+                return single_prop_compiled(prop, vals);
             }
         }
     }
@@ -635,10 +738,7 @@ fn compile_spacing_utility(
                 false,
                 static_val,
             );
-            if vals.is_empty() {
-                return None;
-            }
-            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+            return single_prop_compiled(prop, vals);
         }
     }
 
@@ -659,17 +759,14 @@ fn compile_spacing_utility(
                     false,
                     static_val,
                 );
-                if vals.is_empty() {
-                    return None;
-                }
-                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+                return single_prop_compiled(prop, vals);
             }
         }
     }
 
     // space-x / space-y (`--tw-sort: row-gap` / `column-gap`, 0 值按 Tailwind 4.3.5 展开为字面 `0`)
     if !negative && full == "space-x-reverse" {
-        return Some(vec![
+        return Some(CompiledUtility::single(vec![
             AstNode::at_root(vec![]),
             AstNode::rule(
                 ":where(& > :not(:last-child))",
@@ -678,10 +775,10 @@ fn compile_spacing_utility(
                     AstNode::decl("--tw-space-x-reverse", "1"),
                 ],
             ),
-        ]);
+        ]));
     }
     if !negative && full == "space-y-reverse" {
-        return Some(vec![
+        return Some(CompiledUtility::single(vec![
             AstNode::at_root(vec![]),
             AstNode::rule(
                 ":where(& > :not(:last-child))",
@@ -690,7 +787,7 @@ fn compile_spacing_utility(
                     AstNode::decl("--tw-space-y-reverse", "1"),
                 ],
             ),
-        ]);
+        ]));
     }
     if let Some(arg) = full.strip_prefix("space-x-") {
         let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
@@ -702,33 +799,13 @@ fn compile_spacing_utility(
             false,
             static_val,
         );
-        if vals.is_empty() {
-            return None;
-        }
-        let mut nodes = vec![AstNode::at_root(vec![])];
-        for val in vals {
-            let zero = is_zero_space_value(&val);
-            let start_val = if zero {
-                "0".to_owned()
-            } else {
-                format!("calc({val} * var(--tw-space-x-reverse))")
-            };
-            let end_val = if zero {
-                "0".to_owned()
-            } else {
-                format!("calc({val} * calc(1 - var(--tw-space-x-reverse)))")
-            };
-            nodes.push(AstNode::rule(
-                ":where(& > :not(:last-child))",
-                vec![
-                    AstNode::decl("--tw-sort", "row-gap"),
-                    AstNode::decl("--tw-space-x-reverse", "0"),
-                    AstNode::decl("margin-inline-start", start_val),
-                    AstNode::decl("margin-inline-end", end_val),
-                ],
-            ));
-        }
-        return Some(nodes);
+        return compile_space_axis(
+            vals,
+            "row-gap",
+            "--tw-space-x-reverse",
+            "margin-inline-start",
+            "margin-inline-end",
+        );
     }
     if let Some(arg) = full.strip_prefix("space-y-") {
         let static_val = (arg == "px").then(|| if negative { "-1px" } else { "1px" }.to_owned());
@@ -740,33 +817,13 @@ fn compile_spacing_utility(
             false,
             static_val,
         );
-        if vals.is_empty() {
-            return None;
-        }
-        let mut nodes = vec![AstNode::at_root(vec![])];
-        for val in vals {
-            let zero = is_zero_space_value(&val);
-            let start_val = if zero {
-                "0".to_owned()
-            } else {
-                format!("calc({val} * var(--tw-space-y-reverse))")
-            };
-            let end_val = if zero {
-                "0".to_owned()
-            } else {
-                format!("calc({val} * calc(1 - var(--tw-space-y-reverse)))")
-            };
-            nodes.push(AstNode::rule(
-                ":where(& > :not(:last-child))",
-                vec![
-                    AstNode::decl("--tw-sort", "column-gap"),
-                    AstNode::decl("--tw-space-y-reverse", "0"),
-                    AstNode::decl("margin-block-start", start_val),
-                    AstNode::decl("margin-block-end", end_val),
-                ],
-            ));
-        }
-        return Some(nodes);
+        return compile_space_axis(
+            vals,
+            "column-gap",
+            "--tw-space-y-reverse",
+            "margin-block-start",
+            "margin-block-end",
+        );
     }
 
     // scroll-margin (allows negative)
@@ -795,10 +852,7 @@ fn compile_spacing_utility(
                 false,
                 static_val,
             );
-            if vals.is_empty() {
-                return None;
-            }
-            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+            return single_prop_compiled(prop, vals);
         }
     }
 
@@ -828,10 +882,7 @@ fn compile_spacing_utility(
                     false,
                     static_val,
                 );
-                if vals.is_empty() {
-                    return None;
-                }
-                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+                return single_prop_compiled(prop, vals);
             }
         }
     }
@@ -910,30 +961,7 @@ fn compile_layout_and_sizing(
     full: &str,
     stem: &str,
     modifier: Option<&CandidateModifier>,
-) -> Option<Vec<AstNode>> {
-    // Container queries (`@container`, `@container/<name>`, `@container-normal`, `@container-size`, `@container-[...]`)
-    if !negative {
-        let ctype = match stem {
-            "@container" => Some("inline-size".to_owned()),
-            "@container-normal" => Some("normal".to_owned()),
-            "@container-size" => Some("size".to_owned()),
-            _ => stem
-                .strip_prefix("@container-")
-                .and_then(parse_candidate_value)
-                .and_then(|v| match v {
-                    CandidateValue::Arbitrary { value, .. } => Some(value),
-                    CandidateValue::Named(_) => None,
-                }),
-        };
-        if let Some(ctype) = ctype {
-            let mut nodes = vec![AstNode::decl("container-type", ctype)];
-            if let Some(m) = modifier {
-                nodes.push(AstNode::decl("container-name", m.value.clone()));
-            }
-            return Some(nodes);
-        }
-    }
-
+) -> Option<CompiledUtility> {
     // Sizing (`w-`, `h-`, `min-w-`, `max-w-`, `min-h-`, `max-h-`, `basis-`, `size-`)
     if !negative {
         if let Some(arg) = full.strip_prefix("size-") {
@@ -948,13 +976,20 @@ fn compile_layout_and_sizing(
             if vals.is_empty() {
                 return None;
             }
+            let sort_nodes = (vals.len() > 1).then(|| {
+                vec![
+                    AstNode::decl("--tw-sort", "size"),
+                    AstNode::decl("width", vals[0].clone()),
+                    AstNode::decl("height", vals[0].clone()),
+                ]
+            });
             let mut nodes = Vec::with_capacity(1 + vals.len() * 2);
             nodes.push(AstNode::decl("--tw-sort", "size"));
             for val in vals {
                 nodes.push(AstNode::decl("width", val.clone()));
                 nodes.push(AstNode::decl("height", val));
             }
-            return Some(nodes);
+            return Some(CompiledUtility { nodes, sort_nodes });
         }
         for &(prefix, prop, namespaces, axis, allow_auto, allow_none) in &[
             (
@@ -1017,30 +1052,8 @@ fn compile_layout_and_sizing(
             if let Some(arg) = full.strip_prefix(prefix) {
                 let vals =
                     resolve_sizing_values(theme, arg, namespaces, axis, allow_auto, allow_none);
-                if vals.is_empty() {
-                    return None;
-                }
-                return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+                return single_prop_compiled(prop, vals);
             }
-        }
-        if let Some(arg) = full.strip_prefix("aspect-") {
-            let is_arbitrary_syntax = arg.starts_with('[') || arg.starts_with('(');
-            let val = if !is_arbitrary_syntax && let Some(v) = theme.resolve_prefix("--aspect", arg)
-            {
-                v
-            } else if is_fraction(arg) {
-                arg.to_owned()
-            } else {
-                match parse_candidate_value(arg)? {
-                    CandidateValue::Arbitrary { value, .. } => value,
-                    CandidateValue::Named(n) => match n.as_str() {
-                        "square" => "1 / 1".to_owned(),
-                        "auto" => "auto".to_owned(),
-                        _ => return None,
-                    },
-                }
-            };
-            return Some(vec![AstNode::decl("aspect-ratio", val)]);
         }
     }
 
@@ -1073,7 +1086,7 @@ fn compile_layout_and_sizing(
                 } else {
                     format!("calc(var(--spacing) * {arg})")
                 };
-                return Some(vec![AstNode::decl(prop, val)]);
+                return Some(CompiledUtility::single(vec![AstNode::decl(prop, val)]));
             }
             let static_val = match arg {
                 "auto" if !negative => Some("auto".to_owned()),
@@ -1089,10 +1102,60 @@ fn compile_layout_and_sizing(
                 true,
                 static_val,
             );
-            if vals.is_empty() {
-                return None;
+            return single_prop_compiled(prop, vals);
+        }
+    }
+
+    compile_layout_single(theme, negative, full, stem, modifier).map(CompiledUtility::single)
+}
+
+fn compile_layout_single(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+    stem: &str,
+    modifier: Option<&CandidateModifier>,
+) -> Option<Vec<AstNode>> {
+    // Container queries (`@container`, `@container/<name>`, `@container-normal`, `@container-size`, `@container-[...]`)
+    if !negative {
+        let ctype = match stem {
+            "@container" => Some("inline-size".to_owned()),
+            "@container-normal" => Some("normal".to_owned()),
+            "@container-size" => Some("size".to_owned()),
+            _ => stem
+                .strip_prefix("@container-")
+                .and_then(parse_candidate_value)
+                .and_then(|v| match v {
+                    CandidateValue::Arbitrary { value, .. } => Some(value),
+                    CandidateValue::Named(_) => None,
+                }),
+        };
+        if let Some(ctype) = ctype {
+            let mut nodes = vec![AstNode::decl("container-type", ctype)];
+            if let Some(m) = modifier {
+                nodes.push(AstNode::decl("container-name", m.value.clone()));
             }
-            return Some(vals.into_iter().map(|v| AstNode::decl(prop, v)).collect());
+            return Some(nodes);
+        }
+
+        if let Some(arg) = full.strip_prefix("aspect-") {
+            let is_arbitrary_syntax = arg.starts_with('[') || arg.starts_with('(');
+            let val = if !is_arbitrary_syntax && let Some(v) = theme.resolve_prefix("--aspect", arg)
+            {
+                v
+            } else if is_fraction(arg) {
+                arg.to_owned()
+            } else {
+                match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => match n.as_str() {
+                        "square" => "1 / 1".to_owned(),
+                        "auto" => "auto".to_owned(),
+                        _ => return None,
+                    },
+                }
+            };
+            return Some(vec![AstNode::decl("aspect-ratio", val)]);
         }
     }
 
@@ -1250,23 +1313,24 @@ fn compile_layout_and_sizing(
         ] {
             if let Some(arg) = full.strip_prefix(prefix) {
                 let val = match parse_candidate_value(arg)? {
-                    CandidateValue::Named(n) if theme.has_prefix(theme_prefix, &n) => {
-                        format!("var({theme_prefix}-{n})")
-                    }
-                    CandidateValue::Named(n)
-                        if theme.vars.contains_key("--spacing")
-                            && is_valid_spacing_multiplier(&n) =>
-                    {
-                        if n == "0" {
-                            "0px".to_owned()
-                        } else if n == "1" {
-                            "var(--spacing)".to_owned()
+                    CandidateValue::Named(n) => {
+                        if let Some(v) = theme.resolve_prefix(theme_prefix, &n) {
+                            v
+                        } else if theme.vars.contains_key("--spacing")
+                            && is_valid_spacing_multiplier(&n)
+                        {
+                            if n == "0" {
+                                "0px".to_owned()
+                            } else if n == "1" {
+                                "var(--spacing)".to_owned()
+                            } else {
+                                format!("calc(var(--spacing) * {n})")
+                            }
                         } else {
-                            format!("calc(var(--spacing) * {n})")
+                            return None;
                         }
                     }
                     CandidateValue::Arbitrary { value, .. } => value,
-                    CandidateValue::Named(_) => return None,
                 };
                 return Some(vec![AstNode::decl(prop, val)]);
             }

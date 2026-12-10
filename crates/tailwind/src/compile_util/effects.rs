@@ -10,7 +10,7 @@ use super::static_utils::{
 };
 use super::visual::{is_mix_blend_mode, shadow_opacity_modifier};
 use super::{
-    ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
+    CompiledUtility, ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
     resolve_spacing_values_in,
 };
 
@@ -316,6 +316,101 @@ pub(super) fn compile_effects_and_misc(
     full: &str,
     stem: &str,
     modifier: Option<&CandidateModifier>,
+) -> Option<CompiledUtility> {
+    if let Some(compiled) = compile_translate_utility(theme, negative, full) {
+        return Some(compiled);
+    }
+    compile_effects_and_misc_single(theme, negative, stem, modifier).map(CompiledUtility::single)
+}
+
+fn compile_translate_utility(
+    theme: &ThemeLookup,
+    negative: bool,
+    full: &str,
+) -> Option<CompiledUtility> {
+    for (prefix, slot) in [
+        ("translate-x-", "--tw-translate-x"),
+        ("translate-y-", "--tw-translate-y"),
+    ] {
+        if let Some(arg) = full.strip_prefix(prefix) {
+            let static_val = match arg {
+                "full" => Some(negate_css("100%", negative)),
+                "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+                _ => None,
+            };
+            let vals = resolve_spacing_values_in(
+                theme,
+                arg,
+                &["--translate", "--spacing"],
+                negative,
+                true,
+                static_val,
+            );
+            if vals.is_empty() {
+                return None;
+            }
+            let sort_nodes = (vals.len() > 1).then(|| {
+                vec![
+                    AstNode::decl(slot, vals[0].clone()),
+                    AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
+                ]
+            });
+            let mut nodes = Vec::with_capacity(vals.len() + 1);
+            for val in vals {
+                nodes.push(AstNode::decl(slot, val));
+            }
+            nodes.push(AstNode::decl(
+                "translate",
+                "var(--tw-translate-x) var(--tw-translate-y)",
+            ));
+            return Some(CompiledUtility { nodes, sort_nodes });
+        }
+    }
+    if let Some(arg) = full.strip_prefix("translate-") {
+        let static_val = match arg {
+            "full" => Some(negate_css("100%", negative)),
+            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
+            _ => None,
+        };
+        let vals = resolve_spacing_values_in(
+            theme,
+            arg,
+            &["--translate", "--spacing"],
+            negative,
+            true,
+            static_val,
+        );
+        if vals.is_empty() {
+            return None;
+        }
+        let sort_nodes = (vals.len() > 1).then(|| {
+            vec![
+                AstNode::at_root(vec![]),
+                AstNode::decl("--tw-translate-x", vals[0].clone()),
+                AstNode::decl("--tw-translate-y", vals[0].clone()),
+                AstNode::decl("translate", "var(--tw-translate-x) var(--tw-translate-y)"),
+            ]
+        });
+        let mut nodes = Vec::with_capacity(2 + vals.len() * 2);
+        nodes.push(AstNode::at_root(vec![]));
+        for val in vals {
+            nodes.push(AstNode::decl("--tw-translate-x", val.clone()));
+            nodes.push(AstNode::decl("--tw-translate-y", val));
+        }
+        nodes.push(AstNode::decl(
+            "translate",
+            "var(--tw-translate-x) var(--tw-translate-y)",
+        ));
+        return Some(CompiledUtility { nodes, sort_nodes });
+    }
+    None
+}
+
+fn compile_effects_and_misc_single(
+    theme: &ThemeLookup,
+    negative: bool,
+    stem: &str,
+    modifier: Option<&CandidateModifier>,
 ) -> Option<Vec<AstNode>> {
     // Opacity
     if !negative
@@ -571,7 +666,7 @@ pub(super) fn compile_effects_and_misc(
                 } else if theme.is_inline(&var_name) {
                     wrap_drop_shadow_layers(raw_shadow)
                 } else {
-                    format!("drop-shadow(var({var_name}))")
+                    format!("drop-shadow({})", theme.resolve_var(&var_name)?)
                 };
                 nodes.push(AstNode::decl("--tw-drop-shadow", tw_drop_shadow));
                 nodes.push(AstNode::decl("filter", FILTER_VALUE));
@@ -646,14 +741,9 @@ pub(super) fn compile_effects_and_misc(
                 return Some(backdrop_filter_pair(value));
             }
             if let Some(arg) = stem.strip_prefix("blur-") {
-                let val = if theme.has_prefix("--blur", arg) {
-                    format!("var(--blur-{arg})")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => theme.resolve_prefix("--blur", &n)?,
                 };
                 return Some(vec![
                     AstNode::at_root(vec![]),
@@ -662,14 +752,9 @@ pub(super) fn compile_effects_and_misc(
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("backdrop-blur-") {
-                let val = if theme.has_prefix("--blur", arg) {
-                    format!("var(--blur-{arg})")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => theme.resolve_prefix("--blur", &n)?,
                 };
                 return Some(backdrop_filter_with_slot(
                     "--tw-backdrop-blur",
@@ -796,33 +881,35 @@ pub(super) fn compile_effects_and_misc(
                 return Some(vec![AstNode::decl("transition-delay", val)]);
             }
             if let Some(arg) = stem.strip_prefix("ease-") {
-                let val = if arg == "linear" {
-                    "linear".to_owned()
-                } else if theme.has_prefix("--ease", arg) {
-                    format!("var(--ease-{arg})")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => {
+                        if let Some(v) = theme.resolve_prefix("--ease", &n) {
+                            v
+                        } else if n == "initial" {
+                            return Some(vec![
+                                AstNode::at_root(vec![]),
+                                AstNode::decl("--tw-ease", "initial"),
+                            ]);
+                        } else if n == "linear" {
+                            "linear".to_owned()
+                        } else {
+                            return None;
+                        }
+                    }
                 };
                 return Some(vec![
+                    AstNode::at_root(vec![]),
                     AstNode::decl("--tw-ease", val.clone()),
                     AstNode::decl("transition-timing-function", val),
                 ]);
             }
             if let Some(arg) = stem.strip_prefix("animate-") {
-                let val = if arg == "none" {
-                    "none".to_owned()
-                } else if theme.has_prefix("--animate", arg) {
-                    format!("var(--animate-{arg})")
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    value
-                } else {
-                    return None;
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => theme
+                        .resolve_prefix("--animate", &n)
+                        .or_else(|| (n == "none").then(|| "none".to_owned()))?,
                 };
                 return Some(vec![AstNode::decl("animation", val)]);
             }
@@ -878,90 +965,7 @@ pub(super) fn compile_effects_and_misc(
         ));
     }
 
-    // Transforms (`translate-x-`, `translate-y-`, `scale-x-`, `scale-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`, `skew-`)
-    if let Some(arg) = full.strip_prefix("translate-x-") {
-        let static_val = match arg {
-            "full" => Some(negate_css("100%", negative)),
-            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
-            _ => None,
-        };
-        let vals = resolve_spacing_values_in(
-            theme,
-            arg,
-            &["--translate", "--spacing"],
-            negative,
-            true,
-            static_val,
-        );
-        if vals.is_empty() {
-            return None;
-        }
-        let mut nodes = Vec::with_capacity(vals.len() * 2);
-        for val in vals {
-            nodes.push(AstNode::decl("--tw-translate-x", val));
-            nodes.push(AstNode::decl(
-                "translate",
-                "var(--tw-translate-x) var(--tw-translate-y)",
-            ));
-        }
-        return Some(nodes);
-    }
-    if let Some(arg) = full.strip_prefix("translate-y-") {
-        let static_val = match arg {
-            "full" => Some(negate_css("100%", negative)),
-            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
-            _ => None,
-        };
-        let vals = resolve_spacing_values_in(
-            theme,
-            arg,
-            &["--translate", "--spacing"],
-            negative,
-            true,
-            static_val,
-        );
-        if vals.is_empty() {
-            return None;
-        }
-        let mut nodes = Vec::with_capacity(vals.len() * 2);
-        for val in vals {
-            nodes.push(AstNode::decl("--tw-translate-y", val));
-            nodes.push(AstNode::decl(
-                "translate",
-                "var(--tw-translate-x) var(--tw-translate-y)",
-            ));
-        }
-        return Some(nodes);
-    }
-    if let Some(arg) = full.strip_prefix("translate-") {
-        let static_val = match arg {
-            "full" => Some(negate_css("100%", negative)),
-            "px" => Some(if negative { "-1px" } else { "1px" }.to_owned()),
-            _ => None,
-        };
-        let vals = resolve_spacing_values_in(
-            theme,
-            arg,
-            &["--translate", "--spacing"],
-            negative,
-            true,
-            static_val,
-        );
-        if vals.is_empty() {
-            return None;
-        }
-        let mut nodes = Vec::with_capacity(1 + vals.len() * 3);
-        nodes.push(AstNode::at_root(vec![]));
-        for val in vals {
-            nodes.push(AstNode::decl("--tw-translate-x", val.clone()));
-            nodes.push(AstNode::decl("--tw-translate-y", val));
-            nodes.push(AstNode::decl(
-                "translate",
-                "var(--tw-translate-x) var(--tw-translate-y)",
-            ));
-        }
-        return Some(nodes);
-    }
+    // Transforms (`scale-x-`, `scale-y-`, `scale-`, `rotate-`, `skew-x-`, `skew-y-`, `skew-`)
     if modifier.is_none() {
         if let Some(arg) = stem.strip_prefix("scale-x-") {
             let val = if is_positive_integer(arg) {
