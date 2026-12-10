@@ -387,6 +387,12 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         "oklch(mod(0.5 + 0.1, 1) 0.2 120)",
         "hsl(atan2(1px, 2px) 50% 50%)",
         "rgb(calc(sign(10px) * 100) 0 0)",
+        "rgb(round(1.5) 0 0)",
+        "rgb(round(up, 1.5) 0 0)",
+        "rgb(round(50%, 10%) 0 0)",
+        "rgb(round(var(--x)) 0 0)",
+        "hsl(round(120deg, 30deg) 50% 50%)",
+        "color-mix(in oklab, red round(50%, 10%), blue)",
     ] {
         assert!(
             parse_value(ok_math).is_ok(),
@@ -413,6 +419,13 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         "calc(sign(1, 2))",
         "calc(foo(1px))",
         "rgb(round(nearest, 10px, 2px) 0 0)",
+        "rgb(calc(abs(10px) * 100) 0 0)",
+        "rgb(round(50%) 0 0)",
+        "rgb(round(up, 50%) 0 0)",
+        "hsl(round(120deg) 50% 50%)",
+        "color-mix(in oklab, red round(50%), blue)",
+        "color-mix(in srgb, red 150%, blue)",
+        "color-mix(in srgb, red -10%, blue)",
     ] {
         assert!(
             parse_value(bad_math).is_err(),

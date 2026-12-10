@@ -1339,4 +1339,22 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             )
             .is_err()
     );
+
+    // CalcExpr::MathFn 驻留键区分关键字参数、不同舍入策略与不同参数元数，且等价声明命中同一 Value。
+    let r_plain = Decl::parse_inline("width: round(10px, 2px)").unwrap()[0];
+    let r_plain_again = Decl::parse_inline("width: round(10px, 2px)").unwrap()[0];
+    let r_nearest = Decl::parse_inline("width: round(nearest, 10px, 2px)").unwrap()[0];
+    let r_up = Decl::parse_inline("width: round(up, 10px, 2px)").unwrap()[0];
+    let r_down = Decl::parse_inline("width: round(down, 10px, 2px)").unwrap()[0];
+    let h2 = Decl::parse_inline("width: hypot(3px, 4px)").unwrap()[0];
+    let h3 = Decl::parse_inline("width: hypot(3px, 4px, 5px)").unwrap()[0];
+    assert_eq!(r_plain, r_plain_again);
+    assert_ne!(r_plain, r_nearest);
+    assert_ne!(r_plain, r_up);
+    assert_ne!(r_up, r_down);
+    assert_ne!(h2, h3);
+    assert_eq!(
+        r_up.value.to_css_value(),
+        zenui_css::value::parse_value("round(up, 10px, 2px)").unwrap()
+    );
 }

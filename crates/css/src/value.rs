@@ -1,7 +1,8 @@
 //! 符号保留的 CSS 值语法解析器。
 //!
 //! parse 阶段不读主题与环境（ADR-0073 不变量 1）：本模块把声明值解析成保留
-//! `var()`、`currentColor`、`oklch()`、`color-mix()`、`calc()` 与列表结构的 AST，
+//! `var()`、`currentColor`、`oklch()`、`color-mix()`、`calc()`（含 CSS Values 4
+//! `round()`/`mod()`/`rem()`/`sin()` 等数学函数）与列表结构的 AST，
 //! 颜色代换、变量展开与定点量化留给 `zenui-style` 的 resolve 阶段。
 
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};

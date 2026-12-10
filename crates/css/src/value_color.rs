@@ -99,7 +99,15 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
                 })
                 .collect();
             match name.as_str() {
-                "round" | "mod" | "rem" | "hypot" | "abs" => {
+                "round" => match exprs.as_slice() {
+                    // CSS Values 4: 省略步长参数 `B` 时默认 `B = 1`（`<number>`），故 `A` 必须与 `<number>` 兼容。
+                    [a] => combine_calc_channel(infer_color_calc_type(a)?, T::Number),
+                    [a, b] => {
+                        combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
+                    }
+                    _ => None,
+                },
+                "mod" | "rem" | "hypot" | "abs" => {
                     let mut iter = exprs.into_iter();
                     let mut acc = infer_color_calc_type(iter.next()?)?;
                     for item in iter {

@@ -11,9 +11,12 @@ use crate::candidate::{
 };
 mod effects;
 pub(crate) mod infer;
+mod legacy_theme;
 mod static_utils;
 mod theme_fn;
 mod visual;
+
+pub(crate) use self::theme_fn::expand_theme_functions_in_at_rule;
 
 use crate::order::{AstNode, BreakpointDirection, total_cmp_breakpoints};
 
@@ -29,19 +32,28 @@ use self::visual::{compile_borders_and_rings, compile_color_and_typography};
 pub(crate) struct ThemeLookup {
     vars: HashMap<String, String>,
     inline_vars: HashSet<String>,
+    default_vars: HashSet<String>,
 }
 
 impl ThemeLookup {
     pub(crate) fn from_default_theme() -> Self {
         let mut vars = HashMap::new();
         let mut inline_vars = HashSet::new();
+        let mut default_vars = HashSet::new();
         for var in crate::tables::theme::variables() {
             vars.insert(var.name.to_owned(), var.value.to_owned());
             if var.block.contains("inline") {
                 inline_vars.insert(var.name.to_owned());
             }
+            if var.block.contains("default") {
+                default_vars.insert(var.name.to_owned());
+            }
         }
-        Self { vars, inline_vars }
+        Self {
+            vars,
+            inline_vars,
+            default_vars,
+        }
     }
 
     pub(crate) fn from_default_with_overrides(overrides: &[(&str, &str)]) -> Self {
@@ -49,6 +61,7 @@ impl ThemeLookup {
         for &(k, v) in overrides {
             lookup.vars.insert(k.to_owned(), v.to_owned());
             lookup.inline_vars.remove(k);
+            lookup.default_vars.remove(k);
         }
         lookup
     }
@@ -61,6 +74,7 @@ impl ThemeLookup {
         Self {
             vars,
             inline_vars: HashSet::new(),
+            default_vars: HashSet::new(),
         }
     }
 
@@ -70,6 +84,10 @@ impl ThemeLookup {
 
     pub(crate) fn is_inline(&self, name: &str) -> bool {
         self.inline_vars.contains(name)
+    }
+
+    pub(crate) fn is_default(&self, name: &str) -> bool {
+        self.default_vars.contains(name)
     }
 
     /// 按 Tailwind 4.3.5 `theme.resolve` 语义解析主题变量：
@@ -97,15 +115,15 @@ impl ThemeLookup {
     }
 
     pub(crate) fn spacing_expr(&self, n: &str, negative: bool) -> Option<String> {
-        if n == "px" {
-            return Some(if negative { "-1px" } else { "1px" }.to_owned());
-        }
         if self.has_prefix("--spacing", n) {
             return Some(if negative {
                 format!("calc(var(--spacing-{n}) * -1)")
             } else {
                 format!("var(--spacing-{n})")
             });
+        }
+        if n == "px" {
+            return Some(if negative { "-1px" } else { "1px" }.to_owned());
         }
         if self.vars.contains_key("--spacing") && is_valid_spacing_multiplier(n) {
             return Some(if n == "0" {
@@ -234,6 +252,9 @@ pub(super) fn resolve_opacity_modifier(
             Some(pct) => OpacityModifier::Percent(pct),
             None => OpacityModifier::Invalid,
         };
+    }
+    if theme_fn::contains_theme_function(trimmed) {
+        return OpacityModifier::Percent(trimmed.to_owned());
     }
     match zenui_css::value::parse_value(trimmed) {
         Ok(zenui_css::value::CssValue::Var { .. } | zenui_css::value::CssValue::Calc(_)) => {
@@ -568,7 +589,7 @@ fn compile_spacing_utility(
     }
     if let Some(arg) = full.strip_prefix("space-x-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = !theme.has_prefix("--spacing", arg) && is_zero_spacing_arg(arg);
+        let zero = is_zero_space_value(&val);
         let start_val = if zero {
             "0".to_owned()
         } else {
@@ -594,7 +615,7 @@ fn compile_spacing_utility(
     }
     if let Some(arg) = full.strip_prefix("space-y-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = !theme.has_prefix("--spacing", arg) && is_zero_spacing_arg(arg);
+        let zero = is_zero_space_value(&val);
         let start_val = if zero {
             "0".to_owned()
         } else {
@@ -666,31 +687,18 @@ fn compile_spacing_utility(
     None
 }
 
-fn is_zero_spacing_arg(arg: &str) -> bool {
-    if arg == "0" || arg == "-0" {
+/// 对应 Tailwind 4.3.5 `space-x` / `space-y` 零折叠规则：
+/// 在主题函数展开前直接检查已解析的值本身（仅 `--spacing(0)`、`--spacing(-0)`、无单位 `0` 或零 `<length>` 折叠为 `0`，
+/// 不折叠 `0%` 或 `-space-x-[0px]` 产出的 `calc(0px * -1)`）。
+fn is_zero_space_value(val: &str) -> bool {
+    if val == "--spacing(0)" || val == "--spacing(-0)" {
         return true;
     }
-    if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-        return match zenui_css::value::parse_value(value.trim_ascii()) {
-            Ok(zenui_css::value::CssValue::Number(n)) => n == 0.0,
-            Ok(zenui_css::value::CssValue::Percentage(p)) => p == 0.0,
-            Ok(zenui_css::value::CssValue::Dimension { value: v, unit }) => {
-                v == 0.0
-                    && !matches!(
-                        unit,
-                        zenui_css::value::Unit::Deg
-                            | zenui_css::value::Unit::Rad
-                            | zenui_css::value::Unit::Turn
-                            | zenui_css::value::Unit::Grad
-                            | zenui_css::value::Unit::S
-                            | zenui_css::value::Unit::Ms
-                            | zenui_css::value::Unit::Fr
-                    )
-            }
-            _ => false,
-        };
+    match theme_fn::parse_tailwind_dimension(val) {
+        Some((num, None)) => num == 0.0,
+        Some((num, Some(_))) => num == 0.0 && infer::is_length(val),
+        None => false,
     }
-    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -714,26 +714,21 @@ pub(crate) fn starts_with_supports_fn_or_paren(s: &str) -> bool {
 /// 对应 Tailwind 4.3.5 `supports` 变体的运算符空白插值：
 /// 在 `selector(...)` 之外将精确小写的 `and(`/`or(`/`not(` 函数记号改写为 ` and (`/` or (`/` not (`，
 /// 同时保留引号字符串、注释、`selector(...)` 子树以及大写 `NOT(`/`AND(`/`OR(` 不变。
+/// 对应 Tailwind 4.3.5 `supports` 变体的词法运算符规范化：
+/// 仅在非引号/非注释/`selector(...)` 之外按值解析器词边界跟踪前向 `word_start`，
+/// 把紧贴 `(` 的独立逻辑运算符 `and(` / `or(` / `not(` 规范化为 ` and (` / ` or (` / ` not (`。
+///
+/// 引号字符串、非引号 `\` 转义对与 `;` 均不截断当前词，确保 `foo\(and(1)`、`foo\ and(1)`、
+/// `""and(1)` 与 `a;and(1)` 保持字面不被误拆。
 pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len() + 8);
-    let mut quote: Option<char> = None;
+    let mut word_start = 0usize;
     let mut selector_skip_depth = 0usize;
     let mut i = 0;
 
     while i < chars.len() {
         let ch = chars[i];
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
         if ch == '\\' && i + 1 < chars.len() {
             out.push(ch);
             out.push(chars[i + 1]);
@@ -741,9 +736,21 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
             continue;
         }
         if ch == '\'' || ch == '"' {
-            quote = Some(ch);
+            let q = ch;
             out.push(ch);
             i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    out.push(chars[i]);
+                } else if c == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
         if ch == '/' && chars.get(i + 1) == Some(&'*') {
@@ -760,6 +767,9 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
                 out.push(chars[i]);
                 i += 1;
             }
+            if selector_skip_depth == 0 {
+                word_start = out.len();
+            }
             continue;
         }
         if selector_skip_depth > 0 {
@@ -769,21 +779,13 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
                 selector_skip_depth -= 1;
             }
             out.push(ch);
+            if selector_skip_depth == 0 {
+                word_start = out.len();
+            }
             i += 1;
             continue;
         }
         if ch == '(' {
-            let word_start = out
-                .char_indices()
-                .rev()
-                .find(|&(_, c)| {
-                    c.is_ascii_whitespace()
-                        || matches!(
-                            c,
-                            '(' | ')' | ',' | '"' | '\'' | '/' | ';' | ':' | '=' | '<' | '>'
-                        )
-                })
-                .map_or(0, |(pos, c)| pos + c.len_utf8());
             let fn_name = &out[word_start..];
             if fn_name == "selector" {
                 selector_skip_depth = 1;
@@ -797,11 +799,59 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
             } else {
                 out.push('(');
             }
+            word_start = out.len();
             i += 1;
             continue;
         }
         out.push(ch);
+        if matches!(
+            ch,
+            '/' | ':' | ',' | '=' | '>' | '<' | ')' | ' ' | '\t' | '\n' | '\r'
+        ) {
+            word_start = out.len();
+        }
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_supports_condition_operators;
+
+    #[test]
+    fn normalizes_supports_operators_without_breaking_escapes_quotes_or_semicolons() {
+        assert_eq!(
+            normalize_supports_condition_operators(r"selector(.a\()and(display:flex)"),
+            r"selector(.a\() and (display:flex)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators(r"(--x:foo\ and(1))"),
+            r"(--x:foo\ and(1))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators(r"(--x:foo\(and(1))"),
+            r"(--x:foo\(and(1))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators(r"(--x:foo\ selector(and(1)))"),
+            r"(--x:foo\ selector( and (1)))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(--x:foo_selector(and(1)))"),
+            "(--x:foo_selector( and (1)))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(--x:a;and(1))"),
+            "(--x:a;and(1))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators(r#"(--x:""and(1))"#),
+            r#"(--x:""and(1))"#
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(--x:/*and(1)*/1)"),
+            "(--x:/*and(1)*/1)"
+        );
+    }
 }

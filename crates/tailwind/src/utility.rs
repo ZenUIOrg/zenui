@@ -13,10 +13,10 @@ use crate::candidate::{
     Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, has_balanced_delimiters,
     parse_candidate_utility, parse_variant_with_resolver, split_top_level,
 };
-use crate::compile_util::{ThemeLookup, compile_utility};
+use crate::compile_util::{ThemeLookup, compile_utility, expand_theme_functions_in_at_rule};
 use crate::order::{
-    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantRegistry, compare_rule_sort,
-    compute_property_sort,
+    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantRegistry, VariantValue,
+    VariantValueKind, compare_rule_sort, compute_property_sort,
 };
 use crate::utility_capability::{
     ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
@@ -124,6 +124,79 @@ fn ast_declares_tw_content(nodes: &[AstNode]) -> bool {
         }
         AstNode::Declaration { value: None, .. } => false,
     })
+}
+
+/// 在变体的条件 at-rule 前奏上下文（`@media`/`@custom-media`/`@container`/`@supports` 与
+/// `min-[…]`/`max-[…]`/`@[…]`/`@min-[…]`/`@max-[…]`/`supports-[…]`）中展开 Tailwind 主题函数。
+///
+/// 不改动 `variant_cache` 内的原始变体键以保留 `get_variant_order`/`get_class_order` 身份，
+/// 非 at-rule 选择器变体（如 `[&[data-x=--theme(--missing)]]`）保持字面不展开。
+fn expand_variant_theme_functions(theme: &ThemeLookup, variant: &Variant) -> Option<Variant> {
+    match variant {
+        Variant::Arbitrary {
+            selector,
+            relative: false,
+        } => {
+            if let Some((prefix_end, kw)) = split_conditional_at_rule_prefix(selector)
+                && matches!(
+                    kw.as_str(),
+                    "media" | "custom-media" | "container" | "supports"
+                )
+            {
+                let expanded_params =
+                    expand_theme_functions_in_at_rule(theme, &selector[prefix_end..])?;
+                let mut rebuilt = String::with_capacity(prefix_end + expanded_params.len());
+                rebuilt.push_str(&selector[..prefix_end]);
+                rebuilt.push_str(&expanded_params);
+                return Some(Variant::Arbitrary {
+                    selector: rebuilt,
+                    relative: false,
+                });
+            }
+            Some(variant.clone())
+        }
+        Variant::Functional {
+            root,
+            value: Some(val),
+            modifier,
+        } if val.kind == VariantValueKind::Arbitrary
+            && matches!(
+                root.as_str(),
+                "min" | "max" | "@" | "@min" | "@max" | "supports"
+            ) =>
+        {
+            let expanded = expand_theme_functions_in_at_rule(theme, &val.value)?;
+            Some(Variant::Functional {
+                root: root.clone(),
+                value: Some(VariantValue {
+                    kind: val.kind.clone(),
+                    value: expanded,
+                }),
+                modifier: modifier.clone(),
+            })
+        }
+        Variant::Compound {
+            root,
+            modifier,
+            variant: inner,
+        } => Some(Variant::Compound {
+            root: root.clone(),
+            modifier: modifier.clone(),
+            variant: Arc::new(expand_variant_theme_functions(theme, inner)?),
+        }),
+        _ => Some(variant.clone()),
+    }
+}
+
+fn split_conditional_at_rule_prefix(selector: &str) -> Option<(usize, String)> {
+    let tokens = zenui_css::lexer::tokenize(selector).ok()?;
+    let first = tokens
+        .iter()
+        .find(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))?;
+    let zenui_css::lexer::CssToken::AtKeyword(kw) = &first.token else {
+        return None;
+    };
+    Some((first.span.offset + first.span.len, kw.to_ascii_lowercase()))
 }
 
 fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
@@ -592,11 +665,12 @@ impl DesignSystem {
 
     /// 解析并展开单条候选类名为 [`CompiledCandidate`]。
     ///
-    /// 非法变体、未知工具或缺失主题断点（如 `min-foo:p-1`）返回 `None`。
+    /// 非法变体、未知工具、缺失主题断点（如 `min-foo:p-1`）或变体 at-rule 前奏中无法解析的
+    /// 主题函数（如 `[@media(width>=--theme(--missing))]:p-4`）返回 `None`。
     /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 先按工具主体计算，
     /// 再对未显式声明 `content` 的 `before:`/`after:` 候选前置 `content: var(--tw-content)`。
     pub fn compile_candidate(&mut self, raw: &str) -> Option<CompiledCandidate> {
-        let candidate = self.parse_candidate(raw)?;
+        let mut candidate = self.parse_candidate(raw)?;
         if !candidate
             .variants
             .iter()
@@ -604,6 +678,11 @@ impl DesignSystem {
         {
             return None;
         }
+        let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
+        for v in &candidate.variants {
+            expanded_variants.push(expand_variant_theme_functions(&self.theme, v)?);
+        }
+        candidate.variants = expanded_variants;
         let mut nodes = compile_utility(
             &self.theme,
             &self.custom_utilities,
