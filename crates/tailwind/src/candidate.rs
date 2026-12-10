@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
+use crate::ecma::trim_js;
 use crate::order::{Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind};
 use crate::tables::variant_order::VariantKind;
+use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
 /// 单条候选类名允许叠加的最大变体层数（防止病态输入放大解析开销）。
 pub const MAX_VARIANT_STACK: usize = 64;
@@ -73,7 +75,10 @@ pub enum UtilityCandidate {
 pub struct Candidate {
     /// 原始候选文本（用于自然比较排序与选择器生成）。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内）。
+    /// 变体链（按书写顺序，从外到内；如 `md:hover:p-4` 存为 `[md, hover]`）。
+    ///
+    /// 注意 `DesignSystem::parse_candidate` 为对齐 Tailwind 4.3.5 `variant_cache` 插入顺序与短路语义，
+    /// 内部按右→左解析后再反转为书写顺序；PR 2 级联下沉包裹选择器与 at-rule 时须按 `.iter().rev()` 自内向外应用。
     pub variants: Vec<Variant>,
     /// 工具主体。
     pub utility: UtilityCandidate,
@@ -310,181 +315,8 @@ fn rfind_top_level_slash(input: &str) -> Option<usize> {
     found
 }
 
-/// 扁平索引存储的值词法节点，解析、解码、序列化与 `Drop` 全程迭代，杜绝任意深度嵌套引发栈溢出。
-enum FlatValueNode {
-    Word(String),
-    Separator(String),
-    Function {
-        value: String,
-        children: Vec<usize>,
-        closed: bool,
-    },
-}
-
-struct FlatValueAst {
-    nodes: Vec<FlatValueNode>,
-    roots: Vec<usize>,
-}
-
 fn is_css_ident_char(c: char) -> bool {
     !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
-}
-
-fn is_value_ast_separator(c: char) -> bool {
-    matches!(c, ',' | ':' | '=' | '>' | '<' | '\n' | ' ' | '\t')
-}
-
-/// 对应 Tailwind 4.3.5 值词法树 `Y(e)`：按分隔符、引号、反斜杠转义与函数调用切分为扁平索引 AST。
-fn parse_value_ast(raw: &str) -> FlatValueAst {
-    let normalized = if raw.contains("\r\n") {
-        std::borrow::Cow::Owned(raw.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    };
-    let chars: Vec<char> = normalized.chars().collect();
-    let mut nodes: Vec<FlatValueNode> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut word = String::new();
-    let mut i = 0;
-
-    let push_node = |nodes: &mut Vec<FlatValueNode>,
-                     roots: &mut Vec<usize>,
-                     stack: &[usize],
-                     node: FlatValueNode|
-     -> usize {
-        let id = nodes.len();
-        nodes.push(node);
-        if let Some(&parent) = stack.last() {
-            if let FlatValueNode::Function { children, .. } = &mut nodes[parent] {
-                children.push(id);
-            }
-        } else {
-            roots.push(id);
-        }
-        id
-    };
-
-    while i < chars.len() {
-        let ch = chars[i];
-        match ch {
-            '\\' => {
-                word.push('\\');
-                if let Some(&next) = chars.get(i + 1) {
-                    word.push(next);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '/' => {
-                if !word.is_empty() {
-                    push_node(
-                        &mut nodes,
-                        &mut roots,
-                        &stack,
-                        FlatValueNode::Word(std::mem::take(&mut word)),
-                    );
-                }
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &stack,
-                    FlatValueNode::Word("/".to_owned()),
-                );
-                i += 1;
-            }
-            c if is_value_ast_separator(c) => {
-                if !word.is_empty() {
-                    push_node(
-                        &mut nodes,
-                        &mut roots,
-                        &stack,
-                        FlatValueNode::Word(std::mem::take(&mut word)),
-                    );
-                }
-                let start = i;
-                i += 1;
-                while i < chars.len() && is_value_ast_separator(chars[i]) {
-                    i += 1;
-                }
-                let sep: String = chars[start..i].iter().collect();
-                push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &stack,
-                    FlatValueNode::Separator(sep),
-                );
-            }
-            '\'' | '"' => {
-                let q = ch;
-                let start = i;
-                let mut end = i;
-                let mut j = i + 1;
-                while j < chars.len() {
-                    if chars[j] == '\\' {
-                        j += 2;
-                        continue;
-                    }
-                    if chars[j] == q {
-                        end = j;
-                        break;
-                    }
-                    j += 1;
-                }
-                for &c in &chars[start..=end] {
-                    word.push(c);
-                }
-                i = end + 1;
-            }
-            '(' => {
-                let fn_name = std::mem::take(&mut word);
-                let id = push_node(
-                    &mut nodes,
-                    &mut roots,
-                    &stack,
-                    FlatValueNode::Function {
-                        value: fn_name,
-                        children: Vec::new(),
-                        closed: false,
-                    },
-                );
-                stack.push(id);
-                i += 1;
-            }
-            ')' => {
-                if !word.is_empty() {
-                    push_node(
-                        &mut nodes,
-                        &mut roots,
-                        &stack,
-                        FlatValueNode::Word(std::mem::take(&mut word)),
-                    );
-                }
-                if let Some(id) = stack.pop() {
-                    if let FlatValueNode::Function { closed, .. } = &mut nodes[id] {
-                        *closed = true;
-                    }
-                } else {
-                    push_node(
-                        &mut nodes,
-                        &mut roots,
-                        &stack,
-                        FlatValueNode::Word(")".to_owned()),
-                    );
-                }
-                i += 1;
-            }
-            _ => {
-                word.push(ch);
-                i += 1;
-            }
-        }
-    }
-    if !word.is_empty() {
-        push_node(&mut nodes, &mut roots, &stack, FlatValueNode::Word(word));
-    }
-    FlatValueAst { nodes, roots }
 }
 
 fn decode_underscores(s: &str, skip_underscore: bool) -> String {
@@ -555,46 +387,16 @@ fn decode_value_ast(ast: &mut FlatValueAst) {
     }
 }
 
-fn serialize_value_ast(ast: &FlatValueAst, out: &mut String) {
-    enum Step {
-        Node(usize),
-        CloseParen,
-    }
-    let mut work: Vec<Step> = ast.roots.iter().rev().map(|&id| Step::Node(id)).collect();
-    while let Some(step) = work.pop() {
-        match step {
-            Step::CloseParen => out.push(')'),
-            Step::Node(id) => match &ast.nodes[id] {
-                FlatValueNode::Word(w) | FlatValueNode::Separator(w) => out.push_str(w),
-                FlatValueNode::Function {
-                    value,
-                    children,
-                    closed,
-                } => {
-                    out.push_str(value);
-                    out.push('(');
-                    if *closed {
-                        work.push(Step::CloseParen);
-                    }
-                    for &cid in children.iter().rev() {
-                        work.push(Step::Node(cid));
-                    }
-                }
-            },
-        }
-    }
-}
-
 /// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
 ///
 /// 除小写 `url(...)`（及 `*_url(...)`）整段参数与小写 `var(...)`/`theme(...)`
 /// （及 `*_var(...)`/`*_theme(...)`）首个 word 子节点外，其余位置（含引号字符串内部）
 /// 将未转义 `_` 还原为空格、将 `\_` 还原为 `_`。
 pub fn decode_arbitrary_value(raw: &str) -> String {
-    let mut ast = parse_value_ast(raw);
+    let mut ast = FlatValueAst::parse(raw, UnmatchedCloseParen::KeepAsWord);
     decode_value_ast(&mut ast);
     let mut out = String::with_capacity(raw.len());
-    serialize_value_ast(&ast, &mut out);
+    ast.serialize_into(&mut out);
     normalize_math_operators(&out)
 }
 
@@ -795,7 +597,7 @@ where
             return None;
         }
         let decoded = decode_arbitrary_value(inner);
-        if decoded.trim_ascii().is_empty()
+        if trim_js(&decoded).is_empty()
             || (decoded.starts_with('@') && decoded.contains('&'))
             || has_top_level_braces(&decoded)
             || zenui_css::lexer::has_top_level_semicolon(&decoded)
@@ -820,7 +622,7 @@ where
             && is_single_bracket_group(mod_raw)
         {
             let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-            if value.trim_ascii().is_empty()
+            if trim_js(&value).is_empty()
                 || has_top_level_braces(&value)
                 || zenui_css::lexer::has_top_level_semicolon(&value)
             {
@@ -981,7 +783,7 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             return None;
         }
         let value = decode_arbitrary_value(inner);
-        if value.trim_ascii().is_empty()
+        if trim_js(&value).is_empty()
             || has_top_level_braces(&value)
             || zenui_css::lexer::has_top_level_semicolon(&value)
         {
@@ -990,6 +792,25 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
         Some(VariantValue {
             kind: VariantValueKind::Arbitrary,
             value,
+        })
+    } else if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
+        // 对齐 Tailwind 4.3.5 `ci()` 变体圆括号 CSS 变量简写（如 `supports-(--foo)`、`nth-(--foo)`）：
+        // 先经 `decode_arbitrary_value` 解码下划线，再校验 `--` 前缀并包装为 `var(...)`。
+        let inner = &raw[1..raw.len() - 1];
+        if inner.is_empty() {
+            return None;
+        }
+        let decoded = decode_arbitrary_value(inner);
+        if trim_js(&decoded).is_empty()
+            || !decoded.starts_with("--")
+            || has_top_level_braces(&decoded)
+            || zenui_css::lexer::has_top_level_semicolon(&decoded)
+        {
+            return None;
+        }
+        Some(VariantValue {
+            kind: VariantValueKind::Arbitrary,
+            value: format!("var({decoded})"),
         })
     } else {
         if !is_valid_named_value(raw) {
@@ -1179,7 +1000,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
                 break;
             }
         }
-        if value_slice.trim_ascii().is_empty() || data_type == Some("") {
+        if trim_js(value_slice).is_empty() || data_type == Some("") {
             return None;
         }
         return Some(CandidateValue::Arbitrary {
@@ -1387,7 +1208,7 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
     }
     if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
         let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-        if value.trim_ascii().is_empty()
+        if trim_js(&value).is_empty()
             || has_top_level_braces(&value)
             || zenui_css::lexer::has_top_level_semicolon(&value)
         {

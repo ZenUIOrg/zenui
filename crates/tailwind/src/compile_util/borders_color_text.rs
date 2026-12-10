@@ -1039,7 +1039,7 @@ pub(super) fn register_borders_color_text(reg: &mut UtilityRegistry) {
             default_value: DefaultPolicy::FromTheme,
             handle_bare: Some(|_, value, _| {
                 let prefix = value.strip_suffix('%')?;
-                let num = prefix.parse::<f64>().ok()?;
+                let num = crate::ecma::js_number(prefix);
                 (num.is_finite() && num.fract() == 0.0 && (50.0..=200.0).contains(&num))
                     .then(|| value.to_owned())
             }),

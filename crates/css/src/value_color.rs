@@ -2,161 +2,16 @@
 
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 use crate::value::{
-    CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
-    ListSeparator, Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
+    CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
+    Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
 };
+use crate::value_calc_type::{CalcDimType, infer_calc_dim_type};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CalcChannelType {
-    Number,
-    Percentage,
-    Angle,
-    Length,
-    Time,
-    Dynamic,
-}
-
-fn combine_calc_channel(a: CalcChannelType, b: CalcChannelType) -> Option<CalcChannelType> {
-    use CalcChannelType as T;
-    match (a, b) {
-        (T::Dynamic, x) | (x, T::Dynamic) => Some(x),
-        (x, y) if x == y => Some(x),
-        _ => None,
-    }
-}
-
-fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
-    use CalcChannelType as T;
-    match expr {
-        CalcExpr::Number(_) | CalcExpr::Const(_) => Some(T::Number),
-        CalcExpr::Percentage(_) => Some(T::Percentage),
-        CalcExpr::Dimension { unit, .. } => match unit {
-            Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad => Some(T::Angle),
-            Unit::S | Unit::Ms => Some(T::Time),
-            Unit::Fr => None,
-            Unit::Other(u) => matches!(
-                u.as_str(),
-                "cm" | "mm"
-                    | "q"
-                    | "in"
-                    | "pc"
-                    | "rex"
-                    | "rch"
-                    | "rcap"
-                    | "ric"
-                    | "vmin"
-                    | "vmax"
-                    | "vb"
-                    | "vi"
-                    | "svi"
-                    | "svb"
-                    | "svmin"
-                    | "svmax"
-                    | "lvi"
-                    | "lvb"
-                    | "lvmin"
-                    | "lvmax"
-                    | "dvi"
-                    | "dvb"
-                    | "dvmin"
-                    | "dvmax"
-            )
-            .then_some(T::Length),
-            _ => Some(T::Length),
-        },
-        CalcExpr::Var { .. } => Some(T::Dynamic),
-        CalcExpr::Neg(a) => infer_color_calc_type(a),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
-            combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
-        }
-        CalcExpr::Mul(a, b) => match (infer_color_calc_type(a)?, infer_color_calc_type(b)?) {
-            (T::Number, x) | (x, T::Number) | (T::Dynamic, x) | (x, T::Dynamic) => Some(x),
-            _ => None,
-        },
-        CalcExpr::Div(a, b) => {
-            let ta = infer_color_calc_type(a)?;
-            let tb = infer_color_calc_type(b)?;
-            match (ta, tb) {
-                (_, T::Number) => Some(ta),
-                // CSS Values 4: 任一侧含 `var()` 时，分母可能为与分子同维度的量并消去单位产出 `<number>`。
-                (T::Dynamic, _) | (_, T::Dynamic) => Some(T::Dynamic),
-                // CSS Values 4: 同维度相除（如 `10px / 2px`）产出无量纲 `<number>`。
-                (x, y) if x == y => Some(T::Number),
-                _ => None,
-            }
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
-            let mut iter = xs.iter();
-            let mut acc = infer_color_calc_type(iter.next()?)?;
-            for item in iter {
-                acc = combine_calc_channel(acc, infer_color_calc_type(item)?)?;
-            }
-            Some(acc)
-        }
-        CalcExpr::Clamp(a, b, c) => combine_calc_channel(
-            combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)?,
-            infer_color_calc_type(c)?,
-        ),
-        CalcExpr::MathFn { name, args } => {
-            let exprs: Vec<&CalcExpr> = args
-                .iter()
-                .filter_map(|a| match a {
-                    CalcMathArg::Expr(e) => Some(e),
-                    CalcMathArg::Keyword(_) => None,
-                })
-                .collect();
-            match name.as_str() {
-                "round" => match exprs.as_slice() {
-                    // CSS Values 4: 省略步长参数 `B` 时默认 `B = 1`（`<number>`），但单个 `var()`
-                    // 可能在替换期展开为逗号分隔的双参数（如 `50%, 10%`），故保留 `Dynamic`。
-                    [a] => match infer_color_calc_type(a)? {
-                        T::Dynamic => Some(T::Dynamic),
-                        other => combine_calc_channel(other, T::Number),
-                    },
-                    [a, b] => {
-                        combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
-                    }
-                    // 3 参数 `round(var(--strategy), b, c)` 中首参为动态舍入策略，结果维度由 `b`/`c` 决定。
-                    [CalcExpr::Var { .. }, b, c] => {
-                        combine_calc_channel(infer_color_calc_type(b)?, infer_color_calc_type(c)?)
-                    }
-                    _ => None,
-                },
-                "mod" | "rem" | "hypot" | "abs" => {
-                    let mut iter = exprs.into_iter();
-                    let mut acc = infer_color_calc_type(iter.next()?)?;
-                    for item in iter {
-                        acc = combine_calc_channel(acc, infer_color_calc_type(item)?)?;
-                    }
-                    Some(acc)
-                }
-                "sin" | "cos" | "tan" => {
-                    let [a] = exprs.as_slice() else { return None };
-                    matches!(infer_color_calc_type(a)?, T::Angle | T::Number | T::Dynamic)
-                        .then_some(T::Number)
-                }
-                "pow" | "sqrt" | "log" | "exp" => exprs
-                    .iter()
-                    .all(|e| matches!(infer_color_calc_type(e), Some(T::Number | T::Dynamic)))
-                    .then_some(T::Number),
-                "sign" => {
-                    let [a] = exprs.as_slice() else { return None };
-                    infer_color_calc_type(a).map(|_| T::Number)
-                }
-                "asin" | "acos" | "atan" => {
-                    let [a] = exprs.as_slice() else { return None };
-                    matches!(infer_color_calc_type(a)?, T::Number | T::Dynamic).then_some(T::Angle)
-                }
-                "atan2" => {
-                    let [a, b] = exprs.as_slice() else {
-                        return None;
-                    };
-                    combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
-                        .map(|_| T::Angle)
-                }
-                _ => None,
-            }
-        }
+fn is_calc_percentage_or_dynamic(expr: &CalcExpr) -> bool {
+    match infer_calc_dim_type(expr) {
+        Some(CalcDimType::Dynamic) => true,
+        Some(CalcDimType::Concrete(v)) => v.is_percentage(),
+        None => false,
     }
 }
 
@@ -174,23 +29,18 @@ fn is_valid_channel(value: &CssValue, kind: ChannelKind, allow_none: bool) -> bo
     match value {
         CssValue::Var { .. } => true,
         CssValue::Calc(expr) => {
-            let Some(ty) = infer_color_calc_type(expr) else {
+            let Some(ty) = infer_calc_dim_type(expr) else {
                 return false;
             };
-            match kind {
-                ChannelKind::NumberOrPercent => matches!(
-                    ty,
-                    CalcChannelType::Number
-                        | CalcChannelType::Percentage
-                        | CalcChannelType::Dynamic
-                ),
-                ChannelKind::PercentOnly => {
-                    matches!(ty, CalcChannelType::Percentage | CalcChannelType::Dynamic)
+            match (kind, ty) {
+                (_, CalcDimType::Dynamic) => true,
+                (ChannelKind::NumberOrPercent, CalcDimType::Concrete(v)) => {
+                    v.is_number() || v.is_percentage()
                 }
-                ChannelKind::AngleOrNumber => matches!(
-                    ty,
-                    CalcChannelType::Angle | CalcChannelType::Number | CalcChannelType::Dynamic
-                ),
+                (ChannelKind::PercentOnly, CalcDimType::Concrete(v)) => v.is_percentage(),
+                (ChannelKind::AngleOrNumber, CalcDimType::Concrete(v)) => {
+                    (v.is_angle() || v.is_number()) && v.percent_hint.is_none() && !v.uses_percent
+                }
             }
         }
         CssValue::Ident(kw) if allow_none && kw.eq_ignore_ascii_case("none") => true,
@@ -351,11 +201,19 @@ pub(crate) fn parse_rgb(
         let channels = [&args.c1, &args.c2, &args.c3];
         let is_definite_num = |c: &CssValue| {
             matches!(c, CssValue::Number(_))
-                || matches!(c, CssValue::Calc(e) if infer_color_calc_type(e) == Some(CalcChannelType::Number))
+                || matches!(
+                    c,
+                    CssValue::Calc(e)
+                        if matches!(infer_calc_dim_type(e), Some(CalcDimType::Concrete(v)) if v.is_number())
+                )
         };
         let is_definite_pct = |c: &CssValue| {
             matches!(c, CssValue::Percentage(_))
-                || matches!(c, CssValue::Calc(e) if infer_color_calc_type(e) == Some(CalcChannelType::Percentage))
+                || matches!(
+                    c,
+                    CssValue::Calc(e)
+                        if matches!(infer_calc_dim_type(e), Some(CalcDimType::Concrete(v)) if v.is_percentage())
+                )
         };
         let has_num = channels.iter().any(|c| is_definite_num(c));
         let has_pct = channels.iter().any(|c| is_definite_pct(c));
@@ -557,10 +415,7 @@ fn parse_color_mix_stop(
     let value = parse_space_list_depth(tokens, depth)?;
     let is_pct_like = |v: &CssValue| match v {
         CssValue::Percentage(p) => p.is_finite() && (0.0..=100.0).contains(p),
-        CssValue::Calc(expr) => matches!(
-            infer_color_calc_type(expr),
-            Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
-        ),
+        CssValue::Calc(expr) => is_calc_percentage_or_dynamic(expr),
         CssValue::Var { .. } => true,
         _ => false,
     };
@@ -911,26 +766,18 @@ fn is_valid_slot_token(
                 && value.is_finite()
                 && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
         }
-        CssValue::Calc(expr) => matches!(
-            (slot, infer_color_calc_type(expr)),
-            (
-                ColorChannelSlot::NumPct,
-                Some(
-                    CalcChannelType::Number
-                        | CalcChannelType::Percentage
-                        | CalcChannelType::Dynamic,
-                ),
-            ) | (
-                ColorChannelSlot::AngleNum,
-                Some(CalcChannelType::Angle | CalcChannelType::Number | CalcChannelType::Dynamic),
-            ) | (
-                ColorChannelSlot::NumOnly,
-                Some(CalcChannelType::Number | CalcChannelType::Dynamic),
-            ) | (
-                ColorChannelSlot::PctOnly,
-                Some(CalcChannelType::Percentage | CalcChannelType::Dynamic),
-            )
-        ),
+        CssValue::Calc(expr) => match (slot, infer_calc_dim_type(expr)) {
+            (_, Some(CalcDimType::Dynamic)) => true,
+            (ColorChannelSlot::NumPct, Some(CalcDimType::Concrete(v))) => {
+                v.is_number() || v.is_percentage()
+            }
+            (ColorChannelSlot::AngleNum, Some(CalcDimType::Concrete(v))) => {
+                (v.is_angle() || v.is_number()) && v.percent_hint.is_none() && !v.uses_percent
+            }
+            (ColorChannelSlot::NumOnly, Some(CalcDimType::Concrete(v))) => v.is_number(),
+            (ColorChannelSlot::PctOnly, Some(CalcDimType::Concrete(v))) => v.is_percentage(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1089,14 +936,7 @@ pub fn check_color_mix_nfa(
 
 fn is_color_mix_pct_token(v: &CssValue) -> bool {
     matches!(v, CssValue::Percentage(p) if p.is_finite() && (0.0..=100.0).contains(p))
-        || matches!(
-            v,
-            CssValue::Calc(expr)
-                if matches!(
-                    infer_color_calc_type(expr),
-                    Some(CalcChannelType::Percentage | CalcChannelType::Dynamic)
-                )
-        )
+        || matches!(v, CssValue::Calc(expr) if is_calc_percentage_or_dynamic(expr))
 }
 
 /// 优先按 CSS Color 4 严格解析通道颜色函数；仅当实参因包含 `var()` 而呈现不定长通道列表或

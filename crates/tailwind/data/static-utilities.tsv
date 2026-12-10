@@ -402,7 +402,7 @@ drop-shadow-none	at-root	--tw-drop-shadow	-
 drop-shadow-none	at-root	--tw-drop-shadow-color	-
 drop-shadow-none	at-root	--tw-drop-shadow-alpha	-
 drop-shadow-none	at-root	--tw-drop-shadow-size	-
-drop-shadow-none	-	--tw-drop-shadow	 
+drop-shadow-none	-	--tw-drop-shadow	\s
 drop-shadow-none	-	filter	var(--tw-blur, ) var(--tw-brightness, ) var(--tw-contrast, ) var(--tw-grayscale, ) var(--tw-hue-rotate, ) var(--tw-invert, ) var(--tw-saturate, ) var(--tw-sepia, ) var(--tw-drop-shadow, )
 duration-initial	at-root	--tw-duration	-
 duration-initial	-	--tw-duration	initial

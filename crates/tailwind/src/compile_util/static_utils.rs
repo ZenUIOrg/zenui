@@ -4,8 +4,6 @@
 //! 仅 `container` 依赖主题 `--breakpoint-*` 列表，按 Tailwind `compareBreakpoints` 升序
 //! 生成 `@media (width >= <bp>) { max-width: <bp> }`。
 
-use std::cmp::Ordering;
-
 use crate::order::{AstNode, BreakpointDirection, total_cmp_breakpoints};
 use crate::tables::static_utilities;
 
@@ -25,15 +23,9 @@ pub(super) fn compile_static_utility(theme: &ThemeLookup, name: &str) -> Option<
 }
 
 fn compile_container_component(theme: &ThemeLookup) -> Vec<AstNode> {
-    let mut widths: Vec<String> = theme.breakpoints().into_values().collect();
-    widths.sort_by(|a, z| {
-        let ord = total_cmp_breakpoints(a, z, BreakpointDirection::Asc);
-        if ord == Ordering::Equal {
-            a.cmp(z)
-        } else {
-            ord
-        }
-    });
+    // 按 `@theme` 插入顺序收集并执行稳定排序，确保等宽断点保持上游 `Ne` 的插入序。
+    let mut widths = theme.breakpoints_ordered();
+    widths.sort_by(|a, z| total_cmp_breakpoints(a, z, BreakpointDirection::Asc));
     let mut nodes = Vec::with_capacity(2 + widths.len());
     nodes.push(AstNode::decl("--tw-sort", "--tw-container-component"));
     nodes.push(AstNode::decl("width", "100%"));

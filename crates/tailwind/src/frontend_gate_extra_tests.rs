@@ -650,7 +650,8 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         "invalid @property AtRule must fail CURRENT"
     );
 
-    // 全部 79 项内置 Tailwind `--tw-*` `@property` 定义均通过 `CURRENT` 样式表注册校验。
+    // 全部 127 项内置 Tailwind `--tw-*` `@property` 定义均通过 `CURRENT` 样式表注册校验。
+    assert_eq!(crate::properties::TW_PROPERTIES.len(), 127);
     for def in crate::properties::TW_PROPERTIES {
         let mut rule_css = format!(
             "@property {} {{ syntax: {:?}; inherits: {}; ",

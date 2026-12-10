@@ -393,6 +393,6 @@ pub(super) fn is_ratio(v: &str) -> bool {
     let Some((lhs, rhs)) = v.split_once('/') else {
         return false;
     };
-    is_css_number_literal(lhs.trim_end_matches(|c: char| c.is_ascii_whitespace()))
-        && is_css_number_literal(rhs.trim_start_matches(|c: char| c.is_ascii_whitespace()))
+    is_css_number_literal(crate::ecma::trim_js_end(lhs))
+        && is_css_number_literal(crate::ecma::trim_js_start(rhs))
 }

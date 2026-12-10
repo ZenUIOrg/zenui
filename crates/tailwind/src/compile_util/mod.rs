@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::candidate::{
     CandidateModifier, is_canonical_non_negative_int, normalize_math_operators,
 };
+use crate::ecma::{js_number, js_number_to_string};
 
 mod borders_color_text;
 mod effects_motion;
@@ -42,17 +43,36 @@ pub(crate) use self::theme_fn::expand_theme_functions_in_at_rule;
 #[derive(Clone, Debug)]
 pub(crate) struct ThemeLookup {
     vars: HashMap<String, String>,
+    order: Vec<String>,
     inline_vars: HashSet<String>,
     default_vars: HashSet<String>,
 }
 
 impl ThemeLookup {
+    fn insert_ordered(
+        vars: &mut HashMap<String, String>,
+        order: &mut Vec<String>,
+        key: String,
+        value: String,
+    ) {
+        if !vars.contains_key(&key) {
+            order.push(key.clone());
+        }
+        vars.insert(key, value);
+    }
+
     pub(crate) fn from_default_theme() -> Self {
         let mut vars = HashMap::new();
+        let mut order = Vec::new();
         let mut inline_vars = HashSet::new();
         let mut default_vars = HashSet::new();
         for var in crate::tables::theme::variables() {
-            vars.insert(var.name.to_owned(), var.value.to_owned());
+            Self::insert_ordered(
+                &mut vars,
+                &mut order,
+                var.name.to_owned(),
+                var.value.to_owned(),
+            );
             if var.block.contains("inline") {
                 inline_vars.insert(var.name.to_owned());
             }
@@ -62,6 +82,7 @@ impl ThemeLookup {
         }
         Self {
             vars,
+            order,
             inline_vars,
             default_vars,
         }
@@ -70,7 +91,12 @@ impl ThemeLookup {
     pub(crate) fn from_default_with_overrides(overrides: &[(&str, &str)]) -> Self {
         let mut lookup = Self::from_default_theme();
         for &(k, v) in overrides {
-            lookup.vars.insert(k.to_owned(), v.to_owned());
+            Self::insert_ordered(
+                &mut lookup.vars,
+                &mut lookup.order,
+                k.to_owned(),
+                v.to_owned(),
+            );
             lookup.inline_vars.remove(k);
             lookup.default_vars.remove(k);
         }
@@ -80,7 +106,12 @@ impl ThemeLookup {
     pub(crate) fn from_default_with_inline_overrides(overrides: &[(&str, &str)]) -> Self {
         let mut lookup = Self::from_default_theme();
         for &(k, v) in overrides {
-            lookup.vars.insert(k.to_owned(), v.to_owned());
+            Self::insert_ordered(
+                &mut lookup.vars,
+                &mut lookup.order,
+                k.to_owned(),
+                v.to_owned(),
+            );
             lookup.inline_vars.insert(k.to_owned());
             lookup.default_vars.remove(k);
         }
@@ -89,11 +120,13 @@ impl ThemeLookup {
 
     pub(crate) fn from_pairs(pairs: &[(&str, &str)]) -> Self {
         let mut vars = HashMap::new();
+        let mut order = Vec::new();
         for &(k, v) in pairs {
-            vars.insert(k.to_owned(), v.to_owned());
+            Self::insert_ordered(&mut vars, &mut order, k.to_owned(), v.to_owned());
         }
         Self {
             vars,
+            order,
             inline_vars: HashSet::new(),
             default_vars: HashSet::new(),
         }
@@ -237,6 +270,15 @@ impl ThemeLookup {
         map
     }
 
+    /// 按 `@theme` 插入顺序返回全部 `--breakpoint-*` 断点值（供 `container` 稳定排序保持等宽顺序）。
+    pub(crate) fn breakpoints_ordered(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|k| k.starts_with("--breakpoint-"))
+            .filter_map(|k| self.vars.get(k).cloned())
+            .collect()
+    }
+
     pub(crate) fn containers(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
         for (k, v) in &self.vars {
@@ -302,74 +344,15 @@ pub(super) fn negate_calc(val: &str) -> String {
     normalize_math_operators(&format!("calc({val} * -1)"))
 }
 
-/// 将十进制数值串按 `* 100` 转为百分比文本，消除二进制浮点噪声（如 `0.31` → `31%`、`-0.5` → `-50%`）。
-pub(super) fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String> {
-    let neg = trimmed.starts_with('-');
-    if !trimmed.contains(['e', 'E']) {
-        let unsigned = trimmed
-            .strip_prefix('+')
-            .or_else(|| trimmed.strip_prefix('-'))
-            .unwrap_or(trimmed);
-        let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        if !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-            || (int_part.is_empty() && frac_part.is_empty())
-        {
-            return None;
-        }
-        let mut digits = String::with_capacity(int_part.len() + frac_part.len() + 2);
-        digits.push_str(int_part);
-        match frac_part.len() {
-            0 => digits.push_str("00"),
-            1 => {
-                digits.push_str(frac_part);
-                digits.push('0');
-            }
-            _ => digits.push_str(frac_part),
-        }
-        let frac_after = frac_part.len().saturating_sub(2);
-        let split_at = digits.len() - frac_after;
-        let raw_int = digits[..split_at].trim_start_matches('0');
-        let int_str = if raw_int.is_empty() { "0" } else { raw_int };
-        let frac_str = digits[split_at..].trim_end_matches('0');
-        let sign = if neg && (int_str != "0" || !frac_str.is_empty()) {
-            "-"
-        } else {
-            ""
-        };
-        return Some(if frac_str.is_empty() {
-            format!("{sign}{int_str}%")
-        } else {
-            format!("{sign}{int_str}.{frac_str}%")
-        });
-    }
-    let scaled = num * 100.0;
-    if scaled.is_infinite() {
-        return Some(if scaled.is_sign_negative() {
-            "-Infinity%".to_owned()
-        } else {
-            "Infinity%".to_owned()
-        });
-    }
-    Some(format!("{scaled}%"))
-}
-
 /// 对应 Tailwind 4.3.5 `ie` / `gi` 的数值转百分比预处理：
-/// 若 `alpha` 可按 JS `Number(alpha)` 解析为有限数值，则乘 100 并加 `%`；否则原样保留。
+/// 严格执行 ECMA-262 `Number(alpha)`；非 `NaN` 时按 `Number::toString(r * 100)` 追加 `%`，否则原样保留。
 pub(super) fn normalize_alpha_value(alpha: &str) -> String {
-    let trimmed = alpha.trim_ascii();
-    if !trimmed.is_empty()
-        && let Ok(num) = trimmed.parse::<f64>()
-        && num.is_finite()
-    {
-        if num == 0.0 {
-            return "0%".to_owned();
-        }
-        if let Some(pct) = scale_decimal_to_percent(trimmed, num) {
-            return pct;
-        }
+    let r = js_number(alpha);
+    if r.is_nan() {
+        alpha.to_owned()
+    } else {
+        format!("{}%", js_number_to_string(r * 100.0))
     }
-    alpha.to_owned()
 }
 
 /// 对应 Tailwind 4.3.5 `ie(color, alpha)`（`withAlpha`）：

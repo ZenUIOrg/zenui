@@ -5,9 +5,9 @@
 //! 与 `chunk-JYLR5UAN.mjs` 钉住的遗留默认主题表。
 
 use crate::candidate::split_top_level;
+use crate::ecma::trim_js;
 
-use super::ThemeLookup;
-use super::theme_fn::format_alpha_mix;
+use super::{ThemeLookup, with_alpha};
 
 /// 遗留 `theme()` 解析出的值形态：仅标量叶节点套用 `/alpha` 透明度混合，
 /// 对象根（如 `spacing`、`width`、`transitionDuration`）与数组（如 `fontSize.sm`、`dropShadow.md`、`fontFamily.sans`）
@@ -34,8 +34,8 @@ impl LegacyValue {
 /// 按 Tailwind 4.3.5 `theme(path[/alpha])` 语义解析非 `--` 开头的点/方括号路径。
 pub(super) fn resolve_legacy_dot_path(theme: &ThemeLookup, path: &str) -> Option<String> {
     let (clean_path, opt_alpha) = match path.rfind('/') {
-        Some(idx) => (path[..idx].trim_ascii(), Some(path[idx + 1..].trim_ascii())),
-        None => (path.trim_ascii(), None),
+        Some(idx) => (trim_js(&path[..idx]), Some(trim_js(&path[idx + 1..]))),
+        None => (trim_js(path), None),
     };
     let segments = split_legacy_path(clean_path);
     if segments.is_empty() {
@@ -57,9 +57,7 @@ pub(super) fn resolve_legacy_dot_path(theme: &ThemeLookup, path: &str) -> Option
     }
 
     match (resolved, opt_alpha) {
-        (LegacyValue::Scalar(s), Some(alpha)) if !alpha.is_empty() => {
-            Some(format_alpha_mix(&s, alpha))
-        }
+        (LegacyValue::Scalar(s), Some(alpha)) if !alpha.is_empty() => Some(with_alpha(&s, alpha)),
         (val, _) => Some(val.into_string()),
     }
 }

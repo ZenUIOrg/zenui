@@ -102,6 +102,7 @@ fn unescape_cell(value: &str) -> String {
             match chars.next() {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
+                Some('s') => out.push(' '),
                 Some('\\') => out.push('\\'),
                 Some(other) => {
                     out.push('\\');

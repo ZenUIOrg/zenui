@@ -348,7 +348,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         CapabilityStatus::Unsupported { .. }
     ));
 
-    // 全量 79 个 `TW_PROPERTIES` 槽位均由 `check_tailwind_internal_prop` 显式分类，禁止落入未分类默认放行分支。
+    // 全量 127 个 `TW_PROPERTIES` 槽位均由 `check_tailwind_internal_prop` 显式分类，禁止落入未分类默认放行分支。
+    assert_eq!(crate::properties::TW_PROPERTIES.len(), 127);
     for def in crate::properties::TW_PROPERTIES {
         let probe_val = def.initial_value.unwrap_or("1px");
         let res = crate::utility_capability_slots::check_tailwind_internal_prop(

@@ -1,4 +1,4 @@
-//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,638 条由钉住
+//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,672 条由钉住
 //! `tailwindcss@4.3.5` 求值生成的真值向量），覆盖：
 //! 1. 全量 890 静态工具（889 纯静态 + `container`）；
 //! 2. 全量 315 功能键（245 正根 + 70 负根）注册表完整性与多形态编译；
@@ -126,6 +126,12 @@ const OVERRIDE_THEME: &[(&str, &str)] = &[
     ("--min-width-custom", "44px"),
     ("--min-height-custom", "55px"),
     ("--max-height-custom", "66px"),
+    ("--shadow-unmatched", "0 2px ) red"),
+    ("--shadow-unmatched-bare", "0 1px 2px )"),
+    ("--shadow-unmatched-word", "0 2px foo) red"),
+    ("--breakpoint-eq-zeta", "40rem"),
+    ("--breakpoint-eq-alpha", "40rem"),
+    ("--breakpoint-eq-beta", "40.0rem"),
 ];
 
 const INLINE_THEME: &[(&str, &str)] = &[
@@ -144,6 +150,35 @@ fn make_theme_ds(theme: &str) -> DesignSystem {
         "inline-theme" => DesignSystem::with_theme_inline_overrides(INLINE_THEME),
         other => panic!("unknown parity test theme `{other}`"),
     }
+}
+
+fn format_at_property(params: &str, nodes: &[AstNode]) -> String {
+    let mut by_prop: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    for node in nodes {
+        if let AstNode::Declaration {
+            property,
+            value: Some(val),
+            important,
+        } = node
+        {
+            let entry = if *important {
+                format!("{property}:{val} !important")
+            } else {
+                format!("{property}:{val}")
+            };
+            by_prop.insert(property.as_str(), entry);
+        }
+    }
+    let mut ordered = Vec::with_capacity(by_prop.len());
+    for key in ["syntax", "inherits", "initial-value"] {
+        if let Some(v) = by_prop.remove(key) {
+            ordered.push(v);
+        }
+    }
+    for (_, rest) in by_prop {
+        ordered.push(rest);
+    }
+    format!("{params}{{{}}}", ordered.join(";"))
 }
 
 fn format_nodes(nodes: &[AstNode]) -> String {
@@ -178,12 +213,14 @@ fn format_nodes(nodes: &[AstNode]) -> String {
                 parts.push(format!("at({head}){{{}}}", format_nodes(nodes)));
             }
             AstNode::AtRoot { nodes } => {
-                let props: Vec<&str> = nodes
+                let props: Vec<String> = nodes
                     .iter()
                     .map(|child| match child {
-                        AstNode::AtRule { name, params, .. } if name == "@property" => {
-                            params.as_str()
-                        }
+                        AstNode::AtRule {
+                            name,
+                            params,
+                            nodes,
+                        } if name == "@property" => format_at_property(params, nodes),
                         other => panic!("unexpected non-@property AtRoot node: {other:?}"),
                     })
                     .collect();
@@ -254,13 +291,15 @@ fn registry_covers_all_1201_tailwind_4_3_5_keys() {
     assert_eq!(neg_count, 70);
 }
 
+const EXPECTED_VECTOR_COUNT: usize = 3672;
+
 #[test]
-fn all_3638_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
+fn all_3672_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let vectors = utility_parity_vectors::all();
-    assert!(
-        vectors.len() >= 3600,
-        "unexpected vector count: {}",
-        vectors.len()
+    assert_eq!(
+        vectors.len(),
+        EXPECTED_VECTOR_COUNT,
+        "utility-parity-vectors.tsv count must match EXPECTED_VECTOR_COUNT"
     );
 
     let mut default_ds = make_theme_ds("default");
@@ -342,5 +381,102 @@ fn current_capability_matrix_never_silently_drops_valid_tailwind_utilities() {
     assert!(
         silent_drops.is_empty(),
         "合法 Tailwind 4.3.5 工具在 CURRENT 门禁下不得静默返回 Ok(None)：{silent_drops:?}"
+    );
+}
+
+#[test]
+fn variant_rtl_short_circuit_paren_shorthand_before_after_and_js_whitespace_match_tailwind() {
+    // 1. 右→左变体短路：非法变体左侧未达变体不污染 `get_variant_order()`，右侧合法变体按序入缓存。
+    let mut ds_left_skip = DesignSystem::new();
+    assert!(
+        ds_left_skip
+            .parse_candidate("hover:not-a-var:p-4")
+            .is_none()
+    );
+    assert!(ds_left_skip.get_variant_order().1.is_empty());
+
+    let mut ds_right_cache = DesignSystem::new();
+    assert!(
+        ds_right_cache
+            .parse_candidate("not-a-var:hover:p-4")
+            .is_none()
+    );
+    assert_eq!(ds_right_cache.get_variant_order().1.len(), 1);
+
+    // 2. 变体圆括号变量简写与 `data-*`/`aria-*` 属性选择器 `We()` 编译校验。
+    let mut ds = DesignSystem::new();
+    assert!(ds.compile_candidate("supports-(--foo):p-4").is_some());
+    assert!(ds.compile_candidate("not-supports-(--foo):p-4").is_some());
+    assert!(ds.compile_candidate("nth-(--foo):p-4").is_some());
+    assert!(
+        ds.compile_checked("supports-(--foo):p-4", CapabilityMatrix::CURRENT)
+            .is_err(),
+        "`supports-(--foo):p-4` must stay fail-closed in CURRENT"
+    );
+    for attr_uncompilable in [
+        "data-(--foo):p-4",
+        "aria-(--foo):p-4",
+        "data-[var(--foo)]:p-4",
+        "aria-[var(--foo)]:p-4",
+    ] {
+        let mut attr_ds = DesignSystem::new();
+        assert!(
+            attr_ds.parse_candidate(attr_uncompilable).is_some(),
+            "`{attr_uncompilable}` parses as a candidate"
+        );
+        assert!(
+            attr_ds.compile_candidate(attr_uncompilable).is_none(),
+            "`{attr_uncompilable}` must return None during compile via We() attribute validation"
+        );
+    }
+
+    // 3. `before:`/`after:` 补齐 `AtRoot(@property --tw-content)` 与非 important `content: var(--tw-content)`。
+    let before_p4 = ds.compile_candidate("before:p-4").unwrap();
+    let before_p4_fmt = format_nodes(&before_p4.emissions[0].nodes);
+    assert!(before_p4_fmt.contains(
+        r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);"#
+    ));
+    let before_p4_imp = ds.compile_candidate("before:p-4!").unwrap();
+    let before_p4_imp_fmt = format_nodes(&before_p4_imp.emissions[0].nodes);
+    assert!(before_p4_imp_fmt.contains(
+        r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);padding:calc(var(--spacing) * 4) !important"#
+    ));
+    let before_content_imp = ds.compile_candidate(r#"before:content-["x"]!"#).unwrap();
+    let before_content_imp_fmt = format_nodes(&before_content_imp.emissions[0].nodes);
+    assert_eq!(
+        before_content_imp_fmt,
+        r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);--tw-content:"x" !important;content:var(--tw-content) !important"#
+    );
+
+    // 4. 全仓 ECMAScript `StrWhiteSpace`（含 U+00A0 NBSP）与 Tailwind 4.3.5 一致。
+    assert!(ds.compile_candidate("p-[\u{00A0}]").is_none());
+    assert!(ds.compile_candidate("[\u{00A0}]:p-4").is_none());
+    assert!(ds.compile_candidate("data-[\u{00A0}]:p-4").is_none());
+    assert!(ds.compile_candidate("group-hover/[\u{00A0}]:p-4").is_none());
+    assert!(
+        crate::utility_capability_slots::starts_with_supports_fn_or_paren(
+            "not\u{00A0}(display:flex)"
+        )
+    );
+    assert!(
+        crate::utility_capability_slots::starts_with_supports_fn_or_paren("selector\u{00A0}(.a)")
+    );
+    assert!(
+        ds.compile_candidate("aspect-[16\u{00A0}/\u{00A0}9]")
+            .is_some()
+    );
+    let nbsp_bg = ds
+        .compile_candidate("bg-red-500/[\u{00A0}0.5\u{00A0}]")
+        .unwrap();
+    assert_eq!(
+        format_nodes(&nbsp_bg.emissions[0].nodes),
+        "background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)"
+    );
+    let nbsp_alpha = ds
+        .compile_candidate("bg-[--alpha(var(--c)\u{00A0}/\u{00A0}0.5)]")
+        .unwrap();
+    assert_eq!(
+        format_nodes(&nbsp_alpha.emissions[0].nodes),
+        "background-color:color-mix(in oklab, var(--c) 50%, transparent)"
     );
 }

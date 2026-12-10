@@ -773,15 +773,8 @@ pub(crate) fn check_single_container_name(raw: &str, label: &str) -> Result<(), 
 
 /// 判断任意 `supports-[...]` 条件是否匹配 Tailwind 4.3.5 的 `/^[\w-]*\s*\(/`。
 pub(crate) fn starts_with_supports_fn_or_paren(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
-        i += 1;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    bytes.get(i) == Some(&b'(')
+    let rest = s.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    crate::ecma::trim_js_start(rest).starts_with('(')
 }
 
 /// 对应 Tailwind 4.3.5 `supports` 变体的词法运算符规范化：

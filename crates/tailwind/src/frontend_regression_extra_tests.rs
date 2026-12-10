@@ -282,7 +282,7 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
     );
     assert_eq!(
         decl_val(&mut ds, "bg-red-500/[0.9999999999]", "background-color"),
-        "color-mix(in oklab, var(--color-red-500) 99.99999999%, transparent)"
+        "color-mix(in oklab, var(--color-red-500) 99.99999998999999%, transparent)"
     );
 
     // 8. `@supports` 静态求值与裁剪（真分支校验主体，假分支静态置空）。

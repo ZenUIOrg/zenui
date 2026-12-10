@@ -132,6 +132,12 @@ const OVERRIDE_THEME = [
   ['--min-width-custom', '44px'],
   ['--min-height-custom', '55px'],
   ['--max-height-custom', '66px'],
+  ['--shadow-unmatched', '0 2px ) red'],
+  ['--shadow-unmatched-bare', '0 1px 2px )'],
+  ['--shadow-unmatched-word', '0 2px foo) red'],
+  ['--breakpoint-eq-zeta', '40rem'],
+  ['--breakpoint-eq-alpha', '40rem'],
+  ['--breakpoint-eq-beta', '40.0rem'],
 ]
 
 const INLINE_THEME = [
@@ -211,7 +217,29 @@ async function buildThemes(tailwind) {
 // ── AST 规范化序列化（与 Rust 测试侧逐字节一致） ──
 
 function escapeCell(str) {
-  return str.replaceAll('\\', '\\\\').replaceAll('\t', '\\t').replaceAll('\n', '\\n')
+  let out = str.replaceAll('\\', '\\\\').replaceAll('\t', '\\t').replaceAll('\n', '\\n')
+  if (out.endsWith(' ')) {
+    out = out.slice(0, -1) + '\\s'
+  }
+  return out
+}
+
+function formatAtProperty(child) {
+  const byProp = new Map()
+  for (const d of child.nodes) {
+    if (d.kind !== 'declaration' || d.value === undefined || d.value === null) continue
+    const imp = d.important ? ' !important' : ''
+    byProp.set(d.property, `${d.property}:${d.value}${imp}`)
+  }
+  const ordered = []
+  for (const key of ['syntax', 'inherits', 'initial-value']) {
+    if (byProp.has(key)) {
+      ordered.push(byProp.get(key))
+      byProp.delete(key)
+    }
+  }
+  for (const rest of byProp.values()) ordered.push(rest)
+  return `${child.params}{${ordered.join(';')}}`
 }
 
 function formatNodes(nodes) {
@@ -232,7 +260,7 @@ function formatNodes(nodes) {
         if (child.kind !== 'at-rule' || child.name !== '@property') {
           throw new Error(`意外的非 @property at-root 节点: ${JSON.stringify(child)}`)
         }
-        props.push(child.params)
+        props.push(formatAtProperty(child))
       }
       parts.push(`at-root(${props.join(',')})`)
     } else {
@@ -262,27 +290,29 @@ function compileSingleFormatted(ds, cls) {
 }
 
 function naturalCompare(a, z) {
-  const minLen = a.length < z.length ? a.length : z.length
+  const aLen = a.length
+  const zLen = z.length
+  const minLen = aLen < zLen ? aLen : zLen
   for (let i = 0; i < minLen; i += 1) {
-    let aCode = a.charCodeAt(i)
-    let zCode = z.charCodeAt(i)
+    const aCode = a.charCodeAt(i)
+    const zCode = z.charCodeAt(i)
     if (aCode >= 48 && aCode <= 57 && zCode >= 48 && zCode <= 57) {
-      let aStart = i
       let aEnd = i + 1
       let zEnd = i + 1
-      while (aEnd < a.length && a.charCodeAt(aEnd) >= 48 && a.charCodeAt(aEnd) <= 57) aEnd += 1
-      while (zEnd < z.length && z.charCodeAt(zEnd) >= 48 && z.charCodeAt(zEnd) <= 57) zEnd += 1
-      const aNum = Number(a.slice(aStart, aEnd))
-      const zNum = Number(z.slice(aStart, zEnd))
-      const diff = aNum - zNum
+      while (aEnd < aLen && a.charCodeAt(aEnd) >= 48 && a.charCodeAt(aEnd) <= 57) aEnd += 1
+      while (zEnd < zLen && z.charCodeAt(zEnd) >= 48 && z.charCodeAt(zEnd) <= 57) zEnd += 1
+      const aStr = a.slice(i, aEnd)
+      const zStr = z.slice(i, zEnd)
+      const diff = Number(aStr) - Number(zStr)
       if (diff !== 0) return diff
-      if (aEnd !== zEnd) return aEnd - zEnd
+      if (aStr < zStr) return -1
+      if (aStr > zStr) return 1
       i = aEnd - 1
       continue
     }
     if (aCode !== zCode) return aCode - zCode
   }
-  return a.length - z.length
+  return aLen - zLen
 }
 
 function compareRuleSort(a, z) {
@@ -639,6 +669,13 @@ function buildFunctionalSamples(defaultDs) {
     'mask-radial-[50%_50%]', 'mask-radial-at-[25%_25%]', 'mask-radial-from-10%', 'mask-radial-to-90%',
     'mask-conic-0', 'mask-conic-1', 'mask-conic-45', '-mask-conic-1', '-mask-conic-45', 'mask-conic-from-10%', 'mask-conic-to-90%',
     'mask-x-from-[color:var(--c)]/50', 'mask-x-from-[50%]', 'mask-x-from-[50.5%]', 'mask-x-from-[10px]',
+    // `!important` 跳过 AtRoot + ECMA-262 JS Number() / Number::toString 透明度与进制字面量
+    'translate-x-4!', '!translate-x-4', 'shadow-sm!', 'bg-linear-to-r!', 'border!', 'duration-300!',
+    'bg-red-500/[0.29]', 'bg-red-500/[0.07]', 'bg-red-500/[0.58]', 'bg-red-500/[0.9999999999]',
+    'bg-red-500/[0x10]', 'bg-red-500/[0b10]', 'bg-red-500/[0o10]', 'bg-red-500/[0x01]',
+    'bg-red-500/[Infinity]', 'bg-red-500/[-Infinity]', 'bg-red-500/[1e-9]', 'bg-red-500/[1e19]', 'bg-red-500/[1e21]',
+    'bg-[--alpha(var(--c)/0.29)]', 'bg-[--alpha(var(--c)/0x10)]', 'bg-[--alpha(var(--c)/Infinity)]',
+    'shadow-sm/[0.29]', 'shadow-sm/[0x10]', 'shadow-sm/[Infinity]', 'font-stretch-0x64%',
   ]
   for (const s of extraDefault) samples.add(s)
   return [...samples].sort()
@@ -688,6 +725,7 @@ function buildThemeVectors() {
     'ring-thick', 'ring-offset-thick', 'outline-thick', 'divide-x-thick', 'transition-custom', 'duration-fast',
     'leading-custom', 'font-display', 'text-hero', 'text-hero/custom', 'text-hero/6',
     'text-sm', 'border-2', 'ring-2', 'ring-offset-2', 'decoration-2', 'stroke-2', 'divide-solid',
+    'shadow-unmatched', 'shadow-unmatched-bare', 'shadow-unmatched-word',
   ]
   for (const cls of overrideCases) add('overrides', cls)
 
@@ -735,6 +773,12 @@ const ORDER_VECTORS = [
   ['overrides', 'decoration-2 decoration-red-500'],
   ['overrides', 'stroke-2 stroke-red-500'],
   ['overrides', 'hover:translate-x-4 hover:translate-x-2 translate-x-4 translate-x-2'],
+  // 变体右→左解析与短路、括号变量简写、data/aria 属性选择器校验与 before/after 排序
+  ['default', '[.a]:[&:is(.a)]:p-4 [.a]:p-4 [&:is(.a)]:p-4'],
+  ['default', '[@media(width>=calc(100%-1rem))]:[@media(width>=calc(100%_-_1rem))]:p-4 [@media(width>=calc(100%-1rem))]:p-4 [@media(width>=calc(100%_-_1rem))]:p-4'],
+  ['default', '[@media(width>=calc(100%-1rem))]:not-a-var:p-4 [@media(width>=calc(100%_-_1rem))]:p-4 [@media(width>=calc(100%-1rem))]:p-4'],
+  ['default', 'supports-(--foo):p-4 not-supports-(--foo):p-4 nth-(--foo):p-4 data-(--foo):p-4 aria-(--foo):p-4 data-[var(--foo)]:p-4'],
+  ['default', 'before:p-4 before:p-4! before:content-["x"] before:content-["x"]!'],
 ]
 
 const COMPILE_SEQ_VECTORS = [
@@ -830,10 +874,11 @@ async function main() {
     vectorRows.push(['theme', theme, cls, escapeCell(compileSingleFormatted(themes[theme].ds, cls))])
   }
 
-  // 维度 4：getClassOrder 排序矩阵
+  // 维度 4：getClassOrder 排序矩阵（每条在独立 DesignSystem 上求值，精确对齐变体名次缓存隔离）
   for (const [theme, input] of ORDER_VECTORS) {
     const classes = input.split(' ')
-    vectorRows.push(['order', theme, input, escapeCell(classOrderFormatted(themes[theme].ds, classes))])
+    const freshDs = await tailwind.loadDesign(themes[theme].css)
+    vectorRows.push(['order', theme, input, escapeCell(classOrderFormatted(freshDs, classes))])
   }
 
   // 维度 5：多发射跨候选交错序列

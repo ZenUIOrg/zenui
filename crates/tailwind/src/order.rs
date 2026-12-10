@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::ecma::js_parse_float;
 use crate::tables::{property_order, theme, variant_order};
 
 /// 断点比较方向：`min` / `@min` / `@` 升序，`max` / `@max` 降序。
@@ -160,72 +161,6 @@ fn breakpoint_bucket(s: &str) -> String {
             .filter(|ch| !ch.is_ascii_digit() && *ch != '.')
             .collect()
     }
-}
-
-/// 按 ECMAScript `StrWhiteSpace`（WhiteSpace | LineTerminator）判断字符，明确排除 U+0085 (NEL)。
-fn is_ecmascript_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\x0B'
-            | '\x0C'
-            | ' '
-            | '\u{00A0}'
-            | '\u{FEFF}'
-            | '\n'
-            | '\r'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
-}
-
-/// 模拟 JS `parseFloat`：跳过 ECMAScript StrWhiteSpace（不含 U+0085）后解析最长合法浮点前缀，不合法时返回 `NaN`。
-fn js_parse_float(s: &str) -> f64 {
-    let trimmed = s.trim_start_matches(is_ecmascript_whitespace);
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let start_digits = i;
-    let mut saw_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        saw_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            i += 1;
-        }
-    }
-    if !saw_digit {
-        if trimmed[start_digits..].starts_with("Infinity") {
-            return if bytes.first() == Some(&b'-') {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-        return f64::NAN;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let exp_start = i;
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_digits = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_digits {
-            i = exp_start;
-        }
-    }
-    trimmed[..i].parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// 功能变体的取值种类。

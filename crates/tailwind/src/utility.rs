@@ -72,7 +72,7 @@ pub struct CompiledCandidate {
 pub struct OrderedEmission {
     /// 所属原始候选类名。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内）。
+    /// 变体链（按书写顺序，从外到内；PR 2 级联下沉包裹选择器/at-rule 时须按 `.iter().rev()` 自内向外应用）。
     pub variants: Vec<Variant>,
     /// 是否携带 `!important`。
     pub important: bool,
@@ -176,18 +176,149 @@ fn mark_nodes_important(nodes: &mut [AstNode]) {
     }
 }
 
-fn ast_declares_tw_content(nodes: &[AstNode]) -> bool {
+fn ast_declares_non_important_tw_content(nodes: &[AstNode]) -> bool {
     nodes.iter().any(|n| match n {
         AstNode::Declaration {
             property,
             value: Some(val),
-            ..
-        } => property == "content" && val == "var(--tw-content)",
-        AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } | AstNode::AtRoot { nodes } => {
-            ast_declares_tw_content(nodes)
+            important,
+        } => !*important && property == "content" && val == "var(--tw-content)",
+        AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
+            ast_declares_non_important_tw_content(nodes)
         }
-        AstNode::Declaration { value: None, .. } => false,
+        AstNode::AtRoot { .. } | AstNode::Declaration { value: None, .. } => false,
     })
+}
+
+fn ast_registers_tw_property(nodes: &[AstNode], prop_name: &str) -> bool {
+    nodes.iter().any(|n| match n {
+        AstNode::AtRoot { nodes } => nodes.iter().any(|inner| {
+            matches!(
+                inner,
+                AstNode::AtRule { name, params, .. }
+                    if name == "@property" && params == prop_name
+            )
+        }),
+        AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
+            ast_registers_tw_property(nodes, prop_name)
+        }
+        AstNode::Declaration { .. } => false,
+    })
+}
+
+/// 对应 Tailwind 4.3.5 `Qi(e)`：为 `data-*`/`aria-*` 属性选择器等号右侧自动补引号（保留 `i`/`s` 大小写标记）。
+fn quote_attr_value(raw: &str) -> String {
+    if !raw.contains('=') {
+        return raw.to_owned();
+    }
+    let parts = split_top_level(raw, '=');
+    let first = parts[0];
+    let rest_joined = parts[1..].join("=");
+    let rest = crate::ecma::trim_js(&rest_joined);
+    if rest.starts_with('\'') || rest.starts_with('"') {
+        return raw.to_owned();
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() > 1
+        && bytes[bytes.len() - 2] == b' '
+        && matches!(bytes[bytes.len() - 1], b'i' | b'I' | b's' | b'S')
+    {
+        let flag = char::from(bytes[bytes.len() - 1]);
+        let val = &rest[..rest.len() - 2];
+        return format!("{first}=\"{val}\" {flag}");
+    }
+    format!("{first}=\"{rest}\"")
+}
+
+/// 对应 Tailwind 4.3.5 `We(e)`：校验 `[data-...]` / `[aria-...]` 属性选择器语法。
+fn is_valid_tailwind_attr_selector(selector: &str) -> bool {
+    let chars: Vec<char> = selector.chars().collect();
+    if chars.len() < 3 || chars[0] != '[' || *chars.last().unwrap() != ']' {
+        return false;
+    }
+    let is_fe = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let t = chars.len() - 1;
+    let mut i = 1usize;
+    while i < t && is_fe(chars[i]) {
+        i += 1;
+    }
+    let attr_start = i;
+    while i < t {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 >= t {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii() {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == attr_start {
+        return false;
+    }
+    while i < t && is_fe(chars[i]) {
+        i += 1;
+    }
+    if i == t {
+        return true;
+    }
+    if chars[i] == '=' {
+        i += 1;
+    } else if matches!(chars[i], '~' | '|' | '^' | '$' | '*') && i + 1 < t && chars[i + 1] == '=' {
+        i += 2;
+    } else {
+        return false;
+    }
+    while i < t && is_fe(chars[i]) {
+        i += 1;
+    }
+    if i == t {
+        return false;
+    }
+    if matches!(chars[i], '\'' | '"') {
+        let q = chars[i];
+        i += 1;
+        let mut end_after_quote = None;
+        let mut d = i;
+        while d < t {
+            if chars[d] == q {
+                end_after_quote = Some(d + 1);
+                d += 1;
+            } else if chars[d] == '\\' {
+                d += 2;
+            } else {
+                d += 1;
+            }
+        }
+        let Some(next_i) = end_after_quote else {
+            return false;
+        };
+        i = next_i;
+    } else {
+        while i < t && !is_fe(chars[i]) {
+            i += 1;
+        }
+    }
+    while i < t && is_fe(chars[i]) {
+        i += 1;
+    }
+    if i == t {
+        return true;
+    }
+    if matches!(chars[i], 'i' | 'I' | 's' | 'S') {
+        i += 1;
+    } else {
+        return false;
+    }
+    while i < t && is_fe(chars[i]) {
+        i += 1;
+    }
+    i == t
 }
 
 /// 在变体的条件 at-rule 前奏上下文（精确小写 `@media`/`@custom-media`/`@container`/`@supports` 与
@@ -633,19 +764,15 @@ impl DesignSystem {
             return None;
         }
 
-        // 先逐段通过缓存解析变体（含非法变体 -> None，以与 Tailwind `parsedVariants` 计数保持一致，
-        // 同时让复合变体内层共享 `Arc<Variant>` 对象身份）。
+        // 对齐 Tailwind 4.3.5 `fi()`：从右向左逐段解析变体，遇到非法变体立即短路返回 `None`
+        // （保证 `variant_cache` 插入顺序与名次完全同构，且不缓存左侧未达变体）；
+        // 全部合法后反转为书写顺序（从外到内）存入公开 `Candidate.variants`。
         let mut parsed_variants = Vec::with_capacity(variant_strs.len());
-        let mut all_valid = true;
-        for &v_raw in variant_strs {
-            match self.variant_cache.parse(&self.variants, v_raw) {
-                Some(v) => parsed_variants.push((*v).clone()),
-                None => all_valid = false,
-            }
+        for &v_raw in variant_strs.iter().rev() {
+            let v = self.variant_cache.parse(&self.variants, v_raw)?;
+            parsed_variants.push((*v).clone());
         }
-        if !all_valid {
-            return None;
-        }
+        parsed_variants.reverse();
 
         let (utility, important) = parse_candidate_utility(base_raw)?;
         // 确保有效工具存在（未知类名在 `parseCandidate` 阶段返回空）。
@@ -741,6 +868,23 @@ impl DesignSystem {
             Variant::Functional { root, .. } if root == "@" || root == "@min" || root == "@max" => {
                 self.variants.resolve_container_str(v).is_some()
             }
+            Variant::Functional {
+                root,
+                value,
+                modifier,
+            } if root == "data" || root == "aria" => {
+                let (Some(val), None) = (value.as_ref(), modifier.as_ref()) else {
+                    return false;
+                };
+                let selector = if root == "data" {
+                    format!("[data-{}]", quote_attr_value(&val.value))
+                } else if val.kind == VariantValueKind::Arbitrary {
+                    format!("[aria-{}]", quote_attr_value(&val.value))
+                } else {
+                    format!("[aria-{}=\"true\"]", val.value)
+                };
+                is_valid_tailwind_attr_selector(&selector)
+            }
             Variant::Compound { root, variant, .. } => {
                 if variant_cannot_compound(variant)
                     || variant_has_not_over_hover(variant)
@@ -804,12 +948,17 @@ impl DesignSystem {
             if candidate.important {
                 mark_nodes_important(&mut nodes);
             }
-            if has_before_or_after && !ast_declares_tw_content(&nodes) {
-                let insert_at = nodes
-                    .iter()
-                    .position(|n| !matches!(n, AstNode::AtRoot { .. }))
-                    .unwrap_or(nodes.len());
-                nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+            if has_before_or_after {
+                if !ast_registers_tw_property(&nodes, "--tw-content") {
+                    nodes.insert(0, crate::properties::at_root_properties(&["--tw-content"]));
+                }
+                if !ast_declares_non_important_tw_content(&nodes) {
+                    let insert_at = nodes
+                        .iter()
+                        .position(|n| !matches!(n, AstNode::AtRoot { .. }))
+                        .unwrap_or(nodes.len());
+                    nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+                }
             }
             emissions.push(CompiledEmission {
                 root: raw_em.root,

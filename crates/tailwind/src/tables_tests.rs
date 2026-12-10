@@ -100,14 +100,14 @@ const TABLES: [(&str, &str, &str, &str, &str); 14] = [
         STATIC_UTILITIES,
         "npm:tailwindcss@4.3.5/dist/lib.mjs",
         "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
-        "621fcaa751b4254409c3c816a9bf9f5d9ef5c4759472c1a6c1ffbe6c084b0e33",
+        "a43d70dfdac6eceeed0ff489db6746e3b3b83b4809dafd8b869df9f5d2df896c",
     ),
     (
         "utility-parity-vectors.tsv",
         UTILITY_PARITY_VECTORS,
         "npm:tailwindcss@4.3.5/dist/lib.mjs",
         "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
-        "678fb3e8cd49258a1162a209d8f83ac653d4c09666fa6bde782c4224961de1fc",
+        "6c0f5d3a67d134759c21822ed1a95a6e039cf6d1a0892ac1dda82022c360f411",
     ),
 ];
 

@@ -7,10 +7,11 @@
 //! 主题项不存在且无回退时返回 `None`（与上游编译失败一致）。
 
 use crate::candidate::split_top_level;
+use crate::ecma::trim_js;
 use crate::order::AstNode;
 
 use super::legacy_theme::resolve_legacy_dot_path;
-use super::{ThemeLookup, scale_decimal_to_percent};
+use super::{ThemeLookup, with_alpha};
 
 const MAX_THEME_FN_PASSES: usize = 32;
 
@@ -246,10 +247,10 @@ fn eval_theme_fn(
     raw_inner: &str,
     in_at_rule: bool,
 ) -> Option<String> {
-    let trimmed = raw_inner.trim_ascii();
+    let trimmed = trim_js(raw_inner);
     let args: Vec<&str> = split_top_level(trimmed, ',')
         .into_iter()
-        .map(str::trim_ascii)
+        .map(trim_js)
         .collect();
     match name {
         "--spacing" => eval_spacing_fn(theme, &args),
@@ -332,37 +333,17 @@ fn eval_alpha_fn(args: &[&str]) -> Option<String> {
     if parts.len() < 2 {
         return None;
     }
-    let color = parts[0].trim_ascii();
-    let alpha = parts[1].trim_ascii();
+    let color = trim_js(parts[0]);
+    let alpha = trim_js(parts[1]);
     if color.is_empty() || alpha.is_empty() {
         return None;
     }
-    Some(format_alpha_mix(color, alpha))
-}
-
-pub(super) fn format_alpha_mix(color: &str, alpha: &str) -> String {
-    let pct = if !alpha.ends_with('%')
-        && let Ok(num) = alpha.parse::<f64>()
-        && num.is_finite()
-    {
-        match scale_decimal_to_percent(alpha, num) {
-            Some(scaled) if num < 0.0 && !scaled.starts_with('-') => format!("-{scaled}"),
-            Some(scaled) => scaled,
-            None => alpha.to_owned(),
-        }
-    } else {
-        alpha.to_owned()
-    };
-    if pct == "100%" {
-        color.to_owned()
-    } else {
-        format!("color-mix(in oklab, {color} {pct}, transparent)")
-    }
+    Some(with_alpha(color, alpha))
 }
 
 fn resolve_theme_expr(theme: &ThemeLookup, expr: &str, force_inline: bool) -> Option<String> {
     let (var_name, opt_alpha) = match expr.rfind('/') {
-        Some(idx) => (expr[..idx].trim_ascii(), Some(expr[idx + 1..].trim_ascii())),
+        Some(idx) => (trim_js(&expr[..idx]), Some(trim_js(&expr[idx + 1..]))),
         None => (expr, None),
     };
     let resolved = if force_inline {
@@ -376,7 +357,7 @@ fn resolve_theme_expr(theme: &ThemeLookup, expr: &str, force_inline: bool) -> Op
     if let Some(alpha) = opt_alpha
         && !alpha.is_empty()
     {
-        Some(format_alpha_mix(&resolved, alpha))
+        Some(with_alpha(&resolved, alpha))
     } else {
         Some(resolved)
     }
@@ -450,7 +431,7 @@ fn inject_var_fallbacks_depth(input: &str, fallback: &str, depth: usize) -> Opti
                 let parts = split_top_level(&inner, ',');
                 let rewritten = if parts.len() == 1 {
                     format!("{inner}, {fallback}")
-                } else if parts.last().map(|p| p.trim_ascii()) == Some("initial") {
+                } else if parts.last().map(|p| trim_js(p)) == Some("initial") {
                     let mut head_parts = Vec::with_capacity(parts.len() - 1);
                     for p in &parts[..parts.len() - 1] {
                         head_parts.push(inject_var_fallbacks_depth(p, fallback, depth + 1)?);

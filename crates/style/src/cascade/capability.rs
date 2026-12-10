@@ -514,6 +514,9 @@ impl CapabilityMatrix {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
         }
+        // 引擎核心保持 Tailwind 无关：parse 期放行任意合法自定义属性（不感知 `--tw-*` 前端约定）
+        // 与单槽 `var()` 引用；跨声明 `var()` 展开后的能力重检在 resolve 阶段执行，
+        // Tailwind 候选侧的 127 个 `--tw-*` 槽位门禁由 `zenui-tailwind` 前端层独立把关。
         if PropertyId::is_valid_custom_name(property) {
             return Ok(());
         }

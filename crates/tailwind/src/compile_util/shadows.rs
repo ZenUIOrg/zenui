@@ -1,8 +1,10 @@
 //! 阴影家族（`shadow` / `inset-shadow` / `text-shadow` / `drop-shadow`）与上游 `it()`/`ye()`/`Ct()` 颜色替换。
 
 use crate::candidate::{CandidateModifier, split_top_level};
+use crate::ecma::trim_js;
 use crate::order::AstNode;
 use crate::properties::at_root_properties;
+use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
 use super::borders_color_text::{BOX_SHADOW_VALUE, SHADOW_RING_PROPS};
 use super::effects_motion::{FILTER_PROPS, FILTER_VALUE};
@@ -24,142 +26,6 @@ fn shadow_alpha_modifier(modifier: Option<&CandidateModifier>) -> Option<String>
 }
 
 // ── Tailwind 4.3.5 `it()` / `ye()` / `Ct()` 阴影颜色替换 ──
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TopTokenKind {
-    Word,
-    Function,
-    Separator,
-}
-
-struct TopToken<'a> {
-    kind: TopTokenKind,
-    text: &'a str,
-    fn_name: &'a str,
-}
-
-/// 按 Tailwind 4.3.5 值词法器 `Y(s)` 切分顶层词、函数与分隔符。
-fn tokenize_shadow_layer(input: &str) -> Vec<TopToken<'_>> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0;
-
-    while i < len {
-        let b = bytes[i];
-        if matches!(b, b':' | b',' | b'=' | b'>' | b'<' | b'\n' | b' ' | b'\t') {
-            let start = i;
-            while i < len
-                && matches!(
-                    bytes[i],
-                    b':' | b',' | b'=' | b'>' | b'<' | b'\n' | b' ' | b'\t'
-                )
-            {
-                i += 1;
-            }
-            out.push(TopToken {
-                kind: TopTokenKind::Separator,
-                text: &input[start..i],
-                fn_name: "",
-            });
-            continue;
-        }
-        if b == b'/' {
-            out.push(TopToken {
-                kind: TopTokenKind::Word,
-                text: &input[i..i + 1],
-                fn_name: "",
-            });
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < len {
-            let c = bytes[i];
-            if c == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if c == b'\'' || c == b'"' {
-                let q = c;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if bytes[i] == q {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            if c == b'(' {
-                let fn_name = &input[start..i];
-                let mut depth = 1usize;
-                i += 1;
-                while i < len && depth > 0 {
-                    let ic = bytes[i];
-                    if ic == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if ic == b'\'' || ic == b'"' {
-                        let q = ic;
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'\\' && i + 1 < len {
-                                i += 2;
-                            } else if bytes[i] == q {
-                                i += 1;
-                                break;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    } else if ic == b'(' {
-                        depth += 1;
-                        i += 1;
-                    } else if ic == b')' {
-                        depth -= 1;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push(TopToken {
-                    kind: TopTokenKind::Function,
-                    text: &input[start..i],
-                    fn_name,
-                });
-                break;
-            }
-            if matches!(
-                c,
-                b'/' | b':' | b',' | b'=' | b'>' | b'<' | b'\n' | b' ' | b'\t' | b')'
-            ) {
-                out.push(TopToken {
-                    kind: TopTokenKind::Word,
-                    text: &input[start..i],
-                    fn_name: "",
-                });
-                break;
-            }
-            i += 1;
-        }
-        if i == len
-            && start < len
-            && out.last().map(|t| t.text.as_ptr() as usize)
-                != Some(input[start..].as_ptr() as usize)
-        {
-            out.push(TopToken {
-                kind: TopTokenKind::Word,
-                text: &input[start..len],
-                fn_name: "",
-            });
-        }
-    }
-    out
-}
 
 fn is_shadow_length_word(w: &str) -> bool {
     let rest = w.strip_prefix('-').unwrap_or(w);
@@ -204,59 +70,52 @@ fn replace_shadow_colors(raw: &str, mut replace: impl FnMut(&str) -> String) -> 
     split_top_level(raw, ',')
         .into_iter()
         .map(|part| {
-            let trimmed = part.trim();
-            let tokens = tokenize_shadow_layer(trimmed);
+            let trimmed = trim_js(part);
+            let ast = FlatValueAst::parse(trimmed, UnmatchedCloseParen::DiscardWordAndParen);
             let mut last_unknown: Option<usize> = None;
             let mut unknown_count = 0usize;
             let mut length_count = 0usize;
             let mut replaced_idx: Option<(usize, String)> = None;
 
-            for (idx, tok) in tokens.iter().enumerate() {
-                match tok.kind {
-                    TopTokenKind::Separator => {}
-                    TopTokenKind::Word => {
+            for (pos, &root_id) in ast.roots.iter().enumerate() {
+                match &ast.nodes[root_id] {
+                    FlatValueNode::Separator(_) => {}
+                    FlatValueNode::Word(text) => {
                         if matches!(
-                            tok.text.to_ascii_lowercase().as_str(),
+                            text.to_ascii_lowercase().as_str(),
                             "inset" | "inherit" | "initial" | "revert" | "unset"
                         ) {
                             continue;
                         }
-                        if is_shadow_length_word(tok.text) {
+                        if is_shadow_length_word(text) {
                             length_count += 1;
                             continue;
                         }
-                        if tok.text.starts_with('#') || is_named_color_keyword(tok.text) {
-                            replaced_idx = Some((idx, replace(tok.text)));
+                        if text.starts_with('#') || is_named_color_keyword(text) {
+                            replaced_idx = Some((pos, replace(text)));
                             break;
                         }
-                        last_unknown = Some(idx);
+                        last_unknown = Some(pos);
                         unknown_count += 1;
                     }
-                    TopTokenKind::Function => {
-                        if is_shadow_color_fn(tok.fn_name) {
-                            replaced_idx = Some((idx, replace(tok.text)));
+                    FlatValueNode::Function { value: fn_name, .. } => {
+                        if is_shadow_color_fn(fn_name) {
+                            let full_fn = ast.serialize_node(root_id);
+                            replaced_idx = Some((pos, replace(&full_fn)));
                             break;
                         }
-                        if is_shadow_length_fn(tok.fn_name) {
+                        if is_shadow_length_fn(fn_name) {
                             length_count += 1;
                             continue;
                         }
-                        last_unknown = Some(idx);
+                        last_unknown = Some(pos);
                         unknown_count += 1;
                     }
                 }
             }
 
             if let Some((target, repl)) = replaced_idx {
-                let mut buf = String::with_capacity(trimmed.len() + repl.len());
-                for (idx, tok) in tokens.iter().enumerate() {
-                    if idx == target {
-                        buf.push_str(&repl);
-                    } else {
-                        buf.push_str(tok.text);
-                    }
-                }
-                return buf;
+                return ast.serialize_with_root_replacement(target, &repl);
             }
             if length_count < 2 {
                 return trimmed.to_owned();
@@ -267,16 +126,9 @@ fn replace_shadow_colors(raw: &str, mut replace: impl FnMut(&str) -> String) -> 
             if unknown_count == 1
                 && let Some(target) = last_unknown
             {
-                let repl = replace(tokens[target].text);
-                let mut buf = String::with_capacity(trimmed.len() + repl.len());
-                for (idx, tok) in tokens.iter().enumerate() {
-                    if idx == target {
-                        buf.push_str(&repl);
-                    } else {
-                        buf.push_str(tok.text);
-                    }
-                }
-                return buf;
+                let original = ast.serialize_node(ast.roots[target]);
+                let repl = replace(&original);
+                return ast.serialize_with_root_replacement(target, &repl);
             }
             trimmed.to_owned()
         })
@@ -288,10 +140,10 @@ fn prepend_prefix_to_layers(value: String, prefix: &str) -> String {
     if prefix.is_empty() {
         return value;
     }
-    let p = prefix.trim();
+    let p = trim_js(prefix);
     split_top_level(&value, ',')
         .into_iter()
-        .map(|layer| format!("{p} {}", layer.trim()))
+        .map(|layer| format!("{p} {}", trim_js(layer)))
         .collect::<Vec<_>>()
         .join(", ")
 }
