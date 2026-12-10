@@ -1,6 +1,9 @@
 //! Tailwind 候选变体链与 AST 节点的能力矩阵校验与 `@supports` 静态裁剪。
 
-use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
+use zenui_css::at_rule::{
+    ContainerCondition, MediaCondition, parse_container_query, parse_media_query_list,
+    parse_supports_condition,
+};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
@@ -14,11 +17,12 @@ use zenui_style::cascade::{
 use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
-pub(crate) use crate::utility_capability_slots::check_utility_data_type_hints;
 use crate::utility_capability_slots::{
-    check_single_container_name, check_tailwind_internal_prop,
-    normalize_supports_condition_operators, starts_with_supports_fn_or_paren,
+    check_single_container_name, check_tailwind_internal_prop, has_unbalanced_or_top_level_semi,
     toggle_not_at_rule_prelude, unwrap_compound_arbitrary_selector,
+};
+pub(crate) use crate::utility_capability_slots::{
+    check_utility_data_type_hints, format_raw_supports_for_expansion,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -29,22 +33,38 @@ pub(crate) struct VariantCtx {
     pub(crate) in_selector_compound: bool,
 }
 
-/// 候选编译期从 `VariantRegistry` 捕获的命名断点与容器查询阈值快照，
-/// 使独立的 `CompiledCandidate::check_capability` 与 `DesignSystem::compile_checked`
-/// 走同一套闭默认（fail-closed）校验路径。
+/// 候选编译期从 `VariantRegistry` 与主题展开期捕获的命名断点、容器查询阈值与
+/// 预格式化 `@supports` 前奏快照，使独立的 `CompiledCandidate::check_capability`
+/// 与 `DesignSystem::compile_checked` 走同一套闭默认（fail-closed）校验路径。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedVariantThresholds {
     breakpoints: Vec<(String, String)>,
     containers: Vec<(String, String)>,
+    supports_preludes: Vec<(bool, String)>,
 }
 
 impl ResolvedVariantThresholds {
-    pub(crate) fn collect_from(variants: &[Variant], registry: &VariantRegistry) -> Self {
-        let mut out = Self::default();
+    pub(crate) fn collect_from(
+        variants: &[Variant],
+        registry: &VariantRegistry,
+        supports_preludes: Vec<(bool, String)>,
+    ) -> Self {
+        let mut out = Self {
+            supports_preludes,
+            ..Self::default()
+        };
         for variant in variants {
             out.collect_variant(variant, registry);
         }
         out
+    }
+
+    pub(crate) fn take_supports_prelude(&self, cursor: &mut usize) -> Option<(bool, &str)> {
+        let idx = *cursor;
+        *cursor += 1;
+        self.supports_preludes
+            .get(idx)
+            .map(|(raw_invalid, s)| (*raw_invalid, s.as_str()))
     }
 
     fn collect_variant(&mut self, variant: &Variant, registry: &VariantRegistry) {
@@ -224,108 +244,22 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, lookup: VariantThresholdLookup<
     }
 }
 
-fn format_supports_variant_condition(val: &VariantValue) -> Option<String> {
-    let trimmed = val.value.trim_ascii();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if val.kind == VariantValueKind::Named {
-        return Some(format!("({trimmed}: var(--tw))"));
-    }
-    if starts_with_supports_fn_or_paren(trimmed) {
-        return Some(normalize_supports_condition_operators(trimmed));
-    }
-    let with_val = if trimmed.contains(':') {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}: var(--tw)")
-    };
-    if with_val.starts_with('(') && with_val.ends_with(')') {
-        Some(with_val)
-    } else {
-        Some(format!("({with_val})"))
-    }
-}
-
-/// 检查原始 `supports-*` 值词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。
-fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Delim {
-        Paren,
-        Bracket,
-        Brace,
-    }
-    let mut stack: Vec<Delim> = Vec::new();
-    for tok in tokens {
-        match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
-            CssToken::LeftBracket => stack.push(Delim::Bracket),
-            CssToken::LeftBrace => stack.push(Delim::Brace),
-            CssToken::RightParen => {
-                if stack.pop() != Some(Delim::Paren) {
-                    return true;
-                }
-            }
-            CssToken::RightBracket => {
-                if stack.pop() != Some(Delim::Bracket) {
-                    return true;
-                }
-            }
-            CssToken::RightBrace => {
-                if stack.pop() != Some(Delim::Brace) {
-                    return true;
-                }
-            }
-            CssToken::Semicolon if stack.is_empty() => return true,
-            _ => {}
-        }
-    }
-    !stack.is_empty()
-}
-
-/// 统一校验并解析 `supports-*` 变体值：在包裹 `(...)` 前先检查原始值的分隔符平衡，防止未配对 `)` 借包裹抵消。
-fn parse_supports_variant_value(
-    val: &VariantValue,
+/// 校验已按 Tailwind 4.3.5 顺序完成“原始包装/规范化 → 主题函数展开”的 `supports-*` 前奏。
+fn validate_supports_variant_prelude(
+    raw_invalid: bool,
+    cond_str: &str,
     label: &str,
 ) -> Result<String, CapabilityError> {
-    let raw_trimmed = val.value.trim_ascii();
-    if raw_trimmed.is_empty() {
+    if raw_invalid || cond_str.trim_ascii().is_empty() {
         return Err(CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
-                reason: "empty `@supports` condition",
-                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-            },
-        ));
-    }
-    let raw_tokens = tokenize(raw_trimmed).map_err(|_| {
-        CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "invalid `@supports` condition in `supports-*` variant",
-                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-            },
-        )
-    })?;
-    if has_unbalanced_or_top_level_semi(&raw_tokens) {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "`supports-*` condition must have balanced delimiters and no top-level `;`",
+                reason: "`supports-*` condition must be non-empty with balanced delimiters and no top-level `;`",
                 suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
             },
         ));
     }
-    let Some(cond_str) = format_supports_variant_condition(val) else {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "empty `@supports` condition",
-                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-            },
-        ));
-    };
-    let cond_tokens = tokenize(&cond_str).map_err(|_| {
+    let cond_tokens = tokenize(cond_str).map_err(|_| {
         CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
@@ -343,7 +277,7 @@ fn parse_supports_variant_value(
             },
         ));
     }
-    let _ = parse_supports_condition(&cond_str, SelectorProfile::Restricted).map_err(|_| {
+    let _ = parse_supports_condition(cond_str, SelectorProfile::Restricted).map_err(|_| {
         CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
@@ -352,7 +286,7 @@ fn parse_supports_variant_value(
             },
         )
     })?;
-    Ok(cond_str)
+    Ok(cond_str.to_owned())
 }
 
 /// 统一校验并静态求值变体链上的 `@supports` 条件。
@@ -363,13 +297,17 @@ fn parse_supports_variant_value(
 pub(crate) fn eval_variant_supports(
     variant: &Variant,
     matrix: CapabilityMatrix,
+    thresholds: &ResolvedVariantThresholds,
+    supports_cursor: &mut usize,
 ) -> Result<Option<bool>, CapabilityError> {
-    eval_variant_supports_depth(variant, matrix, 0)
+    eval_variant_supports_depth(variant, matrix, thresholds, supports_cursor, 0)
 }
 
 fn eval_variant_supports_depth(
     variant: &Variant,
     matrix: CapabilityMatrix,
+    thresholds: &ResolvedVariantThresholds,
+    supports_cursor: &mut usize,
     not_depth: usize,
 ) -> Result<Option<bool>, CapabilityError> {
     match variant {
@@ -387,7 +325,14 @@ fn eval_variant_supports_depth(
                 VariantValueKind::Named => format!("supports-{}", val.value),
                 VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
             };
-            let cond_str = parse_supports_variant_value(val, &label)?;
+            let cond_str = if let Some((raw_invalid, pre)) =
+                thresholds.take_supports_prelude(supports_cursor)
+            {
+                validate_supports_variant_prelude(raw_invalid, pre, &label)?
+            } else {
+                let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
+                validate_supports_variant_prelude(raw_invalid, &formatted, &label)?
+            };
             let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
             let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
                 |_| {
@@ -433,9 +378,17 @@ fn eval_variant_supports_depth(
         }
         Variant::Compound { root, variant, .. } => {
             if root == "not" {
-                eval_variant_supports_depth(variant, matrix, not_depth + 1)
+                eval_variant_supports_depth(
+                    variant,
+                    matrix,
+                    thresholds,
+                    supports_cursor,
+                    not_depth + 1,
+                )
             } else {
-                let Some(_) = eval_variant_supports_depth(variant, matrix, 0)? else {
+                let Some(_) =
+                    eval_variant_supports_depth(variant, matrix, thresholds, supports_cursor, 0)?
+                else {
                     return Ok(None);
                 };
                 Err(CapabilityError::new(
@@ -451,8 +404,14 @@ fn eval_variant_supports_depth(
     }
 }
 
-pub(crate) fn variant_supports_active(variant: &Variant, matrix: CapabilityMatrix) -> bool {
-    eval_variant_supports(variant, matrix).is_ok_and(|opt| opt.unwrap_or(true))
+pub(crate) fn variant_supports_active(
+    variant: &Variant,
+    matrix: CapabilityMatrix,
+    thresholds: &ResolvedVariantThresholds,
+    supports_cursor: &mut usize,
+) -> bool {
+    eval_variant_supports(variant, matrix, thresholds, supports_cursor)
+        .is_ok_and(|opt| opt.unwrap_or(true))
 }
 
 pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: CapabilityMatrix) {
@@ -921,7 +880,10 @@ fn check_single_length_condition(
             let mq = parse_media_query_list(&expr, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
             })?;
-            if mq.queries.len() != 1 || mq.queries[0].features.len() != 1 {
+            if mq.queries.len() != 1
+                || mq.queries[0].features.len() != 1
+                || !matches!(mq.queries[0].condition, Some(MediaCondition::Feature(_)))
+            {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported { reason, suggestion },
@@ -933,7 +895,10 @@ fn check_single_length_condition(
             let cq = parse_container_query(&expr, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
             })?;
-            if cq.name.is_some() || cq.features.len() != 1 {
+            if cq.name.is_some()
+                || cq.features.len() != 1
+                || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
+            {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported { reason, suggestion },
@@ -1061,19 +1026,24 @@ fn check_functional_variant(
             Ok(())
         }
         "supports" => {
-            let cond_str = parse_supports_variant_value(val, &label)?;
-            let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
-            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
-                |_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported {
-                            reason: "invalid negated `@supports` condition in `not-supports-*` variant",
-                            suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
-                        },
-                    )
-                },
-            )?;
+            // `CompiledCandidate::check_capability` 已通过 `eval_variant_supports` 使用预格式化且
+            // 主题展开后的快照完成 `supports-*` 语法校验与静态求值；此处仅对未带快照的回退路径兜底。
+            if !matches!(lookup, VariantThresholdLookup::Snapshot(_)) {
+                let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
+                let cond_str = validate_supports_variant_prelude(raw_invalid, &formatted, &label)?;
+                let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
+                let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
+                    |_| {
+                        CapabilityError::new(
+                            label,
+                            CapabilityStatus::Unsupported {
+                                reason: "invalid negated `@supports` condition in `not-supports-*` variant",
+                                suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
+                            },
+                        )
+                    },
+                )?;
+            }
             Ok(())
         }
         "data" | "aria" => {

@@ -1,11 +1,11 @@
 //! Tailwind 内部 `--tw-*` 组合槽与任意值显式数据类型提示的能力校验。
 
-use zenui_css::lexer::has_top_level_semicolon;
+use zenui_css::lexer::{CssToken, SpannedToken, has_top_level_semicolon, tokenize};
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
 use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value};
-use crate::order::AstNode;
+use crate::order::{AstNode, VariantValue, VariantValueKind};
 
 /// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
 /// 防止尾部 `;` 在 `parse_inline_style` 拆分空切片时被静默吸收。
@@ -711,9 +711,6 @@ pub(crate) fn starts_with_supports_fn_or_paren(s: &str) -> bool {
     bytes.get(i) == Some(&b'(')
 }
 
-/// 对应 Tailwind 4.3.5 `supports` 变体的运算符空白插值：
-/// 在 `selector(...)` 之外将精确小写的 `and(`/`or(`/`not(` 函数记号改写为 ` and (`/` or (`/` not (`，
-/// 同时保留引号字符串、注释、`selector(...)` 子树以及大写 `NOT(`/`AND(`/`OR(` 不变。
 /// 对应 Tailwind 4.3.5 `supports` 变体的词法运算符规范化：
 /// 仅在非引号/非注释/`selector(...)` 之外按值解析器词边界跟踪前向 `word_start`，
 /// 把紧贴 `(` 的独立逻辑运算符 `and(` / `or(` / `not(` 规范化为 ` and (` / ` or (` / ` not (`。
@@ -815,10 +812,77 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
     out
 }
 
+/// 在主题函数展开之前，按 Tailwind 4.3.5 `supports` 变体顺序对原始 `VariantValue` 做分隔符检查、
+/// `/^[\w-]*\s*\(/` 包装判定与逻辑运算符规范化，返回 `(raw_invalid, formatted_prelude)`。
+pub(crate) fn format_raw_supports_for_expansion(val: &VariantValue) -> (bool, String) {
+    let raw_trimmed = val.value.trim_ascii();
+    if raw_trimmed.is_empty() {
+        return (true, String::new());
+    }
+    let raw_invalid = match tokenize(raw_trimmed) {
+        Ok(toks) => has_unbalanced_or_top_level_semi(&toks),
+        Err(_) => true,
+    };
+    let formatted = if val.kind == VariantValueKind::Named {
+        format!("({raw_trimmed}: var(--tw))")
+    } else if starts_with_supports_fn_or_paren(raw_trimmed) {
+        normalize_supports_condition_operators(raw_trimmed)
+    } else {
+        let with_val = if raw_trimmed.contains(':') {
+            raw_trimmed.to_owned()
+        } else {
+            format!("{raw_trimmed}: var(--tw)")
+        };
+        if with_val.starts_with('(') && with_val.ends_with(')') {
+            with_val
+        } else {
+            format!("({with_val})")
+        }
+    };
+    (raw_invalid, formatted)
+}
+
+/// 检查原始 `supports-*` 值词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。
+pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delim {
+        Paren,
+        Bracket,
+        Brace,
+    }
+    let mut stack: Vec<Delim> = Vec::new();
+    for tok in tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
+            CssToken::LeftBracket => stack.push(Delim::Bracket),
+            CssToken::LeftBrace => stack.push(Delim::Brace),
+            CssToken::RightParen => {
+                if stack.pop() != Some(Delim::Paren) {
+                    return true;
+                }
+            }
+            CssToken::RightBracket => {
+                if stack.pop() != Some(Delim::Bracket) {
+                    return true;
+                }
+            }
+            CssToken::RightBrace => {
+                if stack.pop() != Some(Delim::Brace) {
+                    return true;
+                }
+            }
+            CssToken::Semicolon if stack.is_empty() => return true,
+            _ => {}
+        }
+    }
+    !stack.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_supports_condition_operators;
 
+    /// 以下用例直接作用于候选解码后的原始 `supports-[...]` 文本（其中 `\_` 已解码为字面 `_`）。
     #[test]
     fn normalizes_supports_operators_without_breaking_escapes_quotes_or_semicolons() {
         assert_eq!(

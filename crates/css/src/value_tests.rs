@@ -393,12 +393,52 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         "rgb(round(var(--x)) 0 0)",
         "hsl(round(120deg, 30deg) 50% 50%)",
         "color-mix(in oklab, red round(50%, 10%), blue)",
+        "color-mix(in oklab, red round(var(--x)), blue)",
+        "color-mix(in oklab, red round(up, var(--x)), blue)",
+        "hsl(120deg, round(var(--x)), 50%)",
+        "rgb(calc(10px / 2px) 0 0)",
+        "oklch(calc(10px / 20px) 0.2 120)",
+        "rgb(calc(var(--x) / 2px) 0 0)",
     ] {
         assert!(
             parse_value(ok_math).is_ok(),
             "`{ok_math}` should parse cleanly"
         );
     }
+
+    // CSS 函数名按 ASCII 大小写不敏感分发，不应落入通用 `CssValue::Function`。
+    assert!(matches!(
+        parse_value("CALC(1px + 2px)"),
+        Ok(CssValue::Calc(_))
+    ));
+    assert!(matches!(
+        parse_value("MIN(1px, 2px)"),
+        Ok(CssValue::Calc(_))
+    ));
+    assert!(matches!(
+        parse_value("ROUND(UP, 10px, 2px)"),
+        Ok(CssValue::Calc(_))
+    ));
+    assert!(
+        matches!(parse_value("VAR(--spacing)"), Ok(CssValue::Var { ref name, .. }) if name == "--spacing")
+    );
+    assert!(matches!(parse_value("RGB(1 2 3)"), Ok(CssValue::Color(_))));
+    assert!(matches!(
+        parse_value("OKLCH(0.5 0.2 120)"),
+        Ok(CssValue::Color(_))
+    ));
+    assert!(matches!(
+        parse_value("COLOR-MIX(in oklab, red, blue)"),
+        Ok(CssValue::Color(_))
+    ));
+    assert_eq!(
+        parse_value("URL(a.png)").unwrap(),
+        parse_value("url(a.png)").unwrap()
+    );
+    assert_eq!(
+        parse_value("URL(\"a.png\")").unwrap(),
+        parse_value("url(\"a.png\")").unwrap()
+    );
 
     for bad_math in [
         "calc(round())",

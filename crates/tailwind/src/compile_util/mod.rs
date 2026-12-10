@@ -114,6 +114,11 @@ impl ThemeLookup {
         self.get_prefix(prefix, suffix).is_some()
     }
 
+    pub(crate) fn has_subprop_prefix(&self, prefix: &str, key: &str) -> bool {
+        let needle = format!("{prefix}-{key}--");
+        self.vars.keys().any(|k| k.starts_with(&needle))
+    }
+
     pub(crate) fn spacing_expr(&self, n: &str, negative: bool) -> Option<String> {
         if self.has_prefix("--spacing", n) {
             return Some(if negative {
@@ -730,7 +735,6 @@ fn resolve_sizing_arg(
         "max" => return Some("max-content".to_owned()),
         "fit" => return Some("fit-content".to_owned()),
         "none" => return allow_none.then(|| "none".to_owned()),
-        "px" => return Some("1px".to_owned()),
         _ => {}
     }
     if let Some(pct) = fraction_to_percent(arg, false) {

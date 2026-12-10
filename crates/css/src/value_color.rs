@@ -76,7 +76,13 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
         CalcExpr::Div(a, b) => {
             let ta = infer_color_calc_type(a)?;
             let tb = infer_color_calc_type(b)?;
-            matches!(tb, T::Number | T::Dynamic).then_some(ta)
+            match (ta, tb) {
+                (_, T::Number | T::Dynamic) => Some(ta),
+                (T::Dynamic, _) => Some(T::Dynamic),
+                // CSS Values 4: 同维度相除（如 `10px / 2px`）产出无量纲 `<number>`。
+                (x, y) if x == y => Some(T::Number),
+                _ => None,
+            }
         }
         CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
             let mut iter = xs.iter();
@@ -100,8 +106,12 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
                 .collect();
             match name.as_str() {
                 "round" => match exprs.as_slice() {
-                    // CSS Values 4: 省略步长参数 `B` 时默认 `B = 1`（`<number>`），故 `A` 必须与 `<number>` 兼容。
-                    [a] => combine_calc_channel(infer_color_calc_type(a)?, T::Number),
+                    // CSS Values 4: 省略步长参数 `B` 时默认 `B = 1`（`<number>`），但单个 `var()`
+                    // 可能在替换期展开为逗号分隔的双参数（如 `50%, 10%`），故保留 `Dynamic`。
+                    [a] => match infer_color_calc_type(a)? {
+                        T::Dynamic => Some(T::Dynamic),
+                        other => combine_calc_channel(other, T::Number),
+                    },
                     [a, b] => {
                         combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
                     }

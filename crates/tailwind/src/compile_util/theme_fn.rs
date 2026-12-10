@@ -370,6 +370,9 @@ fn resolve_theme_expr(theme: &ThemeLookup, expr: &str, force_inline: bool) -> Op
     } else {
         theme.resolve_var(var_name)?
     };
+    if resolved.is_empty() {
+        return None;
+    }
     if let Some(alpha) = opt_alpha
         && !alpha.is_empty()
     {
@@ -511,7 +514,7 @@ fn eval_css_theme_fn(theme: &ThemeLookup, args: &[&str], in_at_rule: bool) -> Op
 
 fn unquote_theme_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'\'' | b'"') && bytes[0] == bytes[bytes.len() - 1] {
+    if bytes.len() >= 2 && matches!(bytes[0], b'\'' | b'"') {
         let q = bytes[0] as char;
         let inner = &raw[1..raw.len() - 1];
         let mut out = String::with_capacity(inner.len());
@@ -1019,6 +1022,365 @@ mod tests {
                 "margin-inline-start"
             ),
             "0"
+        );
+    }
+
+    #[test]
+    fn enforces_supports_pass_order_exact_at_rule_case_var_ident_sizing_px_and_legacy_shapes() {
+        let mut ds = DesignSystem::new();
+
+        // 1. `supports-[...]` 必须在主题函数展开前执行包装与运算符规范化：
+        // 裸 `theme(...)`/`--spacing(...)` 命中 `/^[\w-]*\s*\(/` 而不被包成 `(prop: var(--tw))`，在 CURRENT 下应被拒。
+        for invalid_supports in [
+            "supports-[theme(transitionProperty.opacity)]:p-4",
+            "supports-[theme(willChange.transform)]:p-4",
+            "not-supports-[theme(transitionProperty.opacity)]:p-4",
+            "supports-[--spacing(4)]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(invalid_supports, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "`{invalid_supports}` must fail CURRENT capability check"
+            );
+        }
+
+        let mut sup_custom = DesignSystem::with_theme_overrides(&[
+            ("--my-prop", "display"),
+            ("--my-decl", "display: flex"),
+            ("--my-not", "not(display:flex)"),
+            ("--my-paren-cond", "(display: grid)"),
+            ("--my-a", "foo and(1)"),
+        ]);
+        for invalid_custom in [
+            "supports-[--theme(--my-prop)]:p-4",
+            "supports-[--theme(--my-decl)]:p-4",
+            "supports-[--theme(--my-not)]:p-4",
+        ] {
+            assert!(
+                sup_custom
+                    .compile_checked(invalid_custom, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "`{invalid_custom}` must fail CURRENT capability check"
+            );
+        }
+        let valid_paren = sup_custom
+            .compile_checked(
+                "supports-[--theme(--my-paren-cond)]:p-4",
+                CapabilityMatrix::CURRENT,
+            )
+            .unwrap()
+            .expect("parenthesized theme condition should compile");
+        assert!(valid_paren.supports_active(CapabilityMatrix::CURRENT));
+        let valid_and_lit = sup_custom
+            .compile_checked(
+                "supports-[(--x:--theme(--my-a))]:p-4",
+                CapabilityMatrix::CURRENT,
+            )
+            .unwrap()
+            .expect("theme value containing `and(` must not be mutated post-expansion");
+        assert!(valid_and_lit.supports_active(CapabilityMatrix::CURRENT));
+
+        // 2. 任意 at-rule 仅在偏移 0 精确小写匹配 `@media`/`@custom-media`/`@container`/`@supports`。
+        for literal_missing in [
+            "[@MEDIA(width>=--theme(--missing))]:p-4",
+            "[/*x*/@media(width>=--theme(--missing))]:p-4",
+        ] {
+            assert!(
+                ds.compile_candidate(literal_missing).is_some(),
+                "`{literal_missing}` must remain unexpanded and compile"
+            );
+        }
+        for unexpanded_err in [
+            "[@MEDIA(width>=--theme(--breakpoint-md))]:p-4",
+            "[@media/*x*/(width>=--theme(--breakpoint-md))]:p-4",
+            r"[@\6dedia(width>=--theme(--breakpoint-md))]:p-4",
+            "[_@media(width>=--theme(--breakpoint-md))]:p-4",
+        ] {
+            assert!(
+                ds.compile_checked(unexpanded_err, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "`{unexpanded_err}` must not expand `--theme(...)` and must fail CURRENT"
+            );
+        }
+
+        // 3. `@media` 布尔 `or` 与大写 CSS 函数经 Tailwind 端到端通过 CURRENT。
+        assert!(
+            ds.compile_checked(
+                "[@media(width>100px)_or_(height>200px)]:flex",
+                CapabilityMatrix::CURRENT
+            )
+            .unwrap()
+            .is_some()
+        );
+        for upper_fn in [
+            "w-[CALC(1px_+_2px)]",
+            "p-[VAR(--spacing)]",
+            "text-[RGB(1_2_3)]",
+        ] {
+            assert!(
+                ds.compile_checked(upper_fn, CapabilityMatrix::CURRENT)
+                    .unwrap()
+                    .is_some(),
+                "`{upper_fn}` must pass CURRENT with case-insensitive CSS function dispatch"
+            );
+        }
+
+        // 4. `decode_arbitrary_value` 在 `var()`/`theme()` 遇到非逗号分隔符时退出 `VarIdent`。
+        assert_eq!(
+            compiled_decl(
+                &mut ds,
+                "bg-[theme(colors.red.500/_50%)]",
+                "background-color"
+            ),
+            "color-mix(in oklab, oklch(63.7% 0.237 25.331) 50%, transparent)"
+        );
+        assert!(
+            ds.compile_checked("bg-[theme(colors.red.500/_50%)]", CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            compiled_decl(&mut ds, "w-[var(--a_b/_c)]", "width"),
+            "var(--a_b/ c)"
+        );
+        assert_eq!(
+            compiled_decl(&mut ds, "w-[var(--a_b:c_d)]", "width"),
+            "var(--a_b:c d)"
+        );
+        assert_eq!(
+            compiled_decl(&mut ds, "w-[var(_--a_b_)]", "width"),
+            "var(_--a_b_)"
+        );
+
+        // 5. 尺寸工具 `*-px` 优先尊重 `--<sizing>-px` 与 `--spacing-px`。
+        let mut spacing_px = DesignSystem::with_theme_overrides(&[("--spacing-px", "2px")]);
+        for (raw, prop) in [
+            ("w-px", "width"),
+            ("h-px", "height"),
+            ("size-px", "width"),
+            ("min-w-px", "min-width"),
+            ("max-w-px", "max-width"),
+            ("min-h-px", "min-height"),
+            ("max-h-px", "max-height"),
+            ("basis-px", "flex-basis"),
+        ] {
+            assert_eq!(
+                compiled_decl(&mut spacing_px, raw, prop),
+                "var(--spacing-px)",
+                "{raw}"
+            );
+        }
+        let mut axis_px = DesignSystem::with_theme_overrides(&[
+            ("--width-px", "3px"),
+            ("--height-px", "4px"),
+            ("--spacing-px", "2px"),
+        ]);
+        assert_eq!(
+            compiled_decl(&mut axis_px, "w-px", "width"),
+            "var(--width-px)"
+        );
+        assert_eq!(
+            compiled_decl(&mut axis_px, "h-px", "height"),
+            "var(--height-px)"
+        );
+        assert_eq!(
+            compiled_decl(&mut axis_px, "size-px", "width"),
+            "var(--spacing-px)"
+        );
+
+        // 6. 遗留 `theme()` 根解析、聚合/标量 `/alpha` 形态、数组索引与空主题/空内联值行为。
+        for (raw, prop, expected) in [
+            ("[--x:theme(width)]", "--x", "0.25rem"),
+            ("[--x:theme(width.DEFAULT)]", "--x", "0.25rem"),
+            ("[--x:theme(maxWidth)]", "--x", "0.25rem"),
+            ("[--x:theme(padding)]", "--x", "0.25rem"),
+            ("w-[theme(fontFamily.sans[0])]", "width", "-apple-system"),
+            (
+                "w-[theme(fontFamily.sans[1])]",
+                "width",
+                "BlinkMacSystemFont",
+            ),
+            ("w-[theme(fontFamily.serif[0])]", "width", "ui-serif"),
+            ("w-[theme(fontFamily.mono[0])]", "width", "ui-monospace"),
+            // 聚合节点（对象根 / 元组 / 数组）不套用 `/alpha`
+            ("w-[theme(fontSize.sm/50)]", "width", "0.875rem"),
+            ("w-[theme(spacing/50)]", "width", "0.25rem"),
+            ("w-[theme(width/50)]", "width", "0.25rem"),
+            ("w-[theme(transitionDuration/50)]", "width", "150ms"),
+            (
+                "w-[theme(dropShadow/50)]",
+                "width",
+                "0 1px 2px rgb(0 0 0 / 0.1), 0 1px 1px rgb(0 0 0 / 0.06)",
+            ),
+            (
+                "w-[theme(dropShadow.DEFAULT/50)]",
+                "width",
+                "0 1px 2px rgb(0 0 0 / 0.1)",
+            ),
+            (
+                "w-[theme(dropShadow.md/50)]",
+                "width",
+                "0 4px 3px rgb(0 0 0 / 0.07)",
+            ),
+            ("w-[theme(blur/50)]", "width", "8px"),
+            ("w-[theme(borderColor/50)]", "width", "currentcolor"),
+            ("w-[theme(borderWidth/50)]", "width", "1px"),
+            // 标量叶节点套用 `/alpha`
+            (
+                "w-[theme(fontSize.sm[0]/50)]",
+                "width",
+                "color-mix(in oklab, 0.875rem 5000%, transparent)",
+            ),
+            (
+                "w-[theme(spacing.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, 0.25rem 5000%, transparent)",
+            ),
+            (
+                "w-[theme(width.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, 0.25rem 5000%, transparent)",
+            ),
+            (
+                "w-[theme(transitionDuration.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, 150ms 5000%, transparent)",
+            ),
+            (
+                "w-[theme(dropShadow.sm/50)]",
+                "width",
+                "color-mix(in oklab, 0 1px 1px rgb(0 0 0 / 0.05) 5000%, transparent)",
+            ),
+            (
+                "w-[theme(dropShadow.md[0]/50)]",
+                "width",
+                "color-mix(in oklab, 0 4px 3px rgb(0 0 0 / 0.07) 5000%, transparent)",
+            ),
+            (
+                "w-[theme(fontFamily.sans[0]/50)]",
+                "width",
+                "color-mix(in oklab, -apple-system 5000%, transparent)",
+            ),
+            (
+                "w-[theme(blur.sm/50)]",
+                "width",
+                "color-mix(in oklab, 4px 5000%, transparent)",
+            ),
+            (
+                "w-[theme(blur.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, 8px 5000%, transparent)",
+            ),
+            (
+                "w-[theme(borderColor.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, currentcolor 5000%, transparent)",
+            ),
+            (
+                "w-[theme(borderWidth.DEFAULT/50)]",
+                "width",
+                "color-mix(in oklab, 1px 5000%, transparent)",
+            ),
+        ] {
+            assert_eq!(compiled_decl(&mut ds, raw, prop), expected, "{raw}");
+        }
+        assert!(
+            !compiled_decl(&mut ds, "w-[theme(fontFamily.sans/50)]", "width")
+                .starts_with("color-mix(")
+        );
+
+        // 空主题下不编造 `--default-transition-*`、`--spacing` 或两层 `--drop-shadow`。
+        let mut empty = DesignSystem::with_theme(&[]);
+        assert_eq!(
+            compiled_decl(&mut empty, "[--x:theme(dropShadow)]", "--x"),
+            "0 1px 2px rgb(0 0 0 / 0.1)"
+        );
+        assert_eq!(
+            compiled_decl(
+                &mut empty,
+                "w-[theme(transitionDuration.DEFAULT,1s)]",
+                "width"
+            ),
+            "1s"
+        );
+        assert_eq!(
+            compiled_decl(
+                &mut empty,
+                "w-[theme(transitionTimingFunction.DEFAULT,linear)]",
+                "width"
+            ),
+            "linear"
+        );
+        for empty_none in [
+            "[--x:theme(width)]",
+            "[--x:theme(width.DEFAULT)]",
+            "w-[theme(transitionDuration.DEFAULT)]",
+            "w-[theme(transitionTimingFunction.DEFAULT)]",
+        ] {
+            assert!(
+                empty.compile_candidate(empty_none).is_none(),
+                "{empty_none}"
+            );
+        }
+
+        // 空内联 `--theme()` 视为未解析（触发回退或失败）；非内联空变量保持 `var(--x)`；子属性与覆写生效。
+        let mut custom = DesignSystem::with_theme_overrides(&[
+            ("--x", ""),
+            ("--drop-shadow", ""),
+            ("--text-sm", "1.5rem"),
+            ("--text-sm--letter-spacing", "0.1em"),
+            ("--text-sm--font-weight", "600"),
+            ("--font-sans", "Inter"),
+        ]);
+        assert_eq!(
+            compiled_decl(&mut custom, "[--y:--theme(--x_inline,red)]", "--y"),
+            "red"
+        );
+        assert!(
+            custom
+                .compile_candidate("[--y:--theme(--x_inline)]")
+                .is_none()
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "[--y:--theme(--x/50%_inline,blue)]", "--y"),
+            "blue"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "[--y:--theme(--x,red)]", "--y"),
+            "var(--x, red)"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "[--y:--theme(--x)]", "--y"),
+            "var(--x)"
+        );
+        assert!(
+            custom
+                .compile_candidate("[--x:theme(dropShadow)]")
+                .is_none()
+        );
+        assert_eq!(
+            compiled_decl(
+                &mut custom,
+                "w-[theme(fontSize.sm.1.letterSpacing)]",
+                "width"
+            ),
+            "0.1em"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "w-[theme(fontSize.sm.1.fontWeight)]", "width"),
+            "600"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "w-[theme(fontSize.sm/50)]", "width"),
+            "1.5rem"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "w-[theme(fontFamily.sans/50)]", "width"),
+            "color-mix(in oklab, Inter 5000%, transparent)"
+        );
+        assert_eq!(
+            compiled_decl(&mut custom, "w-[theme(fontFamily.sans[0])]", "width"),
+            "-apple-system"
         );
     }
 }

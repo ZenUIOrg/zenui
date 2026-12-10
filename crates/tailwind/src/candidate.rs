@@ -320,6 +320,13 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
             continue;
         }
         if ch == '(' {
+            // Tailwind 4.3.5 `rr` + `Y`：嵌套 `(` 会截断 `var(...)`/`theme(...)` 首个 word 节点，
+            // 先把外层 `VarIdent` 降级为 `Other` 再压入内层帧。
+            if let Some(top) = fn_stack.last_mut()
+                && *top == DecodeFnCtx::VarIdent
+            {
+                *top = DecodeFnCtx::Other;
+            }
             let ident_start = out
                 .char_indices()
                 .rev()
@@ -348,7 +355,10 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == ',' {
+        if matches!(
+            ch,
+            '/' | ':' | ',' | '=' | '>' | '<' | ' ' | '\t' | '\n' | '\r'
+        ) {
             if let Some(top) = fn_stack.last_mut()
                 && *top == DecodeFnCtx::VarIdent
             {

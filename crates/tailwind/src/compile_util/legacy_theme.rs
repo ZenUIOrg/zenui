@@ -9,6 +9,28 @@ use crate::candidate::split_top_level;
 use super::ThemeLookup;
 use super::theme_fn::format_alpha_mix;
 
+/// 遗留 `theme()` 解析出的值形态：仅标量叶节点套用 `/alpha` 透明度混合，
+/// 对象根（如 `spacing`、`width`、`transitionDuration`）与数组（如 `fontSize.sm`、`dropShadow.md`、`fontFamily.sans`）
+/// 在上游 `Dt` 中不是字符串，扁平化前不套用 `/alpha`。
+enum LegacyValue {
+    Scalar(String),
+    Aggregate(String),
+}
+
+impl LegacyValue {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Scalar(s) | Self::Aggregate(s) => s.as_str(),
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Scalar(s) | Self::Aggregate(s) => s,
+        }
+    }
+}
+
 /// 按 Tailwind 4.3.5 `theme(path[/alpha])` 语义解析非 `--` 开头的点/方括号路径。
 pub(super) fn resolve_legacy_dot_path(theme: &ThemeLookup, path: &str) -> Option<String> {
     let (clean_path, opt_alpha) = match path.rfind('/') {
@@ -30,16 +52,15 @@ pub(super) fn resolve_legacy_dot_path(theme: &ThemeLookup, path: &str) -> Option
         Some((val, true)) => compat_match.unwrap_or(val),
         None => compat_match?,
     };
-    if resolved.is_empty() {
+    if resolved.as_str().is_empty() {
         return None;
     }
 
-    if let Some(alpha) = opt_alpha
-        && !alpha.is_empty()
-    {
-        Some(format_alpha_mix(&resolved, alpha))
-    } else {
-        Some(resolved)
+    match (resolved, opt_alpha) {
+        (LegacyValue::Scalar(s), Some(alpha)) if !alpha.is_empty() => {
+            Some(format_alpha_mix(&s, alpha))
+        }
+        (val, _) => Some(val.into_string()),
     }
 }
 
@@ -152,38 +173,59 @@ fn segments_to_css_key(segments: &[String]) -> Option<String> {
     Some(parts.join("-"))
 }
 
-/// 在 CSS `@theme` 变量表中查询路径对应的标量值及是否属于 `@theme default`。
-fn lookup_css_var_for_segments(theme: &ThemeLookup, segments: &[String]) -> Option<(String, bool)> {
+/// 在 CSS `@theme` 变量表中查询路径对应的值形态及是否属于 `@theme default`。
+fn lookup_css_var_for_segments(
+    theme: &ThemeLookup,
+    segments: &[String],
+) -> Option<(LegacyValue, bool)> {
     // `fontSize.<key>[0]` 对应 `Oa` 构建的 `[--text-<key>, { lineHeight: ... }]` 第 0 项。
     if segments.len() == 3 && segments[0] == "fontSize" && segments[2] == "0" {
         let var_name = format!("--text-{}", segments[1].replace('.', "_"));
-        return theme
-            .get_var(&var_name)
-            .map(|v| (v.to_owned(), theme.is_default(&var_name)));
+        return theme.get_var(&var_name).map(|v| {
+            (
+                LegacyValue::Scalar(v.to_owned()),
+                theme.is_default(&var_name),
+            )
+        });
     }
     let css_key = segments_to_css_key(segments)?;
     let var_name = format!("--{css_key}");
-    theme
-        .get_var(&var_name)
-        .map(|v| (v.to_owned(), theme.is_default(&var_name)))
+    let val = theme.get_var(&var_name)?;
+    let is_def = theme.is_default(&var_name);
+    let is_aggregate = segments.len() == 1
+        || (segments.len() == 2
+            && segments[0] == "fontSize"
+            && theme.has_subprop_prefix("--text", &segments[1].replace('.', "_")));
+    let wrapped = if is_aggregate {
+        LegacyValue::Aggregate(val.to_owned())
+    } else {
+        LegacyValue::Scalar(val.to_owned())
+    };
+    Some((wrapped, is_def))
 }
 
-fn lookup_css_namespace(theme: &ThemeLookup, prefix: &str, rest: &[String]) -> Option<String> {
+fn lookup_css_namespace(theme: &ThemeLookup, prefix: &str, rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
-        return theme.get_var(prefix).map(str::to_owned);
+        return theme
+            .get_var(prefix)
+            .map(|v| LegacyValue::Aggregate(v.to_owned()));
     }
     if rest.len() == 1 && rest[0] == "DEFAULT" {
-        return theme.get_var(prefix).map(str::to_owned);
+        return theme
+            .get_var(prefix)
+            .map(|v| LegacyValue::Scalar(v.to_owned()));
     }
     let tail = rest
         .iter()
         .map(|s| s.replace('.', "_"))
         .collect::<Vec<_>>()
         .join("-");
-    theme.get_prefix(prefix, &tail).map(str::to_owned)
+    theme
+        .get_prefix(prefix, &tail)
+        .map(|v| LegacyValue::Scalar(v.to_owned()))
 }
 
-fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<String> {
+fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<LegacyValue> {
     let section = segments.first()?.as_str();
     let rest = &segments[1..];
     match section {
@@ -207,15 +249,17 @@ fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<Stri
             }
         }
         "borderColor" | "divideColor" | "ringColor" => {
-            if rest.is_empty() || (rest.len() == 1 && rest[0] == "DEFAULT") {
-                Some("currentcolor".to_owned())
+            if rest.is_empty() {
+                Some(LegacyValue::Aggregate("currentcolor".to_owned()))
+            } else if rest.len() == 1 && rest[0] == "DEFAULT" {
+                Some(LegacyValue::Scalar("currentcolor".to_owned()))
             } else {
                 lookup_css_namespace(theme, "--color", rest)
             }
         }
         "stroke" => {
             if rest.len() == 1 && rest[0] == "none" {
-                Some("none".to_owned())
+                Some(LegacyValue::Scalar("none".to_owned()))
             } else if rest.is_empty() {
                 None
             } else {
@@ -249,8 +293,8 @@ fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<Stri
         "backdropBlur" => lookup_css_namespace(theme, "--blur", rest)
             .or_else(|| lookup_kv_with_default(BLUR, rest)),
         "blur" => lookup_kv_with_default(BLUR, rest),
-        "dropShadow" => resolve_drop_shadow(rest),
-        "fontFamily" => lookup_kv(FONT_FAMILY, rest),
+        "dropShadow" => resolve_drop_shadow(theme, rest),
+        "fontFamily" => resolve_font_family(rest),
         "fontWeight" => lookup_kv(FONT_WEIGHT, rest),
         // Spacing 与所有委托 `theme("spacing")` 的尺寸命名空间。
         "spacing" | "borderSpacing" | "gap" | "padding" | "scrollMargin" | "scrollPadding"
@@ -298,56 +342,73 @@ fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<Stri
         "cursor" => lookup_kv(CURSOR, rest),
         "flex" => lookup_kv(FLEX, rest),
         "flexGrow" | "flexShrink" => lookup_kv_with_default(FLEX_GROW_SHRINK, rest),
-        "gradientColorStopPositions" => lookup_gradient_stop_position(rest),
+        "gradientColorStopPositions" => {
+            lookup_gradient_stop_position(rest).map(LegacyValue::Scalar)
+        }
         "grayscale" | "backdropGrayscale" | "invert" | "backdropInvert" | "sepia"
         | "backdropSepia" => lookup_kv_with_default(UNIT_FILTER_DEFAULT_100, rest),
         "gridAutoColumns" | "gridAutoRows" => lookup_kv(GRID_AUTO, rest),
-        "gridColumn" | "gridRow" => lookup_grid_span(rest),
+        "gridColumn" | "gridRow" => lookup_grid_span(rest).map(LegacyValue::Scalar),
         "gridColumnEnd" | "gridColumnStart" | "gridRowEnd" | "gridRowStart" => {
-            lookup_grid_line(rest)
+            lookup_grid_line(rest).map(LegacyValue::Scalar)
         }
-        "gridTemplateColumns" | "gridTemplateRows" => lookup_grid_template(rest),
+        "gridTemplateColumns" | "gridTemplateRows" => {
+            lookup_grid_template(rest).map(LegacyValue::Scalar)
+        }
         "hueRotate" | "backdropHueRotate" => lookup_kv(HUE_ROTATE, rest),
-        "lineClamp" => lookup_int_identity(rest, 1, 6),
+        "lineClamp" => lookup_int_identity(rest, 1, 6).map(LegacyValue::Scalar),
         "listStyleType" => lookup_kv(LIST_STYLE_TYPE, rest),
         "opacity" | "backdropOpacity" | "backgroundOpacity" | "borderOpacity" | "divideOpacity"
         | "placeholderOpacity" | "textOpacity" => lookup_kv(OPACITY, rest),
         "ringOpacity" => {
-            if rest.is_empty() || (rest.len() == 1 && rest[0] == "DEFAULT") {
-                Some("0.5".to_owned())
+            if rest.is_empty() {
+                Some(LegacyValue::Aggregate("0.5".to_owned()))
+            } else if rest.len() == 1 && rest[0] == "DEFAULT" {
+                Some(LegacyValue::Scalar("0.5".to_owned()))
             } else {
                 lookup_kv(OPACITY, rest)
             }
         }
-        "order" => lookup_kv(ORDER, rest).or_else(|| lookup_int_identity(rest, 1, 12)),
+        "order" => lookup_kv(ORDER, rest)
+            .or_else(|| lookup_int_identity(rest, 1, 12).map(LegacyValue::Scalar)),
         "outlineOffset" | "outlineWidth" | "ringOffsetWidth" => lookup_kv(OUTLINE_WIDTH, rest),
         "ringWidth" => lookup_kv_with_default(RING_WIDTH, rest),
         "rotate" => lookup_kv(ROTATE, rest),
         "saturate" | "backdropSaturate" => lookup_kv(SATURATE, rest),
         "scale" => lookup_kv(SCALE, rest),
         "skew" => lookup_kv(SKEW, rest),
-        "strokeWidth" => lookup_int_identity(rest, 0, 2),
+        "strokeWidth" => lookup_int_identity(rest, 0, 2).map(LegacyValue::Scalar),
         "textDecorationThickness" => lookup_kv(TEXT_DECORATION_THICKNESS, rest),
         "textUnderlineOffset" => lookup_kv(TEXT_UNDERLINE_OFFSET, rest),
         "transformOrigin" => lookup_kv(TRANSFORM_ORIGIN, rest),
         "transitionDelay" => lookup_kv(TRANSITION_DELAY, rest),
         "transitionDuration" => {
-            if rest.is_empty() || (rest.len() == 1 && rest[0] == "DEFAULT") {
+            if rest.is_empty() {
                 theme
                     .get_var("--default-transition-duration")
-                    .map(str::to_owned)
-                    .or_else(|| Some("150ms".to_owned()))
+                    .filter(|v| !v.is_empty())
+                    .map(|v| LegacyValue::Aggregate(v.to_owned()))
+            } else if rest.len() == 1 && rest[0] == "DEFAULT" {
+                theme
+                    .get_var("--default-transition-duration")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| LegacyValue::Scalar(v.to_owned()))
             } else {
                 lookup_kv(TRANSITION_DELAY, rest)
             }
         }
         "transitionProperty" => lookup_kv_with_default(TRANSITION_PROPERTY, rest),
         "transitionTimingFunction" => {
-            if rest.is_empty() || (rest.len() == 1 && rest[0] == "DEFAULT") {
+            if rest.is_empty() {
                 theme
                     .get_var("--default-transition-timing-function")
-                    .map(str::to_owned)
-                    .or_else(|| Some("cubic-bezier(0.4, 0, 0.2, 1)".to_owned()))
+                    .filter(|v| !v.is_empty())
+                    .map(|v| LegacyValue::Aggregate(v.to_owned()))
+            } else if rest.len() == 1 && rest[0] == "DEFAULT" {
+                theme
+                    .get_var("--default-transition-timing-function")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| LegacyValue::Scalar(v.to_owned()))
             } else {
                 lookup_kv(TRANSITION_TIMING_FUNCTION, rest)
             }
@@ -358,72 +419,125 @@ fn resolve_compat_theme(theme: &ThemeLookup, segments: &[String]) -> Option<Stri
     }
 }
 
-fn resolve_spacing_compat(theme: &ThemeLookup, rest: &[String]) -> Option<String> {
+fn resolve_spacing_compat(theme: &ThemeLookup, rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
-        return None;
+        return theme
+            .get_var("--spacing")
+            .filter(|v| !v.is_empty())
+            .map(|v| LegacyValue::Aggregate(v.to_owned()));
+    }
+    if rest.len() == 1 && rest[0] == "DEFAULT" {
+        return theme
+            .get_var("--spacing")
+            .filter(|v| !v.is_empty())
+            .map(|v| LegacyValue::Scalar(v.to_owned()));
     }
     let key = rest.join("-");
     let css_name = format!("--spacing-{}", key.replace('.', "_"));
     if let Some(val) = theme.get_var(&css_name)
         && !theme.is_default(&css_name)
     {
-        return Some(val.to_owned());
+        return Some(LegacyValue::Scalar(val.to_owned()));
     }
     lookup_kv(SPACING, rest)
 }
 
-fn resolve_font_size(theme: &ThemeLookup, rest: &[String]) -> Option<String> {
+fn resolve_font_size(theme: &ThemeLookup, rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
         return None;
     }
     let key = &rest[0];
+    let norm_key = key.replace('.', "_");
     match rest.len() {
-        1 => theme
-            .get_prefix("--text", &key.replace('.', "_"))
-            .map(str::to_owned)
-            .or_else(|| {
-                FONT_SIZE
-                    .iter()
-                    .find(|&&(k, _, _)| k == key)
-                    .map(|t| t.1.to_owned())
-            }),
+        1 => {
+            let val = theme
+                .get_prefix("--text", &norm_key)
+                .map(str::to_owned)
+                .or_else(|| {
+                    FONT_SIZE
+                        .iter()
+                        .find(|&&(k, _, _)| k == key)
+                        .map(|t| t.1.to_owned())
+                })?;
+            let is_tuple = FONT_SIZE.iter().any(|&(k, _, _)| k == key)
+                || theme.has_subprop_prefix("--text", &norm_key);
+            Some(if is_tuple {
+                LegacyValue::Aggregate(val)
+            } else {
+                LegacyValue::Scalar(val)
+            })
+        }
         2 if rest[1] == "0" => theme
-            .get_prefix("--text", &key.replace('.', "_"))
-            .map(str::to_owned)
+            .get_prefix("--text", &norm_key)
+            .map(|v| LegacyValue::Scalar(v.to_owned()))
             .or_else(|| {
                 FONT_SIZE
                     .iter()
                     .find(|&&(k, _, _)| k == key)
-                    .map(|t| t.1.to_owned())
+                    .map(|t| LegacyValue::Scalar(t.1.to_owned()))
             }),
-        3 if rest[1] == "1" && rest[2] == "lineHeight" => theme
-            .get_var(&format!("--text-{}--line-height", key.replace('.', "_")))
-            .map(str::to_owned)
-            .or_else(|| {
-                FONT_SIZE
-                    .iter()
-                    .find(|&&(k, _, _)| k == key)
-                    .map(|t| t.2.to_owned())
-            }),
+        3 if rest[1] == "1" => {
+            let subprop = camel_to_kebab(&rest[2]);
+            theme
+                .get_var(&format!("--text-{norm_key}--{subprop}"))
+                .map(|v| LegacyValue::Scalar(v.to_owned()))
+                .or_else(|| {
+                    (rest[2] == "lineHeight")
+                        .then(|| {
+                            FONT_SIZE
+                                .iter()
+                                .find(|&&(k, _, _)| k == key)
+                                .map(|t| LegacyValue::Scalar(t.2.to_owned()))
+                        })
+                        .flatten()
+                })
+        }
         _ => None,
     }
 }
 
-fn resolve_drop_shadow(rest: &[String]) -> Option<String> {
+fn resolve_drop_shadow(theme: &ThemeLookup, rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
-        return Some("0 1px 2px rgb(0 0 0 / 0.1), 0 1px 1px rgb(0 0 0 / 0.06)".to_owned());
+        if let Some(raw) = theme.get_var("--drop-shadow") {
+            return (!raw.is_empty()).then(|| LegacyValue::Aggregate(raw.to_owned()));
+        }
+        return Some(LegacyValue::Aggregate(
+            "0 1px 2px rgb(0 0 0 / 0.1)".to_owned(),
+        ));
     }
     let key = rest[0].as_str();
     let pair = DROP_SHADOW.iter().find(|&&(k, _, _)| k == key)?;
     match rest.len() {
-        1 => Some(pair.1.to_owned()),
-        2 if rest[1] == "0" => Some(pair.1.to_owned()),
-        2 if rest[1] == "1" => pair.2.map(str::to_owned),
+        1 => Some(if pair.2.is_some() {
+            LegacyValue::Aggregate(pair.1.to_owned())
+        } else {
+            LegacyValue::Scalar(pair.1.to_owned())
+        }),
+        2 if rest[1] == "0" => Some(LegacyValue::Scalar(pair.1.to_owned())),
+        2 if rest[1] == "1" => pair.2.map(|s| LegacyValue::Scalar(s.to_owned())),
         _ => None,
     }
 }
 
-fn lookup_kv(table: &[(&str, &str)], rest: &[String]) -> Option<String> {
+fn resolve_font_family(rest: &[String]) -> Option<LegacyValue> {
+    let key = rest.first()?.as_str();
+    let stack = FONT_FAMILY
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .map(|&(_, s)| s)?;
+    match rest.len() {
+        1 => Some(LegacyValue::Aggregate(stack.join(", "))),
+        2 => {
+            let idx: usize = rest[1].parse().ok()?;
+            (idx.to_string() == rest[1])
+                .then(|| stack.get(idx).map(|s| LegacyValue::Scalar((*s).to_owned())))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn lookup_kv(table: &[(&str, &str)], rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
         return None;
     }
@@ -431,15 +545,15 @@ fn lookup_kv(table: &[(&str, &str)], rest: &[String]) -> Option<String> {
     table
         .iter()
         .find(|&&(k, _)| k == joined)
-        .map(|&(_, v)| v.to_owned())
+        .map(|&(_, v)| LegacyValue::Scalar(v.to_owned()))
 }
 
-fn lookup_kv_with_default(table: &[(&str, &str)], rest: &[String]) -> Option<String> {
+fn lookup_kv_with_default(table: &[(&str, &str)], rest: &[String]) -> Option<LegacyValue> {
     if rest.is_empty() {
         return table
             .iter()
             .find(|&&(k, _)| k == "DEFAULT")
-            .map(|&(_, v)| v.to_owned());
+            .map(|&(_, v)| LegacyValue::Aggregate(v.to_owned()));
     }
     lookup_kv(table, rest)
 }
@@ -792,18 +906,47 @@ const FLEX: &[(&str, &str)] = &[
 
 const FLEX_GROW_SHRINK: &[(&str, &str)] = &[("0", "0"), ("DEFAULT", "1")];
 
-const FONT_FAMILY: &[(&str, &str)] = &[
+const FONT_FAMILY: &[(&str, &[&str])] = &[
     (
         "sans",
-        "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\"",
+        &[
+            "-apple-system",
+            "BlinkMacSystemFont",
+            "\"Segoe UI\"",
+            "Roboto",
+            "\"Helvetica Neue\"",
+            "\"Noto Sans\"",
+            "Arial",
+            "sans-serif",
+            "\"Apple Color Emoji\"",
+            "\"Segoe UI Emoji\"",
+            "\"Segoe UI Symbol\"",
+            "\"Noto Color Emoji\"",
+        ],
     ),
     (
         "serif",
-        "ui-serif, Georgia, Cambria, \"Times New Roman\", Times, serif",
+        &[
+            "ui-serif",
+            "Georgia",
+            "Cambria",
+            "\"Times New Roman\"",
+            "Times",
+            "serif",
+        ],
     ),
     (
         "mono",
-        "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace",
+        &[
+            "ui-monospace",
+            "SFMono-Regular",
+            "Menlo",
+            "Monaco",
+            "Consolas",
+            "\"Liberation Mono\"",
+            "\"Courier New\"",
+            "monospace",
+        ],
     ),
 ];
 

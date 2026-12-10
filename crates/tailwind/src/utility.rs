@@ -21,7 +21,8 @@ use crate::order::{
 use crate::utility_capability::{
     ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
     check_utility_data_type_hints, check_variant_capability_ctx, eval_variant_supports,
-    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
+    format_raw_supports_for_expansion, prune_inactive_supports_ast, variant_supports_active,
+    variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
@@ -61,10 +62,10 @@ impl CompiledCandidate {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return true;
         }
-        self.candidate
-            .variants
-            .iter()
-            .all(|v| variant_supports_active(v, matrix))
+        let mut supports_cursor = 0usize;
+        self.candidate.variants.iter().all(|v| {
+            variant_supports_active(v, matrix, &self.resolved_thresholds, &mut supports_cursor)
+        })
     }
 
     /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与声明是否允许进入生产作者面。
@@ -88,8 +89,14 @@ impl CompiledCandidate {
         // 属于展开期裁剪的死分支，跳过其被保护的主体检查。
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
+        let mut supports_cursor = 0usize;
         for variant in &self.candidate.variants {
-            match eval_variant_supports(variant, matrix)? {
+            match eval_variant_supports(
+                variant,
+                matrix,
+                &self.resolved_thresholds,
+                &mut supports_cursor,
+            )? {
                 Some(active) => {
                     if !active {
                         all_supports_active = false;
@@ -126,23 +133,23 @@ fn ast_declares_tw_content(nodes: &[AstNode]) -> bool {
     })
 }
 
-/// 在变体的条件 at-rule 前奏上下文（`@media`/`@custom-media`/`@container`/`@supports` 与
+/// 在变体的条件 at-rule 前奏上下文（精确小写 `@media`/`@custom-media`/`@container`/`@supports` 与
 /// `min-[…]`/`max-[…]`/`@[…]`/`@min-[…]`/`@max-[…]`/`supports-[…]`）中展开 Tailwind 主题函数。
 ///
-/// 不改动 `variant_cache` 内的原始变体键以保留 `get_variant_order`/`get_class_order` 身份，
-/// 非 at-rule 选择器变体（如 `[&[data-x=--theme(--missing)]]`）保持字面不展开。
-fn expand_variant_theme_functions(theme: &ThemeLookup, variant: &Variant) -> Option<Variant> {
+/// 对 `supports-*` 严格按 Tailwind 4.3.5 管线顺序先完成原始包装与运算符规范化，再展开主题函数并
+/// 写入 `supports_preludes`；不改动 `variant_cache` 内的原始变体键以保留 `get_variant_order`/
+/// `get_class_order` 身份，非 at-rule 选择器变体保持字面不展开。
+fn expand_variant_theme_functions(
+    theme: &ThemeLookup,
+    variant: &Variant,
+    supports_preludes: &mut Vec<(bool, String)>,
+) -> Option<Variant> {
     match variant {
         Variant::Arbitrary {
             selector,
             relative: false,
         } => {
-            if let Some((prefix_end, kw)) = split_conditional_at_rule_prefix(selector)
-                && matches!(
-                    kw.as_str(),
-                    "media" | "custom-media" | "container" | "supports"
-                )
-            {
+            if let Some(prefix_end) = split_conditional_at_rule_prefix(selector) {
                 let expanded_params =
                     expand_theme_functions_in_at_rule(theme, &selector[prefix_end..])?;
                 let mut rebuilt = String::with_capacity(prefix_end + expanded_params.len());
@@ -158,12 +165,23 @@ fn expand_variant_theme_functions(theme: &ThemeLookup, variant: &Variant) -> Opt
         Variant::Functional {
             root,
             value: Some(val),
+            ..
+        } if root == "supports" => {
+            let (raw_invalid, raw_formatted) = format_raw_supports_for_expansion(val);
+            let expanded = if val.kind == VariantValueKind::Arbitrary {
+                expand_theme_functions_in_at_rule(theme, &raw_formatted)?
+            } else {
+                raw_formatted
+            };
+            supports_preludes.push((raw_invalid, expanded));
+            Some(variant.clone())
+        }
+        Variant::Functional {
+            root,
+            value: Some(val),
             modifier,
         } if val.kind == VariantValueKind::Arbitrary
-            && matches!(
-                root.as_str(),
-                "min" | "max" | "@" | "@min" | "@max" | "supports"
-            ) =>
+            && matches!(root.as_str(), "min" | "max" | "@" | "@min" | "@max") =>
         {
             let expanded = expand_theme_functions_in_at_rule(theme, &val.value)?;
             Some(Variant::Functional {
@@ -182,21 +200,27 @@ fn expand_variant_theme_functions(theme: &ThemeLookup, variant: &Variant) -> Opt
         } => Some(Variant::Compound {
             root: root.clone(),
             modifier: modifier.clone(),
-            variant: Arc::new(expand_variant_theme_functions(theme, inner)?),
+            variant: Arc::new(expand_variant_theme_functions(
+                theme,
+                inner,
+                supports_preludes,
+            )?),
         }),
         _ => Some(variant.clone()),
     }
 }
 
-fn split_conditional_at_rule_prefix(selector: &str) -> Option<(usize, String)> {
-    let tokens = zenui_css::lexer::tokenize(selector).ok()?;
-    let first = tokens
-        .iter()
-        .find(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))?;
-    let zenui_css::lexer::CssToken::AtKeyword(kw) = &first.token else {
-        return None;
-    };
-    Some((first.span.offset + first.span.len, kw.to_ascii_lowercase()))
+/// 对应 Tailwind 4.3.5 `Q`/`Qe`/`Me`：仅在字节偏移 0 处精确匹配小写 `@media`/`@custom-media`/
+/// `@container`/`@supports` 且紧跟 `(`、空格或制表符时才进入 at-rule 前奏主题函数展开。
+fn split_conditional_at_rule_prefix(selector: &str) -> Option<usize> {
+    for kw in ["@media", "@custom-media", "@container", "@supports"] {
+        if let Some(rest) = selector.strip_prefix(kw)
+            && matches!(rest.as_bytes().first(), Some(b'(' | b' ' | b'\t'))
+        {
+            return Some(kw.len());
+        }
+    }
+    None
 }
 
 fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
@@ -679,8 +703,13 @@ impl DesignSystem {
             return None;
         }
         let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
+        let mut supports_preludes = Vec::new();
         for v in &candidate.variants {
-            expanded_variants.push(expand_variant_theme_functions(&self.theme, v)?);
+            expanded_variants.push(expand_variant_theme_functions(
+                &self.theme,
+                v,
+                &mut supports_preludes,
+            )?);
         }
         candidate.variants = expanded_variants;
         let mut nodes = compile_utility(
@@ -707,8 +736,11 @@ impl DesignSystem {
                 .unwrap_or(nodes.len());
             nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
         }
-        let resolved_thresholds =
-            ResolvedVariantThresholds::collect_from(&candidate.variants, &self.variants);
+        let resolved_thresholds = ResolvedVariantThresholds::collect_from(
+            &candidate.variants,
+            &self.variants,
+            supports_preludes,
+        );
         Some(CompiledCandidate {
             raw: raw.to_owned(),
             candidate,

@@ -723,7 +723,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
     assert!(matches!(
         crate::utility_capability::eval_variant_supports(
             &synthetic_unbalanced,
-            CapabilityMatrix::CURRENT
+            CapabilityMatrix::CURRENT,
+            &crate::utility_capability::ResolvedVariantThresholds::default(),
+            &mut 0,
         )
         .unwrap_err()
         .status,
