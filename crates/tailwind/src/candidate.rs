@@ -167,7 +167,7 @@ fn has_top_level_braces(input: &str) -> bool {
 }
 
 /// 与 Tailwind 4.3.5 `IS_VALID_NAMED_VALUE = /^[a-zA-Z0-9_.%-]+$/` 一致的命名值与修饰符字符集。
-fn is_valid_named_value(s: &str) -> bool {
+pub(crate) fn is_valid_named_value(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%' | b'-'))
@@ -611,7 +611,7 @@ enum MathFnCtx {
 /// 对应 Tailwind 4.3.5 `addWhitespaceAroundMathOperators`：在全部 19 个 CSS 数学函数
 /// 内部为紧贴操作数的二元 `+`/`-`/`*`/`/` 与逗号补齐空白（如 `calc(100%-1rem)` -> `calc(100% - 1rem)`、
 /// `round(1+2)` -> `round(1 + 2)`），同时保留一元负号、科学计数法（`1e-3`）以及 `var(--x)`/`url(...)` 内部。
-fn normalize_math_operators(input: &str) -> String {
+pub(crate) fn normalize_math_operators(input: &str) -> String {
     let math_fns = crate::compile_util::infer::MATH_FUNCTION_NAMES;
     if !math_fns.iter().any(|&name| input.contains(name)) {
         return input.to_owned();

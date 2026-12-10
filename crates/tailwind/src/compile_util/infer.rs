@@ -43,6 +43,8 @@ pub(super) fn infer_data_type(value: &str, types: &[&str]) -> Option<&'static st
             "absolute-size" => is_absolute_size(value),
             "relative-size" => is_relative_size(value),
             "angle" => is_angle(value),
+            "vector" => is_vector(value),
+            "ratio" => is_ratio(value),
             _ => false,
         };
         if matched {
@@ -62,6 +64,8 @@ pub(super) fn infer_data_type(value: &str, types: &[&str]) -> Option<&'static st
                 "absolute-size" => "absolute-size",
                 "relative-size" => "relative-size",
                 "angle" => "angle",
+                "vector" => "vector",
+                "ratio" => "ratio",
                 _ => unreachable!(),
             });
         }
@@ -370,4 +374,25 @@ pub(super) fn is_angle(v: &str) -> bool {
         }
     }
     false
+}
+
+/// 对应 Tailwind 4.3.5 `isVector`（三个以一个或多个 ASCII 空格分隔的数值字面量，如 `1 0 0`）。
+pub(super) fn is_vector(v: &str) -> bool {
+    let parts: Vec<&str> = v.split(' ').filter(|s| !s.is_empty()).collect();
+    parts.len() == 3
+        && !v.starts_with(' ')
+        && !v.ends_with(' ')
+        && parts.iter().all(|p| is_css_number_literal(p))
+}
+
+/// 对应 Tailwind 4.3.5 `isRatio`（`<num> / <num>` 或含数学函数）。
+pub(super) fn is_ratio(v: &str) -> bool {
+    if has_math_fn(v) {
+        return true;
+    }
+    let Some((lhs, rhs)) = v.split_once('/') else {
+        return false;
+    };
+    is_css_number_literal(lhs.trim_end_matches(|c: char| c.is_ascii_whitespace()))
+        && is_css_number_literal(rhs.trim_start_matches(|c: char| c.is_ascii_whitespace()))
 }

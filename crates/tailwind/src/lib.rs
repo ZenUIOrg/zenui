@@ -2,12 +2,20 @@
 //!
 //! 本 crate 负责 Tailwind 语法到 CSS 声明与排序键的前端展开，依赖 `zenui-css` 与
 //! `zenui-style`（读取能力矩阵），绝不反向侵入 `zenui-style` 的级联引擎核心：
-//! - [`tables`]：钉住的 Tailwind 4.3.5 顺序表、主题表、preflight 与参考向量；
+//! - 语法展开层（`FullCascade`）完整覆盖钉住的 Tailwind CSS 4.3.5 全部 **1,201 个注册键**
+//!   （`889` 纯静态表项 + `container` + `245` 正功能根 + `70` 负功能根，含 `4` 组同名静态/功能叠加键）
+//!   以及全部 **127 个 `--tw-*` `@property` 定义**，并保留与上游同构的 1:N 发射模型
+//!   （[`utility::CompiledEmission`] / [`utility::OrderedEmission`]）；
+//! - 渲染器准入由 [`zenui_style::cascade::CapabilityMatrix::CURRENT`] 统一把关，将工具诚实分类为
+//!   `Supported` / `Deferred` / `Unsupported`，不在语法展开层静默吞掉合法 Tailwind 工具类。
+//!
+//! 模块划分：
+//! - [`tables`]：钉住的 Tailwind 4.3.5 静态工具表、顺序表、主题表、preflight 与参考向量；
 //! - [`order`]：八套判定表的 Rust 比较器实现（自然比较、断点比较、变体比较、
 //!   变体名次、变体位掩码、属性排序键与规则排序）；
 //! - [`candidate`]：候选类名与变体链解析器；
-//! - [`properties`]：全部 `--tw-*` `@property` 登记表；
-//! - [`utility`]：`DesignSystem`、工具展开与 [`zenui_style::cascade::CapabilityMatrix`] 准入校验。
+//! - [`properties`]：全部 127 个 `--tw-*` `@property` 登记表；
+//! - [`utility`]：`DesignSystem`、工具展开、多候选级联发射与能力矩阵准入校验。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -28,10 +36,16 @@ pub(crate) mod digest;
 mod corpus;
 
 #[cfg(test)]
+mod frontend_regression_extra_tests;
+#[cfg(test)]
 mod frontend_regression_tests;
 
 #[cfg(test)]
+mod frontend_gate_extra_tests;
+#[cfg(test)]
 mod frontend_gate_tests;
 
+#[cfg(test)]
+mod frontend_corpus_tests;
 #[cfg(test)]
 mod frontend_tests;

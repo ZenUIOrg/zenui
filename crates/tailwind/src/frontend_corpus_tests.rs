@@ -1,0 +1,700 @@
+//! 原始 CSS 语料同步、变体注入防护、`@property` 门禁与自定义主题前端测试。
+
+use std::collections::HashMap;
+
+use zenui_css::parser::{ParsedRule, parse_inline_style, parse_stylesheet};
+use zenui_css::selector::SelectorProfile;
+use zenui_style::cascade::{CapabilityMatrix, Decl, PropertyId};
+
+use crate::digest::sha256_hex;
+use crate::order::AstNode;
+use crate::utility::DesignSystem;
+
+#[test]
+fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
+    let raw_json = include_str!("../corpus/raw-css.json");
+    let raw_spec = include_str!("../corpus/raw-css-spec.mjs");
+    let raw_gen = include_str!("../corpus/generate-raw-css.mjs");
+    let raw_manifest = include_str!("../corpus/raw-css-manifest.json");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(raw_manifest).expect("valid raw-css-manifest.json");
+    let corpus: serde_json::Value = serde_json::from_str(raw_json).expect("valid raw-css.json");
+
+    assert_eq!(manifest["schema"].as_u64(), Some(1));
+    assert_eq!(corpus["schema"].as_u64(), Some(1));
+    assert_eq!(
+        manifest["browser"].as_str(),
+        Some("Chrome/158.0.8127.108"),
+        "raw-css-manifest.json must pin the expected Chrome version"
+    );
+    assert_eq!(
+        manifest["node"].as_str(),
+        Some("v26.12.1"),
+        "raw-css-manifest.json must pin the expected Node version"
+    );
+    assert!(
+        manifest["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "raw-css-manifest.json must record the regeneration command"
+    );
+    assert_eq!(
+        manifest["files"]["raw-css.json"]["sha256"].as_str(),
+        Some(sha256_hex(raw_json.as_bytes()).as_str()),
+        "raw-css.json sha256 mismatch against raw-css-manifest.json"
+    );
+    assert_eq!(
+        manifest["files"]["raw-css-spec.mjs"]["sha256"].as_str(),
+        Some(sha256_hex(raw_spec.as_bytes()).as_str()),
+        "raw-css-spec.mjs sha256 mismatch against raw-css-manifest.json"
+    );
+    assert_eq!(
+        manifest["files"]["generate-raw-css.mjs"]["sha256"].as_str(),
+        Some(sha256_hex(raw_gen.as_bytes()).as_str()),
+        "generate-raw-css.mjs sha256 mismatch against raw-css-manifest.json"
+    );
+
+    let entries = corpus["entries"].as_array().expect("entries array");
+    assert_eq!(
+        entries.len(),
+        manifest["entry_count"].as_u64().unwrap() as usize
+    );
+    assert_eq!(entries.len(), 29);
+
+    let mut by_id = HashMap::new();
+    for entry in entries {
+        let id = entry["id"].as_str().unwrap();
+        assert!(
+            by_id.insert(id, entry).is_none(),
+            "duplicate raw-css id `{id}`"
+        );
+        let restricted = entry["restricted_css"].as_bool().unwrap();
+        // `restricted_css: false` 条目（例如 `raw-where-zero-specificity`）用于验证 `FullCascade`
+        // 档位下的完整选择器/特异性语义，有意不纳入 `css!` 受限选择器子集。
+        let (profile, matrix) = if restricted {
+            (SelectorProfile::Restricted, CapabilityMatrix::CURRENT)
+        } else {
+            (SelectorProfile::FullCascade, CapabilityMatrix::FULL_CASCADE)
+        };
+
+        // 1. 解析并校验所有 CSS 块（properties / base / components / utilities）。
+        for field in ["properties_css", "base_css", "utilities_css"] {
+            let css = entry[field].as_str().unwrap_or("");
+            if !css.trim().is_empty() {
+                let sheet = parse_stylesheet(css, profile)
+                    .unwrap_or_else(|err| panic!("{id}.{field} failed to parse: {err}"));
+                matrix
+                    .check_stylesheet_css(css)
+                    .unwrap_or_else(|err| panic!("{id}.{field} rejected: {err}"));
+                for rule in &sheet.rules {
+                    if let ParsedRule::Style { declarations, .. } = rule {
+                        for decl in declarations {
+                            let escaped = zenui_css::at_rule::escape_css_ident(&decl.property);
+                            let text = if decl.important {
+                                format!("{escaped}: {} !important", decl.raw_value)
+                            } else if decl.property.starts_with("--") {
+                                format!("{escaped}:{}", decl.raw_value)
+                            } else {
+                                format!("{escaped}: {}", decl.raw_value)
+                            };
+                            Decl::parse_inline(&text).unwrap_or_else(|err| {
+                                panic!("{id}.{field} Decl intern failed: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, scope) in entry["components_css"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let css = scope.as_str().unwrap();
+            let sheet = parse_stylesheet(css, profile)
+                .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] failed to parse: {err}"));
+            matrix
+                .check_stylesheet_css(css)
+                .unwrap_or_else(|err| panic!("{id}.components_css[{idx}] rejected: {err}"));
+            for rule in &sheet.rules {
+                if let ParsedRule::Style { declarations, .. } = rule {
+                    for decl in declarations {
+                        let escaped = zenui_css::at_rule::escape_css_ident(&decl.property);
+                        let text = if decl.important {
+                            format!("{escaped}: {} !important", decl.raw_value)
+                        } else if decl.property.starts_with("--") {
+                            format!("{escaped}:{}", decl.raw_value)
+                        } else {
+                            format!("{escaped}: {}", decl.raw_value)
+                        };
+                        Decl::parse_inline(&text).unwrap_or_else(|err| {
+                            panic!("{id}.components_css[{idx}] Decl intern failed: {err}")
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. 解析并校验 inline `style="…"` 声明文本。
+        let inline = entry["inline_style"].as_str().unwrap_or("");
+        if !inline.trim().is_empty() {
+            let decls = parse_inline_style(inline)
+                .unwrap_or_else(|err| panic!("{id}.inline_style failed to parse: {err}"));
+            assert!(!decls.is_empty(), "{id}.inline_style parsed 0 declarations");
+            matrix
+                .check_inline_style_css(inline)
+                .unwrap_or_else(|err| panic!("{id}.inline_style rejected: {err}"));
+            Decl::parse_inline(inline)
+                .unwrap_or_else(|err| panic!("{id}.inline_style Decl intern failed: {err}"));
+        }
+        let computed_map = entry["computed"].as_object().expect("computed object");
+        assert!(!computed_map.is_empty(), "{id}: computed map is empty");
+        for (prop, val) in computed_map {
+            assert!(
+                val.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{id}.computed.{prop} must be non-empty"
+            );
+        }
+    }
+
+    // 3. 钉住关键语义反例的 Chrome 实测值（供 PR 2 resolve 级联对齐）。
+    let computed = |id: &str, prop: &str| {
+        by_id[id]["computed"][prop]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {id}.computed.{prop}"))
+    };
+    assert_eq!(
+        computed("raw-inline-beats-utilities-normal", "padding-top"),
+        "10px"
+    );
+    assert_eq!(
+        computed("raw-utilities-important-beats-inline-normal", "padding-top"),
+        "16px"
+    );
+    assert_eq!(
+        computed(
+            "raw-components-important-beats-utilities-important",
+            "padding-top"
+        ),
+        "24px"
+    );
+    assert_eq!(
+        computed(
+            "raw-base-important-beats-components-important",
+            "padding-top"
+        ),
+        "8px"
+    );
+    assert_eq!(
+        computed("raw-inline-important-beats-all-layers", "padding-top"),
+        "12px"
+    );
+    assert_eq!(
+        computed(
+            "raw-utilities-beats-high-specificity-components",
+            "padding-top"
+        ),
+        "12px"
+    );
+    assert_eq!(
+        computed("raw-parent-vs-child-scope-tiebreak", "padding-top"),
+        "20px"
+    );
+    assert_eq!(
+        by_id["raw-parent-vs-child-scope-tiebreak"]["scope_roles"],
+        serde_json::json!(["child", "parent"])
+    );
+    assert_eq!(computed("raw-logical-padding-rtl", "padding-right"), "20px");
+    assert_eq!(computed("raw-logical-padding-rtl", "padding-left"), "4px");
+    assert_eq!(computed("raw-where-zero-specificity", "padding-top"), "6px");
+    assert_eq!(computed("raw-media-range-match", "padding-top"), "24px");
+    assert_eq!(computed("raw-media-range-miss", "padding-top"), "8px");
+    assert_eq!(
+        computed("raw-container-named-width-query", "padding-top"),
+        "20px"
+    );
+    assert_eq!(
+        computed("raw-supports-compound-condition", "padding-top"),
+        "18px"
+    );
+    assert_eq!(
+        computed("raw-var-iacvt-reverts-to-inherited", "color"),
+        "rgb(10, 20, 30)"
+    );
+    assert_eq!(
+        computed("raw-property-non-inherited-initial", "padding-top"),
+        "10px"
+    );
+
+    // 所有 ADR-0075 采纳的 preflight 声明都必须能经统一解析器与 `PropertyId`/`Decl` 无损转换。
+    for row in crate::tables::preflight::adopted() {
+        let decl_text = format!("{}: {};", row.property, row.value);
+        let parsed = parse_inline_style(&decl_text)
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to parse: {e}"));
+        assert_eq!(parsed.len(), 1);
+        let prop_id = PropertyId::try_from_css_name(&parsed[0].property)
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` unknown property: {e}"));
+        assert!(matches!(prop_id, PropertyId::Standard(_)));
+        let interned = Decl::parse_inline(&decl_text)
+            .unwrap_or_else(|e| panic!("adopted preflight `{decl_text}` failed to intern: {e}"));
+        assert_eq!(interned.len(), 1);
+    }
+}
+
+#[test]
+fn candidate_semicolon_injection_rejected_across_named_variants_and_modifiers() {
+    let mut ds = DesignSystem::new();
+    for bad in [
+        "@container/foo;bar",
+        "data-foo;bar:p-4",
+        "aria-foo;bar:p-4",
+        "supports-foo;bar:p-4",
+        "group-hover/foo;bar:p-4",
+        "text-sm/foo;bar",
+        "p-4;foo",
+        "p-[10px;color:red]",
+        "p-(--x;color:red)",
+    ] {
+        assert!(
+            crate::candidate::parse_candidate(ds.variants(), bad).is_none(),
+            "standalone parse_candidate must reject semicolon: `{bad}`"
+        );
+        assert!(
+            ds.parse_candidate(bad).is_none(),
+            "semicolon in candidate must be rejected at parse time: `{bad}`"
+        );
+        assert!(
+            ds.compile_candidate(bad).is_none(),
+            "semicolon in candidate must produce no rules: `{bad}`"
+        );
+    }
+    assert!(
+        crate::candidate::parse_candidate(ds.variants(), "content-['a;b']").is_some(),
+        "quoted semicolon inside arbitrary value remains valid"
+    );
+}
+
+#[test]
+fn at_property_capability_gate_checks_at_root_and_rejects_splice_breakouts() {
+    let mut ds = DesignSystem::new();
+    ds.register_static_utility(
+        "at-root-bad-prop",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--bad",
+            vec![AstNode::decl("syntax", "\"<bogus>\"")],
+        )])],
+    );
+    ds.register_static_utility(
+        "at-root-good-prop",
+        vec![AstNode::at_root(vec![AstNode::at_rule(
+            "@property",
+            "--good",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px"),
+            ],
+        )])],
+    );
+    ds.register_static_utility(
+        "prop-important-desc",
+        vec![AstNode::at_rule(
+            "@property",
+            "--imp",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::Declaration {
+                    property: "inherits".to_owned(),
+                    value: Some("false".to_owned()),
+                    important: true,
+                },
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-params-breakout",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x { syntax: \"*\"; inherits: false; } @supports (display: bogus)",
+            vec![AstNode::decl("syntax", "\"*\"")],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-val-breakout",
+        vec![AstNode::at_rule(
+            "@property",
+            "--val-esc",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false; } @supports (display: bogus) { --y: 1"),
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-unclosed-comment",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x/*",
+            vec![AstNode::decl(
+                "syntax",
+                "*/ { syntax: \"*\"; inherits: false; }",
+            )],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-trailing-backslash",
+        vec![AstNode::at_rule(
+            "@property",
+            "--bs",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px\\"),
+            ],
+        )],
+    );
+
+    ds.register_static_utility(
+        "prop-hex-escaped-name",
+        vec![AstNode::at_rule(
+            "@property",
+            "--\\61",
+            vec![
+                AstNode::decl("syntax", "\"<length>\""),
+                AstNode::decl("inherits", "false"),
+                AstNode::decl("initial-value", "0px"),
+            ],
+        )],
+    );
+    ds.register_static_utility(
+        "prop-params-trailing-backslash",
+        vec![AstNode::at_rule(
+            "@property",
+            "--x\\",
+            vec![
+                AstNode::decl("syntax", "\"*\""),
+                AstNode::decl("inherits", "false"),
+            ],
+        )],
+    );
+
+    for bad in [
+        "at-root-bad-prop",
+        "prop-important-desc",
+        "prop-params-breakout",
+        "prop-val-breakout",
+        "prop-unclosed-comment",
+        "prop-trailing-backslash",
+        "prop-params-trailing-backslash",
+    ] {
+        assert!(
+            ds.compile_checked(bad, CapabilityMatrix::CURRENT).is_err(),
+            "malformed or breakout @property utility must fail CURRENT: `{bad}`"
+        );
+    }
+    assert!(
+        ds.compile_checked("at-root-good-prop", CapabilityMatrix::CURRENT)
+            .is_ok(),
+        "valid @property inside AtRoot must pass CURRENT"
+    );
+    assert!(
+        ds.compile_checked("prop-hex-escaped-name", CapabilityMatrix::CURRENT)
+            .is_ok(),
+        "valid hex-escaped @property name `--\\61` must pass CURRENT"
+    );
+}
+
+#[test]
+fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
+    let mut ds = DesignSystem::with_theme_overrides(&[
+        ("--default-border-width", "3px"),
+        ("--box-shadow-color-x", "#123456"),
+        ("--color-x", "#abcdef"),
+        ("--background-color-y", "#654321"),
+        ("--color-y", "#fedcba"),
+    ]);
+
+    let decl_value = |ds: &mut DesignSystem, cand: &str, prop: &str| -> String {
+        let compiled = ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("candidate `{cand}` should compile"));
+        fn find_decl(nodes: &[AstNode], prop: &str) -> Option<String> {
+            for node in nodes {
+                match node {
+                    AstNode::Declaration {
+                        property,
+                        value: Some(v),
+                        ..
+                    } if property == prop => return Some(v.clone()),
+                    AstNode::Rule { nodes, .. }
+                    | AstNode::AtRule { nodes, .. }
+                    | AstNode::AtRoot { nodes } => {
+                        if let Some(found) = find_decl(nodes, prop) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        compiled
+            .emissions
+            .iter()
+            .find_map(|em| find_decl(&em.nodes, prop))
+            .unwrap_or_else(|| {
+                panic!(
+                    "candidate `{cand}` missing `{prop}`: {:?}",
+                    compiled.emissions
+                )
+            })
+    };
+
+    for (cand, width_prop) in [
+        ("border", "border-width"),
+        ("border-t", "border-top-width"),
+        ("border-r", "border-right-width"),
+        ("border-b", "border-bottom-width"),
+        ("border-l", "border-left-width"),
+        ("border-x", "border-inline-width"),
+        ("border-y", "border-block-width"),
+        ("border-s", "border-inline-start-width"),
+        ("border-e", "border-inline-end-width"),
+    ] {
+        assert_eq!(decl_value(&mut ds, cand, width_prop), "3px");
+    }
+    assert_eq!(
+        decl_value(&mut ds, "divide-x", "border-inline-start-width"),
+        "calc(3px * var(--tw-divide-x-reverse))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-x", "border-inline-end-width"),
+        "calc(3px * calc(1 - var(--tw-divide-x-reverse)))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-y", "border-top-width"),
+        "calc(3px * var(--tw-divide-y-reverse))"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "divide-y", "border-bottom-width"),
+        "calc(3px * calc(1 - var(--tw-divide-y-reverse)))"
+    );
+
+    assert!(
+        decl_value(&mut ds, "inset-shadow-x", "--tw-inset-shadow-color")
+            .contains("var(--box-shadow-color-x)")
+    );
+    assert_eq!(
+        decl_value(&mut ds, "from-y", "--tw-gradient-from"),
+        "var(--background-color-y)"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "via-y", "--tw-gradient-via"),
+        "var(--background-color-y)"
+    );
+    assert_eq!(
+        decl_value(&mut ds, "to-y", "--tw-gradient-to"),
+        "var(--background-color-y)"
+    );
+}
+
+#[test]
+fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths() {
+    let mut bad_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-sm", "bogus"),
+        ("--breakpoint-tablet", "var(--bp)"),
+        ("--breakpoint-bad", "bogus"),
+        ("--container-md", "bogus"),
+        ("--container-box", "10cqw"),
+    ]);
+    for cand in [
+        "sm:p-4",
+        "min-sm:p-4",
+        "tablet:p-4",
+        "min-tablet:p-4",
+        "max-tablet:p-4",
+        "not-tablet:p-4",
+        "bad:p-4",
+        "@md:p-4",
+        "@box:p-4",
+        "@min-box:p-4",
+        "@max-box:p-4",
+        "not-@box:p-4",
+    ] {
+        assert!(
+            bad_ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "custom theme variant with non-static/unsupported threshold must fail compile_checked: `{cand}`"
+        );
+        let compiled = bad_ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("candidate `{cand}` should still compile structurally"));
+        assert!(
+            compiled
+                .check_capability(CapabilityMatrix::CURRENT)
+                .is_err(),
+            "standalone CompiledCandidate::check_capability must match compile_checked and reject `{cand}`"
+        );
+    }
+
+    let mut good_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-tablet", "48rem"),
+        ("--container-box", "30rem"),
+    ]);
+    for cand in [
+        "tablet:p-4",
+        "min-tablet:p-4",
+        "max-tablet:p-4",
+        "not-tablet:p-4",
+        "@box:p-4",
+        "@min-box:p-4",
+        "@max-box:p-4",
+    ] {
+        assert!(
+            good_ds
+                .compile_checked(cand, CapabilityMatrix::CURRENT)
+                .expect("valid custom theme variant must pass CURRENT")
+                .is_some(),
+            "valid custom theme variant must compile: `{cand}`"
+        );
+        let compiled = good_ds
+            .compile_candidate(cand)
+            .unwrap_or_else(|| panic!("valid candidate `{cand}` must compile"));
+        assert!(
+            compiled.check_capability(CapabilityMatrix::CURRENT).is_ok(),
+            "standalone CompiledCandidate::check_capability must accept valid custom threshold `{cand}`"
+        );
+    }
+
+    for bad_mix in [
+        "text-[color-mix(in_srgb_shorter_var(--x),red,blue)]",
+        "text-[color-mix(in_oklab,red_blue_var(--x))]",
+    ] {
+        assert!(
+            good_ds
+                .compile_checked(bad_mix, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "unsatisfiable var() color-mix() must fail CURRENT: `{bad_mix}`"
+        );
+    }
+    assert!(
+        good_ds
+            .compile_checked(
+                "text-[color-mix(in_oklch_var(--m)_hue,red,blue)]",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("valid dynamic color-mix() must pass CURRENT")
+            .is_some()
+    );
+}
+
+#[test]
+fn tailwind_v4_modifier_forwarding_named_charset_nth_and_property_parity() {
+    let mut ds = DesignSystem::new();
+
+    // 1. `not-`/`has-`/`in-` 透传 `/modifier` 到内层变体（与 Tailwind 4.3.5 一致）。
+    for current_ok in [
+        "in-group-hover/sidebar:p-4",
+        "in-peer-checked/name:p-4",
+        "not-@md/card:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(current_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("expected CURRENT ok for `{current_ok}`: {e:?}"))
+                .is_some(),
+            "forwarded modifier candidate must compile under CURRENT: `{current_ok}`"
+        );
+    }
+    for full_only in [
+        "not-group-hover/name:p-4",
+        "has-peer-checked/sidebar:p-4",
+        "not-in-group-hover/sidebar:p-4",
+        "not-group-hover/[foo]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(full_only, CapabilityMatrix::FULL_CASCADE)
+                .expect("FULL_CASCADE must accept forwarded modifier candidate")
+                .is_some(),
+            "forwarded modifier candidate must compile under FULL_CASCADE: `{full_only}`"
+        );
+        assert!(
+            ds.compile_checked(full_only, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`group`/`peer`/`in` inside `not`/`has` must return Unsupported under CURRENT, not Ok(None): `{full_only}`"
+        );
+    }
+    // 静态内层变体仍拒绝 `/modifier`。
+    for bad_forward in [
+        "has-checked/foo:p-4",
+        "not-hover/foo:p-4",
+        "in-focus/foo:p-4",
+        "group-hover/foo/bar:p-4",
+        "not-group-hover/foo/bar:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_forward).is_none(),
+            "modifier on static inner variant or double slash must be rejected: `{bad_forward}`"
+        );
+    }
+
+    // 2. 命名变体值、修饰符字符集、`nth-*` 规范非负整数与任意属性首字符对齐 Tailwind 4.3.5；
+    //    `(--var)` 简写同时按 CSS 单 token 自定义属性名闭默认校验。
+    for rejected in [
+        "nth-odd:p-4",
+        "nth-even:p-4",
+        "nth-2n+1:p-4",
+        "nth--1:p-4",
+        "nth-01:p-4",
+        "nth-last-odd:p-4",
+        "nth-of-type-even:p-4",
+        "nth-last-of-type-2n+1:p-4",
+        "aria-checked=true:p-4",
+        "aria-a.b:p-4",
+        "data-a.b:p-4",
+        "group-hover/a=b:p-4",
+        "not-group-hover/a=b:p-4",
+        "@md/a=b:p-4",
+        "bg-red-500/a=b",
+        "[Color:red]",
+        "p-(--x:1)",
+        "p-(--a.b)",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "rejected candidate spelling must return None: `{rejected}`"
+        );
+        let order = ds.get_class_order(&[rejected]);
+        assert_eq!(
+            order[0].1, None,
+            "rejected candidate must get None rank: `{rejected}`"
+        );
+    }
+
+    for accepted in [
+        "nth-0:p-4",
+        "nth-2:p-4",
+        "nth-last-0:p-4",
+        "nth-of-type-3:p-4",
+        "nth-last-of-type-1:p-4",
+        "nth-[odd]:p-4",
+        "nth-[2n+1]:p-4",
+        "data-open:p-4",
+        "data-a_b:p-4",
+        "aria-checked:p-4",
+        "group-hover/sidebar:p-4",
+        "[color:red]",
+        "[--Foo:1px]",
+        "p-(--foo-bar)",
+    ] {
+        assert!(
+            ds.compile_checked(accepted, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid candidate `{accepted}` failed CURRENT: {e:?}"))
+                .is_some(),
+            "valid candidate must pass CURRENT: `{accepted}`"
+        );
+    }
+}

@@ -2,10 +2,12 @@
 //!
 //! Tailwind 4 使用 `@property --tw-* { syntax; inherits: false; initial-value; }`
 //! 把组合式工具类（`box-shadow`、`filter`、`transform`、渐变、`border-style`、
-//! `ring`、`space-*`、`divide-*` 等）的非继承槽位与初始值交给 CSS 级联。
-//! 本模块统一提供这些内建定义，供前端展开与引擎 resolve 阶段共享。
+//! `ring`、`space-*`、`divide-*`、`mask-*`、`contain-*`、`scrollbar-*` 等）的非继承槽位与
+//! 初始值交给 CSS 级联。本模块统一提供全部 127 项内建定义，供前端展开与引擎 resolve 阶段共享。
 
 use zenui_css::at_rule::PropertyRule;
+
+use crate::order::AstNode;
 
 /// 一条 Tailwind 4.3.5 内建 `--tw-*` `@property` 定义。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,484 +32,181 @@ impl TwPropertyDef {
             initial_value: self.initial_value.map(str::to_owned),
         }
     }
+
+    /// 转换为单个 `@property` CSS AST 节点（供 `AtRoot` 组装使用）。
+    pub(crate) fn to_at_rule(self) -> AstNode {
+        let mut nodes = vec![
+            AstNode::decl("syntax", format!("\"{}\"", self.syntax)),
+            AstNode::decl("inherits", if self.inherits { "true" } else { "false" }),
+        ];
+        if let Some(init) = self.initial_value {
+            nodes.push(AstNode::decl("initial-value", init));
+        }
+        AstNode::AtRule {
+            name: "@property".to_owned(),
+            params: self.name.to_owned(),
+            nodes,
+        }
+    }
 }
 
-/// 全部 Tailwind 4.3.5 `--tw-*` `@property` 定义（共 79 项，覆盖语料与 backdrop/divide 等组合槽位）。
+const fn prop(
+    name: &'static str,
+    syntax: &'static str,
+    initial_value: Option<&'static str>,
+) -> TwPropertyDef {
+    TwPropertyDef {
+        name,
+        syntax,
+        inherits: false,
+        initial_value,
+    }
+}
+
+const MASK_GRAD: Option<&str> = Some("linear-gradient(#fff, #fff)");
+const ZERO_SHADOW: Option<&str> = Some("0 0 #0000");
+
+/// 全部 Tailwind 4.3.5 `--tw-*` `@property` 定义（共 127 项，按字典序排列以供二分查找）。
 pub const TW_PROPERTIES: &[TwPropertyDef] = &[
-    TwPropertyDef {
-        name: "--tw-backdrop-blur",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-brightness",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-contrast",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-grayscale",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-hue-rotate",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-invert",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-opacity",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-saturate",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-backdrop-sepia",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-blur",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-border-style",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("solid"),
-    },
-    TwPropertyDef {
-        name: "--tw-brightness",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-content",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("\"\""),
-    },
-    TwPropertyDef {
-        name: "--tw-contrast",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-divide-x-reverse",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-divide-y-reverse",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-drop-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-drop-shadow-alpha",
-        syntax: "<percentage>",
-        inherits: false,
-        initial_value: Some("100%"),
-    },
-    TwPropertyDef {
-        name: "--tw-drop-shadow-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-drop-shadow-size",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-duration",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-ease",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-font-weight",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-from",
-        syntax: "<color>",
-        inherits: false,
-        initial_value: Some("#0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-from-position",
-        syntax: "<length-percentage>",
-        inherits: false,
-        initial_value: Some("0%"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-position",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-stops",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-to",
-        syntax: "<color>",
-        inherits: false,
-        initial_value: Some("#0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-to-position",
-        syntax: "<length-percentage>",
-        inherits: false,
-        initial_value: Some("100%"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-via",
-        syntax: "<color>",
-        inherits: false,
-        initial_value: Some("#0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-via-position",
-        syntax: "<length-percentage>",
-        inherits: false,
-        initial_value: Some("50%"),
-    },
-    TwPropertyDef {
-        name: "--tw-gradient-via-stops",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-grayscale",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-hue-rotate",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-inset-ring-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-inset-ring-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0 0 #0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-inset-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0 0 #0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-inset-shadow-alpha",
-        syntax: "<percentage>",
-        inherits: false,
-        initial_value: Some("100%"),
-    },
-    TwPropertyDef {
-        name: "--tw-inset-shadow-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-invert",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-leading",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-numeric-figure",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-numeric-fraction",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-numeric-spacing",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-opacity",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-ordinal",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-outline-style",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("solid"),
-    },
-    TwPropertyDef {
-        name: "--tw-pan-x",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-pan-y",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-pinch-zoom",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-ring-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-ring-inset",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-ring-offset-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("#fff"),
-    },
-    TwPropertyDef {
-        name: "--tw-ring-offset-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0 0 #0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-ring-offset-width",
-        syntax: "<length>",
-        inherits: false,
-        initial_value: Some("0px"),
-    },
-    TwPropertyDef {
-        name: "--tw-ring-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0 0 #0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-rotate-x",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-rotate-y",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-rotate-z",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-saturate",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-scale-x",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("1"),
-    },
-    TwPropertyDef {
-        name: "--tw-scale-y",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("1"),
-    },
-    TwPropertyDef {
-        name: "--tw-scale-z",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("1"),
-    },
-    TwPropertyDef {
-        name: "--tw-scroll-snap-strictness",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("proximity"),
-    },
-    TwPropertyDef {
-        name: "--tw-sepia",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-shadow",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0 0 #0000"),
-    },
-    TwPropertyDef {
-        name: "--tw-shadow-alpha",
-        syntax: "<percentage>",
-        inherits: false,
-        initial_value: Some("100%"),
-    },
-    TwPropertyDef {
-        name: "--tw-shadow-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-skew-x",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-skew-y",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-slashed-zero",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-space-x-reverse",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-space-y-reverse",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-text-shadow-alpha",
-        syntax: "<percentage>",
-        inherits: false,
-        initial_value: Some("100%"),
-    },
-    TwPropertyDef {
-        name: "--tw-text-shadow-color",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-tracking",
-        syntax: "*",
-        inherits: false,
-        initial_value: None,
-    },
-    TwPropertyDef {
-        name: "--tw-translate-x",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-translate-y",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
-    TwPropertyDef {
-        name: "--tw-translate-z",
-        syntax: "*",
-        inherits: false,
-        initial_value: Some("0"),
-    },
+    prop("--tw-backdrop-blur", "*", None),
+    prop("--tw-backdrop-brightness", "*", None),
+    prop("--tw-backdrop-contrast", "*", None),
+    prop("--tw-backdrop-grayscale", "*", None),
+    prop("--tw-backdrop-hue-rotate", "*", None),
+    prop("--tw-backdrop-invert", "*", None),
+    prop("--tw-backdrop-opacity", "*", None),
+    prop("--tw-backdrop-saturate", "*", None),
+    prop("--tw-backdrop-sepia", "*", None),
+    prop("--tw-blur", "*", None),
+    prop("--tw-border-spacing-x", "<length>", Some("0")),
+    prop("--tw-border-spacing-y", "<length>", Some("0")),
+    prop("--tw-border-style", "*", Some("solid")),
+    prop("--tw-brightness", "*", None),
+    prop("--tw-contain-layout", "*", None),
+    prop("--tw-contain-paint", "*", None),
+    prop("--tw-contain-size", "*", None),
+    prop("--tw-contain-style", "*", None),
+    prop("--tw-content", "*", Some("\"\"")),
+    prop("--tw-contrast", "*", None),
+    prop("--tw-divide-x-reverse", "*", Some("0")),
+    prop("--tw-divide-y-reverse", "*", Some("0")),
+    prop("--tw-drop-shadow", "*", None),
+    prop("--tw-drop-shadow-alpha", "<percentage>", Some("100%")),
+    prop("--tw-drop-shadow-color", "*", None),
+    prop("--tw-drop-shadow-size", "*", None),
+    prop("--tw-duration", "*", None),
+    prop("--tw-ease", "*", None),
+    prop("--tw-font-weight", "*", None),
+    prop("--tw-gradient-from", "<color>", Some("#0000")),
+    prop(
+        "--tw-gradient-from-position",
+        "<length-percentage>",
+        Some("0%"),
+    ),
+    prop("--tw-gradient-position", "*", None),
+    prop("--tw-gradient-stops", "*", None),
+    prop("--tw-gradient-to", "<color>", Some("#0000")),
+    prop(
+        "--tw-gradient-to-position",
+        "<length-percentage>",
+        Some("100%"),
+    ),
+    prop("--tw-gradient-via", "<color>", Some("#0000")),
+    prop(
+        "--tw-gradient-via-position",
+        "<length-percentage>",
+        Some("50%"),
+    ),
+    prop("--tw-gradient-via-stops", "*", None),
+    prop("--tw-grayscale", "*", None),
+    prop("--tw-hue-rotate", "*", None),
+    prop("--tw-inset-ring-color", "*", None),
+    prop("--tw-inset-ring-shadow", "*", ZERO_SHADOW),
+    prop("--tw-inset-shadow", "*", ZERO_SHADOW),
+    prop("--tw-inset-shadow-alpha", "<percentage>", Some("100%")),
+    prop("--tw-inset-shadow-color", "*", None),
+    prop("--tw-invert", "*", None),
+    prop("--tw-leading", "*", None),
+    prop("--tw-mask-bottom", "*", MASK_GRAD),
+    prop("--tw-mask-bottom-from-color", "*", Some("black")),
+    prop("--tw-mask-bottom-from-position", "*", Some("0%")),
+    prop("--tw-mask-bottom-to-color", "*", Some("transparent")),
+    prop("--tw-mask-bottom-to-position", "*", Some("100%")),
+    prop("--tw-mask-conic", "*", MASK_GRAD),
+    prop("--tw-mask-conic-from-color", "*", Some("black")),
+    prop("--tw-mask-conic-from-position", "*", Some("0%")),
+    prop("--tw-mask-conic-position", "*", Some("0deg")),
+    prop("--tw-mask-conic-to-color", "*", Some("transparent")),
+    prop("--tw-mask-conic-to-position", "*", Some("100%")),
+    prop("--tw-mask-left", "*", MASK_GRAD),
+    prop("--tw-mask-left-from-color", "*", Some("black")),
+    prop("--tw-mask-left-from-position", "*", Some("0%")),
+    prop("--tw-mask-left-to-color", "*", Some("transparent")),
+    prop("--tw-mask-left-to-position", "*", Some("100%")),
+    prop("--tw-mask-linear", "*", MASK_GRAD),
+    prop("--tw-mask-linear-from-color", "*", Some("black")),
+    prop("--tw-mask-linear-from-position", "*", Some("0%")),
+    prop("--tw-mask-linear-position", "*", Some("0deg")),
+    prop("--tw-mask-linear-to-color", "*", Some("transparent")),
+    prop("--tw-mask-linear-to-position", "*", Some("100%")),
+    prop("--tw-mask-radial", "*", MASK_GRAD),
+    prop("--tw-mask-radial-from-color", "*", Some("black")),
+    prop("--tw-mask-radial-from-position", "*", Some("0%")),
+    prop("--tw-mask-radial-position", "*", Some("center")),
+    prop("--tw-mask-radial-shape", "*", Some("ellipse")),
+    prop("--tw-mask-radial-size", "*", Some("farthest-corner")),
+    prop("--tw-mask-radial-to-color", "*", Some("transparent")),
+    prop("--tw-mask-radial-to-position", "*", Some("100%")),
+    prop("--tw-mask-right", "*", MASK_GRAD),
+    prop("--tw-mask-right-from-color", "*", Some("black")),
+    prop("--tw-mask-right-from-position", "*", Some("0%")),
+    prop("--tw-mask-right-to-color", "*", Some("transparent")),
+    prop("--tw-mask-right-to-position", "*", Some("100%")),
+    prop("--tw-mask-top", "*", MASK_GRAD),
+    prop("--tw-mask-top-from-color", "*", Some("black")),
+    prop("--tw-mask-top-from-position", "*", Some("0%")),
+    prop("--tw-mask-top-to-color", "*", Some("transparent")),
+    prop("--tw-mask-top-to-position", "*", Some("100%")),
+    prop("--tw-numeric-figure", "*", None),
+    prop("--tw-numeric-fraction", "*", None),
+    prop("--tw-numeric-spacing", "*", None),
+    prop("--tw-opacity", "*", None),
+    prop("--tw-ordinal", "*", None),
+    prop("--tw-outline-style", "*", Some("solid")),
+    prop("--tw-pan-x", "*", None),
+    prop("--tw-pan-y", "*", None),
+    prop("--tw-pinch-zoom", "*", None),
+    prop("--tw-ring-color", "*", None),
+    prop("--tw-ring-inset", "*", None),
+    prop("--tw-ring-offset-color", "*", Some("#fff")),
+    prop("--tw-ring-offset-shadow", "*", ZERO_SHADOW),
+    prop("--tw-ring-offset-width", "<length>", Some("0px")),
+    prop("--tw-ring-shadow", "*", ZERO_SHADOW),
+    prop("--tw-rotate-x", "*", None),
+    prop("--tw-rotate-y", "*", None),
+    prop("--tw-rotate-z", "*", None),
+    prop("--tw-saturate", "*", None),
+    prop("--tw-scale-x", "*", Some("1")),
+    prop("--tw-scale-y", "*", Some("1")),
+    prop("--tw-scale-z", "*", Some("1")),
+    prop("--tw-scroll-snap-strictness", "*", Some("proximity")),
+    prop("--tw-scrollbar-thumb", "<color>", Some("#0000")),
+    prop("--tw-scrollbar-track", "<color>", Some("#0000")),
+    prop("--tw-sepia", "*", None),
+    prop("--tw-shadow", "*", ZERO_SHADOW),
+    prop("--tw-shadow-alpha", "<percentage>", Some("100%")),
+    prop("--tw-shadow-color", "*", None),
+    prop("--tw-skew-x", "*", None),
+    prop("--tw-skew-y", "*", None),
+    prop("--tw-slashed-zero", "*", None),
+    prop("--tw-space-x-reverse", "*", Some("0")),
+    prop("--tw-space-y-reverse", "*", Some("0")),
+    prop("--tw-text-shadow-alpha", "<percentage>", Some("100%")),
+    prop("--tw-text-shadow-color", "*", None),
+    prop("--tw-tracking", "*", None),
+    prop("--tw-translate-x", "*", Some("0")),
+    prop("--tw-translate-y", "*", Some("0")),
+    prop("--tw-translate-z", "*", Some("0")),
 ];
 
 /// 按属性名查找 Tailwind 4.3.5 `@property` 定义（按排序表二分查找）。
@@ -516,4 +215,17 @@ pub fn get_tw_property(name: &str) -> Option<&'static TwPropertyDef> {
         .binary_search_by_key(&name, |def| def.name)
         .ok()
         .map(|idx| &TW_PROPERTIES[idx])
+}
+
+/// 由内建 `--tw-*` 属性名列表构造一个 [`AstNode::AtRoot`] 节点。
+pub(crate) fn at_root_properties(names: &[&str]) -> AstNode {
+    let nodes = names
+        .iter()
+        .map(|name| {
+            get_tw_property(name)
+                .unwrap_or_else(|| panic!("unknown built-in Tailwind @property `{name}`"))
+                .to_at_rule()
+        })
+        .collect();
+    AstNode::AtRoot { nodes }
 }

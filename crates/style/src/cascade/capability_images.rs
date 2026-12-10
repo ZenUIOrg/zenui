@@ -267,6 +267,8 @@ fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
 }
 
 fn is_valid_gradient_stops(stops: &[CssValue], angular: bool) -> bool {
+    // CSS Images 4（与参考 Chrome 158 `CSS.supports('background-image', 'linear-gradient(red)') === true`）
+    // 允许单色标渐变，仅拒绝空色标列表与非法位置的裸过渡提示。
     if stops.is_empty() {
         return false;
     }

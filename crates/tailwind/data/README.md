@@ -4,6 +4,7 @@
 
 - 十一张 TSV 由 `extract_tables.py` 从钉住的源码提取：源文件通过 `git show <commit>:<path>` 读取，工作区的改动不影响结果。
 - `reference-vectors.tsv` 由 `extract_vectors.mjs` 用安装的 `tailwindcss@4.3.5` 运行时生成。
+- `static-utilities.tsv` 与 `utility-parity-vectors.tsv` 由 `extract_utility_vectors.mjs` 从安装的 `tailwindcss@4.3.5` 运行时提取与求值生成。
 
 ## 表
 
@@ -21,8 +22,10 @@
 | `reference-vectors.tsv` | 判定表每一行的运行时参考向量 | 安装的 `tailwindcss` 运行时 |
 | `theme.tsv` | 主题变量：块、名字、值、源码行 | `theme.css` |
 | `preflight.tsv` | preflight 声明与是否被采用为 base 原点 | `preflight.css` |
+| `static-utilities.tsv` | 全部 889 个主题无关纯静态工具的 CSS AST（顶层声明、`AtRoot` `@property`、嵌套规则与 `@media`） | 安装的 `tailwindcss` 运行时 |
+| `utility-parity-vectors.tsv` | 全部 890 静态工具、245 正功能根 + 70 负功能根、`--default-*` 主题覆写、`--tw-sort` 与多发射交错序列的离线差分向量 | 安装的 `tailwindcss` 运行时 |
 
-每张表的表头记录 `table`、`source`、`commit`、`version`、`sha256`（来源文件的摘要）、可选的 `note` 与 `columns`；行按制表符分隔，单元格里的换行写成 `\n`。`tables.rs` 的测试钉住每张表的来源文件、来源摘要与内容摘要。来源是 `packages/tailwindcss/…` 时指钉住 commit 里的 git blob；`reference-vectors.tsv` 的来源是 npm 包的构建产物 `npm:tailwindcss@4.3.5/dist/lib.mjs`，它的 `sha256` 是产物文件的摘要，不是 git blob 的出处。
+每张表的表头记录 `table`、`source`、`commit`、`version`、`sha256`（来源文件的摘要）、可选的 `note` 与 `columns`；行按制表符分隔，单元格里的换行写成 `\n`。`tables.rs` 的测试钉住每张表的来源文件、来源摘要与内容摘要。来源是 `packages/tailwindcss/…` 时指钉住 commit 里的 git blob；`reference-vectors.tsv`、`static-utilities.tsv` 与 `utility-parity-vectors.tsv` 的来源是 npm 包的构建产物 `npm:tailwindcss@4.3.5/dist/lib.mjs`，它们的 `sha256` 是产物文件的摘要，不是 git blob 的出处。
 
 ## 判定表怎么读
 
@@ -65,6 +68,7 @@
 python -I crates/tailwind/data/extract_tables.py --ref <tailwindcss 克隆> --out crates/tailwind/data
 python -I crates/tailwind/data/extract_tables.py --ref <tailwindcss 克隆> --out crates/tailwind/data --check
 cd <tools> && node <repo>/crates/tailwind/data/extract_vectors.mjs --tools <tools> --out <repo>/crates/tailwind/data [--check]
+node crates/tailwind/data/extract_utility_vectors.mjs --tools <tools> --out crates/tailwind/data [--check]
 ```
 
 `<tools>` 是仓库与参考克隆之外、装有 `tailwindcss@4.3.5` 的目录。`--check` 只比对、不写文件，任何差异以非零状态退出并打印第一处不同的行。脚本不是测试：测试只断言表自身的内部不变量（摘要、序号连续、判定表结构、向量覆盖），由 `crates/tailwind/src/tables.rs` 的测试模块执行。

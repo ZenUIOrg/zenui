@@ -25,6 +25,7 @@ use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
 
 /// 单项能力在某档位下的准入状态。
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityStatus {
     /// 当前档位已支持并可进入布局或绘制。

@@ -49,7 +49,9 @@ fn compiled_decls(ds: &mut DesignSystem, raw: &str, prop: &str) -> Vec<String> {
         .compile_candidate(raw)
         .unwrap_or_else(|| panic!("expected `{raw}` to compile"));
     let mut vals = Vec::new();
-    collect_decls(&c.nodes, prop, &mut vals);
+    for em in &c.emissions {
+        collect_decls(&em.nodes, prop, &mut vals);
+    }
     vals.into_iter().map(str::to_owned).collect()
 }
 
@@ -57,8 +59,15 @@ fn compiled_decl(ds: &mut DesignSystem, raw: &str, prop: &str) -> String {
     let c = ds
         .compile_candidate(raw)
         .unwrap_or_else(|| panic!("expected `{raw}` to compile"));
-    find_decl(&c.nodes, prop)
-        .unwrap_or_else(|| panic!("expected `{prop}` declaration in `{raw}`: {:?}", c.nodes))
+    c.emissions
+        .iter()
+        .find_map(|em| find_decl(&em.nodes, prop))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected `{prop}` declaration in `{raw}`: {:?}",
+                c.emissions
+            )
+        })
         .to_owned()
 }
 
@@ -120,7 +129,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("supports-[color:--theme(...)] should pass CURRENT");
     assert!(sup_color.supports_active(CapabilityMatrix::CURRENT));
-    assert!(!sup_color.nodes.is_empty());
+    assert!(!sup_color.is_empty());
 
     let sup_spacing = ds
         .compile_checked(
@@ -130,7 +139,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("supports-[width:--spacing(4)] should pass CURRENT");
     assert!(sup_spacing.supports_active(CapabilityMatrix::CURRENT));
-    assert!(!sup_spacing.nodes.is_empty());
+    assert!(!sup_spacing.is_empty());
 
     let arb_sup = ds
         .compile_checked(
@@ -149,7 +158,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("not-supports-[color:--theme(...)] should prune cleanly");
     assert!(!not_sup.supports_active(CapabilityMatrix::CURRENT));
-    assert!(not_sup.nodes.is_empty());
+    assert!(not_sup.is_empty());
 
     // 缺失主题项在变体 at-rule 中必须使候选编译为 `None`。
     for missing in [

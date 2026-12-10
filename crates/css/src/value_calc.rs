@@ -238,6 +238,66 @@ fn parse_round_strategy(tokens: &[SpannedToken]) -> Option<String> {
     matches!(lower.as_str(), "nearest" | "up" | "down" | "to-zero").then_some(lower)
 }
 
+fn calc_expr_has_var(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Var { .. } => true,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Dimension { .. } => false,
+        CalcExpr::Neg(inner) => calc_expr_has_var(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_expr_has_var(a) || calc_expr_has_var(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_expr_has_var),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_expr_has_var(a) || calc_expr_has_var(b) || calc_expr_has_var(c)
+        }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            CalcMathArg::Expr(e) => calc_expr_has_var(e),
+            CalcMathArg::Keyword(_) => false,
+        }),
+    }
+}
+
+/// 保守判定 `calc` 表达式是否静态确定带有量纲或百分比（不含 `var()`，且排除同量纲相除得到的无量纲比值）。
+///
+/// CSS Values 4 规定 `round(A)` / `round(<strategy>, A)` 省略步长 `B` 时默认 `B = 1`（无量纲 `<number>`），
+/// 因此静态为 `<dimension>` 或 `<percentage>` 的 `A` 必然触发类型不兼容错误。
+fn calc_expr_is_statically_dimensioned(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Dimension { .. } | CalcExpr::Percentage(_) => true,
+        CalcExpr::Neg(inner) => calc_expr_is_statically_dimensioned(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) => {
+            !calc_expr_has_var(expr)
+                && (calc_expr_is_statically_dimensioned(a)
+                    || calc_expr_is_statically_dimensioned(b))
+        }
+        CalcExpr::Div(a, b) => {
+            !calc_expr_has_var(expr)
+                && calc_expr_is_statically_dimensioned(a)
+                && !calc_expr_is_statically_dimensioned(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
+            !calc_expr_has_var(expr) && xs.iter().any(calc_expr_is_statically_dimensioned)
+        }
+        CalcExpr::Clamp(a, b, c) => {
+            !calc_expr_has_var(expr)
+                && (calc_expr_is_statically_dimensioned(a)
+                    || calc_expr_is_statically_dimensioned(b)
+                    || calc_expr_is_statically_dimensioned(c))
+        }
+        CalcExpr::MathFn { name, args } => !calc_expr_has_var(expr) && match name.as_str() {
+            "asin" | "acos" | "atan" | "atan2" => true,
+            "abs" | "round" | "mod" | "rem" | "hypot" => args.iter().any(
+                |arg| matches!(arg, CalcMathArg::Expr(e) if calc_expr_is_statically_dimensioned(e)),
+            ),
+            _ => false,
+        },
+        CalcExpr::Number(_) | CalcExpr::Const(_) | CalcExpr::Var { .. } => false,
+    }
+}
+
 /// 统一解析顶层与嵌套于 `calc()` 内部的 CSS Values 4 数学函数，并按函数签名校验参数个数与策略关键字。
 pub(crate) fn parse_math_function_depth(
     lower: &str,
@@ -276,13 +336,26 @@ pub(crate) fn parse_math_function_depth(
         "round" => (|| {
             let parts = split_top_level_commas(inner)?;
             let args = match parts.as_slice() {
-                [a] => vec![CalcMathArg::Expr(parse_calc_expr_depth(a, offset, depth)?)],
+                [a] => {
+                    let expr = parse_calc_expr_depth(a, offset, depth)?;
+                    if calc_expr_is_statically_dimensioned(&expr) {
+                        return Err(ParseError::new(
+                            "`round()` with omitted interval requires a unitless `<number>` argument",
+                            offset,
+                        ));
+                    }
+                    vec![CalcMathArg::Expr(expr)]
+                }
                 [a, b] => {
                     if let Some(kw) = parse_round_strategy(a) {
-                        vec![
-                            CalcMathArg::Keyword(kw),
-                            CalcMathArg::Expr(parse_calc_expr_depth(b, offset, depth)?),
-                        ]
+                        let expr = parse_calc_expr_depth(b, offset, depth)?;
+                        if calc_expr_is_statically_dimensioned(&expr) {
+                            return Err(ParseError::new(
+                                "`round()` with omitted interval requires a unitless `<number>` argument",
+                                offset,
+                            ));
+                        }
+                        vec![CalcMathArg::Keyword(kw), CalcMathArg::Expr(expr)]
                     } else {
                         vec![
                             CalcMathArg::Expr(parse_calc_expr_depth(a, offset, depth)?),
@@ -350,4 +423,44 @@ pub(crate) fn parse_math_function_depth(
         _ => return None,
     };
     Some(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::parse_inline_style;
+
+    #[test]
+    fn round_with_omitted_interval_rejects_static_dimensions_and_allows_numbers_or_var() {
+        for ok in [
+            "line-height: round(1.5)",
+            "line-height: round(up, 1.5)",
+            "line-height: round(to-zero, 10px / 2px)",
+            "line-height: round(sin(30deg))",
+            "line-height: round(sign(10px))",
+            "width: round(var(--x))",
+            "width: round(up, var(--x))",
+            "width: round(10px, 2px)",
+            "width: round(up, 10px, 2px)",
+            "width: round(50%, 10%)",
+        ] {
+            assert!(
+                parse_inline_style(ok).is_ok(),
+                "`{ok}` must parse cleanly under CSS Values 4"
+            );
+        }
+        for bad in [
+            "width: round(10px)",
+            "width: round(up, 10px)",
+            "width: round(nearest, 50%)",
+            "width: round(10px + 5px)",
+            "width: round(10px / 2)",
+            "width: round(abs(10px))",
+            "width: round(asin(0.5))",
+        ] {
+            assert!(
+                parse_inline_style(bad).is_err(),
+                "`{bad}` must be rejected because omitted interval B defaults to unitless 1"
+            );
+        }
+    }
 }

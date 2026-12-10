@@ -13,7 +13,9 @@ use crate::candidate::{
     Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, has_balanced_delimiters,
     parse_candidate_utility, parse_variant_with_resolver, split_top_level,
 };
-use crate::compile_util::{ThemeLookup, compile_utility, expand_theme_functions_in_at_rule};
+use crate::compile_util::{
+    ThemeLookup, compile_utility_emissions, expand_theme_functions_in_at_rule,
+};
 use crate::order::{
     AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantRegistry, VariantValue,
     VariantValueKind, compare_rule_sort, compute_property_sort,
@@ -31,28 +33,70 @@ pub const MAX_CACHED_VARIANTS: usize = 65_536;
 /// 负向（非法）变体缓存上限，防止大量非法输入挤占合法变体的排位缓存容量。
 const MAX_CACHED_INVALID_VARIANTS: usize = 4_096;
 
-/// 单条解析并展开后的 Tailwind 候选（含变体链、工具声明 AST 与排序键）。
+/// 单个候选展开出的一条独立 CSS 规则发射（对应 Tailwind 4.3.5 `compileAstNodes` 数组的一项）。
 ///
-/// S01 PR 1 产出候选的已解析 `candidate`（含变体链与 `!important`）、工具主体 AST `nodes`
-/// （对 `before:`/`after:` 在计算 `property_sort` 之后自动补齐 `content: var(--tw-content)` 声明，
-/// 与 Tailwind 4.3.5 `compileAstNodes` 一致）与 `property_sort`；将变体链下沉为完整
-/// `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配属于 S01 后续
-/// `resolve` 集成阶段。
+/// 同一候选命中静态+功能双轨或子前缀+父前缀（如 `@theme { --translate-x-4: 3rem }` 下的
+/// `translate-x-4`）时会产出多条独立发射，各自保留独立的 `nodes` 与 `property_sort`，
+/// 在整表排序（[`DesignSystem::compile_candidates`]）中可与其他候选的发射自由交错。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledEmission {
+    /// 命中的工具根名称（静态类名、功能根名或任意属性名）。
+    pub root: String,
+    /// 本条发射的工具主体 CSS AST 节点（对 `before:`/`after:` 在计算 `property_sort` 之后注入 `content`）。
+    pub nodes: Vec<AstNode>,
+    /// 本条发射独立的属性排序键（在变体注入 `content` 之前计算，供层内排序与 `get_class_order` 使用）。
+    pub property_sort: PropertySort,
+}
+
+/// 单条解析并展开后的 Tailwind 候选（1:N 发射模型）。
+///
+/// S01 PR 1 产出候选的已解析 `candidate`（含变体链与 `!important`）与全部独立规则发射
+/// `emissions`；将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports`
+/// 条件的级联装配属于 S01 后续 `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
     pub raw: String,
     /// 解析后的候选结构（含变体链与工具主体及 `!important`）。
     pub candidate: Candidate,
-    /// 展开出的工具主体 CSS AST 节点（含 `before:`/`after:` 注入的 `content` 声明）。
-    pub nodes: Vec<AstNode>,
-    /// 属性排序键（供 `get_class_order` 与层内排序使用）。
-    pub property_sort: PropertySort,
+    /// 本候选展开出的全部独立发射（若 `@supports` 变体静态裁剪为死分支，则为空）。
+    pub emissions: Vec<CompiledEmission>,
     /// 编译期从设计系统主题快照的命名断点与容器查询阈值，供 `check_capability` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
 }
 
+/// 跨候选全局排序后的一条独立规则发射（对应 Tailwind 4.3.5 `compileCandidates` 的输出项）。
+///
+/// PR 2 级联下沉阶段直接按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedEmission {
+    /// 所属原始候选类名。
+    pub raw: String,
+    /// 变体链（按书写顺序，从外到内）。
+    pub variants: Vec<Variant>,
+    /// 是否携带 `!important`。
+    pub important: bool,
+    /// 命中的工具根名称。
+    pub root: String,
+    /// 本条发射的完整排序键（变体位掩码 + 属性排序 + 自然类名）。
+    pub sort_key: RuleSortKey,
+    /// 本条发射的 CSS AST 节点。
+    pub nodes: Vec<AstNode>,
+}
+
 impl CompiledCandidate {
+    /// 判断本候选展开出的发射列表是否为空（例如经 `@supports` 静态裁剪后的死分支）。
+    pub fn is_empty(&self) -> bool {
+        self.emissions.is_empty()
+    }
+
+    /// 按发射顺序依次遍历本候选全部发射中的 CSS AST 节点。
+    pub fn all_nodes(&self) -> impl Iterator<Item = &AstNode> {
+        self.emissions
+            .iter()
+            .flat_map(|emission| emission.nodes.iter())
+    }
+
     /// 判断本候选上的所有 `@supports` 变体条件在给定能力矩阵下是否均成立。
     ///
     /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。在 [`CapabilityProfile::Current`]
@@ -68,12 +112,12 @@ impl CompiledCandidate {
         })
     }
 
-    /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与声明是否允许进入生产作者面。
+    /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与各条发射声明是否允许进入生产作者面。
     ///
     /// 校验遵循闭默认（fail-closed）原则：任一变体伪元素/任意选择器、嵌套规则选择器或
     /// 无法解析的声明都会被拒绝并返回结构化的 [`CapabilityError`]。若存在语法合法但
     /// 在当前能力矩阵下静态求值为 `false` 的 `@supports` 变体，则仅校验 `@supports` 条件
-    /// 语法并跳过死分支主体检查（配合 [`DesignSystem::compile_checked`] 静态裁剪其节点）。
+    /// 语法并跳过死分支主体检查（配合 [`DesignSystem::compile_checked`] 静态裁剪其发射）。
     ///
     /// # Errors
     ///
@@ -85,8 +129,6 @@ impl CompiledCandidate {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return Ok(());
         }
-        // 先校验所有 `@supports` 变体语法并静态求值；若任一 `@supports` 为 false，则整条候选
-        // 属于展开期裁剪的死分支，跳过其被保护的主体检查。
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
         let mut supports_cursor = 0usize;
@@ -114,8 +156,23 @@ impl CompiledCandidate {
         for variant in &self.candidate.variants {
             check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
         }
-        check_ast_nodes_capability(&self.nodes, matrix, has_dynamic_variant)?;
-        check_utility_data_type_hints(&self.candidate.utility, &self.nodes)
+        for emission in &self.emissions {
+            check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
+            check_utility_data_type_hints(&self.candidate.utility, &emission.nodes)?;
+        }
+        Ok(())
+    }
+}
+
+fn mark_nodes_important(nodes: &mut [AstNode]) {
+    for node in nodes {
+        match node {
+            AstNode::Declaration { important, .. } => *important = true,
+            AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
+                mark_nodes_important(nodes);
+            }
+            AstNode::AtRoot { .. } => {}
+        }
     }
 }
 
@@ -506,9 +563,25 @@ impl DesignSystem {
         }
     }
 
-    /// 在默认 Tailwind 4.3.5 主题之上叠加热点/语义变量覆盖（例如 `--color-brand`、`--breakpoint-tablet`）。
+    /// 在默认 Tailwind 4.3.5 主题之上叠加常规 `@theme` 变量覆盖（引用方式为 `var(--...)`）。
     pub fn with_theme_overrides(overrides: &[(&str, &str)]) -> Self {
         let theme = ThemeLookup::from_default_with_overrides(overrides);
+        let mut variants = VariantRegistry::new();
+        variants.set_breakpoints(theme.breakpoints());
+        variants.set_containers(theme.containers());
+        Self {
+            variants,
+            theme,
+            custom_utilities: HashMap::new(),
+            variant_cache: VariantCache::new(),
+            cached_variant_order: None,
+            next_cache_generation: 1,
+        }
+    }
+
+    /// 在默认 Tailwind 4.3.5 主题之上叠加 `@theme inline` 内联变量覆盖（引用时直接展开字面值）。
+    pub fn with_theme_inline_overrides(overrides: &[(&str, &str)]) -> Self {
+        let theme = ThemeLookup::from_default_with_inline_overrides(overrides);
         let mut variants = VariantRegistry::new();
         variants.set_breakpoints(theme.breakpoints());
         variants.set_containers(theme.containers());
@@ -576,7 +649,9 @@ impl DesignSystem {
 
         let (utility, important) = parse_candidate_utility(base_raw)?;
         // 确保有效工具存在（未知类名在 `parseCandidate` 阶段返回空）。
-        compile_utility(&self.theme, &self.custom_utilities, &utility, false)?;
+        if compile_utility_emissions(&self.theme, &self.custom_utilities, &utility).is_empty() {
+            return None;
+        }
         Some(Candidate {
             raw: raw.to_owned(),
             variants: parsed_variants,
@@ -687,12 +762,13 @@ impl DesignSystem {
         }
     }
 
-    /// 解析并展开单条候选类名为 [`CompiledCandidate`]。
+    /// 解析并展开单条候选类名为 1:N [`CompiledCandidate`]。
     ///
     /// 非法变体、未知工具、缺失主题断点（如 `min-foo:p-1`）或变体 at-rule 前奏中无法解析的
     /// 主题函数（如 `[@media(width>=--theme(--missing))]:p-4`）返回 `None`。
-    /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 先按工具主体计算，
-    /// 再对未显式声明 `content` 的 `before:`/`after:` 候选前置 `content: var(--tw-content)`。
+    /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：每条发射分别先按工具主体计算 `property_sort`，
+    /// 再应用 `!important`（跳过 `AtRoot`），并对未显式声明 `content` 的 `before:`/`after:`
+    /// 发射前置 `content: var(--tw-content)`。
     pub fn compile_candidate(&mut self, raw: &str) -> Option<CompiledCandidate> {
         let mut candidate = self.parse_candidate(raw)?;
         if !candidate
@@ -712,31 +788,37 @@ impl DesignSystem {
             )?);
         }
         candidate.variants = expanded_variants;
-        let compiled = compile_utility(
-            &self.theme,
-            &self.custom_utilities,
-            &candidate.utility,
-            candidate.important,
-        )?;
-        if compiled.nodes.is_empty() {
-            return None;
-        }
-        // 与 Tailwind 4.3.5 `compileAstNodes` 一致：`property_sort` 必须在变体注入 `content` 之前按单次发射计算，
-        // 避免 `before:[--foo:1]` 被注入的 `content` 或双轨静/动合并声明污染排序键。
-        let property_sort =
-            compute_property_sort(compiled.sort_nodes.as_deref().unwrap_or(&compiled.nodes));
-        let mut nodes = compiled.nodes;
-        if candidate
+        let raw_emissions =
+            compile_utility_emissions(&self.theme, &self.custom_utilities, &candidate.utility);
+        let has_before_or_after = candidate
             .variants
             .iter()
-            .any(|v| matches!(v, Variant::Static { root } if root == "before" || root == "after"))
-            && !ast_declares_tw_content(&nodes)
-        {
-            let insert_at = nodes
-                .iter()
-                .position(|n| !matches!(n, AstNode::AtRoot { .. }))
-                .unwrap_or(nodes.len());
-            nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+            .any(|v| matches!(v, Variant::Static { root } if root == "before" || root == "after"));
+        let mut emissions = Vec::with_capacity(raw_emissions.len());
+        for raw_em in raw_emissions {
+            if raw_em.nodes.is_empty() {
+                continue;
+            }
+            let property_sort = compute_property_sort(&raw_em.nodes);
+            let mut nodes = raw_em.nodes;
+            if candidate.important {
+                mark_nodes_important(&mut nodes);
+            }
+            if has_before_or_after && !ast_declares_tw_content(&nodes) {
+                let insert_at = nodes
+                    .iter()
+                    .position(|n| !matches!(n, AstNode::AtRoot { .. }))
+                    .unwrap_or(nodes.len());
+                nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+            }
+            emissions.push(CompiledEmission {
+                root: raw_em.root,
+                nodes,
+                property_sort,
+            });
+        }
+        if emissions.is_empty() {
+            return None;
         }
         let resolved_thresholds = ResolvedVariantThresholds::collect_from(
             &candidate.variants,
@@ -746,8 +828,7 @@ impl DesignSystem {
         Some(CompiledCandidate {
             raw: raw.to_owned(),
             candidate,
-            nodes,
-            property_sort,
+            emissions,
             resolved_thresholds,
         })
     }
@@ -755,7 +836,7 @@ impl DesignSystem {
     /// 编译并按 [`CapabilityMatrix`] 校验单条候选类名。
     ///
     /// 若候选携带在 `matrix` 下静态求值为 `false` 的 `@supports` 变体，返回 `Ok(Some(compiled))`
-    /// 且将其 `nodes` 静态裁剪为空（[`CompiledCandidate::supports_active`] 返回 `false`），
+    /// 且将其 `emissions` 静态裁剪为空（[`CompiledCandidate::supports_active`] 返回 `false`），
     /// 与未知类名（`Ok(None)`）及受拒能力（`Err(CapabilityError)`）明确区分。
     ///
     /// # Errors
@@ -773,65 +854,116 @@ impl DesignSystem {
         compiled.check_capability(matrix)?;
         if matrix.profile() == CapabilityProfile::Current {
             if !compiled.supports_active(matrix) {
-                compiled.nodes.clear();
+                compiled.emissions.clear();
             } else {
-                prune_inactive_supports_ast(&mut compiled.nodes, matrix);
+                for emission in &mut compiled.emissions {
+                    prune_inactive_supports_ast(&mut emission.nodes, matrix);
+                }
+                compiled.emissions.retain(|e| !e.nodes.is_empty());
             }
         }
         Ok(Some(compiled))
     }
 
-    /// 计算一组候选类名的 Tailwind 4.3.5 级联顺序（对应 `DesignSystem.getClassOrder`）。
-    ///
-    /// 未知类名或产空规则的候选返回 `None`；有效候选按 `rule-sort.tsv` 排序后给出
-    /// 升序名次 `Some(rank)`。
-    pub fn get_class_order(&mut self, classes: &[&str]) -> Vec<(String, Option<usize>)> {
-        // 1. 编译每个候选（去重后计数决定是否启用 variantOrderMap）
-        let mut compiled_map: HashMap<String, CompiledCandidate> = HashMap::new();
-        for &raw in classes {
-            if !compiled_map.contains_key(raw)
-                && let Some(compiled) = self.compile_candidate(raw)
-            {
-                compiled_map.insert(raw.to_owned(), compiled);
-            }
-        }
-
-        // 2. 与 `variant-mask` 判定表一致：仅当有效候选数 > 1 时查 variantOrderMap（按原始变体实例键查找）。
-        let variant_order_map: Option<HashMap<String, usize>> = if compiled_map.len() > 1 {
+    /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`）。
+    fn sort_compiled_emissions(
+        &mut self,
+        compiled_list: Vec<CompiledCandidate>,
+    ) -> Vec<OrderedEmission> {
+        // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
+        let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
             Some(self.ensure_variant_order().raw_order.clone())
         } else {
             None
         };
 
-        // 3. 构造每条有效候选的 RuleSortKey 并排序
-        let mut sort_keys: Vec<RuleSortKey> = compiled_map
-            .values()
-            .map(|c| {
-                let mut mask = VariantMask::empty();
-                if let Some(ref map) = variant_order_map {
-                    let parts = split_top_level(&c.raw, ':');
-                    for &raw_v in &parts[..parts.len().saturating_sub(1)] {
-                        if let Some(&rank) = map.get(raw_v) {
-                            mask.set_bit(rank);
-                        }
+        let mut ordered = Vec::new();
+        for compiled in compiled_list {
+            let mut mask = VariantMask::empty();
+            if let Some(ref map) = variant_order_map {
+                let parts = split_top_level(&compiled.raw, ':');
+                for &raw_v in &parts[..parts.len().saturating_sub(1)] {
+                    if let Some(&rank) = map.get(raw_v) {
+                        mask.set_bit(rank);
                     }
                 }
-                RuleSortKey {
-                    variant_mask: mask,
-                    properties: c.property_sort.clone(),
-                    candidate: c.raw.clone(),
-                }
-            })
-            .collect();
+            }
+            for emission in compiled.emissions {
+                let sort_key = RuleSortKey {
+                    variant_mask: mask.clone(),
+                    properties: emission.property_sort,
+                    candidate: compiled.raw.clone(),
+                };
+                ordered.push(OrderedEmission {
+                    raw: compiled.raw.clone(),
+                    variants: compiled.candidate.variants.clone(),
+                    important: compiled.candidate.important,
+                    root: emission.root,
+                    sort_key,
+                    nodes: emission.nodes,
+                });
+            }
+        }
+        ordered.sort_by(|a, z| compare_rule_sort(&a.sort_key, &z.sort_key));
+        ordered
+    }
 
-        sort_keys.sort_by(compare_rule_sort);
+    /// 编译一组候选类名并按 Tailwind 4.3.5 `compileCandidates` 规则做发射级全局排序。
+    ///
+    /// 同一候选的多条发射可与其他候选自由交错，未知或不可编译类名被忽略。
+    pub fn compile_candidates(&mut self, classes: &[&str]) -> Vec<OrderedEmission> {
+        let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut compiled_list = Vec::new();
+        for &raw in classes {
+            if seen.insert(raw)
+                && let Some(compiled) = self.compile_candidate(raw)
+            {
+                compiled_list.push(compiled);
+            }
+        }
+        self.sort_compiled_emissions(compiled_list)
+    }
 
-        let ranks: HashMap<&str, usize> = sort_keys
-            .iter()
-            .enumerate()
-            .map(|(idx, key)| (key.candidate.as_str(), idx))
-            .collect();
+    /// 编译并按 [`CapabilityMatrix`] 校验一组候选类名，返回全局排序后的活动发射列表。
+    ///
+    /// 死 `@supports` 分支会被静态裁剪掉，不进入输出序列；未知类名（如 class hook）被忽略。
+    ///
+    /// # Errors
+    ///
+    /// 任一活动候选违反能力矩阵时返回 [`CapabilityError`]。
+    pub fn compile_candidates_checked(
+        &mut self,
+        classes: &[&str],
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<OrderedEmission>, CapabilityError> {
+        let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut compiled_list = Vec::new();
+        for &raw in classes {
+            if seen.insert(raw)
+                && let Some(compiled) = self.compile_checked(raw, matrix)?
+                && !compiled.emissions.is_empty()
+            {
+                compiled_list.push(compiled);
+            }
+        }
+        Ok(self.sort_compiled_emissions(compiled_list))
+    }
 
+    /// 计算一组候选类名的 Tailwind 4.3.5 级联顺序（对应 `DesignSystem.getClassOrder`）。
+    ///
+    /// 未知类名或产空规则的候选返回 `None`；有效候选按全局发射排序后的首次出现位置
+    /// 分配升序名次 `Some(rank)`。
+    pub fn get_class_order(&mut self, classes: &[&str]) -> Vec<(String, Option<usize>)> {
+        let ordered = self.compile_candidates(classes);
+        let mut ranks: HashMap<&str, usize> = HashMap::new();
+        let mut next_rank = 0usize;
+        for emission in &ordered {
+            ranks.entry(emission.raw.as_str()).or_insert_with(|| {
+                let rank = next_rank;
+                next_rank += 1;
+                rank
+            });
+        }
         classes
             .iter()
             .map(|&raw| (raw.to_owned(), ranks.get(raw).copied()))

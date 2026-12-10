@@ -13,7 +13,7 @@ pub(crate) fn value_has_top_level_semicolon(val: &str) -> bool {
     has_top_level_semicolon(val)
 }
 
-/// 校验全部 Tailwind 内部 `--tw-*` 组合槽（穷举覆盖 `TW_PROPERTIES` 全部 79 项），
+/// 校验全部 Tailwind 内部 `--tw-*` 组合槽（穷举覆盖 `TW_PROPERTIES` 全部 127 项），
 /// 防止非法任意轴值或延后/不支持特性借自定义属性绕过 S01 门禁。
 pub(crate) fn check_tailwind_internal_prop(
     property: &str,
@@ -157,6 +157,25 @@ pub(crate) fn check_tailwind_internal_prop(
                 suggestion: None,
             },
         )),
+        "--tw-scrollbar-thumb" | "--tw-scrollbar-track" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S06",
+                reason: "custom scrollbar colors land in step S06",
+                suggestion: None,
+            },
+        )),
+        "--tw-contain-size"
+        | "--tw-contain-layout"
+        | "--tw-contain-paint"
+        | "--tw-contain-style" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S07",
+                reason: "CSS containment (`contain`) lands in step S07",
+                suggestion: None,
+            },
+        )),
         "--tw-backdrop-blur"
         | "--tw-backdrop-brightness"
         | "--tw-backdrop-contrast"
@@ -173,6 +192,60 @@ pub(crate) fn check_tailwind_internal_prop(
                 suggestion: Some(
                     "use a translucent `background-color` via `color-mix(in oklab, ...)`",
                 ),
+            },
+        )),
+        "--tw-mask-linear"
+        | "--tw-mask-radial"
+        | "--tw-mask-conic"
+        | "--tw-mask-left"
+        | "--tw-mask-right"
+        | "--tw-mask-bottom"
+        | "--tw-mask-top"
+        | "--tw-mask-linear-position"
+        | "--tw-mask-linear-from-position"
+        | "--tw-mask-linear-to-position"
+        | "--tw-mask-linear-from-color"
+        | "--tw-mask-linear-to-color"
+        | "--tw-mask-radial-from-position"
+        | "--tw-mask-radial-to-position"
+        | "--tw-mask-radial-from-color"
+        | "--tw-mask-radial-to-color"
+        | "--tw-mask-radial-shape"
+        | "--tw-mask-radial-size"
+        | "--tw-mask-radial-position"
+        | "--tw-mask-conic-position"
+        | "--tw-mask-conic-from-position"
+        | "--tw-mask-conic-to-position"
+        | "--tw-mask-conic-from-color"
+        | "--tw-mask-conic-to-color"
+        | "--tw-mask-top-from-position"
+        | "--tw-mask-top-to-position"
+        | "--tw-mask-top-from-color"
+        | "--tw-mask-top-to-color"
+        | "--tw-mask-right-from-position"
+        | "--tw-mask-right-to-position"
+        | "--tw-mask-right-from-color"
+        | "--tw-mask-right-to-color"
+        | "--tw-mask-bottom-from-position"
+        | "--tw-mask-bottom-to-position"
+        | "--tw-mask-bottom-from-color"
+        | "--tw-mask-bottom-to-color"
+        | "--tw-mask-left-from-position"
+        | "--tw-mask-left-to-position"
+        | "--tw-mask-left-from-color"
+        | "--tw-mask-left-to-color" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Deferred {
+                step: "S09",
+                reason: "CSS masking (`mask-*`) lands in step S09",
+                suggestion: None,
+            },
+        )),
+        "--tw-border-spacing-x" | "--tw-border-spacing-y" => Err(CapabilityError::new(
+            property.to_owned(),
+            CapabilityStatus::Unsupported {
+                reason: "table `border-spacing` is outside ZenUI's Flex/Grid layout model",
+                suggestion: "use `gap` in Flex or Grid containers",
             },
         )),
         "--tw-translate-z" | "--tw-rotate-x" | "--tw-rotate-y" | "--tw-rotate-z" => {

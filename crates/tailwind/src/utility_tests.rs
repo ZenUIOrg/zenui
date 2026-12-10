@@ -73,12 +73,12 @@ fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
             .unwrap_or_else(|e| panic!("valid bracket hint `{ok_bracket}` failed: {e:?}"))
             .unwrap_or_else(|| panic!("valid bracket hint `{ok_bracket}` must compile"));
         assert!(
-            compiled.nodes.iter().any(|n| matches!(
+            compiled.all_nodes().any(|n| matches!(
                 n,
                 AstNode::Declaration { value: Some(v), .. } if v == "var(--x)"
             )),
             "bracket hint prefix must be stripped to `var(--x)` for `{ok_bracket}`: {:?}",
-            compiled.nodes
+            compiled.emissions
         );
     }
     // `font-[family-name:var(--x)]` / `font-[generic-name:var(--x)]` 在 FULL_CASCADE 下可剥离，
@@ -91,7 +91,7 @@ fn enforces_lowercase_data_type_hints_and_full_bracket_hint_stripping() {
             .compile_checked(deferred_font, CapabilityMatrix::FULL_CASCADE)
             .unwrap()
             .unwrap();
-        assert!(compiled.nodes.iter().any(|n| matches!(
+        assert!(compiled.all_nodes().any(|n| matches!(
             n,
             AstNode::Declaration { property, value: Some(v), .. }
                 if property == "font-family" && v == "var(--x)"
@@ -253,7 +253,7 @@ fn enforces_fraction_aspect_parity_and_var_breakpoint_rejection() {
             .compile_checked(cand, CapabilityMatrix::CURRENT)
             .unwrap_or_else(|e| panic!("valid fraction aspect `{cand}` failed: {e:?}"))
             .unwrap_or_else(|| panic!("valid fraction aspect `{cand}` must compile"));
-        assert!(compiled.nodes.iter().any(|n| matches!(
+        assert!(compiled.all_nodes().any(|n| matches!(
             n,
             AstNode::Declaration { property, value: Some(v), .. }
                 if property == "aspect-ratio" && v == expected_ratio
@@ -410,11 +410,10 @@ fn infers_font_shadow_and_bg_arbitrary_targets_like_tailwind_v4() {
             .unwrap_or_else(|| panic!("valid font-weight `{cand}` must compile"));
         assert!(
             compiled
-                .nodes
-                .iter()
+                .all_nodes()
                 .any(|n| matches!(n, AstNode::Declaration { property, .. } if property == prop)),
             "`{cand}` must emit `{prop}`: {:?}",
-            compiled.nodes
+            compiled.emissions
         );
     }
 
@@ -450,13 +449,13 @@ fn infers_font_shadow_and_bg_arbitrary_targets_like_tailwind_v4() {
             .unwrap()
             .unwrap_or_else(|| panic!("`{cand}` must compile in FULL_CASCADE"));
         assert!(
-            compiled.nodes.iter().any(|n| matches!(
+            compiled.all_nodes().any(|n| matches!(
                 n,
                 AstNode::Declaration { property, value: Some(v), .. }
                     if property == expected_prop && v == expected_val
             )),
             "`{cand}` must emit `{expected_prop}: {expected_val}`, got {:?}",
-            compiled.nodes
+            compiled.emissions
         );
     }
 }
@@ -510,8 +509,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
         ds.compile_checked("font-[round(600)]", CapabilityMatrix::FULL_CASCADE)
             .unwrap()
             .unwrap()
-            .nodes
-            .iter()
+            .all_nodes()
             .any(|n| matches!(
                 n,
                 AstNode::Declaration { property, value: Some(v), .. }
@@ -523,7 +521,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .compile_checked(weight_cand, CapabilityMatrix::FULL_CASCADE)
             .unwrap()
             .unwrap();
-        assert!(c.nodes.iter().any(|n| matches!(
+        assert!(c.all_nodes().any(|n| matches!(
             n,
             AstNode::Declaration { property, .. } if property == "font-weight"
         )));
@@ -563,12 +561,12 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .unwrap()
             .unwrap_or_else(|| panic!("`{cand}` must compile"));
         assert!(
-            c.nodes.iter().any(|n| matches!(
+            c.all_nodes().any(|n| matches!(
                 n,
                 AstNode::Declaration { property, .. } if property == expected_prop
             )),
             "`{cand}` must emit `{expected_prop}`, got {:?}",
-            c.nodes
+            c.emissions
         );
     }
     let bg_size_ord = ds.get_class_order(&["bg-[cover,contain]", "bg-red-500"]);
@@ -599,7 +597,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
         .compile_checked("bg-grid", CapabilityMatrix::FULL_CASCADE)
         .unwrap()
         .unwrap();
-    assert!(bg_grid.nodes.iter().any(|n| matches!(
+    assert!(bg_grid.all_nodes().any(|n| matches!(
         n,
         AstNode::Declaration { property, value: Some(v), .. }
             if property == "background-image" && v == "var(--background-image-grid)"
@@ -608,7 +606,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
         .compile_checked("aspect-photo", CapabilityMatrix::CURRENT)
         .unwrap()
         .unwrap();
-    assert!(aspect_photo.nodes.iter().any(|n| matches!(
+    assert!(aspect_photo.all_nodes().any(|n| matches!(
         n,
         AstNode::Declaration { property, value: Some(v), .. }
             if property == "aspect-ratio" && v == "var(--aspect-photo)"
@@ -652,13 +650,13 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .unwrap()
             .unwrap_or_else(|| panic!("`{cand}` must compile"));
         assert!(
-            c.nodes.iter().any(|n| matches!(
+            c.all_nodes().any(|n| matches!(
                 n,
                 AstNode::Declaration { property, value: Some(v), .. }
                     if property == prop && v == val
             )),
             "`{cand}` must emit `{prop}: {val}`, got {:?}",
-            c.nodes
+            c.emissions
         );
     }
     assert!(ds.compile_candidate("shadow-inherit/50").is_none());
@@ -701,12 +699,12 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .compile_checked(cand, CapabilityMatrix::FULL_CASCADE)
             .unwrap()
             .unwrap();
-        assert!(c.nodes.iter().any(|n| matches!(
+        assert!(c.all_nodes().any(|n| matches!(
             n,
             AstNode::Declaration { property, value: Some(v), .. }
                 if property == prop && v == base_val
         )));
-        assert!(c.nodes.iter().any(|n| matches!(
+        assert!(c.all_nodes().any(|n| matches!(
             n,
             AstNode::AtRule { name, params, nodes }
                 if name == "@supports"
@@ -741,8 +739,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             .unwrap()
             .unwrap_or_else(|| panic!("`{bd}` must compile"));
         let props: Vec<&str> = c
-            .nodes
-            .iter()
+            .all_nodes()
             .filter_map(|n| match n {
                 AstNode::Declaration { property, .. } => Some(property.as_str()),
                 _ => None,
@@ -781,13 +778,13 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             .unwrap_or_else(|e| panic!("`{cand}` failed FULL_CASCADE: {e}"))
             .unwrap_or_else(|| panic!("`{cand}` returned None"));
         assert!(
-            compiled.nodes.iter().any(|n| matches!(
+            compiled.all_nodes().any(|n| matches!(
                 n,
                 AstNode::Declaration { property, value: Some(v), .. }
                     if property == prop && v == expected
             )),
             "`{cand}` expected `{prop}: {expected}`, got {:?}",
-            compiled.nodes
+            compiled.emissions
         );
     };
 
@@ -1061,7 +1058,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             .unwrap_or_else(|e| panic!("`{pruned}` unexpected err: {e}"))
             .unwrap_or_else(|| panic!("`{pruned}` must still resolve as recognized candidate"));
         assert!(
-            !c.supports_active(CapabilityMatrix::CURRENT) && c.nodes.is_empty(),
+            !c.supports_active(CapabilityMatrix::CURRENT) && c.is_empty(),
             "`{pruned}` should evaluate false and prune nodes in CURRENT"
         );
     }
@@ -1080,7 +1077,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             .unwrap_or_else(|e| panic!("`{active}` unexpected err: {e}"))
             .unwrap_or_else(|| panic!("`{active}` must compile"));
         assert!(
-            c.supports_active(CapabilityMatrix::CURRENT) && !c.nodes.is_empty(),
+            c.supports_active(CapabilityMatrix::CURRENT) && !c.is_empty(),
             "`{active}` should evaluate true and keep nodes active in CURRENT"
         );
     }
@@ -1254,7 +1251,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
     assert_decl(&mut ds, "text-[a_b:c]", "color", "a b:c");
     assert_decl(&mut custom_zero, "text-sm/0", "line-height", "0px");
     let sx0 = custom_zero.compile_candidate("space-x-0").unwrap();
-    assert!(sx0.nodes.iter().any(|n| matches!(
+    assert!(sx0.all_nodes().any(|n| matches!(
         n,
         AstNode::Rule { nodes, .. }
             if nodes.iter().any(|inner| matches!(
@@ -1265,7 +1262,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             ))
     )));
     let sy0 = custom_zero.compile_candidate("space-y-0").unwrap();
-    assert!(sy0.nodes.iter().any(|n| matches!(
+    assert!(sy0.all_nodes().any(|n| matches!(
         n,
         AstNode::Rule { nodes, .. }
             if nodes.iter().any(|inner| matches!(

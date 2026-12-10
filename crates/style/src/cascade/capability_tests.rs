@@ -1425,4 +1425,20 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             .check_stylesheet_css("@container sidebar { .inner { color: red; } }")
             .is_ok()
     );
+
+    // CSS Images 4 单色标渐变（参考 Chrome 158 `CSS.supports === true`）归类为 Deferred(S03)，非 Unsupported。
+    for single_stop in [
+        ".a { background-image: linear-gradient(red); }",
+        ".a { background-image: radial-gradient(red); }",
+        ".a { background-image: conic-gradient(red); }",
+    ] {
+        let err = CapabilityMatrix::CURRENT
+            .check_stylesheet_css(single_stop)
+            .expect_err("single-stop gradient must be deferred to S03 in CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step: "S03", .. }),
+            "`{single_stop}` expected Deferred(S03), got {:?}",
+            err.status
+        );
+    }
 }
