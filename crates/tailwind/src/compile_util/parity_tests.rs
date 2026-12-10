@@ -570,3 +570,345 @@ fn sizing_and_spacing_theme_precedence_and_keyword_overrides_match_tailwind_4_3_
     );
     assert!(parity.compile_candidate("from-10.5%").is_none());
 }
+
+#[test]
+fn custom_prop_fallbacks_filter_namespaces_and_n_helper_precedence_match_tailwind_4_3_5() {
+    // 1. CSS 自定义属性简写回退值：`(--var,fallback)`、`(type:--var,fallback)`、`/(--var,fallback)`。
+    let mut def = DesignSystem::new();
+    for (raw, prop, expected) in [
+        ("p-(--space,1rem)", "padding", "var(--space,1rem)"),
+        ("text-(length:--fs,1rem)", "font-size", "var(--fs,1rem)"),
+        ("bg-(color:--bg,red)", "background-color", "var(--bg,red)"),
+        ("p-(--pad,1px_2px)", "padding", "var(--pad,1px 2px)"),
+        ("p-(--a_b,1px_2px)", "padding", "var(--a_b,1px 2px)"),
+        (
+            "bg-red-500/(--alpha,50%)",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) var(--alpha,50%), transparent)",
+        ),
+        (
+            "p-(--x,calc(100%-1rem))",
+            "padding",
+            "var(--x,calc(100% - 1rem))",
+        ),
+    ] {
+        assert_eq!(decls(&mut def, raw, prop), vec![expected], "{raw}");
+        assert!(
+            def.compile_checked(raw, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{raw}` must pass CURRENT"
+        );
+    }
+    for bad in [
+        "p-(--x,1px;color:red)",
+        "bg-red-500/(--a;b)",
+        "p-(LENGTH:--x,1rem)",
+        "p-(--,1rem)",
+        "p-(:--x,1rem)",
+    ] {
+        assert!(def.compile_candidate(bad).is_none(), "`{bad}` must fail");
+    }
+
+    // 2. `border-bs` / `border-be` 逻辑块边与 `-translate-full` 字面 `-100%`。
+    assert_eq!(
+        decls(&mut def, "border-bs", "border-block-start-width"),
+        vec!["1px"]
+    );
+    assert_eq!(
+        decls(&mut def, "border-be-2", "border-block-end-width"),
+        vec!["2px"]
+    );
+    assert_eq!(
+        decls(&mut def, "border-bs-red-500", "border-block-start-color"),
+        vec!["var(--color-red-500)"]
+    );
+    assert!(
+        def.compile_checked("border-bs-2", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        def.compile_checked("border-bs-2", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    assert_eq!(
+        decls(&mut def, "-translate-full", "--tw-translate-x"),
+        vec!["-100%"]
+    );
+    assert_eq!(
+        decls(&mut def, "-translate-x-full", "--tw-translate-x"),
+        vec!["-100%"]
+    );
+
+    // 3. `auto-cols/rows`、`grid-cols/rows`、`col/row`、`order`、`columns`、`object`、`list`、`origin`、
+    //    `underline-offset`、`line-clamp`、`decoration`、`stroke`、`transition`、`duration`、`delay`。
+    let mut ov = DesignSystem::with_theme_overrides(&[
+        ("--grid-auto-columns-auto", "20px"),
+        ("--grid-auto-columns-fr", "2fr"),
+        ("--grid-auto-rows-min", "50px"),
+        ("--grid-template-columns-4", "repeat(2, 1fr)"),
+        ("--grid-template-rows-none", "1fr"),
+        ("--grid-column-4", "3"),
+        ("--grid-column-start-auto", "2"),
+        ("--grid-row-auto", "5"),
+        ("--order-first", "42"),
+        ("--order-none", "7"),
+        ("--columns-4", "20rem"),
+        ("--object-position-top", "50% 10%"),
+        ("--object-position-left-top", "1px 2px"),
+        ("--object-position-top-left", "3px 4px"),
+        ("--list-style-type-disc", "square"),
+        ("--transform-origin-center", "10% 20%"),
+        ("--text-underline-offset-auto", "9px"),
+        ("--line-clamp-none", "5"),
+        ("--text-decoration-thickness-thick", "4px"),
+        ("--color-2", "red"),
+        ("--stroke-width-thick", "3"),
+        ("--transition-property-colors", "color"),
+        ("--transition-property-none", "opacity"),
+        ("--transition-duration-initial", "50ms"),
+        ("--transition-duration-fast", "100ms"),
+        ("--transition-delay-short", "25ms"),
+        ("--opacity-50", "0.42"),
+        ("--opacity-12_5", "12.5%"),
+        ("--opacity-disabled", "0.35"),
+        ("--backdrop-opacity-dim", "20%"),
+        ("--blur-none", "2px"),
+        ("--backdrop-blur", "12px"),
+        ("--backdrop-blur-sm", "3px"),
+        ("--backdrop-blur-none", "1px"),
+        ("--brightness-dim", "40%"),
+        ("--backdrop-brightness-dim", "30%"),
+        ("--grayscale-0", "10%"),
+        ("--grayscale-dim", "60%"),
+        ("--hue-rotate-spin", "45deg"),
+        ("--backdrop-hue-rotate-spin", "90deg"),
+        ("--drop-shadow", "0 1px 2px red, 0 2px 4px blue"),
+        ("--drop-shadow-custom", "0 1px 2px red, 0 2px 4px blue"),
+        ("--drop-shadow-none", "0 0 3px red"),
+    ]);
+
+    for (raw, prop, expected) in [
+        (
+            "auto-cols-auto",
+            "grid-auto-columns",
+            "var(--grid-auto-columns-auto)",
+        ),
+        (
+            "auto-cols-fr",
+            "grid-auto-columns",
+            "var(--grid-auto-columns-fr)",
+        ),
+        (
+            "auto-rows-min",
+            "grid-auto-rows",
+            "var(--grid-auto-rows-min)",
+        ),
+        (
+            "grid-cols-4",
+            "grid-template-columns",
+            "var(--grid-template-columns-4)",
+        ),
+        (
+            "grid-rows-none",
+            "grid-template-rows",
+            "var(--grid-template-rows-none)",
+        ),
+        ("col-4", "grid-column", "var(--grid-column-4)"),
+        (
+            "col-start-auto",
+            "grid-column-start",
+            "var(--grid-column-start-auto)",
+        ),
+        ("row-auto", "grid-row", "var(--grid-row-auto)"),
+        ("order-first", "order", "var(--order-first)"),
+        ("columns-4", "columns", "var(--columns-4)"),
+        ("columns-xs", "columns", "var(--container-xs)"),
+        ("columns-[10rem]", "columns", "10rem"),
+        (
+            "object-top",
+            "object-position",
+            "var(--object-position-top)",
+        ),
+        (
+            "object-top-left",
+            "object-position",
+            "var(--object-position-top-left)",
+        ),
+        (
+            "list-disc",
+            "list-style-type",
+            "var(--list-style-type-disc)",
+        ),
+        (
+            "origin-center",
+            "transform-origin",
+            "var(--transform-origin-center)",
+        ),
+        (
+            "underline-offset-auto",
+            "text-underline-offset",
+            "var(--text-underline-offset-auto)",
+        ),
+        (
+            "line-clamp-none",
+            "-webkit-line-clamp",
+            "var(--line-clamp-none)",
+        ),
+        (
+            "decoration-thick",
+            "text-decoration-thickness",
+            "var(--text-decoration-thickness-thick)",
+        ),
+        ("stroke-2", "stroke", "var(--color-2)"),
+        ("stroke-thick", "stroke-width", "var(--stroke-width-thick)"),
+        (
+            "transition-colors",
+            "transition-property",
+            "var(--transition-property-colors)",
+        ),
+        (
+            "transition-none",
+            "transition-property",
+            "var(--transition-property-none)",
+        ),
+        (
+            "duration-fast",
+            "transition-duration",
+            "var(--transition-duration-fast)",
+        ),
+        (
+            "delay-short",
+            "transition-delay",
+            "var(--transition-delay-short)",
+        ),
+        ("opacity-50", "opacity", "var(--opacity-50)"),
+        ("opacity-12.5", "opacity", "var(--opacity-12_5)"),
+        ("opacity-disabled", "opacity", "var(--opacity-disabled)"),
+        (
+            "backdrop-opacity-50",
+            "--tw-backdrop-opacity",
+            "opacity(var(--opacity-50))",
+        ),
+        (
+            "backdrop-opacity-disabled",
+            "--tw-backdrop-opacity",
+            "opacity(var(--opacity-disabled))",
+        ),
+        (
+            "backdrop-opacity-dim",
+            "--tw-backdrop-opacity",
+            "opacity(var(--backdrop-opacity-dim))",
+        ),
+        ("blur-none", "--tw-blur", "blur(var(--blur-none))"),
+        (
+            "backdrop-blur",
+            "--tw-backdrop-blur",
+            "blur(var(--backdrop-blur))",
+        ),
+        (
+            "backdrop-blur-sm",
+            "--tw-backdrop-blur",
+            "blur(var(--backdrop-blur-sm))",
+        ),
+        (
+            "backdrop-blur-none",
+            "--tw-backdrop-blur",
+            "blur(var(--backdrop-blur-none))",
+        ),
+        (
+            "brightness-dim",
+            "--tw-brightness",
+            "brightness(var(--brightness-dim))",
+        ),
+        (
+            "backdrop-brightness-dim",
+            "--tw-backdrop-brightness",
+            "brightness(var(--backdrop-brightness-dim))",
+        ),
+        (
+            "grayscale-0",
+            "--tw-grayscale",
+            "grayscale(var(--grayscale-0))",
+        ),
+        (
+            "grayscale-dim",
+            "--tw-grayscale",
+            "grayscale(var(--grayscale-dim))",
+        ),
+        (
+            "hue-rotate-spin",
+            "--tw-hue-rotate",
+            "hue-rotate(var(--hue-rotate-spin))",
+        ),
+        (
+            "-hue-rotate-spin",
+            "--tw-hue-rotate",
+            "hue-rotate(calc(var(--hue-rotate-spin) * -1))",
+        ),
+        (
+            "backdrop-hue-rotate-spin",
+            "--tw-backdrop-hue-rotate",
+            "hue-rotate(var(--backdrop-hue-rotate-spin))",
+        ),
+        (
+            "drop-shadow",
+            "--tw-drop-shadow",
+            "drop-shadow(var(--drop-shadow))",
+        ),
+        (
+            "drop-shadow-custom",
+            "--tw-drop-shadow",
+            "drop-shadow(var(--drop-shadow-custom))",
+        ),
+    ] {
+        assert_eq!(decls(&mut ov, raw, prop), vec![expected], "{raw} {prop}");
+    }
+
+    // 4. 双轨发射：`order-none`、`object-left-top`、`drop-shadow-none`、`duration-initial` 保持单次发射计数。
+    assert_eq!(
+        decls(&mut ov, "order-none", "order"),
+        vec!["0", "var(--order-none)"]
+    );
+    assert_eq!(
+        ov.compile_candidate("order-none")
+            .unwrap()
+            .property_sort
+            .count,
+        1
+    );
+    assert_eq!(
+        decls(&mut ov, "object-left-top", "object-position"),
+        vec!["left top", "var(--object-position-left-top)"]
+    );
+    assert_eq!(
+        ov.compile_candidate("object-left-top")
+            .unwrap()
+            .property_sort
+            .count,
+        1
+    );
+    assert_eq!(
+        decls(&mut ov, "drop-shadow-none", "--tw-drop-shadow"),
+        vec!["drop-shadow(var(--drop-shadow-none))", " "]
+    );
+    assert_eq!(
+        ov.compile_candidate("drop-shadow-none")
+            .unwrap()
+            .property_sort
+            .count,
+        2
+    );
+    assert_eq!(
+        decls(&mut ov, "duration-initial", "--tw-duration"),
+        vec!["var(--transition-duration-initial)", "initial"]
+    );
+    assert_eq!(
+        ov.compile_candidate("duration-initial")
+            .unwrap()
+            .property_sort
+            .count,
+        1
+    );
+}

@@ -86,10 +86,6 @@ impl ThemeLookup {
         self.vars.get(name).map(String::as_str)
     }
 
-    pub(crate) fn is_inline(&self, name: &str) -> bool {
-        self.inline_vars.contains(name)
-    }
-
     pub(crate) fn is_default(&self, name: &str) -> bool {
         self.default_vars.contains(name)
     }
@@ -1106,6 +1102,31 @@ fn compile_layout_and_sizing(
         }
     }
 
+    if !negative && modifier.is_none() {
+        if full == "order-none" {
+            let mut vals = vec!["0".to_owned()];
+            if let Some(v) = theme.resolve_prefix("--order", "none") {
+                vals.push(v);
+            }
+            return single_prop_compiled("order", vals);
+        }
+        if let Some(arg) = stem.strip_prefix("object-")
+            && let Some(static_pos) = match arg {
+                "left-top" => Some("left top"),
+                "left-bottom" => Some("left bottom"),
+                "right-top" => Some("right top"),
+                "right-bottom" => Some("right bottom"),
+                _ => None,
+            }
+        {
+            let mut vals = vec![static_pos.to_owned()];
+            if let Some(v) = theme.resolve_prefix("--object-position", arg) {
+                vals.push(v);
+            }
+            return single_prop_compiled("object-position", vals);
+        }
+    }
+
     compile_layout_single(theme, negative, full, stem, modifier).map(CompiledUtility::single)
 }
 
@@ -1177,27 +1198,31 @@ fn compile_layout_single(
         };
         return Some(vec![AstNode::decl("z-index", val)]);
     }
-    if let Some(arg) = full.strip_prefix("order-") {
-        let val = match arg {
-            "first" if !negative => "-9999".to_owned(),
-            "last" if !negative => "9999".to_owned(),
-            "none" if !negative => "0".to_owned(),
-            _ if is_positive_integer(arg) => {
-                if negative {
-                    format!("-{arg}")
+    if modifier.is_none()
+        && let Some(arg) = full.strip_prefix("order-")
+    {
+        let val = match parse_candidate_value(arg)? {
+            CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+            CandidateValue::Named(n) => {
+                if let Some(v) = theme.resolve_prefix("--order", &n) {
+                    negate_css(&v, negative)
+                } else if is_positive_integer(&n) {
+                    if negative { format!("-{n}") } else { n }
+                } else if !negative {
+                    match n.as_str() {
+                        "first" => "-9999".to_owned(),
+                        "last" => "9999".to_owned(),
+                        _ => return None,
+                    }
                 } else {
-                    arg.to_owned()
+                    return None;
                 }
             }
-            _ => match parse_candidate_value(arg) {
-                Some(CandidateValue::Arbitrary { value, .. }) => negate_css(&value, negative),
-                _ => return None,
-            },
         };
         return Some(vec![AstNode::decl("order", val)]);
     }
 
-    // Grid templates / spans / start-end / placement / flex / object-position / columns
+    // Grid templates / spans / start-end / placement / flex / object-position / columns / list
     if modifier.is_none() {
         if !negative && let Some(arg) = full.strip_prefix("col-span-") {
             let val = if arg == "full" {
@@ -1225,29 +1250,28 @@ fn compile_layout_single(
             };
             return Some(vec![AstNode::decl("grid-row", val)]);
         }
-        for &(prefix, prop) in &[
-            ("col-start-", "grid-column-start"),
-            ("col-end-", "grid-column-end"),
-            ("row-start-", "grid-row-start"),
-            ("row-end-", "grid-row-end"),
-            ("col-", "grid-column"),
-            ("row-", "grid-row"),
+        for &(prefix, prop, theme_prefix) in &[
+            ("col-start-", "grid-column-start", "--grid-column-start"),
+            ("col-end-", "grid-column-end", "--grid-column-end"),
+            ("row-start-", "grid-row-start", "--grid-row-start"),
+            ("row-end-", "grid-row-end", "--grid-row-end"),
+            ("col-", "grid-column", "--grid-column"),
+            ("row-", "grid-row", "--grid-row"),
         ] {
             if let Some(arg) = stem.strip_prefix(prefix) {
-                let val = if arg == "auto" && !negative {
-                    "auto".to_owned()
-                } else if is_positive_integer(arg) {
-                    if negative {
-                        format!("-{arg}")
-                    } else {
-                        arg.to_owned()
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+                    CandidateValue::Named(n) => {
+                        if let Some(v) = theme.resolve_prefix(theme_prefix, &n) {
+                            negate_css(&v, negative)
+                        } else if is_positive_integer(&n) {
+                            if negative { format!("-{n}") } else { n }
+                        } else if n == "auto" && !negative {
+                            "auto".to_owned()
+                        } else {
+                            return None;
+                        }
                     }
-                } else if let Some(CandidateValue::Arbitrary { value, .. }) =
-                    parse_candidate_value(arg)
-                {
-                    negate_css(&value, negative)
-                } else {
-                    return None;
                 };
                 return Some(vec![AstNode::decl(prop, val)]);
             }
@@ -1278,34 +1302,54 @@ fn compile_layout_single(
                 }
             }
         }
-        if let Some(arg) = stem.strip_prefix("object-")
-            && let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
-        {
-            return Some(vec![AstNode::decl("object-position", value)]);
-        }
-        if let Some(arg) = full.strip_prefix("grid-cols-") {
+        if let Some(arg) = stem.strip_prefix("object-") {
             let val = match parse_candidate_value(arg)? {
-                CandidateValue::Named(n) if n == "none" => "none".to_owned(),
-                CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if is_strict_positive_integer(&n) => {
-                    format!("repeat({n}, minmax(0, 1fr))")
-                }
                 CandidateValue::Arbitrary { value, .. } => value,
-                CandidateValue::Named(_) => return None,
+                CandidateValue::Named(n) => {
+                    theme.resolve_prefix("--object-position", &n).or_else(|| {
+                        match n.as_str() {
+                            "center" => Some("center"),
+                            "top" => Some("top"),
+                            "bottom" => Some("bottom"),
+                            "left" => Some("left"),
+                            "right" => Some("right"),
+                            "top-left" => Some("left top"),
+                            "top-right" => Some("right top"),
+                            "bottom-left" => Some("left bottom"),
+                            "bottom-right" => Some("right bottom"),
+                            _ => None,
+                        }
+                        .map(str::to_owned)
+                    })?
+                }
             };
-            return Some(vec![AstNode::decl("grid-template-columns", val)]);
+            return Some(vec![AstNode::decl("object-position", val)]);
         }
-        if let Some(arg) = full.strip_prefix("grid-rows-") {
-            let val = match parse_candidate_value(arg)? {
-                CandidateValue::Named(n) if n == "none" => "none".to_owned(),
-                CandidateValue::Named(n) if n == "subgrid" => "subgrid".to_owned(),
-                CandidateValue::Named(n) if is_strict_positive_integer(&n) => {
-                    format!("repeat({n}, minmax(0, 1fr))")
-                }
-                CandidateValue::Arbitrary { value, .. } => value,
-                CandidateValue::Named(_) => return None,
-            };
-            return Some(vec![AstNode::decl("grid-template-rows", val)]);
+        for &(prefix, prop, theme_prefix) in &[
+            (
+                "grid-cols-",
+                "grid-template-columns",
+                "--grid-template-columns",
+            ),
+            ("grid-rows-", "grid-template-rows", "--grid-template-rows"),
+        ] {
+            if let Some(arg) = full.strip_prefix(prefix) {
+                let val = match parse_candidate_value(arg)? {
+                    CandidateValue::Arbitrary { value, .. } => value,
+                    CandidateValue::Named(n) => {
+                        if let Some(v) = theme.resolve_prefix(theme_prefix, &n) {
+                            v
+                        } else if is_strict_positive_integer(&n) {
+                            format!("repeat({n}, minmax(0, 1fr))")
+                        } else if matches!(n.as_str(), "none" | "subgrid") {
+                            n
+                        } else {
+                            return None;
+                        }
+                    }
+                };
+                return Some(vec![AstNode::decl(prop, val)]);
+            }
         }
         for &(prefix, prop, theme_prefix) in &[
             ("auto-cols-", "grid-auto-columns", "--grid-auto-columns"),
@@ -1327,7 +1371,13 @@ fn compile_layout_single(
                                 format!("calc(var(--spacing) * {n})")
                             }
                         } else {
-                            return None;
+                            match n.as_str() {
+                                "auto" => "auto".to_owned(),
+                                "min" => "min-content".to_owned(),
+                                "max" => "max-content".to_owned(),
+                                "fr" => "minmax(0, 1fr)".to_owned(),
+                                _ => return None,
+                            }
                         }
                     }
                     CandidateValue::Arbitrary { value, .. } => value,
@@ -1335,10 +1385,35 @@ fn compile_layout_single(
                 return Some(vec![AstNode::decl(prop, val)]);
             }
         }
-        if let Some(arg) = full.strip_prefix("columns-")
-            && (is_positive_integer(arg) || arg == "auto")
-        {
-            return Some(vec![AstNode::decl("columns", arg)]);
+        if let Some(arg) = full.strip_prefix("columns-") {
+            let val = match parse_candidate_value(arg)? {
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(n) => {
+                    if let Some(v) = theme.resolve_namespaces(&["--columns", "--container"], &n) {
+                        v
+                    } else if is_positive_integer(&n) || n == "auto" {
+                        n
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            return Some(vec![AstNode::decl("columns", val)]);
+        }
+        if let Some(arg) = stem.strip_prefix("list-") {
+            let val = match parse_candidate_value(arg)? {
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(n) => {
+                    if let Some(v) = theme.resolve_prefix("--list-style-type", &n) {
+                        v
+                    } else if matches!(n.as_str(), "none" | "disc" | "decimal") {
+                        n
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            return Some(vec![AstNode::decl("list-style-type", val)]);
         }
     }
 

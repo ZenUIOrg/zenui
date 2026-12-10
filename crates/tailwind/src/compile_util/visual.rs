@@ -186,6 +186,8 @@ pub(super) fn compile_borders_and_rings(
             "border-y" => Some(("border-block-style", "border-block-width")),
             "border-s" => Some(("border-inline-start-style", "border-inline-start-width")),
             "border-e" => Some(("border-inline-end-style", "border-inline-end-width")),
+            "border-bs" => Some(("border-block-start-style", "border-block-start-width")),
+            "border-be" => Some(("border-block-end-style", "border-block-end-width")),
             _ => None,
         } && modifier.is_none()
         {
@@ -219,6 +221,18 @@ pub(super) fn compile_borders_and_rings(
                 "border-inline-end-style",
                 "border-inline-end-width",
                 "border-inline-end-color",
+            ),
+            (
+                "border-bs-",
+                "border-block-start-style",
+                "border-block-start-width",
+                "border-block-start-color",
+            ),
+            (
+                "border-be-",
+                "border-block-end-style",
+                "border-block-end-width",
+                "border-block-end-color",
             ),
             (
                 "border-t-",
@@ -1052,22 +1066,27 @@ fn compile_color_and_typography_single(
         }
 
         // Line-clamp / Decoration / Underline-offset / Caret / Accent / Placeholder / Fill / Stroke
-        if let Some(arg) = full.strip_prefix("line-clamp-") {
-            if arg == "none" {
-                return Some(vec![
-                    AstNode::decl("overflow", "visible"),
-                    AstNode::decl("display", "block"),
-                    AstNode::decl("-webkit-box-orient", "horizontal"),
-                    AstNode::decl("-webkit-line-clamp", "unset"),
-                ]);
-            }
-            let clamp_val = if is_positive_integer(arg) {
-                arg.to_owned()
-            } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg)
-            {
-                value
-            } else {
-                return None;
+        if modifier.is_none()
+            && let Some(arg) = full.strip_prefix("line-clamp-")
+        {
+            let clamp_val = match parse_candidate_value(arg)? {
+                CandidateValue::Arbitrary { value, .. } => value,
+                CandidateValue::Named(n) => {
+                    if let Some(v) = theme.resolve_prefix("--line-clamp", &n) {
+                        v
+                    } else if is_positive_integer(&n) {
+                        n
+                    } else if n == "none" {
+                        return Some(vec![
+                            AstNode::decl("overflow", "visible"),
+                            AstNode::decl("display", "block"),
+                            AstNode::decl("-webkit-box-orient", "horizontal"),
+                            AstNode::decl("-webkit-line-clamp", "unset"),
+                        ]);
+                    } else {
+                        return None;
+                    }
+                }
             };
             return Some(vec![
                 AstNode::decl("overflow", "hidden"),
@@ -1077,6 +1096,27 @@ fn compile_color_and_typography_single(
             ]);
         }
         if let Some(arg) = stem.strip_prefix("decoration-") {
+            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
+            {
+                if matches!(
+                    data_type
+                        .as_deref()
+                        .or_else(|| infer_data_type(&value, &["color", "length", "percentage"])),
+                    Some("length" | "percentage")
+                ) {
+                    return modifier
+                        .is_none()
+                        .then(|| vec![AstNode::decl("text-decoration-thickness", value)]);
+                }
+                return theme
+                    .resolve_color_value_in(&["--text-decoration-color", "--color"], arg, modifier)
+                    .map(|color| vec![AstNode::decl("text-decoration-color", color)]);
+            }
+            if let Some(thickness) = theme.resolve_prefix("--text-decoration-thickness", arg) {
+                return modifier
+                    .is_none()
+                    .then(|| vec![AstNode::decl("text-decoration-thickness", thickness)]);
+            }
             if is_positive_integer(arg) {
                 return modifier.is_none().then(|| {
                     vec![AstNode::decl(
@@ -1085,20 +1125,8 @@ fn compile_color_and_typography_single(
                     )]
                 });
             }
-            if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && matches!(
-                    data_type
-                        .as_deref()
-                        .or_else(|| infer_data_type(&value, &["color", "length", "percentage"])),
-                    Some("length" | "percentage")
-                )
-            {
-                return modifier
-                    .is_none()
-                    .then(|| vec![AstNode::decl("text-decoration-thickness", value)]);
-            }
             if let Some(color) =
-                theme.resolve_color_value_in(&["--text-decoration-color", "--color"], arg, modifier)
+                theme.color_expr_in(&["--text-decoration-color", "--color"], arg, modifier)
             {
                 return Some(vec![AstNode::decl("text-decoration-color", color)]);
             }
@@ -1142,47 +1170,57 @@ fn compile_color_and_typography_single(
                     .is_none()
                     .then(|| vec![AstNode::decl("stroke", "none")]);
             }
-            if is_positive_integer(arg) {
-                return modifier
-                    .is_none()
-                    .then(|| vec![AstNode::decl("stroke-width", arg)]);
-            }
             if let Some(CandidateValue::Arbitrary { value, data_type }) = parse_candidate_value(arg)
-                && matches!(
+            {
+                if matches!(
                     data_type.as_deref().or_else(|| {
                         infer_data_type(&value, &["color", "number", "length", "percentage"])
                     }),
                     Some("number" | "length" | "percentage")
-                )
-            {
-                return modifier
-                    .is_none()
-                    .then(|| vec![AstNode::decl("stroke-width", value)]);
+                ) {
+                    return modifier
+                        .is_none()
+                        .then(|| vec![AstNode::decl("stroke-width", value)]);
+                }
+                return theme
+                    .resolve_color_value_in(&["--stroke", "--color"], arg, modifier)
+                    .map(|color| vec![AstNode::decl("stroke", color)]);
             }
-            if let Some(color) =
-                theme.resolve_color_value_in(&["--stroke", "--color"], arg, modifier)
-            {
+            if let Some(color) = theme.color_expr_in(&["--stroke", "--color"], arg, modifier) {
                 return Some(vec![AstNode::decl("stroke", color)]);
+            }
+            if modifier.is_none() {
+                if let Some(width) = theme.resolve_prefix("--stroke-width", arg) {
+                    return Some(vec![AstNode::decl("stroke-width", width)]);
+                }
+                if is_positive_integer(arg) {
+                    return Some(vec![AstNode::decl("stroke-width", arg)]);
+                }
             }
         }
     }
 
-    // Underline-offset（允许负值、auto 与任意值）
+    // Underline-offset（允许负值、主题覆写、auto 与任意值）
     if modifier.is_none()
         && let Some(arg) = stem.strip_prefix("underline-offset-")
     {
-        let val = if arg == "auto" && !negative {
-            "auto".to_owned()
-        } else if is_positive_integer(arg) {
-            if negative {
-                format!("calc({arg}px * -1)")
-            } else {
-                format!("{arg}px")
+        let val = match parse_candidate_value(arg)? {
+            CandidateValue::Arbitrary { value, .. } => negate_css(&value, negative),
+            CandidateValue::Named(n) => {
+                if let Some(v) = theme.resolve_prefix("--text-underline-offset", &n) {
+                    negate_css(&v, negative)
+                } else if is_positive_integer(&n) {
+                    if negative {
+                        format!("calc({n}px * -1)")
+                    } else {
+                        format!("{n}px")
+                    }
+                } else if n == "auto" && !negative {
+                    "auto".to_owned()
+                } else {
+                    return None;
+                }
             }
-        } else if let Some(CandidateValue::Arbitrary { value, .. }) = parse_candidate_value(arg) {
-            negate_css(&value, negative)
-        } else {
-            return None;
         };
         return Some(vec![AstNode::decl("text-underline-offset", val)]);
     }

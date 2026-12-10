@@ -89,14 +89,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "grid-flow-dense" => d("grid-auto-flow", "dense"),
         "grid-flow-row-dense" => d("grid-auto-flow", "row dense"),
         "grid-flow-col-dense" => d("grid-auto-flow", "column dense"),
-        "auto-rows-auto" => d("grid-auto-rows", "auto"),
-        "auto-rows-min" => d("grid-auto-rows", "min-content"),
-        "auto-rows-max" => d("grid-auto-rows", "max-content"),
-        "auto-rows-fr" => d("grid-auto-rows", "minmax(0, 1fr)"),
-        "auto-cols-auto" => d("grid-auto-columns", "auto"),
-        "auto-cols-min" => d("grid-auto-columns", "min-content"),
-        "auto-cols-max" => d("grid-auto-columns", "max-content"),
-        "auto-cols-fr" => d("grid-auto-columns", "minmax(0, 1fr)"),
         "items-start" => d("align-items", "flex-start"),
         "items-end" => d("align-items", "flex-end"),
         "items-center" => d("align-items", "center"),
@@ -308,9 +300,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("-webkit-hyphens", "auto"),
             AstNode::decl("hyphens", "auto"),
         ],
-        "list-none" => d("list-style-type", "none"),
-        "list-disc" => d("list-style-type", "disc"),
-        "list-decimal" => d("list-style-type", "decimal"),
         "list-inside" => d("list-style-position", "inside"),
         "list-outside" => d("list-style-position", "outside"),
 
@@ -326,15 +315,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "cursor-grabbing" => d("cursor", "grabbing"),
         "cursor-col-resize" => d("cursor", "col-resize"),
         "cursor-row-resize" => d("cursor", "row-resize"),
-        "object-center" => d("object-position", "center"),
-        "object-top" => d("object-position", "top"),
-        "object-bottom" => d("object-position", "bottom"),
-        "object-left" => d("object-position", "left"),
-        "object-right" => d("object-position", "right"),
-        "object-left-top" | "object-top-left" => d("object-position", "left top"),
-        "object-left-bottom" | "object-bottom-left" => d("object-position", "left bottom"),
-        "object-right-top" | "object-top-right" => d("object-position", "right top"),
-        "object-right-bottom" | "object-bottom-right" => d("object-position", "right bottom"),
         "bg-none" => d("background-image", "none"),
         "divide-x-reverse" => vec![
             AstNode::at_root(vec![]),
@@ -431,38 +411,19 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "appearance-auto" => d("appearance", "auto"),
         "filter" => d("filter", FILTER_VALUE),
         "filter-none" => d("filter", "none"),
-        "blur-none" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-blur", " "),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
-        "drop-shadow-none" => vec![
-            AstNode::at_root(vec![]),
-            AstNode::decl("--tw-drop-shadow", " "),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
         "grayscale" => vec![
+            AstNode::at_root(vec![]),
             AstNode::decl("--tw-grayscale", "grayscale(100%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
-        "grayscale-0" => vec![
-            AstNode::decl("--tw-grayscale", "grayscale(0%)"),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
         "invert" => vec![
+            AstNode::at_root(vec![]),
             AstNode::decl("--tw-invert", "invert(100%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
-        "invert-0" => vec![
-            AstNode::decl("--tw-invert", "invert(0%)"),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
         "sepia" => vec![
+            AstNode::at_root(vec![]),
             AstNode::decl("--tw-sepia", "sepia(100%)"),
-            AstNode::decl("filter", FILTER_VALUE),
-        ],
-        "sepia-0" => vec![
-            AstNode::decl("--tw-sepia", "sepia(0%)"),
             AstNode::decl("filter", FILTER_VALUE),
         ],
         "backdrop-filter" => vec![
@@ -471,17 +432,11 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("backdrop-filter", BACKDROP_FILTER_VALUE),
         ],
         "backdrop-filter-none" => backdrop_filter_pair("none"),
-        "backdrop-blur-none" => backdrop_filter_with_slot("--tw-backdrop-blur", " "),
         "backdrop-grayscale" => {
             backdrop_filter_with_slot("--tw-backdrop-grayscale", "grayscale(100%)")
         }
-        "backdrop-grayscale-0" => {
-            backdrop_filter_with_slot("--tw-backdrop-grayscale", "grayscale(0%)")
-        }
         "backdrop-invert" => backdrop_filter_with_slot("--tw-backdrop-invert", "invert(100%)"),
-        "backdrop-invert-0" => backdrop_filter_with_slot("--tw-backdrop-invert", "invert(0%)"),
         "backdrop-sepia" => backdrop_filter_with_slot("--tw-backdrop-sepia", "sepia(100%)"),
-        "backdrop-sepia-0" => backdrop_filter_with_slot("--tw-backdrop-sepia", "sepia(0%)"),
         "outline-solid" => vec![
             AstNode::decl("--tw-outline-style", "solid"),
             AstNode::decl("outline-style", "solid"),
@@ -506,15 +461,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "translate-none" => d("translate", "none"),
         "scale-none" => d("scale", "none"),
         "rotate-none" => d("rotate", "none"),
-        "origin-center" => d("transform-origin", "center"),
-        "origin-top" => d("transform-origin", "top"),
-        "origin-top-left" => d("transform-origin", "0 0"),
-        "origin-top-right" => d("transform-origin", "100% 0"),
-        "origin-right" => d("transform-origin", "100%"),
-        "origin-bottom" => d("transform-origin", "bottom"),
-        "origin-bottom-left" => d("transform-origin", "0 100%"),
-        "origin-bottom-right" => d("transform-origin", "100% 100%"),
-        "origin-left" => d("transform-origin", "0"),
         "transition" => vec![
             AstNode::decl(
                 "transition-property",
@@ -529,65 +475,6 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
                 "var(--tw-duration, var(--default-transition-duration))",
             ),
         ],
-        "transition-all" => vec![
-            AstNode::decl("transition-property", "all"),
-            AstNode::decl(
-                "transition-timing-function",
-                "var(--tw-ease, var(--default-transition-timing-function))",
-            ),
-            AstNode::decl(
-                "transition-duration",
-                "var(--tw-duration, var(--default-transition-duration))",
-            ),
-        ],
-        "transition-colors" => vec![
-            AstNode::decl(
-                "transition-property",
-                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to",
-            ),
-            AstNode::decl(
-                "transition-timing-function",
-                "var(--tw-ease, var(--default-transition-timing-function))",
-            ),
-            AstNode::decl(
-                "transition-duration",
-                "var(--tw-duration, var(--default-transition-duration))",
-            ),
-        ],
-        "transition-opacity" => vec![
-            AstNode::decl("transition-property", "opacity"),
-            AstNode::decl(
-                "transition-timing-function",
-                "var(--tw-ease, var(--default-transition-timing-function))",
-            ),
-            AstNode::decl(
-                "transition-duration",
-                "var(--tw-duration, var(--default-transition-duration))",
-            ),
-        ],
-        "transition-shadow" => vec![
-            AstNode::decl("transition-property", "box-shadow"),
-            AstNode::decl(
-                "transition-timing-function",
-                "var(--tw-ease, var(--default-transition-timing-function))",
-            ),
-            AstNode::decl(
-                "transition-duration",
-                "var(--tw-duration, var(--default-transition-duration))",
-            ),
-        ],
-        "transition-transform" => vec![
-            AstNode::decl("transition-property", "transform, translate, scale, rotate"),
-            AstNode::decl(
-                "transition-timing-function",
-                "var(--tw-ease, var(--default-transition-timing-function))",
-            ),
-            AstNode::decl(
-                "transition-duration",
-                "var(--tw-duration, var(--default-transition-duration))",
-            ),
-        ],
-        "transition-none" => d("transition-property", "none"),
         "will-change-auto" => d("will-change", "auto"),
         "will-change-scroll" => d("will-change", "scroll-position"),
         "will-change-contents" => d("will-change", "contents"),

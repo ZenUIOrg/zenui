@@ -430,7 +430,7 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
     );
     assert_eq!(
         decl_val(&mut ds, "-translate-y-full", "--tw-translate-y"),
-        "calc(100% * -1)"
+        "-100%"
     );
     // `before:` 自动注入 `content: var(--tw-content)`，使 `before:p-4` 排在 `before:content-['x']` 之前。
     assert_eq!(

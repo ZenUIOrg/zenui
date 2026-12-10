@@ -801,12 +801,13 @@ where
             && is_single_paren_group(mod_raw)
         {
             let inner = &mod_raw[1..mod_raw.len() - 1];
-            if !is_valid_custom_prop_ident(inner) {
+            let value = parse_custom_prop_shorthand_payload(inner)?;
+            if value.contains('{') || value.contains('}') {
                 return None;
             }
             VariantModifier {
                 arbitrary: true,
-                value: format!("var({inner})"),
+                value,
             }
         } else {
             if !is_valid_named_value(mod_raw) {
@@ -1041,6 +1042,44 @@ pub(crate) fn is_single_paren_group(s: &str) -> bool {
     depth == 0
 }
 
+fn find_top_level_char(input: &str, target: char) -> Option<usize> {
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            c if c == target && bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => {
+                return Some(idx);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn is_valid_custom_prop_ident(s: &str) -> bool {
     let Ok(tokens) = zenui_css::lexer::tokenize(s) else {
         return false;
@@ -1057,7 +1096,26 @@ fn is_valid_custom_prop_ident(s: &str) -> bool {
     )
 }
 
-/// 解析候选的值部分：`[...]`、`[type:...]`、`(--var)`、`(type:--var)` 或普通命名值。
+/// 解析 Tailwind 4 CSS 自定义属性简写主体（`--var` 或 `--var,fallback`），校验首参为合法自定义属性
+/// 且不含顶层分号或失配括号，再按 `var(<payload>)` 执行任意值解码（保留变量名下划线、解码回退值下划线）。
+fn parse_custom_prop_shorthand_payload(payload: &str) -> Option<String> {
+    if payload.is_empty()
+        || !has_balanced_delimiters(payload)
+        || zenui_css::lexer::has_top_level_semicolon(payload)
+    {
+        return None;
+    }
+    let name_part = match find_top_level_char(payload, ',') {
+        Some(comma) => &payload[..comma],
+        None => payload,
+    };
+    if !is_valid_custom_prop_ident(name_part.trim_ascii()) {
+        return None;
+    }
+    Some(decode_arbitrary_value(&format!("var({payload})")))
+}
+
+/// 解析候选的值部分：`[...]`、`[type:...]`、`(--var[,fallback])`、`(type:--var[,fallback])` 或普通命名值。
 pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     if raw.is_empty() {
         return None;
@@ -1096,22 +1154,25 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     }
     if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
         let inner = &raw[1..raw.len() - 1];
-        if is_valid_custom_prop_ident(inner) {
-            return Some(CandidateValue::Arbitrary {
-                value: format!("var({inner})"),
-                data_type: None,
+        if inner.starts_with("--") {
+            return parse_custom_prop_shorthand_payload(inner).map(|value| {
+                CandidateValue::Arbitrary {
+                    value,
+                    data_type: None,
+                }
             });
         }
-        if let Some((dtype, var_name)) = inner.split_once(':')
-            && is_valid_data_type_hint(dtype)
-            && is_valid_custom_prop_ident(var_name)
-        {
-            return Some(CandidateValue::Arbitrary {
-                value: format!("var({var_name})"),
-                data_type: Some(dtype.to_owned()),
-            });
+        let colon = find_top_level_char(inner, ':')?;
+        let dtype = &inner[..colon];
+        let payload = &inner[colon + 1..];
+        if !is_valid_data_type_hint(dtype) || !payload.starts_with("--") {
+            return None;
         }
-        return None;
+        let value = parse_custom_prop_shorthand_payload(payload)?;
+        return Some(CandidateValue::Arbitrary {
+            value,
+            data_type: Some(dtype.to_owned()),
+        });
     }
     if !is_valid_named_value(raw) {
         return None;
@@ -1303,12 +1364,10 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
         })
     } else if mod_raw.starts_with('(') && mod_raw.ends_with(')') && is_single_paren_group(mod_raw) {
         let inner = &mod_raw[1..mod_raw.len() - 1];
-        if !is_valid_custom_prop_ident(inner) {
-            return None;
-        }
+        let value = parse_custom_prop_shorthand_payload(inner)?;
         Some(CandidateModifier {
             arbitrary: true,
-            value: format!("var({inner})"),
+            value,
         })
     } else {
         if !is_valid_named_value(mod_raw) {

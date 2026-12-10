@@ -444,14 +444,21 @@ fn parse_rule_list(
                     }
                 }
                 other => {
+                    let suggestion = match profile {
+                        SelectorProfile::FullCascade => {
+                            "supported at-rules are `@media`, `@container`, `@supports`, \
+                             `@starting-style`, `@keyframes`, `@property`, and `@layer`"
+                        }
+                        SelectorProfile::Restricted => {
+                            "supported at-rules are `@media`, `@container`, `@supports`, \
+                             `@starting-style`, `@keyframes`, and `@property`"
+                        }
+                    };
                     return Err(ParseError::new(
                         format!("unsupported at-rule `@{other}`"),
                         at_offset,
                     )
-                    .with_suggestion(
-                        "supported at-rules are `@media`, `@container`, `@supports`, \
-                         `@starting-style`, `@keyframes`, and `@property`",
-                    ));
+                    .with_suggestion(suggestion));
                 }
             }
             continue;

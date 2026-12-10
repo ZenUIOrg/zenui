@@ -1081,6 +1081,14 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         ds_multi_named[1],
         (
             "--tw-drop-shadow".to_owned(),
+            "drop-shadow(var(--drop-shadow-multi))".to_owned()
+        )
+    );
+    let ds_multi_named_50 = decl_pairs(&mut custom_blur_ds, "drop-shadow-multi/50");
+    assert_eq!(
+        ds_multi_named_50[2],
+        (
+            "--tw-drop-shadow".to_owned(),
             "var(--tw-drop-shadow-size)".to_owned()
         )
     );
