@@ -881,23 +881,23 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
 /// 在主题函数展开之前，按 Tailwind 4.3.5 `supports` 变体顺序对原始 `VariantValue` 做分隔符检查、
 /// `/^[\w-]*\s*\(/` 包装判定与逻辑运算符规范化，返回 `(raw_invalid, formatted_prelude)`。
 pub(crate) fn format_raw_supports_for_expansion(val: &VariantValue) -> (bool, String) {
-    let raw_trimmed = val.value.trim_ascii();
-    if raw_trimmed.is_empty() {
+    let raw = val.value.as_str();
+    if raw.trim_ascii().is_empty() {
         return (true, String::new());
     }
-    let raw_invalid = match tokenize(raw_trimmed) {
+    let raw_invalid = match tokenize(raw) {
         Ok(toks) => has_unbalanced_or_top_level_semi(&toks),
         Err(_) => true,
     };
     let formatted = if val.kind == VariantValueKind::Named {
-        format!("({raw_trimmed}: var(--tw))")
-    } else if starts_with_supports_fn_or_paren(raw_trimmed) {
-        normalize_supports_condition_operators(raw_trimmed)
+        format!("({raw}: var(--tw))")
+    } else if starts_with_supports_fn_or_paren(raw) {
+        normalize_supports_condition_operators(raw)
     } else {
-        let with_val = if raw_trimmed.contains(':') {
-            raw_trimmed.to_owned()
+        let with_val = if raw.contains(':') {
+            raw.to_owned()
         } else {
-            format!("{raw_trimmed}: var(--tw)")
+            format!("{raw}: var(--tw)")
         };
         if with_val.starts_with('(') && with_val.ends_with(')') {
             with_val

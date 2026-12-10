@@ -1,4 +1,4 @@
-//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,692 条由钉住
+//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,699 条由钉住
 //! `tailwindcss@4.3.5` 求值生成的真值向量），覆盖：
 //! 1. 全量 890 静态工具（889 纯静态 + `container`）；
 //! 2. 全量 315 功能键（245 正根 + 70 负根）注册表完整性与多形态编译；
@@ -315,10 +315,10 @@ fn registry_covers_all_1201_tailwind_4_3_5_keys() {
     );
 }
 
-const EXPECTED_VECTOR_COUNT: usize = 3692;
+const EXPECTED_VECTOR_COUNT: usize = 3699;
 
 #[test]
-fn all_3692_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
+fn all_3699_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let vectors = utility_parity_vectors::all();
     assert_eq!(
         vectors.len(),
@@ -596,4 +596,207 @@ fn variant_parse_vs_compile_phase_and_compounds_with_lock_class_order() {
     assert!(ds.parse_variant("group-3xl").is_none());
     assert!(ds.compile_candidate("not-3xl:p-4").is_some());
     assert!(ds.compile_candidate("not-[@mediax]:p-4").is_none());
+}
+
+#[test]
+fn fi_ci_lr_qe_and_not_comma_at_rule_parity_with_tailwind_4_3_5() {
+    // 1. 空主体或含空白主体先 RTL 缓存变体再失败；含空变体或前导空白则不缓存 `[.a]`。
+    for caches_a in [
+        "[.a]:",
+        "[.a]:hover:",
+        "[.a]: ",
+        "[.a]:p-4 ",
+        "[.a]:\tp-4",
+        "[.a]:!",
+        "[.a]:!!",
+    ] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[caches_a, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(1), Some(0)],
+            "`{caches_a}` must cache `[.a]` before rejecting empty/whitespace base utility"
+        );
+    }
+    for skips_a in ["[.a]:bad:", "[.a]::p-4", " [.a]:p-4", ":p-4"] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[skips_a, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(0), Some(1)],
+            "`{skips_a}` must not cache `[.a]`"
+        );
+    }
+
+    // 2. 复合变体先递归缓存内层再校验外层 modifier（`not`/`has`/`in` 仅透传非空 modifier）。
+    for caches_x in [
+        "group-[.x]/bad$mod:p-4",
+        "group-[.x]/bad):p-4",
+        "group-[.x]/bad]:p-4",
+        "group-[.x]/:p-4",
+        "group-[.x]/[a;b]:p-4",
+        "peer-[.x]/bad$mod:p-4",
+        "peer-[.x]/[a;b]:p-4",
+        "not-[.x]/:p-4",
+        "has-[.x]/:p-4",
+        "in-[.x]/:p-4",
+        "not-group-[.x]/bad$mod:p-4",
+        "not-group-[.x]/bad):p-4",
+        "not-group-[.x]/:p-4",
+        "group-not-[.x]/bad$mod:p-4",
+    ] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[caches_x, "[&:is(.x)]:p-4", "[.x]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(1), Some(0)],
+            "`{caches_x}` must cache inner `[.x]` before rejecting outer modifier"
+        );
+    }
+    for skips_x in [
+        "not-[.x]/foo:p-4",
+        "not-[.x]/bad$mod:p-4",
+        "has-[.x]/bad$mod:p-4",
+        "in-[.x]/bad$mod:p-4",
+        "group-[.x]/a/b:p-4",
+        "group-[.x]/bad[:p-4",
+        "group-[.x]/bad(:p-4",
+    ] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[skips_x, "[&:is(.x)]:p-4", "[.x]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(0), Some(1)],
+            "`{skips_x}` must not cache inner `[.x]`"
+        );
+    }
+
+    // 3. 失衡分隔符与带 modifier 的静态变体（含 `in-range/foo`）在解析期拒绝。
+    let mut ds = DesignSystem::new();
+    for bad_variant in [
+        "hover)",
+        "hover/foo",
+        "in-range/foo",
+        "in-range/",
+        "data-open]]",
+        "data-[10px]]",
+        "min-[400px]foo",
+        "[@media(a]",
+        "group-hover/[a]b",
+    ] {
+        assert!(
+            ds.parse_variant(bad_variant).is_none(),
+            "`{bad_variant}` must fail variant parsing"
+        );
+    }
+
+    // 4. `not` 拒绝顶层逗号 `supports-[…]` 与 `@*/[a,b]`，接受未触发解包的逗号形式。
+    for rejected in [
+        "not-supports-[(a:1),_(b:2)]:p-4",
+        "not-supports-[not_(a:1),_(b:2)]:p-4",
+        "not-supports-[selector(.a),_selector(.b)]:p-4",
+        "not-supports-[_(a:1),_(b:2)]:p-4",
+        "not-not-supports-[(a:1),_(b:2)]:p-4",
+        "not-@md/[a,b]:p-4",
+        "not-@min-[400px]/[a,b]:p-4",
+        "not-@max-[400px]/[a,b]:p-4",
+        "not-@[400px]/[a,b]:p-4",
+    ] {
+        assert!(
+            ds.parse_candidate(rejected).is_some(),
+            "`{rejected}` parses"
+        );
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "`{rejected}` must fail compilation"
+        );
+    }
+    for accepted in [
+        "not-supports-[display:flex,color:red]:p-4",
+        "not-supports-[foo,bar]:p-4",
+        "not-supports-[selector(.a,_.b)]:p-4",
+        "not-supports-[((a:1),_(b:2))]:p-4",
+        "not-supports-[_not_(a:1),_(b:2)]:p-4",
+        "not-min-[1px,2px]:p-4",
+        "not-@[1px,2px]:p-4",
+        "@md/[a,b]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(accepted).is_some(),
+            "`{accepted}` must compile under FullCascade parity"
+        );
+    }
+    let mut themed_ds = DesignSystem::with_theme_overrides(&[("--my-comma-sup", "(a:1), (b:2)")]);
+    assert!(
+        themed_ds
+            .compile_candidate("not-supports-[--theme(--my-comma-sup)]:p-4")
+            .is_some()
+    );
+    assert!(
+        themed_ds
+            .compile_checked(
+                "not-supports-[--theme(--my-comma-sup)]:p-4",
+                CapabilityMatrix::CURRENT
+            )
+            .is_err()
+    );
+
+    // 5. `Qe()` 拆分：裸 `not-[@media]`/`not-[@supports]`/`not-[@container]` 与 `\n(` 编译通过，
+    // 但 `CapabilityMatrix::CURRENT` 仍闭默认拒绝；`@mediax`/`@media\nscreen` 编译拒绝。
+    for bare_qe in [
+        "not-[@media]:p-4",
+        "not-[@supports]:p-4",
+        "not-[@container]:p-4",
+        "not-[@media_]:p-4",
+        "not-not-[@media]:p-4",
+        "not-[@media\n(a)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bare_qe).is_some(),
+            "`{bare_qe}` must compile under Tailwind Qe() rules"
+        );
+        assert!(
+            ds.compile_checked(bare_qe, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{bare_qe}` must still be rejected by CapabilityMatrix::CURRENT"
+        );
+    }
+    for bad_qe in [
+        "not-[@mediax]:p-4",
+        "not-[@mediax(a)]:p-4",
+        "not-[@media\nscreen]:p-4",
+        "not-[@supportsx(a)]:p-4",
+        "not-[@containerx(a)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_qe).is_none(),
+            "`{bad_qe}` must be rejected"
+        );
+    }
+
+    // 6. 匹配括号栈 `/` 切分与 `natural_compare` 等长数字串线性跳步。
+    assert!(ds.compile_candidate("[color:red]/50/60").is_none());
+    assert!(ds.compile_candidate("[--x:a(b]/c)").is_none());
+    assert!(ds.compile_candidate("w-[a(b]/c)").is_none());
+    assert!(ds.compile_candidate("[color:rgb(1/2)]/50").is_some());
+    let big_b = format!("a{}b", "9".repeat(500));
+    let big_c = format!("a{}c", "9".repeat(500));
+    assert_eq!(crate::order::natural_compare(&big_b, &big_c), -1);
+    assert_eq!(crate::order::natural_compare(&big_b, &big_b), 0);
 }

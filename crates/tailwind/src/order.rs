@@ -38,7 +38,8 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
     const ZERO: u16 = b'0' as u16;
     const NINE: u16 = b'9' as u16;
 
-    for i in 0..min_len {
+    let mut i = 0;
+    while i < min_len {
         let a_code = a_units[i];
         let z_code = z_units[i];
         if (ZERO..=NINE).contains(&a_code) && (ZERO..=NINE).contains(&z_code) {
@@ -64,10 +65,14 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
             match a_str.cmp(&z_str) {
                 Ordering::Less => return -1,
                 Ordering::Greater => return 1,
-                Ordering::Equal => continue,
+                Ordering::Equal => {
+                    i = a_end;
+                    continue;
+                }
             }
         }
         if a_code == z_code {
+            i += 1;
             continue;
         }
         return i32::from(a_code) - i32::from(z_code);

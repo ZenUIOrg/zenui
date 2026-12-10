@@ -515,6 +515,18 @@ mod tests {
             "line-height: pow(10px + var(--x), 2)",
             "line-height: pow(2 + var(--rest))",
             "width: clamp(10px, var(--rest2))",
+            // `atan2` 同源或单侧 `percent_hint` 合法，且 `Time`/`Frequency`/`Resolution` 仅在
+            // 归约到无量纲 `<number>` 或中间复合量纲时合法（不经非法 `<time-percentage>` 节点）
+            "line-height: sin(atan2((10px + 20%) / 1px, 2))",
+            "line-height: sin(atan2((10px + 20%) / 1px, (5px + 10%) / 1px))",
+            "color: hsl(from red atan2((10px + 20%) / 1px, 2) 50% 50%)",
+            "line-height: round(10s / 1% + 5)",
+            "line-height: round(10hz / 1% + 5)",
+            "line-height: round(10dpi / 1% + 5)",
+            "line-height: round((10s * 2px + 5% * 3px) / (1px * 1s))",
+            "line-height: round((10s * 2px + 5% * 3px) / 1s / 1px)",
+            "line-height: round((10s * 2% / 2%) / 1s)",
+            "line-height: sin(atan2(10px * (10s / 1% + 5), 5px * (10s / 1% + 5)))",
         ] {
             assert!(
                 parse_inline_style(ok).is_ok(),
@@ -532,11 +544,29 @@ mod tests {
             // `sin` 拒绝带 `percent_hint` 的 `<angle>`
             "line-height: sin(10deg + 20%)",
             "line-height: sin(10deg * ((10px + 20%) / 1px))",
-            // `atan2` 遗留分类精确匹配与非相对色 `<angle>` 拒绝 `uses_percent`
+            // `atan2` 遗留分类精确匹配、冲突 `percent_hint` 及非相对色 `<angle>` 拒绝 `uses_percent`
             "line-height: sin(atan2(10px + 5%, 5px))",
+            "line-height: sin(atan2((10px + 20%) / 1px, (10deg + 20%) / 1deg))",
+            "color: hsl(from red atan2((10px + 20%) / 1px, (10deg + 20%) / 1deg) 50% 50%)",
+            "line-height: sin(atan2(10px * (10px + 20%), 10px * (10deg + 20%) / 1deg * 1px))",
             "rotate: atan2(10s + 5%, 5s + 1%)",
             "color: hsl(atan2(10px * 2%, 5px * 1%) 50% 50%)",
             "color: hsl(from red calc(10deg + 20%) 50% 50%)",
+            // 不存在 `<time-percentage>`/`<frequency-percentage>`/`<resolution-percentage>` 节点分类
+            "line-height: round((10s + 5%) / 1s)",
+            "line-height: round((10ms + 5%) / 1ms)",
+            "line-height: round((10hz + 5%) / 1hz)",
+            "line-height: round((10khz + 5%) / 1khz)",
+            "line-height: round((10dpi + 5%) / 1dpi)",
+            "line-height: round((10dppx + 5%) / 1dppx)",
+            "color: hsl(calc((10s + 5%) / 1s) 50% 50%)",
+            "color: rgb(calc(sin((10s + 5%) / 1s)) 0 0)",
+            "line-height: round((10s * ((10px + 20%) / 1px)) / 1s)",
+            "line-height: round((10hz * ((10px + 20%) / 1px)) / 1hz)",
+            "line-height: round((10dpi * ((10px + 20%) / 1px)) / 1dpi)",
+            "line-height: round((10s * 2px + 5% * 3px) / 1px / 1s)",
+            "line-height: round((10s / 1% + 5) * 1s / 1s)",
+            "line-height: round(10s, 5%)",
             // CSS Values 4 严格要求 `sqrt`/`exp` 入参为 `<number>`，故意拒绝百分比与长度百分比
             "opacity: sqrt(10%)",
             "opacity: exp(10%)",

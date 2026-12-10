@@ -112,7 +112,7 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 enum ConstUnit<'a> {
     Percent,
     /// 绝对长度，统一换算至 `px`（覆盖 `px`/`pt`/`pc`/`in`/`cm`/`mm`/`q`）。
@@ -123,6 +123,19 @@ enum ConstUnit<'a> {
     TimeMs,
     /// 相对长度（`rem`/`em`/`vw` 等），仅同单位之间静态折叠。
     Relative(&'a Unit),
+}
+
+impl PartialEq for ConstUnit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Percent, Self::Percent)
+            | (Self::AbsLenPx, Self::AbsLenPx)
+            | (Self::AngleDeg, Self::AngleDeg)
+            | (Self::TimeMs, Self::TimeMs) => true,
+            (Self::Relative(a), Self::Relative(b)) => a.as_str().eq_ignore_ascii_case(b.as_str()),
+            _ => false,
+        }
+    }
 }
 
 fn canonical_dim<'a>(value: f64, unit: &'a Unit) -> (f64, ConstUnit<'a>) {
@@ -809,5 +822,35 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
             _ => TimingStatus::Unsupported,
         },
         _ => TimingStatus::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_css::value::CalcConst;
+
+    #[test]
+    fn const_unit_relative_folds_case_insensitive_other_units_to_nan() {
+        let expr = CalcExpr::Sub(
+            Box::new(CalcExpr::Mul(
+                Box::new(CalcExpr::Const(CalcConst::Infinity)),
+                Box::new(CalcExpr::Dimension {
+                    value: 1.0,
+                    unit: Unit::Other("VMIN".to_owned()),
+                }),
+            )),
+            Box::new(CalcExpr::Mul(
+                Box::new(CalcExpr::Const(CalcConst::Infinity)),
+                Box::new(CalcExpr::Dimension {
+                    value: 1.0,
+                    unit: Unit::Other("vmin".to_owned()),
+                }),
+            )),
+        );
+        assert!(
+            !check_calc_type(&expr, CalcExpected::Length, true),
+            "`infinity * 1VMIN - infinity * 1vmin` must fold to NaN and be rejected"
+        );
     }
 }

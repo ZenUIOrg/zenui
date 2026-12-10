@@ -104,6 +104,20 @@ impl DimVec {
         non_zero <= 1
     }
 
+    /// CSS Values 4 节点分类合法性不变量：不存在 `<time-percentage>`、`<frequency-percentage>`
+    /// 或 `<resolution-percentage>` 最终分类，任何算术节点归约到单一 `Time`/`Frequency`/`Resolution`
+    /// 的 `+1` 次幂且携带 `percent_hint` 时（如 `10s + 5%`、`10s * ((10px + 20%) / 1px)`）非法；
+    /// 中间复合量纲（如 `10s * 2px + 5% * 3px`）与已抵消为无量纲 `<number>`（如 `10s / 1% + 5`）合法。
+    pub(crate) const fn is_valid_category(&self) -> bool {
+        if self.percent_hint.is_none() {
+            return true;
+        }
+        !matches!(
+            self.exponents,
+            [0, 0, 1, 0, 0, 0] | [0, 0, 0, 1, 0, 0] | [0, 0, 0, 0, 1, 0]
+        )
+    }
+
     /// 数学函数产出无量纲 `<number>` 时清空 `percent_hint`，同时保留子树 `uses_percent`。
     const fn clear_hint_if_number(mut self) -> Self {
         if self.is_number() {
@@ -221,11 +235,13 @@ fn add_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
             if a.exponents != b.exponents {
                 return None;
             }
-            Some(CalcDimType::Concrete(DimVec {
+            let out = DimVec {
                 exponents: a.exponents,
                 percent_hint: a.percent_hint,
                 uses_percent: a.uses_percent || b.uses_percent,
-            }))
+            };
+            out.is_valid_category()
+                .then_some(CalcDimType::Concrete(out))
         }
     }
 }
@@ -243,11 +259,13 @@ fn mul_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
             {
                 *slot = ea.checked_add(*eb)?;
             }
-            Some(CalcDimType::Concrete(DimVec {
+            let out = DimVec {
                 exponents,
                 percent_hint: a.percent_hint,
                 uses_percent: a.uses_percent || b.uses_percent,
-            }))
+            };
+            out.is_valid_category()
+                .then_some(CalcDimType::Concrete(out))
         }
     }
 }
@@ -264,11 +282,13 @@ fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
             {
                 *slot = ea.checked_sub(*eb)?;
             }
-            Some(CalcDimType::Concrete(DimVec {
+            let out = DimVec {
                 exponents,
                 percent_hint: a.percent_hint,
                 uses_percent: a.uses_percent || b.uses_percent,
-            }))
+            };
+            out.is_valid_category()
+                .then_some(CalcDimType::Concrete(out))
         }
     }
 }
@@ -414,17 +434,17 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                 (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
                 (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
                     if va.is_valid_final() && vb.is_valid_final() {
-                        if !(va.is_number() && vb.is_number()) {
+                        if va.is_number() && vb.is_number() {
+                            // CSS Values 4 要求 `atan2(Y, X)` 两侧量纲具有一致类型（与 `pow` 和
+                            // 复合量纲分支对齐）：拒绝冲突的 `percent_hint`（如 `Length` vs `Angle`），
+                            // 放行单侧或同源 `percent_hint`（如 `atan2((10px + 20%) / 1px, 2)`）。
+                            align_percent_hints(va, vb)?;
+                        } else if va.exponents != vb.exponents || va.percent_hint != vb.percent_hint
+                        {
                             // 两个最终非纯数维度按精确分类匹配：禁止跨参数合成提示（如 `atan2(10px, 5%)`、
-                            // `atan2(10px + 5%, 5px)`）及非长度/角度百分比混合（如 `time + %`）。
-                            if va.exponents != vb.exponents
-                                || va.percent_hint != vb.percent_hint
-                                || va
-                                    .percent_hint
-                                    .is_some_and(|h| !matches!(h, BaseDim::Length | BaseDim::Angle))
-                            {
-                                return None;
-                            }
+                            // `atan2(10px + 5%, 5px)`）；`Time`/`Frequency`/`Resolution` + `%` 已在
+                            // `DimVec::is_valid_category` 处被拒绝。
+                            return None;
                         }
                     } else {
                         // `atan2(Y, X)` 允许任意可约同构的中间复合量纲（如 `10px * 2px`、`1 / 2px`）。

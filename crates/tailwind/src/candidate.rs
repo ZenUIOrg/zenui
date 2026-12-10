@@ -9,6 +9,7 @@
 //! - 负值前缀 `-`、任意属性 `[prop:val]`、任意值 `[...]`、CSS 变量简写 `(--foo)`
 //!   与 `/modifier`（含 `/[0.31]` 与 `/(--alpha)`）。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ecma::trim_js;
@@ -89,8 +90,12 @@ pub struct Candidate {
 /// 对齐 Tailwind 4.3.5 `xt()` 256 槽分隔符栈上限，防止对抗性深层嵌套在解析期耗尽栈或触发二次路径。
 const MAX_DELIMITER_DEPTH: usize = 256;
 
-/// 检查候选或变体文本中的 `[...]`、`(...)`、`{...}` 与引号是否严格配对闭合且不超过嵌套深度上限，
+/// 检查候选或变体片段中的 `[...]`、`(...)`、`{...}` 与引号是否严格配对闭合且不超过嵌套深度上限，
 /// 拒绝多余闭括号（如 `data-open]]:p-4`、`p-4]`、`hover):p-4`、`p-[10px]]`）或错配括号。
+///
+/// 相比 Tailwind 4.3.5 `xt()` 会放行未闭合引号（`w-[a"b]`）、未闭合 `{`（`w-[a{b]`）与尾随 `\`
+/// （`w-[a\]`）并产出损坏 CSS，此处刻意保持闭默认严格闭合（同时仍允许配对嵌套在 `(...)`/`[...]`
+/// 内的 `{...}`，如 `w-[var(--a,{b})]`、`[--x:({a:1})]`）。
 pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
     let mut stack: Vec<char> = Vec::new();
     let mut quote: Option<char> = None;
@@ -270,44 +275,6 @@ pub fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-/// 在顶层从右向左查找最后一个 `/` 分隔符（忽略 `[...]`、`(...)`、`{...}` 与引号内部）。
-fn rfind_top_level_slash(input: &str) -> Option<usize> {
-    let mut bracket_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut found = None;
-
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' | '"' => quote = Some(ch),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '/' if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => found = Some(idx),
-            _ => {}
-        }
-    }
-    found
-}
-
 fn decode_underscores(s: &str, skip_underscore: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -484,7 +451,127 @@ fn parse_variant_uncached(registry: &VariantRegistry, raw: &str, depth: usize) -
     })
 }
 
-/// 解析一条变体，并通过 `resolve_inner` 回调解析复合变体的内层变体（供 `DesignSystem` 共享缓存 `Arc<Variant>`）。
+/// 1:1 移植 Tailwind 4.3.5 `pi()`（`findRoots`）：按完整名 → 右向左 `-` 切分 → 前导 `@` 顺序
+/// 枚举 `base` 在 `registry` 中命中的 `(root, value_opt)` 候选切分。
+fn collect_variant_root_splits<'a>(
+    registry: &VariantRegistry,
+    base: &'a str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut out = Vec::new();
+    if registry.get(base).is_some() {
+        out.push((base, None));
+    }
+    let mut search_end = base.len();
+    while let Some(r) = base[..search_end].rfind('-') {
+        if r == 0 {
+            break;
+        }
+        let root = &base[..r];
+        if registry.get(root).is_some() {
+            let val = &base[r + 1..];
+            if val.is_empty() || (root == "@" && registry.get("@").is_some()) {
+                break;
+            }
+            out.push((root, Some(val)));
+        }
+        search_end = r;
+    }
+    if let Some(rest) = base.strip_prefix('@')
+        && !rest.is_empty()
+        && registry.get("@").is_some()
+    {
+        out.push(("@", Some(rest)));
+    }
+    out
+}
+
+/// 1:1 移植 Tailwind 4.3.5 `lr()`（变体修饰符解析）：仅在分派到具体功能/复合变体后按需调用，
+/// 避免在复合变体递归缓存内层变体前因外层非法 modifier 提前短路。
+fn parse_variant_modifier(mod_raw: &str) -> Option<VariantModifier> {
+    if mod_raw.is_empty() {
+        return None;
+    }
+    if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
+        let inner = &mod_raw[1..mod_raw.len() - 1];
+        if inner.is_empty() || !has_balanced_delimiters(inner) {
+            return None;
+        }
+        let value = decode_arbitrary_value(inner);
+        if trim_js(&value).is_empty()
+            || has_top_level_braces(&value)
+            || zenui_css::lexer::has_top_level_semicolon(&value)
+        {
+            return None;
+        }
+        Some(VariantModifier {
+            arbitrary: true,
+            value,
+        })
+    } else if mod_raw.starts_with('(') && mod_raw.ends_with(')') && is_single_paren_group(mod_raw) {
+        let inner = &mod_raw[1..mod_raw.len() - 1];
+        let value = parse_custom_prop_shorthand_payload(inner)?;
+        Some(VariantModifier {
+            arbitrary: true,
+            value,
+        })
+    } else {
+        if !is_valid_named_value(mod_raw) {
+            return None;
+        }
+        Some(VariantModifier {
+            arbitrary: false,
+            value: mod_raw.to_owned(),
+        })
+    }
+}
+
+fn parse_bracket_variant_value(raw: &str) -> Option<VariantValue> {
+    if !is_single_bracket_group(raw) {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if inner.is_empty() || !has_balanced_delimiters(inner) {
+        return None;
+    }
+    let value = decode_arbitrary_value(inner);
+    if trim_js(&value).is_empty()
+        || has_top_level_braces(&value)
+        || zenui_css::lexer::has_top_level_semicolon(&value)
+    {
+        return None;
+    }
+    Some(VariantValue {
+        kind: VariantValueKind::Arbitrary,
+        value,
+    })
+}
+
+fn parse_paren_variant_value(raw: &str) -> Option<VariantValue> {
+    if !is_single_paren_group(raw) {
+        return None;
+    }
+    // 对齐 Tailwind 4.3.5 `ci()` 变体圆括号 CSS 变量简写（如 `supports-(--foo)`、`nth-(--foo)`）：
+    // 先校验括号平衡与下划线解码，再校验 `--` 前缀并包装为 `var(...)`。
+    let inner = &raw[1..raw.len() - 1];
+    if inner.is_empty() || !has_balanced_delimiters(inner) {
+        return None;
+    }
+    let decoded = decode_arbitrary_value(inner);
+    if trim_js(&decoded).is_empty()
+        || !decoded.starts_with("--")
+        || has_top_level_braces(&decoded)
+        || zenui_css::lexer::has_top_level_semicolon(&decoded)
+    {
+        return None;
+    }
+    Some(VariantValue {
+        kind: VariantValueKind::Arbitrary,
+        value: format!("var({decoded})"),
+    })
+}
+
+/// 1:1 移植 Tailwind 4.3.5 `ci()`：解析一条变体，并通过 `resolve_inner` 回调递归解析复合变体的
+/// 内层变体（供 `DesignSystem` 共享缓存 `Arc<Variant>` 并与上游缓存插入顺序逐项同构）。
 pub(crate) fn parse_variant_with_resolver<F>(
     registry: &VariantRegistry,
     raw: &str,
@@ -494,14 +581,14 @@ pub(crate) fn parse_variant_with_resolver<F>(
 where
     F: FnMut(&VariantRegistry, &str, usize) -> Option<Arc<Variant>>,
 {
-    if raw.is_empty() || depth > MAX_COMPOUND_DEPTH || !has_balanced_delimiters(raw) {
+    if raw.is_empty() || depth > MAX_COMPOUND_DEPTH {
         return None;
     }
 
     // 1. 任意变体 `[...]`
     if raw.starts_with('[') && raw.ends_with(']') && is_single_bracket_group(raw) {
         let inner = &raw[1..raw.len() - 1];
-        if inner.is_empty() {
+        if inner.is_empty() || !has_balanced_delimiters(inner) {
             return None;
         }
         let decoded = decode_arbitrary_value(inner);
@@ -516,240 +603,100 @@ where
         return Some(Variant::Arbitrary { selector, relative });
     }
 
-    // 2. 拆分顶层 `/modifier`（禁止同一变体内出现多个顶层 `/`；保留原始修饰符文本供 `not-`/`has-`/`in-` 透传）
-    let (base, modifier, mod_raw_opt) = if let Some(slash) = rfind_top_level_slash(raw) {
-        if rfind_top_level_slash(&raw[..slash]).is_some() {
-            return None;
-        }
-        let mod_raw = &raw[slash + 1..];
-        if mod_raw.is_empty() {
-            return None;
-        }
-        let m = if mod_raw.starts_with('[')
-            && mod_raw.ends_with(']')
-            && is_single_bracket_group(mod_raw)
-        {
-            let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-            if trim_js(&value).is_empty()
-                || has_top_level_braces(&value)
-                || zenui_css::lexer::has_top_level_semicolon(&value)
-            {
-                return None;
-            }
-            VariantModifier {
-                arbitrary: true,
-                value,
-            }
-        } else if mod_raw.starts_with('(')
-            && mod_raw.ends_with(')')
-            && is_single_paren_group(mod_raw)
-        {
-            let inner = &mod_raw[1..mod_raw.len() - 1];
-            let value = parse_custom_prop_shorthand_payload(inner)?;
-            VariantModifier {
-                arbitrary: true,
-                value,
-            }
-        } else {
-            if !is_valid_named_value(mod_raw) {
-                return None;
-            }
-            VariantModifier {
-                arbitrary: false,
-                value: mod_raw.to_owned(),
-            }
-        };
-        (&raw[..slash], Some(m), Some(mod_raw))
-    } else {
-        (raw, None, None)
-    };
+    // 2. 用与 Tailwind `F(e, "/")` 一致的匹配括号栈切分顶层 `/modifier`（不提前校验 `mod_raw`）
+    let slash_parts = split_top_level(raw, '/');
+    if slash_parts.len() > 2 {
+        return None;
+    }
+    let base = slash_parts[0];
+    let mod_raw_opt = slash_parts.get(1).copied();
 
-    // 3. 精确静态变体（不含 modifier）
-    if modifier.is_none()
-        && let Some(reg) = registry.get(base)
-        && reg.kind == VariantKind::Static
-    {
-        return Some(Variant::Static {
-            root: base.to_owned(),
-        });
-    }
-
-    // 4. 容器查询变体 `@min`、`@max`、`@`（含裸根与带值形式；`@min-`/`@max-` 尾空时回落至 `@`）
-    if base == "@min" {
-        return Some(Variant::Functional {
-            root: "@min".to_owned(),
-            value: None,
-            modifier,
-        });
-    }
-    if base == "@max" {
-        return Some(Variant::Functional {
-            root: "@max".to_owned(),
-            value: None,
-            modifier,
-        });
-    }
-    if base == "@" {
-        return Some(Variant::Functional {
-            root: "@".to_owned(),
-            value: None,
-            modifier,
-        });
-    }
-    if let Some(rest) = base.strip_prefix("@min-")
-        && !rest.is_empty()
-    {
-        let val = parse_variant_value(rest)?;
-        return Some(Variant::Functional {
-            root: "@min".to_owned(),
-            value: Some(val),
-            modifier,
-        });
-    }
-    if let Some(rest) = base.strip_prefix("@max-")
-        && !rest.is_empty()
-    {
-        let val = parse_variant_value(rest)?;
-        return Some(Variant::Functional {
-            root: "@max".to_owned(),
-            value: Some(val),
-            modifier,
-        });
-    }
-    if let Some(rest) = base.strip_prefix('@') {
-        let val = parse_variant_value(rest)?;
-        return Some(Variant::Functional {
-            root: "@".to_owned(),
-            value: Some(val),
-            modifier,
-        });
-    }
-
-    // 5. 复合变体：`not-`、`group-`、`peer-`、`in-`、`has-`
-    for compound_root in ["not", "group", "peer", "in", "has"] {
-        if let Some(rest) = base
-            .strip_prefix(compound_root)
-            .and_then(|s| s.strip_prefix('-'))
-        {
-            if rest.is_empty() {
-                return None;
-            }
-            // 与 Tailwind 4.3.5 一致：`not-`/`has-`/`in-` 将顶层 `/modifier` 透传给内层变体
-            // （如 `not-group-hover/name`、`not-@md/card`、`in-group-hover/sidebar`）；
-            // 仅 `group-*` 与 `peer-*` 在自身保留 `modifier`。
-            if let Some(mod_raw) = mod_raw_opt
-                && matches!(compound_root, "not" | "has" | "in")
-            {
-                let forwarded = format!("{rest}/{mod_raw}");
-                let inner = resolve_inner(registry, &forwarded, depth + 1)?;
-                if !registry.compounds_with(compound_root, &inner) {
-                    return None;
-                }
-                return Some(Variant::Compound {
-                    root: compound_root.to_owned(),
-                    variant: inner,
-                    modifier: None,
+    // 3. 按 `pi()` 顺序遍历注册表命中根，严格保持 static / functional / compound 阶段边界
+    for (root, val_opt) in collect_variant_root_splits(registry, base) {
+        let kind = registry.get(root)?.kind;
+        match kind {
+            VariantKind::Static => {
+                return (val_opt.is_none() && mod_raw_opt.is_none()).then(|| Variant::Static {
+                    root: root.to_owned(),
                 });
             }
-            let inner = resolve_inner(registry, rest, depth + 1)?;
-            if !registry.compounds_with(compound_root, &inner) {
-                return None;
+            VariantKind::Functional => {
+                let modifier = match mod_raw_opt {
+                    None => None,
+                    Some(m) => Some(parse_variant_modifier(m)?),
+                };
+                let Some(val_raw) = val_opt else {
+                    return Some(Variant::Functional {
+                        root: root.to_owned(),
+                        value: None,
+                        modifier,
+                    });
+                };
+                if val_raw.ends_with(']') {
+                    if !val_raw.starts_with('[') {
+                        continue;
+                    }
+                    let val = parse_bracket_variant_value(val_raw)?;
+                    return Some(Variant::Functional {
+                        root: root.to_owned(),
+                        value: Some(val),
+                        modifier,
+                    });
+                }
+                if val_raw.ends_with(')') {
+                    if !val_raw.starts_with('(') {
+                        continue;
+                    }
+                    let val = parse_paren_variant_value(val_raw)?;
+                    return Some(Variant::Functional {
+                        root: root.to_owned(),
+                        value: Some(val),
+                        modifier,
+                    });
+                }
+                if !is_valid_named_value(val_raw) {
+                    continue;
+                }
+                return Some(Variant::Functional {
+                    root: root.to_owned(),
+                    value: Some(VariantValue {
+                        kind: VariantValueKind::Named,
+                        value: val_raw.to_owned(),
+                    }),
+                    modifier,
+                });
             }
-            return Some(Variant::Compound {
-                root: compound_root.to_owned(),
-                variant: inner,
-                modifier,
-            });
-        }
-    }
-
-    // 6. 功能变体（按最长前缀优先匹配，防止 `nth-last-` 被 `nth-` 抢先）。
-    // 对齐 Tailwind 4.3.5 解析/编译阶段分离：解析期仅校验词法形态（接受裸根、任意合法命名值与
-    // 合法修饰符并允许缓存）；裸根、禁止 modifier、`data`/`aria` 选择器与 `nth*` 整数语义
-    // 统一在编译期 `variant_is_compilable_in` 拒绝。
-    const FUNCTIONAL_ROOTS: &[&str] = &[
-        "nth-last-of-type",
-        "nth-of-type",
-        "nth-last",
-        "supports",
-        "aria",
-        "data",
-        "nth",
-        "min",
-        "max",
-    ];
-    for &func_root in FUNCTIONAL_ROOTS {
-        if base == func_root {
-            return Some(Variant::Functional {
-                root: func_root.to_owned(),
-                value: None,
-                modifier,
-            });
-        }
-        if let Some(rest) = base
-            .strip_prefix(func_root)
-            .and_then(|s| s.strip_prefix('-'))
-        {
-            let val = parse_variant_value(rest)?;
-            return Some(Variant::Functional {
-                root: func_root.to_owned(),
-                value: Some(val),
-                modifier,
-            });
+            VariantKind::Compound => {
+                let inner_base = val_opt?;
+                // 对齐 Tailwind `ci()` 的 JS 真值透传：`not`/`has`/`in` 仅当 `mod_raw` 非空时
+                // 拼入内层；空后缀（如 `not-[.x]/`）不透传，先递归缓存内层再因 `lr("")` 失败。
+                let (inner_raw, remaining_mod): (Cow<'_, str>, Option<&str>) = if let Some(m) =
+                    mod_raw_opt
+                    && !m.is_empty()
+                    && matches!(root, "not" | "has" | "in")
+                {
+                    (Cow::Owned(format!("{inner_base}/{m}")), None)
+                } else {
+                    (Cow::Borrowed(inner_base), mod_raw_opt)
+                };
+                let inner = resolve_inner(registry, &inner_raw, depth + 1)?;
+                if !registry.compounds_with(root, &inner) {
+                    return None;
+                }
+                let modifier = match remaining_mod {
+                    None => None,
+                    Some(m) => Some(parse_variant_modifier(m)?),
+                };
+                return Some(Variant::Compound {
+                    root: root.to_owned(),
+                    variant: inner,
+                    modifier,
+                });
+            }
         }
     }
 
     None
-}
-
-fn parse_variant_value(raw: &str) -> Option<VariantValue> {
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with('[') && raw.ends_with(']') && is_single_bracket_group(raw) {
-        let inner = &raw[1..raw.len() - 1];
-        if inner.is_empty() {
-            return None;
-        }
-        let value = decode_arbitrary_value(inner);
-        if trim_js(&value).is_empty()
-            || has_top_level_braces(&value)
-            || zenui_css::lexer::has_top_level_semicolon(&value)
-        {
-            return None;
-        }
-        Some(VariantValue {
-            kind: VariantValueKind::Arbitrary,
-            value,
-        })
-    } else if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
-        // 对齐 Tailwind 4.3.5 `ci()` 变体圆括号 CSS 变量简写（如 `supports-(--foo)`、`nth-(--foo)`）：
-        // 先经 `decode_arbitrary_value` 解码下划线，再校验 `--` 前缀并包装为 `var(...)`。
-        let inner = &raw[1..raw.len() - 1];
-        if inner.is_empty() {
-            return None;
-        }
-        let decoded = decode_arbitrary_value(inner);
-        if trim_js(&decoded).is_empty()
-            || !decoded.starts_with("--")
-            || has_top_level_braces(&decoded)
-            || zenui_css::lexer::has_top_level_semicolon(&decoded)
-        {
-            return None;
-        }
-        Some(VariantValue {
-            kind: VariantValueKind::Arbitrary,
-            value: format!("var({decoded})"),
-        })
-    } else {
-        if !is_valid_named_value(raw) {
-            return None;
-        }
-        Some(VariantValue {
-            kind: VariantValueKind::Named,
-            value: raw.to_owned(),
-        })
-    }
 }
 
 /// 判断 `[...]` 是否恰好是一个完整的配对括号块（避免 `[a]:[b]` 误判为单个块）。
@@ -963,12 +910,12 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
 ///
 /// 任一变体非法、超出深度/层数上限或主体为空时返回 `None`。
 pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidate> {
-    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw.is_empty() {
         return None;
     }
     let parts = split_top_level(raw, ':');
     let (&base_raw, variant_strs) = parts.split_last()?;
-    if base_raw.is_empty() || variant_strs.len() > MAX_VARIANT_STACK {
+    if variant_strs.len() > MAX_VARIANT_STACK {
         return None;
     }
 
@@ -989,7 +936,10 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
 
 /// 解析去掉变体前缀后的工具主体与 `!important` 标记（供 `DesignSystem::parse_candidate` 复用）。
 pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidate, bool)> {
-    if !has_balanced_delimiters(base_raw) {
+    if base_raw.is_empty()
+        || base_raw.bytes().any(|b| b.is_ascii_whitespace())
+        || !has_balanced_delimiters(base_raw)
+    {
         return None;
     }
     // 处理前置 `!` 与后置 `!`
@@ -1004,19 +954,21 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         return None;
     }
 
+    // 用匹配括号栈统一拆分顶层 `/modifier`（拒绝双顶层 `/`）
+    let slash_parts = split_top_level(base, '/');
+    if slash_parts.len() > 2 {
+        return None;
+    }
+    let lhs = slash_parts[0];
+    let mod_raw_opt = slash_parts.get(1).copied();
+
     // 任意属性 `[prop:val]` 或带透明度修饰符的 `[prop:val]/50`
-    let (arb_base, arb_modifier) = if let Some(slash) = rfind_top_level_slash(base) {
-        let lhs = &base[..slash];
-        if lhs.starts_with('[') && lhs.ends_with(']') && is_single_bracket_group(lhs) {
-            (lhs, Some(parse_candidate_modifier(&base[slash + 1..])?))
-        } else {
-            (base, None)
-        }
-    } else {
-        (base, None)
-    };
-    if arb_base.starts_with('[') && arb_base.ends_with(']') && is_single_bracket_group(arb_base) {
-        let inner = &arb_base[1..arb_base.len() - 1];
+    if lhs.starts_with('[') && lhs.ends_with(']') && is_single_bracket_group(lhs) {
+        let arb_modifier = match mod_raw_opt {
+            None => None,
+            Some(m) => Some(parse_candidate_modifier(m)?),
+        };
+        let inner = &lhs[1..lhs.len() - 1];
         let (prop, val) = inner.split_once(':')?;
         let prop = prop.trim_ascii();
         if prop.is_empty()
@@ -1053,14 +1005,14 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         (false, base)
     };
 
-    let (stem, modifier) = if let Some(slash) = rfind_top_level_slash(body) {
-        if rfind_top_level_slash(&body[..slash]).is_some() {
-            return None;
-        }
-        let m = parse_candidate_modifier(&body[slash + 1..])?;
-        (body[..slash].to_owned(), Some(m))
+    let stem = if negative {
+        lhs.strip_prefix('-')?.to_owned()
     } else {
-        (body.to_owned(), None)
+        lhs.to_owned()
+    };
+    let modifier = match mod_raw_opt {
+        None => None,
+        Some(m) => Some(parse_candidate_modifier(m)?),
     };
     if zenui_css::lexer::has_top_level_semicolon(&stem) {
         return None;

@@ -337,11 +337,17 @@ fn expand_variant_theme_functions(
             selector,
             relative: false,
         } => {
-            if let Some(prefix_end) = split_conditional_at_rule_prefix(selector) {
+            if let Some((name, params, split_at)) = split_at_rule_qe(selector)
+                && matches!(
+                    name,
+                    "@media" | "@custom-media" | "@container" | "@supports"
+                )
+                && !params.is_empty()
+            {
                 let expanded_params =
-                    expand_theme_functions_in_at_rule(theme, &selector[prefix_end..])?;
-                let mut rebuilt = String::with_capacity(prefix_end + expanded_params.len());
-                rebuilt.push_str(&selector[..prefix_end]);
+                    expand_theme_functions_in_at_rule(theme, &selector[split_at..])?;
+                let mut rebuilt = String::with_capacity(split_at + expanded_params.len());
+                rebuilt.push_str(&selector[..split_at]);
                 rebuilt.push_str(&expanded_params);
                 return Some(Variant::Arbitrary {
                     selector: rebuilt,
@@ -398,17 +404,24 @@ fn expand_variant_theme_functions(
     }
 }
 
-/// 对应 Tailwind 4.3.5 `Q`/`Qe`/`Me`：仅在字节偏移 0 处精确匹配小写 `@media`/`@custom-media`/
-/// `@container`/`@supports` 且紧跟 `(`、空格或制表符时才进入 at-rule 前奏主题函数展开。
-fn split_conditional_at_rule_prefix(selector: &str) -> Option<usize> {
-    for kw in ["@media", "@custom-media", "@container", "@supports"] {
-        if let Some(rest) = selector.strip_prefix(kw)
-            && matches!(rest.as_bytes().first(), Some(b'(' | b' ' | b'\t'))
-        {
-            return Some(kw.len());
-        }
+/// 对应 Tailwind 4.3.5 `Qe(e)`：从字节偏移 5 起扫描首个 `' '` / `'\t'` / `'('` 拆分
+/// `(name, params)` 并执行 ECMA-262 `trim`，同时返回原始拆分偏移供主题函数展开重建。
+fn split_at_rule_qe(selector: &str) -> Option<(&str, &str, usize)> {
+    if !selector.starts_with('@') {
+        return None;
     }
-    None
+    let bytes = selector.as_bytes();
+    let split_at = if bytes.len() > 5 {
+        bytes[5..]
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\t' | b'('))
+            .map_or(bytes.len(), |rel| 5 + rel)
+    } else {
+        bytes.len()
+    };
+    let name = crate::ecma::trim_js(&selector[..split_at]);
+    let params = crate::ecma::trim_js(&selector[split_at..]);
+    Some((name, params, split_at))
 }
 
 fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {
@@ -448,20 +461,12 @@ fn selector_tokens_have_pseudo_element(selector: &str) -> bool {
     })
 }
 
-/// 返回可被 `not-*` 复合的精确小写 `@media`/`@supports`/`@container` 任意变体参数切片；
-/// 其余 `@` 规则（如 `@starting-style`、`@layer`、`@keyframes`、`@MEDIA`）返回 `None`。
+/// 返回可被 `not-*` 复合的精确小写 `@media`/`@supports`/`@container` 任意变体参数切片
+/// （含裸 `not-[@media]`/`not-[@supports]`/`not-[@container]`，返回 `Some("")`）；
+/// 其余 `@` 规则（如 `@starting-style`、`@layer`、`@keyframes`、`@MEDIA`、`@mediax`）返回 `None`。
 pub(crate) fn compoundable_at_rule_params(selector: &str) -> Option<&str> {
-    for kw in ["@media", "@supports", "@container"] {
-        if let Some(rest) = selector.strip_prefix(kw)
-            && rest
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
-        {
-            return Some(rest);
-        }
-    }
-    None
+    let (name, params, _) = split_at_rule_qe(selector)?;
+    matches!(name, "@media" | "@supports" | "@container").then_some(params)
 }
 
 fn variant_contains_hover(v: &Variant) -> bool {
@@ -484,17 +489,32 @@ pub(crate) fn variant_has_not_over_hover(v: &Variant) -> bool {
     }
 }
 
-/// 对应 Tailwind 4.3.5 `not` 复合变体对逗号分隔 `@media`/`@supports`/`@container` 查询的拒绝规则。
+/// 对应 Tailwind 4.3.5 `not` 复合变体对逗号分隔 `@media`/`@supports`/`@container` 查询的拒绝规则
+/// （覆盖任意 at-rule、`supports-[…]` 以及携带逗号容器名的 `@`/`@min`/`@max`）。
 pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
     if root != "not" {
         return false;
     }
-    if let Variant::Arbitrary { selector, .. } = inner
-        && let Some(params) = compoundable_at_rule_params(selector)
-    {
-        return split_top_level(params, ',').len() > 1;
+    match inner {
+        Variant::Arbitrary { selector, .. } => compoundable_at_rule_params(selector)
+            .is_some_and(|params| split_top_level(params, ',').len() > 1),
+        Variant::Functional {
+            root: inner_root,
+            value: Some(val),
+            modifier: None,
+        } if inner_root == "supports" => {
+            let (_, formatted) = format_raw_supports_for_expansion(val);
+            split_top_level(&formatted, ',').len() > 1
+        }
+        Variant::Functional {
+            root: inner_root,
+            value: Some(_),
+            modifier: Some(m),
+        } if matches!(inner_root.as_str(), "@" | "@min" | "@max") => {
+            split_top_level(&m.value, ',').len() > 1
+        }
+        _ => false,
     }
-    false
 }
 
 /// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含伪元素的任意变体，
@@ -752,12 +772,12 @@ impl DesignSystem {
 
     /// 解析一条候选类名，并把遇到的变体登记到缓存以供 [`Self::get_variant_order`] 排位。
     pub fn parse_candidate(&mut self, raw: &str) -> Option<Candidate> {
-        if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if raw.is_empty() {
             return None;
         }
         let parts = split_top_level(raw, ':');
         let (&base_raw, variant_strs) = parts.split_last()?;
-        if base_raw.is_empty() || variant_strs.len() > MAX_VARIANT_STACK {
+        if variant_strs.len() > MAX_VARIANT_STACK {
             return None;
         }
 
@@ -902,8 +922,13 @@ impl DesignSystem {
                 modifier,
             } if root == "supports" => value.is_some() && modifier.is_none(),
             Variant::Functional { .. } => false,
-            Variant::Compound { root, variant, .. } => {
-                if variant_cannot_compound(variant)
+            Variant::Compound {
+                root,
+                variant,
+                modifier,
+            } => {
+                if (modifier.is_some() && matches!(root.as_str(), "not" | "has" | "in"))
+                    || variant_cannot_compound(variant)
                     || variant_has_not_over_hover(variant)
                     || not_rejects_comma_at_rule(root, variant)
                 {

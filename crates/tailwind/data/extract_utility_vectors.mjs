@@ -797,6 +797,14 @@ const ORDER_VECTORS = [
   ['default', '[.a]:group-[@media(a)]:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
   ['default', '[.a]:not-[&::before]:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
   ['default', '[.a]:hover):p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  // 空工具主体、复合外层非法/空 modifier 延迟校验、`not` 逗号 at-rule 与裸 `not-[@media/supports/container]`
+  ['default', '[.a]: [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', 'group-[.x]/bad$mod:p-4 [&:is(.x)]:p-4 [.x]:p-4'],
+  ['default', 'group-[.x]/bad):p-4 [&:is(.x)]:p-4 [.x]:p-4'],
+  ['default', 'not-[.x]/:p-4 [&:is(.x)]:p-4 [.x]:p-4'],
+  ['default', 'not-group-[.x]/bad$mod:p-4 [&:is(.x)]:p-4 [.x]:p-4'],
+  ['default', 'not-supports-[(a:1),_(b:2)]:p-4 not-supports-[_not_(a:1),_(b:2)]:p-4 not-@md/[a,b]:p-4'],
+  ['default', 'not-[@media]:p-4 not-[@supports]:p-4 not-[@container]:p-4 not-[@mediax]:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [
