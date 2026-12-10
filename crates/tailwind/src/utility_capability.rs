@@ -22,7 +22,8 @@ use crate::utility_capability_slots::{
     toggle_not_at_rule_prelude, unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
-    check_utility_data_type_hints, format_raw_supports_for_expansion,
+    check_utility_data_type_hints, format_data_or_aria_attr_selector,
+    format_raw_supports_for_expansion,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -932,6 +933,17 @@ fn check_functional_variant(
             },
         ));
     };
+    if let Some(m) = modifier
+        && !matches!(root, "@" | "@min" | "@max")
+    {
+        return Err(CapabilityError::new(
+            format!("{root}-*/{}", m.value),
+            CapabilityStatus::Unsupported {
+                reason: "only `@`/`@min`/`@max` functional variants accept a `/modifier`",
+                suggestion: "remove the `/modifier` suffix from this functional variant",
+            },
+        ));
+    }
     let label = match val.kind {
         VariantValueKind::Named => format!("{root}-{}", val.value),
         VariantValueKind::Arbitrary => format!("{root}-[{}]", val.value),
@@ -1049,7 +1061,7 @@ fn check_functional_variant(
             Ok(())
         }
         "data" | "aria" => {
-            let wrapped = format!("[{root}-{}]", val.value);
+            let wrapped = format_data_or_aria_attr_selector(root, val);
             let list = parse_selector_list(&wrapped, SelectorProfile::Restricted).map_err(|_| {
                 CapabilityError::new(
                     label.clone(),

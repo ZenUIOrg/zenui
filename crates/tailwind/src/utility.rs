@@ -23,8 +23,8 @@ use crate::order::{
 use crate::utility_capability::{
     ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
     check_utility_data_type_hints, check_variant_capability_ctx, eval_variant_supports,
-    format_raw_supports_for_expansion, prune_inactive_supports_ast, variant_supports_active,
-    variant_wraps_at_rule,
+    format_data_or_aria_attr_selector, format_raw_supports_for_expansion,
+    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
@@ -204,30 +204,6 @@ fn ast_registers_tw_property(nodes: &[AstNode], prop_name: &str) -> bool {
         }
         AstNode::Declaration { .. } => false,
     })
-}
-
-/// 对应 Tailwind 4.3.5 `Qi(e)`：为 `data-*`/`aria-*` 属性选择器等号右侧自动补引号（保留 `i`/`s` 大小写标记）。
-fn quote_attr_value(raw: &str) -> String {
-    if !raw.contains('=') {
-        return raw.to_owned();
-    }
-    let parts = split_top_level(raw, '=');
-    let first = parts[0];
-    let rest_joined = parts[1..].join("=");
-    let rest = crate::ecma::trim_js(&rest_joined);
-    if rest.starts_with('\'') || rest.starts_with('"') {
-        return raw.to_owned();
-    }
-    let bytes = rest.as_bytes();
-    if bytes.len() > 1
-        && bytes[bytes.len() - 2] == b' '
-        && matches!(bytes[bytes.len() - 1], b'i' | b'I' | b's' | b'S')
-    {
-        let flag = char::from(bytes[bytes.len() - 1]);
-        let val = &rest[..rest.len() - 2];
-        return format!("{first}=\"{val}\" {flag}");
-    }
-    format!("{first}=\"{rest}\"")
 }
 
 /// 对应 Tailwind 4.3.5 `We(e)`：校验 `[data-...]` / `[aria-...]` 属性选择器语法。
@@ -517,8 +493,10 @@ pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
     }
 }
 
-/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含伪元素的任意变体，
-/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹。
+/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含双冒号伪元素的任意变体，
+/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹；遗留单冒号伪元素
+/// （`:before`/`:after`/`:first-line`/`:first-letter`）与 Tailwind 一致留待 `CapabilityMatrix::CURRENT`
+/// 由 `zenui_css::selector` 闭默认拒绝。
 pub(crate) fn variant_cannot_compound(v: &Variant) -> bool {
     match v {
         Variant::Static { root } => matches!(
@@ -893,13 +871,7 @@ impl DesignSystem {
                 let (Some(val), None) = (value.as_ref(), modifier.as_ref()) else {
                     return false;
                 };
-                let selector = if root == "data" {
-                    format!("[data-{}]", quote_attr_value(&val.value))
-                } else if val.kind == VariantValueKind::Arbitrary {
-                    format!("[aria-{}]", quote_attr_value(&val.value))
-                } else {
-                    format!("[aria-{}=\"true\"]", val.value)
-                };
+                let selector = format_data_or_aria_attr_selector(root, val);
                 is_valid_tailwind_attr_selector(&selector)
             }
             Variant::Functional {
@@ -927,6 +899,8 @@ impl DesignSystem {
                 variant,
                 modifier,
             } => {
+                // `parse_variant` 已把 `not`/`has`/`in` 的修饰符透传给内层变体；此处保留
+                // `modifier.is_some()` 守卫，防程序直接构造的 `Variant::Compound` 绕过校验。
                 if (modifier.is_some() && matches!(root.as_str(), "not" | "has" | "in"))
                     || variant_cannot_compound(variant)
                     || variant_has_not_over_hover(variant)

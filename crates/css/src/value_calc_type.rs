@@ -104,10 +104,11 @@ impl DimVec {
         non_zero <= 1
     }
 
-    /// CSS Values 4 节点分类合法性不变量：不存在 `<time-percentage>`、`<frequency-percentage>`
-    /// 或 `<resolution-percentage>` 最终分类，任何算术节点归约到单一 `Time`/`Frequency`/`Resolution`
-    /// 的 `+1` 次幂且携带 `percent_hint` 时（如 `10s + 5%`、`10s * ((10px + 20%) / 1px)`）非法；
-    /// 中间复合量纲（如 `10s * 2px + 5% * 3px`）与已抵消为无量纲 `<number>`（如 `10s / 1% + 5`）合法。
+    /// CSS Values 4 节点分类合法性不变量：`calc` 节点结果类别不包含 `<time-percentage>`、
+    /// `<frequency-percentage>` 或 `<resolution-percentage>`，任何算术节点归约到单一
+    /// `Time`/`Frequency`/`Resolution` 的 `+1` 次幂且携带 `percent_hint` 时（如 `10s + 5%`、
+    /// `10s * ((10px + 20%) / 1px)`）非法；中间复合量纲（如 `10s * 2px + 5% * 3px`）与已抵消为
+    /// 无量纲 `<number>`（如 `10s / 1% + 5`）合法。
     pub(crate) const fn is_valid_category(&self) -> bool {
         if self.percent_hint.is_none() {
             return true;

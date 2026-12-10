@@ -815,16 +815,24 @@ fn is_valid_custom_prop_ident(s: &str) -> bool {
     let Ok(tokens) = zenui_css::lexer::tokenize(s) else {
         return false;
     };
-    matches!(
-        tokens.as_slice(),
-        [tok]
-            if tok.span.offset == 0
-                && tok.span.len == s.len()
-                && matches!(
-                    &tok.token,
-                    zenui_css::lexer::CssToken::Ident(id) if id.starts_with("--") && id.len() > 2
-                )
-    )
+    let is_custom_ident = |tok: &zenui_css::lexer::SpannedToken| {
+        tok.span.offset == 0
+            && matches!(
+                &tok.token,
+                zenui_css::lexer::CssToken::Ident(id) if id.starts_with("--") && id.len() > 2
+            )
+    };
+    match tokens.as_slice() {
+        [tok] => is_custom_ident(tok) && tok.span.len == s.len(),
+        // 允许变量名后紧跟合法 CSS 空白（如 `p-(--x )`、`p-(--x , 1rem)`），同时拒绝注释缝隙或多 token。
+        [tok, ws] => {
+            is_custom_ident(tok)
+                && matches!(ws.token, zenui_css::lexer::CssToken::Whitespace)
+                && ws.span.offset == tok.span.len
+                && ws.span.offset + ws.span.len == s.len()
+        }
+        _ => false,
+    }
 }
 
 /// 解析 Tailwind 4 CSS 自定义属性简写主体（`--var` 或 `--var,fallback`），校验首参为合法自定义属性
@@ -936,10 +944,7 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
 
 /// 解析去掉变体前缀后的工具主体与 `!important` 标记（供 `DesignSystem::parse_candidate` 复用）。
 pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidate, bool)> {
-    if base_raw.is_empty()
-        || base_raw.bytes().any(|b| b.is_ascii_whitespace())
-        || !has_balanced_delimiters(base_raw)
-    {
+    if base_raw.is_empty() || !has_balanced_delimiters(base_raw) {
         return None;
     }
     // 处理前置 `!` 与后置 `!`
@@ -970,7 +975,6 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         };
         let inner = &lhs[1..lhs.len() - 1];
         let (prop, val) = inner.split_once(':')?;
-        let prop = prop.trim_ascii();
         if prop.is_empty()
             || !matches!(prop.as_bytes()[0], b'-' | b'a'..=b'z')
             || val.is_empty()

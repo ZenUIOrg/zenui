@@ -7,8 +7,9 @@ use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{CapabilityMatrix, Decl, PropertyId};
 
 use crate::digest::sha256_hex;
-use crate::order::AstNode;
+use crate::order::{AstNode, Variant, VariantModifier, VariantValue, VariantValueKind};
 use crate::utility::DesignSystem;
+use crate::utility_capability::{VariantCtx, VariantThresholdLookup, check_variant_capability_ctx};
 
 #[test]
 fn raw_css_corpus_manifest_and_unified_parser_stay_in_sync() {
@@ -695,6 +696,245 @@ fn tailwind_v4_modifier_forwarding_named_charset_nth_and_property_parity() {
                 .unwrap_or_else(|e| panic!("valid candidate `{accepted}` failed CURRENT: {e:?}"))
                 .is_some(),
             "valid candidate must pass CURRENT: `{accepted}`"
+        );
+    }
+}
+
+#[test]
+fn data_and_aria_auto_quoted_variants_pass_current_capability_matrix() {
+    let mut ds = DesignSystem::new();
+
+    for accepted in [
+        "data-[step=1]:p-4",
+        "data-[state=hello_world]:p-4",
+        "data-[foo=bar.baz]:p-4",
+        "data-[foo=bar/baz]:p-4",
+        "data-[foo=123_i]:p-4",
+        "data-[foo=123_I]:p-4",
+        "data-[foo=123_s]:p-4",
+        "data-[foo=123_S]:p-4",
+        "data-[foo=bar_x]:p-4",
+        "data-[foo=bar=baz]:p-4",
+        "data-[foo=]:p-4",
+        "data-[foo~=bar_baz]:p-4",
+        "data-[foo^=123]:p-4",
+        "data-[foo$=bar.baz]:p-4",
+        "data-[foo*=a/b]:p-4",
+        "aria-[valuenow=50]:p-4",
+        "aria-[label=Close_dialog]:p-4",
+        "aria-checked:p-4",
+        "aria-[checked]:p-4",
+        "group-data-[step=1]:p-4",
+        "not-data-[step=1]:p-4",
+        "peer-aria-[valuenow=50]:p-4",
+        "has-data-[step=1]:p-4",
+        "in-data-[state=hello_world]:p-4",
+        "data-[foo=a'b']:p-4",
+        r#"data-[foo=bar\"baz]:p-4"#,
+    ] {
+        assert!(
+            ds.compile_checked(accepted, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!(
+                    "valid data/aria variant `{accepted}` failed CURRENT: {e:?}"
+                ))
+                .is_some(),
+            "valid data/aria variant must pass CURRENT: `{accepted}`"
+        );
+    }
+
+    for rejected_in_current in [
+        "data-[foo|=en]:p-4",
+        r#"data-[foo="a""b"]:p-4"#,
+        r#"data-[foo="a"_"b"]:p-4"#,
+        r#"data-[foo=a"b"]:p-4"#,
+        "data-[foo=bar\nbaz]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(rejected_in_current, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid/unsupported data/aria selector must fail closed in CURRENT: `{rejected_in_current}`"
+        );
+    }
+
+    // 程序直接构造携带非法 `/modifier` 的非 `@*` 功能变体也必须在能力门禁层闭默认拒绝。
+    let bad_programmatic = Variant::Functional {
+        root: "data".to_owned(),
+        value: Some(VariantValue {
+            value: "open".to_owned(),
+            kind: VariantValueKind::Named,
+        }),
+        modifier: Some(VariantModifier {
+            value: "foo".to_owned(),
+            arbitrary: false,
+        }),
+    };
+    assert!(
+        check_variant_capability_ctx(
+            &bad_programmatic,
+            CapabilityMatrix::CURRENT,
+            VariantCtx::default(),
+            VariantThresholdLookup::Registry(ds.variants()),
+        )
+        .is_err(),
+        "programmatic non-container functional variant with /modifier must fail closed"
+    );
+}
+
+#[test]
+fn inner_whitespace_in_arbitrary_properties_values_shorthands_and_modifiers() {
+    let mut ds = DesignSystem::new();
+
+    for (cls, expected_prop, expected_val) in [
+        ("[color: red]", "color", " red"),
+        ("[color:red ]", "color", "red "),
+        ("[color:\tred]", "color", "\tred"),
+        ("[--foo: 1px]", "--foo", " 1px"),
+        ("[--foo: ]", "--foo", " "),
+        (
+            "[color:red]/[ 50% ]",
+            "color",
+            "color-mix(in oklab, red  50% , transparent)",
+        ),
+        ("w-[10px ]", "width", "10px "),
+        ("w-[ 10px]", "width", " 10px"),
+        ("w-[var(--x, 1px)]", "width", "var(--x, 1px)"),
+        ("w-[calc(10px + 2px)]", "width", "calc(10px + 2px)"),
+        ("p-[10px 20px]", "padding", "10px 20px"),
+        (
+            "bg-[rgb(1 2 3 / 0.5)]",
+            "background-color",
+            "rgb(1 2 3 / 0.5)",
+        ),
+        ("w-[length: 10px]", "width", " 10px"),
+        ("p-(--x, 1rem)", "padding", "var(--x, 1rem)"),
+        ("p-(--x )", "padding", "var(--x )"),
+        ("p-(--x , 1rem)", "padding", "var(--x , 1rem)"),
+        ("p-(--x\t)", "padding", "var(--x\t)"),
+        ("p-(length:--x, 1rem)", "padding", "var(--x, 1rem)"),
+        (
+            "bg-red-500/[0.5 ]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%, transparent)",
+        ),
+        (
+            "bg-red-500/[ 0.5]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%, transparent)",
+        ),
+        (
+            "bg-red-500/(--op, 0.5)",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) var(--op, 0.5), transparent)",
+        ),
+        (
+            "bg-red-500/(--op )",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) var(--op ), transparent)",
+        ),
+    ] {
+        let compiled = ds
+            .compile_checked(cls, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| {
+                panic!("valid inner-whitespace candidate `{cls}` failed CURRENT: {e:?}")
+            })
+            .unwrap_or_else(|| panic!("valid inner-whitespace candidate `{cls}` returned None"));
+        let has_decl = compiled.all_nodes().any(|node| {
+            matches!(
+                node,
+                AstNode::Declaration {
+                    property,
+                    value: Some(v),
+                    ..
+                } if property == expected_prop && v == expected_val
+            )
+        });
+        assert!(
+            has_decl,
+            "candidate `{cls}` expected `{expected_prop}: {expected_val:?}`, got {:?}",
+            compiled.emissions
+        );
+    }
+
+    for compile_only in [
+        "[color :red]",
+        "[color: ]",
+        "w-[ length:10px]",
+        "text-[ 10px]",
+    ] {
+        assert!(
+            ds.compile_candidate(compile_only).is_some(),
+            "Tailwind-compilable candidate `{compile_only}` must parse/compile"
+        );
+        assert!(
+            ds.compile_checked(compile_only, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid CSS declaration from `{compile_only}` must fail closed in CURRENT"
+        );
+    }
+
+    for rejected in [
+        " p-4",
+        "p-4 ",
+        "p-4 m-4",
+        "[ color:red]",
+        "[\tcolor:red]",
+        "[ --foo:1px]",
+        "[color:red]/ 50",
+        "[color:red]/50 ",
+        "[color:red] /50",
+        "[color:red] !",
+        "! [color:red]",
+        "w-[10px] ",
+        " w-[10px]",
+        "w -[10px]",
+        "w- [10px]",
+        "w-[ ]",
+        "w-[\t]",
+        "w-[length: ]",
+        "p-( --x)",
+        "p-(length: --x)",
+        "p-(--foo bar)",
+        "bg-red-500/(--foo bar)",
+        "bg-red-500/ 50",
+        "bg-red-500/50 ",
+        "- p-4",
+        "p-4 !",
+        "! p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "outer/invalid whitespace candidate `{rejected}` must return None"
+        );
+    }
+
+    for probe in ["[.a]:[ color:red]", "[.a]:w-[10px] ", "[.a]:p-( --x)"] {
+        let mut fresh = DesignSystem::new();
+        let ranks: Vec<Option<usize>> = fresh
+            .get_class_order(&[probe, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(
+            ranks,
+            vec![None, Some(1), Some(0)],
+            "rejected utility after valid variant `{probe}` must preserve RTL variant caching"
+        );
+    }
+
+    for (probe, expected) in [
+        ("[.a]:[color: red]", vec![Some(1), Some(2), Some(0)]),
+        ("[.a]:w-[10px ]", vec![Some(0), Some(2), Some(1)]),
+        ("[.a]:p-(--x, 1rem)", vec![Some(0), Some(2), Some(1)]),
+    ] {
+        let mut fresh = DesignSystem::new();
+        let ranks: Vec<Option<usize>> = fresh
+            .get_class_order(&[probe, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(
+            ranks, expected,
+            "compilable inner-whitespace candidate `{probe}` must match Tailwind class order"
         );
     }
 }

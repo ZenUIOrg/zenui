@@ -4,7 +4,8 @@ use zenui_css::lexer::{CssToken, SpannedToken, has_top_level_semicolon, tokenize
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
-use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value};
+use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level};
+use crate::ecma::trim_js;
 use crate::order::{AstNode, VariantValue, VariantValueKind};
 
 /// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
@@ -878,6 +879,43 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
     out
 }
 
+/// 对应 Tailwind 4.3.5 `Qi(e)`：为 `data-*`/`aria-*` 属性选择器等号右侧自动补引号（保留 `i`/`s` 大小写标记）。
+pub(crate) fn quote_attr_value(raw: &str) -> String {
+    if !raw.contains('=') {
+        return raw.to_owned();
+    }
+    let parts = split_top_level(raw, '=');
+    let first = parts[0];
+    let rest_joined = parts[1..].join("=");
+    let rest = trim_js(&rest_joined);
+    if rest.starts_with('\'') || rest.starts_with('"') {
+        return raw.to_owned();
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() > 1
+        && bytes[bytes.len() - 2] == b' '
+        && matches!(bytes[bytes.len() - 1], b'i' | b'I' | b's' | b'S')
+    {
+        let flag = char::from(bytes[bytes.len() - 1]);
+        let val = &rest[..rest.len() - 2];
+        return format!("{first}=\"{val}\" {flag}");
+    }
+    format!("{first}=\"{rest}\"")
+}
+
+/// 将 `data-*` / `aria-*` 功能变体按 Tailwind 4.3.5 规则格式化为属性选择器片段
+/// （`data-*` 与任意 `aria-[…]` 经 `Qi()` 自动补引号，命名 `aria-*` 展开为 `[aria-<name>="true"]`），
+/// 供编译校验与能力门禁共用同一真源。
+pub(crate) fn format_data_or_aria_attr_selector(root: &str, val: &VariantValue) -> String {
+    if root == "data" {
+        format!("[data-{}]", quote_attr_value(&val.value))
+    } else if val.kind == VariantValueKind::Arbitrary {
+        format!("[aria-{}]", quote_attr_value(&val.value))
+    } else {
+        format!("[aria-{}=\"true\"]", val.value)
+    }
+}
+
 /// 在主题函数展开之前，按 Tailwind 4.3.5 `supports` 变体顺序对原始 `VariantValue` 做分隔符检查、
 /// `/^[\w-]*\s*\(/` 包装判定与逻辑运算符规范化，返回 `(raw_invalid, formatted_prelude)`。
 pub(crate) fn format_raw_supports_for_expansion(val: &VariantValue) -> (bool, String) {
@@ -946,7 +984,58 @@ pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_supports_condition_operators;
+    use super::{
+        format_data_or_aria_attr_selector, normalize_supports_condition_operators, quote_attr_value,
+    };
+    use crate::order::{VariantValue, VariantValueKind};
+
+    #[test]
+    fn quotes_data_and_aria_attribute_selectors_matching_tailwind_qi() {
+        assert_eq!(quote_attr_value("open"), "open");
+        assert_eq!(quote_attr_value("step=1"), r#"step="1""#);
+        assert_eq!(
+            quote_attr_value("state=hello world"),
+            r#"state="hello world""#
+        );
+        assert_eq!(quote_attr_value("foo=123 i"), r#"foo="123" i"#);
+        assert_eq!(quote_attr_value("foo=123 S"), r#"foo="123" S"#);
+        assert_eq!(quote_attr_value("foo=bar x"), r#"foo="bar x""#);
+        assert_eq!(quote_attr_value("foo=bar=baz"), r#"foo="bar=baz""#);
+        assert_eq!(quote_attr_value("foo="), r#"foo="""#);
+        assert_eq!(quote_attr_value("foo~=bar baz"), r#"foo~="bar baz""#);
+        assert_eq!(quote_attr_value(r#"foo="bar" i"#), r#"foo="bar" i"#);
+
+        assert_eq!(
+            format_data_or_aria_attr_selector(
+                "aria",
+                &VariantValue {
+                    value: "checked".to_owned(),
+                    kind: VariantValueKind::Named,
+                },
+            ),
+            r#"[aria-checked="true"]"#
+        );
+        assert_eq!(
+            format_data_or_aria_attr_selector(
+                "aria",
+                &VariantValue {
+                    value: "checked".to_owned(),
+                    kind: VariantValueKind::Arbitrary,
+                },
+            ),
+            "[aria-checked]"
+        );
+        assert_eq!(
+            format_data_or_aria_attr_selector(
+                "aria",
+                &VariantValue {
+                    value: "valuenow=50".to_owned(),
+                    kind: VariantValueKind::Arbitrary,
+                },
+            ),
+            r#"[aria-valuenow="50"]"#
+        );
+    }
 
     /// 以下用例直接作用于候选解码后的原始 `supports-[...]` 文本（其中 `\_` 已解码为字面 `_`）。
     #[test]

@@ -56,6 +56,7 @@ impl CapabilityStatus {
 }
 
 /// 能力矩阵拒绝一条声明、选择器或规则时返回的诊断。
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityError {
     /// 被拒对象（如 `"display: inline-flex"`、`"backdrop-filter"`、`"::before"`）。

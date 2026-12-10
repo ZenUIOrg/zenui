@@ -678,6 +678,12 @@ function buildFunctionalSamples(defaultDs) {
     'shadow-sm/[0.29]', 'shadow-sm/[0x10]', 'shadow-sm/[Infinity]', 'font-stretch-0x64%',
     // Tailwind `ae()` 数学运算符空白规范化 1:1 边界向量
     'content-["calc(1+2)"]', 'content-[Xcalc(1+2)]', 'w-[calc(a+1)]', 'w-[calc(1,)]', 'w-[calc(10px\u00A0+1px)]',
+    // 平衡 `[...]` / `(...)` / `/[...]` 内部字面空白与任意属性首字符边界向量
+    '[color: red]', '[color:red ]', '[ color:red]', '[color :red]', '[--foo: 1px]', '[color:red]/[ 50% ]',
+    'w-[10px ]', 'w-[ 10px]', 'w-[var(--x, 1px)]', 'w-[calc(10px + 2px)]', 'p-[10px 20px]',
+    'bg-[rgb(1 2 3 / 0.5)]', "content-['a b']", 'w-[length: 10px]', 'w-[ length:10px]',
+    'p-(--x, 1rem)', 'p-(--x )', 'p-(length:--x, 1rem)', 'p-( --x)',
+    'bg-red-500/[0.5 ]', 'bg-red-500/[ 0.5]', 'bg-red-500/(--op, 0.5)', 'bg-red-500/(--op )',
   ]
   for (const s of extraDefault) samples.add(s)
   return [...samples].sort()
@@ -805,6 +811,9 @@ const ORDER_VECTORS = [
   ['default', 'not-group-[.x]/bad$mod:p-4 [&:is(.x)]:p-4 [.x]:p-4'],
   ['default', 'not-supports-[(a:1),_(b:2)]:p-4 not-supports-[_not_(a:1),_(b:2)]:p-4 not-@md/[a,b]:p-4'],
   ['default', 'not-[@media]:p-4 not-[@supports]:p-4 not-[@container]:p-4 not-[@mediax]:p-4'],
+  // `Qi()` 自动补引号的 `data-*` / `aria-*` 变体（含复合包装）
+  ['default', 'data-[step=1]:p-4 data-[state=hello_world]:p-4 data-[foo=123_i]:p-4 data-[foo=bar=baz]:p-4 data-[foo=]:p-4'],
+  ['default', 'aria-[valuenow=50]:p-4 aria-[label=Close_dialog]:p-4 group-data-[step=1]:p-4 not-data-[step=1]:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [

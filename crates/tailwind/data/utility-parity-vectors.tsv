@@ -1202,6 +1202,12 @@ functional	default	@container-normal	order=0;count=1|container-type:normal
 functional	default	@container-size	order=0;count=1|container-type:size
 functional	default	@container-size/card	order=0;count=2|container-type:size;container-name:card
 functional	default	@container/sidebar	order=0;count=2|container-type:inline-size;container-name:sidebar
+functional	default	[ color:red]	NONE
+functional	default	[--foo: 1px]	order=;count=1|--foo: 1px
+functional	default	[color :red]	order=;count=1|color :red
+functional	default	[color: red]	order=297;count=1|color: red
+functional	default	[color:red ]	order=297;count=1|color:red\s
+functional	default	[color:red]/[ 50% ]	order=297;count=1|color:color-mix(in oklab, red  50% , transparent)
 functional	default	accent	NONE
 functional	default	accent-0	NONE
 functional	default	accent-50%	NONE
@@ -1362,6 +1368,7 @@ functional	default	bg-[image:var(--img)]	order=199;count=1|background-image:var(
 functional	default	bg-[length:20px_30px]	order=251;count=1|background-size:20px 30px
 functional	default	bg-[linear-gradient(red,blue)]	order=199;count=1|background-image:linear-gradient(red,blue)
 functional	default	bg-[position:10px_20px]	order=254;count=1|background-position:10px 20px
+functional	default	bg-[rgb(1 2 3 / 0.5)]	order=198;count=1|background-color:rgb(1 2 3 / 0.5)
 functional	default	bg-[url(a.png)]	order=199;count=1|background-image:url(a.png)
 functional	default	bg-conic	order=199,200;count=2|--tw-gradient-position:in oklab;background-image:conic-gradient(var(--tw-gradient-stops))
 functional	default	bg-conic-0	order=199,200;count=2|--tw-gradient-position:from 0deg in oklab;background-image:conic-gradient(var(--tw-gradient-stops))
@@ -1417,15 +1424,19 @@ functional	default	bg-radial-red-500/50	NONE
 functional	default	bg-radial/longer	order=199,200;count=2|--tw-gradient-position:in oklch longer hue;background-image:radial-gradient(var(--tw-gradient-stops))
 functional	default	bg-radial/srgb	order=199,200;count=2|--tw-gradient-position:in srgb;background-image:radial-gradient(var(--tw-gradient-stops))
 functional	default	bg-red-500/(--a)	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) var(--a), transparent)
+functional	default	bg-red-500/(--op )	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) var(--op ), transparent)
+functional	default	bg-red-500/(--op, 0.5)	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) var(--op, 0.5), transparent)
 functional	default	bg-red-500/0	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 0%, transparent)
 functional	default	bg-red-500/100	order=198;count=1|background-color:var(--color-red-500)
 functional	default	bg-red-500/2.3	NONE
 functional	default	bg-red-500/2.5	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 2.5%, transparent)
 functional	default	bg-red-500/50	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)
+functional	default	bg-red-500/[ 0.5]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)
 functional	default	bg-red-500/[-50%]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) -50%, transparent)
 functional	default	bg-red-500/[-Infinity]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) -Infinity%, transparent)
 functional	default	bg-red-500/[0.07]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 7.000000000000001%, transparent)
 functional	default	bg-red-500/[0.29]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 28.999999999999996%, transparent)
+functional	default	bg-red-500/[0.5 ]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)
 functional	default	bg-red-500/[0.58]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 57.99999999999999%, transparent)
 functional	default	bg-red-500/[0.5]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)
 functional	default	bg-red-500/[0.9999999999]	order=198;count=1|background-color:color-mix(in oklab, var(--color-red-500) 99.99999998999999%, transparent)
@@ -1683,6 +1694,7 @@ functional	default	content-0	NONE
 functional	default	content-50%	NONE
 functional	default	content-["calc(1+2)"]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"calc(1 + 2)";content:var(--tw-content)
 functional	default	content-["hi"]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"hi";content:var(--tw-content)
+functional	default	content-['a b']	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:'a b';content:var(--tw-content)
 functional	default	content-[10px]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:10px;content:var(--tw-content)
 functional	default	content-[Xcalc(1+2)]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:Xcalc(1 + 2);content:var(--tw-content)
 functional	default	content-nonexistent-xyz	NONE
@@ -2564,9 +2576,14 @@ functional	default	outline-offset-nonexistent-xyz	NONE
 functional	default	outline-offset-red-500/50	NONE
 functional	default	outline-red-500/50	order=329;count=1|outline-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)
 functional	default	p	NONE
+functional	default	p-( --x)	NONE
+functional	default	p-(--x )	order=270;count=1|padding:var(--x )
+functional	default	p-(--x, 1rem)	order=270;count=1|padding:var(--x, 1rem)
+functional	default	p-(length:--x, 1rem)	order=270;count=1|padding:var(--x, 1rem)
 functional	default	p-0	order=270;count=1|padding:0px
 functional	default	p-0.5	order=270;count=1|padding:calc(var(--spacing) * 0.5)
 functional	default	p-50%	NONE
+functional	default	p-[10px 20px]	order=270;count=1|padding:10px 20px
 functional	default	p-[10px]	order=270;count=1|padding:10px
 functional	default	p-nonexistent-xyz	NONE
 functional	default	p-red-500/50	NONE
@@ -3374,10 +3391,16 @@ functional	default	w-1/2	order=45;count=1|width:calc(1 / 2 * 100%)
 functional	default	w-2xs	order=45;count=1|width:var(--container-2xs)
 functional	default	w-3xs	order=45;count=1|width:var(--container-3xs)
 functional	default	w-50%	NONE
+functional	default	w-[ 10px]	order=45;count=1|width: 10px
+functional	default	w-[ length:10px]	order=45;count=1|width: length:10px
+functional	default	w-[10px ]	order=45;count=1|width:10px\s
 functional	default	w-[10px]	order=45;count=1|width:10px
 functional	default	w-[calc(1,)]	order=45;count=1|width:calc(1, )
+functional	default	w-[calc(10px + 2px)]	order=45;count=1|width:calc(10px + 2px)
 functional	default	w-[calc(10px +1px)]	order=45;count=1|width:calc(10px  + 1px)
 functional	default	w-[calc(a+1)]	order=45;count=1|width:calc(a + 1)
+functional	default	w-[length: 10px]	order=45;count=1|width: 10px
+functional	default	w-[var(--x, 1px)]	order=45;count=1|width:var(--x, 1px)
 functional	default	w-nonexistent-xyz	NONE
 functional	default	w-red-500/50	NONE
 functional	default	will-change	NONE
@@ -3689,6 +3712,8 @@ order	default	not-[.x]/:p-4 [&:is(.x)]:p-4 [.x]:p-4	not-[.x]/:p-4=null,[&:is(.x)
 order	default	not-group-[.x]/bad$mod:p-4 [&:is(.x)]:p-4 [.x]:p-4	not-group-[.x]/bad$mod:p-4=null,[&:is(.x)]:p-4=1,[.x]:p-4=0
 order	default	not-supports-[(a:1),_(b:2)]:p-4 not-supports-[_not_(a:1),_(b:2)]:p-4 not-@md/[a,b]:p-4	not-supports-[(a:1),_(b:2)]:p-4=null,not-supports-[_not_(a:1),_(b:2)]:p-4=0,not-@md/[a,b]:p-4=null
 order	default	not-[@media]:p-4 not-[@supports]:p-4 not-[@container]:p-4 not-[@mediax]:p-4	not-[@media]:p-4=1,not-[@supports]:p-4=2,not-[@container]:p-4=0,not-[@mediax]:p-4=null
+order	default	data-[step=1]:p-4 data-[state=hello_world]:p-4 data-[foo=123_i]:p-4 data-[foo=bar=baz]:p-4 data-[foo=]:p-4	data-[step=1]:p-4=4,data-[state=hello_world]:p-4=3,data-[foo=123_i]:p-4=1,data-[foo=bar=baz]:p-4=2,data-[foo=]:p-4=0
+order	default	aria-[valuenow=50]:p-4 aria-[label=Close_dialog]:p-4 group-data-[step=1]:p-4 not-data-[step=1]:p-4	aria-[valuenow=50]:p-4=3,aria-[label=Close_dialog]:p-4=2,group-data-[step=1]:p-4=1,not-data-[step=1]:p-4=0
 compile-seq	overrides	translate-x-4 translate-x-2	translate-x-4@order=57,58,59;count=3|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:var(--translate-x-4);--tw-translate-y:var(--translate-x-4);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-2@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 2);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-4@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 4);translate:var(--tw-translate-x) var(--tw-translate-y)
 compile-seq	overrides	divide-solid divide-red-500	divide-solid@order=138;count=3|rule(:where(& > :not(:last-child))){--tw-sort:divide-style;--tw-border-style:solid;border-style:solid} || divide-red-500@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-red-500)} || divide-solid@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-solid)}
 compile-seq	overrides	p-px p-2	p-2@order=270;count=1|padding:calc(var(--spacing) * 2) || p-px@order=270;count=1|padding:1px || p-px@order=270;count=1|padding:var(--padding-px)
