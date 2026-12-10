@@ -282,7 +282,7 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
             }
             _ => None,
         },
-        CalcExpr::Var { .. } => None,
+        CalcExpr::Var { .. } | CalcExpr::MathFn { .. } => None,
     }
 }
 
@@ -390,6 +390,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
             let tc = infer_calc_type(c, allow_var)?;
             combine_additive(combine_additive(ta, tb)?, tc)
         }
+        // S01 仅支持 `calc`/`min`/`max`/`clamp` 四类数学函数，CSS Values 4 阶梯/三角/指数函数闭默认拒绝。
+        CalcExpr::MathFn { .. } => None,
     }?;
     // 拒绝常量算术产生的 `NaN`（如 `(infinity - infinity) * 1px` 或 `0 * infinity * 1px`），同时放行 `calc(infinity * 1px)`。
     if eval_const_calc_val(expr).is_some_and(|v| v.raw_value().is_nan()) {
@@ -527,6 +529,10 @@ pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
         CalcExpr::Clamp(a, b, c) => {
             calc_contains_var(a) || calc_contains_var(b) || calc_contains_var(c)
         }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            zenui_css::value::CalcMathArg::Expr(e) => calc_contains_var(e),
+            zenui_css::value::CalcMathArg::Keyword(_) => false,
+        }),
     }
 }
 

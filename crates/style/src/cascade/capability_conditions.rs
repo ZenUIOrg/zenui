@@ -341,6 +341,10 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
                 || calc_has_relative_length_unit(b)
                 || calc_has_relative_length_unit(c)
         }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            zenui_css::value::CalcMathArg::Expr(e) => calc_has_relative_length_unit(e),
+            zenui_css::value::CalcMathArg::Keyword(_) => false,
+        }),
     }
 }
 

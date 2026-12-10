@@ -212,7 +212,10 @@ pub(super) fn is_length(v: &str) -> bool {
     if has_math_fn(v) {
         return true;
     }
-    if v.len() >= 10 && v[..10].eq_ignore_ascii_case("--spacing(") {
+    if v.as_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"--spacing("))
+    {
         return true;
     }
     for &unit in LENGTH_UNITS {

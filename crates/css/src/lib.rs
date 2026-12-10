@@ -16,6 +16,7 @@
 
 mod named_colors;
 mod parser_nesting;
+mod value_calc;
 mod value_color;
 
 pub mod at_rule;

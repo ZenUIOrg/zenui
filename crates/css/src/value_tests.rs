@@ -352,3 +352,71 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         );
     }
 }
+
+#[test]
+fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
+    for ok_math in [
+        "round(1 + 2)",
+        "round(10px, 2px)",
+        "round(nearest, 10px, 2px)",
+        "round(up, 1.5)",
+        "round(down, 10px, 2px)",
+        "round(to-zero, 10px, 2px)",
+        "calc(round(1 + 2))",
+        "calc(round(10px, 2px))",
+        "calc(round(nearest, 10px, 2px))",
+        "calc(mod(10px, 3px))",
+        "calc(rem(10px, 3px))",
+        "calc(sin(45deg) * 10px)",
+        "calc(cos(0) * 1px)",
+        "calc(tan(45deg) * 1px)",
+        "calc(asin(0.5))",
+        "calc(acos(0.5))",
+        "calc(atan(1))",
+        "calc(atan2(1px, 2px))",
+        "calc(pow(2, 3) * 1px)",
+        "calc(sqrt(4) * 1px)",
+        "calc(hypot(3px))",
+        "calc(hypot(3px, 4px, 5px))",
+        "calc(log(10) * 1px)",
+        "calc(log(10, 2) * 1px)",
+        "calc(exp(1) * 1px)",
+        "calc(abs(-10px))",
+        "calc(sign(-10px) * 10px)",
+        "min(round(10px, 2px), mod(20px, 7px))",
+        "oklch(mod(0.5 + 0.1, 1) 0.2 120)",
+        "hsl(atan2(1px, 2px) 50% 50%)",
+        "rgb(calc(sign(10px) * 100) 0 0)",
+    ] {
+        assert!(
+            parse_value(ok_math).is_ok(),
+            "`{ok_math}` should parse cleanly"
+        );
+    }
+
+    for bad_math in [
+        "calc(round())",
+        "calc(round(nearest))",
+        "calc(round(bogus, 10px, 2px))",
+        "calc(round(10px, 2px, 3px))",
+        "calc(round(nearest, 10px, 2px, 1px))",
+        "calc(mod(10px))",
+        "calc(mod(10px, 3px, 1px))",
+        "calc(rem(10px))",
+        "calc(sin(1deg, 2deg))",
+        "calc(atan2(1px))",
+        "calc(pow(2))",
+        "calc(sqrt(4, 2))",
+        "calc(hypot())",
+        "calc(log(10, 2, 3))",
+        "calc(abs())",
+        "calc(sign(1, 2))",
+        "calc(foo(1px))",
+        "rgb(round(nearest, 10px, 2px) 0 0)",
+    ] {
+        assert!(
+            parse_value(bad_math).is_err(),
+            "`{bad_math}` must fail to parse"
+        );
+    }
+}

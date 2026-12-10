@@ -734,6 +734,12 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
             i += 1;
             continue;
         }
+        if ch == '\\' && i + 1 < chars.len() {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
             out.push(ch);
@@ -771,7 +777,11 @@ pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
                 .char_indices()
                 .rev()
                 .find(|&(_, c)| {
-                    c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '"' | '\'' | '/' | ';')
+                    c.is_ascii_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | ',' | '"' | '\'' | '/' | ';' | ':' | '=' | '<' | '>'
+                        )
                 })
                 .map_or(0, |(pos, c)| pos + c.len_utf8());
             let fn_name = &out[word_start..];

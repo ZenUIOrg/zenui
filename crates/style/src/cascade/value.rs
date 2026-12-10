@@ -1132,6 +1132,22 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
             encode_calc(c, out)?;
             out.push(')');
         }
+        CalcExpr::MathFn { name, args } => {
+            let _ = write!(out, "mfn{}:{name}[{}", name.len(), args.len());
+            for arg in args {
+                out.push(',');
+                match arg {
+                    zenui_css::value::CalcMathArg::Keyword(kw) => {
+                        let _ = write!(out, "k{}:{kw}", kw.len());
+                    }
+                    zenui_css::value::CalcMathArg::Expr(e) => {
+                        out.push('e');
+                        encode_calc(e, out)?;
+                    }
+                }
+            }
+            out.push(']');
+        }
     }
     Ok(())
 }

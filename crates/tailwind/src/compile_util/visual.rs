@@ -11,8 +11,8 @@ use super::effects::{is_arbitrary_shadow_color, push_shadow_decls};
 use super::infer::infer_data_type;
 use super::static_utils::BOX_SHADOW_VALUE;
 use super::{
-    OpacityModifier, ThemeLookup, is_positive_integer, negate_css, resolve_opacity_modifier,
-    resolve_spacing_arg,
+    OpacityModifier, ThemeLookup, is_positive_integer, is_valid_spacing_multiplier, negate_css,
+    resolve_opacity_modifier, resolve_spacing_arg,
 };
 
 pub(super) fn shadow_opacity_modifier(
@@ -39,13 +39,20 @@ fn resolve_text_line_height_modifier(
         let trimmed = modifier.value.trim_ascii();
         return (!trimmed.is_empty()).then(|| modifier.value.clone());
     }
-    if modifier.value == "none" {
-        return Some("1".to_owned());
-    }
     if theme.has_prefix("--leading", &modifier.value) {
         return Some(format!("var(--leading-{})", modifier.value));
     }
-    theme.spacing_expr(&modifier.value, false)
+    if theme.vars.contains_key("--spacing") && is_valid_spacing_multiplier(&modifier.value) {
+        return Some(match modifier.value.as_str() {
+            "0" => "0px".to_owned(),
+            "1" => "var(--spacing)".to_owned(),
+            n => format!("calc(var(--spacing) * {n})"),
+        });
+    }
+    if modifier.value == "none" {
+        return Some("1".to_owned());
+    }
+    None
 }
 
 fn resolve_radius_arg(theme: &ThemeLookup, arg: &str) -> Option<String> {
@@ -855,10 +862,10 @@ pub(super) fn compile_color_and_typography(
 
         // Leading / Line-clamp / Decoration / Underline-offset / Caret / Accent / Placeholder / Fill / Stroke
         if let Some(arg) = full.strip_prefix("leading-") {
-            let val = if arg == "none" {
-                "1".to_owned()
-            } else if theme.has_prefix("--leading", arg) {
+            let val = if theme.has_prefix("--leading", arg) {
                 format!("var(--leading-{arg})")
+            } else if arg == "none" {
+                "1".to_owned()
             } else {
                 resolve_spacing_arg(theme, arg, false, false)?
             };

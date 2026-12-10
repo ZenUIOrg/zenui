@@ -2,8 +2,8 @@
 
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 use crate::value::{
-    CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
-    Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
+    CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
+    ListSeparator, Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,6 +11,8 @@ enum CalcChannelType {
     Number,
     Percentage,
     Angle,
+    Length,
+    Time,
     Dynamic,
 }
 
@@ -28,9 +30,40 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
     match expr {
         CalcExpr::Number(_) => Some(T::Number),
         CalcExpr::Percentage(_) => Some(T::Percentage),
-        CalcExpr::Dimension { unit, .. } => {
-            matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad).then_some(T::Angle)
-        }
+        CalcExpr::Dimension { unit, .. } => match unit {
+            Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad => Some(T::Angle),
+            Unit::S | Unit::Ms => Some(T::Time),
+            Unit::Fr => None,
+            Unit::Other(u) => matches!(
+                u.as_str(),
+                "cm" | "mm"
+                    | "q"
+                    | "in"
+                    | "pc"
+                    | "rex"
+                    | "rch"
+                    | "rcap"
+                    | "ric"
+                    | "vmin"
+                    | "vmax"
+                    | "vb"
+                    | "vi"
+                    | "svi"
+                    | "svb"
+                    | "svmin"
+                    | "svmax"
+                    | "lvi"
+                    | "lvb"
+                    | "lvmin"
+                    | "lvmax"
+                    | "dvi"
+                    | "dvb"
+                    | "dvmin"
+                    | "dvmax"
+            )
+            .then_some(T::Length),
+            _ => Some(T::Length),
+        },
         CalcExpr::Var { .. } => Some(T::Dynamic),
         CalcExpr::Neg(a) => infer_color_calc_type(a),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
@@ -57,6 +90,50 @@ fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
             combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)?,
             infer_color_calc_type(c)?,
         ),
+        CalcExpr::MathFn { name, args } => {
+            let exprs: Vec<&CalcExpr> = args
+                .iter()
+                .filter_map(|a| match a {
+                    CalcMathArg::Expr(e) => Some(e),
+                    CalcMathArg::Keyword(_) => None,
+                })
+                .collect();
+            match name.as_str() {
+                "round" | "mod" | "rem" | "hypot" | "abs" => {
+                    let mut iter = exprs.into_iter();
+                    let mut acc = infer_color_calc_type(iter.next()?)?;
+                    for item in iter {
+                        acc = combine_calc_channel(acc, infer_color_calc_type(item)?)?;
+                    }
+                    Some(acc)
+                }
+                "sin" | "cos" | "tan" => {
+                    let [a] = exprs.as_slice() else { return None };
+                    matches!(infer_color_calc_type(a)?, T::Angle | T::Number | T::Dynamic)
+                        .then_some(T::Number)
+                }
+                "pow" | "sqrt" | "log" | "exp" => exprs
+                    .iter()
+                    .all(|e| matches!(infer_color_calc_type(e), Some(T::Number | T::Dynamic)))
+                    .then_some(T::Number),
+                "sign" => {
+                    let [a] = exprs.as_slice() else { return None };
+                    infer_color_calc_type(a).map(|_| T::Number)
+                }
+                "asin" | "acos" | "atan" => {
+                    let [a] = exprs.as_slice() else { return None };
+                    matches!(infer_color_calc_type(a)?, T::Number | T::Dynamic).then_some(T::Angle)
+                }
+                "atan2" => {
+                    let [a, b] = exprs.as_slice() else {
+                        return None;
+                    };
+                    combine_calc_channel(infer_color_calc_type(a)?, infer_color_calc_type(b)?)
+                        .map(|_| T::Angle)
+                }
+                _ => None,
+            }
+        }
     }
 }
 

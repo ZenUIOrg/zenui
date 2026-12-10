@@ -804,7 +804,11 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
         ("border-[10PX]", "border-color", "10PX"),
         ("text-[round(16px,2px)]", "font-size", "round(16px, 2px)"),
         ("border-[round(2px,1px)]", "border-width", "round(2px, 1px)"),
-        ("text-[--spacing(4)]", "font-size", "--spacing(4)"),
+        (
+            "text-[--spacing(4)]",
+            "font-size",
+            "calc(var(--spacing) * 4)",
+        ),
         ("text-[rgb(calc(10)_0_0)]", "color", "rgb(calc(10) 0 0)"),
         (
             "border-[rgb(calc(10)_0_0)]",
@@ -938,21 +942,51 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
         assert_decl(&mut ds, cand, prop, val);
     }
 
-    // 3. `normalize_math_operators` 覆盖全部 19 个小写 CSS 数学函数。
+    // 3. `normalize_math_operators` 覆盖全部 19 个小写 CSS 数学函数、空白折叠与统一解析器往返校验。
+    for &math_fn in crate::compile_util::infer::MATH_FUNCTION_NAMES {
+        let raw_cand = if matches!(math_fn, "mod" | "rem" | "atan2" | "pow") {
+            format!("w-[{math_fn}(1+2,3+4)]")
+        } else if math_fn == "clamp" {
+            format!("w-[{math_fn}(1+2,3+4,5+6)]")
+        } else {
+            format!("w-[{math_fn}(1+2)]")
+        };
+        let expected_val = if matches!(math_fn, "mod" | "rem" | "atan2" | "pow") {
+            format!("{math_fn}(1 + 2, 3 + 4)")
+        } else if math_fn == "clamp" {
+            format!("{math_fn}(1 + 2, 3 + 4, 5 + 6)")
+        } else {
+            format!("{math_fn}(1 + 2)")
+        };
+        assert_decl(&mut ds, &raw_cand, "width", &expected_val);
+        let inline_css = format!("width: {expected_val}");
+        assert!(
+            zenui_css::parser::parse_inline_style(&inline_css).is_ok(),
+            "`{inline_css}` emitted by `{raw_cand}` must parse in zenui-css"
+        );
+    }
     for (cand, prop, val) in [
-        ("w-[round(1+2)]", "width", "round(1 + 2)"),
         ("w-[calc(round(1+2))]", "width", "calc(round(1 + 2))"),
-        ("w-[mod(5+1,3+1)]", "width", "mod(5 + 1, 3 + 1)"),
+        (
+            "w-[calc(round(10px,2px))]",
+            "width",
+            "calc(round(10px, 2px))",
+        ),
         (
             "text-[oklch(mod(0.5+0.1,1)_0.2_120)]",
             "color",
             "oklch(mod(0.5 + 0.1, 1) 0.2 120)",
         ),
-        ("w-[atan2(1+2,3+4)]", "width", "atan2(1 + 2, 3 + 4)"),
-        ("w-[CALC(1+2)]", "width", "CALC(1+2)"),
+        ("w-[calc(10px__+__2px)]", "width", "calc(10px + 2px)"),
     ] {
         assert_decl(&mut ds, cand, prop, val);
+        assert!(
+            zenui_css::parser::parse_inline_style(&format!("{prop}: {val}")).is_ok(),
+            "`{prop}: {val}` emitted by `{cand}` must parse in zenui-css"
+        );
     }
+    assert_decl(&mut ds, "w-[CALC(1+2)]", "width", "CALC(1+2)");
+    assert!(zenui_css::parser::parse_inline_style("width: CALC(1+2)").is_err());
 
     // 4. `is_canonical_non_negative_int` 精确对齐 JS `String(Number(s)) === s`。
     for valid_int in [
@@ -1039,6 +1073,7 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
         "supports-[(display:flex)and(not(color:bogus))]:p-4",
         "not-supports-[not(selector(:not(.a)))]:p-4",
         "supports-[selector(:not(.a))]:p-4",
+        r"supports-[selector(.a\()and(display:flex)]:p-4",
     ] {
         let c = ds
             .compile_checked(active, CapabilityMatrix::CURRENT)
@@ -1109,6 +1144,14 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
         ),
         ("end-0", "inset-inline-end", "calc(var(--spacing) * 0)"),
         ("-end-0", "inset-inline-end", "calc(var(--spacing) * -0)"),
+        ("start-1", "inset-inline-start", "calc(var(--spacing) * 1)"),
+        (
+            "-start-1",
+            "inset-inline-start",
+            "calc(var(--spacing) * -1)",
+        ),
+        ("end-1", "inset-inline-end", "calc(var(--spacing) * 1)"),
+        ("-end-1", "inset-inline-end", "calc(var(--spacing) * -1)"),
     ] {
         assert_decl(&mut ds, cand, prop, expected);
     }
@@ -1144,4 +1187,218 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             "`{cand}` must return None when `--spacing` is absent"
         );
     }
+
+    // 8. 多字节 UTF-8 任意值跨越第 10 字节边界不得 panic，且在 CURRENT 下正常拒收。
+    for utf8_cand in [
+        "text-[中文测试]",
+        "text-[aaaaaaaaaé]",
+        "bg-[aaaaaaaaaé]",
+        "border-[aaaaaaaaaé]",
+        "outline-[aaaaaaaaaé]",
+        "ring-[aaaaaaaaaé]",
+        "ring-offset-[aaaaaaaaaé]",
+        "decoration-[aaaaaaaaaé]",
+        "stroke-[aaaaaaaaaé]",
+        "text-[--spacingé(4)]",
+        "shadow-[0_0_2px_aaaaaaaaaé]",
+    ] {
+        assert!(
+            ds.parse_candidate(utf8_cand).is_some(),
+            "`{utf8_cand}` should parse without panicking"
+        );
+        assert!(
+            ds.compile_candidate(utf8_cand).is_some(),
+            "`{utf8_cand}` should compile without panicking"
+        );
+        assert!(
+            ds.get_class_order(&[utf8_cand])[0].1.is_some(),
+            "`{utf8_cand}` should order without panicking"
+        );
+        assert!(
+            ds.compile_checked(utf8_cand, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{utf8_cand}` must fail cleanly in CURRENT"
+        );
+    }
+
+    // 9. 超精度小数间距/透明度倍数、空任意数据类型提示与行高/space-0 主题覆写对齐上游。
+    assert_decl(
+        &mut ds,
+        "p-4503599627370495.5",
+        "padding",
+        "calc(var(--spacing) * 4503599627370495.5)",
+    );
+    for rejected_frac_or_hint in [
+        "p-4503599627370496.5",
+        "p-9007199254740992.5",
+        "p-100000000000000000000.5",
+        "p-1000000000000000.25",
+        "opacity-9007199254740992.5",
+        "bg-red-500/9007199254740992.5",
+        "text-[:x]",
+        "text-[length:]",
+        "text-[:]",
+        "text-[length:_]",
+        "text-[_]",
+        "p-[length:]",
+        "text-sm/px",
+        "text-[16px]/px",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected_frac_or_hint).is_none(),
+            "`{rejected_frac_or_hint}` must be rejected"
+        );
+    }
+    assert_decl(&mut ds, "text-[foo.bar:baz]", "color", "foo.bar:baz");
+    assert_decl(&mut ds, "text-[a:b]", "color", "b");
+    assert_decl(&mut ds, "text-[a_b:c]", "color", "a b:c");
+    assert_decl(&mut custom_zero, "text-sm/0", "line-height", "0px");
+    let sx0 = custom_zero.compile_candidate("space-x-0").unwrap();
+    assert!(sx0.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Rule { nodes, .. }
+            if nodes.iter().any(|inner| matches!(
+                inner,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == "margin-inline-start"
+                        && v == "calc(var(--spacing-0) * var(--tw-space-x-reverse))"
+            ))
+    )));
+    let sy0 = custom_zero.compile_candidate("space-y-0").unwrap();
+    assert!(sy0.nodes.iter().any(|n| matches!(
+        n,
+        AstNode::Rule { nodes, .. }
+            if nodes.iter().any(|inner| matches!(
+                inner,
+                AstNode::Declaration { property, value: Some(v), .. }
+                    if property == "margin-block-start"
+                        && v == "calc(var(--spacing-0) * var(--tw-space-y-reverse))"
+            ))
+    )));
+    let mut custom_leading = DesignSystem::with_theme_overrides(&[("--leading-none", "1.1")]);
+    assert_decl(
+        &mut custom_leading,
+        "text-sm/none",
+        "line-height",
+        "var(--leading-none)",
+    );
+    assert_decl(
+        &mut custom_leading,
+        "leading-none",
+        "line-height",
+        "var(--leading-none)",
+    );
+    assert!(
+        ds.compile_checked(
+            "supports-[(--x:and(1))]:p-4",
+            CapabilityMatrix::FULL_CASCADE
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // 10. Tailwind 主题函数（`--spacing()`、`--alpha()`、`--theme()`、`theme()`）统一展开与错误拦截。
+    for (cand, prop, expected) in [
+        ("w-[--spacing(0)]", "width", "0px"),
+        ("w-[--spacing(-0)]", "width", "0px"),
+        ("w-[--spacing(1)]", "width", "var(--spacing)"),
+        ("w-[--spacing(-4)]", "width", "calc(var(--spacing) * -4)"),
+        (
+            "w-[--spacing(0_+_4)]",
+            "width",
+            "calc(var(--spacing) * 0 + 4)",
+        ),
+        (
+            "w-[--spacing(1_+_2)]",
+            "width",
+            "calc(var(--spacing) * 1 + 2)",
+        ),
+        (
+            "w-[calc(--spacing(4)+1px)]",
+            "width",
+            "calc(calc(var(--spacing) * 4) + 1px)",
+        ),
+        (
+            "[--card-spacing:--spacing(3)]",
+            "--card-spacing",
+            "calc(var(--spacing) * 3)",
+        ),
+        (
+            "bg-[--alpha(var(--color-red-500)/50%)]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%, transparent)",
+        ),
+        ("bg-[--alpha(red/100%)]", "background-color", "red"),
+        (
+            "bg-[--alpha(red/0.5)]",
+            "background-color",
+            "color-mix(in oklab, red 50%, transparent)",
+        ),
+        (
+            "bg-[--alpha(red/-0.5)]",
+            "background-color",
+            "color-mix(in oklab, red -50%, transparent)",
+        ),
+        (
+            "shadow-[0_0_2px_--alpha(var(--c)/50%)]",
+            "--tw-shadow",
+            "0 0 2px var(--tw-shadow-color, color-mix(in oklab, var(--c) 50%, transparent))",
+        ),
+        (
+            "bg-[--alpha(--theme(--color-red-500)/50%)]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%, transparent)",
+        ),
+        ("w-[--theme(--spacing)]", "width", "var(--spacing)"),
+        ("w-[--theme(--spacing_inline)]", "width", "0.25rem"),
+        (
+            "w-[--theme(--spacing,_8px)]",
+            "width",
+            "var(--spacing, 8px)",
+        ),
+        (
+            "bg-[--theme(--color-red-500/50%)]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%, transparent)",
+        ),
+        ("bg-[--theme(--missing,_blue)]", "background-color", "blue"),
+        ("w-[theme(--spacing)]", "width", "0.25rem"),
+        ("w-[theme(spacing.4)]", "width", "1rem"),
+        (
+            "bg-[theme('colors.red.500/50%')]",
+            "background-color",
+            "color-mix(in oklab, oklch(63.7% 0.237 25.331) 50%, transparent)",
+        ),
+    ] {
+        assert_decl(&mut ds, cand, prop, expected);
+    }
+    for current_ok_theme_fn in [
+        "text-[--spacing(4)]",
+        "w-[theme(--spacing)]",
+        "bg-[--alpha(var(--color-red-500)/50%)]",
+        "bg-[--theme(--color-red-500/50%)]",
+        "w-[calc(--spacing(4)+1px)]",
+    ] {
+        assert!(
+            ds.compile_checked(current_ok_theme_fn, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{current_ok_theme_fn}` should pass CURRENT: {e}"))
+                .is_some()
+        );
+    }
+    for invalid_theme_fn in [
+        "w-[--spacing()]",
+        "w-[--spacing(1,2)]",
+        "bg-[--theme(--missing)]",
+        "bg-[--alpha(red)]",
+    ] {
+        assert!(
+            ds.compile_candidate(invalid_theme_fn).is_none(),
+            "`{invalid_theme_fn}` must fail to compile"
+        );
+    }
+    assert!(
+        no_spacing
+            .compile_candidate("text-[--spacing(4)]")
+            .is_none()
+    );
 }

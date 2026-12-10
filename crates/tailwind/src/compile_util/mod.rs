@@ -12,6 +12,7 @@ use crate::candidate::{
 mod effects;
 pub(crate) mod infer;
 mod static_utils;
+mod theme_fn;
 mod visual;
 
 use crate::order::{AstNode, BreakpointDirection, total_cmp_breakpoints};
@@ -242,7 +243,7 @@ pub(super) fn resolve_opacity_modifier(
     }
 }
 
-fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String> {
+pub(super) fn scale_decimal_to_percent(trimmed: &str, num: f64) -> Option<String> {
     if !trimmed.contains(['e', 'E']) {
         let unsigned = trimmed
             .strip_prefix('+')
@@ -287,7 +288,7 @@ fn apply_color_modifier(
     }
 }
 
-/// 判断规范非负整数（匹配 Tailwind 4.3.5 `isPositiveInteger`：`"0"`..`"9007199254740992"`，无前导零且可精确往返 `f64`）。
+/// 判断规范非负整数（匹配 Tailwind 4.3.5 `isPositiveInteger`：`< 1e21`、无前导零且满足 JS `String(Number(s)) === s`）。
 pub(super) fn is_positive_integer(s: &str) -> bool {
     crate::candidate::is_canonical_non_negative_int(s)
 }
@@ -298,7 +299,7 @@ pub(super) fn is_strict_positive_integer(s: &str) -> bool {
 }
 
 /// 判断规范 `0.25` 倍数（匹配 Tailwind 4.3.5 `isValidSpacingMultiplier` / `isValidOpacityValue`）：
-/// 接受非负整数或小数部分严格为 `.25` / `.5` / `.75` 且无多余前导/尾部零的十进制数。
+/// 接受非负整数或小数部分严格为 `.25` / `.5` / `.75` 且整体满足 IEEE-754 `f64` 最短十进制往返（`f % 0.25 == 0 && format!("{f}") == s`）。
 pub(super) fn is_valid_spacing_multiplier(s: &str) -> bool {
     if is_positive_integer(s) {
         return true;
@@ -306,7 +307,13 @@ pub(super) fn is_valid_spacing_multiplier(s: &str) -> bool {
     let Some((int_part, frac_part)) = s.split_once('.') else {
         return false;
     };
-    is_positive_integer(int_part) && matches!(frac_part, "25" | "5" | "75")
+    if !is_positive_integer(int_part) || !matches!(frac_part, "25" | "5" | "75") {
+        return false;
+    }
+    let Ok(f) = s.parse::<f64>() else {
+        return false;
+    };
+    f.is_finite() && (0.0..1e21).contains(&f) && (f % 0.25) == 0.0 && format!("{f}") == s
 }
 
 fn is_fraction(s: &str) -> bool {
@@ -387,6 +394,7 @@ pub(crate) fn compile_utility(
             }
         }
     };
+    theme_fn::expand_theme_functions_in_ast(theme, &mut nodes)?;
     mark_important(&mut nodes, important);
     Some(nodes)
 }
@@ -560,7 +568,7 @@ fn compile_spacing_utility(
     }
     if let Some(arg) = full.strip_prefix("space-x-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = is_zero_spacing_arg(arg);
+        let zero = !theme.has_prefix("--spacing", arg) && is_zero_spacing_arg(arg);
         let start_val = if zero {
             "0".to_owned()
         } else {
@@ -586,7 +594,7 @@ fn compile_spacing_utility(
     }
     if let Some(arg) = full.strip_prefix("space-y-") {
         let val = resolve_spacing_arg(theme, arg, negative, false)?;
-        let zero = is_zero_spacing_arg(arg);
+        let zero = !theme.has_prefix("--spacing", arg) && is_zero_spacing_arg(arg);
         let start_val = if zero {
             "0".to_owned()
         } else {
@@ -855,15 +863,15 @@ fn compile_layout_and_sizing(
         if let Some(arg) = full.strip_prefix(prefix) {
             let val = if arg == "auto" && !negative {
                 "auto".to_owned()
-            } else if arg == "0"
+            } else if matches!(arg, "0" | "1")
                 && matches!(prefix, "start-" | "end-")
-                && !theme.has_prefix("--spacing", "0")
+                && !theme.has_prefix("--spacing", arg)
                 && theme.vars.contains_key("--spacing")
             {
                 if negative {
-                    "calc(var(--spacing) * -0)".to_owned()
+                    format!("calc(var(--spacing) * -{arg})")
                 } else {
-                    "calc(var(--spacing) * 0)".to_owned()
+                    format!("calc(var(--spacing) * {arg})")
                 }
             } else if arg == "full" {
                 if negative { "-100%" } else { "100%" }.to_owned()

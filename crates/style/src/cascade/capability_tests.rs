@@ -1306,4 +1306,37 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     )
     .unwrap();
     assert!(CapabilityMatrix::FULL_CASCADE.evaluate_supports(&nan_cond));
+
+    // CSS Values 4 阶梯/三角/指数数学函数在 FULL_CASCADE 与 Decl 驻留中无损解析，在 S01 CURRENT 中闭默认拒绝。
+    for (prop, val) in [
+        ("width", "calc(round(10px, 2px))"),
+        ("width", "round(nearest, 10px, 2px)"),
+        ("opacity", "calc(round(1 + 2))"),
+        ("width", "calc(mod(10px, 3px))"),
+        ("color", "oklch(mod(0.5 + 0.1, 1) 0.2 120)"),
+        ("color", "hsl(atan2(1px, 2px) 50% 50%)"),
+    ] {
+        let parsed = Decl::parse_inline(&format!("{prop}: {val}"))
+            .unwrap_or_else(|e| panic!("Decl::parse_inline failed on `{prop}: {val}`: {e}"));
+        assert_eq!(parsed.len(), 1);
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .check_declaration_css(prop, val)
+                .is_ok(),
+            "`{prop}: {val}` should pass FULL_CASCADE"
+        );
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_declaration_css(prop, val)
+                .is_err(),
+            "`{prop}: {val}` must not pass S01 CURRENT"
+        );
+    }
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_stylesheet_css(
+                r#"@property --step { syntax: "<length>"; inherits: false; initial-value: round(10em, 2em); }"#
+            )
+            .is_err()
+    );
 }

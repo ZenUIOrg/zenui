@@ -404,7 +404,16 @@ pub enum CssColor {
     },
 }
 
-/// `calc()` / `min()` / `max()` / `clamp()` 数学表达式 AST。
+/// CSS Values 4 数学函数的单个参数（`round()` 舍入策略关键字或子数学表达式）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcMathArg {
+    /// `round()` 舍入策略关键字（`nearest` / `up` / `down` / `to-zero`）。
+    Keyword(String),
+    /// 数学子表达式。
+    Expr(CalcExpr),
+}
+
+/// `calc()` / `min()` / `max()` / `clamp()` 及 CSS Values 4 数学表达式 AST。
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalcExpr {
     /// 标量数字。
@@ -443,6 +452,13 @@ pub enum CalcExpr {
     Max(Vec<CalcExpr>),
     /// `clamp(min, preferred, max)`
     Clamp(Box<CalcExpr>, Box<CalcExpr>, Box<CalcExpr>),
+    /// 其它 CSS Values 4 数学函数（`round`/`mod`/`rem`/`sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`/`pow`/`sqrt`/`hypot`/`log`/`exp`/`abs`/`sign`）。
+    MathFn {
+        /// 规范小写函数名。
+        name: String,
+        /// 已按函数签名校验的参数列表。
+        args: Vec<CalcMathArg>,
+    },
 }
 
 /// 列表分隔方式。
@@ -633,7 +649,7 @@ pub fn named_color_by_index(index: u8) -> Option<(&'static str, [u8; 4])> {
     crate::named_colors::named_color_by_index(index)
 }
 
-fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
+pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
     let start = tokens
         .iter()
         .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -817,7 +833,7 @@ fn classify_ident(name: &str) -> CssValue {
     }
 }
 
-fn take_paren_slice<'a>(
+pub(crate) fn take_paren_slice<'a>(
     tokens: &'a [SpannedToken],
     pos: &mut usize,
     open_offset: usize,
@@ -875,40 +891,13 @@ fn parse_function_depth(
             offset,
         ));
     }
+    if let Some(math_res) = crate::value_calc::parse_math_function_depth(name, inner, offset, depth)
+    {
+        return math_res.map(CssValue::Calc);
+    }
     match name {
         "url" => parse_url_function(inner, offset),
         "var" => parse_var_depth(inner, offset, depth),
-        "calc" => Ok(CssValue::Calc(parse_calc_expr_depth(inner, offset, depth)?)),
-        "min" => {
-            let parts = split_top_level_commas(inner)?;
-            let mut exprs = Vec::with_capacity(parts.len());
-            for part in parts {
-                exprs.push(parse_calc_expr_depth(part, offset, depth)?);
-            }
-            Ok(CssValue::Calc(CalcExpr::Min(exprs)))
-        }
-        "max" => {
-            let parts = split_top_level_commas(inner)?;
-            let mut exprs = Vec::with_capacity(parts.len());
-            for part in parts {
-                exprs.push(parse_calc_expr_depth(part, offset, depth)?);
-            }
-            Ok(CssValue::Calc(CalcExpr::Max(exprs)))
-        }
-        "clamp" => {
-            let parts = split_top_level_commas(inner)?;
-            if parts.len() != 3 {
-                return Err(ParseError::new(
-                    "`clamp()` expects exactly 3 arguments",
-                    offset,
-                ));
-            }
-            Ok(CssValue::Calc(CalcExpr::Clamp(
-                Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
-                Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
-                Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
-            )))
-        }
         "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(name, inner, offset, depth),
         "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(name, inner, offset, depth),
         "oklch" => crate::value_color::parse_oklch_or_var(inner, offset, depth),
@@ -1121,7 +1110,7 @@ pub(crate) fn validate_declaration_value_tokens(
     Ok(())
 }
 
-fn parse_var_depth(
+pub(crate) fn parse_var_depth(
     inner: &[SpannedToken],
     offset: usize,
     depth: usize,
@@ -1182,251 +1171,6 @@ fn parse_var_depth(
         fallback: Some(Box::new(fallback)),
         fallback_raw: Some(fallback_raw),
     })
-}
-
-fn parse_calc_expr_depth(
-    tokens: &[SpannedToken],
-    offset: usize,
-    depth: usize,
-) -> Result<CalcExpr, ParseError> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(ParseError::new(
-            "CSS calc nesting exceeds maximum depth",
-            offset,
-        ));
-    }
-    let mut parser = CalcParser {
-        tokens,
-        pos: 0,
-        depth,
-        ops: 0,
-    };
-    let expr = parser.parse_sum(offset)?;
-    parser.skip_ws();
-    if let Some(tok) = parser.peek() {
-        return Err(ParseError::new(
-            format!("unexpected token `{:?}` in calc expression", tok.token),
-            tok.span.offset,
-        ));
-    }
-    Ok(expr)
-}
-
-struct CalcParser<'a> {
-    tokens: &'a [SpannedToken],
-    pos: usize,
-    depth: usize,
-    ops: usize,
-}
-
-impl<'a> CalcParser<'a> {
-    fn bump_op(&mut self, offset: usize) -> Result<(), ParseError> {
-        self.ops += 1;
-        if self.ops > MAX_CALC_OPS {
-            return Err(ParseError::new(
-                "CSS calc expression exceeds maximum operator count",
-                offset,
-            ));
-        }
-        Ok(())
-    }
-
-    fn peek(&self) -> Option<&'a SpannedToken> {
-        self.tokens.get(self.pos)
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(
-            self.peek(),
-            Some(SpannedToken {
-                token: CssToken::Whitespace,
-                ..
-            })
-        ) {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_sum(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
-        let mut lhs = self.parse_product(offset)?;
-        loop {
-            let before_ws = self.pos;
-            self.skip_ws();
-            let had_leading_ws = self.pos > before_ws;
-            match self.peek().map(|t| &t.token) {
-                Some(CssToken::Delim(op @ ('+' | '-'))) => {
-                    let op = *op;
-                    let op_offset = self.peek().map_or(offset, |t| t.span.offset);
-                    // CSS Values 4：二元 `+` 与 `-` 两侧都必须有空白。
-                    if !had_leading_ws {
-                        return Err(ParseError::new(
-                            format!("`{op}` in `calc()` requires surrounding whitespace"),
-                            op_offset,
-                        ));
-                    }
-                    self.bump_op(offset)?;
-                    self.pos += 1;
-                    let after_ws = self.pos;
-                    self.skip_ws();
-                    if self.pos == after_ws {
-                        return Err(ParseError::new(
-                            format!("`{op}` in `calc()` requires surrounding whitespace"),
-                            op_offset,
-                        ));
-                    }
-                    let rhs = self.parse_product(offset)?;
-                    lhs = if op == '+' {
-                        CalcExpr::Add(Box::new(lhs), Box::new(rhs))
-                    } else {
-                        CalcExpr::Sub(Box::new(lhs), Box::new(rhs))
-                    };
-                }
-                _ => {
-                    self.pos = before_ws;
-                    break;
-                }
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_product(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
-        let mut lhs = self.parse_atom(offset)?;
-        loop {
-            let saved = self.pos;
-            self.skip_ws();
-            match self.peek().map(|t| &t.token) {
-                Some(CssToken::Delim('*')) => {
-                    self.bump_op(offset)?;
-                    self.pos += 1;
-                    let rhs = self.parse_atom(offset)?;
-                    lhs = CalcExpr::Mul(Box::new(lhs), Box::new(rhs));
-                }
-                Some(CssToken::Delim('/')) => {
-                    self.bump_op(offset)?;
-                    self.pos += 1;
-                    let rhs = self.parse_atom(offset)?;
-                    lhs = CalcExpr::Div(Box::new(lhs), Box::new(rhs));
-                }
-                _ => {
-                    // 未匹配 `*`/`/` 时恢复到空白前，确保上层 `parse_sum` 能检测到 `+`/`-` 左侧空白。
-                    self.pos = saved;
-                    break;
-                }
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_atom(&mut self, offset: usize) -> Result<CalcExpr, ParseError> {
-        self.skip_ws();
-        let Some(tok) = self.peek() else {
-            return Err(ParseError::new(
-                "expected operand in calc expression",
-                offset,
-            ));
-        };
-        let tok_offset = tok.span.offset;
-        match &tok.token {
-            CssToken::Number { value, .. } => {
-                let v = *value;
-                self.pos += 1;
-                Ok(CalcExpr::Number(v))
-            }
-            CssToken::Ident(name) => {
-                let lower = name.to_ascii_lowercase();
-                let val = match lower.as_str() {
-                    "infinity" => f64::INFINITY,
-                    "-infinity" => f64::NEG_INFINITY,
-                    "nan" => f64::NAN,
-                    "pi" => std::f64::consts::PI,
-                    "e" => std::f64::consts::E,
-                    _ => {
-                        return Err(ParseError::new(
-                            format!("unexpected identifier `{name}` in calc expression"),
-                            tok_offset,
-                        ));
-                    }
-                };
-                self.pos += 1;
-                Ok(CalcExpr::Number(val))
-            }
-            CssToken::Percentage { value, .. } => {
-                let v = *value;
-                self.pos += 1;
-                Ok(CalcExpr::Percentage(v))
-            }
-            CssToken::Dimension { value, unit, .. } => {
-                let v = *value;
-                let u = Unit::from_css(unit);
-                self.pos += 1;
-                Ok(CalcExpr::Dimension { value: v, unit: u })
-            }
-            CssToken::LeftParen => {
-                self.pos += 1;
-                let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
-                parse_calc_expr_depth(inner, tok_offset, self.depth + 1)
-            }
-            CssToken::Function(name) => {
-                let lower = name.to_ascii_lowercase();
-                self.pos += 1;
-                let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
-                match lower.as_str() {
-                    "calc" => parse_calc_expr_depth(inner, tok_offset, self.depth + 1),
-                    "var" => match parse_var_depth(inner, tok_offset, self.depth + 1)? {
-                        CssValue::Var {
-                            name,
-                            fallback,
-                            fallback_raw,
-                        } => Ok(CalcExpr::Var {
-                            name,
-                            fallback,
-                            fallback_raw,
-                        }),
-                        _ => unreachable!(),
-                    },
-                    "min" => {
-                        let parts = split_top_level_commas(inner)?;
-                        let mut exprs = Vec::with_capacity(parts.len());
-                        for part in parts {
-                            exprs.push(parse_calc_expr_depth(part, tok_offset, self.depth + 1)?);
-                        }
-                        Ok(CalcExpr::Min(exprs))
-                    }
-                    "max" => {
-                        let parts = split_top_level_commas(inner)?;
-                        let mut exprs = Vec::with_capacity(parts.len());
-                        for part in parts {
-                            exprs.push(parse_calc_expr_depth(part, tok_offset, self.depth + 1)?);
-                        }
-                        Ok(CalcExpr::Max(exprs))
-                    }
-                    "clamp" => {
-                        let parts = split_top_level_commas(inner)?;
-                        if parts.len() != 3 {
-                            return Err(ParseError::new(
-                                "`clamp()` expects exactly 3 arguments",
-                                tok_offset,
-                            ));
-                        }
-                        Ok(CalcExpr::Clamp(
-                            Box::new(parse_calc_expr_depth(parts[0], tok_offset, self.depth + 1)?),
-                            Box::new(parse_calc_expr_depth(parts[1], tok_offset, self.depth + 1)?),
-                            Box::new(parse_calc_expr_depth(parts[2], tok_offset, self.depth + 1)?),
-                        ))
-                    }
-                    other => Err(ParseError::new(
-                        format!("unsupported function `{other}()` inside calc()"),
-                        tok_offset,
-                    )),
-                }
-            }
-            other => Err(ParseError::new(
-                format!("unexpected token `{other:?}` in calc expression"),
-                tok_offset,
-            )),
-        }
-    }
 }
 
 #[cfg(test)]

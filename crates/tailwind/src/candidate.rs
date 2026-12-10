@@ -455,6 +455,10 @@ fn normalize_math_operators(input: &str) -> String {
         }
 
         let in_math = matches!(stack.last(), Some(MathFnCtx::Math));
+        if in_math && ch == ' ' && out.ends_with(' ') {
+            i += 1;
+            continue;
+        }
         if in_math && ch == ',' {
             out.push(',');
             i += 1;
@@ -872,28 +876,31 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
         if inner.is_empty() {
             return None;
         }
-        // 与 Tailwind 4.3.5 一致：凡符合 `/^[a-z-]+$/` 的前缀均作为显式数据类型提示剥离
-        // （含 `easing-function`、`timing-function`、`track-list`、`custom-ident` 等），具体合法性由能力矩阵闭默认把关。
-        if let Some((dtype, rest)) = inner.split_once(':')
-            && !rest.is_empty()
-            && is_valid_data_type_hint(dtype)
-        {
-            let value = decode_arbitrary_value(rest);
-            if zenui_css::lexer::has_top_level_semicolon(&value) {
-                return None;
-            }
-            return Some(CandidateValue::Arbitrary {
-                value,
-                data_type: Some(dtype.to_owned()),
-            });
+        let decoded = decode_arbitrary_value(inner);
+        if zenui_css::lexer::has_top_level_semicolon(&decoded) {
+            return None;
         }
-        let value = decode_arbitrary_value(inner);
-        if zenui_css::lexer::has_top_level_semicolon(&value) {
+        // 与 Tailwind 4.3.5 `parseCandidate` 一致：自左向右仅跨 `[a-z-]` 扫描首个 `:` 作为显式数据类型提示；
+        // 拒绝前导空提示（如 `[:x]`）、空提示值或纯空白值（如 `[length:]`、`[length:_]`、`[_]`），
+        // 同时保留非提示前缀（如 `[foo.bar:baz]`）按普通任意值透传。
+        let mut data_type: Option<&str> = None;
+        let mut value_slice: &str = &decoded;
+        for (idx, b) in decoded.bytes().enumerate() {
+            if b == b':' {
+                data_type = Some(&decoded[..idx]);
+                value_slice = &decoded[idx + 1..];
+                break;
+            }
+            if !(b == b'-' || b.is_ascii_lowercase()) {
+                break;
+            }
+        }
+        if value_slice.trim_ascii().is_empty() || data_type == Some("") {
             return None;
         }
         return Some(CandidateValue::Arbitrary {
-            value,
-            data_type: None,
+            value: value_slice.to_owned(),
+            data_type: data_type.map(str::to_owned),
         });
     }
     if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
