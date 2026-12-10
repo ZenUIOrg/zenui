@@ -132,6 +132,40 @@ pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
     stack.is_empty() && quote.is_none() && !escaped
 }
 
+/// 检查文本中是否存在未被 `(...)`/`[...]` 包裹、未被引号或反斜杠转义的顶层 `{` 或 `}`
+/// （对应 Tailwind 4.3.5 `isValidArbitrary` 对顶层花括号的拒绝规则）。
+fn has_top_level_braces(input: &str) -> bool {
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' | '}' if bracket_depth == 0 && paren_depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 与 Tailwind 4.3.5 `IS_VALID_NAMED_VALUE = /^[a-zA-Z0-9_.%-]+$/` 一致的命名值与修饰符字符集。
 fn is_valid_named_value(s: &str) -> bool {
     !s.is_empty()
@@ -763,6 +797,7 @@ where
         let decoded = decode_arbitrary_value(inner);
         if decoded.trim_ascii().is_empty()
             || (decoded.starts_with('@') && decoded.contains('&'))
+            || has_top_level_braces(&decoded)
             || zenui_css::lexer::has_top_level_semicolon(&decoded)
         {
             return None;
@@ -786,8 +821,7 @@ where
         {
             let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
             if value.trim_ascii().is_empty()
-                || value.contains('{')
-                || value.contains('}')
+                || has_top_level_braces(&value)
                 || zenui_css::lexer::has_top_level_semicolon(&value)
             {
                 return None;
@@ -802,9 +836,6 @@ where
         {
             let inner = &mod_raw[1..mod_raw.len() - 1];
             let value = parse_custom_prop_shorthand_payload(inner)?;
-            if value.contains('{') || value.contains('}') {
-                return None;
-            }
             VariantModifier {
                 arbitrary: true,
                 value,
@@ -950,7 +981,10 @@ fn parse_variant_value(raw: &str) -> Option<VariantValue> {
             return None;
         }
         let value = decode_arbitrary_value(inner);
-        if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
+        if value.trim_ascii().is_empty()
+            || has_top_level_braces(&value)
+            || zenui_css::lexer::has_top_level_semicolon(&value)
+        {
             return None;
         }
         Some(VariantValue {
@@ -1097,10 +1131,11 @@ fn is_valid_custom_prop_ident(s: &str) -> bool {
 }
 
 /// 解析 Tailwind 4 CSS 自定义属性简写主体（`--var` 或 `--var,fallback`），校验首参为合法自定义属性
-/// 且不含顶层分号或失配括号，再按 `var(<payload>)` 执行任意值解码（保留变量名下划线、解码回退值下划线）。
+/// 且不含顶层花括号、顶层分号或失配括号，再按 `var(<payload>)` 执行任意值解码（保留变量名下划线、解码回退值下划线）。
 fn parse_custom_prop_shorthand_payload(payload: &str) -> Option<String> {
-    if payload.is_empty()
+    if !payload.starts_with("--")
         || !has_balanced_delimiters(payload)
+        || has_top_level_braces(payload)
         || zenui_css::lexer::has_top_level_semicolon(payload)
     {
         return None;
@@ -1109,7 +1144,7 @@ fn parse_custom_prop_shorthand_payload(payload: &str) -> Option<String> {
         Some(comma) => &payload[..comma],
         None => payload,
     };
-    if !is_valid_custom_prop_ident(name_part.trim_ascii()) {
+    if !is_valid_custom_prop_ident(name_part) {
         return None;
     }
     Some(decode_arbitrary_value(&format!("var({payload})")))
@@ -1126,7 +1161,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
             return None;
         }
         let decoded = decode_arbitrary_value(inner);
-        if zenui_css::lexer::has_top_level_semicolon(&decoded) {
+        if has_top_level_braces(&decoded) || zenui_css::lexer::has_top_level_semicolon(&decoded) {
             return None;
         }
         // 与 Tailwind 4.3.5 `parseCandidate` 一致：自左向右仅跨 `[a-z-]` 扫描首个 `:` 作为显式数据类型提示；
@@ -1154,25 +1189,19 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     }
     if raw.starts_with('(') && raw.ends_with(')') && is_single_paren_group(raw) {
         let inner = &raw[1..raw.len() - 1];
-        if inner.starts_with("--") {
-            return parse_custom_prop_shorthand_payload(inner).map(|value| {
-                CandidateValue::Arbitrary {
-                    value,
-                    data_type: None,
+        let parts = split_top_level(inner, ':');
+        let (data_type, payload) = match parts.as_slice() {
+            [only] => (None, *only),
+            [dtype, payload] => {
+                if !is_valid_data_type_hint(dtype) {
+                    return None;
                 }
-            });
-        }
-        let colon = find_top_level_char(inner, ':')?;
-        let dtype = &inner[..colon];
-        let payload = &inner[colon + 1..];
-        if !is_valid_data_type_hint(dtype) || !payload.starts_with("--") {
-            return None;
-        }
+                (Some((*dtype).to_owned()), *payload)
+            }
+            _ => return None,
+        };
         let value = parse_custom_prop_shorthand_payload(payload)?;
-        return Some(CandidateValue::Arbitrary {
-            value,
-            data_type: Some(dtype.to_owned()),
-        });
+        return Some(CandidateValue::Arbitrary { value, data_type });
     }
     if !is_valid_named_value(raw) {
         return None;
@@ -1242,12 +1271,15 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         if prop.is_empty()
             || !matches!(prop.as_bytes()[0], b'-' | b'a'..=b'z')
             || val.is_empty()
+            || has_top_level_braces(prop)
             || zenui_css::lexer::has_top_level_semicolon(prop)
         {
             return None;
         }
         let decoded_val = decode_arbitrary_value(val);
-        if zenui_css::lexer::has_top_level_semicolon(&decoded_val) {
+        if has_top_level_braces(&decoded_val)
+            || zenui_css::lexer::has_top_level_semicolon(&decoded_val)
+        {
             return None;
         }
         return Some((
@@ -1304,7 +1336,7 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
     ))
 }
 
-fn trailing_arbitrary_value_group(stem: &str) -> Option<&str> {
+pub(crate) fn trailing_arbitrary_value_group(stem: &str) -> Option<&str> {
     if !(stem.ends_with(']') || stem.ends_with(')')) {
         return None;
     }
@@ -1355,7 +1387,10 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
     }
     if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
         let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
-        if value.trim_ascii().is_empty() || zenui_css::lexer::has_top_level_semicolon(&value) {
+        if value.trim_ascii().is_empty()
+            || has_top_level_braces(&value)
+            || zenui_css::lexer::has_top_level_semicolon(&value)
+        {
             return None;
         }
         Some(CandidateModifier {

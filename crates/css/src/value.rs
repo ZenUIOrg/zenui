@@ -414,11 +414,41 @@ pub enum CalcMathArg {
     Expr(CalcExpr),
 }
 
+/// CSS Values 4 `calc()` 数学常量关键字（与溢出数字字面量严格区分）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CalcConst {
+    /// `infinity`
+    Infinity,
+    /// `-infinity`
+    NegInfinity,
+    /// `NaN`
+    NaN,
+    /// `pi`
+    Pi,
+    /// `e`
+    E,
+}
+
+impl CalcConst {
+    /// 常量对应的 `f64` 数值。
+    pub const fn value(self) -> f64 {
+        match self {
+            Self::Infinity => f64::INFINITY,
+            Self::NegInfinity => f64::NEG_INFINITY,
+            Self::NaN => f64::NAN,
+            Self::Pi => std::f64::consts::PI,
+            Self::E => std::f64::consts::E,
+        }
+    }
+}
+
 /// `calc()` / `min()` / `max()` / `clamp()` 及 CSS Values 4 数学表达式 AST。
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalcExpr {
-    /// 标量数字。
+    /// 标量数字字面量。
     Number(f64),
+    /// CSS Values 4 数学常量关键字（`infinity`/`-infinity`/`NaN`/`pi`/`e`）。
+    Const(CalcConst),
     /// 百分比。
     Percentage(f64),
     /// 带单位量。

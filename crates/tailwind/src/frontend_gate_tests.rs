@@ -439,7 +439,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "aspect-[calc(16)/9]",
         "flex-[calc(1+1)]",
         "flex-[number:calc(1+1)]",
-        "[--tokens:{color:red;}]",
+        "[--tokens:({color:red;})]",
         "[--token:@foo]",
     ] {
         assert!(
@@ -452,11 +452,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
 
     // 10. `repeat()`/`steps()` `<integer>` 严格校验；嵌套 `{...;}` `@supports` 变体放行且顶层/未闭合仍拒；
     //     `infer_data_type` 覆盖全量长度单位且区分无单位 `0`；未加引号 `url(...)` 在 `@supports` 中按支持度裁剪。
-    for bad_prelude_or_int in [
-        "grid-cols-[repeat(2.0,1fr)]",
-        "ease-[steps(2.0)]",
-        "[@media_screen_{_.x_{_color:red_}_}]:p-4",
-    ] {
+    for bad_prelude_or_int in ["grid-cols-[repeat(2.0,1fr)]", "ease-[steps(2.0)]"] {
         assert!(
             matches!(
                 ds.compile_checked(bad_prelude_or_int, CapabilityMatrix::CURRENT)
@@ -467,16 +463,21 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{bad_prelude_or_int}` must be Unsupported in CURRENT"
         );
     }
-    assert!(
-        ds.compile_checked(
-            "supports-[--tokens:{unclosed]:p-4",
-            CapabilityMatrix::CURRENT
-        )
-        .unwrap()
-        .is_none()
-    );
-    for ok_supports_and_len in [
+    for bad_top_level_brace in [
+        "supports-[--tokens:{unclosed]:p-4",
         "supports-[--tokens:{color:red;}]:p-4",
+        "[--tokens:{color:red;}]",
+        "[@media_screen_{_.x_{_color:red_}_}]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(bad_top_level_brace, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "`{bad_top_level_brace}` must be rejected at candidate parse time"
+        );
+    }
+    for ok_supports_and_len in [
+        "supports-[(--tokens:{color:red;})]:p-4",
         "[@supports_(--tokens:{color:red;})]:p-4",
         "border-[10svmin]",
         "text-[10svmin]",
@@ -1124,7 +1125,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         ds_bare_50[2],
         (
             "--tw-drop-shadow".to_owned(),
-            "var(--tw-drop-shadow-size)".to_owned()
+            "drop-shadow(0 1px 2px rgb(0 0 0 / 0.1)) drop-shadow(0 1px 1px rgb(0 0 0 / 0.06))"
+                .to_owned()
         )
     );
     let ds_multi_arb = decl_pairs(&mut ds, "drop-shadow-[0_1px_2px_#000,0_2px_4px_#111]");

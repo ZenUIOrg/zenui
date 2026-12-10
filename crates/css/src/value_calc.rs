@@ -2,8 +2,8 @@
 
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 use crate::value::{
-    CalcExpr, CalcMathArg, CssValue, MAX_CALC_OPS, MAX_VALUE_DEPTH, Unit, parse_var_depth,
-    split_top_level_commas, take_paren_slice, trim_ws,
+    CalcConst, CalcExpr, CalcMathArg, CssValue, MAX_CALC_OPS, MAX_VALUE_DEPTH, Unit,
+    parse_var_depth, split_top_level_commas, take_paren_slice, trim_ws,
 };
 
 pub(crate) fn parse_calc_expr_depth(
@@ -157,12 +157,12 @@ impl<'a> CalcParser<'a> {
             }
             CssToken::Ident(name) => {
                 let lower = name.to_ascii_lowercase();
-                let val = match lower.as_str() {
-                    "infinity" => f64::INFINITY,
-                    "-infinity" => f64::NEG_INFINITY,
-                    "nan" => f64::NAN,
-                    "pi" => std::f64::consts::PI,
-                    "e" => std::f64::consts::E,
+                let constant = match lower.as_str() {
+                    "infinity" => CalcConst::Infinity,
+                    "-infinity" => CalcConst::NegInfinity,
+                    "nan" => CalcConst::NaN,
+                    "pi" => CalcConst::Pi,
+                    "e" => CalcConst::E,
                     _ => {
                         return Err(ParseError::new(
                             format!("unexpected identifier `{name}` in calc expression"),
@@ -171,7 +171,7 @@ impl<'a> CalcParser<'a> {
                     }
                 };
                 self.pos += 1;
-                Ok(CalcExpr::Number(val))
+                Ok(CalcExpr::Const(constant))
             }
             CssToken::Percentage { value, .. } => {
                 let v = *value;

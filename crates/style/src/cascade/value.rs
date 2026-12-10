@@ -854,18 +854,6 @@ fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError>
     Ok(())
 }
 
-/// 仅用于 `CalcExpr::Number`：CSS Values 4 允许 `calc()` 中的 `infinity`/`-infinity`/`NaN`，
-/// 此处将全部 `NaN` 规范化为固定键 `nan`，以在值池中稳定满足 `Copy + Eq + Hash` 驻留去重。
-fn write_calc_number_key(v: f64, out: &mut String) {
-    if v.is_nan() {
-        out.push_str("nan");
-        return;
-    }
-    let canon = if v == 0.0 { 0.0_f64 } else { v };
-    use std::fmt::Write;
-    let _ = write!(out, "{:016x}", canon.to_bits());
-}
-
 fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternError> {
     use std::fmt::Write;
     match val {
@@ -1047,8 +1035,11 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
     match expr {
         CalcExpr::Number(v) => {
             out.push('n');
-            write_calc_number_key(*v, out);
+            write_finite_f64_key(*v, out)?;
             out.push(';');
+        }
+        CalcExpr::Const(c) => {
+            let _ = write!(out, "k{c:?};");
         }
         CalcExpr::Percentage(v) => {
             out.push('p');

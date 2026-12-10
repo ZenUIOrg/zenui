@@ -1205,8 +1205,8 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 fn at_rule_injection_compound_and_grammar_regressions() {
     let mut ds = DesignSystem::new();
 
-    // 1. 任意 `@` 规则花括号/分号注入绕过必须被闭默认拒绝。
-    for injected in [
+    // 1. 任意 `@` 规则顶层花括号在候选解析阶段直接拒绝（对齐 Tailwind 4.3.5 `xt()`），非法尾随前奏仍被门禁拒绝。
+    for injected_brace in [
         "[@starting-style{}@media(width>=1px)]:p-4",
         "not-[@media(width>=1px){}]:p-4",
         "[@media(prefers-color-scheme:neon){}@media(width>=1px)]:p-4",
@@ -1214,17 +1214,18 @@ fn at_rule_injection_compound_and_grammar_regressions() {
         "[@container(width>=var(--bp)){}@media(width>=1px)]:p-4",
         "[@media(width>=1px){}@supports(display:bogus)]:p-4",
         "[@supports(display:flex){}@media(width>=1px)]:p-4",
-        "[@starting-style_foo]:p-4",
     ] {
-        let err = ds
-            .compile_checked(injected, CapabilityMatrix::CURRENT)
-            .expect_err(&format!("injected at-rule `{injected}` must be rejected"));
         assert!(
-            matches!(err.status, CapabilityStatus::Unsupported { .. }),
-            "`{injected}` should be Unsupported, got {:?}",
-            err.status
+            ds.compile_checked(injected_brace, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "top-level brace at-rule `{injected_brace}` must return Ok(None)"
         );
     }
+    let err = ds
+        .compile_checked("[@starting-style_foo]:p-4", CapabilityMatrix::CURRENT)
+        .expect_err("injected at-rule `[@starting-style_foo]:p-4` must be rejected");
+    assert!(matches!(err.status, CapabilityStatus::Unsupported { .. }));
 
     // 2. 选择器复合变体（group/peer/has/in）包裹任意 at-rule 变体与 Tailwind 4.3.5 一致返回 None。
     for bad_compound in [
@@ -1347,17 +1348,10 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         .unwrap()
         .is_some()
     );
-    // 顶层 `{` 注入被拒为 Unsupported；顶层 `;` 在候选解析阶段即被拒绝（与 Tailwind 4.3.5 一致）。
-    assert!(matches!(
-        ds.compile_checked(
-            "[@supports_(display:flex)_{_.x_{_color:red_}_}]:p-4",
-            CapabilityMatrix::CURRENT
-        )
-        .unwrap_err()
-        .status,
-        CapabilityStatus::Unsupported { .. }
-    ));
+    // 顶层 `{` 与 `;` 均在候选解析阶段拒绝（对齐 Tailwind 4.3.5）；圆括号内嵌 `{...}` 合法通过。
     for bad_semi_sup in [
+        "[@supports_(display:flex)_{_.x_{_color:red_}_}]:p-4",
+        "supports-[--a:1{}]:p-4",
         "supports-[--a:1;]:p-4",
         "[@supports_(display:flex);]:p-4",
         "[color:;]",
@@ -1375,7 +1369,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         );
     }
     assert!(
-        !ds.compile_checked("supports-[--a:1{}]:p-4", CapabilityMatrix::CURRENT)
+        !ds.compile_checked("supports-[(--a:1{})]:p-4", CapabilityMatrix::CURRENT)
             .unwrap()
             .unwrap()
             .nodes

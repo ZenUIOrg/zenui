@@ -131,6 +131,9 @@ pub(super) fn check_property_value(
     if matches!(prop, StandardProperty::Animation) {
         return check_s01_animation(value, raw_value);
     }
+    // 按 CSS Custom Properties 1 与 parse/resolve 阶段分离契约：
+    // 任意 `var(--name[, fallback])` 在解析期均保留为符号引用（即使 fallback 为任意 `<declaration-value>`），
+    // 代入后值域校验与计算值阶段失效（IACVT）归属 resolve 阶段。
     if matches!(value, CssValue::Wide(_) | CssValue::Var { .. }) {
         return Ok(());
     }

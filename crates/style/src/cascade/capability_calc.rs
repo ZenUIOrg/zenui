@@ -162,6 +162,7 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
     use ConstCalcVal as V;
     match expr {
         CalcExpr::Number(n) => Some(V::Scalar(*n)),
+        CalcExpr::Const(c) => Some(V::Scalar(c.value())),
         CalcExpr::Percentage(p) => Some(V::Dim(*p, ConstUnit::Percent)),
         CalcExpr::Dimension { value, unit } => {
             let (canon, cu) = canonical_dim(*value, unit);
@@ -331,8 +332,9 @@ pub(super) fn is_valid_calc_integer(expr: &CalcExpr, predicate: impl Fn(f64) -> 
 fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     use CalcType as T;
     let ty = match expr {
-        // 允许 `infinity` / `-infinity`（如 `rounded-full` 的 `calc(infinity * 1px)`），仅拒绝 `NaN`。
-        CalcExpr::Number(n) => (!n.is_nan()).then_some(T::Number),
+        // 数值字面量必须有限（拒绝 `1e999` 溢出）；CSS 数学常量允许 `infinity`/`-infinity`/`pi`/`e`，仅拒绝 `NaN`。
+        CalcExpr::Number(n) => n.is_finite().then_some(T::Number),
+        CalcExpr::Const(c) => (!matches!(c, zenui_css::value::CalcConst::NaN)).then_some(T::Number),
         CalcExpr::Percentage(p) => p.is_finite().then_some(T::Percentage),
         CalcExpr::Dimension { value, unit } => {
             if !value.is_finite() {
@@ -521,7 +523,10 @@ pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
 pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
     match expr {
         CalcExpr::Var { .. } => true,
-        CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Dimension { .. } => false,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Dimension { .. } => false,
         CalcExpr::Neg(inner) => calc_contains_var(inner),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
             calc_contains_var(a) || calc_contains_var(b)

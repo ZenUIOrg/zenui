@@ -76,14 +76,12 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "flex-wrap" => d("flex-wrap", "wrap"),
         "flex-wrap-reverse" => d("flex-wrap", "wrap-reverse"),
         "flex-nowrap" => d("flex-wrap", "nowrap"),
-        "flex-1" => d("flex", "1"),
         "flex-auto" => d("flex", "auto"),
         "flex-initial" => d("flex", "0 auto"),
         "flex-none" => d("flex", "none"),
         "grow" => d("flex-grow", "1"),
-        "grow-0" => d("flex-grow", "0"),
         "shrink" => d("flex-shrink", "1"),
-        "shrink-0" => d("flex-shrink", "0"),
+        "order-none" => d("order", "0"),
         "grid-flow-row" => d("grid-auto-flow", "row"),
         "grid-flow-col" => d("grid-auto-flow", "column"),
         "grid-flow-dense" => d("grid-auto-flow", "dense"),
@@ -251,6 +249,13 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "overline" => d("text-decoration-line", "overline"),
         "line-through" => d("text-decoration-line", "line-through"),
         "no-underline" => d("text-decoration-line", "none"),
+        "decoration-solid" => d("text-decoration-style", "solid"),
+        "decoration-double" => d("text-decoration-style", "double"),
+        "decoration-dotted" => d("text-decoration-style", "dotted"),
+        "decoration-dashed" => d("text-decoration-style", "dashed"),
+        "decoration-wavy" => d("text-decoration-style", "wavy"),
+        "decoration-auto" => d("text-decoration-thickness", "auto"),
+        "decoration-from-font" => d("text-decoration-thickness", "from-font"),
         "uppercase" => d("text-transform", "uppercase"),
         "lowercase" => d("text-transform", "lowercase"),
         "capitalize" => d("text-transform", "capitalize"),
@@ -316,6 +321,29 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "cursor-col-resize" => d("cursor", "col-resize"),
         "cursor-row-resize" => d("cursor", "row-resize"),
         "bg-none" => d("background-image", "none"),
+        "via-none" => d("--tw-gradient-via-stops", "initial"),
+        "fill-none" => d("fill", "none"),
+        "stroke-none" => d("stroke", "none"),
+        "space-x-reverse" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "row-gap"),
+                    AstNode::decl("--tw-space-x-reverse", "1"),
+                ],
+            ),
+        ],
+        "space-y-reverse" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::rule(
+                ":where(& > :not(:last-child))",
+                vec![
+                    AstNode::decl("--tw-sort", "column-gap"),
+                    AstNode::decl("--tw-space-y-reverse", "1"),
+                ],
+            ),
+        ],
         "divide-x-reverse" => vec![
             AstNode::at_root(vec![]),
             AstNode::rule(
@@ -453,6 +481,7 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
             AstNode::decl("--tw-outline-style", "double"),
             AstNode::decl("outline-style", "double"),
         ],
+        "transform-cpu" => d("transform", TRANSFORM_VALUE),
         "transform-gpu" => d(
             "transform",
             "translateZ(0) var(--tw-rotate-x, ) var(--tw-rotate-y, ) var(--tw-rotate-z, ) var(--tw-skew-x, ) var(--tw-skew-y, )",
@@ -461,6 +490,27 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "translate-none" => d("translate", "none"),
         "scale-none" => d("scale", "none"),
         "rotate-none" => d("rotate", "none"),
+        "shadow-initial" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-shadow-color", "initial"),
+        ],
+        "inset-shadow-initial" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-inset-shadow-color", "initial"),
+        ],
+        "text-shadow-initial" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-text-shadow-color", "initial"),
+        ],
+        "drop-shadow-none" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-drop-shadow", " "),
+            AstNode::decl("filter", FILTER_VALUE),
+        ],
+        "duration-initial" => vec![
+            AstNode::at_root(vec![]),
+            AstNode::decl("--tw-duration", "initial"),
+        ],
         "transition" => vec![
             AstNode::decl(
                 "transition-property",
@@ -475,6 +525,8 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
                 "var(--tw-duration, var(--default-transition-duration))",
             ),
         ],
+        "transition-discrete" => d("transition-behavior", "allow-discrete"),
+        "transition-normal" => d("transition-behavior", "normal"),
         "will-change-auto" => d("will-change", "auto"),
         "will-change-scroll" => d("will-change", "scroll-position"),
         "will-change-contents" => d("will-change", "contents"),
@@ -484,6 +536,10 @@ pub(super) fn compile_static_utility(name: &str) -> Option<Vec<AstNode>> {
         "object-fill" => d("object-fit", "fill"),
         "object-none" => d("object-fit", "none"),
         "object-scale-down" => d("object-fit", "scale-down"),
+        "object-left-top" => d("object-position", "left top"),
+        "object-left-bottom" => d("object-position", "left bottom"),
+        "object-right-top" => d("object-position", "right top"),
+        "object-right-bottom" => d("object-position", "right bottom"),
         "content-none" => vec![
             AstNode::decl("--tw-content", "none"),
             AstNode::decl("content", "none"),

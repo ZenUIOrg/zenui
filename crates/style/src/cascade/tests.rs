@@ -402,14 +402,27 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
-    // 不同 NaN payload 规范化为同一 `ValuePoolId`，且 `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
+    // CSS 数学常量 `calc(NaN)` 规范驻留等价，溢出数字字面量 `1e999` 拒绝为 `NonFiniteNumber`；
+    // `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
     let parsed_nan =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(NaN);").unwrap()[0]).unwrap();
-    let payload_nan = Value::try_from_css(&CssValue::Calc(zenui_css::value::CalcExpr::Number(
-        f64::from_bits(0x7ff0_0000_0000_0001),
-    )))
-    .unwrap();
-    assert_eq!(parsed_nan.value, payload_nan);
+    let parsed_nan_lower =
+        Decl::try_from_parsed(&parse_inline_style("opacity: calc(nan);").unwrap()[0]).unwrap();
+    assert_eq!(parsed_nan.value, parsed_nan_lower.value);
+    assert!(matches!(
+        Decl::parse_inline("width: calc(1e999 * 1px)"),
+        Err(DeclParseError::Intern(DeclInternError::NonFiniteNumber))
+    ));
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("width: calc(1e999 * 1px)")
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css("border-radius: calc(infinity * 1px)")
+            .is_ok()
+    );
 
     let nul_interned =
         Decl::try_from_parsed(&parse_inline_style("--x: \0foo;").unwrap()[0]).unwrap();

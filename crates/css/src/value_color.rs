@@ -28,7 +28,7 @@ fn combine_calc_channel(a: CalcChannelType, b: CalcChannelType) -> Option<CalcCh
 fn infer_color_calc_type(expr: &CalcExpr) -> Option<CalcChannelType> {
     use CalcChannelType as T;
     match expr {
-        CalcExpr::Number(_) => Some(T::Number),
+        CalcExpr::Number(_) | CalcExpr::Const(_) => Some(T::Number),
         CalcExpr::Percentage(_) => Some(T::Percentage),
         CalcExpr::Dimension { unit, .. } => match unit {
             Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad => Some(T::Angle),

@@ -339,7 +339,10 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
                     Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
                 )
         }
-        CalcExpr::Number(_) | CalcExpr::Percentage(_) | CalcExpr::Var { .. } => false,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Var { .. } => false,
         CalcExpr::Neg(inner) => calc_has_relative_length_unit(inner),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
             calc_has_relative_length_unit(a) || calc_has_relative_length_unit(b)
@@ -821,6 +824,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
     };
     match parsed_syntax {
         ParsedPropertySyntax::Universal => {
+            // 通用 `syntax: "*"` 按 CSS Properties & Values 1 与阶段分离契约在解析期仅检验记号流平衡性与无 `var()`/CSS-wide 关键字；
+            // 具体属性代入后的值域准入与 IACVT 判定归属 resolve 阶段。
             if let Some(raw_init) = rule.initial_value.as_deref()
                 && !is_valid_universal_initial_value(raw_init)
             {
