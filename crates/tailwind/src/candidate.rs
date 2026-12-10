@@ -199,13 +199,6 @@ pub(crate) fn is_canonical_non_negative_int(s: &str) -> bool {
     f.is_finite() && (0.0..1e21).contains(&f) && f.fract() == 0.0 && format!("{f}") == s
 }
 
-/// 命名 `data-*`/`aria-*` 变体的合法属性名后缀字符集（不含 `.`、`%`、`=` 等非 CSS 属性标识符字符）。
-fn is_valid_named_attr_suffix(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 /// Tailwind 4.3.5 任意值显式数据类型前缀（`/^[a-z-]+$/`）。
 fn is_valid_data_type_hint(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase())
@@ -234,12 +227,11 @@ fn normalize_arbitrary_variant_selector(selector: String) -> (String, bool) {
     (selector, false)
 }
 
-/// 在顶层按分隔符 `sep` 切分字符串，忽略 `[...]`、`(...)`、`{...}` 与引号内的分隔符。
+/// 在顶层按分隔符 `sep` 切分字符串，使用与 Tailwind 4.3.5 `segment()` 一致的匹配括号栈，
+/// 忽略 `[...]`、`(...)`、`{...}` 与引号内的分隔符。
 pub fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut bracket_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut brace_depth = 0usize;
+    let mut stack: Vec<char> = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut start = 0usize;
@@ -257,18 +249,19 @@ pub fn split_top_level(input: &str, sep: char) -> Vec<&str> {
             }
             continue;
         }
+        if ch == sep && stack.is_empty() {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+            continue;
+        }
         match ch {
             '\\' => escaped = true,
             '\'' | '"' => quote = Some(ch),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            c if c == sep && bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => {
-                parts.push(&input[start..idx]);
-                start = idx + ch.len_utf8();
+            '[' => stack.push(']'),
+            '(' => stack.push(')'),
+            '{' => stack.push('}'),
+            ']' | ')' | '}' if stack.last() == Some(&ch) => {
+                stack.pop();
             }
             _ => {}
         }
@@ -313,10 +306,6 @@ fn rfind_top_level_slash(input: &str) -> Option<usize> {
         }
     }
     found
-}
-
-fn is_css_ident_char(c: char) -> bool {
-    !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
 fn decode_underscores(s: &str, skip_underscore: bool) -> String {
@@ -387,11 +376,13 @@ fn decode_value_ast(ast: &mut FlatValueAst) {
     }
 }
 
-/// 解码 Tailwind 任意值/任意选择器中的下划线约定（对齐 Tailwind 4.3.5 `decodeArbitraryValue`）：
+/// 解码 Tailwind 任意值/任意选择器中的下划线约定：
 ///
-/// 除小写 `url(...)`（及 `*_url(...)`）整段参数与小写 `var(...)`/`theme(...)`
-/// （及 `*_var(...)`/`*_theme(...)`）首个 word 子节点外，其余位置（含引号字符串内部）
-/// 将未转义 `_` 还原为空格、将 `\_` 还原为 `_`。
+/// 对所有括号平衡输入与 Tailwind 4.3.5 `decodeArbitraryValue` 完全一致：除小写 `url(...)`
+/// （及 `*_url(...)`）整段参数与小写 `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）
+/// 首个 word 子节点外，其余位置（含引号字符串内部）将未转义 `_` 还原为空格、将 `\_` 还原为 `_`，
+/// 再对数学函数执行运算符空白规范化。直接调用本函数并传入未配对的 `)` 时采用无损
+/// `UnmatchedCloseParen::KeepAsWord` 保留该段文本。
 pub fn decode_arbitrary_value(raw: &str) -> String {
     let mut ast = FlatValueAst::parse(raw, UnmatchedCloseParen::KeepAsWord);
     decode_value_ast(&mut ast);
@@ -400,169 +391,86 @@ pub fn decode_arbitrary_value(raw: &str) -> String {
     normalize_math_operators(&out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MathFnCtx {
-    /// Tailwind 4.3.5 19 个 CSS 数学函数（`calc`/`min`/`max`/`clamp`/`mod`/`rem`/`round`/三角/幂指对等）或其内部的纯分组 `(...)`。
-    Math,
-    /// `url()` / `var()` / `theme()` / `env()` 内部不做运算符空白插值。
-    Opaque,
-    /// 其它普通 CSS 函数（如 `oklch()` / `rgb()`）。
-    Other,
-}
-
-/// 对应 Tailwind 4.3.5 `addWhitespaceAroundMathOperators`：在全部 19 个 CSS 数学函数
-/// 内部为紧贴操作数的二元 `+`/`-`/`*`/`/` 与逗号补齐空白（如 `calc(100%-1rem)` -> `calc(100% - 1rem)`、
-/// `round(1+2)` -> `round(1 + 2)`），同时保留一元负号、科学计数法（`1e-3`）以及 `var(--x)`/`url(...)` 内部。
+/// 1:1 移植 Tailwind 4.3.5 `addWhitespaceAroundMathOperators`（`ae()`）：
+/// 在全部 19 个 CSS 数学函数及纯分组括号内部为二元 `+`/`-`/`*`/`/` 与逗号补齐空白，
+/// 复用 ECMA-262 `trimEnd` 与双游标数值/单位词尾状态机，保留一元负号、科学计数法及
+/// 非数学函数（如 `var()`/`url()`）内部原样。
 pub(crate) fn normalize_math_operators(input: &str) -> String {
     let math_fns = crate::compile_util::infer::MATH_FUNCTION_NAMES;
     if !math_fns.iter().any(|&name| input.contains(name)) {
         return input.to_owned();
     }
 
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
     let mut out = String::with_capacity(input.len() + 8);
-    let mut quote: Option<char> = None;
-    let mut stack: Vec<MathFnCtx> = Vec::new();
-    let mut i = 0;
+    let mut math_stack: Vec<bool> = Vec::new();
+    let mut num_unit_end: Option<usize> = None;
+    let mut prev_num_unit_end: Option<usize> = None;
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '(' {
-            let ident_start = out
-                .char_indices()
-                .rev()
-                .find(|&(_, c)| !is_css_ident_char(c))
-                .map_or(0, |(pos, c)| pos + c.len_utf8());
-            let fn_name = &out[ident_start..];
-            let ctx = if fn_name.is_empty() {
-                // 纯分组括号继承外层数学上下文（`calc((100%-2px)/2)`）。
-                if matches!(stack.last(), Some(MathFnCtx::Math)) {
-                    MathFnCtx::Math
-                } else {
-                    MathFnCtx::Other
-                }
-            } else if math_fns.contains(&fn_name) {
-                MathFnCtx::Math
-            } else if fn_name.eq_ignore_ascii_case("url")
-                || fn_name.eq_ignore_ascii_case("var")
-                || fn_name.eq_ignore_ascii_case("theme")
-                || fn_name.eq_ignore_ascii_case("env")
-            {
-                MathFnCtx::Opaque
-            } else {
-                MathFnCtx::Other
-            };
-            stack.push(ctx);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ')' {
-            stack.pop();
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        let in_math = matches!(stack.last(), Some(MathFnCtx::Math));
-        if in_math && ch == ' ' && out.ends_with(' ') {
-            i += 1;
-            continue;
-        }
-        if in_math && ch == ',' {
-            out.push(',');
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] != ')' {
-                out.push(' ');
-            }
-            continue;
-        }
-        if in_math
-            && matches!(ch, '+' | '-' | '*' | '/')
-            && is_binary_math_operator(&out, ch, chars.get(i + 1).copied())
+    for (n, &(byte_idx, ch)) in chars.iter().enumerate() {
+        if ch.is_ascii_digit()
+            || (num_unit_end.is_some() && (ch == '%' || ch.is_ascii_alphabetic()))
         {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-            out.push(ch);
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] != ')' {
-                out.push(' ');
-            }
-            continue;
+            num_unit_end = Some(n);
+        } else {
+            prev_num_unit_end = num_unit_end;
+            num_unit_end = None;
         }
 
-        out.push(ch);
-        i += 1;
+        let in_math = math_stack.last().copied().unwrap_or(false);
+        if ch == '(' {
+            out.push('(');
+            let mut fn_start = n;
+            for p in (0..n).rev() {
+                let c = chars[p].1;
+                if c.is_ascii_digit() || c.is_ascii_lowercase() {
+                    fn_start = p;
+                } else {
+                    break;
+                }
+            }
+            let fn_name = &input[chars[fn_start].0..byte_idx];
+            if math_fns.contains(&fn_name) || (in_math && fn_name.is_empty()) {
+                math_stack.push(true);
+            } else {
+                math_stack.push(false);
+            }
+        } else if ch == ')' {
+            out.push(')');
+            math_stack.pop();
+        } else if ch == ',' && in_math {
+            out.push_str(", ");
+        } else if ch == ' ' && in_math && out.ends_with(' ') {
+            continue;
+        } else if in_math && matches!(ch, '+' | '*' | '/' | '-') {
+            let trimmed = crate::ecma::trim_js_end(&out);
+            let mut rev = trimmed.chars().rev();
+            let prev = rev.next();
+            let prev2 = rev.next();
+            let next = chars.get(n + 1).map(|&(_, c)| c);
+            if (matches!(prev, Some('e' | 'E')) && prev2.is_some_and(|c| c.is_ascii_digit()))
+                || matches!(prev, Some('+' | '*' | '/' | '-' | '(' | ','))
+            {
+                out.push(ch);
+            } else if n > 0 && chars[n - 1].1 == ' ' {
+                out.push(ch);
+                out.push(' ');
+            } else if prev.is_some_and(|c| c.is_ascii_digit() || c == ')')
+                || next
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '(' | '+' | '*' | '/' | '-'))
+                || prev_num_unit_end.is_some_and(|idx| idx + 1 == n)
+            {
+                out.push(' ');
+                out.push(ch);
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
     }
     out
-}
-
-/// 判断数学上下文中的运算符是否紧接前一个操作数结尾（而非一元符号或科学计数法指数）。
-fn is_binary_math_operator(before: &str, op: char, next: Option<char>) -> bool {
-    let trimmed = before.trim_ascii_end();
-    let Some(last) = trimmed.chars().last() else {
-        return false;
-    };
-    if matches!(last, '(' | ',' | '+' | '-' | '*' | '/') {
-        return false;
-    }
-    // 科学计数法指数（如 `1e-3`、`2.5E+4`）：紧接在无空格的 `[0-9][eE]` 后且后跟数字。
-    if matches!(op, '+' | '-')
-        && before.len() == trimmed.len()
-        && matches!(last, 'e' | 'E')
-        && next.is_some_and(|c| c.is_ascii_digit())
-    {
-        let prefix = &trimmed[..trimmed.len() - 1];
-        if prefix.chars().last().is_some_and(|c| c.is_ascii_digit()) {
-            return false;
-        }
-    }
-    if matches!(last, ')' | '%') || last.is_ascii_digit() {
-        return true;
-    }
-    // 紧接带单位的数值（如 `1rem`、`10px`）或 `pi`/`e`/`infinity` 等数学常量。
-    let tok_start = trimmed
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(is_css_ident_char(c) || c == '.'))
-        .map_or(0, |(pos, c)| pos + c.len_utf8());
-    let prev_tok = &trimmed[tok_start..];
-    let unsigned = prev_tok
-        .strip_prefix('-')
-        .or_else(|| prev_tok.strip_prefix('+'))
-        .unwrap_or(prev_tok);
-    unsigned
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_digit() || b == b'.')
-        || unsigned.eq_ignore_ascii_case("pi")
-        || unsigned.eq_ignore_ascii_case("e")
-        || unsigned.eq_ignore_ascii_case("infinity")
-        || unsigned.eq_ignore_ascii_case("nan")
 }
 
 /// 解析一条 Tailwind 变体（对应 `DesignSystem.parseVariant`）。
@@ -666,8 +574,31 @@ where
         });
     }
 
-    // 4. 容器查询变体 `@min-...`、`@max-...`、`@...`
-    if let Some(rest) = base.strip_prefix("@min-") {
+    // 4. 容器查询变体 `@min`、`@max`、`@`（含裸根与带值形式；`@min-`/`@max-` 尾空时回落至 `@`）
+    if base == "@min" {
+        return Some(Variant::Functional {
+            root: "@min".to_owned(),
+            value: None,
+            modifier,
+        });
+    }
+    if base == "@max" {
+        return Some(Variant::Functional {
+            root: "@max".to_owned(),
+            value: None,
+            modifier,
+        });
+    }
+    if base == "@" {
+        return Some(Variant::Functional {
+            root: "@".to_owned(),
+            value: None,
+            modifier,
+        });
+    }
+    if let Some(rest) = base.strip_prefix("@min-")
+        && !rest.is_empty()
+    {
         let val = parse_variant_value(rest)?;
         return Some(Variant::Functional {
             root: "@min".to_owned(),
@@ -675,7 +606,9 @@ where
             modifier,
         });
     }
-    if let Some(rest) = base.strip_prefix("@max-") {
+    if let Some(rest) = base.strip_prefix("@max-")
+        && !rest.is_empty()
+    {
         let val = parse_variant_value(rest)?;
         return Some(Variant::Functional {
             root: "@max".to_owned(),
@@ -684,9 +617,6 @@ where
         });
     }
     if let Some(rest) = base.strip_prefix('@') {
-        if rest.is_empty() {
-            return None;
-        }
         let val = parse_variant_value(rest)?;
         return Some(Variant::Functional {
             root: "@".to_owned(),
@@ -712,6 +642,9 @@ where
             {
                 let forwarded = format!("{rest}/{mod_raw}");
                 let inner = resolve_inner(registry, &forwarded, depth + 1)?;
+                if !registry.compounds_with(compound_root, &inner) {
+                    return None;
+                }
                 return Some(Variant::Compound {
                     root: compound_root.to_owned(),
                     variant: inner,
@@ -719,6 +652,9 @@ where
                 });
             }
             let inner = resolve_inner(registry, rest, depth + 1)?;
+            if !registry.compounds_with(compound_root, &inner) {
+                return None;
+            }
             return Some(Variant::Compound {
                 root: compound_root.to_owned(),
                 variant: inner,
@@ -727,7 +663,10 @@ where
         }
     }
 
-    // 6. 功能变体（按最长前缀优先匹配，防止 `nth-last-` 被 `nth-` 抢先）
+    // 6. 功能变体（按最长前缀优先匹配，防止 `nth-last-` 被 `nth-` 抢先）。
+    // 对齐 Tailwind 4.3.5 解析/编译阶段分离：解析期仅校验词法形态（接受裸根、任意合法命名值与
+    // 合法修饰符并允许缓存）；裸根、禁止 modifier、`data`/`aria` 选择器与 `nth*` 整数语义
+    // 统一在编译期 `variant_is_compilable_in` 拒绝。
     const FUNCTIONAL_ROOTS: &[&str] = &[
         "nth-last-of-type",
         "nth-of-type",
@@ -739,33 +678,23 @@ where
         "min",
         "max",
     ];
-    for func_root in FUNCTIONAL_ROOTS {
+    for &func_root in FUNCTIONAL_ROOTS {
+        if base == func_root {
+            return Some(Variant::Functional {
+                root: func_root.to_owned(),
+                value: None,
+                modifier,
+            });
+        }
         if let Some(rest) = base
             .strip_prefix(func_root)
             .and_then(|s| s.strip_prefix('-'))
         {
-            // 仅容器变体允许 `/modifier`，普通功能变体不带 modifier。
-            if modifier.is_some() {
-                return None;
-            }
             let val = parse_variant_value(rest)?;
-            if val.kind == VariantValueKind::Named {
-                if matches!(
-                    *func_root,
-                    "nth" | "nth-last" | "nth-of-type" | "nth-last-of-type"
-                ) && !is_canonical_non_negative_int(&val.value)
-                {
-                    return None;
-                }
-                if matches!(*func_root, "data" | "aria") && !is_valid_named_attr_suffix(&val.value)
-                {
-                    return None;
-                }
-            }
             return Some(Variant::Functional {
-                root: (*func_root).to_owned(),
+                root: func_root.to_owned(),
                 value: Some(val),
-                modifier: None,
+                modifier,
             });
         }
     }
@@ -1034,10 +963,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
 ///
 /// 任一变体非法、超出深度/层数上限或主体为空时返回 `None`。
 pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidate> {
-    if raw.is_empty()
-        || raw.bytes().any(|b| b.is_ascii_whitespace())
-        || !has_balanced_delimiters(raw)
-    {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     let parts = split_top_level(raw, ':');
@@ -1047,9 +973,10 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
     }
 
     let mut variants = Vec::with_capacity(variant_strs.len());
-    for &v_str in variant_strs {
+    for &v_str in variant_strs.iter().rev() {
         variants.push(parse_variant(registry, v_str)?);
     }
+    variants.reverse();
 
     let (utility, important) = parse_candidate_utility(base_raw)?;
     Some(Candidate {
@@ -1062,6 +989,9 @@ pub fn parse_candidate(registry: &VariantRegistry, raw: &str) -> Option<Candidat
 
 /// 解析去掉变体前缀后的工具主体与 `!important` 标记（供 `DesignSystem::parse_candidate` 复用）。
 pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidate, bool)> {
+    if !has_balanced_delimiters(base_raw) {
+        return None;
+    }
     // 处理前置 `!` 与后置 `!`
     let (base, important) = if let Some(stripped) = base_raw.strip_suffix('!') {
         (stripped, true)

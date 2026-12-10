@@ -1,4 +1,4 @@
-//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,672 条由钉住
+//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,692 条由钉住
 //! `tailwindcss@4.3.5` 求值生成的真值向量），覆盖：
 //! 1. 全量 890 静态工具（889 纯静态 + `container`）；
 //! 2. 全量 315 功能键（245 正根 + 70 负根）注册表完整性与多形态编译；
@@ -278,6 +278,8 @@ fn format_ordered_emissions(ordered: &[OrderedEmission], include_ast: bool) -> S
 
 #[test]
 fn registry_covers_all_1201_tailwind_4_3_5_keys() {
+    use std::collections::BTreeSet;
+
     assert_eq!(static_utilities::len(), 889);
     let functional = registered_functional_keys();
     assert_eq!(
@@ -289,12 +291,34 @@ fn registry_covers_all_1201_tailwind_4_3_5_keys() {
     let neg_count = functional.iter().filter(|k| k.starts_with('-')).count();
     assert_eq!(pos_count, 245);
     assert_eq!(neg_count, 70);
+
+    let mut static_set: BTreeSet<&str> = static_utilities::names().collect();
+    assert!(
+        static_set.insert("container"),
+        "主题依赖静态工具 `container` 应独立于 889 条纯静态表"
+    );
+    assert_eq!(static_set.len(), 890);
+
+    let functional_set: BTreeSet<&str> = functional.iter().copied().collect();
+    assert_eq!(functional_set.len(), 315);
+
+    let overlap: Vec<&str> = static_set.intersection(&functional_set).copied().collect();
+    assert_eq!(
+        overlap,
+        vec!["block", "flex", "inline", "max-w-screen"],
+        "Tailwind 4.3.5 静态与功能键的精确重叠集应为 4 项"
+    );
+    assert_eq!(
+        static_set.union(&functional_set).count(),
+        1201,
+        "静态 890 + 功能 315 - 重叠 4 = 1201 唯一键"
+    );
 }
 
-const EXPECTED_VECTOR_COUNT: usize = 3672;
+const EXPECTED_VECTOR_COUNT: usize = 3692;
 
 #[test]
-fn all_3672_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
+fn all_3692_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let vectors = utility_parity_vectors::all();
     assert_eq!(
         vectors.len(),
@@ -441,6 +465,12 @@ fn variant_rtl_short_circuit_paren_shorthand_before_after_and_js_whitespace_matc
     assert!(before_p4_imp_fmt.contains(
         r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);padding:calc(var(--spacing) * 4) !important"#
     ));
+    let before_content = ds.compile_candidate(r#"before:content-["x"]"#).unwrap();
+    let before_content_fmt = format_nodes(&before_content.emissions[0].nodes);
+    assert_eq!(
+        before_content_fmt,
+        r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"x";content:var(--tw-content)"#
+    );
     let before_content_imp = ds.compile_candidate(r#"before:content-["x"]!"#).unwrap();
     let before_content_imp_fmt = format_nodes(&before_content_imp.emissions[0].nodes);
     assert_eq!(
@@ -479,4 +509,91 @@ fn variant_rtl_short_circuit_paren_shorthand_before_after_and_js_whitespace_matc
         format_nodes(&nbsp_alpha.emissions[0].nodes),
         "background-color:color-mix(in oklab, var(--c) 50%, transparent)"
     );
+}
+
+#[test]
+fn variant_parse_vs_compile_phase_and_compounds_with_lock_class_order() {
+    // 1. 解析期通过并缓存 `[.a]`、仅在编译期拒绝：顺序必为 `[None, Some(1), Some(0)]`。
+    for cached_then_rejected in [
+        "[.a]:data-a.b:p-4",
+        "[.a]:aria-a.b:p-4",
+        "[.a]:nth-odd:p-4",
+        "[.a]:nth-01:p-4",
+        "[.a]:data-open/foo:p-4",
+        "[.a]:nth-2/foo:p-4",
+        "[.a]:supports-[display:flex]/foo:p-4",
+        "[.a]:supports-grid/foo:p-4",
+        "[.a]:min-md/foo:p-4",
+        "[.a]:max-md/foo:p-4",
+        "[.a]:data:p-4",
+        "[.a]:aria:p-4",
+        "[.a]:nth:p-4",
+        "[.a]:@:p-4",
+        "[.a]:@min:p-4",
+        "[.a]:@max:p-4",
+        "[.a]:@min-:p-4",
+        "[.a]:supports:p-4",
+        "[.a]:group-[>div]:p-4",
+        "[.a]:group-not-md:p-4",
+        "[.a]:foo)",
+        "[.a]:p-[10px]]",
+        "[.a]:[color:red",
+        "[.a]:p-4)",
+        "[.a]:p-[{a}]",
+    ] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[cached_then_rejected, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(1), Some(0)],
+            "`{cached_then_rejected}` must cache `[.a]` during RTL parse before compile rejection"
+        );
+        assert!(
+            ds.compile_candidate(cached_then_rejected).is_none(),
+            "`{cached_then_rejected}` must fail compilation"
+        );
+    }
+
+    // 2. 解析期按 `compoundsWith` 或单变体括号平衡短路、不缓存 `[.a]`：顺序必为 `[None, Some(0), Some(1)]`。
+    for parse_short_circuited in [
+        "[.a]:group-md:p-4",
+        "[.a]:group-before:p-4",
+        "[.a]:group-supports-grid:p-4",
+        "[.a]:group-*:p-4",
+        "[.a]:not-before:p-4",
+        "[.a]:not-starting:p-4",
+        "[.a]:group-[@media(a)]:p-4",
+        "[.a]:not-[&::before]:p-4",
+        "[.a]:not-[@layer_a]:p-4",
+        "[.a]:hover):p-4",
+        "[.a]:foo:bar)",
+    ] {
+        let mut ds = DesignSystem::new();
+        let order: Vec<Option<usize>> = ds
+            .get_class_order(&[parse_short_circuited, "[&:is(.a)]:p-4", "[.a]:p-4"])
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            order,
+            vec![None, Some(0), Some(1)],
+            "`{parse_short_circuited}` must short-circuit during RTL parse before caching `[.a]`"
+        );
+        assert!(
+            ds.compile_candidate(parse_short_circuited).is_none(),
+            "`{parse_short_circuited}` must fail compilation"
+        );
+    }
+
+    // 3. 合法正向对照与自定义断点 `compoundsWith`（`group-3xl` 解析期拒绝、`not-3xl` 正常编译）。
+    let mut ds = DesignSystem::with_theme_overrides(&[("--breakpoint-3xl", "120rem")]);
+    assert!(ds.compile_candidate("nth-0:p-4").is_some());
+    assert!(ds.compile_candidate("@md/[card]:p-4").is_some());
+    assert!(ds.parse_variant("group-3xl").is_none());
+    assert!(ds.compile_candidate("not-3xl:p-4").is_some());
+    assert!(ds.compile_candidate("not-[@mediax]:p-4").is_none());
 }

@@ -39,7 +39,7 @@ fn is_valid_channel(value: &CssValue, kind: ChannelKind, allow_none: bool) -> bo
                 }
                 (ChannelKind::PercentOnly, CalcDimType::Concrete(v)) => v.is_percentage(),
                 (ChannelKind::AngleOrNumber, CalcDimType::Concrete(v)) => {
-                    (v.is_angle() || v.is_number()) && v.percent_hint.is_none() && !v.uses_percent
+                    v.is_number() || (v.is_angle() && v.percent_hint.is_none() && !v.uses_percent)
                 }
             }
         }
@@ -772,7 +772,10 @@ fn is_valid_slot_token(
                 v.is_number() || v.is_percentage()
             }
             (ColorChannelSlot::AngleNum, Some(CalcDimType::Concrete(v))) => {
-                (v.is_angle() || v.is_number()) && v.percent_hint.is_none() && !v.uses_percent
+                v.is_number()
+                    || (v.is_angle()
+                        && v.percent_hint.is_none()
+                        && (rel_keywords.is_some() || !v.uses_percent))
             }
             (ColorChannelSlot::NumOnly, Some(CalcDimType::Concrete(v))) => v.is_number(),
             (ColorChannelSlot::PctOnly, Some(CalcDimType::Concrete(v))) => v.is_percentage(),

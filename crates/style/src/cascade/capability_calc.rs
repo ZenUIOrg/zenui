@@ -129,11 +129,17 @@ fn canonical_dim<'a>(value: f64, unit: &'a Unit) -> (f64, ConstUnit<'a>) {
     match unit {
         Unit::Px => (value, ConstUnit::AbsLenPx),
         Unit::Pt => (value * (96.0 / 72.0), ConstUnit::AbsLenPx),
-        Unit::Other(u) if u == "pc" => (value * 16.0, ConstUnit::AbsLenPx),
-        Unit::Other(u) if u == "in" => (value * 96.0, ConstUnit::AbsLenPx),
-        Unit::Other(u) if u == "cm" => (value * (96.0 / 2.54), ConstUnit::AbsLenPx),
-        Unit::Other(u) if u == "mm" => (value * (96.0 / 25.4), ConstUnit::AbsLenPx),
-        Unit::Other(u) if u == "q" => (value * (96.0 / 101.6), ConstUnit::AbsLenPx),
+        Unit::Other(u) if u.eq_ignore_ascii_case("pc") => (value * 16.0, ConstUnit::AbsLenPx),
+        Unit::Other(u) if u.eq_ignore_ascii_case("in") => (value * 96.0, ConstUnit::AbsLenPx),
+        Unit::Other(u) if u.eq_ignore_ascii_case("cm") => {
+            (value * (96.0 / 2.54), ConstUnit::AbsLenPx)
+        }
+        Unit::Other(u) if u.eq_ignore_ascii_case("mm") => {
+            (value * (96.0 / 25.4), ConstUnit::AbsLenPx)
+        }
+        Unit::Other(u) if u.eq_ignore_ascii_case("q") => {
+            (value * (96.0 / 101.6), ConstUnit::AbsLenPx)
+        }
         Unit::Deg => (value, ConstUnit::AngleDeg),
         Unit::Rad => (value * (180.0 / std::f64::consts::PI), ConstUnit::AngleDeg),
         Unit::Turn => (value * 360.0, ConstUnit::AngleDeg),
@@ -424,7 +430,7 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
         unit,
         Unit::Other(u)
             if matches!(
-                u.as_str(),
+                u.to_ascii_lowercase().as_str(),
                 "cm" | "mm"
                     | "q"
                     | "in"

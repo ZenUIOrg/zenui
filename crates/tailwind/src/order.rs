@@ -246,6 +246,31 @@ pub enum GroupCompare {
     Container(BreakpointDirection),
 }
 
+pub(crate) const COMPOUNDS_NEVER: u8 = 0;
+pub(crate) const COMPOUNDS_AT_RULES: u8 = 1;
+pub(crate) const COMPOUNDS_STYLE_RULES: u8 = 2;
+pub(crate) const COMPOUNDS_BOTH: u8 = COMPOUNDS_AT_RULES | COMPOUNDS_STYLE_RULES;
+
+/// 对齐 Tailwind 4.3.5 `Variants` 默认注册表的 `(compounds, compounds_with)` 位掩码。
+fn default_variant_compounds(name: &str) -> (u8, u8) {
+    match name {
+        "*" | "**" | "first-letter" | "first-line" | "marker" | "selection" | "file"
+        | "placeholder" | "backdrop" | "details-content" | "before" | "after" | "starting" => {
+            (COMPOUNDS_NEVER, COMPOUNDS_NEVER)
+        }
+        "not" => (COMPOUNDS_STYLE_RULES, COMPOUNDS_BOTH),
+        "group" | "peer" | "in" | "has" => (COMPOUNDS_STYLE_RULES, COMPOUNDS_STYLE_RULES),
+        "supports" | "motion-safe" | "motion-reduce" | "contrast-more" | "contrast-less"
+        | "max" | "sm" | "md" | "lg" | "xl" | "2xl" | "min" | "@max" | "@" | "@min"
+        | "portrait" | "landscape" | "dark" | "print" | "forced-colors" | "inverted-colors"
+        | "pointer-none" | "pointer-coarse" | "pointer-fine" | "any-pointer-none"
+        | "any-pointer-coarse" | "any-pointer-fine" | "noscript" => {
+            (COMPOUNDS_AT_RULES, COMPOUNDS_NEVER)
+        }
+        _ => (COMPOUNDS_STYLE_RULES, COMPOUNDS_NEVER),
+    }
+}
+
 /// 已注册变体条目。
 #[derive(Clone, Debug)]
 pub struct VariantRegistration {
@@ -253,6 +278,10 @@ pub struct VariantRegistration {
     pub order: u16,
     /// 注册种类。
     pub kind: variant_order::VariantKind,
+    /// 该变体自身作为内层被复合时的规则类别位掩码（`NEVER` / `AT_RULES` / `STYLE_RULES`）。
+    pub(crate) compounds: u8,
+    /// 该复合父变体允许包裹的内层类别位掩码（仅 `not`/`group`/`peer`/`in`/`has` 非零）。
+    pub(crate) compounds_with: u8,
 }
 
 /// Tailwind 4.3.5 变体注册表与比较器。
@@ -279,11 +308,14 @@ impl VariantRegistry {
         let mut breakpoint_order = 64u16;
 
         for v in variant_order::variants() {
+            let (compounds, compounds_with) = default_variant_compounds(v.name);
             entries.insert(
                 v.name.to_owned(),
                 VariantRegistration {
                     order: v.order,
                     kind: v.kind,
+                    compounds,
+                    compounds_with,
                 },
             );
             if let Some(group) = v.group {
@@ -336,6 +368,8 @@ impl VariantRegistry {
                 VariantRegistration {
                     order: bp_order,
                     kind: variant_order::VariantKind::Static,
+                    compounds: COMPOUNDS_AT_RULES,
+                    compounds_with: COMPOUNDS_NEVER,
                 },
             );
         }
@@ -354,8 +388,46 @@ impl VariantRegistry {
             VariantRegistration {
                 order,
                 kind: variant_order::VariantKind::Static,
+                compounds: COMPOUNDS_STYLE_RULES,
+                compounds_with: COMPOUNDS_NEVER,
             },
         );
+    }
+
+    /// 对齐 Tailwind 4.3.5 `Variants.compoundsWith(parent, variant)`：
+    /// 在变体解析期按位掩码判定复合变体 `parent_root` 能否包裹内层 `inner`。
+    pub(crate) fn compounds_with(&self, parent_root: &str, inner: &Variant) -> bool {
+        let Some(parent) = self.entries.get(parent_root) else {
+            return false;
+        };
+        if parent.compounds_with == COMPOUNDS_NEVER {
+            return false;
+        }
+        let inner_compounds = match inner {
+            Variant::Arbitrary { selector, .. } => {
+                if selector.starts_with('@') {
+                    if selector.starts_with("@media")
+                        || selector.starts_with("@supports")
+                        || selector.starts_with("@container")
+                    {
+                        COMPOUNDS_AT_RULES
+                    } else {
+                        COMPOUNDS_NEVER
+                    }
+                } else if selector.contains("::") {
+                    COMPOUNDS_NEVER
+                } else {
+                    COMPOUNDS_STYLE_RULES
+                }
+            }
+            Variant::Static { root }
+            | Variant::Functional { root, .. }
+            | Variant::Compound { root, .. } => self
+                .entries
+                .get(root.as_str())
+                .map_or(COMPOUNDS_NEVER, |entry| entry.compounds),
+        };
+        (parent.compounds_with & inner_compounds) != 0
     }
 
     /// 按根名查询注册项。
@@ -653,7 +725,7 @@ impl VariantRegistry {
             Variant::Functional {
                 root,
                 value: Some(val),
-                ..
+                modifier: None,
             } if root == "min" || root == "max" => match val.kind {
                 VariantValueKind::Arbitrary => {
                     (!val.value.contains("var(")).then_some(val.value.as_str())

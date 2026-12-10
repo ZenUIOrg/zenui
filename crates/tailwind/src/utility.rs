@@ -10,7 +10,7 @@ use std::sync::Arc;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 
 use crate::candidate::{
-    Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, has_balanced_delimiters,
+    Candidate, MAX_COMPOUND_DEPTH, MAX_VARIANT_STACK, is_canonical_non_negative_int,
     parse_candidate_utility, parse_variant_with_resolver, split_top_level,
 };
 use crate::compile_util::{
@@ -752,10 +752,7 @@ impl DesignSystem {
 
     /// 解析一条候选类名，并把遇到的变体登记到缓存以供 [`Self::get_variant_order`] 排位。
     pub fn parse_candidate(&mut self, raw: &str) -> Option<Candidate> {
-        if raw.is_empty()
-            || raw.bytes().any(|b| b.is_ascii_whitespace())
-            || !has_balanced_delimiters(raw)
-        {
+        if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
             return None;
         }
         let parts = split_top_level(raw, ':');
@@ -885,6 +882,26 @@ impl DesignSystem {
                 };
                 is_valid_tailwind_attr_selector(&selector)
             }
+            Variant::Functional {
+                root,
+                value,
+                modifier,
+            } if matches!(
+                root.as_str(),
+                "nth" | "nth-last" | "nth-of-type" | "nth-last-of-type"
+            ) =>
+            {
+                let (Some(val), None) = (value.as_ref(), modifier.as_ref()) else {
+                    return false;
+                };
+                val.kind == VariantValueKind::Arbitrary || is_canonical_non_negative_int(&val.value)
+            }
+            Variant::Functional {
+                root,
+                value,
+                modifier,
+            } if root == "supports" => value.is_some() && modifier.is_none(),
+            Variant::Functional { .. } => false,
             Variant::Compound { root, variant, .. } => {
                 if variant_cannot_compound(variant)
                     || variant_has_not_over_hover(variant)
@@ -902,7 +919,6 @@ impl DesignSystem {
                 }
                 self.variant_is_compilable_in(variant, matches!(root.as_str(), "has" | "in"))
             }
-            _ => true,
         }
     }
 
@@ -911,8 +927,12 @@ impl DesignSystem {
     /// 非法变体、未知工具、缺失主题断点（如 `min-foo:p-1`）或变体 at-rule 前奏中无法解析的
     /// 主题函数（如 `[@media(width>=--theme(--missing))]:p-4`）返回 `None`。
     /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：每条发射分别先按工具主体计算 `property_sort`，
-    /// 再应用 `!important`（跳过 `AtRoot`），并对未显式声明 `content` 的 `before:`/`after:`
-    /// 发射前置 `content: var(--tw-content)`。
+    /// 再应用 `!important`（跳过 `AtRoot`）。
+    ///
+    /// 对 `before:`/`after:` 变体，在 PR 1 扁平发射模型中将 `@property --tw-content` 与非
+    /// `!important` 的 `content: var(--tw-content)` 提升去重（若主体已显式携带相同节点则不重复插
+    /// 入，而 `before:content-["x"]!` 保留非 `!important` 的变体 `content` 与 `!important` 主体
+    /// 声明两条记录）。
     pub fn compile_candidate(&mut self, raw: &str) -> Option<CompiledCandidate> {
         let mut candidate = self.parse_candidate(raw)?;
         if !candidate

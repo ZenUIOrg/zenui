@@ -5,7 +5,7 @@ use crate::value::{
     CalcConst, CalcExpr, CalcMathArg, CssValue, MAX_CALC_OPS, MAX_VALUE_DEPTH, Unit,
     parse_var_depth, split_top_level_commas, take_paren_slice, trim_ws,
 };
-use crate::value_calc_type::infer_calc_dim_type;
+use crate::value_calc_type::{expr_contains_var, infer_calc_dim_type};
 
 pub(crate) fn parse_calc_expr_depth(
     tokens: &[SpannedToken],
@@ -262,16 +262,31 @@ pub(crate) fn parse_math_function_depth(
         })(),
         "clamp" => (|| {
             let parts = split_top_level_commas(inner)?;
-            if parts.len() != 3 {
-                return Err(ParseError::new(
-                    "`clamp()` expects exactly 3 arguments",
-                    offset,
+            if parts.len() == 3 {
+                return Ok(CalcExpr::Clamp(
+                    Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
+                    Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
+                    Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
                 ));
             }
-            Ok(CalcExpr::Clamp(
-                Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
-                Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
-                Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
+            if (1..3).contains(&parts.len()) {
+                let mut args = Vec::with_capacity(parts.len());
+                let mut has_var = false;
+                for part in parts {
+                    let expr = parse_calc_expr_depth(part, offset, depth)?;
+                    has_var |= expr_contains_var(&expr);
+                    args.push(CalcMathArg::Expr(expr));
+                }
+                if has_var {
+                    return Ok(CalcExpr::MathFn {
+                        name: "clamp".to_owned(),
+                        args,
+                    });
+                }
+            }
+            Err(ParseError::new(
+                "`clamp()` expects exactly 3 arguments",
+                offset,
             ))
         })(),
         "round" => (|| {
@@ -338,17 +353,25 @@ pub(crate) fn parse_math_function_depth(
                 "hypot" => (1, usize::MAX),
                 _ => (1, 1),
             };
-            if parts.len() < min_arity || parts.len() > max_arity {
+            let allow_var_short = parts.len() < min_arity && parts.len() == 1;
+            if (parts.len() < min_arity && !allow_var_short) || parts.len() > max_arity {
                 return Err(ParseError::new(
                     format!("`{lower}()` argument count out of range"),
                     offset,
                 ));
             }
             let mut args = Vec::with_capacity(parts.len());
-            for part in parts {
-                args.push(CalcMathArg::Expr(parse_calc_expr_depth(
-                    part, offset, depth,
-                )?));
+            let mut has_var = false;
+            for part in &parts {
+                let expr = parse_calc_expr_depth(part, offset, depth)?;
+                has_var |= expr_contains_var(&expr);
+                args.push(CalcMathArg::Expr(expr));
+            }
+            if parts.len() < min_arity && !has_var {
+                return Err(ParseError::new(
+                    format!("`{lower}()` argument count out of range"),
+                    offset,
+                ));
             }
             let expr = CalcExpr::MathFn {
                 name: lower.to_owned(),
@@ -431,6 +454,98 @@ mod tests {
             assert!(
                 parse_inline_style(bad).is_err(),
                 "`{bad}` must be rejected by CSS Values 4 dimensional algebra"
+            );
+        }
+    }
+
+    #[test]
+    fn css_values_4_percent_hint_trig_atan2_color_and_var_matrix() {
+        for ok in [
+            // 多量纲与双侧百分比归约提示合成
+            "line-height: round((10px * 2deg + 5% * 3deg) / (1deg * 1px))",
+            "line-height: round((10px * 2% + 5% * 3%) / (1px * 1px))",
+            "line-height: round(10px / 1% + 5% / 1px)",
+            "line-height: round(10px / 1% + 5)",
+            "color: rgb(calc((10px * 2deg + 5% * 3deg) / (1deg * 1px)) 0 0)",
+            // `sin`/`cos`/`tan` 允许带 `percent_hint` 的 `<number>`
+            "line-height: sin((10px + 20%) / 1px)",
+            "color: rgb(sin(calc((10px + 20%) / 1px)) 0 0)",
+            "line-height: sin(10deg * sign(10px + 20%))",
+            // `atan2` 非最终复合量纲与 `asin`/`acos`/`atan` 清空输出 `percent_hint`
+            "rotate: atan2(10px * 2px, 5px * 4px)",
+            "rotate: atan2(1 / 2px, 1 / 4px)",
+            "rotate: atan2(10px / 2deg, 5px / 4deg)",
+            "color: hsl(atan2(10px * 2px, 5px * 4px) 50% 50%)",
+            "line-height: sin(atan2(10px * 2%, 5px * 1%))",
+            "color: hsl(from red atan2(10%, 5%) 50% 50%)",
+            "color: hsl(from red atan2(10px * 2%, 5px * 1%) 50% 50%)",
+            "color: hsl(from red atan((10px + 20%) / 1px) 50% 50%)",
+            "line-height: sin(atan((10px + 20%) / 1px))",
+            "color: hsl(atan2(var(--x), 10%) 50% 50%)",
+            // 全量产出 `<number>` 的数学函数清空 `percent_hint`（允许后续乘 `1%` 进入 `<percentage>` 槽）
+            "color: color-mix(in oklab, red calc(sign(10px + 20%) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(round((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(round((10px + 20%) / 1px, 2) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(mod((10px + 20%) / 1px, 2) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(rem((10px + 20%) / 1px, 2) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(hypot((10px + 20%) / 1px, 2) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(abs((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(min((10px + 20%) / 1px, 5) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(max((10px + 20%) / 1px, 5) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(clamp(0, (10px + 20%) / 1px, 100) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(pow((10px + 20%) / 1px, 2) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(sqrt((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(log((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(exp((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(sin((10px + 20%) / 1px) * 1%), blue)",
+            "line-height: log((10px + 20%) / 1px, (10deg + 20%) / 1deg)",
+            // 非相对色色相槽接受已抵消 `%` 的 `<number>`
+            "color: hsl(calc(10% / 5%) 50% 50%)",
+            "color: hsl(calc((10px + 20%) / 1px) 50% 50%)",
+            "color: hsl(sign(10%) 50% 50%)",
+            "color: oklch(0.5 0.1 calc(10% / 5%))",
+            // 含 `var()` 的算术与动态展开实参数量
+            "width: round(10px + var(--rest))",
+            "width: round(up, 10px + var(--rest))",
+            "width: round(10px + var(--x), 2deg)",
+            "line-height: sin(10px + var(--x))",
+            "width: mod(10px + var(--rest))",
+            "width: rem(10px + var(--rest))",
+            "rotate: atan2(10px + var(--rest))",
+            "line-height: pow(10px + var(--x), 2)",
+            "line-height: pow(2 + var(--rest))",
+            "width: clamp(10px, var(--rest2))",
+        ] {
+            assert!(
+                parse_inline_style(ok).is_ok(),
+                "`{ok}` must parse cleanly under CSS Values 4"
+            );
+        }
+
+        for bad in [
+            // 非法百分比归约提示合成与冲突
+            "line-height: round((10px * 2% + 5deg * 3%) / (1px * 1%))",
+            "line-height: round(10px / 1% + 5deg / 1%)",
+            "line-height: pow((10px + 20%) / 1px, (10deg + 20%) / 1deg)",
+            "color: color-mix(in oklab, red calc(((10px + 20%) / 1px) * 1%), blue)",
+            "color: color-mix(in oklab, red calc(min(10px + 20%, 30px) / 1px * 1%), blue)",
+            // `sin` 拒绝带 `percent_hint` 的 `<angle>`
+            "line-height: sin(10deg + 20%)",
+            "line-height: sin(10deg * ((10px + 20%) / 1px))",
+            // `atan2` 遗留分类精确匹配与非相对色 `<angle>` 拒绝 `uses_percent`
+            "line-height: sin(atan2(10px + 5%, 5px))",
+            "rotate: atan2(10s + 5%, 5s + 1%)",
+            "color: hsl(atan2(10px * 2%, 5px * 1%) 50% 50%)",
+            "color: hsl(from red calc(10deg + 20%) 50% 50%)",
+            // CSS Values 4 严格要求 `sqrt`/`exp` 入参为 `<number>`，故意拒绝百分比与长度百分比
+            "opacity: sqrt(10%)",
+            "opacity: exp(10%)",
+            "width: sqrt(10px + 20%)",
+            "opacity: exp(10px + 20%)",
+        ] {
+            assert!(
+                parse_inline_style(bad).is_err(),
+                "`{bad}` must be rejected under CSS Values 4"
             );
         }
     }

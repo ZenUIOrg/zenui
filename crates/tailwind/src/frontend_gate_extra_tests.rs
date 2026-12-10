@@ -9,8 +9,8 @@ use crate::utility::DesignSystem;
 fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
     let mut ds = DesignSystem::new();
 
-    // 非 ASCII 函数名解码、`columns-0` 与 Tailwind 4.3.5 `isPositiveInteger` 对齐、
-    // 以及动态 `flex-[calc(var(--x))_1_1]` 延后分级。
+    // 非 ASCII 函数名与 Tailwind 4.3.5 `ae()` 数学空白规范化精确对齐：
+    // `url`/`var` 按完整函数名匹配保持不跳过，而 `ae()` 仅向前扫描 `[0-9a-z]` 且不跳过引号。
     assert_eq!(
         crate::candidate::decode_arbitrary_value("éurl(a_b.png)"),
         "éurl(a b.png)"
@@ -21,11 +21,31 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
     );
     assert_eq!(
         crate::candidate::decode_arbitrary_value("écalc(100%-1rem)"),
-        "écalc(100%-1rem)"
+        "écalc(100% - 1rem)"
     );
     assert_eq!(
         crate::candidate::decode_arbitrary_value("calc(épi-1px)"),
-        "calc(épi-1px)"
+        "calc(épi - 1px)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value(r#""calc(1+2)""#),
+        r#""calc(1 + 2)""#
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("Xcalc(1+2)"),
+        "Xcalc(1 + 2)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("calc(a+1)"),
+        "calc(a + 1)"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("calc(1,)"),
+        "calc(1, )"
+    );
+    assert_eq!(
+        crate::candidate::decode_arbitrary_value("calc(10px\u{00A0}+1px)"),
+        "calc(10px\u{00A0} + 1px)"
     );
     let cols_zero = ds.compile_candidate("columns-0").unwrap();
     assert!(cols_zero.all_nodes().any(|n| matches!(

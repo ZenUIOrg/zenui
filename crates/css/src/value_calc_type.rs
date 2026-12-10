@@ -31,7 +31,7 @@ impl BaseDim {
             Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad => Some(Self::Angle),
             Unit::S | Unit::Ms => Some(Self::Time),
             Unit::Fr => None,
-            Unit::Other(u) => match u.as_str() {
+            Unit::Other(u) => match u.to_ascii_lowercase().as_str() {
                 "cm" | "mm" | "q" | "in" | "pc" | "rex" | "rch" | "rcap" | "ric" | "vmin"
                 | "vmax" | "vb" | "vi" | "svi" | "svb" | "svmin" | "svmax" | "lvi" | "lvb"
                 | "lvmin" | "lvmax" | "dvi" | "dvb" | "dvmin" | "dvmax" => Some(Self::Length),
@@ -104,17 +104,12 @@ impl DimVec {
         non_zero <= 1
     }
 
-    fn unique_non_percent_dim(&self) -> Option<BaseDim> {
-        let mut found = None;
-        for dim in BaseDim::NON_PERCENT {
-            if self.exponents[dim as usize] != 0 {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(dim);
-            }
+    /// 数学函数产出无量纲 `<number>` 时清空 `percent_hint`，同时保留子树 `uses_percent`。
+    const fn clear_hint_if_number(mut self) -> Self {
+        if self.is_number() {
+            self.percent_hint = None;
         }
-        found
+        self
     }
 }
 
@@ -133,6 +128,35 @@ impl CalcDimType {
             Self::Dynamic => true,
             Self::Concrete(v) => v.is_valid_final(),
         }
+    }
+
+    const fn clear_hint_if_number(self) -> Self {
+        match self {
+            Self::Dynamic => Self::Dynamic,
+            Self::Concrete(v) => Self::Concrete(v.clear_hint_if_number()),
+        }
+    }
+}
+
+/// 递归检测数学表达式子树中是否包含 `var()`，用于放行可展开为多实参的动态数学函数调用。
+pub(crate) fn expr_contains_var(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Var { .. } => true,
+        CalcExpr::Neg(inner) => expr_contains_var(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            expr_contains_var(a) || expr_contains_var(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(expr_contains_var),
+        CalcExpr::Clamp(a, b, c) => {
+            expr_contains_var(a) || expr_contains_var(b) || expr_contains_var(c)
+        }
+        CalcExpr::MathFn { args, .. } => args
+            .iter()
+            .any(|arg| matches!(arg, CalcMathArg::Expr(e) if expr_contains_var(e))),
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Dimension { .. } => false,
     }
 }
 
@@ -157,24 +181,42 @@ fn align_percent_hints(a: DimVec, b: DimVec) -> Option<(DimVec, DimVec)> {
     }
 }
 
+/// 按 CSS Values 4 加法量纲归约充要条件推导唯一百分比提示维度：
+/// 两侧 `%` 指数不同、仅单一非 `%` 基础量纲指数不同，且该量纲与 `%` 指数之和在两侧相等。
+fn synthesize_percent_hint(a: DimVec, b: DimVec) -> Option<BaseDim> {
+    let pct = BaseDim::Percent as usize;
+    if a.exponents[pct] == b.exponents[pct] {
+        return None;
+    }
+    let mut diff_dim = None;
+    for dim in BaseDim::NON_PERCENT {
+        let idx = dim as usize;
+        if a.exponents[idx] != b.exponents[idx] {
+            if diff_dim.is_some() {
+                return None;
+            }
+            diff_dim = Some(dim);
+        }
+    }
+    let h = diff_dim?;
+    let hi = h as usize;
+    (a.exponents[hi].checked_add(a.exponents[pct])?
+        == b.exponents[hi].checked_add(b.exponents[pct])?)
+    .then_some(h)
+}
+
 fn add_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     match (a, b) {
-        (CalcDimType::Dynamic, other) | (other, CalcDimType::Dynamic) => Some(other),
+        // 含 `var()` 的加减子表达式在变量展开前可能引入逗号或其它量纲，单调向上保留 `Dynamic`。
+        (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
         (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
             let (mut a, mut b) = align_percent_hints(va, vb)?;
-            if a.exponents != b.exponents && a.percent_hint.is_none() {
-                let pct_idx = BaseDim::Percent as usize;
-                let hint = if a.exponents[pct_idx] != 0 && b.exponents[pct_idx] == 0 {
-                    b.unique_non_percent_dim()
-                } else if b.exponents[pct_idx] != 0 && a.exponents[pct_idx] == 0 {
-                    a.unique_non_percent_dim()
-                } else {
-                    None
-                };
-                if let Some(h) = hint {
-                    a = apply_percent_hint(a, h)?;
-                    b = apply_percent_hint(b, h)?;
-                }
+            if a.exponents != b.exponents
+                && a.percent_hint.is_none()
+                && let Some(h) = synthesize_percent_hint(a, b)
+            {
+                a = apply_percent_hint(a, h)?;
+                b = apply_percent_hint(b, h)?;
             }
             if a.exponents != b.exponents {
                 return None;
@@ -244,7 +286,7 @@ fn combine_final_args<'a>(mut iter: impl Iterator<Item = &'a CalcExpr>) -> Optio
         }
         acc = add_types(acc, next)?;
     }
-    Some(acc)
+    Some(acc.clear_hint_if_number())
 }
 
 /// 按 CSS Values 4 量纲代数推导 `CalcExpr` 的维度类型；类型不兼容或含非法单位时返回 `None`。
@@ -280,11 +322,15 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
         .collect();
 
     match name {
+        "clamp" => (exprs.len() < 3 && exprs.iter().any(|e| expr_contains_var(e)))
+            .then_some(CalcDimType::Dynamic),
         "round" => match exprs.as_slice() {
-            // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；单个 `var()` 可展开为双参数或数值，保留 `Dynamic`。
+            // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；含 `var()` 的单参可能展开为多参数或数值，保留 `Dynamic`。
             [a] => match infer_calc_dim_type(a)? {
                 CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) if v.is_number() => Some(CalcDimType::Concrete(v)),
+                CalcDimType::Concrete(v) if v.is_number() => {
+                    Some(CalcDimType::Concrete(v.clear_hint_if_number()))
+                }
                 CalcDimType::Concrete(_) => None,
             },
             [a, b] => combine_final_args([*a, *b].into_iter()),
@@ -292,13 +338,19 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             [CalcExpr::Var { .. }, b, c] => combine_final_args([*b, *c].into_iter()),
             _ => None,
         },
-        "mod" | "rem" | "hypot" => combine_final_args(exprs.into_iter()),
+        "mod" | "rem" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                return Some(CalcDimType::Dynamic);
+            }
+            combine_final_args(exprs.into_iter())
+        }
+        "hypot" => combine_final_args(exprs.into_iter()),
         "abs" => {
             let [a] = exprs.as_slice() else {
                 return None;
             };
             let ta = infer_calc_dim_type(a)?;
-            ta.is_valid_final().then_some(ta)
+            ta.is_valid_final().then_some(ta.clear_hint_if_number())
         }
         "sign" => {
             let [a] = exprs.as_slice() else {
@@ -312,7 +364,7 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                 CalcDimType::Dynamic => CalcDimType::Dynamic,
                 CalcDimType::Concrete(v) => CalcDimType::Concrete(DimVec {
                     exponents: [0; 6],
-                    percent_hint: v.percent_hint,
+                    percent_hint: None,
                     uses_percent: v.uses_percent,
                 }),
             })
@@ -322,9 +374,9 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                 return None;
             };
             match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Concrete(DimVec::number())),
+                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
                 CalcDimType::Concrete(v)
-                    if (v.is_number() || v.is_angle()) && v.percent_hint.is_none() =>
+                    if v.is_number() || (v.is_angle() && v.percent_hint.is_none()) =>
                 {
                     Some(CalcDimType::Concrete(DimVec {
                         exponents: [0; 6],
@@ -340,68 +392,120 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                 return None;
             };
             match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Concrete(DimVec::unit(BaseDim::Angle))),
-                CalcDimType::Concrete(v) if v.is_number() => {
-                    let mut out = DimVec::unit(BaseDim::Angle);
-                    out.percent_hint = v.percent_hint;
-                    out.uses_percent = v.uses_percent;
-                    Some(CalcDimType::Concrete(out))
-                }
+                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
+                CalcDimType::Concrete(v) if v.is_number() => Some(CalcDimType::Concrete(DimVec {
+                    exponents: [0, 1, 0, 0, 0, 0],
+                    percent_hint: None,
+                    uses_percent: v.uses_percent,
+                })),
                 CalcDimType::Concrete(_) => None,
             }
         }
         "atan2" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                return Some(CalcDimType::Dynamic);
+            }
             let [a, b] = exprs.as_slice() else {
                 return None;
             };
             let ta = infer_calc_dim_type(a)?;
             let tb = infer_calc_dim_type(b)?;
-            if !ta.is_valid_final() || !tb.is_valid_final() {
-                return None;
-            }
-            let mut out = DimVec::unit(BaseDim::Angle);
             match (ta, tb) {
-                (CalcDimType::Dynamic, CalcDimType::Dynamic) => {}
+                (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
+                (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
+                    if va.is_valid_final() && vb.is_valid_final() {
+                        if !(va.is_number() && vb.is_number()) {
+                            // 两个最终非纯数维度按精确分类匹配：禁止跨参数合成提示（如 `atan2(10px, 5%)`、
+                            // `atan2(10px + 5%, 5px)`）及非长度/角度百分比混合（如 `time + %`）。
+                            if va.exponents != vb.exponents
+                                || va.percent_hint != vb.percent_hint
+                                || va
+                                    .percent_hint
+                                    .is_some_and(|h| !matches!(h, BaseDim::Length | BaseDim::Angle))
+                            {
+                                return None;
+                            }
+                        }
+                    } else {
+                        // `atan2(Y, X)` 允许任意可约同构的中间复合量纲（如 `10px * 2px`、`1 / 2px`）。
+                        add_types(CalcDimType::Concrete(va), CalcDimType::Concrete(vb))?;
+                    }
+                    Some(CalcDimType::Concrete(DimVec {
+                        exponents: [0, 1, 0, 0, 0, 0],
+                        percent_hint: None,
+                        uses_percent: va.uses_percent || vb.uses_percent,
+                    }))
+                }
+            }
+        }
+        "pow" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                return Some(CalcDimType::Dynamic);
+            }
+            let [a, b] = exprs.as_slice() else {
+                return None;
+            };
+            let ta = infer_calc_dim_type(a)?;
+            let tb = infer_calc_dim_type(b)?;
+            match (ta, tb) {
+                (CalcDimType::Dynamic, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
                 (CalcDimType::Dynamic, CalcDimType::Concrete(v))
                 | (CalcDimType::Concrete(v), CalcDimType::Dynamic) => {
-                    out.percent_hint = v.percent_hint;
-                    out.uses_percent = v.uses_percent;
+                    v.is_number().then_some(CalcDimType::Dynamic)
                 }
-                (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
-                    // `atan2(10px, 5%)` 在 Chrome 158 中非法，不跨参数合成百分比归约提示。
+                (CalcDimType::Concrete(va), CalcDimType::Concrete(vb))
+                    if va.is_number() && vb.is_number() =>
+                {
                     let (a_aligned, b_aligned) = align_percent_hints(va, vb)?;
-                    if a_aligned.exponents != b_aligned.exponents {
-                        return None;
-                    }
-                    out.percent_hint = a_aligned.percent_hint;
-                    out.uses_percent = a_aligned.uses_percent || b_aligned.uses_percent;
+                    Some(CalcDimType::Concrete(DimVec {
+                        exponents: [0; 6],
+                        percent_hint: None,
+                        uses_percent: a_aligned.uses_percent || b_aligned.uses_percent,
+                    }))
                 }
+                _ => None,
             }
-            Some(CalcDimType::Concrete(out))
         }
-        "pow" | "sqrt" | "log" | "exp" => {
-            let mut hint = None;
+        "log" => {
+            if !(1..=2).contains(&exprs.len()) {
+                return None;
+            }
+            let mut any_dynamic = false;
             let mut uses_percent = false;
             for &arg in &exprs {
                 match infer_calc_dim_type(arg)? {
-                    CalcDimType::Dynamic => {}
+                    CalcDimType::Dynamic => any_dynamic = true,
                     CalcDimType::Concrete(v) if v.is_number() => {
-                        if let Some(vh) = v.percent_hint {
-                            if hint.is_some_and(|existing| existing != vh) {
-                                return None;
-                            }
-                            hint = Some(vh);
-                        }
                         uses_percent |= v.uses_percent;
                     }
                     CalcDimType::Concrete(_) => return None,
                 }
             }
-            Some(CalcDimType::Concrete(DimVec {
-                exponents: [0; 6],
-                percent_hint: hint,
-                uses_percent,
-            }))
+            Some(if any_dynamic {
+                CalcDimType::Dynamic
+            } else {
+                CalcDimType::Concrete(DimVec {
+                    exponents: [0; 6],
+                    percent_hint: None,
+                    uses_percent,
+                })
+            })
+        }
+        // CSS Values 4 要求 `sqrt()` / `exp()` 入参严格为无量纲 `<number>`；
+        // 部分浏览器解析器错误放行 `<percentage>` 或 `<length-percentage>`，此处严格遵循规范拒绝。
+        "sqrt" | "exp" => {
+            let [a] = exprs.as_slice() else {
+                return None;
+            };
+            match infer_calc_dim_type(a)? {
+                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
+                CalcDimType::Concrete(v) if v.is_number() => Some(CalcDimType::Concrete(DimVec {
+                    exponents: [0; 6],
+                    percent_hint: None,
+                    uses_percent: v.uses_percent,
+                })),
+                CalcDimType::Concrete(_) => None,
+            }
         }
         _ => None,
     }

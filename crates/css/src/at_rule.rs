@@ -896,7 +896,7 @@ fn parse_container_in_parens(
             )
             .with_suggestion("use inline-size range conditions such as `(width >= 30rem)`"));
         }
-        let feat = ContainerFeature::Other(fn_name);
+        let feat = ContainerFeature::Other(fn_name.to_ascii_lowercase());
         features.push(feat.clone());
         Ok(ContainerCondition::Feature(feat))
     } else {
@@ -1305,15 +1305,17 @@ fn parse_supports_in_parens_depth(
                         offset,
                     ));
                 }
-                let value = if prop.starts_with("--") {
+                let property = if prop.starts_with("--") {
+                    prop.clone()
+                } else {
+                    prop.to_ascii_lowercase()
+                };
+                let value = if property.starts_with("--") {
                     render_tokens_raw(raw_right)
                 } else {
                     render_tokens(right)
                 };
-                return Ok(SupportsCondition::Declaration {
-                    property: prop.clone(),
-                    value,
-                });
+                return Ok(SupportsCondition::Declaration { property, value });
             }
             Err(ParseError::new(
                 "invalid `@supports` parenthesized condition",
@@ -1334,5 +1336,73 @@ fn expect_ident_value(val: &CssValue, offset: usize) -> Result<String, ParseErro
             "expected keyword value in media feature",
             offset,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{ParsedRule, RuleCondition, parse_stylesheet};
+
+    #[test]
+    fn at_rule_descriptors_properties_and_container_functions_normalize_ascii_case() {
+        let sheet = parse_stylesheet(
+            r#"
+            @PROPERTY --x { SYNTAX: "*"; INHERITS: TRUE; INITIAL-VALUE: 10px; }
+            @MEDIA (MIN-WIDTH: 40rem) { .a { color: red; } }
+            @SUPPORTS (DISPLAY: flex) { .b { display: flex; } }
+            @CONTAINER STYLE(--a: 1) { .c { color: blue; } }
+            "#,
+            SelectorProfile::FullCascade,
+        )
+        .expect("uppercase CSS at-rules and descriptors must parse cleanly");
+
+        assert_eq!(sheet.rules.len(), 4);
+        assert!(matches!(
+            &sheet.rules[0],
+            ParsedRule::Property { rule: prop, .. }
+                if prop.name == "--x"
+                    && prop.syntax.as_deref() == Some("*")
+                    && prop.inherits == Some(true)
+                    && prop.initial_value.as_deref() == Some("10px")
+        ));
+        let ParsedRule::Style { conditions, .. } = &sheet.rules[2] else {
+            panic!("expected style rule under @supports");
+        };
+        let [RuleCondition::Supports(condition)] = conditions.as_slice() else {
+            panic!("expected single @supports condition");
+        };
+        assert_eq!(
+            condition,
+            &SupportsCondition::Declaration {
+                property: "display".to_owned(),
+                value: "flex".to_owned(),
+            }
+        );
+        assert!(condition.evaluate(&|p, v| p == "display" && v == "flex", &|_| false));
+
+        // 自定义属性名在 `@supports` 中保持大小写敏感。
+        let custom_cond = parse_supports_condition("(--MyVar: 1)", SelectorProfile::Restricted)
+            .expect("custom property in @supports");
+        assert_eq!(
+            custom_cond,
+            SupportsCondition::Declaration {
+                property: "--MyVar".to_owned(),
+                value: " 1".to_owned(),
+            }
+        );
+
+        let ParsedRule::Style { conditions, .. } = &sheet.rules[3] else {
+            panic!("expected style rule under @container");
+        };
+        let [RuleCondition::Container(query)] = conditions.as_slice() else {
+            panic!("expected single @container condition");
+        };
+        assert_eq!(
+            query.condition,
+            Some(ContainerCondition::Feature(ContainerFeature::Other(
+                "style".to_owned()
+            )))
+        );
     }
 }

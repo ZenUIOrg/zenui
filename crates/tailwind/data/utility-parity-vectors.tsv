@@ -1681,8 +1681,10 @@ functional	default	contain-red-500/50	NONE
 functional	default	content	NONE
 functional	default	content-0	NONE
 functional	default	content-50%	NONE
+functional	default	content-["calc(1+2)"]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"calc(1 + 2)";content:var(--tw-content)
 functional	default	content-["hi"]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"hi";content:var(--tw-content)
 functional	default	content-[10px]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:10px;content:var(--tw-content)
+functional	default	content-[Xcalc(1+2)]	order=357;count=2|at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:Xcalc(1 + 2);content:var(--tw-content)
 functional	default	content-nonexistent-xyz	NONE
 functional	default	content-red-500/50	NONE
 functional	default	contrast	NONE
@@ -3373,6 +3375,9 @@ functional	default	w-2xs	order=45;count=1|width:var(--container-2xs)
 functional	default	w-3xs	order=45;count=1|width:var(--container-3xs)
 functional	default	w-50%	NONE
 functional	default	w-[10px]	order=45;count=1|width:10px
+functional	default	w-[calc(1,)]	order=45;count=1|width:calc(1, )
+functional	default	w-[calc(10px +1px)]	order=45;count=1|width:calc(10px  + 1px)
+functional	default	w-[calc(a+1)]	order=45;count=1|width:calc(a + 1)
 functional	default	w-nonexistent-xyz	NONE
 functional	default	w-red-500/50	NONE
 functional	default	will-change	NONE
@@ -3662,6 +3667,21 @@ order	default	[@media(width>=calc(100%-1rem))]:[@media(width>=calc(100%_-_1rem))
 order	default	[@media(width>=calc(100%-1rem))]:not-a-var:p-4 [@media(width>=calc(100%_-_1rem))]:p-4 [@media(width>=calc(100%-1rem))]:p-4	[@media(width>=calc(100%-1rem))]:not-a-var:p-4=null,[@media(width>=calc(100%_-_1rem))]:p-4=0,[@media(width>=calc(100%-1rem))]:p-4=1
 order	default	supports-(--foo):p-4 not-supports-(--foo):p-4 nth-(--foo):p-4 data-(--foo):p-4 aria-(--foo):p-4 data-[var(--foo)]:p-4	supports-(--foo):p-4=2,not-supports-(--foo):p-4=0,nth-(--foo):p-4=1,data-(--foo):p-4=null,aria-(--foo):p-4=null,data-[var(--foo)]:p-4=null
 order	default	before:p-4 before:p-4! before:content-["x"] before:content-["x"]!	before:p-4=0,before:p-4!=1,before:content-["x"]=2,before:content-["x"]!=3
+order	default	[.a]:data-a.b:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:data-a.b:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:nth-odd:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:nth-odd:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:data-open/foo:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:data-open/foo:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:min-md/foo:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:min-md/foo:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:data:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:data:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:@:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:@:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:group-not-md:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:group-not-md:p-4=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:foo) [&:is(.a)]:p-4 [.a]:p-4	[.a]:foo)=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:p-[10px]] [&:is(.a)]:p-4 [.a]:p-4	[.a]:p-[10px]]=null,[&:is(.a)]:p-4=1,[.a]:p-4=0
+order	default	[.a]:group-md:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:group-md:p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
+order	default	[.a]:group-before:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:group-before:p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
+order	default	[.a]:not-before:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:not-before:p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
+order	default	[.a]:group-[@media(a)]:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:group-[@media(a)]:p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
+order	default	[.a]:not-[&::before]:p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:not-[&::before]:p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
+order	default	[.a]:hover):p-4 [&:is(.a)]:p-4 [.a]:p-4	[.a]:hover):p-4=null,[&:is(.a)]:p-4=0,[.a]:p-4=1
 compile-seq	overrides	translate-x-4 translate-x-2	translate-x-4@order=57,58,59;count=3|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:var(--translate-x-4);--tw-translate-y:var(--translate-x-4);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-2@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 2);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-4@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 4);translate:var(--tw-translate-x) var(--tw-translate-y)
 compile-seq	overrides	divide-solid divide-red-500	divide-solid@order=138;count=3|rule(:where(& > :not(:last-child))){--tw-sort:divide-style;--tw-border-style:solid;border-style:solid} || divide-red-500@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-red-500)} || divide-solid@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-solid)}
 compile-seq	overrides	p-px p-2	p-2@order=270;count=1|padding:calc(var(--spacing) * 2) || p-px@order=270;count=1|padding:1px || p-px@order=270;count=1|padding:var(--padding-px)

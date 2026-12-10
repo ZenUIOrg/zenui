@@ -304,7 +304,7 @@ function naturalCompare(a, z) {
       const aStr = a.slice(i, aEnd)
       const zStr = z.slice(i, zEnd)
       const diff = Number(aStr) - Number(zStr)
-      if (diff !== 0) return diff
+      if (diff) return diff
       if (aStr < zStr) return -1
       if (aStr > zStr) return 1
       i = aEnd - 1
@@ -676,6 +676,8 @@ function buildFunctionalSamples(defaultDs) {
     'bg-red-500/[Infinity]', 'bg-red-500/[-Infinity]', 'bg-red-500/[1e-9]', 'bg-red-500/[1e19]', 'bg-red-500/[1e21]',
     'bg-[--alpha(var(--c)/0.29)]', 'bg-[--alpha(var(--c)/0x10)]', 'bg-[--alpha(var(--c)/Infinity)]',
     'shadow-sm/[0.29]', 'shadow-sm/[0x10]', 'shadow-sm/[Infinity]', 'font-stretch-0x64%',
+    // Tailwind `ae()` 数学运算符空白规范化 1:1 边界向量
+    'content-["calc(1+2)"]', 'content-[Xcalc(1+2)]', 'w-[calc(a+1)]', 'w-[calc(1,)]', 'w-[calc(10px\u00A0+1px)]',
   ]
   for (const s of extraDefault) samples.add(s)
   return [...samples].sort()
@@ -779,6 +781,22 @@ const ORDER_VECTORS = [
   ['default', '[@media(width>=calc(100%-1rem))]:not-a-var:p-4 [@media(width>=calc(100%_-_1rem))]:p-4 [@media(width>=calc(100%-1rem))]:p-4'],
   ['default', 'supports-(--foo):p-4 not-supports-(--foo):p-4 nth-(--foo):p-4 data-(--foo):p-4 aria-(--foo):p-4 data-[var(--foo)]:p-4'],
   ['default', 'before:p-4 before:p-4! before:content-["x"] before:content-["x"]!'],
+  // 变体解析/编译两阶段边界、compoundsWith 位掩码与单段括号校验对 getClassOrder 缓存序的影响
+  ['default', '[.a]:data-a.b:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:nth-odd:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:data-open/foo:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:min-md/foo:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:data:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:@:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:group-not-md:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:foo) [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:p-[10px]] [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:group-md:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:group-before:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:not-before:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:group-[@media(a)]:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:not-[&::before]:p-4 [&:is(.a)]:p-4 [.a]:p-4'],
+  ['default', '[.a]:hover):p-4 [&:is(.a)]:p-4 [.a]:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [
