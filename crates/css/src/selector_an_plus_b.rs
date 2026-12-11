@@ -1,7 +1,71 @@
 //! 选择器内的微语法辅助解析（`:dir(...)`、`:nth-*(An+B)` 与顶层逗号切分）。
 
+use std::collections::HashSet;
+
 use crate::lexer::{CssToken, ParseError, SpannedToken};
-use crate::selector::{AnPlusB, PseudoClass, PseudoElement, SelectorProfile, TextDirection};
+use crate::selector::{
+    AnPlusB, ComplexSelector, PseudoClass, PseudoElement, SelectorProfile, SimpleSelector,
+    Specificity, TextDirection,
+};
+
+impl PseudoClass {
+    /// 伪类的特异性。
+    pub fn specificity(&self) -> Specificity {
+        match self {
+            Self::Where(_) => Specificity::ZERO,
+            Self::Not(list) | Self::Is(list) => list
+                .iter()
+                .map(ComplexSelector::specificity)
+                .max()
+                .unwrap_or(Specificity::ZERO),
+            Self::NthChildOf(_, list) | Self::NthLastChildOf(_, list) => {
+                Specificity::CLASS
+                    + list
+                        .iter()
+                        .map(ComplexSelector::specificity)
+                        .max()
+                        .unwrap_or(Specificity::ZERO)
+            }
+            Self::Has(list) => list
+                .iter()
+                .map(|rel| rel.selector.specificity())
+                .max()
+                .unwrap_or(Specificity::ZERO),
+            Self::HostSelector(inner) | Self::HostContext(inner) => {
+                Specificity::CLASS + inner.specificity()
+            }
+            _ => Specificity::CLASS,
+        }
+    }
+}
+
+impl PseudoElement {
+    /// 伪元素（含 `::slotted(...)` 参数与级联伪元素链）的特异性。
+    pub fn specificity(&self) -> Specificity {
+        match self {
+            Self::Before | Self::After | Self::Placeholder | Self::Selection | Self::Other(_) => {
+                Specificity::ELEMENT
+            }
+            Self::Slotted(inner) => Specificity::ELEMENT + inner.specificity(),
+            Self::Chained(first, second) => first.specificity() + second.specificity(),
+        }
+    }
+
+    pub(crate) fn collect_class_hooks_into(
+        &self,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        match self {
+            Self::Slotted(inner) => inner.collect_class_hooks_into(out, seen),
+            Self::Chained(first, second) => {
+                first.collect_class_hooks_into(out, seen);
+                second.collect_class_hooks_into(out, seen);
+            }
+            Self::Before | Self::After | Self::Placeholder | Self::Selection | Self::Other(_) => {}
+        }
+    }
+}
 
 pub(crate) fn parse_dir(
     tokens: &[SpannedToken],
@@ -77,6 +141,20 @@ pub(crate) fn is_known_full_cascade_pseudo_element(lower: &str) -> bool {
             | "-webkit-scrollbar"
             | "-webkit-scrollbar-thumb"
             | "-webkit-scrollbar-track"
+            | "-webkit-calendar-picker-indicator"
+            | "-webkit-date-and-time-value"
+            | "-webkit-datetime-edit"
+            | "-webkit-datetime-edit-fields-wrapper"
+            | "-webkit-datetime-edit-year-field"
+            | "-webkit-datetime-edit-month-field"
+            | "-webkit-datetime-edit-day-field"
+            | "-webkit-datetime-edit-hour-field"
+            | "-webkit-datetime-edit-minute-field"
+            | "-webkit-datetime-edit-second-field"
+            | "-webkit-datetime-edit-millisecond-field"
+            | "-webkit-datetime-edit-meridiem-field"
+            | "-webkit-inner-spin-button"
+            | "-webkit-outer-spin-button"
             | "-moz-placeholder"
             | "-moz-focus-inner"
             | "-moz-range-thumb"
@@ -138,20 +216,126 @@ pub(crate) fn is_valid_lang_pseudo_args(inner: &[SpannedToken]) -> bool {
         })
 }
 
-pub(crate) fn is_allowed_after_pseudo_element(pc: &PseudoClass) -> bool {
-    matches!(
-        pc,
-        PseudoClass::Hover
+/// 伪元素后允许尾随伪类的策略分级。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrailingPseudoPolicy {
+    /// 不允许任何尾随伪类（如 `::before`、`::after`、`::marker`、`::slotted(...)`）。
+    None,
+    /// 仅允许用户交互伪类与仅含这些伪类的逻辑组合（`::file-selector-button`）。
+    UserActionOnly,
+    /// 元素背书伪元素（`::part(...)`、`::details-content`）：允许元素状态伪类及仅含合法单复合状态伪类的逻辑组合，
+    /// 拒绝树结构伪类、`:inert`、`:has()`、标签/类/ID/属性与组合符。
+    PartLike,
+}
+
+pub(crate) fn trailing_policy_for_pseudo_element(pe: &PseudoElement) -> TrailingPseudoPolicy {
+    match pe {
+        PseudoElement::Chained(_, second) => trailing_policy_for_pseudo_element(second),
+        PseudoElement::Other(name) if name == "file-selector-button" => {
+            TrailingPseudoPolicy::UserActionOnly
+        }
+        PseudoElement::Other(name) if name.starts_with("part(") || name == "details-content" => {
+            TrailingPseudoPolicy::PartLike
+        }
+        _ => TrailingPseudoPolicy::None,
+    }
+}
+
+pub(crate) fn can_chain_pseudo_element(first: &PseudoElement, second: &PseudoElement) -> bool {
+    if matches!(first, PseudoElement::Chained(_, _)) {
+        return false;
+    }
+    let is_tree_abiding_leaf = matches!(
+        second,
+        PseudoElement::Before
+            | PseudoElement::After
+            | PseudoElement::Placeholder
+            | PseudoElement::Selection
+    ) || matches!(
+        second,
+        PseudoElement::Other(name)
+            if matches!(
+                name.as_str(),
+                "marker" | "file-selector-button" | "first-line" | "first-letter"
+            )
+    );
+    match first {
+        PseudoElement::Slotted(_) => is_tree_abiding_leaf,
+        PseudoElement::Other(name) if name.starts_with("part(") || name == "details-content" => {
+            is_tree_abiding_leaf
+        }
+        PseudoElement::Before | PseudoElement::After => {
+            matches!(second, PseudoElement::Other(name) if name == "marker")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_complex_allowed_after_pseudo(
+    sel: &ComplexSelector,
+    policy: TrailingPseudoPolicy,
+) -> bool {
+    if !sel.tail.is_empty()
+        || sel.head.element.is_some()
+        || sel.head.pseudo_element.is_some()
+        || sel.head.simples.is_empty()
+    {
+        return false;
+    }
+    sel.head.simples.iter().all(|simple| match simple {
+        SimpleSelector::PseudoClass(pc) => is_pseudo_allowed_after(pc, policy),
+        _ => false,
+    })
+}
+
+pub(crate) fn is_pseudo_allowed_after(pc: &PseudoClass, policy: TrailingPseudoPolicy) -> bool {
+    match policy {
+        TrailingPseudoPolicy::None => false,
+        TrailingPseudoPolicy::UserActionOnly => match pc {
+            PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin => true,
+            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => list
+                .iter()
+                .all(|c| is_complex_allowed_after_pseudo(c, policy)),
+            _ => false,
+        },
+        TrailingPseudoPolicy::PartLike => match pc {
+            PseudoClass::Hover
             | PseudoClass::Active
             | PseudoClass::Focus
             | PseudoClass::FocusVisible
             | PseudoClass::FocusWithin
             | PseudoClass::Disabled
             | PseudoClass::Enabled
-            | PseudoClass::Is(_)
-            | PseudoClass::Where(_)
-            | PseudoClass::Not(_)
-    )
+            | PseudoClass::Checked
+            | PseudoClass::Indeterminate
+            | PseudoClass::PlaceholderShown
+            | PseudoClass::Autofill
+            | PseudoClass::Optional
+            | PseudoClass::Required
+            | PseudoClass::Valid
+            | PseudoClass::Invalid
+            | PseudoClass::UserValid
+            | PseudoClass::UserInvalid
+            | PseudoClass::InRange
+            | PseudoClass::OutOfRange
+            | PseudoClass::ReadOnly
+            | PseudoClass::Target
+            | PseudoClass::Visited
+            | PseudoClass::Open
+            | PseudoClass::PopoverOpen
+            | PseudoClass::Default
+            | PseudoClass::Dir(_) => true,
+            PseudoClass::Vendor(name) => name == "lang" || is_known_vendor_pseudo_class(name),
+            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => list
+                .iter()
+                .all(|c| is_complex_allowed_after_pseudo(c, policy)),
+            _ => false,
+        },
+    }
 }
 
 pub(crate) fn parse_ident_pseudo_element(
@@ -167,9 +351,12 @@ pub(crate) fn parse_ident_pseudo_element(
         "placeholder" => Ok(PseudoElement::Placeholder),
         "selection" => Ok(PseudoElement::Selection),
         other => {
-            if profile == SelectorProfile::FullCascade
-                && (!strict_known_pseudos || is_known_full_cascade_pseudo_element(other))
-            {
+            // 样式表模式下仅额外容忍遗留 `::-webkit-*` 伪元素（与 Chrome 兼容并覆盖 Tailwind preflight）；
+            // 未知普通伪元素（如 `::bogus`）及未知 `::-moz-*` 在所有模式下均拒绝。
+            let allowed = profile == SelectorProfile::FullCascade
+                && (is_known_full_cascade_pseudo_element(other)
+                    || (!strict_known_pseudos && other.starts_with("-webkit-")));
+            if allowed {
                 Ok(PseudoElement::Other(other.to_owned()))
             } else {
                 Err(
@@ -187,7 +374,7 @@ pub(crate) fn parse_ident_pseudo_class(
     name: &str,
     offset: usize,
     profile: SelectorProfile,
-    strict_known_pseudos: bool,
+    _strict_known_pseudos: bool,
 ) -> Result<PseudoClass, ParseError> {
     match name.to_ascii_lowercase().as_str() {
         "hover" => Ok(PseudoClass::Hover),
@@ -229,7 +416,7 @@ pub(crate) fn parse_ident_pseudo_class(
         other
             if profile == SelectorProfile::FullCascade
                 && (other.starts_with("-moz-") || other.starts_with("-webkit-"))
-                && (!strict_known_pseudos || is_known_vendor_pseudo_class(other)) =>
+                && is_known_vendor_pseudo_class(other) =>
         {
             Ok(PseudoClass::Vendor(other.to_owned()))
         }
@@ -259,17 +446,42 @@ pub(crate) fn parse_an_plus_b(
         return Err(ParseError::new("empty `An+B` expression", offset));
     }
 
+    let parse_saturating_i32 = |raw: &str| -> Option<i32> {
+        let (neg, digits) = if let Some(rest) = raw.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = raw.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, raw)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut acc: i64 = 0;
+        let limit: i64 = if neg {
+            -(i64::from(i32::MIN))
+        } else {
+            i64::from(i32::MAX)
+        };
+        for b in digits.bytes() {
+            acc = acc.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+            if acc >= limit {
+                return Some(if neg { i32::MIN } else { i32::MAX });
+            }
+        }
+        Some(if neg { -(acc as i32) } else { acc as i32 })
+    };
     let parse_int_raw = |raw: &str| -> Option<i32> {
         if raw.contains(['.', 'e', 'E']) {
             return None;
         }
-        raw.parse::<i32>().ok()
+        parse_saturating_i32(raw)
     };
     let parse_signed_int = |tok: &CssToken| -> Option<i32> {
         match tok {
             CssToken::Number {
                 raw, is_int: true, ..
-            } if raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
+            } if raw.starts_with(['+', '-']) => parse_saturating_i32(raw),
             _ => None,
         }
     };
@@ -277,7 +489,15 @@ pub(crate) fn parse_an_plus_b(
         match tok {
             CssToken::Number {
                 raw, is_int: true, ..
-            } if !raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
+            } if !raw.starts_with(['+', '-']) => parse_saturating_i32(raw),
+            _ => None,
+        }
+    };
+    let parse_signless_neg = |tok: &CssToken| -> Option<i32> {
+        match tok {
+            CssToken::Number {
+                raw, is_int: true, ..
+            } if !raw.starts_with(['+', '-']) => parse_saturating_i32(&format!("-{raw}")),
             _ => None,
         }
     };
@@ -285,10 +505,7 @@ pub(crate) fn parse_an_plus_b(
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ParseError::new("invalid `An+B` offset digits", offset));
         }
-        digits
-            .parse::<i32>()
-            .ok()
-            .and_then(i32::checked_neg)
+        parse_saturating_i32(&format!("-{digits}"))
             .ok_or_else(|| ParseError::new("`An+B` offset out of range", offset))
     };
     let parse_tail_b = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
@@ -303,8 +520,7 @@ pub(crate) fn parse_an_plus_b(
                 .ok_or_else(|| ParseError::new("invalid signed offset in `An+B`", offset)),
             [CssToken::Delim('+'), tok] => parse_signless_int(tok)
                 .ok_or_else(|| ParseError::new("expected signless integer after `+`", offset)),
-            [CssToken::Delim('-'), tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
+            [CssToken::Delim('-'), tok] => parse_signless_neg(tok)
                 .ok_or_else(|| ParseError::new("expected signless integer after `-`", offset)),
             _ => Err(ParseError::new("invalid trailing tokens in `An+B`", offset)),
         }
@@ -316,8 +532,7 @@ pub(crate) fn parse_an_plus_b(
             .filter(|t| !matches!(t, CssToken::Whitespace))
             .collect();
         match non_ws.as_slice() {
-            [tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
+            [tok] => parse_signless_neg(tok)
                 .ok_or_else(|| ParseError::new("expected signless integer after `n-`", offset)),
             _ => Err(ParseError::new(
                 "expected signless integer after `n-`",
@@ -337,9 +552,8 @@ pub(crate) fn parse_an_plus_b(
             CssToken::Number {
                 raw, is_int: true, ..
             } => {
-                let b = raw
-                    .parse::<i32>()
-                    .map_err(|_| ParseError::new("`An+B` integer out of range", offset))?;
+                let b = parse_saturating_i32(raw)
+                    .ok_or_else(|| ParseError::new("`An+B` integer out of range", offset))?;
                 return Ok(AnPlusB { a: 0, b });
             }
             _ => {}

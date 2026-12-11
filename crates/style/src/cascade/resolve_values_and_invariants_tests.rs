@@ -1096,11 +1096,11 @@ fn custom_prop_topological_barrier_cycle_irreversibility_and_unscaled_track() {
            --scale-num: calc(1em / 1px);
            width: calc(var(--scale-num) * 1px);
          }",
-        &Environment::full_cascade(),
+        &scaled_env,
     );
     assert_eq!(
         tr_num_em.style.layout.width,
-        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(40)))
     );
 
     // 5. `text_scale = 2.0` 下经 `var()` 展开 `revert` 时双轨未缩放缓存不残留过时值（避免二次缩放）。

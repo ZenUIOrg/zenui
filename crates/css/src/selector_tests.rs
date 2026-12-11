@@ -277,3 +277,142 @@ fn selectors_4_nth_child_of_and_strict_supports_selector() {
         );
     }
 }
+
+#[test]
+fn shadow_specificity_trailing_pseudos_chaining_vendor_and_large_an_plus_b() {
+    // 1. `:host(S)` / `:host-context(S)` / `::slotted(S)` 与级联伪元素链精确累加参数特异性。
+    assert_eq!(
+        parse_complex_selector_unforgiving(":host(#id)", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [1, 1, 0]
+    );
+    assert_eq!(
+        parse_complex_selector_unforgiving(":host(.a)", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [0, 2, 0]
+    );
+    assert_eq!(
+        parse_complex_selector_unforgiving(":host-context(#id)", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [1, 1, 0]
+    );
+    assert_eq!(
+        parse_complex_selector_unforgiving("::slotted(#id)", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [1, 0, 1]
+    );
+    assert_eq!(
+        parse_complex_selector_unforgiving("::slotted(.a)", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [0, 1, 1]
+    );
+    assert_eq!(
+        parse_complex_selector_unforgiving("::part(x)::before", SelectorProfile::FullCascade)
+            .unwrap()
+            .specificity()
+            .as_array(),
+        [0, 0, 2]
+    );
+
+    // 2. `::file-selector-button` 仅允许用户交互伪类，而 `::part(...)` 允许元素状态伪类并递归限制 `:is/:where/:not`。
+    for ok in [
+        "::file-selector-button:is(:hover)",
+        "::file-selector-button:not(:focus)",
+        "::part(x):checked",
+        "::part(x):valid",
+        "::part(x):read-only",
+        "::part(x):dir(ltr)",
+        "::part(x):lang(en)",
+        "::part(x):is(:checked)",
+        "::part(x)::before",
+        "::part(x):hover::before",
+        "::part(x)::file-selector-button:hover",
+        "::slotted(.a)::before",
+        "::before::marker",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade).is_ok(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+    for bad in [
+        "::file-selector-button:disabled",
+        "::file-selector-button:enabled",
+        "::file-selector-button:is(.foo)",
+        "::file-selector-button:not(:disabled)",
+        "::part(x):is(.foo)",
+        "::part(x):not(.foo)",
+        "::part(x):first-child",
+        "::part(x):inert",
+        "::part(x):has(div)",
+        "::part(x)::part(y)",
+        "::part(x)::before:hover",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+    // 样式表模式下 `::part(x):is(:hover, .foo)` 容错剥离非法分支 `.foo`，保留 `:hover`（特异性 `[0, 1, 1]`）。
+    let forged =
+        parse_complex_selector("::part(x):is(:hover, .foo)", SelectorProfile::FullCascade).unwrap();
+    assert_eq!(forged.specificity().as_array(), [0, 1, 1]);
+    assert!(
+        parse_complex_selector_unforgiving(
+            "::part(x):is(:hover, .foo)",
+            SelectorProfile::FullCascade
+        )
+        .is_err()
+    );
+
+    // 3. 未知厂商伪类与未知非 `-webkit-*` 伪元素在样式表模式下亦严格拒绝，防止 `:not()` 误活或 `:is()` 特异性膨胀。
+    for bad in [
+        ":-webkit-bogus",
+        ":-moz-bogus",
+        ".a:not(.b:-webkit-bogus)",
+        "::bogus",
+        "::-moz-bogus",
+    ] {
+        assert!(
+            parse_complex_selector(bad, SelectorProfile::FullCascade).is_err(),
+            "expected unknown pseudo `{bad}` to be rejected even in stylesheet mode"
+        );
+    }
+    let is_pruned =
+        parse_complex_selector(":is(.a, #x:-webkit-bogus)", SelectorProfile::FullCascade).unwrap();
+    assert_eq!(is_pruned.specificity().as_array(), [0, 1, 0]);
+    for known in [
+        ":-moz-focusring",
+        ":-moz-ui-invalid",
+        "::-webkit-inner-spin-button",
+        "::-webkit-details-marker",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(known, SelectorProfile::FullCascade).is_ok(),
+            "expected known vendor pseudo `{known}` to remain accepted"
+        );
+    }
+
+    // 4. `An+B` 超出 `i32` 字面量范围时饱和解析而不误杀混合选择器列表。
+    for big in [
+        ":nth-child(2147483648)",
+        ":nth-child(-2147483649)",
+        ":nth-child(2147483648n+1)",
+        ":nth-child(2n-2147483648)",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(big, SelectorProfile::FullCascade).is_ok(),
+            "expected saturating An+B `{big}` to parse cleanly"
+        );
+    }
+}

@@ -8,7 +8,7 @@ use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::computed::ComputedLineHeight;
 use super::types::{
-    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
+    DeferredMathNode, FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64,
     MathLengthId, RoundStrategy,
 };
 
@@ -232,7 +232,7 @@ pub(crate) enum EvalQty {
 impl EvalQty {
     pub(crate) fn to_deferred_node(&self) -> Option<DeferredMathNode> {
         match self {
-            Self::Number(n) => Some(DeferredMathNode::Number(FixedFactor::from_f64(*n))),
+            Self::Number(n) => Some(DeferredMathNode::Number(MathF64::from_f64(*n))),
             Self::DeferredNumber(node) => Some(node.clone()),
             Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
             Self::Percent(pct) => Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
@@ -496,14 +496,14 @@ fn neg_qty(q: EvalQty) -> EvalQty {
         EvalQty::Number(v) => EvalQty::Number(-v),
         EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
             Box::new(node),
-            FixedFactor::from_f64(-1.0),
+            MathF64::from_f64(-1.0),
         )),
         EvalQty::Px(v) => EvalQty::Px(-v),
         EvalQty::Percent(v) => EvalQty::Percent(-v),
         EvalQty::PxPercent { px, pct } => EvalQty::PxPercent { px: -px, pct: -pct },
         EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
             Box::new(node),
-            FixedFactor::from_f64(-1.0),
+            MathF64::from_f64(-1.0),
         )),
         EvalQty::Deg(v) => EvalQty::Deg(-v),
         EvalQty::Ms(v) => EvalQty::Ms(-v),
@@ -580,7 +580,7 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
         EvalQty::Number(v) => EvalQty::Number(v * s),
         EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
             Box::new(node),
-            FixedFactor::from_f64(s),
+            MathF64::from_f64(s),
         )),
         EvalQty::Px(v) => EvalQty::Px(v * s),
         EvalQty::Percent(v) => EvalQty::Percent(v * s),
@@ -590,7 +590,7 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
         },
         EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
             Box::new(node),
-            FixedFactor::from_f64(s),
+            MathF64::from_f64(s),
         )),
         EvalQty::Deg(v) => EvalQty::Deg(v * s),
         EvalQty::Ms(v) => EvalQty::Ms(v * s),
@@ -599,7 +599,27 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
 
 fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     match (a, b) {
-        (lhs, EvalQty::Number(d)) => Some(scale_qty(lhs, 1.0 / d)),
+        (EvalQty::Number(v), EvalQty::Number(d)) => Some(EvalQty::Number(v / d)),
+        (EvalQty::Px(v), EvalQty::Number(d)) => Some(EvalQty::Px(v / d)),
+        (EvalQty::Percent(v), EvalQty::Number(d)) => Some(EvalQty::Percent(v / d)),
+        (EvalQty::PxPercent { px, pct }, EvalQty::Number(d)) => Some(EvalQty::PxPercent {
+            px: px / d,
+            pct: pct / d,
+        }),
+        (EvalQty::Deg(v), EvalQty::Number(d)) => Some(EvalQty::Deg(v / d)),
+        (EvalQty::Ms(v), EvalQty::Number(d)) => Some(EvalQty::Ms(v / d)),
+        (EvalQty::DeferredMath(node), EvalQty::Number(d)) => {
+            Some(EvalQty::DeferredMath(DeferredMathNode::Div(
+                Box::new(node),
+                Box::new(DeferredMathNode::Number(MathF64::from_f64(d))),
+            )))
+        }
+        (EvalQty::DeferredNumber(node), EvalQty::Number(d)) => {
+            Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
+                Box::new(node),
+                Box::new(DeferredMathNode::Number(MathF64::from_f64(d))),
+            )))
+        }
         (lhs, EvalQty::DeferredNumber(d)) => {
             if lhs.is_length_percentage_like() {
                 Some(EvalQty::DeferredMath(DeferredMathNode::Div(

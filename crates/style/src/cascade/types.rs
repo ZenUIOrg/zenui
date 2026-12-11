@@ -344,11 +344,29 @@ pub(crate) enum RoundStrategy {
     ToZero,
 }
 
-/// 规范化后的混合长度/百分比数学表达式节点（仅含定点整数，满足确定性 `Eq + Hash`）。
+/// 规范化后的无单位 IEEE-754 双精度标量位表示（用于延迟数学节点，保留 `-0.0`、`±inf` 与全 53 位尾数精度，同时规范化 `NaN` 满足确定性 `Eq + Hash`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MathF64(u64);
+
+impl MathF64 {
+    pub(crate) fn from_f64(value: f64) -> Self {
+        if value.is_nan() {
+            Self(f64::NAN.to_bits())
+        } else {
+            Self(value.to_bits())
+        }
+    }
+
+    pub(crate) const fn to_f64(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+/// 规范化后的混合长度/百分比数学表达式节点（仅含整数与位编码，满足确定性 `Eq + Hash`）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DeferredMathNode {
     /// 无单位标量数（供 `sign()` / 混合乘除 / `round()` 步长）。
-    Number(FixedFactor),
+    Number(MathF64),
     /// 绝对像素。
     Px(FixedPx),
     /// 纯百分比。
@@ -366,7 +384,7 @@ pub(crate) enum DeferredMathNode {
     /// 减法。
     Sub(Box<Self>, Box<Self>),
     /// 按无单位标量缩放。
-    Scale(Box<Self>, FixedFactor),
+    Scale(Box<Self>, MathF64),
     /// 动态标量乘法（如 `sign(10% - 50px) * -10px`）。
     Mul(Box<Self>, Box<Self>),
     /// 动态除法（同维比值或除以动态标量）。
@@ -554,13 +572,18 @@ impl MathLengthId {
         Some(Self(id))
     }
 
-    /// 按给定的百分比参照基数（像素）求值该数学表达式。
+    /// 按给定的百分比参照基数（像素）求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围）。
     pub fn resolve_px(self, percent_basis_px: f32) -> f32 {
         let table = math_length_table();
-        table
-            .nodes
-            .get(self.0 as usize)
-            .map_or(0.0, |n| n.evaluate_px(f64::from(percent_basis_px)) as f32)
+        table.nodes.get(self.0 as usize).map_or(0.0, |n| {
+            let raw = n.evaluate_px(f64::from(percent_basis_px));
+            if raw.is_nan() {
+                0.0
+            } else {
+                let max = f64::from(MAX_CSS_PX_VALUE);
+                raw.clamp(-max, max) as f32
+            }
+        })
     }
 
     pub(crate) fn clone_node(self) -> Option<DeferredMathNode> {

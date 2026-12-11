@@ -1010,6 +1010,9 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     let Ok(tokens) = zenui_css::lexer::tokenize(raw_value) else {
         return raw_value.trim().to_owned();
     };
+    if tokens.is_empty() {
+        return String::new();
+    }
     let start = tokens
         .iter()
         .position(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace));
@@ -1024,7 +1027,9 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     let mut prev_tok: Option<&zenui_css::lexer::CssToken> = None;
     for tok in &tokens[first..=last] {
         if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
-            out.push(' ');
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
             prev_tok = Some(&tok.token);
         } else {
             if let Some(prev) = prev_tok

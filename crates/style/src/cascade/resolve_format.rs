@@ -5,13 +5,20 @@
 //! 确保未显式写入或经 `initial`/`inherit`/`unset` 落盘的属性也能通过
 //! `ResolveTrace::computed_value` 返回与浏览器一致的规范文本。
 
-use super::calc_eval::{format_css_number, format_css_px, format_length_percentage};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
+
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number, format_css_px,
+    format_length_percentage,
+};
 use super::color_eval::EvaluatedColor;
 use super::computed::{
     AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontVariantNumericFlags,
     SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
+use super::resolve_apply_eval::{eval_integer, format_value_with_lengths};
+use super::shorthand::serialize_css_value_raw;
 use super::types::{CascadeDirection, ForcedColorAdjust, LengthPercentageOrAuto, SizeValue};
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串。
@@ -817,4 +824,276 @@ fn fmt_text_shadows(layers: &[TextShadowLayer]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// 规范化格式化 `transition-timing-function` / `animation-timing-function`（支持逗号列表、
+/// `cubic-bezier()` / `steps()` 钳制求值以及 CSS Easing 2 `linear()` 停止点规范化）。
+pub(crate) fn format_timing_fn(value: &CssValue, ctx: &CalcContext) -> String {
+    if let CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    } = value
+    {
+        return items
+            .iter()
+            .map(|item| format_single_timing_fn(item, ctx))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    format_single_timing_fn(value, ctx)
+}
+
+fn format_single_timing_fn(value: &CssValue, ctx: &CalcContext) -> String {
+    match value {
+        CssValue::Function { name, args } if name.eq_ignore_ascii_case("cubic-bezier") => {
+            if args.len() == 4 {
+                let eval_num = |v: &CssValue, clamp_unit: bool| -> String {
+                    if let Some(n) = eval_css_qty(v, ctx).and_then(|q| q.to_number()) {
+                        let out = if clamp_unit {
+                            css_clamp_f64(n, 0.0, 1.0)
+                        } else {
+                            n
+                        };
+                        format_css_number(out)
+                    } else {
+                        serialize_css_value_raw(v)
+                    }
+                };
+                return format!(
+                    "cubic-bezier({}, {}, {}, {})",
+                    eval_num(&args[0], true),
+                    eval_num(&args[1], false),
+                    eval_num(&args[2], true),
+                    eval_num(&args[3], false),
+                );
+            }
+            serialize_css_value_raw(value).to_ascii_lowercase()
+        }
+        CssValue::Function { name, args } if name.eq_ignore_ascii_case("steps") => {
+            let jump_lower = args.get(1).and_then(|v| match v {
+                CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
+                _ => None,
+            });
+            let min_steps = if jump_lower.as_deref() == Some("jump-none") {
+                2
+            } else {
+                1
+            };
+            let count = args
+                .first()
+                .and_then(|v| eval_integer(v, ctx))
+                .map_or(min_steps, |n| n.max(min_steps));
+            match jump_lower.as_deref() {
+                None | Some("end" | "jump-end") => format!("steps({count})"),
+                Some(j) => format!("steps({count}, {j})"),
+            }
+        }
+        CssValue::Function { name, args } if name.eq_ignore_ascii_case("linear") => {
+            if let Some(canon) = format_canonical_linear_fn(args, ctx) {
+                canon
+            } else {
+                serialize_css_value_raw(value).to_ascii_lowercase()
+            }
+        }
+        other => serialize_css_value_raw(other).to_ascii_lowercase(),
+    }
+}
+
+fn eval_linear_num(v: &CssValue, ctx: &CalcContext) -> Option<f64> {
+    let EvalQty::Number(n) = eval_css_qty(v, ctx)? else {
+        return None;
+    };
+    Some(n)
+}
+
+fn eval_linear_pct(v: &CssValue, ctx: &CalcContext) -> Option<f64> {
+    let EvalQty::Percent(p) = eval_css_qty(v, ctx)? else {
+        return None;
+    };
+    Some(if p.is_nan() { 0.0 } else { p })
+}
+
+fn format_canonical_linear_fn(args: &[CssValue], ctx: &CalcContext) -> Option<String> {
+    if args.len() < 2 {
+        return None;
+    }
+    let mut stops: Vec<(f64, Option<f64>)> = Vec::with_capacity(args.len());
+    for stop in args {
+        let parts: &[CssValue] = match stop {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        match parts {
+            [v] => stops.push((eval_linear_num(v, ctx)?, None)),
+            [a, b] => {
+                if let (Some(y), Some(p)) = (eval_linear_num(a, ctx), eval_linear_pct(b, ctx)) {
+                    stops.push((y, Some(p)));
+                } else if let (Some(p), Some(y)) =
+                    (eval_linear_pct(a, ctx), eval_linear_num(b, ctx))
+                {
+                    stops.push((y, Some(p)));
+                } else {
+                    return None;
+                }
+            }
+            [a, b, c] => {
+                if let (Some(y), Some(p1), Some(p2)) = (
+                    eval_linear_num(a, ctx),
+                    eval_linear_pct(b, ctx),
+                    eval_linear_pct(c, ctx),
+                ) {
+                    stops.push((y, Some(p1)));
+                    stops.push((y, Some(p2)));
+                } else if let (Some(p1), Some(p2), Some(y)) = (
+                    eval_linear_pct(a, ctx),
+                    eval_linear_pct(b, ctx),
+                    eval_linear_num(c, ctx),
+                ) {
+                    stops.push((y, Some(p1)));
+                    stops.push((y, Some(p2)));
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if let Some(first) = stops.first_mut()
+        && first.1.is_none()
+    {
+        first.1 = Some(0.0);
+    }
+    if let Some(last) = stops.last_mut()
+        && last.1.is_none()
+    {
+        last.1 = Some(100.0);
+    }
+    let mut max_seen = f64::NEG_INFINITY;
+    for (_, pct) in &mut stops {
+        if let Some(p) = pct {
+            if *p < max_seen {
+                *p = max_seen;
+            } else {
+                max_seen = *p;
+            }
+        }
+    }
+    let mut i = 0usize;
+    while i < stops.len() {
+        if stops[i].1.is_none() {
+            let start = i - 1;
+            let mut end = i + 1;
+            while end < stops.len() && stops[end].1.is_none() {
+                end += 1;
+            }
+            let p_start = stops[start].1?;
+            let p_end = stops[end].1?;
+            let span = (end - start) as f64;
+            for (offset, entry) in stops[start + 1..end].iter_mut().enumerate() {
+                let step = (offset + 1) as f64;
+                entry.1 = Some(p_start + (p_end - p_start) * (step / span));
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let rendered: Vec<String> = stops
+        .into_iter()
+        .map(|(y, pct)| {
+            format!(
+                "{} {}%",
+                format_css_number(y),
+                format_css_number(pct.unwrap_or(0.0))
+            )
+        })
+        .collect();
+    Some(format!("linear({})", rendered.join(", ")))
+}
+
+/// 格式化网格轨道列表（确保多轨道、`repeat()`、`minmax()` 与 `fit-content()` 中的无单位 `0` 统一输出 `0px`）。
+pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> String {
+    match value {
+        CssValue::Function { name, args } if name.eq_ignore_ascii_case("repeat") => {
+            let mut rendered = Vec::with_capacity(args.len());
+            for (idx, a) in args.iter().enumerate() {
+                if idx == 0
+                    && matches!(a, CssValue::Number(_) | CssValue::Calc(_))
+                    && let Some(n) = eval_integer(a, ctx)
+                {
+                    rendered.push(n.max(1).to_string());
+                } else {
+                    rendered.push(format_grid_tracks_value(a, ctx));
+                }
+            }
+            format!("repeat({})", rendered.join(", "))
+        }
+        CssValue::Function { name, args }
+            if name.eq_ignore_ascii_case("minmax") || name.eq_ignore_ascii_case("fit-content") =>
+        {
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|a| format_grid_tracks_value(a, ctx))
+                .collect();
+            format!("{}({})", name.to_ascii_lowercase(), rendered.join(", "))
+        }
+        CssValue::Number(n) if *n == 0.0 => "0px".to_owned(),
+        CssValue::Number(n) => format_css_number(*n),
+        CssValue::Dimension {
+            value: v,
+            unit: Unit::Fr,
+        } => format!("{}fr", format_css_number(*v)),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .map(|i| format_grid_tracks_value(i, ctx))
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => format_value_with_lengths(other, ctx),
+    }
+}
+
+/// 格式化 `<grid-line>` 计算值（`span` 下限 1，非 `span` 运行时零值钳制为 `1` 永不产出非法 `0`）。
+pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> String {
+    let items: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let has_span = items
+        .iter()
+        .any(|i| matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("span")));
+    items
+        .iter()
+        .map(|i| match i {
+            CssValue::Number(_) | CssValue::Calc(_) => match eval_integer(i, ctx) {
+                Some(n) => {
+                    let clamped = if has_span {
+                        n.max(1)
+                    } else if n == 0 {
+                        1
+                    } else {
+                        n
+                    };
+                    clamped.to_string()
+                }
+                None => format_value_with_lengths(i, ctx),
+            },
+            CssValue::Ident(s)
+                if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("span") =>
+            {
+                s.to_ascii_lowercase()
+            }
+            CssValue::Ident(s) => s.clone(),
+            other => format_value_with_lengths(other, ctx),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

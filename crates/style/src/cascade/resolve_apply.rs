@@ -17,9 +17,10 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{
     eval_align_for_prop, eval_aspect_ratio, eval_border_style, eval_border_width, eval_integer,
-    eval_lp, eval_lp_or_auto, eval_size, format_grid_line_value, format_grid_tracks_value,
+    eval_lp, eval_lp_or_auto, eval_size,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
+use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{FixedFactor, FixedPx, LengthPercentage, SizeValue};
 

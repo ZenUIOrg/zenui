@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
@@ -1294,99 +1294,6 @@ pub(crate) fn format_comma_ident_list(value: &CssValue) -> String {
             .join(", "),
         other => serialize_css_value_raw(other),
     }
-}
-
-pub(crate) fn format_timing_fn(value: &CssValue) -> String {
-    match value {
-        CssValue::Function { name, args } if name.eq_ignore_ascii_case("cubic-bezier") => {
-            let nums: Vec<String> = args
-                .iter()
-                .map(|a| match a {
-                    CssValue::Number(n) => format_css_number(*n),
-                    other => serialize_css_value_raw(other),
-                })
-                .collect();
-            format!("cubic-bezier({})", nums.join(", "))
-        }
-        other => serialize_css_value_raw(other).to_ascii_lowercase(),
-    }
-}
-
-pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> String {
-    match value {
-        CssValue::Function { name, args } if name.eq_ignore_ascii_case("repeat") => {
-            let mut rendered = Vec::with_capacity(args.len());
-            for (idx, a) in args.iter().enumerate() {
-                if idx == 0
-                    && matches!(a, CssValue::Number(_) | CssValue::Calc(_))
-                    && let Some(n) = eval_integer(a, ctx)
-                {
-                    rendered.push(n.max(1).to_string());
-                } else {
-                    rendered.push(format_grid_tracks_value(a, ctx));
-                }
-            }
-            format!("repeat({})", rendered.join(", "))
-        }
-        CssValue::Function { name, args } if name.eq_ignore_ascii_case("minmax") => {
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|a| format_grid_tracks_value(a, ctx))
-                .collect();
-            format!("minmax({})", rendered.join(", "))
-        }
-        CssValue::Number(n) if *n == 0.0 => "0px".to_owned(),
-        CssValue::Number(n) => format_css_number(*n),
-        CssValue::Dimension {
-            value: v,
-            unit: Unit::Fr,
-        } => format!("{}fr", format_css_number(*v)),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items
-            .iter()
-            .map(|i| match i {
-                CssValue::Number(n) => format_css_number(*n),
-                other => format_grid_tracks_value(other, ctx),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        other => format_value_with_lengths(other, ctx),
-    }
-}
-
-pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> String {
-    let items: &[CssValue] = match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let has_span = items
-        .iter()
-        .any(|i| matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("span")));
-    items
-        .iter()
-        .map(|i| match i {
-            CssValue::Number(_) | CssValue::Calc(_) => match eval_integer(i, ctx) {
-                Some(n) => {
-                    let clamped = if has_span { n.max(1) } else { n };
-                    clamped.to_string()
-                }
-                None => format_value_with_lengths(i, ctx),
-            },
-            CssValue::Ident(s)
-                if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("span") =>
-            {
-                s.to_ascii_lowercase()
-            }
-            CssValue::Ident(s) => s.clone(),
-            other => format_value_with_lengths(other, ctx),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 pub(crate) fn eval_animation_iteration_count(

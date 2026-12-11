@@ -29,8 +29,10 @@ use super::resolve_apply_eval::{
     eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
     eval_text_decoration_line, eval_text_shadow, eval_time_seconds, eval_transform_origin,
     eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
-    format_timing_fn, format_value_with_lengths,
+    format_value_with_lengths,
 };
+use super::resolve_custom::escape_css_string_literal;
+use super::resolve_format::format_timing_fn;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
@@ -761,7 +763,7 @@ pub(crate) fn apply_typography_and_effects(
             if !is_valid_timing_fn(value) {
                 return Ok(None);
             }
-            let txt = format_timing_fn(value);
+            let txt = format_timing_fn(value, calc_ctx);
             let eff = effects_mut(style);
             if prop == P::TransitionTimingFunction {
                 eff.transition_timing_function = Some(Arc::from(txt.as_str()));
@@ -1357,14 +1359,15 @@ fn eval_font_feature_settings(
         if !is_opentype_tag(tag) {
             return None;
         }
+        let quoted = escape_css_string_literal(tag);
         match parts.len() {
-            1 => rendered.push(format!("\"{tag}\"")),
+            1 => rendered.push(quoted),
             2 => match &parts[1] {
                 CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => {
-                    rendered.push(format!("\"{tag}\""));
+                    rendered.push(quoted);
                 }
                 CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
-                    rendered.push(format!("\"{tag}\" 0"));
+                    rendered.push(format!("{quoted} 0"));
                 }
                 other => {
                     let is_calc = matches!(other, CssValue::Calc(_));
@@ -1374,9 +1377,9 @@ fn eval_font_feature_settings(
                     }
                     let n = n.max(0);
                     if n == 1 {
-                        rendered.push(format!("\"{tag}\""));
+                        rendered.push(quoted);
                     } else {
-                        rendered.push(format!("\"{tag}\" {n}"));
+                        rendered.push(format!("{quoted} {n}"));
                     }
                 }
             },
@@ -1425,7 +1428,11 @@ fn eval_font_variation_settings(
         if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
             return None;
         }
-        rendered.push(format!("\"{tag}\" {}", format_css_number(num)));
+        rendered.push(format!(
+            "{} {}",
+            escape_css_string_literal(tag),
+            format_css_number(num)
+        ));
     }
     Some(Some(Arc::from(rendered.join(", ").as_str())))
 }

@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use super::{
     AspectRatioVal, CapabilityMatrix, CascadeDirection, ColorRgba, CompiledSheet, ElementTree,
-    Environment, Facts, FixedPx, Inherited, LengthPercentage, NodeFacts, Parse, ParseInput,
-    Resolve, ResolveError, ResolveTrace, SheetBuilder, StyleLayers, ThemeVars,
+    Environment, Facts, FixedFactor, FixedPercent, FixedPx, ForcedColorsPref, Inherited,
+    LengthPercentage, MAX_CSS_PX_VALUE, NodeFacts, Parse, ParseInput, Resolve, ResolveError,
+    ResolveTrace, SheetBuilder, SizeValue, StyleLayers, ThemeVars,
 };
 
 fn resolve_css_default(css: &str, env: &Environment) -> ResolveTrace {
@@ -749,5 +750,446 @@ fn shorthands_elliptical_radius_aspect_ratio_validators_and_mixed_negative_calc_
     assert_eq!(
         clamp_tr.computed_value("box-shadow"),
         "rgb(255, 0, 0) 2px 2px 0px 0px"
+    );
+}
+
+#[test]
+fn custom_prop_cycle_context_revert_theme_deferral_and_viewport_initial_value() {
+    let env = Environment::full_cascade();
+
+    // 1. Pass 5b `font-size` 断环与 Pass 5b½ `line-height` 断环不向自定义属性重算泄漏 `percent_basis_px` 或 `scale_absolute_lengths`。
+    let scaled_env = Environment {
+        text_scale: FixedFactor::from_f64(2.0),
+        ..Environment::full_cascade()
+    };
+    let tr_fs_cyc = resolve_css_default(
+        "@property --b { syntax: \"<length>\"; inherits: false; initial-value: 10px; }
+         @property --pct { syntax: \"<percentage>\"; inherits: false; initial-value: 10%; }
+         @property --lp { syntax: \"<length-percentage>\"; inherits: false; initial-value: 0px; }
+         @property --d { syntax: \"<length>\"; inherits: false; initial-value: 0px; }
+         .box {
+           --b: 1em;
+           --u: var(--b);
+           font-size: var(--u);
+           --pct: var(--u, 50%);
+           --lp: var(--u, 50%);
+           --d: var(--u, 20px);
+           width: var(--pct);
+           height: var(--lp);
+           margin-top: var(--d);
+         }",
+        &scaled_env,
+    );
+    assert_eq!(
+        tr_fs_cyc.style.layout.width,
+        SizeValue::Length(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+            50.0
+        )))
+    );
+    assert_eq!(
+        tr_fs_cyc.style.layout.height,
+        SizeValue::Length(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+            50.0
+        )))
+    );
+    assert_eq!(
+        tr_fs_cyc.style.layout.margin.top,
+        super::types::LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+
+    let tr_lh_cyc = resolve_css_default(
+        "@property --b { syntax: \"<length>\"; inherits: false; initial-value: 10px; }
+         @property --pct { syntax: \"<percentage>\"; inherits: false; initial-value: 10%; }
+         .box {
+           --b: 1lh;
+           --u: var(--b);
+           line-height: var(--u);
+           --pct: var(--u, 50%);
+           width: var(--pct);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_lh_cyc.style.layout.width,
+        SizeValue::Length(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+            50.0
+        )))
+    );
+
+    // 2. Pass 5b½ 脏重算期间 `revert-layer` / `revert` 保留实时 `color-scheme` 与 `font-size` 上下文。
+    let tr_rev = resolve_css_default(
+        "@property --lh { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         @property --x { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         @property --c { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 0, 0); }
+         @layer l1, l2;
+         @layer l1 {
+           .box { --x: 2em; --c: light-dark(rgb(255, 0, 0), rgb(0, 0, 255)); }
+         }
+         @layer l2 {
+           .box {
+             font-size: 30px;
+             color-scheme: dark;
+             --lh: 1lh;
+             --flag: var(--lh);
+             line-height: var(--flag);
+             --x: var(--flag, revert-layer);
+             --c: var(--flag, revert-layer);
+             width: var(--x);
+             color: var(--c);
+           }
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_rev.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(60)))
+    );
+    assert_eq!(tr_rev.style.text.color, ColorRgba::new(0, 0, 255, 255));
+
+    // 3. `ThemeVars` 经 `unset`/回退通道仍纳入 `light-dark()` / `em` 延迟求值，且成环时回退至 `initial-value`。
+    let mut theme = ThemeVars::new();
+    theme
+        .insert("--brand", "light-dark(rgb(255,0,0), rgb(0,0,255))")
+        .unwrap();
+    theme.insert("--size", "1em").unwrap();
+    let theme_env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let sheet_theme = CompiledSheet::parse_css(
+        "@property --brand { syntax: \"<color>\"; inherits: true; initial-value: rgb(0,0,0); }
+         @property --size { syntax: \"<length>\"; inherits: true; initial-value: 7px; }
+         :root { color-scheme: dark; font-size: 20px; --brand: unset; --size: unset; background-color: var(--brand); width: var(--size); }
+         .cyc { font-size: var(--size); width: var(--size); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let t_layers = StyleLayers {
+        components: &[&sheet_theme],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, NodeFacts::new("html"));
+    let tr_theme_root = Resolve::resolve_layers_with_trace(
+        &t_layers,
+        &Facts::in_tree(Arc::new(tree), root),
+        &Inherited::root(&theme_env),
+        None,
+        &theme_env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_theme_root.style.paint.background_color,
+        ColorRgba::new(0, 0, 255, 255)
+    );
+    assert_eq!(
+        tr_theme_root.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+    let tr_theme_cyc = Resolve::resolve_layers_with_trace(
+        &t_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["cyc"])),
+        &Inherited::root(&theme_env),
+        None,
+        &theme_env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_theme_cyc.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(7)))
+    );
+
+    // 4. `@property initial-value` 允许全部视口单位并按实时视口动态求值，同时拒绝字体/容器单位。
+    let vp_sheet = CompiledSheet::parse_css(
+        "@property --vw { syntax: \"<length>\"; inherits: false; initial-value: 2vw; }
+         @property --calc-vw { syntax: \"<length>\"; inherits: false; initial-value: calc(10px + 2vw); }
+         @property --dvi { syntax: \"<length>\"; inherits: false; initial-value: 2dvi; }
+         @property --svmin { syntax: \"<length>\"; inherits: false; initial-value: 2svmin; }
+         @property --bad-cq { syntax: \"<length>\"; inherits: false; initial-value: 2cqw; }
+         @property --bad-em { syntax: \"<length>\"; inherits: false; initial-value: 1em; }
+         .box {
+           width: var(--vw);
+           height: var(--calc-vw);
+           min-width: var(--dvi);
+           min-height: var(--svmin);
+           margin-left: var(--bad-cq, 5px);
+           margin-right: var(--bad-em, 6px);
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let vp_layers = StyleLayers {
+        components: &[&vp_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let env_1000 = Environment {
+        viewport_width: FixedPx::from_px_i32(1000),
+        viewport_height: FixedPx::from_px_i32(600),
+        ..Environment::full_cascade()
+    };
+    let env_500 = Environment {
+        viewport_width: FixedPx::from_px_i32(500),
+        viewport_height: FixedPx::from_px_i32(600),
+        ..Environment::full_cascade()
+    };
+    let tr_1000 = Resolve::resolve_layers_with_trace(
+        &vp_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["box"])),
+        &Inherited::root(&env_1000),
+        None,
+        &env_1000,
+    )
+    .unwrap();
+    let tr_500 = Resolve::resolve_layers_with_trace(
+        &vp_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["box"])),
+        &Inherited::root(&env_500),
+        None,
+        &env_500,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_1000.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+    assert_eq!(
+        tr_1000.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(30)))
+    );
+    assert_eq!(
+        tr_1000.style.layout.min_width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+    assert_eq!(
+        tr_1000.style.layout.min_height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(12)))
+    );
+    assert_eq!(
+        tr_500.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(10)))
+    );
+    assert_eq!(
+        tr_500.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+    assert_eq!(
+        tr_1000.style.layout.margin.left,
+        super::types::LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(5)))
+    );
+    assert_eq!(
+        tr_1000.style.layout.margin.right,
+        super::types::LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(6)))
+    );
+}
+
+#[test]
+fn division_precision_grid_lines_timing_fns_clip_path_and_parity_wins() {
+    let env = Environment::full_cascade();
+
+    // 1. 直接 IEEE-754 除法与无损延迟数学节点（消除 `1/d` 乘法舍入与 `FixedFactor` 截断）。
+    let tr_div = resolve_css_default(
+        ".box {
+           width: calc(round(down, 49px / 49, 1px));
+           height: calc(mod(49px / 49, 1px));
+           z-index: calc(sign(49 / 49 - 1));
+           order: calc(round(down, 49 / 49, 1));
+           min-width: calc(min(100%, 90000px) / 3);
+           max-width: calc(min(100%, 100px) / 0);
+           min-height: calc(min(100%, 10000000px) / 1000000);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_div.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(1)))
+    );
+    assert_eq!(
+        tr_div.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::ZERO))
+    );
+    assert_eq!(
+        tr_div.style.layout.z_index,
+        super::computed::ZIndexVal::Integer(0)
+    );
+    assert_eq!(tr_div.style.layout.order, 1);
+    let SizeValue::Length(min_w) = tr_div.style.layout.min_width else {
+        panic!("expected deferred math width");
+    };
+    assert!((min_w.resolve_px(30_000.0) - 10_000.0).abs() < 1e-3);
+    let SizeValue::Length(max_w) = tr_div.style.layout.max_width else {
+        panic!("expected deferred math max-width");
+    };
+    assert_eq!(max_w.resolve_px(200.0), MAX_CSS_PX_VALUE as f32);
+    let SizeValue::Length(min_h) = tr_div.style.layout.min_height else {
+        panic!("expected deferred math min-height");
+    };
+    assert!((min_h.resolve_px(10_000_000.0) - 10.0).abs() < 1e-3);
+
+    // 2. CSS Grid `<grid-line>` `calc()` 与轨道无单位 `0px` 规范化。
+    for bad in [
+        "(grid-column-start: calc(0))",
+        "(grid-column-start: calc(NaN))",
+        "(grid-column-start: calc(infinity - infinity))",
+        "(grid-column-start: calc(0.4))",
+        "(grid-column-start: calc(-0.5))",
+        "(grid-column-start: calc(1px / 1px - 1))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+    for ok in [
+        "(grid-column-start: calc(0.5))",
+        "(grid-column-start: calc(-0.6))",
+        "(grid-column-start: calc(infinity))",
+        "(grid-column-start: calc(1em / 16px - 1))",
+        "(grid-column-start: span calc(0))",
+        "(grid-column-start: span calc(NaN))",
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(ok)
+                .unwrap(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+    let tr_grid = resolve_css_default(
+        ".box {
+           font-size: 32px;
+           grid-column-start: calc(1em / 16px - 2);
+           grid-column-end: calc(1em / 16px - 2) foo;
+           grid-row-start: span calc(NaN);
+           grid-row-end: calc(-0.6);
+           grid-auto-columns: 0 50px;
+           grid-template-columns: 0 1fr;
+           grid-template-rows: repeat(2, 0 1fr);
+           grid-auto-rows: minmax(0, 1fr) fit-content(0);
+         }",
+        &env,
+    );
+    let g = tr_grid.style.grid.as_ref().expect("grid");
+    assert_eq!(g.column_start.as_deref(), Some("1"));
+    assert_eq!(g.column_end.as_deref(), Some("1 foo"));
+    assert_eq!(g.row_start.as_deref(), Some("span 1"));
+    assert_eq!(g.row_end.as_deref(), Some("-1"));
+    assert_eq!(g.auto_columns.as_deref(), Some("0px 50px"));
+    assert_eq!(g.template_columns.as_deref(), Some("0px 1fr"));
+    assert_eq!(g.template_rows.as_deref(), Some("repeat(2, 0px 1fr)"));
+    assert_eq!(
+        g.auto_rows.as_deref(),
+        Some("minmax(0px, 1fr) fit-content(0px)")
+    );
+
+    // 3. 缓动函数校验与规范化（`cubic-bezier` / `steps` / `linear` / 逗号列表）。
+    for bad in [
+        "(transition-timing-function: cubic-bezier(calc(1.5), 0, 0.5, 1))",
+        "(transition-timing-function: cubic-bezier(calc(-0.1), 0, 0.5, 1))",
+        "(transition-timing-function: cubic-bezier(calc(infinity), 0, 0.5, 1))",
+        "(transition-timing-function: cubic-bezier(calc(1em / 16px), 0, 0.5, 1))",
+        "(transition-timing-function: steps(calc(1), jump-none))",
+        "(transition-timing-function: steps(calc(-3), jump-none))",
+        "(transition-timing-function: steps(calc(NaN), jump-none))",
+        "(transition-timing-function: linear(calc(1em / 16px), 1))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+    for ok in [
+        "(transition-timing-function: cubic-bezier(calc(NaN), 0, 0.5, 1))",
+        "(transition-timing-function: steps(calc(0)))",
+        "(transition-timing-function: steps(calc(NaN)))",
+        "(transition-timing-function: steps(calc(1em / 16px), jump-none))",
+        "(transition-timing-function: linear(calc(infinity), 1))",
+        "(transition-timing-function: linear(calc(NaN), 1))",
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(ok)
+                .unwrap(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+    let tr_tf = resolve_css_default(
+        ".box {
+           transition-timing-function: cubic-bezier(calc(0.2 + 0.3), 0, calc(NaN), 1), steps(calc(0)), steps(calc(1em / 16px), jump-none), steps(2, end);
+           animation-timing-function: linear(0, calc(0.25 + 0.25) 50%, 1), linear(0 50%, 1 10%), linear(0 10% 30%, 1);
+         }",
+        &env,
+    );
+    let eff = tr_tf.style.effects.as_ref().expect("effects");
+    assert_eq!(
+        eff.transition_timing_function.as_deref(),
+        Some("cubic-bezier(0.5, 0, 0, 1), steps(1), steps(2, jump-none), steps(2)")
+    );
+    assert_eq!(
+        eff.animation_timing_function.as_deref(),
+        Some("linear(0 0%, 0.5 50%, 1 100%), linear(0 50%, 1 50%), linear(0 10%, 0 30%, 1 100%)")
+    );
+
+    // 4. `clip-path: path()` 与 `shape()` 严格语法校验。
+    for bad in [
+        "(clip-path: path(\"\"))",
+        "(clip-path: path(\"bogus\"))",
+        "(clip-path: path(\"L 10 10\"))",
+        "(clip-path: path(\"M0 0 A 5 5 0 2 0 10 10\"))",
+        "(clip-path: path(\"M0 0 Z, L10 10\"))",
+        "(clip-path: shape(from 0 0, move))",
+        "(clip-path: shape(from 0 0, close 10px))",
+        "(clip-path: shape(from 0 0, arc to 10px 10px of 5px rotate 0))",
+        "(clip-path: shape(from 0 0, smooth to 10px 10px with 5px 5px / 8px 8px))",
+        "(clip-path: shape(from 0 0, move by center top))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+    for ok in [
+        "(clip-path: path(\"M0 0 a5 5 0 1010 10\"))",
+        "(clip-path: path(evenodd, \"M 0 0 L 10 10 Z\"))",
+        "(clip-path: shape(evenodd from 0 0, move to 10px 20px, hline to center, curve to 10px 10px with 5px 5px / 8px 8px, arc to 10px 10px of 5px 10px cw large rotate 45deg, close))",
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(ok)
+                .unwrap(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+
+    // 5. 强制配色 `image-set(url(...))` 置 `none`、纯注释自定义属性归空与 OpenType 标签转义。
+    let fc_env = Environment {
+        forced_colors: ForcedColorsPref::Active,
+        ..Environment::full_cascade()
+    };
+    let tr_fc = resolve_css_default(
+        ".box {
+           background-image: image-set(url(\"x.png\") 1x);
+           --comment-only: /**/;
+           --comment-mid: 1 /*c*/ 2;
+           font-feature-settings: \"a\\\"bc\" 1;
+           font-variation-settings: \"x\\\\yz\" 2;
+         }",
+        &fc_env,
+    );
+    assert_eq!(tr_fc.style.paint.background_image, None);
+    assert_eq!(tr_fc.computed_value("--comment-only"), "");
+    assert_eq!(tr_fc.computed_value("--comment-mid"), "1 2");
+    assert_eq!(
+        tr_fc.style.props.font_feature_settings.as_deref(),
+        Some("\"a\\\"bc\"")
+    );
+    assert_eq!(
+        tr_fc.style.props.font_variation_settings.as_deref(),
+        Some("\"x\\\\yz\" 2")
     );
 }

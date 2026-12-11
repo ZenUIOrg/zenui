@@ -15,16 +15,18 @@ use super::resolve_var::{
     TokenSafeWriter, extract_active_referenced_custom_ids, extract_referenced_custom_ids,
     find_matching_paren, has_real_var_token, split_var_args,
 };
-use super::sheet::{PropertySyntax, RegisteredProperty};
+use super::sheet::RegisteredProperty;
 
 impl<'a> CustomResolver<'a> {
-    /// 将回退命中的 `ThemeVars` 条目经统一的 `var()` 别名展开与 `@property` 语法校验后返回，
-    /// 并同步更新 `font_size_custom_unscaled` 轨道，避免显式 `inherit`/`unset`/IACVT 回退绕过约束。
+    /// 将回退命中的 `ThemeVars` 条目统一交由 `finalize_raw_value` 完成 `@property` 校验、
+    /// 延迟队列登记（`light-dark()` / `em` / `lh` / 根 `rlh`）与双轨未缩放缓存同步。
     pub(super) fn resolve_theme_var_fallback(
         &mut self,
         root_id: CustomPropId,
         theme_raw: &str,
         def: Option<&RegisteredProperty>,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
     ) -> CustomPropValue {
         let mut visited = BTreeSet::new();
         visited.insert(root_id);
@@ -36,19 +38,18 @@ impl<'a> CustomResolver<'a> {
                 CustomPropValue::GuaranteedInvalid
             };
         };
-        if let Some(d) = def
-            && d.syntax != PropertySyntax::Universal
+        // 若先前的作者声明因循环断环回退至此，合法主题回退值不应被旧 `cycle_broken` 标记阻止后续延迟定稿。
+        self.cycle_broken.remove(&root_id);
+        let (val, failed) =
+            self.finalize_raw_value(root_id, &expanded, def, override_calc, override_color, true);
+        if !failed
+            && (self.deferred_color_scheme.contains(&root_id)
+                || self.deferred_font_rel.contains(&root_id)
+                || self.deferred_lh_rel.contains(&root_id))
         {
-            return match self.validate_typed_custom(&d.syntax, &expanded) {
-                Some(norm) => {
-                    self.update_font_size_unscaled(root_id, &norm, &expanded, Some(d), None, None);
-                    CustomPropValue::Valid(norm)
-                }
-                None => self.resolve_initial_value(root_id, Some(d)),
-            };
+            self.winning_source_raw.insert(root_id, (expanded, true));
         }
-        self.update_font_size_unscaled(root_id, &expanded, &expanded, None, None, None);
-        CustomPropValue::Valid(expanded)
+        val
     }
 
     fn expand_theme_var_text(
@@ -215,6 +216,7 @@ impl<'a> CustomResolver<'a> {
             }
         }
         for &id in &cycle_members {
+            let from_theme = self.winning_source_raw.get(&id).is_some_and(|(_, ft)| *ft);
             self.cycle_broken.insert(id);
             self.winning_source_raw.remove(&id);
             self.deferred_color_scheme.remove(&id);
@@ -224,8 +226,15 @@ impl<'a> CustomResolver<'a> {
                 entry.2 = true;
             }
             let def = self.prop_defs.get(&id).cloned();
-            let fb = if let Some(ref d) = def {
-                self.resolve_unset_value(id, Some(d))
+            let fb = if from_theme {
+                if let Some(ref d) = def {
+                    self.resolve_initial_value(id, Some(d))
+                } else {
+                    self.font_size_custom_unscaled.remove(&id);
+                    CustomPropValue::GuaranteedInvalid
+                }
+            } else if let Some(ref d) = def {
+                self.resolve_unset_value(id, Some(d), Some(calc), Some(color_ctx))
             } else {
                 self.font_size_custom_unscaled.remove(&id);
                 CustomPropValue::GuaranteedInvalid

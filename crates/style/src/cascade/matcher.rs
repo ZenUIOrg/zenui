@@ -261,7 +261,9 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::NthOfType(_)
             | PseudoClass::NthLastOfType(_) => false,
             PseudoClass::Scope => true,
-            PseudoClass::Vendor(_) => false,
+            PseudoClass::Vendor(_) | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => {
+                false
+            }
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
     }
@@ -374,7 +376,9 @@ fn match_simple_in_tree(
                         && (t_node.parent.is_none()
                             || node.states.contains(PseudoStateFlags::ROOT)))
             }
-            PseudoClass::Vendor(_) => false,
+            PseudoClass::Vendor(_) | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => {
+                false
+            }
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
     }

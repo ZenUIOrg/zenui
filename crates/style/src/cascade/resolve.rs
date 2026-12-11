@@ -387,8 +387,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         )? && custom_state.detect_and_break_deferred_cycle(
             &raw_fs,
             true,
-            &font_size_ctx,
-            &color_ctx_for_font,
+            &base_calc_ctx,
+            &color_ctx_scheme,
         )? {
             font_size_cyclic = true;
         }
@@ -474,8 +474,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         )? && custom_state.detect_and_break_deferred_cycle(
             &raw_lh,
             false,
-            &line_height_ctx,
-            &color_ctx_for_lh,
+            &post_fs_calc_ctx,
+            &color_ctx_post_fs,
         )? {
             line_height_cyclic = true;
         }

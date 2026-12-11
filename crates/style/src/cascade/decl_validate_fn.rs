@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::space_items;
@@ -117,26 +117,84 @@ pub(super) fn is_valid_filter_list(v: &CssValue) -> bool {
         })
 }
 
-fn eval_finite_number_arg(v: &CssValue) -> Option<(f64, bool)> {
+/// 判断 `calc()` 表达式是否包含依赖元素/视口/容器/百分比基数的上下文相关单位。
+fn calc_has_context_dependent_unit(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Percentage(_) => true,
+        CalcExpr::Dimension { unit, .. } => {
+            let is_abs_len = matches!(unit, Unit::Px | Unit::Pt)
+                || matches!(
+                    unit,
+                    Unit::Other(u) if matches!(
+                        u.to_ascii_lowercase().as_str(),
+                        "cm" | "mm" | "q" | "in" | "pc"
+                    )
+                );
+            let is_angle_or_time = matches!(
+                unit,
+                Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
+            );
+            !is_abs_len && !is_angle_or_time
+        }
+        CalcExpr::Number(_) | CalcExpr::Const(_) | CalcExpr::Var { .. } => false,
+        CalcExpr::Neg(inner) => calc_has_context_dependent_unit(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_has_context_dependent_unit(a) || calc_has_context_dependent_unit(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_has_context_dependent_unit),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_has_context_dependent_unit(a)
+                || calc_has_context_dependent_unit(b)
+                || calc_has_context_dependent_unit(c)
+        }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            CalcMathArg::Expr(e) => calc_has_context_dependent_unit(e),
+            CalcMathArg::Keyword(_) => false,
+        }),
+    }
+}
+
+fn eval_timing_number_arg(v: &CssValue) -> Option<f64> {
     match v {
-        CssValue::Number(n) if n.is_finite() => Some((*n, false)),
-        CssValue::Calc(_) => {
+        CssValue::Number(n) if n.is_finite() => Some(*n),
+        CssValue::Calc(expr) if !calc_has_context_dependent_unit(expr) => {
             let ctx = dummy_calc_ctx();
             let EvalQty::Number(n) = eval_css_qty(v, &ctx)? else {
                 return None;
             };
-            n.is_finite().then_some((n, true))
+            Some(n)
         }
         _ => None,
     }
 }
 
-fn is_finite_pct_arg(v: &CssValue) -> bool {
+fn is_timing_pct_arg(v: &CssValue) -> bool {
     match v {
         CssValue::Percentage(p) => p.is_finite(),
-        CssValue::Calc(_) => {
+        CssValue::Calc(expr) if !calc_has_context_dependent_unit(expr) => {
             let ctx = dummy_calc_ctx();
-            eval_css_qty(v, &ctx).is_some_and(|q| matches!(q, EvalQty::Percent(p) if p.is_finite()))
+            eval_css_qty(v, &ctx).is_some_and(|q| matches!(q, EvalQty::Percent(_)))
+        }
+        _ => false,
+    }
+}
+
+fn is_steps_count_arg(v: &CssValue, jump_none: bool) -> bool {
+    let min_n = if jump_none { 2 } else { 1 };
+    match v {
+        CssValue::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= f64::from(min_n),
+        CssValue::Calc(expr) => {
+            let ctx = dummy_calc_ctx();
+            let Some(n) = eval_css_qty(v, &ctx).and_then(|q| q.to_number()) else {
+                return false;
+            };
+            if !jump_none {
+                true
+            } else {
+                calc_has_context_dependent_unit(expr)
+                    || (n.is_infinite() && n.is_sign_positive())
+                    || (n.is_finite() && css_saturate_i32(n) >= 2)
+            }
         }
         _ => false,
     }
@@ -170,22 +228,25 @@ pub(crate) fn is_valid_timing_fn(v: &CssValue) -> bool {
                 if args.len() != 4 {
                     return false;
                 }
-                let Some((x1, x1_calc)) = eval_finite_number_arg(&args[0]) else {
+                let Some(x1) = eval_timing_number_arg(&args[0]) else {
                     return false;
                 };
-                if eval_finite_number_arg(&args[1]).is_none() {
+                if eval_timing_number_arg(&args[1]).is_none() {
                     return false;
                 }
-                let Some((x2, x2_calc)) = eval_finite_number_arg(&args[2]) else {
+                let Some(x2) = eval_timing_number_arg(&args[2]) else {
                     return false;
                 };
-                if eval_finite_number_arg(&args[3]).is_none() {
+                if eval_timing_number_arg(&args[3]).is_none() {
                     return false;
                 }
-                (x1_calc || (0.0..=1.0).contains(&x1)) && (x2_calc || (0.0..=1.0).contains(&x2))
+                // `x1`/`x2` 仅允许 `[0, 1]` 或 `NaN`（计算值钳制为 0）；越界常数与 `±infinity` 均拒绝。
+                let x1_ok = x1.is_nan() || (0.0..=1.0).contains(&x1);
+                let x2_ok = x2.is_nan() || (0.0..=1.0).contains(&x2);
+                x1_ok && x2_ok
             }
             "steps" => match args.as_slice() {
-                [count] => is_int(count, Some(1), None),
+                [count] => is_steps_count_arg(count, false),
                 [count, jump] => {
                     let valid_jump = kw(
                         jump,
@@ -198,8 +259,7 @@ pub(crate) fn is_valid_timing_fn(v: &CssValue) -> bool {
                             "end",
                         ],
                     );
-                    let min_n = if kw(jump, &["jump-none"]) { 2 } else { 1 };
-                    valid_jump && is_int(count, Some(min_n), None)
+                    valid_jump && is_steps_count_arg(count, kw(jump, &["jump-none"]))
                 }
                 _ => false,
             },
@@ -210,18 +270,18 @@ pub(crate) fn is_valid_timing_fn(v: &CssValue) -> bool {
                             return false;
                         };
                         match parts {
-                            [val] => eval_finite_number_arg(val).is_some(),
+                            [val] => eval_timing_number_arg(val).is_some(),
                             [a, b] => {
-                                (eval_finite_number_arg(a).is_some() && is_finite_pct_arg(b))
-                                    || (is_finite_pct_arg(a) && eval_finite_number_arg(b).is_some())
+                                (eval_timing_number_arg(a).is_some() && is_timing_pct_arg(b))
+                                    || (is_timing_pct_arg(a) && eval_timing_number_arg(b).is_some())
                             }
                             [a, b, c] => {
-                                (eval_finite_number_arg(a).is_some()
-                                    && is_finite_pct_arg(b)
-                                    && is_finite_pct_arg(c))
-                                    || (is_finite_pct_arg(a)
-                                        && is_finite_pct_arg(b)
-                                        && eval_finite_number_arg(c).is_some())
+                                (eval_timing_number_arg(a).is_some()
+                                    && is_timing_pct_arg(b)
+                                    && is_timing_pct_arg(c))
+                                    || (is_timing_pct_arg(a)
+                                        && is_timing_pct_arg(b)
+                                        && eval_timing_number_arg(c).is_some())
                             }
                             _ => false,
                         }
@@ -432,11 +492,18 @@ fn is_grid_line_int(v: &CssValue, require_positive: bool) -> bool {
                     *n != 0.0
                 }
         }
-        CssValue::Calc(_) => {
+        CssValue::Calc(expr) => {
             let ctx = dummy_calc_ctx();
-            eval_css_qty(v, &ctx)
-                .and_then(|q| q.to_number())
-                .is_some_and(|n| require_positive || !n.is_finite() || css_saturate_i32(n) != 0)
+            let Some(n) = eval_css_qty(v, &ctx).and_then(|q| q.to_number()) else {
+                return false;
+            };
+            if require_positive {
+                true
+            } else {
+                calc_has_context_dependent_unit(expr)
+                    || n.is_infinite()
+                    || (n.is_finite() && css_saturate_i32(n) != 0)
+            }
         }
         _ => false,
     }
@@ -791,8 +858,10 @@ fn is_basic_shape_fn(v: &CssValue) -> bool {
                 })
         }
         "path" => match args.as_slice() {
-            [CssValue::String(_)] => true,
-            [rule, CssValue::String(_)] => kw(rule, &["nonzero", "evenodd"]),
+            [CssValue::String(d)] => is_valid_svg_path_data(d),
+            [rule, CssValue::String(d)] => {
+                kw(rule, &["nonzero", "evenodd"]) && is_valid_svg_path_data(d)
+            }
             _ => false,
         },
         "shape" => {
@@ -816,18 +885,315 @@ fn is_basic_shape_fn(v: &CssValue) -> bool {
             if normalize_position_strict(&rest[1..]).is_none() {
                 return false;
             }
-            args[1..].iter().all(|cmd| {
-                space_items(cmd).is_some_and(|parts| {
-                    parts.first().is_some_and(|t| {
-                        kw(
-                            t,
-                            &[
-                                "move", "line", "hline", "vline", "curve", "smooth", "arc", "close",
-                            ],
-                        )
-                    })
-                })
-            })
+            args[1..]
+                .iter()
+                .all(|cmd| space_items(cmd).is_some_and(is_valid_shape_command))
+        }
+        _ => false,
+    }
+}
+
+/// SVG 2 路径数据精确语法校验（要求以 `M`/`m` 起始、参数个数/弧标志位 `0`/`1` 与逗号分隔合规）。
+fn is_valid_svg_path_data(d: &str) -> bool {
+    let bytes = d.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    let skip_wsp = |p: &mut usize| {
+        while *p < len && matches!(bytes[*p], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+            *p += 1;
+        }
+    };
+    let skip_comma_wsp = |p: &mut usize| -> bool {
+        skip_wsp(p);
+        if *p < len && bytes[*p] == b',' {
+            *p += 1;
+            skip_wsp(p);
+            true
+        } else {
+            false
+        }
+    };
+    let read_flag = |p: &mut usize| -> bool {
+        if *p < len && matches!(bytes[*p], b'0' | b'1') {
+            *p += 1;
+            true
+        } else {
+            false
+        }
+    };
+    let read_number = |p: &mut usize| -> bool {
+        let start = *p;
+        if *p < len && matches!(bytes[*p], b'+' | b'-') {
+            *p += 1;
+        }
+        let mut digits = 0usize;
+        while *p < len && bytes[*p].is_ascii_digit() {
+            *p += 1;
+            digits += 1;
+        }
+        if *p < len && bytes[*p] == b'.' {
+            *p += 1;
+            while *p < len && bytes[*p].is_ascii_digit() {
+                *p += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            *p = start;
+            return false;
+        }
+        if *p < len && matches!(bytes[*p], b'e' | b'E') {
+            let exp_pos = *p;
+            *p += 1;
+            if *p < len && matches!(bytes[*p], b'+' | b'-') {
+                *p += 1;
+            }
+            let mut exp_digits = 0usize;
+            while *p < len && bytes[*p].is_ascii_digit() {
+                *p += 1;
+                exp_digits += 1;
+            }
+            if exp_digits == 0 {
+                *p = exp_pos;
+                return false;
+            }
+        }
+        d[start..*p].parse::<f64>().is_ok_and(|n| n.is_finite())
+    };
+    let is_cmd = |b: u8| {
+        matches!(
+            b,
+            b'M' | b'm'
+                | b'L'
+                | b'l'
+                | b'H'
+                | b'h'
+                | b'V'
+                | b'v'
+                | b'C'
+                | b'c'
+                | b'S'
+                | b's'
+                | b'Q'
+                | b'q'
+                | b'T'
+                | b't'
+                | b'A'
+                | b'a'
+                | b'Z'
+                | b'z'
+        )
+    };
+
+    skip_wsp(&mut pos);
+    if pos >= len || !matches!(bytes[pos], b'M' | b'm') {
+        return false;
+    }
+    while pos < len {
+        let cmd = bytes[pos];
+        if !is_cmd(cmd) {
+            return false;
+        }
+        pos += 1;
+        skip_wsp(&mut pos);
+        let arity = match cmd {
+            b'Z' | b'z' => 0usize,
+            b'H' | b'h' | b'V' | b'v' => 1,
+            b'M' | b'm' | b'L' | b'l' | b'T' | b't' => 2,
+            b'S' | b's' | b'Q' | b'q' => 4,
+            b'C' | b'c' => 6,
+            b'A' | b'a' => 7,
+            _ => return false,
+        };
+        if arity == 0 {
+            continue;
+        }
+        let mut groups = 0usize;
+        loop {
+            if groups > 0 {
+                let had_comma = skip_comma_wsp(&mut pos);
+                if pos >= len || is_cmd(bytes[pos]) {
+                    break;
+                }
+                if had_comma && pos < len && bytes[pos] == b',' {
+                    return false;
+                }
+            }
+            for arg_idx in 0..arity {
+                if arg_idx > 0 {
+                    let had_comma = skip_comma_wsp(&mut pos);
+                    if had_comma && (pos >= len || bytes[pos] == b',') {
+                        return false;
+                    }
+                }
+                let ok = if arity == 7 && (arg_idx == 3 || arg_idx == 4) {
+                    read_flag(&mut pos)
+                } else {
+                    read_number(&mut pos)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            groups += 1;
+            if pos >= len {
+                break;
+            }
+        }
+        if groups == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_shape_by_to_target(slice: &[CssValue]) -> Option<(bool, usize)> {
+    let first = slice.first()?;
+    if kw(first, &["by"]) {
+        if slice.len() >= 3 && is_lp(&slice[1], false) && is_lp(&slice[2], false) {
+            return Some((false, 3));
+        }
+        return None;
+    }
+    if kw(first, &["to"]) {
+        let stop = slice[1..]
+            .iter()
+            .position(|v| kw(v, &["with", "of"]))
+            .unwrap_or(slice.len() - 1);
+        let max_len = stop.min(4);
+        for len in (1..=max_len).rev() {
+            if normalize_position_strict(&slice[1..1 + len]).is_some() {
+                return Some((true, 1 + len));
+            }
+        }
+    }
+    None
+}
+
+fn is_shape_control_point(cp: &[CssValue], is_to: bool) -> bool {
+    if cp.is_empty() {
+        return false;
+    }
+    let (coord, has_from) = if cp.len() >= 2 && kw(&cp[cp.len() - 2], &["from"]) {
+        if !kw(&cp[cp.len() - 1], &["start", "end", "origin"]) {
+            return false;
+        }
+        (&cp[..cp.len() - 2], true)
+    } else {
+        (cp, false)
+    };
+    if coord.len() == 2 && is_lp(&coord[0], false) && is_lp(&coord[1], false) {
+        return true;
+    }
+    is_to && !has_from && normalize_position_strict(coord).is_some()
+}
+
+/// CSS Shapes 1 `shape()` 单条命令精确校验（`move`/`line`/`hline`/`vline`/`curve`/`smooth`/`arc`/`close`）。
+fn is_valid_shape_command(parts: &[CssValue]) -> bool {
+    let Some(CssValue::Ident(cmd)) = parts.first() else {
+        return false;
+    };
+    let lower = cmd.to_ascii_lowercase();
+    match lower.as_str() {
+        "close" => parts.len() == 1,
+        "move" | "line" => {
+            parse_shape_by_to_target(&parts[1..]).is_some_and(|(_, used)| 1 + used == parts.len())
+        }
+        "hline" | "vline" => {
+            if parts.len() != 3 {
+                return false;
+            }
+            if kw(&parts[1], &["by"]) {
+                is_lp(&parts[2], false)
+            } else if kw(&parts[1], &["to"]) {
+                let axis_kws: &[&str] = if lower == "hline" {
+                    &["left", "right", "center", "x-start", "x-end"]
+                } else {
+                    &["top", "bottom", "center", "y-start", "y-end"]
+                };
+                is_lp(&parts[2], false) || kw(&parts[2], axis_kws)
+            } else {
+                false
+            }
+        }
+        "curve" => {
+            let Some((is_to, used)) = parse_shape_by_to_target(&parts[1..]) else {
+                return false;
+            };
+            let rest = &parts[1 + used..];
+            if rest.len() < 2 || !kw(&rest[0], &["with"]) {
+                return false;
+            }
+            let cps = &rest[1..];
+            let slash_positions: Vec<usize> = cps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| matches!(v, CssValue::Delim('/')).then_some(i))
+                .collect();
+            match slash_positions.as_slice() {
+                [] => is_shape_control_point(cps, is_to),
+                [slash] => {
+                    is_shape_control_point(&cps[..*slash], is_to)
+                        && is_shape_control_point(&cps[*slash + 1..], is_to)
+                }
+                _ => false,
+            }
+        }
+        "smooth" => {
+            let Some((is_to, used)) = parse_shape_by_to_target(&parts[1..]) else {
+                return false;
+            };
+            let rest = &parts[1 + used..];
+            if rest.is_empty() {
+                return true;
+            }
+            rest.len() >= 2 && kw(&rest[0], &["with"]) && is_shape_control_point(&rest[1..], is_to)
+        }
+        "arc" => {
+            let Some((_, used)) = parse_shape_by_to_target(&parts[1..]) else {
+                return false;
+            };
+            let rest = &parts[1 + used..];
+            if rest.len() < 2 || !kw(&rest[0], &["of"]) {
+                return false;
+            }
+            let mut idx = 1usize;
+            let mut radii = 0usize;
+            while idx < rest.len() && radii < 2 && is_lp(&rest[idx], false) {
+                idx += 1;
+                radii += 1;
+            }
+            if radii == 0 {
+                return false;
+            }
+            let mut seen_sweep = false;
+            let mut seen_size = false;
+            let mut seen_rotate = false;
+            while idx < rest.len() {
+                if kw(&rest[idx], &["cw", "ccw"]) {
+                    if seen_sweep {
+                        return false;
+                    }
+                    seen_sweep = true;
+                    idx += 1;
+                } else if kw(&rest[idx], &["large", "small"]) {
+                    if seen_size {
+                        return false;
+                    }
+                    seen_size = true;
+                    idx += 1;
+                } else if kw(&rest[idx], &["rotate"]) {
+                    if seen_rotate || idx + 1 >= rest.len() || !is_angle_full(&rest[idx + 1]) {
+                        return false;
+                    }
+                    seen_rotate = true;
+                    idx += 2;
+                } else {
+                    return false;
+                }
+            }
+            true
         }
         _ => false,
     }

@@ -2,8 +2,8 @@
 //!
 //! 职责严格单向（`zenui-tailwind` → `zenui-style`）：
 //! 1. 经 [`DesignSystem`] 完成变体排位、主题函数展开与可选 [`CapabilityMatrix`] 门禁；
-//! 2. 按 Tailwind 4.3.5 `applyVariant` 语义，以递归嵌套 AST 从内向外（`.iter().rev()`）包裹
-//!    每条 [`OrderedEmission`] 的变体链，精确保留 `before:`/`after:` 的 `content` 归属层级、
+//! 2. 按 Tailwind 4.3.5 `applyVariant` 语义，自顶向下（由外向内）展开每条 [`OrderedEmission`] 的变体链，
+//!    在每一步即时剪枝无效展平选择器并强制分支/字节硬上限，精确保留 `before:`/`after:` 的 `content` 归属层级、
 //!    `not-*-hover:` De Morgan 双分支、`marker:` 4 规则与相对任意选择器 `& -> *` 替换，
 //!    仅按浏览器容错丢弃单条非法展平选择器分支，剥离 `--tw-sort` 并按需提升 `AtRoot` `@property`；
 //! 3. 经 [`SheetBuilder::for_lowered_rules`] 写入单调递增的 `rule_order` 与源类名标签，

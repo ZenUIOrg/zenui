@@ -881,13 +881,25 @@ pub(crate) fn apply_forced_colors(
         }
     }
 
-    // `background-image` 在强制配色下（不含 `url()` 时）计算为 `none`。
+    // `background-image` 在强制配色下（仅当顶层列表包含 `url()` 图层时保留，嵌套函数如 `image-set(url(...))` 置为 `none`）。
     if let Some(ref bg_img) = style.paint.background_image {
         let has_url = tokenize(bg_img).is_ok_and(|toks| {
-            toks.iter().any(|t| {
-                matches!(t.token, CssToken::Url(_))
-                    || matches!(&t.token, CssToken::Function(n) if n.eq_ignore_ascii_case("url"))
-            })
+            let mut depth = 0usize;
+            for t in &toks {
+                match &t.token {
+                    CssToken::Url(_) if depth == 0 => return true,
+                    CssToken::Function(n) => {
+                        if depth == 0 && n.eq_ignore_ascii_case("url") {
+                            return true;
+                        }
+                        depth += 1;
+                    }
+                    CssToken::LeftParen => depth += 1,
+                    CssToken::RightParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            false
         });
         if !has_url {
             style.paint.background_image = None;

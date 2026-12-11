@@ -196,10 +196,41 @@ fn is_absolute_length_unit(unit: &Unit) -> bool {
         )
 }
 
+fn is_viewport_length_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Vw | Unit::Vh | Unit::Dvw | Unit::Dvh | Unit::Svw | Unit::Svh | Unit::Lvw | Unit::Lvh
+    ) || matches!(
+        unit,
+        Unit::Other(u) if matches!(
+            u.to_ascii_lowercase().as_str(),
+            "vi" | "vb"
+                | "vmin"
+                | "vmax"
+                | "svi"
+                | "svb"
+                | "svmin"
+                | "svmax"
+                | "lvi"
+                | "lvb"
+                | "lvmin"
+                | "lvmax"
+                | "dvi"
+                | "dvb"
+                | "dvmin"
+                | "dvmax"
+        )
+    )
+}
+
+fn is_computationally_independent_length_unit(unit: &Unit) -> bool {
+    is_absolute_length_unit(unit) || is_viewport_length_unit(unit)
+}
+
 fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
     match expr {
         CalcExpr::Dimension { unit, .. } => {
-            !is_absolute_length_unit(unit)
+            !is_computationally_independent_length_unit(unit)
                 && !matches!(
                     unit,
                     Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
@@ -226,7 +257,7 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
     }
 }
 
-/// 检查 `@property initial-value` 是否计算独立（禁止 `var()`、CSS 全局关键字及字号/视口/容器相对长度单位）。
+/// 检查 `@property initial-value` 是否计算独立（允许绝对长度与视口相对长度，禁止 `var()`、CSS 全局关键字及字号/行高/容器相对单位）。
 pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
     if value_contains_var(val) {
         return false;
@@ -234,7 +265,7 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
     match val {
         CssValue::Wide(_) => false,
         CssValue::Dimension { unit, .. } => {
-            is_absolute_length_unit(unit)
+            is_computationally_independent_length_unit(unit)
                 || matches!(
                     unit,
                     Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
@@ -534,7 +565,7 @@ fn matches_single_syntax_type(
                     && (if allow_relative_lengths {
                         super::capability_calc::is_full_cascade_length_unit(unit)
                     } else {
-                        is_absolute_length_unit(unit)
+                        is_computationally_independent_length_unit(unit)
                     })
             }
             CssValue::Number(n) => *n == 0.0,
@@ -935,7 +966,7 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
                 return Err(CapabilityError::new(
                     format!("{target} (initial-value: {raw_init})"),
                     CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/viewport-relative units)",
+                        reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
                         suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
                     },
                 ));

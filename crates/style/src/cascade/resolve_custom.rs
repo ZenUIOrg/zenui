@@ -127,7 +127,7 @@ impl<'a> CustomResolver<'a> {
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
         for id in all_ids {
-            self.seed_one(id, None, false)?;
+            self.seed_one(id, None, false, None, None)?;
         }
 
         // 2. 固定点迭代：DAG 归约 + Tarjan SCC 循环消除。
@@ -253,7 +253,7 @@ impl<'a> CustomResolver<'a> {
                     }
                     StepOutcome::MissingTheme(missing_name) => {
                         self.missing_theme_causes.insert(id, missing_name);
-                        self.mark_pending_iacvt(id, from_theme);
+                        self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                         self.wake_completed_pending(
                             id,
                             &mut pending_set,
@@ -264,7 +264,7 @@ impl<'a> CustomResolver<'a> {
                         );
                     }
                     StepOutcome::Invalid => {
-                        self.mark_pending_iacvt(id, from_theme);
+                        self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                         self.wake_completed_pending(
                             id,
                             &mut pending_set,
@@ -291,7 +291,7 @@ impl<'a> CustomResolver<'a> {
                             ..
                         })
                     );
-                    self.mark_pending_iacvt(id, from_theme);
+                    self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                     pending_set.remove(&id);
                 }
                 break;
@@ -309,7 +309,7 @@ impl<'a> CustomResolver<'a> {
                 self.deferred_color_scheme.remove(&id);
                 self.deferred_font_rel.remove(&id);
                 self.deferred_lh_rel.remove(&id);
-                self.mark_pending_iacvt(id, from_theme);
+                self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                 self.wake_completed_pending(
                     id,
                     &mut pending_set,
@@ -401,6 +401,8 @@ impl<'a> CustomResolver<'a> {
         id: CustomPropId,
         max_ll_exclusive: Option<u32>,
         only_base: bool,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
     ) -> Result<(), ResolveError> {
         let def = self.prop_defs.get(&id).cloned();
         let filtered: Vec<RawCandidate> = self
@@ -440,12 +442,21 @@ impl<'a> CustomResolver<'a> {
                     self.winning_source_raw.remove(&id);
                     let val = match kw.to_css() {
                         CssWideKeyword::Initial => self.resolve_initial_value(id, def.as_ref()),
-                        CssWideKeyword::Inherit => {
-                            self.resolve_inherit_value(id, def.as_ref(), true)
-                        }
+                        CssWideKeyword::Inherit => self.resolve_inherit_value(
+                            id,
+                            def.as_ref(),
+                            true,
+                            override_calc,
+                            override_color,
+                        ),
                         CssWideKeyword::Unset
                         | CssWideKeyword::Revert
-                        | CssWideKeyword::RevertLayer => self.resolve_unset_value(id, def.as_ref()),
+                        | CssWideKeyword::RevertLayer => self.resolve_unset_value(
+                            id,
+                            def.as_ref(),
+                            override_calc,
+                            override_color,
+                        ),
                     };
                     SlotState::Done(val)
                 }
@@ -455,7 +466,12 @@ impl<'a> CustomResolver<'a> {
                         && d.syntax != PropertySyntax::Universal
                     {
                         iacvt = true;
-                        SlotState::Done(self.resolve_unset_value(id, Some(d)))
+                        SlotState::Done(self.resolve_unset_value(
+                            id,
+                            Some(d),
+                            override_calc,
+                            override_color,
+                        ))
                     } else {
                         self.font_size_custom_unscaled.remove(&id);
                         SlotState::Done(CustomPropValue::Valid(String::new()))
@@ -479,8 +495,14 @@ impl<'a> CustomResolver<'a> {
                             from_theme: false,
                         }
                     } else {
-                        let (val, failed) =
-                            self.finalize_raw_value(id, &raw, def.as_ref(), None, None, false);
+                        let (val, failed) = self.finalize_raw_value(
+                            id,
+                            &raw,
+                            def.as_ref(),
+                            override_calc,
+                            override_color,
+                            false,
+                        );
                         iacvt = failed;
                         SlotState::Done(val)
                     }
@@ -508,13 +530,19 @@ impl<'a> CustomResolver<'a> {
                         from_theme: true,
                     }
                 } else {
-                    let (val, _) =
-                        self.finalize_raw_value(id, theme_raw, def.as_ref(), None, None, true);
+                    let (val, _) = self.finalize_raw_value(
+                        id,
+                        theme_raw,
+                        def.as_ref(),
+                        override_calc,
+                        override_color,
+                        true,
+                    );
                     SlotState::Done(val)
                 }
             } else {
                 self.winning_source_raw.remove(&id);
-                let val = self.resolve_unset_value(id, def.as_ref());
+                let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color);
                 SlotState::Done(val)
             }
         };
@@ -555,23 +583,24 @@ impl<'a> CustomResolver<'a> {
                 }
                 CssWideKeyword::Inherit => {
                     self.winning_source_raw.remove(&id);
-                    let val = self.resolve_inherit_value(id, def, true);
+                    let val =
+                        self.resolve_inherit_value(id, def, true, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(());
                 }
                 CssWideKeyword::Unset => {
                     self.winning_source_raw.remove(&id);
-                    let val = self.resolve_unset_value(id, def);
+                    let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(());
                 }
                 CssWideKeyword::RevertLayer => {
                     if let Some((_, win_ll)) = self.winner_layers.get(&id).copied() {
-                        self.seed_one(id, Some(win_ll), false)?;
+                        self.seed_one(id, Some(win_ll), false, override_calc, override_color)?;
                         return Ok(());
                     }
                     self.winning_source_raw.remove(&id);
-                    let val = self.resolve_unset_value(id, def);
+                    let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(());
                 }
@@ -579,15 +608,16 @@ impl<'a> CustomResolver<'a> {
                     if let Some((origin, _)) = self.winner_layers.get(&id).copied() {
                         if origin == Origin::Base {
                             self.winning_source_raw.remove(&id);
-                            let val = self.resolve_unset_value(id, def);
+                            let val =
+                                self.resolve_unset_value(id, def, override_calc, override_color);
                             self.states.insert(id, SlotState::Done(val));
                         } else {
-                            self.seed_one(id, None, true)?;
+                            self.seed_one(id, None, true, override_calc, override_color)?;
                         }
                         return Ok(());
                     }
                     self.winning_source_raw.remove(&id);
-                    let val = self.resolve_unset_value(id, def);
+                    let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(());
                 }
@@ -728,12 +758,18 @@ impl<'a> CustomResolver<'a> {
             .collect()
     }
 
-    fn mark_pending_iacvt(&mut self, id: CustomPropId, from_theme: bool) {
+    fn mark_pending_iacvt(
+        &mut self,
+        id: CustomPropId,
+        from_theme: bool,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
+    ) {
         let def = self.prop_defs.get(&id).cloned();
         let fallback = if from_theme {
             self.resolve_initial_value(id, def.as_ref())
         } else if def.is_some() {
-            self.resolve_unset_value(id, def.as_ref())
+            self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)
         } else {
             self.font_size_custom_unscaled.remove(&id);
             CustomPropValue::GuaranteedInvalid
@@ -758,7 +794,7 @@ impl<'a> CustomResolver<'a> {
             if from_theme {
                 this.resolve_initial_value(id, def)
             } else if def.is_some() {
-                this.resolve_unset_value(id, def)
+                this.resolve_unset_value(id, def, override_calc, override_color)
             } else {
                 this.font_size_custom_unscaled.remove(&id);
                 CustomPropValue::GuaranteedInvalid
@@ -933,6 +969,8 @@ impl<'a> CustomResolver<'a> {
         id: CustomPropId,
         def: Option<&RegisteredProperty>,
         explicit_inherit: bool,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
     ) -> CustomPropValue {
         if explicit_inherit
             && let Some(parent) = self.parent_style
@@ -949,7 +987,13 @@ impl<'a> CustomResolver<'a> {
             return val.clone();
         }
         if let Some(theme_raw) = self.env.theme_vars.get(id) {
-            return self.resolve_theme_var_fallback(id, theme_raw, def);
+            return self.resolve_theme_var_fallback(
+                id,
+                theme_raw,
+                def,
+                override_calc,
+                override_color,
+            );
         }
         self.resolve_initial_value(id, def)
     }
@@ -958,13 +1002,15 @@ impl<'a> CustomResolver<'a> {
         &mut self,
         id: CustomPropId,
         def: Option<&RegisteredProperty>,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
     ) -> CustomPropValue {
         if let Some(d) = def
             && !d.inherits
         {
             return self.resolve_initial_value(id, Some(d));
         }
-        self.resolve_inherit_value(id, def, false)
+        self.resolve_inherit_value(id, def, false, override_calc, override_color)
     }
 
     fn default_typed_calc(&self) -> CalcContext {

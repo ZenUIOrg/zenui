@@ -361,15 +361,99 @@ fn replace_nesting_in_compound(
                 }
                 SimpleSelector::PseudoClass(PseudoClass::Has(out))
             }
+            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(
+                    replace_nesting_in_compound(
+                        inner,
+                        parent,
+                        parent_cost,
+                        use_where,
+                        replaced,
+                        remaining,
+                        offset,
+                    )?,
+                )))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) => {
+                SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(
+                    replace_nesting_in_compound(
+                        inner,
+                        parent,
+                        parent_cost,
+                        use_where,
+                        replaced,
+                        remaining,
+                        offset,
+                    )?,
+                )))
+            }
             other => other.clone(),
         };
         simples.push(next);
     }
+    let pseudo_element = match &comp.pseudo_element {
+        Some(pe) => Some(replace_nesting_in_pseudo_element(
+            pe,
+            parent,
+            parent_cost,
+            use_where,
+            replaced,
+            remaining,
+            offset,
+        )?),
+        None => None,
+    };
     Ok(CompoundSelector {
         element: comp.element.clone(),
         simples,
-        pseudo_element: comp.pseudo_element.clone(),
+        pseudo_element,
     })
+}
+
+fn replace_nesting_in_pseudo_element(
+    pe: &crate::selector::PseudoElement,
+    parent: &SelectorList,
+    parent_cost: usize,
+    use_where: bool,
+    replaced: &mut bool,
+    remaining: &mut usize,
+    offset: usize,
+) -> Result<crate::selector::PseudoElement, ParseError> {
+    use crate::selector::PseudoElement;
+    match pe {
+        PseudoElement::Slotted(inner) => Ok(PseudoElement::Slotted(Box::new(
+            replace_nesting_in_compound(
+                inner,
+                parent,
+                parent_cost,
+                use_where,
+                replaced,
+                remaining,
+                offset,
+            )?,
+        ))),
+        PseudoElement::Chained(first, second) => Ok(PseudoElement::Chained(
+            Box::new(replace_nesting_in_pseudo_element(
+                first,
+                parent,
+                parent_cost,
+                use_where,
+                replaced,
+                remaining,
+                offset,
+            )?),
+            Box::new(replace_nesting_in_pseudo_element(
+                second,
+                parent,
+                parent_cost,
+                use_where,
+                replaced,
+                remaining,
+                offset,
+            )?),
+        )),
+        other => Ok(other.clone()),
+    }
 }
 
 #[cfg(test)]

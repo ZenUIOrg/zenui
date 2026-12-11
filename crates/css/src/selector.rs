@@ -173,8 +173,8 @@ impl CompoundSelector {
         for simple in &self.simples {
             total = total + simple.specificity();
         }
-        if self.pseudo_element.is_some() {
-            total = total + Specificity::ELEMENT;
+        if let Some(pe) = &self.pseudo_element {
+            total = total + pe.specificity();
         }
         total
     }
@@ -213,8 +213,16 @@ impl CompoundSelector {
                         relative.selector.collect_class_hooks_into(out, seen);
                     }
                 }
+                SimpleSelector::PseudoClass(
+                    PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner),
+                ) => {
+                    inner.collect_class_hooks_into(out, seen);
+                }
                 _ => {}
             }
+        }
+        if let Some(pe) = &self.pseudo_element {
+            pe.collect_class_hooks_into(out, seen);
         }
     }
 }
@@ -441,34 +449,10 @@ pub enum PseudoClass {
     Where(Vec<ComplexSelector>),
     /// `:has(...)`：特异性取参数中最具体者。
     Has(Vec<RelativeSelector>),
-}
-
-impl PseudoClass {
-    /// 伪类的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Where(_) => Specificity::ZERO,
-            Self::Not(list) | Self::Is(list) => list
-                .iter()
-                .map(ComplexSelector::specificity)
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            Self::NthChildOf(_, list) | Self::NthLastChildOf(_, list) => {
-                Specificity::CLASS
-                    + list
-                        .iter()
-                        .map(ComplexSelector::specificity)
-                        .max()
-                        .unwrap_or(Specificity::ZERO)
-            }
-            Self::Has(list) => list
-                .iter()
-                .map(|rel| rel.selector.specificity())
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            _ => Specificity::CLASS,
-        }
-    }
+    /// `:host(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    HostSelector(Box<CompoundSelector>),
+    /// `:host-context(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    HostContext(Box<CompoundSelector>),
 }
 
 /// 伪元素。
@@ -482,8 +466,12 @@ pub enum PseudoElement {
     Placeholder,
     /// `::selection`
     Selection,
-    /// 仅在 [`SelectorProfile::FullCascade`] 中接受的其它标准伪元素（如 `::marker`）。
+    /// 仅在 [`SelectorProfile::FullCascade`] 中接受的其它标准伪元素（如 `::marker`、`::part(...)`）。
     Other(String),
+    /// `::slotted(<compound-selector>)`（CSS Scoping 1，仅 [`SelectorProfile::FullCascade`] 允许）。
+    Slotted(Box<CompoundSelector>),
+    /// 级联伪元素链（如 `::part(x)::before`、`::slotted(.a)::before`、`::before::marker`）。
+    Chained(Box<PseudoElement>, Box<PseudoElement>),
 }
 
 /// ZenUI 生产作者面允许的九种元素种类。
@@ -635,6 +623,7 @@ struct SelectorParser<'a> {
     depth: usize,
     forgiving: bool,
     strict_known_pseudos: bool,
+    trailing_policy: Option<TrailingPseudoPolicy>,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -683,6 +672,7 @@ impl<'a> SelectorParser<'a> {
             depth,
             forgiving,
             strict_known_pseudos,
+            trailing_policy: None,
         }
     }
 
@@ -897,28 +887,41 @@ impl<'a> SelectorParser<'a> {
                         })
                     ) {
                         self.pos += 1;
-                        if pseudo_element.is_some() {
-                            return Err(ParseError::new(
-                                "only one pseudo-element is allowed per compound selector",
-                                tok.span.offset,
-                            ));
+                        let next_pe = self.parse_pseudo_element()?;
+                        if let Some(prev_pe) = pseudo_element.take() {
+                            if self.profile == SelectorProfile::FullCascade
+                                && can_chain_pseudo_element(&prev_pe, &next_pe)
+                            {
+                                pseudo_element = Some(PseudoElement::Chained(
+                                    Box::new(prev_pe),
+                                    Box::new(next_pe),
+                                ));
+                            } else {
+                                return Err(ParseError::new(
+                                    "only one pseudo-element is allowed per compound selector",
+                                    tok.span.offset,
+                                ));
+                            }
+                        } else {
+                            pseudo_element = Some(next_pe);
                         }
-                        pseudo_element = Some(self.parse_pseudo_element()?);
                     } else if let Some(ref pe) = pseudo_element {
-                        let allows_trailing = self.profile == SelectorProfile::FullCascade
-                            && matches!(
-                                pe,
-                                PseudoElement::Other(name)
-                                    if name == "file-selector-button" || name.starts_with("part(")
-                            );
-                        if !allows_trailing {
+                        let policy = if self.profile == SelectorProfile::FullCascade {
+                            trailing_policy_for_pseudo_element(pe)
+                        } else {
+                            TrailingPseudoPolicy::None
+                        };
+                        if policy == TrailingPseudoPolicy::None {
                             return Err(ParseError::new(
                                 "pseudo-class cannot follow a pseudo-element",
                                 tok.span.offset,
                             ));
                         }
-                        let pc = self.parse_pseudo_class()?;
-                        if is_allowed_after_pseudo_element(&pc) {
+                        let prev_policy = self.trailing_policy.replace(policy);
+                        let pc_res = self.parse_pseudo_class();
+                        self.trailing_policy = prev_policy;
+                        let pc = pc_res?;
+                        if is_pseudo_allowed_after(&pc, policy) {
                             simples.push(SimpleSelector::PseudoClass(pc));
                         } else {
                             return Err(ParseError::new(
@@ -1095,7 +1098,7 @@ impl<'a> SelectorParser<'a> {
                             offset,
                         ));
                     }
-                    return Ok(PseudoElement::Other("slotted(...)".to_owned()));
+                    return Ok(PseudoElement::Slotted(Box::new(compound)));
                 }
                 if is_valid_functional_pseudo_element_args(&lower, inner) {
                     return Ok(PseudoElement::Other(format!("{lower}(...)")));
@@ -1149,11 +1152,16 @@ impl<'a> SelectorParser<'a> {
                                     self.depth + 1,
                                     true,
                                 );
+                                sub.trailing_policy = self.trailing_policy;
                                 match sub.parse_complex() {
                                     Ok(sel) => {
                                         sub.skip_ws();
+                                        let policy_ok = self.trailing_policy.is_none_or(|p| {
+                                            is_complex_allowed_after_pseudo(&sel, p)
+                                        });
                                         if sub.peek().is_none()
                                             && !selector_contains_pseudo_element(&sel)
+                                            && policy_ok
                                         {
                                             surviving.push(sel);
                                         }
@@ -1343,7 +1351,11 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        Ok(PseudoClass::Vendor(lower))
+                        Ok(if lower == "host" {
+                            PseudoClass::HostSelector(Box::new(compound))
+                        } else {
+                            PseudoClass::HostContext(Box::new(compound))
+                        })
                     }
                     other => Err(ParseError::new(
                         format!("unsupported functional pseudo-class `:{other}(…)`"),
@@ -1439,9 +1451,10 @@ impl<'a> SelectorParser<'a> {
 }
 
 use crate::selector_an_plus_b::{
-    is_allowed_after_pseudo_element, is_valid_functional_pseudo_element_args,
-    is_valid_lang_pseudo_args, parse_an_plus_b, parse_dir, parse_ident_pseudo_class,
-    parse_ident_pseudo_element, split_nth_of_clause, split_top_level_commas,
+    TrailingPseudoPolicy, can_chain_pseudo_element, is_complex_allowed_after_pseudo,
+    is_pseudo_allowed_after, is_valid_functional_pseudo_element_args, is_valid_lang_pseudo_args,
+    parse_an_plus_b, parse_dir, parse_ident_pseudo_class, parse_ident_pseudo_element,
+    split_nth_of_clause, split_top_level_commas, trailing_policy_for_pseudo_element,
 };
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {

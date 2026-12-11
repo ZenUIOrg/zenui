@@ -187,10 +187,12 @@ impl CapabilityMatrix {
                 reason: "pseudo-element boxes and painting are scheduled for step S03",
                 suggestion: Some("render an explicit child element until S03 lands"),
             },
-            PseudoElement::Other(_) => CapabilityStatus::Unsupported {
-                reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
-                suggestion: "use an explicit child element or slot",
-            },
+            PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
+                CapabilityStatus::Unsupported {
+                    reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
+                    suggestion: "use an explicit child element or slot",
+                }
+            }
         }
     }
 
@@ -580,6 +582,8 @@ impl CapabilityMatrix {
                     PseudoElement::Placeholder => "::placeholder".to_owned(),
                     PseudoElement::Selection => "::selection".to_owned(),
                     PseudoElement::Other(other) => format!("::{other}"),
+                    PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
+                    PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
                 };
                 return Err(CapabilityError::new(name, status));
             }
@@ -628,7 +632,9 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
-                    PseudoClass::Host => {
+                    PseudoClass::Host
+                    | PseudoClass::HostSelector(_)
+                    | PseudoClass::HostContext(_) => {
                         return Err(CapabilityError::new(
                             ":host",
                             CapabilityStatus::Unsupported {
