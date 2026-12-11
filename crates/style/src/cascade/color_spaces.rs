@@ -1146,9 +1146,20 @@ pub(crate) fn hwb_to_srgb(h: f64, w: f64, bk: f64) -> (f64, f64, f64) {
 }
 
 pub(crate) fn srgb_to_hwb(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
-    let (h, _, _) = srgb_to_hsl(r, g, b);
-    let w = r.min(g).min(b);
-    let bk = 1.0 - r.max(g).max(b);
-    let hue = if w + bk >= 1.0 - 1e-9 { None } else { h };
-    (hue, w, bk)
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let w = min;
+    let bk = 1.0 - max;
+    if d.abs() < 1e-9 || w + bk >= 1.0 - 1e-9 {
+        return (None, w, bk);
+    }
+    let h = if (max - r).abs() < 1e-9 {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if (max - g).abs() < 1e-9 {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (Some(normalize_hue(h)), w, bk)
 }

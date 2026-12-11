@@ -394,13 +394,15 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
     let ctx = super::calc_eval::CalcContext {
         root_font_size_px: base_rem,
         elem_font_size_px: base_rem,
+        root_line_height_px: base_rem * 1.2,
+        elem_line_height_px: base_rem * 1.2,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
     };
-    super::calc_eval::eval_css_qty(value, &ctx)?.to_px()
+    super::calc_eval::eval_length_px(value, &ctx)
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {

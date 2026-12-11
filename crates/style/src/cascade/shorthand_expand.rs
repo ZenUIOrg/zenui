@@ -77,13 +77,13 @@ pub(super) fn is_color_val(v: &CssValue) -> bool {
     }
 }
 
-fn is_valid_flex_basis(v: &CssValue) -> bool {
+fn is_valid_flex_basis(v: &CssValue, allow_unitless_zero: bool) -> bool {
     match v {
         CssValue::Dimension { value, unit } => {
             value.is_finite() && *value >= 0.0 && is_length_unit(unit)
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
-        CssValue::Number(n) => *n == 0.0,
+        CssValue::Number(n) => allow_unitless_zero && *n == 0.0,
         CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
@@ -148,7 +148,27 @@ pub(crate) fn expand_place_shorthand(
     }
     let first_val = slice_to_css_value(&items[..first_len])?;
     let second_val = if first_len == items.len() {
-        first_val.clone()
+        let is_baseline_pos = matches!(&first_val, CssValue::Ident(s) if s.eq_ignore_ascii_case("baseline"))
+            || matches!(
+                &first_val,
+                CssValue::List {
+                    separator: ListSeparator::Space,
+                    items: pair,
+                } if matches!(
+                    pair.as_slice(),
+                    [CssValue::Ident(a), CssValue::Ident(b)]
+                        if (a.eq_ignore_ascii_case("first") || a.eq_ignore_ascii_case("last"))
+                            && b.eq_ignore_ascii_case("baseline")
+                )
+            );
+        if first_prop == StandardProperty::AlignContent
+            && second_prop == StandardProperty::JustifyContent
+            && is_baseline_pos
+        {
+            CssValue::Ident("start".to_owned())
+        } else {
+            first_val.clone()
+        }
     } else {
         slice_to_css_value(&items[first_len..])?
     };
@@ -269,7 +289,7 @@ pub(crate) fn expand_flex_shorthand(
                     (P::FlexShrink, CssValue::Number(1.0)),
                     (P::FlexBasis, zero_pct),
                 ])
-            } else if is_valid_flex_basis(a) {
+            } else if is_valid_flex_basis(a, false) {
                 Some(vec![
                     (P::FlexGrow, CssValue::Number(1.0)),
                     (P::FlexShrink, CssValue::Number(1.0)),
@@ -286,13 +306,13 @@ pub(crate) fn expand_flex_shorthand(
                     (P::FlexShrink, b.clone()),
                     (P::FlexBasis, zero_pct),
                 ])
-            } else if is_flex_number_val(a) && is_valid_flex_basis(b) {
+            } else if is_flex_number_val(a) && is_valid_flex_basis(b, false) {
                 Some(vec![
                     (P::FlexGrow, a.clone()),
                     (P::FlexShrink, CssValue::Number(1.0)),
                     (P::FlexBasis, b.clone()),
                 ])
-            } else if is_valid_flex_basis(a) && is_flex_number_val(b) {
+            } else if is_valid_flex_basis(a, false) && is_flex_number_val(b) {
                 Some(vec![
                     (P::FlexGrow, b.clone()),
                     (P::FlexShrink, CssValue::Number(1.0)),
@@ -303,13 +323,16 @@ pub(crate) fn expand_flex_shorthand(
             }
         }
         [a, b, c] => {
-            if is_flex_number_val(a) && is_flex_number_val(b) && is_valid_flex_basis(c) {
+            if is_flex_number_val(a) && is_flex_number_val(b) && is_valid_flex_basis(c, true) {
                 Some(vec![
                     (P::FlexGrow, a.clone()),
                     (P::FlexShrink, b.clone()),
                     (P::FlexBasis, c.clone()),
                 ])
-            } else if is_valid_flex_basis(a) && is_flex_number_val(b) && is_flex_number_val(c) {
+            } else if is_valid_flex_basis(a, false)
+                && is_flex_number_val(b)
+                && is_flex_number_val(c)
+            {
                 Some(vec![
                     (P::FlexGrow, b.clone()),
                     (P::FlexShrink, c.clone()),
@@ -768,6 +791,7 @@ fn parse_single_animation(
     let mut seen_fill = false;
     let mut seen_play = false;
     let mut seen_name = false;
+    let mut none_count = 0u8;
 
     for item in items {
         match item {
@@ -818,6 +842,13 @@ fn parse_single_animation(
                 seen_timing = true;
                 timing = item.clone();
             }
+            CssValue::String(_) => {
+                if seen_name {
+                    return None;
+                }
+                seen_name = true;
+                name = item.clone();
+            }
             CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
                 "infinite" if !seen_iter => {
                     seen_iter = true;
@@ -835,11 +866,13 @@ fn parse_single_animation(
                     seen_play = true;
                     play_state = item.clone();
                 }
-                "none" if !seen_fill && seen_name => {
-                    seen_fill = true;
-                    fill_mode = item.clone();
+                "none" => {
+                    none_count += 1;
+                    if none_count > 2 {
+                        return None;
+                    }
                 }
-                _ if !is_css_wide_ident(s) && !seen_name => {
+                _ if !is_css_wide_ident(s) && !s.eq_ignore_ascii_case("default") && !seen_name => {
                     seen_name = true;
                     name = item.clone();
                 }
@@ -847,6 +880,9 @@ fn parse_single_animation(
             },
             _ => return None,
         }
+    }
+    if usize::from(seen_fill) + usize::from(seen_name) + usize::from(none_count) > 2 {
+        return None;
     }
     Some((
         name, dur, timing, delay, iter_count, direction, fill_mode, play_state,
@@ -885,6 +921,7 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
             }
             CssValue::Function { name, .. }
                 if name.eq_ignore_ascii_case("url")
+                    || name.eq_ignore_ascii_case("image-set")
                     || name.to_ascii_lowercase().ends_with("-gradient") =>
             {
                 if seen_img {
@@ -900,7 +937,7 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
                 seen_type = true;
                 ty = item.clone();
             }
-            CssValue::Ident(s) if !is_css_wide_ident(s) => {
+            CssValue::Ident(s) if !is_css_wide_ident(s) && !s.eq_ignore_ascii_case("default") => {
                 if seen_type {
                     return None;
                 }
@@ -910,7 +947,7 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
             _ => return None,
         }
     }
-    if none_count == 2 && (seen_type || seen_img) {
+    if usize::from(seen_type) + usize::from(seen_img) + usize::from(none_count) > 2 {
         return None;
     }
     if none_count >= 1 && !seen_type {
@@ -934,6 +971,16 @@ pub(crate) fn expand_columns(items: &[CssValue]) -> Option<Vec<(StandardProperty
     let mut seen_count = false;
     for item in items {
         match item {
+            CssValue::Number(n) if *n == 0.0 => {
+                if seen_width {
+                    return None;
+                }
+                seen_width = true;
+                width = CssValue::Dimension {
+                    value: 0.0,
+                    unit: Unit::Px,
+                };
+            }
             CssValue::Number(n) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => {
                 if seen_count {
                     return None;

@@ -335,9 +335,20 @@ fn font_family_table() -> std::sync::MutexGuard<'static, FontFamilyTable> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// CSS Values 4 `round()` 取整策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RoundStrategy {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
+}
+
 /// 规范化后的混合长度/百分比数学表达式节点（仅含定点整数，满足确定性 `Eq + Hash`）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DeferredMathNode {
+    /// 无单位标量数（供 `sign()` / 混合乘除 / `round()` 步长）。
+    Number(FixedFactor),
     /// 绝对像素。
     Px(FixedPx),
     /// 纯百分比。
@@ -352,8 +363,26 @@ pub(crate) enum DeferredMathNode {
     Clamp(Box<Self>, Box<Self>, Box<Self>),
     /// 加法。
     Add(Box<Self>, Box<Self>),
+    /// 减法。
+    Sub(Box<Self>, Box<Self>),
     /// 按无单位标量缩放。
     Scale(Box<Self>, FixedFactor),
+    /// 动态标量乘法（如 `sign(10% - 50px) * -10px`）。
+    Mul(Box<Self>, Box<Self>),
+    /// 动态除法（同维比值或除以动态标量）。
+    Div(Box<Self>, Box<Self>),
+    /// `abs(x)`
+    Abs(Box<Self>),
+    /// `sign(x)`
+    Sign(Box<Self>),
+    /// `round(strategy, x, step)`
+    Round(RoundStrategy, Box<Self>, Box<Self>),
+    /// `mod(a, b)`
+    Mod(Box<Self>, Box<Self>),
+    /// `rem(a, b)`
+    Rem(Box<Self>, Box<Self>),
+    /// `hypot(a, b, ...)`
+    Hypot(Vec<Self>),
     /// 非负属性使用值期钳制（求值结果 `max(0px, inner)`，保持原始计算值文本序列化）。
     ClampNonNegative(Box<Self>),
 }
@@ -361,6 +390,7 @@ pub(crate) enum DeferredMathNode {
 impl DeferredMathNode {
     pub(crate) fn evaluate_px(&self, percent_basis_px: f64) -> f64 {
         match self {
+            Self::Number(n) => n.to_f64(),
             Self::Px(px) => px.to_f64_px(),
             Self::Percent(pct) => percent_basis_px * pct.to_f64_percent() / 100.0,
             Self::Linear { percent, px } => {
@@ -402,7 +432,52 @@ impl DeferredMathNode {
                 }
             }
             Self::Add(a, b) => a.evaluate_px(percent_basis_px) + b.evaluate_px(percent_basis_px),
+            Self::Sub(a, b) => a.evaluate_px(percent_basis_px) - b.evaluate_px(percent_basis_px),
             Self::Scale(inner, s) => inner.evaluate_px(percent_basis_px) * s.to_f64(),
+            Self::Mul(a, b) => a.evaluate_px(percent_basis_px) * b.evaluate_px(percent_basis_px),
+            Self::Div(a, b) => a.evaluate_px(percent_basis_px) / b.evaluate_px(percent_basis_px),
+            Self::Abs(inner) => inner.evaluate_px(percent_basis_px).abs(),
+            Self::Sign(inner) => {
+                let x = inner.evaluate_px(percent_basis_px);
+                if x.is_nan() {
+                    f64::NAN
+                } else if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    x
+                }
+            }
+            Self::Round(strategy, a, b) => super::calc_eval::css_round(
+                *strategy,
+                a.evaluate_px(percent_basis_px),
+                b.evaluate_px(percent_basis_px),
+            ),
+            Self::Mod(a, b) => super::calc_eval::css_mod_rem(
+                false,
+                a.evaluate_px(percent_basis_px),
+                b.evaluate_px(percent_basis_px),
+            ),
+            Self::Rem(a, b) => super::calc_eval::css_mod_rem(
+                true,
+                a.evaluate_px(percent_basis_px),
+                b.evaluate_px(percent_basis_px),
+            ),
+            Self::Hypot(items) => {
+                let mut sum_sq = 0.0;
+                for item in items {
+                    let v = item.evaluate_px(percent_basis_px);
+                    if v.is_nan() {
+                        return f64::NAN;
+                    }
+                    if v.is_infinite() {
+                        return f64::INFINITY;
+                    }
+                    sum_sq += v * v;
+                }
+                sum_sq.sqrt()
+            }
             Self::ClampNonNegative(inner) => {
                 let v = inner.evaluate_px(percent_basis_px);
                 if v.is_nan() || v < 0.0 { 0.0 } else { v }
@@ -412,6 +487,7 @@ impl DeferredMathNode {
 
     pub(crate) fn to_css_string(&self) -> String {
         match self {
+            Self::Number(n) => super::calc_eval::format_css_number(n.to_f64()),
             Self::Px(px) => super::calc_eval::format_css_px(px.to_f64_px()),
             Self::Percent(pct) => {
                 format!(
@@ -440,11 +516,31 @@ impl DeferredMathNode {
                 hi.to_css_string()
             ),
             Self::Add(a, b) => format!("calc({} + {})", a.to_css_string(), b.to_css_string()),
+            Self::Sub(a, b) => format!("calc({} - {})", a.to_css_string(), b.to_css_string()),
             Self::Scale(inner, s) => format!(
                 "calc({} * {})",
                 inner.to_css_string(),
                 super::calc_eval::format_css_number(s.to_f64())
             ),
+            Self::Mul(a, b) => format!("calc({} * {})", a.to_css_string(), b.to_css_string()),
+            Self::Div(a, b) => format!("calc({} / {})", a.to_css_string(), b.to_css_string()),
+            Self::Abs(inner) => format!("abs({})", inner.to_css_string()),
+            Self::Sign(inner) => format!("sign({})", inner.to_css_string()),
+            Self::Round(strategy, a, b) => {
+                let kw = match strategy {
+                    RoundStrategy::Nearest => "",
+                    RoundStrategy::Up => "up, ",
+                    RoundStrategy::Down => "down, ",
+                    RoundStrategy::ToZero => "to-zero, ",
+                };
+                format!("round({kw}{}, {})", a.to_css_string(), b.to_css_string())
+            }
+            Self::Mod(a, b) => format!("mod({}, {})", a.to_css_string(), b.to_css_string()),
+            Self::Rem(a, b) => format!("rem({}, {})", a.to_css_string(), b.to_css_string()),
+            Self::Hypot(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_css_string).collect();
+                format!("hypot({})", parts.join(", "))
+            }
             Self::ClampNonNegative(inner) => inner.to_css_string(),
         }
     }
@@ -495,6 +591,11 @@ impl MathLengthId {
             .nodes
             .get(self.0 as usize)
             .map_or(0.0, |n| n.evaluate_px(f64::from(percent_basis_px)) as f32)
+    }
+
+    pub(crate) fn clone_node(self) -> Option<DeferredMathNode> {
+        let table = math_length_table();
+        table.nodes.get(self.0 as usize).cloned()
     }
 
     /// 格式化为标准 CSS `min(...)` / `max(...)` / `clamp(...)` 串。

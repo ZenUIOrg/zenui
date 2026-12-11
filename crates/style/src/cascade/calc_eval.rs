@@ -6,10 +6,20 @@
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
+use super::computed::ComputedLineHeight;
 use super::types::{
     DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
-    MathLengthId,
+    MathLengthId, RoundStrategy,
 };
+
+/// 计算元素当前用于 `lh` / `rlh` 单位换算的行高像素值（无字形度量时 `normal` 按 CSS Values 4 回退 `1.2em`）。
+pub(crate) fn computed_line_height_px(lh: ComputedLineHeight, font_size_px: f64) -> f64 {
+    match lh {
+        ComputedLineHeight::Normal => font_size_px * 1.2,
+        ComputedLineHeight::Number(f) => font_size_px * f.to_f64(),
+        ComputedLineHeight::Px(px) => px.to_f64_px(),
+    }
+}
 
 /// 数值与单位换算上下文。
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +28,10 @@ pub(crate) struct CalcContext {
     pub(crate) root_font_size_px: f64,
     /// 当前（或 `font-size` 求值时的父级）字号像素值。
     pub(crate) elem_font_size_px: f64,
+    /// 根元素计算行高像素值（用于 `rlh`）。
+    pub(crate) root_line_height_px: f64,
+    /// 当前（或 `font-size` / `line-height` 求值时的父级）计算行高像素值（用于 `lh`）。
+    pub(crate) elem_line_height_px: f64,
     /// 视口宽度（像素）。
     pub(crate) viewport_width_px: f64,
     /// 视口高度（像素）。
@@ -72,11 +86,79 @@ pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
     }
 }
 
+/// CSS Values 4 `mod()` / `rem()` 浮点求值（精确处理 `0`、`NaN` 与 `±∞`）。
+pub(crate) fn css_mod_rem(is_rem: bool, a: f64, b: f64) -> f64 {
+    if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if b.is_infinite() {
+        if is_rem || a == 0.0 || a.is_sign_positive() == b.is_sign_positive() {
+            a
+        } else {
+            f64::NAN
+        }
+    } else if is_rem {
+        a % b
+    } else {
+        a - b * (a / b).floor()
+    }
+}
+
+/// CSS Values 4 `round()` 浮点求值（精确处理 `0`、`NaN`、`±∞` 与正无穷向中点舍入）。
+pub(crate) fn css_round(strategy: RoundStrategy, a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || b == 0.0 || (a.is_infinite() && b.is_infinite()) {
+        return f64::NAN;
+    }
+    if a.is_infinite() {
+        return a;
+    }
+    if b.is_infinite() {
+        return match strategy {
+            RoundStrategy::Nearest | RoundStrategy::ToZero => {
+                if a == 0.0 {
+                    a
+                } else if a.is_sign_positive() {
+                    0.0
+                } else {
+                    -0.0
+                }
+            }
+            RoundStrategy::Up => {
+                if a > 0.0 {
+                    f64::INFINITY
+                } else if a == 0.0 {
+                    a
+                } else {
+                    -0.0
+                }
+            }
+            RoundStrategy::Down => {
+                if a < 0.0 {
+                    f64::NEG_INFINITY
+                } else if a == 0.0 {
+                    a
+                } else {
+                    0.0
+                }
+            }
+        };
+    }
+    let step = b.abs();
+    let q = a / step;
+    match strategy {
+        RoundStrategy::Up => q.ceil() * step,
+        RoundStrategy::Down => q.floor() * step,
+        RoundStrategy::ToZero => q.trunc() * step,
+        RoundStrategy::Nearest => (q + 0.5).floor() * step,
+    }
+}
+
 /// 量纲求值结果。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EvalQty {
     /// 无单位实数。
     Number(f64),
+    /// 依赖百分比基数的延迟无单位数（如 `sign(10% - 50px)` 或 `10% / 20px`）。
+    DeferredNumber(DeferredMathNode),
     /// 绝对像素长度。
     Px(f64),
     /// 纯百分比（`50.0` 表示 `50%`）。
@@ -94,6 +176,8 @@ pub(crate) enum EvalQty {
 impl EvalQty {
     pub(crate) fn to_deferred_node(&self) -> Option<DeferredMathNode> {
         match self {
+            Self::Number(n) => Some(DeferredMathNode::Number(FixedFactor::from_f64(*n))),
+            Self::DeferredNumber(node) => Some(node.clone()),
             Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
             Self::Percent(pct) => Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
                 *pct,
@@ -120,7 +204,6 @@ impl EvalQty {
     pub(crate) fn to_length_percentage(&self) -> Option<LengthPercentage> {
         match self {
             Self::Px(px) => Some(LengthPercentage::Px(FixedPx::from_f64_px(*px))),
-            Self::Number(0.0) => Some(LengthPercentage::Px(FixedPx::ZERO)),
             Self::Percent(pct) => Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
                 *pct,
             ))),
@@ -148,7 +231,6 @@ impl EvalQty {
     pub(crate) fn to_px(&self) -> Option<f64> {
         match *self {
             Self::Px(px) => Some(px),
-            Self::Number(0.0) => Some(0.0),
             _ => None,
         }
     }
@@ -163,7 +245,6 @@ impl EvalQty {
     pub(crate) fn to_deg(&self) -> Option<FixedDeg> {
         match *self {
             Self::Deg(d) => Some(FixedDeg::from_f64_deg(d)),
-            Self::Number(0.0) => Some(FixedDeg::ZERO),
             _ => None,
         }
     }
@@ -171,7 +252,6 @@ impl EvalQty {
     pub(crate) fn to_ms(&self) -> Option<FixedMs> {
         match *self {
             Self::Ms(ms) => Some(FixedMs::from_f64_ms(ms)),
-            Self::Number(0.0) => Some(FixedMs::ZERO),
             _ => None,
         }
     }
@@ -182,6 +262,35 @@ impl EvalQty {
             Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_)
         )
     }
+
+    fn is_number_like(&self) -> bool {
+        matches!(self, Self::Number(_) | Self::DeferredNumber(_))
+    }
+}
+
+/// 将 `<length>` 值求值为像素（允许裸字面量 `0`，严格拒绝无量纲 `calc(0)`）。
+pub(crate) fn eval_length_px(value: &CssValue, ctx: &CalcContext) -> Option<f64> {
+    if matches!(value, CssValue::Number(n) if *n == 0.0) {
+        return Some(0.0);
+    }
+    eval_css_qty(value, ctx)?.to_px()
+}
+
+/// 将 `<angle>` 值求值为 [`FixedDeg`]（仅 `allow_unitless_zero` 为真时允许裸字面量 `0`，始终拒绝 `calc(0)`）。
+pub(crate) fn eval_angle_deg(
+    value: &CssValue,
+    ctx: &CalcContext,
+    allow_unitless_zero: bool,
+) -> Option<FixedDeg> {
+    if allow_unitless_zero && matches!(value, CssValue::Number(n) if *n == 0.0) {
+        return Some(FixedDeg::ZERO);
+    }
+    eval_css_qty(value, ctx)?.to_deg()
+}
+
+/// 将 `<time>` 值求值为 [`FixedMs`]（严格拒绝裸字面量 `0` 与 `calc(0)`）。
+pub(crate) fn eval_time_ms(value: &CssValue, ctx: &CalcContext) -> Option<FixedMs> {
+    eval_css_qty(value, ctx)?.to_ms()
 }
 
 /// 将任意标量或 `calc()` [`CssValue`] 求值为 [`EvalQty`]。
@@ -249,8 +358,8 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Ex => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.5)),
         Unit::Cap => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.7)),
         Unit::Ic => Some(EvalQty::Px(value * ctx.elem_font_size_px)),
-        Unit::Lh => Some(EvalQty::Px(value * ctx.elem_font_size_px * 1.2)),
-        Unit::Rlh => Some(EvalQty::Px(value * ctx.root_font_size_px * 1.2)),
+        Unit::Lh => Some(EvalQty::Px(value * ctx.elem_line_height_px)),
+        Unit::Rlh => Some(EvalQty::Px(value * ctx.root_line_height_px)),
         Unit::Deg => Some(EvalQty::Deg(value)),
         Unit::Rad => Some(EvalQty::Deg(value.to_degrees())),
         Unit::Turn => Some(EvalQty::Deg(value * 360.0)),
@@ -284,6 +393,10 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
 fn neg_qty(q: EvalQty) -> EvalQty {
     match q {
         EvalQty::Number(v) => EvalQty::Number(-v),
+        EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
+            Box::new(node),
+            FixedFactor::from_f64(-1.0),
+        )),
         EvalQty::Px(v) => EvalQty::Px(-v),
         EvalQty::Percent(v) => EvalQty::Percent(-v),
         EvalQty::PxPercent { px, pct } => EvalQty::PxPercent { px: -px, pct: -pct },
@@ -299,6 +412,12 @@ fn neg_qty(q: EvalQty) -> EvalQty {
 fn add_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     match (a, b) {
         (EvalQty::Number(x), EvalQty::Number(y)) => Some(EvalQty::Number(x + y)),
+        (lhs, rhs) if lhs.is_number_like() && rhs.is_number_like() => {
+            Some(EvalQty::DeferredNumber(DeferredMathNode::Add(
+                Box::new(lhs.to_deferred_node()?),
+                Box::new(rhs.to_deferred_node()?),
+            )))
+        }
         (EvalQty::Px(x), EvalQty::Px(y)) => Some(EvalQty::Px(x + y)),
         (EvalQty::Percent(x), EvalQty::Percent(y)) => Some(EvalQty::Percent(x + y)),
         (EvalQty::Px(px), EvalQty::Percent(pct)) | (EvalQty::Percent(pct), EvalQty::Px(px)) => {
@@ -336,6 +455,21 @@ fn mul_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     match (a, b) {
         (EvalQty::Number(x), EvalQty::Number(y)) => Some(EvalQty::Number(x * y)),
         (EvalQty::Number(s), other) | (other, EvalQty::Number(s)) => Some(scale_qty(other, s)),
+        (EvalQty::DeferredNumber(s), other) | (other, EvalQty::DeferredNumber(s)) => {
+            if other.is_length_percentage_like() {
+                Some(EvalQty::DeferredMath(DeferredMathNode::Mul(
+                    Box::new(other.to_deferred_node()?),
+                    Box::new(s),
+                )))
+            } else if other.is_number_like() {
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Mul(
+                    Box::new(other.to_deferred_node()?),
+                    Box::new(s),
+                )))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -343,6 +477,10 @@ fn mul_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
 fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
     match q {
         EvalQty::Number(v) => EvalQty::Number(v * s),
+        EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
+            Box::new(node),
+            FixedFactor::from_f64(s),
+        )),
         EvalQty::Px(v) => EvalQty::Px(v * s),
         EvalQty::Percent(v) => EvalQty::Percent(v * s),
         EvalQty::PxPercent { px, pct } => EvalQty::PxPercent {
@@ -361,10 +499,31 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
 fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     match (a, b) {
         (lhs, EvalQty::Number(d)) => Some(scale_qty(lhs, 1.0 / d)),
+        (lhs, EvalQty::DeferredNumber(d)) => {
+            if lhs.is_length_percentage_like() {
+                Some(EvalQty::DeferredMath(DeferredMathNode::Div(
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(d),
+                )))
+            } else if lhs.is_number_like() {
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(d),
+                )))
+            } else {
+                None
+            }
+        }
         (EvalQty::Px(x), EvalQty::Px(y))
         | (EvalQty::Deg(x), EvalQty::Deg(y))
         | (EvalQty::Ms(x), EvalQty::Ms(y))
         | (EvalQty::Percent(x), EvalQty::Percent(y)) => Some(EvalQty::Number(x / y)),
+        (lhs, rhs) if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() => {
+            Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
+                Box::new(lhs.to_deferred_node()?),
+                Box::new(rhs.to_deferred_node()?),
+            )))
+        }
         _ => None,
     }
 }
@@ -463,7 +622,18 @@ fn eval_minmax(items: &[CalcExpr], ctx: &CalcContext, is_min: bool) -> Option<Ev
         }
         return Some(EvalQty::Ms(best));
     }
-    // 混合长度/百分比：保留结构化延迟数学节点，待布局期按包含块尺寸求值。
+    // 混合延迟无单位数或混合长度/百分比：保留结构化延迟数学节点，待布局期按包含块尺寸求值。
+    if vals.iter().all(EvalQty::is_number_like) {
+        let mut nodes = Vec::with_capacity(vals.len());
+        for v in vals {
+            nodes.push(v.to_deferred_node()?);
+        }
+        return Some(EvalQty::DeferredNumber(if is_min {
+            DeferredMathNode::Min(nodes)
+        } else {
+            DeferredMathNode::Max(nodes)
+        }));
+    }
     if vals.iter().all(EvalQty::is_length_percentage_like) {
         let mut nodes = Vec::with_capacity(vals.len());
         for v in vals {
@@ -494,6 +664,13 @@ fn clamp_qty(min_v: EvalQty, pref_v: EvalQty, max_v: EvalQty) -> Option<EvalQty>
         }
         (EvalQty::Ms(lo), EvalQty::Ms(v), EvalQty::Ms(hi)) => {
             Some(EvalQty::Ms(f64_max_css(*lo, f64_min_css(*v, *hi))))
+        }
+        _ if min_v.is_number_like() && pref_v.is_number_like() && max_v.is_number_like() => {
+            Some(EvalQty::DeferredNumber(DeferredMathNode::Clamp(
+                Box::new(min_v.to_deferred_node()?),
+                Box::new(pref_v.to_deferred_node()?),
+                Box::new(max_v.to_deferred_node()?),
+            )))
         }
         _ if min_v.is_length_percentage_like()
             && pref_v.is_length_percentage_like()
@@ -548,25 +725,36 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             let v = expr_arg(0)?;
             Some(match v {
                 EvalQty::Number(x) => EvalQty::Number(x.abs()),
+                EvalQty::DeferredNumber(node) => {
+                    EvalQty::DeferredNumber(DeferredMathNode::Abs(Box::new(node)))
+                }
                 EvalQty::Px(x) => EvalQty::Px(x.abs()),
                 EvalQty::Percent(x) => EvalQty::Percent(x.abs()),
                 EvalQty::Deg(x) => EvalQty::Deg(x.abs()),
                 EvalQty::Ms(x) => EvalQty::Ms(x.abs()),
-                EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => return None,
+                EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => {
+                    EvalQty::DeferredMath(DeferredMathNode::Abs(Box::new(v.to_deferred_node()?)))
+                }
             })
         }
         "sign" => {
-            let x = qty_scalar(&expr_arg(0)?)?;
-            let s = if x.is_nan() {
-                f64::NAN
-            } else if x > 0.0 {
-                1.0
-            } else if x < 0.0 {
-                -1.0
+            let v = expr_arg(0)?;
+            if let Some(x) = qty_scalar(&v) {
+                let s = if x.is_nan() {
+                    f64::NAN
+                } else if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    x
+                };
+                Some(EvalQty::Number(s))
             } else {
-                x
-            };
-            Some(EvalQty::Number(s))
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Sign(Box::new(
+                    v.to_deferred_node()?,
+                ))))
+            }
         }
         "sin" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.sin())),
         "cos" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.cos())),
@@ -595,56 +783,105 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             Some(EvalQty::Number(res))
         }
         "hypot" => {
-            let first = expr_arg(0)?;
-            let mut sum_sq = 0.0;
-            for i in 0..args.len() {
-                let q = expr_arg(i)?;
-                let (_, v) = same_unit_pair(&first, &q)?;
-                sum_sq += v * v;
+            if args.is_empty() {
+                return None;
             }
-            let h = sum_sq.sqrt();
-            Some(replace_scalar(&first, h))
+            let mut vals = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                vals.push(expr_arg(i)?);
+            }
+            let first = &vals[0];
+            if vals.iter().all(|q| same_unit_pair(first, q).is_some()) {
+                let mut sum_sq = 0.0;
+                for q in &vals {
+                    let (_, v) = same_unit_pair(first, q)?;
+                    if v.is_nan() {
+                        return Some(replace_scalar(first, f64::NAN));
+                    }
+                    if v.is_infinite() {
+                        return Some(replace_scalar(first, f64::INFINITY));
+                    }
+                    sum_sq += v * v;
+                }
+                Some(replace_scalar(first, sum_sq.sqrt()))
+            } else if vals.iter().all(EvalQty::is_length_percentage_like) {
+                let nodes: Option<Vec<DeferredMathNode>> =
+                    vals.iter().map(EvalQty::to_deferred_node).collect();
+                Some(EvalQty::DeferredMath(DeferredMathNode::Hypot(nodes?)))
+            } else if vals.iter().all(EvalQty::is_number_like) {
+                let nodes: Option<Vec<DeferredMathNode>> =
+                    vals.iter().map(EvalQty::to_deferred_node).collect();
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Hypot(nodes?)))
+            } else {
+                None
+            }
         }
         "mod" | "rem" => {
             let lhs = expr_arg(0)?;
             let rhs = expr_arg(1)?;
-            let (a, b) = same_unit_pair(&lhs, &rhs)?;
-            let r = if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else if b.is_infinite() {
-                if name == "rem" || a == 0.0 || a.is_sign_positive() == b.is_sign_positive() {
-                    a
+            let is_rem = name == "rem";
+            if let Some((a, b)) = same_unit_pair(&lhs, &rhs) {
+                Some(replace_scalar(&lhs, css_mod_rem(is_rem, a, b)))
+            } else if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() {
+                let l = Box::new(lhs.to_deferred_node()?);
+                let r = Box::new(rhs.to_deferred_node()?);
+                Some(EvalQty::DeferredMath(if is_rem {
+                    DeferredMathNode::Rem(l, r)
                 } else {
-                    f64::NAN
-                }
-            } else if name == "rem" {
-                a % b
+                    DeferredMathNode::Mod(l, r)
+                }))
+            } else if lhs.is_number_like() && rhs.is_number_like() {
+                let l = Box::new(lhs.to_deferred_node()?);
+                let r = Box::new(rhs.to_deferred_node()?);
+                Some(EvalQty::DeferredNumber(if is_rem {
+                    DeferredMathNode::Rem(l, r)
+                } else {
+                    DeferredMathNode::Mod(l, r)
+                }))
             } else {
-                a - b * (a / b).floor()
-            };
-            Some(replace_scalar(&lhs, r))
+                None
+            }
         }
         "round" => {
             let (strategy, val_idx, step_idx) = match args.first()? {
-                CalcMathArg::Keyword(kw) => (kw.as_str(), 1, 2),
-                CalcMathArg::Expr(_) => ("nearest", 0, 1),
+                CalcMathArg::Keyword(kw) => {
+                    let s = match kw.as_str() {
+                        "up" => RoundStrategy::Up,
+                        "down" => RoundStrategy::Down,
+                        "to-zero" => RoundStrategy::ToZero,
+                        "nearest" => RoundStrategy::Nearest,
+                        _ => return None,
+                    };
+                    (s, 1, 2)
+                }
+                CalcMathArg::Expr(_) => (RoundStrategy::Nearest, 0, 1),
             };
             let lhs = expr_arg(val_idx)?;
             let rhs = if step_idx < args.len() {
                 expr_arg(step_idx)?
+            } else if lhs.is_number_like() {
+                // CSS Values 4: 省略步长仅在被舍入值为无单位 `<number>` 时合法，默认步长为 `1`。
+                EvalQty::Number(1.0)
             } else {
-                replace_scalar(&lhs, 1.0)
+                return None;
             };
-            let (a, b) = same_unit_pair(&lhs, &rhs)?;
-            let step = b.abs();
-            let q = a / step;
-            let rounded = match strategy {
-                "up" => q.ceil() * step,
-                "down" => q.floor() * step,
-                "to-zero" => q.trunc() * step,
-                _ => (q + 0.5).floor() * step,
-            };
-            Some(replace_scalar(&lhs, rounded))
+            if let Some((a, b)) = same_unit_pair(&lhs, &rhs) {
+                Some(replace_scalar(&lhs, css_round(strategy, a, b)))
+            } else if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() {
+                Some(EvalQty::DeferredMath(DeferredMathNode::Round(
+                    strategy,
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(rhs.to_deferred_node()?),
+                )))
+            } else if lhs.is_number_like() && rhs.is_number_like() {
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Round(
+                    strategy,
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(rhs.to_deferred_node()?),
+                )))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -657,7 +894,7 @@ fn qty_scalar(q: &EvalQty) -> Option<f64> {
         | EvalQty::Percent(v)
         | EvalQty::Deg(v)
         | EvalQty::Ms(v) => Some(*v),
-        EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => None,
+        EvalQty::DeferredNumber(_) | EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => None,
     }
 }
 
@@ -674,7 +911,7 @@ fn same_unit_pair(a: &EvalQty, b: &EvalQty) -> Option<(f64, f64)> {
 
 fn replace_scalar(template: &EvalQty, val: f64) -> EvalQty {
     match template {
-        EvalQty::Number(_) => EvalQty::Number(val),
+        EvalQty::Number(_) | EvalQty::DeferredNumber(_) => EvalQty::Number(val),
         EvalQty::Px(_) => EvalQty::Px(val),
         EvalQty::Percent(_) => EvalQty::Percent(val),
         EvalQty::Deg(_) => EvalQty::Deg(val),

@@ -1,11 +1,16 @@
 //! `FULL_CASCADE` 复杂属性文法校验辅助（滤镜函数参数、缓动函数参数、`cursor`、阴影、对齐与位置）。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use std::sync::Arc;
 
-use super::calc_eval::{EvalQty, eval_css_qty};
+use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
+
+use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::space_items;
+use super::capability_images::{is_full_cascade_image_value, is_url_value};
 use super::decl_validate::{
-    comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, kw,
+    comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, is_lp,
+    is_num_or_pct_full, kw,
 };
 use super::shorthand_bg_font::{is_forbidden_family_ident, normalize_position_1_to_4};
 
@@ -318,8 +323,261 @@ pub(super) fn is_valid_font_family(v: &CssValue) -> bool {
     })
 }
 
+/// 校验原始声明文本中所有 `steps(...)` 首参字面数字均为严格 `<integer>`（拒绝 `steps(1.0)`，允许 `steps(calc(1.5 + 0.5))`）。
+pub(crate) fn steps_args_have_strict_ints(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return true;
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("steps")
+        {
+            let mut depth = 1usize;
+            i += 1;
+            let mut in_first_arg = true;
+            while i < tokens.len() && depth > 0 {
+                match &tokens[i].token {
+                    CssToken::Function(_) | CssToken::LeftParen => depth += 1,
+                    CssToken::RightParen => depth -= 1,
+                    CssToken::Comma if depth == 1 => in_first_arg = false,
+                    CssToken::Number { is_int: false, .. } if depth == 1 && in_first_arg => {
+                        return false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 校验顶层（非括号内）数字字面量均为严格 `<integer>`；当 `allow_zero_float` 为真时允许 `0.0`（用于 `columns: 0.0` 长度零值）。
+pub(crate) fn top_level_non_zero_numbers_are_ints(raw: &str, allow_zero_float: bool) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Function(_) | CssToken::LeftParen | CssToken::LeftBracket => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
+            CssToken::Number {
+                value,
+                is_int: false,
+                ..
+            } if depth == 0 && !(allow_zero_float && *value == 0.0) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// 单一真源 `color-scheme` 解析器（CSS Color Adjust 1：`normal` 仅允许独项，`only` 仅允许首项或末项且至少含一个配色方案标识）。
+pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let items = space_items(value)?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut seen_only = false;
+    let mut seen_scheme = false;
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "normal" | "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
+                return None;
+            }
+            "only" => {
+                if seen_only || (idx != 0 && idx + 1 != items.len()) {
+                    return None;
+                }
+                seen_only = true;
+            }
+            _ => {
+                seen_scheme = true;
+            }
+        }
+        out.push(lower);
+    }
+    if !seen_scheme {
+        return None;
+    }
+    Some(Some(Arc::from(out.join(" ").as_str())))
+}
+
 pub(super) fn is_valid_color_scheme(v: &CssValue) -> bool {
-    if kw(v, &["normal"]) {
+    eval_color_scheme(v).is_some()
+}
+
+/// 校验 `<custom-ident>`（拒绝 CSS 全局关键字、`default` 及属性特定保留字）。
+pub(super) fn is_valid_custom_ident_excluding(v: &CssValue, extra_forbidden: &[&str]) -> bool {
+    let CssValue::Ident(s) = v else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+    ) && !extra_forbidden.contains(&lower.as_str())
+}
+
+fn is_grid_line_int(v: &CssValue, require_positive: bool) -> bool {
+    match v {
+        CssValue::Number(n) => {
+            n.is_finite()
+                && n.fract() == 0.0
+                && if require_positive {
+                    *n >= 1.0
+                } else {
+                    *n != 0.0
+                }
+        }
+        CssValue::Calc(_) => {
+            let ctx = dummy_calc_ctx();
+            eval_css_qty(v, &ctx)
+                .and_then(|q| q.to_number())
+                .is_some_and(|n| require_positive || !n.is_finite() || css_saturate_i32(n) != 0)
+        }
+        _ => false,
+    }
+}
+
+fn is_grid_line_ident(v: &CssValue) -> bool {
+    is_valid_custom_ident_excluding(v, &["auto", "span"])
+}
+
+/// CSS Grid 2 `<grid-line>` 精确文法校验（`auto | <custom-ident> | [non-zero <int> && <custom-ident>?] | [span && (<int >= 1> || <custom-ident>)]`）。
+pub(super) fn is_valid_grid_line(v: &CssValue, raw_value: Option<&str>) -> bool {
+    if let Some(raw) = raw_value
+        && !top_level_non_zero_numbers_are_ints(raw, false)
+    {
+        return false;
+    }
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    match items {
+        [a] => kw(a, &["auto"]) || is_grid_line_ident(a) || is_grid_line_int(a, false),
+        [a, b] => {
+            (is_grid_line_int(a, false) && is_grid_line_ident(b))
+                || (is_grid_line_ident(a) && is_grid_line_int(b, false))
+                || (kw(a, &["span"]) && (is_grid_line_int(b, true) || is_grid_line_ident(b)))
+                || ((is_grid_line_int(a, true) || is_grid_line_ident(a)) && kw(b, &["span"]))
+        }
+        [a, b, c] => {
+            let mut spans = 0usize;
+            let mut ints = 0usize;
+            let mut idents = 0usize;
+            for item in [a, b, c] {
+                if kw(item, &["span"]) {
+                    spans += 1;
+                } else if is_grid_line_int(item, true) {
+                    ints += 1;
+                } else if is_grid_line_ident(item) {
+                    idents += 1;
+                } else {
+                    return false;
+                }
+            }
+            spans == 1 && ints == 1 && idents == 1
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_line_names_block(v: &CssValue) -> bool {
+    let CssValue::BracketBlock(inner) = v else {
+        return false;
+    };
+    if matches!(inner.as_ref(), CssValue::Empty) {
+        return true;
+    }
+    space_items(inner)
+        .is_some_and(|items| !items.is_empty() && items.iter().all(is_grid_line_ident))
+}
+
+fn is_inflexible_breadth(v: &CssValue) -> bool {
+    kw(v, &["auto", "min-content", "max-content"]) || is_lp(v, true)
+}
+
+fn is_track_breadth(v: &CssValue) -> bool {
+    is_inflexible_breadth(v)
+        || matches!(
+            v,
+            CssValue::Dimension {
+                unit: Unit::Fr,
+                value
+            } if value.is_finite() && *value >= 0.0
+        )
+}
+
+fn is_track_size(v: &CssValue) -> bool {
+    if is_track_breadth(v) {
+        return true;
+    }
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "minmax" => {
+            args.len() == 2 && is_inflexible_breadth(&args[0]) && is_track_breadth(&args[1])
+        }
+        "fit-content" => args.len() == 1 && is_lp(&args[0], true),
+        _ => false,
+    }
+}
+
+fn is_valid_repeat_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("repeat") || args.len() != 2 {
+        return false;
+    }
+    let valid_count = kw(&args[0], &["auto-fill", "auto-fit"]) || is_int(&args[0], Some(1), None);
+    if !valid_count {
+        return false;
+    }
+    let Some(items) = space_items(&args[1]) else {
+        return false;
+    };
+    let mut track_count = 0usize;
+    let mut prev_bracket = false;
+    for item in items {
+        if is_valid_line_names_block(item) {
+            if prev_bracket {
+                return false;
+            }
+            prev_bracket = true;
+        } else if is_track_size(item) {
+            track_count += 1;
+            prev_bracket = false;
+        } else {
+            return false;
+        }
+    }
+    track_count >= 1
+}
+
+/// 校验网格轨道列表：区分 `grid-template-*`（支持 `none`/`subgrid`/`repeat()`/`[line-names]`）与 `grid-auto-*`（仅 `<track-size>+`）。
+pub(super) fn is_valid_grid_tracks(v: &CssValue, is_template: bool) -> bool {
+    if !is_template {
+        return space_items(v)
+            .is_some_and(|items| !items.is_empty() && items.iter().all(is_track_size));
+    }
+    if kw(v, &["none", "subgrid", "masonry"]) {
         return true;
     }
     let Some(items) = space_items(v) else {
@@ -328,18 +586,281 @@ pub(super) fn is_valid_color_scheme(v: &CssValue) -> bool {
     if items.is_empty() {
         return false;
     }
-    let mut only_count = 0usize;
-    let mut scheme_count = 0usize;
+    if kw(&items[0], &["subgrid"]) {
+        return items[1..].iter().all(|item| {
+            is_valid_line_names_block(item)
+                || matches!(
+                    item,
+                    CssValue::Function { name, args }
+                        if name.eq_ignore_ascii_case("repeat")
+                            && args.len() == 2
+                            && (kw(&args[0], &["auto-fill"]) || is_int(&args[0], Some(1), None))
+                            && space_items(&args[1]).is_some_and(|sub| {
+                                !sub.is_empty() && sub.iter().all(is_valid_line_names_block)
+                            })
+                )
+        });
+    }
+    let mut track_or_repeat = 0usize;
+    let mut prev_bracket = false;
     for item in items {
-        if kw(item, &["only"]) {
-            only_count += 1;
-        } else if matches!(item, CssValue::Ident(_)) {
-            scheme_count += 1;
+        if is_valid_line_names_block(item) {
+            if prev_bracket {
+                return false;
+            }
+            prev_bracket = true;
+        } else if is_track_size(item) || is_valid_repeat_fn(item) {
+            track_or_repeat += 1;
+            prev_bracket = false;
         } else {
             return false;
         }
     }
-    only_count <= 1 && scheme_count >= 1
+    track_or_repeat >= 1
+}
+
+fn is_basic_shape_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if is_empty_fn_args(args) {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "inset" | "xywh" | "rect" | "circle" | "ellipse" | "polygon" | "shape" => true,
+        "path" => match args.as_slice() {
+            [CssValue::String(_)] => true,
+            [rule, CssValue::String(_)] => kw(rule, &["nonzero", "evenodd"]),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// CSS Masking 1 `clip-path`: `none | <url> | [<basic-shape> || <geometry-box>]`（每类至多一项）。
+pub(super) fn is_valid_clip_path(v: &CssValue) -> bool {
+    if kw(v, &["none"]) || is_url_value(v) {
+        return true;
+    }
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    if items.is_empty() || items.len() > 2 {
+        return false;
+    }
+    let mut saw_shape = false;
+    let mut saw_box = false;
+    for item in items {
+        if is_basic_shape_fn(item) {
+            if saw_shape {
+                return false;
+            }
+            saw_shape = true;
+        } else if kw(
+            item,
+            &[
+                "margin-box",
+                "border-box",
+                "padding-box",
+                "content-box",
+                "fill-box",
+                "stroke-box",
+                "view-box",
+            ],
+        ) {
+            if saw_box {
+                return false;
+            }
+            saw_box = true;
+        } else {
+            return false;
+        }
+    }
+    saw_shape || saw_box
+}
+
+fn is_valid_content_attr_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("attr") || args.is_empty() || args.len() > 2 {
+        return false;
+    }
+    let first_ok = match &args[0] {
+        CssValue::Ident(_) => true,
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => matches!(
+            items.as_slice(),
+            [CssValue::Ident(_), CssValue::Ident(ty)] if ty.eq_ignore_ascii_case("string")
+        ),
+        _ => false,
+    };
+    let second_ok = args
+        .get(1)
+        .is_none_or(|fb| matches!(fb, CssValue::String(_) | CssValue::Empty));
+    first_ok && second_ok
+}
+
+fn is_valid_counter_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "counter" => match args.as_slice() {
+            [ident] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident, style] => {
+                is_valid_custom_ident_excluding(ident, &["none"])
+                    && (kw(style, &["none"])
+                        || matches!(style, CssValue::String(_))
+                        || is_valid_custom_ident_excluding(style, &[]))
+            }
+            _ => false,
+        },
+        "counters" => match args.as_slice() {
+            [ident, CssValue::String(_)] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident, CssValue::String(_), style] => {
+                is_valid_custom_ident_excluding(ident, &["none"])
+                    && (kw(style, &["none"])
+                        || matches!(style, CssValue::String(_))
+                        || is_valid_custom_ident_excluding(style, &[]))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// CSS Content 3 `content` 严格校验：`normal | none | [<content-item>+ [/ <alt-text>]?]`。
+pub(super) fn is_valid_content(v: &CssValue) -> bool {
+    if kw(v, &["normal", "none"]) {
+        return true;
+    }
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let slash_pos = items.iter().position(|i| matches!(i, CssValue::Delim('/')));
+    let (main_items, alt_items) = if let Some(pos) = slash_pos {
+        if pos == 0 || pos + 1 >= items.len() {
+            return false;
+        }
+        if items[pos + 1..]
+            .iter()
+            .any(|i| matches!(i, CssValue::Delim('/')))
+        {
+            return false;
+        }
+        (&items[..pos], Some(&items[pos + 1..]))
+    } else {
+        (items, None)
+    };
+    let main_ok = main_items.iter().all(|i| {
+        matches!(i, CssValue::String(_))
+            || kw(
+                i,
+                &[
+                    "open-quote",
+                    "close-quote",
+                    "no-open-quote",
+                    "no-close-quote",
+                ],
+            )
+            || is_valid_content_attr_fn(i)
+            || is_valid_counter_fn(i)
+            || is_full_cascade_image_value(i)
+    });
+    if !main_ok {
+        return false;
+    }
+    alt_items.is_none_or(|alts| {
+        alts.iter().all(|i| {
+            matches!(i, CssValue::String(_))
+                || is_valid_content_attr_fn(i)
+                || is_valid_counter_fn(i)
+        })
+    })
+}
+
+/// CSS Scroll-driven Animations 1 `animation-timeline`: `auto | none | <dashed-ident> | scroll(...) | view(...)`。
+pub(super) fn is_valid_animation_timeline(v: &CssValue) -> bool {
+    let items = comma_items(v);
+    !items.is_empty()
+        && items.into_iter().all(|item| {
+            if kw(item, &["auto", "none"]) {
+                return true;
+            }
+            if let CssValue::Ident(s) = item {
+                return s.starts_with("--") && s.len() > 2;
+            }
+            let CssValue::Function { name, args } = item else {
+                return false;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "scroll" => {
+                    if is_empty_fn_args(args) {
+                        return true;
+                    }
+                    if args.len() != 1 {
+                        return false;
+                    }
+                    let Some(parts) = space_items(&args[0]) else {
+                        return false;
+                    };
+                    let mut saw_scroller = false;
+                    let mut saw_axis = false;
+                    for p in parts {
+                        if kw(p, &["nearest", "root", "self"]) {
+                            if saw_scroller {
+                                return false;
+                            }
+                            saw_scroller = true;
+                        } else if kw(p, &["block", "inline", "x", "y"]) {
+                            if saw_axis {
+                                return false;
+                            }
+                            saw_axis = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    saw_scroller || saw_axis
+                }
+                "view" => {
+                    if is_empty_fn_args(args) {
+                        return true;
+                    }
+                    if args.len() != 1 {
+                        return false;
+                    }
+                    let Some(parts) = space_items(&args[0]) else {
+                        return false;
+                    };
+                    let mut saw_axis = false;
+                    let mut inset_count = 0usize;
+                    for p in parts {
+                        if kw(p, &["block", "inline", "x", "y"]) {
+                            if saw_axis || inset_count == 1 {
+                                return false;
+                            }
+                            saw_axis = true;
+                        } else if kw(p, &["auto"]) || is_lp(p, false) {
+                            if inset_count >= 2 {
+                                return false;
+                            }
+                            inset_count += 1;
+                        } else {
+                            return false;
+                        }
+                    }
+                    saw_axis || inset_count > 0
+                }
+                _ => false,
+            }
+        })
 }
 
 pub(super) fn is_valid_position_value(v: &CssValue) -> bool {
@@ -347,4 +868,55 @@ pub(super) fn is_valid_position_value(v: &CssValue) -> bool {
         return false;
     };
     normalize_position_1_to_4(parts).is_some()
+}
+
+/// `FULL_CASCADE` 数值判定：字面量须有限，数学表达式（含 `calc(100px / 25px)` 与 `calc(1 / 0)`）求值为无单位数即合法。
+pub(crate) fn is_full_number(v: &CssValue) -> bool {
+    match v {
+        CssValue::Number(n) => n.is_finite(),
+        CssValue::Calc(_) => {
+            let ctx = dummy_calc_ctx();
+            eval_css_qty(v, &ctx).is_some_and(|q| q.to_number().is_some())
+        }
+        _ => false,
+    }
+}
+
+fn is_full_transform_angle(v: &CssValue) -> bool {
+    is_angle_full(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
+}
+
+/// `FULL_CASCADE` 完整变换函数校验（2D + 3D，使用 CSS Values 4 单位与数学函数求值器）。
+pub(crate) fn is_full_cascade_transform_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "translate" => (1..=2).contains(&args.len()) && args.iter().all(|a| is_lp(a, false)),
+        "translatex" | "translatey" => args.len() == 1 && is_lp(&args[0], false),
+        "translatez" => args.len() == 1 && is_len(&args[0], false),
+        "translate3d" => {
+            args.len() == 3
+                && is_lp(&args[0], false)
+                && is_lp(&args[1], false)
+                && is_len(&args[2], false)
+        }
+        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_num_or_pct_full),
+        "scalex" | "scaley" | "scalez" => args.len() == 1 && is_num_or_pct_full(&args[0]),
+        "scale3d" => args.len() == 3 && args.iter().all(is_num_or_pct_full),
+        "rotate" | "rotatex" | "rotatey" | "rotatez" => {
+            args.len() == 1 && is_full_transform_angle(&args[0])
+        }
+        "rotate3d" => {
+            args.len() == 4
+                && args[..3].iter().all(is_full_number)
+                && is_full_transform_angle(&args[3])
+        }
+        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_full_transform_angle),
+        "skewx" | "skewy" => args.len() == 1 && is_full_transform_angle(&args[0]),
+        "matrix" => args.len() == 6 && args.iter().all(is_full_number),
+        "matrix3d" => args.len() == 16 && args.iter().all(is_full_number),
+        "perspective" => args.len() == 1 && (kw(&args[0], &["none"]) || is_len(&args[0], true)),
+        _ => false,
+    }
 }

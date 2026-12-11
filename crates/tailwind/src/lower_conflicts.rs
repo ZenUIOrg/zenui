@@ -360,12 +360,14 @@ fn expand_property_conflict_slots(prop: &str) -> Vec<&str> {
         ],
         "font" => vec![
             "font-style",
-            "font-variant",
+            "font-variant-numeric",
             "font-weight",
             "font-stretch",
             "font-size",
             "line-height",
             "font-family",
+            "font-feature-settings",
+            "font-variation-settings",
         ],
         "animation" => vec![
             "animation-name",
@@ -376,6 +378,9 @@ fn expand_property_conflict_slots(prop: &str) -> Vec<&str> {
             "animation-direction",
             "animation-fill-mode",
             "animation-play-state",
+            "animation-timeline",
+            "animation-range-start",
+            "animation-range-end",
         ],
         "transition" => vec![
             "transition-property",
@@ -384,7 +389,12 @@ fn expand_property_conflict_slots(prop: &str) -> Vec<&str> {
             "transition-delay",
             "transition-behavior",
         ],
-        "columns" => vec!["column-width", "column-count"],
+        "columns" => vec![
+            "column-width",
+            "column-count",
+            "column-height",
+            "column-wrap",
+        ],
         "container" => vec!["container-name", "container-type"],
         "list-style" => vec!["list-style-type", "list-style-position", "list-style-image"],
         "border-inline" => vec![

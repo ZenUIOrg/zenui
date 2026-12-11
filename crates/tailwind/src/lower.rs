@@ -348,6 +348,10 @@ fn convert_ast_nodes(
     out
 }
 
+/// 单个候选下沉阶段允许展开的最大分支规则数上限，防止 `marker:`（4×）/ `selection:`（2×）/
+/// `not-hover:`（2×）重复叠加造成指数级 AST 爆炸。
+const MAX_LOWERED_BRANCHES_PER_CANDIDATE: usize = 256;
+
 /// 按 Tailwind 4.3.5 `applyVariant` 语义，从最内层变体到最外层变体（`.iter().rev()`）递归包裹 AST。
 fn wrap_variants_recursive(
     mut current: Vec<LowerNode>,
@@ -356,6 +360,7 @@ fn wrap_variants_recursive(
     registry: &VariantRegistry,
     theme: &ThemeLookup,
 ) -> Vec<LowerNode> {
+    let mut branch_count = 1usize;
     for variant in variants.iter().rev() {
         if let Variant::Static { root } = variant
             && (root == "before" || root == "after")
@@ -392,6 +397,13 @@ fn wrap_variants_recursive(
         if wrappers.is_empty() {
             return Vec::new();
         }
+        if wrappers.len() > 1 {
+            let next_branches = branch_count.saturating_mul(wrappers.len());
+            if next_branches > MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+                return Vec::new();
+            }
+            branch_count = next_branches;
+        }
         let mut next = Vec::with_capacity(wrappers.len());
         for w in wrappers {
             let mut branch = current.clone();
@@ -422,6 +434,9 @@ fn flatten_lower_nodes(
     at_rules: &[(String, String)],
     out_rules: &mut Vec<FlattenedCssRule>,
 ) {
+    if out_rules.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+        return;
+    }
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
     let flush_pending = |pending: &mut Vec<(String, String, bool)>,
                          out: &mut Vec<FlattenedCssRule>| {
@@ -492,9 +507,13 @@ fn apply_single_variant(
         return vec![wrapper];
     }
     let lookup = VariantThresholdLookup::Registry(registry);
-    if let Ok(Some(at)) = lower_variant_at_rule(variant, lookup, Some(theme)) {
-        wrapper.at_rules.push((at.name, at.params));
-        return vec![wrapper];
+    match lower_variant_at_rule(variant, lookup, Some(theme)) {
+        Ok(Some(at)) => {
+            wrapper.at_rules.push((at.name, at.params));
+            return vec![wrapper];
+        }
+        Ok(None) => {}
+        Err(()) => return Vec::new(),
     }
 
     match variant {
@@ -811,6 +830,9 @@ fn format_not_inner_cond(selector: &str) -> String {
 }
 
 fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> Vec<RuleWrapper> {
+    if inner_wrappers.len() != 1 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for iw in inner_wrappers {
         // 不可取反的 at-rule（如 `@starting-style`）与伪元素选择器不得生成 `not-*` 规则。
@@ -1070,13 +1092,6 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
 /// 将用于复合变体内层的选择器（如 `&:hover`、`&:is(.foo)`、`:is(:where(.group):hover &)`、
 /// `>div>&`）剥去前导 `&` 或将独立 `&` 替换为 `*`，与 Tailwind 4.3.5 `replaceAmps` 语义一致。
 fn strip_amp_for_compound(selector: &str) -> String {
-    if let Some(rest) = selector.strip_prefix('&')
-        && !rest.is_empty()
-        && !rest.starts_with(char::is_whitespace)
-        && !rest.contains('&')
-    {
-        return rest.to_owned();
-    }
     let bytes = selector.as_bytes();
     let mut out = String::with_capacity(selector.len());
     let mut in_quote: Option<u8> = None;

@@ -4,7 +4,7 @@
 //! 不包含浮点字段。[`Inherited`] 严格限定于遵循 CSS 继承语义的属性与可继承自定义
 //! 属性，确保后续按节点剪枝继承失效时不会出现误标脏。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use super::computed_enums::*;
@@ -528,8 +528,14 @@ pub struct ComputedStyle {
     pub(crate) color_css: Option<Arc<str>>,
     /// 若 `color` 为 CSS Color 4 系统色，则保留系统色语义以在 `forced-colors` 下正确继承与配对。
     pub(crate) color_system: Option<CascadeSystemColor>,
-    /// 已包含系统 `text_scale` 缩放的自定义属性集合（防止 `font-size: var(--fs)` 二次缩放）。
-    pub(crate) text_scaled_custom: Option<Arc<BTreeSet<CustomPropId>>>,
+    /// 当 `text_scale != 1.0` 时，为需要避免与 `font-size` 绝对单位二次缩放的自定义属性保存
+    /// 预除回 `text_scale` 的精确字体轨道串，确保混合 `calc(1rem + 1px)` 及多跳链代数无损。
+    pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
+    /// `:root` 元素计算得出的行高像素值（沿继承链传播供后代 `rlh` 使用）。
+    pub(crate) root_line_height_px: Option<FixedPx>,
+    /// `forced-colors: active` 且 `forced-color-adjust: auto` 覆盖作者 `color` 前的未强制计算色
+    ///（供 `forced-color-adjust: none` 子元素按 CSS Color Adjust 1 继承未强制计算色，区别于 `preserve-parent-color`）。
+    pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
 }
 
 impl ComputedStyle {
@@ -628,8 +634,12 @@ pub struct Inherited {
     pub(crate) color_css: Option<Arc<str>>,
     /// 父级 `color` 若为系统色，沿继承链保留系统色语义。
     pub(crate) color_system: Option<CascadeSystemColor>,
-    /// 沿树继承且已含 `text_scale` 缩放的自定义属性集合。
-    pub(crate) text_scaled_custom: Option<Arc<BTreeSet<CustomPropId>>>,
+    /// 沿树继承且在 `text_scale != 1.0` 下需供 `font-size` 消费的预去缩放自定义属性映射。
+    pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
+    /// 从 `:root` 传播下来的根元素计算行高像素值（供后代 `rlh` 使用）。
+    pub(crate) root_line_height_px: Option<FixedPx>,
+    /// 父级在 `forced-colors: active` 下被覆盖前的未强制计算 `color`（供 `forced-color-adjust: none` 继承）。
+    pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
 }
 
 impl Default for Inherited {
@@ -688,7 +698,9 @@ impl Inherited {
             custom_props: None,
             color_css: None,
             color_system: None,
-            text_scaled_custom: None,
+            font_size_custom_unscaled: None,
+            root_line_height_px: None,
+            unforced_color: None,
         }
     }
 
@@ -712,15 +724,15 @@ impl Inherited {
                 values: merged_custom,
             }))
         };
-        let text_scaled_custom = parent.text_scaled_custom.as_ref().and_then(|set| {
-            let kept: BTreeSet<CustomPropId> = set
+        let font_size_custom_unscaled = parent.font_size_custom_unscaled.as_ref().and_then(|map| {
+            let kept: BTreeMap<CustomPropId, String> = map
                 .iter()
-                .copied()
-                .filter(|id| {
+                .filter(|(id, _)| {
                     custom_props
                         .as_ref()
                         .is_some_and(|cp| cp.values.contains_key(id))
                 })
+                .map(|(&id, v)| (id, v.clone()))
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
@@ -768,7 +780,9 @@ impl Inherited {
             custom_props,
             color_css: parent.color_css.clone(),
             color_system: parent.color_system,
-            text_scaled_custom,
+            font_size_custom_unscaled,
+            root_line_height_px: parent.root_line_height_px,
+            unforced_color: parent.unforced_color.clone(),
         }
     }
 }

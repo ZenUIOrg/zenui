@@ -587,7 +587,11 @@ impl CapabilityMatrix {
         for simple in &compound.simples {
             if let SimpleSelector::PseudoClass(pc) = simple {
                 match pc {
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::NthChildOf(_, list)
+                    | PseudoClass::NthLastChildOf(_, list) => {
                         for inner in list {
                             self.check_complex_selector(inner)?;
                         }
@@ -840,6 +844,15 @@ fn check_restricted_compound_structure(
                         }
                         check_restricted_complex_structure(item, raw_label, in_has)?;
                     }
+                }
+                PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
+                    return Err(CapabilityError::new(
+                        raw_label,
+                        CapabilityStatus::Unsupported {
+                            reason: "`:nth-child(… of …)` is outside ZenUI's restricted selector profile",
+                            suggestion: "use plain `:nth-child(An+B)` or class hooks in S01",
+                        },
+                    ));
                 }
                 PseudoClass::Has(rels) => {
                     if in_has {

@@ -10,7 +10,11 @@ fn compound_has_nesting(comp: &CompoundSelector) -> bool {
     comp.simples.iter().any(|s| match s {
         SimpleSelector::Nesting => true,
         SimpleSelector::PseudoClass(
-            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+            PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::NthChildOf(_, list)
+            | PseudoClass::NthLastChildOf(_, list),
         ) => list.iter().any(complex_has_nesting),
         SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
             rels.iter().any(|r| complex_has_nesting(&r.selector))
@@ -44,7 +48,11 @@ fn count_compound_nodes(comp: &CompoundSelector) -> usize {
     for s in &comp.simples {
         match s {
             SimpleSelector::PseudoClass(
-                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+                PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Not(list)
+                | PseudoClass::NthChildOf(_, list)
+                | PseudoClass::NthLastChildOf(_, list),
             ) => {
                 for c in list {
                     n = n.saturating_add(count_complex_nodes(c));
@@ -305,6 +313,36 @@ fn replace_nesting_in_compound(
                 }
                 SimpleSelector::PseudoClass(PseudoClass::Not(out))
             }
+            SimpleSelector::PseudoClass(PseudoClass::NthChildOf(ab, list)) => {
+                let mut out = Vec::with_capacity(list.len());
+                for c in list {
+                    out.push(replace_nesting_in_complex(
+                        c,
+                        parent,
+                        parent_cost,
+                        use_where,
+                        replaced,
+                        remaining,
+                        offset,
+                    )?);
+                }
+                SimpleSelector::PseudoClass(PseudoClass::NthChildOf(*ab, out))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::NthLastChildOf(ab, list)) => {
+                let mut out = Vec::with_capacity(list.len());
+                for c in list {
+                    out.push(replace_nesting_in_complex(
+                        c,
+                        parent,
+                        parent_cost,
+                        use_where,
+                        replaced,
+                        remaining,
+                        offset,
+                    )?);
+                }
+                SimpleSelector::PseudoClass(PseudoClass::NthLastChildOf(*ab, out))
+            }
             SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
                 let mut out = Vec::with_capacity(list.len());
                 for rel in list {
@@ -350,7 +388,11 @@ mod tests {
     fn compound_has_nested_pe_in_is(comp: &CompoundSelector) -> bool {
         comp.simples.iter().any(|s| match s {
             SimpleSelector::PseudoClass(
-                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+                PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Not(list)
+                | PseudoClass::NthChildOf(_, list)
+                | PseudoClass::NthLastChildOf(_, list),
             ) => is_clause_has_pseudo_element(list),
             SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => rels.iter().any(|r| {
                 selector_contains_pseudo_element(&r.selector)

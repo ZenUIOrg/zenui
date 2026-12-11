@@ -1,5 +1,7 @@
 //! 记号级 `var()` / `attr()` 词法扫描、安全代换、复解析与 `direction` 优先求值辅助。
 
+use std::collections::HashSet;
+
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{CssValue, CssWideKeyword};
@@ -311,7 +313,7 @@ fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> bool {
 
 /// 将已含系统 `text_scale` 的自定义属性代换文本中的 `px` 维度除回 `text_scale`，
 /// 避免 `font-size` 求值阶段对其施加二次缩放。
-fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
+pub(crate) fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
     if !text_scale.is_finite() || (text_scale - 1.0).abs() < 1e-9 || text_scale <= 0.0 {
         return input.to_owned();
     }
@@ -594,30 +596,25 @@ pub(crate) fn substitute_resolved_vars_checked(
     strict_missing: bool,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
-    substitute_resolved_vars_inner(input, custom, strict_missing, None, depth)
+    substitute_resolved_vars_inner(input, custom, strict_missing, false, depth)
 }
 
-/// 供 `font-size` 专用的 `var()` 代换入口：对已含系统 `text_scale` 的自定义属性去重缩放。
+/// 供 `font-size` 专用的 `var()` 代换入口：优先读取自定义属性的精确去缩放字体轨道串，
+/// 确保混合 `calc(1rem + 1px)` 及多跳 `@property` / 未注册链在 `text_scale != 1.0` 下代数精确。
 pub(crate) fn substitute_resolved_vars_for_font_size(
     input: &str,
     custom: &CustomResolver<'_>,
     strict_missing: bool,
-    text_scale: f64,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
-    let factor = if (text_scale - 1.0).abs() > 1e-9 && text_scale > 0.0 {
-        Some(text_scale)
-    } else {
-        None
-    };
-    substitute_resolved_vars_inner(input, custom, strict_missing, factor, depth)
+    substitute_resolved_vars_inner(input, custom, strict_missing, true, depth)
 }
 
 fn substitute_resolved_vars_inner(
     input: &str,
     custom: &CustomResolver<'_>,
     strict_missing: bool,
-    unscale_text_factor: Option<f64>,
+    for_font_size: bool,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
     if depth > MAX_VAR_DEPTH {
@@ -647,10 +644,10 @@ fn substitute_resolved_vars_inner(
             };
             let rep = match custom.lookup_for_var(&var_name) {
                 VarLookup::Valid(val) => {
-                    if let Some(scale) = unscale_text_factor
-                        && custom.is_already_text_scaled(&var_name)
+                    if for_font_size
+                        && let Some(unscaled) = custom.lookup_font_size_unscaled(&var_name)
                     {
-                        unscale_px_tokens(&val, scale)
+                        unscaled.to_owned()
                     } else {
                         val
                     }
@@ -661,7 +658,7 @@ fn substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
                             strict_missing,
-                            unscale_text_factor,
+                            for_font_size,
                             depth + 1,
                         )? {
                             Some(s) => s,
@@ -677,7 +674,7 @@ fn substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
                             strict_missing,
-                            unscale_text_factor,
+                            for_font_size,
                             depth + 1,
                         )? {
                             Some(s) => s,
@@ -705,4 +702,94 @@ fn substitute_resolved_vars_inner(
         i += 1;
     }
     Ok(Some(writer.into_string()))
+}
+
+/// 提取顶层活跃 `var(--name, ...)` 的直接引用句柄（跳过未激活回退分支），用于 O(V + E) 调度与 SCC 建图。
+pub(crate) fn extract_top_level_var_targets(raw: &str) -> Vec<CustomPropId> {
+    let Ok(tokens) = tokenize(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: HashSet<CustomPropId> = HashSet::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("var")
+            && let Some(close_idx) = find_matching_paren(&tokens, i)
+        {
+            let inner = &tokens[i + 1..close_idx];
+            if let Some((var_name, _)) = split_var_args(raw, inner)
+                && let Ok(PropertyId::Custom(target_id)) = PropertyId::try_from_css_name(&var_name)
+                && seen.insert(target_id)
+            {
+                out.push(target_id);
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 迭代式 Tarjan SCC 算法：返回有向邻接表中全部属于长度 >= 2 强连通分量或含自环的顶点下标。
+pub(crate) fn tarjan_cyclic_nodes(adj: &[Vec<usize>]) -> Vec<usize> {
+    let n = adj.len();
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut timer = 0usize;
+    let mut cyclic = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != usize::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        disc[start] = timer;
+        low[start] = timer;
+        timer += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((u, edge_idx)) = call_stack.last_mut() {
+            let u_val = *u;
+            if *edge_idx < adj[u_val].len() {
+                let v = adj[u_val][*edge_idx];
+                *edge_idx += 1;
+                if disc[v] == usize::MAX {
+                    disc[v] = timer;
+                    low[v] = timer;
+                    timer += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    low[u_val] = low[u_val].min(disc[v]);
+                }
+            } else {
+                if low[u_val] == disc[u_val] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == u_val {
+                            break;
+                        }
+                    }
+                    let is_cycle =
+                        scc.len() >= 2 || (scc.len() == 1 && adj[scc[0]].contains(&scc[0]));
+                    if is_cycle {
+                        cyclic.extend(scc);
+                    }
+                }
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[u_val]);
+                }
+            }
+        }
+    }
+    cyclic
 }

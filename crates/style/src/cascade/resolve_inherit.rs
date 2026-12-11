@@ -1,14 +1,16 @@
 //! 标准属性的 `inherit` 穷举复制（继承属性取自 `Inherited`，非继承属性取自 `parent_style`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::color_eval::EvaluatedColor;
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
 use super::facts::Environment;
 use super::property::StandardProperty;
-use super::resolve_reset::{parent_evaluated_color, reset_property_to_initial};
-use super::types::ColorSchemePref;
+use super::resolve_reset::{
+    evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
+};
+use super::types::{ColorSchemePref, ForcedColorAdjust, ForcedColorsPref};
 
 /// 将指定物理长手从父级继承（继承属性来自 `inherited`，非继承属性来自 `parent_style`，
 /// 根节点无父级时回落至 CSS 初始值；穷举匹配，零通配兜底）。
@@ -22,13 +24,35 @@ pub(crate) fn copy_property_from_parent(
     used_color_scheme: ColorSchemePref,
     current_color: EvaluatedColor,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+    current_color_props: &mut BTreeSet<StandardProperty>,
 ) {
     use StandardProperty as P;
     exact_colors.remove(&prop);
+    current_color_props.remove(&prop);
 
     // 继承属性直接从 `Inherited` 复制（无论 `parent_style` 是否提供）。
     match prop {
         P::Color => {
+            if env.forced_colors == ForcedColorsPref::Active
+                && style.props.forced_color_adjust == ForcedColorAdjust::None
+                && let Some((uc, ref ucss, usys)) = inherited.unforced_color
+            {
+                style.text.color = uc;
+                style.color_css = ucss.clone();
+                style.color_system = usys;
+                exact_colors.insert(
+                    P::Color,
+                    evaluated_color_from_parts(
+                        uc,
+                        ucss.as_deref(),
+                        usys,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
+                return;
+            }
             style.text.color = inherited.color;
             style.color_css = inherited.color_css.clone();
             style.color_system = inherited.color_system;
@@ -199,7 +223,14 @@ pub(crate) fn copy_property_from_parent(
 
     // 非继承属性：根节点（`parent_style == None`）按 CSS Cascade 5 取初始值。
     let Some(parent) = parent_style else {
-        reset_property_to_initial(prop, style, env, current_color, exact_colors);
+        reset_property_to_initial(
+            prop,
+            style,
+            env,
+            current_color,
+            exact_colors,
+            current_color_props,
+        );
         return;
     };
 

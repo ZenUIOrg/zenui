@@ -115,6 +115,11 @@ fn eval_color_function(
     if name.eq_ignore_ascii_case("light-dark") {
         return eval_light_dark(args, ctx);
     }
+    // CSS Color 4/5 颜色函数（`oklab`/`oklch`/`lab`/`lch`/`hwb`/`color` 及全部相对 `from ...` 语法）
+    // 仅允许空格分隔参数，严格拒绝顶层逗号分隔参数。
+    if args.len() != 1 {
+        return None;
+    }
     let flat = flatten_space_args(args);
     let is_relative =
         matches!(flat.first(), Some(CssValue::Ident(s)) if s.eq_ignore_ascii_case("from"));
@@ -474,22 +479,74 @@ fn is_css_math_fn(name: &str) -> bool {
 
 fn unit_css_suffix(unit: &Unit) -> &str {
     match unit {
+        Unit::Px => "px",
+        Unit::Pt => "pt",
+        Unit::Rem => "rem",
+        Unit::Em => "em",
+        Unit::Vw => "vw",
+        Unit::Vh => "vh",
+        Unit::Dvw => "dvw",
+        Unit::Dvh => "dvh",
+        Unit::Svw => "svw",
+        Unit::Svh => "svh",
+        Unit::Lvw => "lvw",
+        Unit::Lvh => "lvh",
+        Unit::Ch => "ch",
+        Unit::Ex => "ex",
+        Unit::Cap => "cap",
+        Unit::Ic => "ic",
+        Unit::Lh => "lh",
+        Unit::Rlh => "rlh",
+        Unit::Cqw => "cqw",
+        Unit::Cqh => "cqh",
+        Unit::Cqi => "cqi",
+        Unit::Cqb => "cqb",
+        Unit::Cqmin => "cqmin",
+        Unit::Cqmax => "cqmax",
+        Unit::Fr => "fr",
         Unit::Deg => "deg",
         Unit::Rad => "rad",
         Unit::Grad => "grad",
         Unit::Turn => "turn",
-        Unit::Px => "px",
+        Unit::Ms => "ms",
+        Unit::S => "s",
         Unit::Other(s) => s.as_str(),
-        _ => "",
+    }
+}
+
+fn format_calc_f64(n: f64) -> String {
+    if n.is_nan() {
+        "NaN".to_owned()
+    } else if n.is_infinite() {
+        if n.is_sign_positive() {
+            "infinity".to_owned()
+        } else {
+            "-infinity".to_owned()
+        }
+    } else {
+        format!("{n}")
     }
 }
 
 fn format_calc_inline(expr: &CalcExpr) -> String {
     match expr {
-        CalcExpr::Number(n) => format!("{n}"),
-        CalcExpr::Const(c) => format!("{}", c.value()),
-        CalcExpr::Percentage(p) => format!("{p}%"),
-        CalcExpr::Dimension { value, unit } => format!("{value}{}", unit_css_suffix(unit)),
+        CalcExpr::Number(n) => format_calc_f64(*n),
+        CalcExpr::Const(c) => format_calc_f64(c.value()),
+        CalcExpr::Percentage(p) => {
+            if p.is_finite() {
+                format!("{p}%")
+            } else {
+                format!("({} * 1%)", format_calc_f64(*p))
+            }
+        }
+        CalcExpr::Dimension { value, unit } => {
+            let suffix = unit_css_suffix(unit);
+            if value.is_finite() {
+                format!("{value}{suffix}")
+            } else {
+                format!("({} * 1{suffix})", format_calc_f64(*value))
+            }
+        }
         CalcExpr::Neg(inner) => format!("(-1 * ({}))", format_calc_inline(inner)),
         CalcExpr::Add(a, b) => format!("({} + {})", format_calc_inline(a), format_calc_inline(b)),
         CalcExpr::Sub(a, b) => format!("({} - {})", format_calc_inline(a), format_calc_inline(b)),
@@ -896,8 +953,12 @@ fn eval_color_mix(
 }
 
 fn eval_mix_percentage(val: &CssValue, ctx: &ColorEvalCtx) -> Option<f64> {
-    match eval_css_qty(val, &ctx.calc)? {
-        EvalQty::Percent(p) if p.is_finite() => Some(p),
+    match val {
+        CssValue::Percentage(p) => (p.is_finite() && (0.0..=100.0).contains(p)).then_some(*p),
+        CssValue::Calc(_) => match eval_css_qty(val, &ctx.calc)? {
+            EvalQty::Percent(p) => Some(super::calc_eval::css_clamp_f64(p, 0.0, 100.0)),
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -3,7 +3,7 @@
 //! 所有枚举提供显式 `as_css_str` 方法（禁止依赖 `Debug` 拼装 CSS 关键字），
 //! 且严格满足 `Copy + Eq + Hash`。
 
-use super::types::{ColorRgba, FixedFactor, FixedPx};
+use super::types::{ColorRgba, FixedFactor, FixedPercent, FixedPx, LengthPercentage};
 
 /// `display` 计算值。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -547,6 +547,10 @@ pub enum SpacingVal {
     Normal,
     /// 绝对定点像素间距。
     Px(FixedPx),
+    /// 百分比间距。
+    Percent(FixedPercent),
+    /// 混合长度百分比或延迟数学间距表达式。
+    Calc(LengthPercentage),
 }
 
 /// `text-align` 计算值。
@@ -1233,6 +1237,8 @@ pub enum BackgroundBoxVal {
     ContentBox,
     /// `text`（仅 `background-clip`）
     Text,
+    /// `border-area`（仅 `background-clip`）
+    BorderArea,
 }
 
 impl BackgroundBoxVal {
@@ -1243,6 +1249,7 @@ impl BackgroundBoxVal {
             Self::PaddingBox => "padding-box",
             Self::ContentBox => "content-box",
             Self::Text => "text",
+            Self::BorderArea => "border-area",
         }
     }
 }

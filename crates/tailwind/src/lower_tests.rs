@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use zenui_style::cascade::{
-    CapabilityMatrix, ColorRgba, Compose, ComposeInput, Environment, Facts, FixedPx, Inherited,
-    InlineDecl, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet,
-    StyleLayers, StyleSet, ThemeGeneration, ThemeVars,
+    CapabilityMatrix, ColorRgba, Compose, ComposeInput, ElementTree, Environment, Facts, FixedPx,
+    Inherited, InlineDecl, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, ResolveInput,
+    Sheet, StyleLayers, StyleSet, ThemeGeneration, ThemeVars,
 };
 
 use super::{ClassConflictWarning, LowerError, css_escape_ident};
@@ -961,4 +961,215 @@ fn rc5_css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conf
         "expected border-inline-start-width conflict, got: {:?}",
         c_out.conflicts
     );
+}
+
+#[test]
+fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
+    let mut ds = DesignSystem::new();
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    // 1. 指数型变体堆叠（`marker:` 4^N、`selection:` 2^N、`not-hover:` 2^N）受分支上限约束，毫秒级 fail-closed。
+    let marker9 = format!("{}p-4", "marker:".repeat(9));
+    let selection12 = format!("{}p-4", "selection:".repeat(12));
+    let not_hover12 = format!("{}p-4", "not-hover:".repeat(12));
+    for stacked in [&marker9, &selection12, &not_hover12] {
+        let out = ds
+            .lower_candidates(&[stacked.as_str()])
+            .expect("bounded lower");
+        assert_eq!(
+            out.sheet.rule_count(),
+            0,
+            "pathological stacked variant `{stacked}` must fail closed under branch cap"
+        );
+    }
+
+    // 2. `not-[&>.a]` / `in-[&>.a]` / `has-[&>.a]` / `&+.a` / `&~.a` / `&,.a` 保留 `*` 组合符并在 Resolve 中精确命中：
+    //    `has-[&>.a]` 展开为 `:has(* > .a)`，仅匹配含孙级 `.a` 的宿主而不匹配直接子级 `.a`；
+    //    `has-[>.a]` 展开为 `:has(> .a)`，匹配直接子级 `.a`。
+    let comb_out = ds
+        .lower_candidates(&[
+            "not-[&>.a]:p-4",
+            "in-[&>.a]:p-4",
+            "has-[&>.a]:p-4",
+            "has-[>.a]:p-4",
+            "not-[&+.a]:p-4",
+            "not-[&~.a]:p-4",
+            "not-[&,.a]:p-4",
+        ])
+        .expect("lower amp combinators");
+    assert_eq!(comb_out.sheet.rule_count(), 7);
+    let comb_layers = StyleLayers {
+        utilities: &[&comb_out.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, NodeFacts::new("div"));
+    let grandchild_host = tree.add_node(
+        Some(root),
+        NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
+    );
+    let mid = tree.add_node(Some(grandchild_host), NodeFacts::new("div"));
+    let _grandchild_a = tree.add_node(Some(mid), NodeFacts::new("span").with_classes(["a"]));
+    let direct_only_host = tree.add_node(
+        Some(root),
+        NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
+    );
+    let _direct_a = tree.add_node(
+        Some(direct_only_host),
+        NodeFacts::new("span").with_classes(["a"]),
+    );
+    let direct_rel_host = tree.add_node(
+        Some(root),
+        NodeFacts::new("div").with_classes(["has-[>.a]:p-4"]),
+    );
+    let _direct_rel_a = tree.add_node(
+        Some(direct_rel_host),
+        NodeFacts::new("span").with_classes(["a"]),
+    );
+    let tree = Arc::new(tree);
+    let gc_tr = Resolve::resolve_layers_with_trace(
+        &comb_layers,
+        &Facts::in_tree(Arc::clone(&tree), grandchild_host),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        gc_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    let direct_only_tr = Resolve::resolve_layers_with_trace(
+        &comb_layers,
+        &Facts::in_tree(Arc::clone(&tree), direct_only_host),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        direct_only_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+    let direct_rel_tr = Resolve::resolve_layers_with_trace(
+        &comb_layers,
+        &Facts::in_tree(tree, direct_rel_host),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        direct_rel_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 3. `not-[@media(...),(...)]` 与多分支 `not-not-hover:` / `not-not-group-hover:` 拒绝产出，
+    //    单分支 `not-not-disabled:` / `not-not-dark:` 正常产出。
+    for bad in [
+        "not-[@media(min-width:640px),(min-width:800px)]:p-4",
+        "not-not-hover:p-4",
+        "not-not-group-hover:p-4",
+        "not-marker:p-4",
+        "not-selection:p-4",
+    ] {
+        let out = ds.lower_candidates(&[bad]).expect("lower bad not");
+        assert_eq!(out.sheet.rule_count(), 0, "`{bad}` must emit zero rules");
+    }
+    for ok in ["not-not-disabled:p-4", "not-not-dark:p-4"] {
+        let out = ds.lower_candidates(&[ok]).expect("lower ok double not");
+        assert_eq!(out.sheet.rule_count(), 1, "`{ok}` must emit 1 rule");
+    }
+
+    // 4. `nth-[2n+1_of_.x]:p-4` 与 `nth-last-[2_of_.x]:p-4` 端到端下沉并在树中按过滤兄弟序号命中。
+    let nth_out = ds
+        .lower_candidates(&["nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"])
+        .expect("lower nth of");
+    assert_eq!(nth_out.sheet.rule_count(), 2);
+    let nth_layers = StyleLayers {
+        utilities: &[&nth_out.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut nt = ElementTree::new();
+    let parent = nt.add_node(None, NodeFacts::new("ul"));
+    let _noise = nt.add_node(Some(parent), NodeFacts::new("li"));
+    let x1 = nt.add_node(
+        Some(parent),
+        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
+    );
+    let x2 = nt.add_node(
+        Some(parent),
+        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
+    );
+    let x3 = nt.add_node(
+        Some(parent),
+        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
+    );
+    let nt = Arc::new(nt);
+    let r1 = Resolve::resolve_layers_with_trace(
+        &nth_layers,
+        &Facts::in_tree(Arc::clone(&nt), x1),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let r2 = Resolve::resolve_layers_with_trace(
+        &nth_layers,
+        &Facts::in_tree(Arc::clone(&nt), x2),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let r3 = Resolve::resolve_layers_with_trace(
+        &nth_layers,
+        &Facts::in_tree(nt, x3),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        r1.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        r2.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+    assert_eq!(
+        r3.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        r2.style.layout.margin.top,
+        zenui_style::cascade::types::LengthPercentageOrAuto::Value(LengthPercentage::Px(
+            FixedPx::from_px_i32(8)
+        ))
+    );
+
+    // 5. 冲突槽位对齐 `columns`/`animation`/`font` 全部扩展长手。
+    let slots_out = ds
+        .lower_candidates(&[
+            "[columns:2]",
+            "[column-wrap:nowrap]",
+            "[animation:1s_fade]",
+            "[animation-timeline:scroll()]",
+            "[font:16px_sans-serif]",
+            "[font-feature-settings:\"kern\"_1]",
+        ])
+        .expect("lower conflict slots");
+    for prop in ["column-wrap", "animation-timeline", "font-feature-settings"] {
+        assert!(
+            slots_out.conflicts.iter().any(|w| w.property == prop),
+            "expected conflict on `{prop}`, got: {:?}",
+            slots_out.conflicts
+        );
+    }
 }

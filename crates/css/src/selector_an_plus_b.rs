@@ -6,6 +6,7 @@ use crate::selector::{AnPlusB, TextDirection};
 pub(crate) fn parse_dir(
     tokens: &[SpannedToken],
     offset: usize,
+    full_cascade: bool,
 ) -> Result<TextDirection, ParseError> {
     let non_ws: Vec<&CssToken> = tokens
         .iter()
@@ -15,8 +16,88 @@ pub(crate) fn parse_dir(
     match non_ws.as_slice() {
         [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("ltr") => Ok(TextDirection::Ltr),
         [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("rtl") => Ok(TextDirection::Rtl),
+        [CssToken::Ident(_)] if full_cascade => Ok(TextDirection::Other),
         _ => Err(ParseError::new("`:dir(…)` expects `ltr` or `rtl`", offset)),
     }
+}
+
+/// 在 `:nth-child(...)` / `:nth-last-child(...)` 记号流中查找顶层 `of` 关键字，
+/// 返回 `Some((an_plus_b_tokens, selector_list_tokens))`；不含顶层 `of` 时返回 `None`。
+pub(crate) fn split_nth_of_clause(
+    tokens: &[SpannedToken],
+) -> Option<(&[SpannedToken], &[SpannedToken])> {
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        match &tok.token {
+            CssToken::Function(_)
+            | CssToken::LeftParen
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            CssToken::Ident(s) if depth == 0 && s.eq_ignore_ascii_case("of") => {
+                return Some((&tokens[..i], &tokens[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 供 `@supports selector(...)` 严格模式识别已知 CSS 伪元素（过滤 `::bogus`）。
+pub(crate) fn is_known_full_cascade_pseudo_element(lower: &str) -> bool {
+    matches!(
+        lower,
+        "first-line"
+            | "first-letter"
+            | "marker"
+            | "backdrop"
+            | "file-selector-button"
+            | "cue"
+            | "cue-region"
+            | "target-text"
+            | "spelling-error"
+            | "grammar-error"
+            | "details-content"
+            | "checkmark"
+            | "picker-icon"
+            | "view-transition"
+            | "scroll-marker"
+            | "scroll-marker-group"
+            | "column"
+            | "search-text"
+            | "-webkit-details-marker"
+            | "-webkit-file-upload-button"
+            | "-webkit-input-placeholder"
+            | "-webkit-search-cancel-button"
+            | "-webkit-search-decoration"
+            | "-webkit-slider-thumb"
+            | "-webkit-slider-runnable-track"
+            | "-webkit-scrollbar"
+            | "-webkit-scrollbar-thumb"
+            | "-webkit-scrollbar-track"
+            | "-moz-placeholder"
+            | "-moz-focus-inner"
+            | "-moz-range-thumb"
+            | "-moz-range-track"
+    )
+}
+
+/// 供 `@supports selector(...)` 严格模式识别已知厂商前缀伪类（过滤 `:-webkit-bogus`）。
+pub(crate) fn is_known_vendor_pseudo_class(lower: &str) -> bool {
+    matches!(
+        lower,
+        "-moz-focusring"
+            | "-moz-ui-invalid"
+            | "-moz-ui-valid"
+            | "-moz-placeholder"
+            | "-moz-read-only"
+            | "-moz-read-write"
+            | "-webkit-autofill"
+            | "-webkit-full-screen"
+            | "-webkit-any-link"
+    )
 }
 
 pub(crate) fn parse_an_plus_b(

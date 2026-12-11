@@ -413,6 +413,16 @@ impl Facts {
             FactsInner::InTree { tree, node } => tree.node(*node),
         }
     }
+
+    /// 判定当前主体节点是否为文档根元素（`:root`，用于 `rlh` 根行高传播）。
+    pub(crate) fn is_root(&self) -> bool {
+        match &self.inner {
+            FactsInner::Standalone(n) => n.states.contains(PseudoStateFlags::ROOT),
+            FactsInner::InTree { tree, node } => tree.tree_node(*node).is_some_and(|tn| {
+                tn.parent.is_none() || tn.facts.states.contains(PseudoStateFlags::ROOT)
+            }),
+        }
+    }
 }
 
 /// CSS Color 4 系统色调色板（供 `forced-colors: active` 与系统色关键字求值）。

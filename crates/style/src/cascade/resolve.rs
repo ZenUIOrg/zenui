@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
 
-use super::calc_eval::CalcContext;
+use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::capability_calc::value_contains_var;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
@@ -32,7 +33,8 @@ use super::resolve_custom::{
 use super::resolve_format::format_computed_property_default;
 use super::resolve_reset::{
     apply_border_style_width_zeroing, apply_forced_colors, compute_used_color_scheme,
-    copy_property_from_parent, parent_evaluated_color, reset_property_to_initial,
+    copy_property_from_parent, evaluated_color_from_parts, parent_evaluated_color,
+    reset_property_to_initial,
 };
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
@@ -41,7 +43,7 @@ use super::sheet::{
 use super::shorthand::{
     ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
 };
-use super::types::CascadeDirection;
+use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref};
 use super::value::{Decl, css_value_contains_var};
 use super::{Importance, Origin};
 
@@ -273,9 +275,17 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let mut current_color_props: BTreeSet<StandardProperty> = BTreeSet::new();
 
     // 阶段 5a：求值 `color-scheme`，确定本元素 `light-dark()` 生效配色方案。
+    let root_fs_px = env.scaled_root_font_size().to_f64_px();
+    let initial_root_lh_px = inherited
+        .root_line_height_px
+        .map_or(root_fs_px * 1.2, FixedPx::to_f64_px);
+    let parent_lh_px =
+        computed_line_height_px(inherited.line_height, inherited.font_size.to_f64_px());
     let base_calc_ctx = CalcContext {
-        root_font_size_px: env.scaled_root_font_size().to_f64_px(),
+        root_font_size_px: root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
+        root_line_height_px: initial_root_lh_px,
+        elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         text_scale: env.text_scale.to_f64(),
@@ -320,11 +330,13 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     custom_state.finalize_color_scheme_typed(&base_calc_ctx, &color_ctx_scheme)?;
 
-    // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`；
-    // 若 `font-size` 与含字体相对单位的已注册自定义属性构成循环，双方均回退）。
+    // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`、`lh` 基数为父级 `line-height`；
+    // 若 `font-size` 与含字体/行高相对单位的已注册自定义属性构成循环，环上全部属性与 `font-size` 均回退）。
     let font_size_ctx = CalcContext {
-        root_font_size_px: env.scaled_root_font_size().to_f64_px(),
+        root_font_size_px: root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
+        root_line_height_px: initial_root_lh_px,
+        elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         text_scale: env.text_scale.to_f64(),
@@ -339,13 +351,18 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
-        if let Some(raw_fs) = winning_candidate_var_raw(cands, &custom_state, resolved_dir, env)?
-            && custom_state.detect_and_break_font_size_cycle(
-                &raw_fs,
-                &font_size_ctx,
-                &color_ctx_for_font,
-            )?
-        {
+        if let Some(raw_fs) = winning_candidate_var_raw(
+            cands,
+            StandardProperty::FontSize,
+            &custom_state,
+            resolved_dir,
+            env,
+        )? && custom_state.detect_and_break_deferred_cycle(
+            &raw_fs,
+            true,
+            &font_size_ctx,
+            &color_ctx_for_font,
+        )? {
             font_size_cyclic = true;
         }
         if font_size_cyclic {
@@ -390,10 +407,107 @@ pub(crate) fn resolve_layers_with_trace_inner(
         }
     }
 
-    // 阶段 5c：用当前元素最终 `font-size` 与 `used_color_scheme` 完成延迟已注册 `@property` 绝对化。
-    let elem_calc_ctx = CalcContext {
-        root_font_size_px: env.scaled_root_font_size().to_f64_px(),
+    // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`），供随后的 `line-height` 消费。
+    let post_fs_calc_ctx = CalcContext {
+        root_font_size_px: root_fs_px,
         elem_font_size_px: style.text.font_size.to_f64_px(),
+        root_line_height_px: initial_root_lh_px,
+        elem_line_height_px: parent_lh_px,
+        viewport_width_px: env.viewport_width.to_f64_px(),
+        viewport_height_px: env.viewport_height.to_f64_px(),
+        text_scale: env.text_scale.to_f64(),
+        scale_absolute_lengths: false,
+        percent_basis_px: None,
+    };
+    let color_ctx_post_fs = ColorEvalCtx {
+        current_color: parent_eval_color,
+        system_colors: env.system_colors,
+        used_color_scheme,
+        calc: post_fs_calc_ctx,
+    };
+    custom_state.finalize_font_rel_typed(&post_fs_calc_ctx, &color_ctx_post_fs)?;
+
+    // 阶段 5b½：求值 `line-height`（`em`/`%` 基于自身 `font-size`，`lh` 基于父级 `line-height`；
+    // 检测并打断 `line-height` 与含 `lh` 的已注册属性循环）。
+    let line_height_ctx = post_fs_calc_ctx.with_percent_basis(style.text.font_size.to_f64_px());
+    let color_ctx_for_lh = ColorEvalCtx {
+        current_color: parent_eval_color,
+        system_colors: env.system_colors,
+        used_color_scheme,
+        calc: line_height_ctx,
+    };
+    if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
+        let mut line_height_cyclic = false;
+        if let Some(raw_lh) = winning_candidate_var_raw(
+            cands,
+            StandardProperty::LineHeight,
+            &custom_state,
+            resolved_dir,
+            env,
+        )? && custom_state.detect_and_break_deferred_cycle(
+            &raw_lh,
+            false,
+            &line_height_ctx,
+            &color_ctx_for_lh,
+        )? {
+            line_height_cyclic = true;
+        }
+        if line_height_cyclic {
+            style.text.line_height = inherited.line_height;
+            if record_trace {
+                let mut matched: Vec<String> =
+                    cands.iter().filter_map(|c| c.label.clone()).collect();
+                matched.sort();
+                matched.dedup();
+                prop_traces.insert(
+                    "line-height".to_owned(),
+                    PropertyTrace {
+                        value: format_computed_property_default(
+                            StandardProperty::LineHeight,
+                            &style,
+                            None,
+                        ),
+                        winner: None,
+                        matched,
+                        invalid_at_computed_value_time: true,
+                    },
+                );
+            }
+        } else {
+            eval_physical_slot(
+                StandardProperty::LineHeight,
+                cands,
+                &mut style,
+                &custom_state,
+                &line_height_ctx,
+                &color_ctx_for_lh,
+                facts,
+                inherited,
+                parent_style,
+                env,
+                resolved_dir,
+                &mut exact_colors,
+                &mut current_color_props,
+                &mut prop_traces,
+                record_trace,
+            )?;
+        }
+    }
+    let elem_lh_px =
+        computed_line_height_px(style.text.line_height, style.text.font_size.to_f64_px());
+    if facts.is_root() {
+        style.root_line_height_px = Some(FixedPx::from_f64_px(elem_lh_px));
+    }
+    let final_root_lh_px = style
+        .root_line_height_px
+        .map_or(initial_root_lh_px, FixedPx::to_f64_px);
+
+    // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
+    let elem_calc_ctx = CalcContext {
+        root_font_size_px: root_fs_px,
+        elem_font_size_px: style.text.font_size.to_f64_px(),
+        root_line_height_px: final_root_lh_px,
+        elem_line_height_px: elem_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         text_scale: env.text_scale.to_f64(),
@@ -406,12 +520,13 @@ pub(crate) fn resolve_layers_with_trace_inner(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    custom_state.finalize_em_typed(&elem_calc_ctx, &color_ctx_self_color)?;
+    custom_state.finalize_lh_typed(&elem_calc_ctx, &color_ctx_self_color)?;
 
-    // 阶段 6a：求值 `color`（自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
-    if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
+    // 阶段 6a：先求值 `forced-color-adjust`（决定 `none` vs `preserve-parent-color` 继承父级未强制/已强制色），
+    // 再求值 `color`（自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
+    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
         eval_physical_slot(
-            StandardProperty::Color,
+            StandardProperty::ForcedColorAdjust,
             cands,
             &mut style,
             &custom_state,
@@ -428,10 +543,46 @@ pub(crate) fn resolve_layers_with_trace_inner(
             record_trace,
         )?;
     }
+    let effective_parent_color = if env.forced_colors == ForcedColorsPref::Active
+        && style.props.forced_color_adjust == ForcedColorAdjust::None
+        && let Some((uc, ref ucss, usys)) = inherited.unforced_color
+    {
+        style.text.color = uc;
+        style.color_css = ucss.clone();
+        style.color_system = usys;
+        evaluated_color_from_parts(uc, ucss.as_deref(), usys, inherited, env, used_color_scheme)
+    } else {
+        parent_eval_color
+    };
+    let color_ctx_for_color = ColorEvalCtx {
+        current_color: effective_parent_color,
+        system_colors: env.system_colors,
+        used_color_scheme,
+        calc: elem_calc_ctx,
+    };
+    if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
+        eval_physical_slot(
+            StandardProperty::Color,
+            cands,
+            &mut style,
+            &custom_state,
+            &elem_calc_ctx,
+            &color_ctx_for_color,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            resolved_dir,
+            &mut exact_colors,
+            &mut current_color_props,
+            &mut prop_traces,
+            record_trace,
+        )?;
+    }
     let resolved_color = exact_colors
         .get(&StandardProperty::Color)
         .copied()
-        .unwrap_or(parent_eval_color);
+        .unwrap_or(effective_parent_color);
     if resolved_color.needs_exact_css_text() {
         style.color_css = Some(Arc::from(resolved_color.to_css_string().as_str()));
     } else {
@@ -456,21 +607,20 @@ pub(crate) fn resolve_layers_with_trace_inner(
     for (&prop, cands) in &physical_slots {
         if matches!(
             prop,
-            StandardProperty::ColorScheme | StandardProperty::FontSize | StandardProperty::Color
+            StandardProperty::ColorScheme
+                | StandardProperty::FontSize
+                | StandardProperty::LineHeight
+                | StandardProperty::ForcedColorAdjust
+                | StandardProperty::Color
         ) {
             continue;
         }
-        let slot_calc_ctx = if prop == StandardProperty::LineHeight {
-            elem_calc_ctx.with_percent_basis(style.text.font_size.to_f64_px())
-        } else {
-            elem_calc_ctx
-        };
         eval_physical_slot(
             prop,
             cands,
             &mut style,
             &custom_state,
-            &slot_calc_ctx,
+            &elem_calc_ctx,
             &color_ctx,
             facts,
             inherited,
@@ -488,9 +638,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_forced_colors(
         &mut style,
-        inherited,
         env,
-        used_color_scheme,
         &mut exact_colors,
         &current_color_props,
         &mut prop_traces,
@@ -630,12 +778,38 @@ pub(crate) fn select_winner_index<T>(
     None
 }
 
+/// 从 `font` 简写原始文本中按顶层 `/` 切出 `font-size` 或 `line-height` 对应片段，
+/// 避免 `font: 30px/var(--em) sans-serif` 误触发 `font-size` 循环。
+fn font_shorthand_cycle_slice(raw_text: &str, target_prop: StandardProperty) -> &str {
+    let Ok(tokens) = tokenize(raw_text) else {
+        return raw_text;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Function(_) | CssToken::LeftParen | CssToken::LeftBracket => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
+            CssToken::Delim('/') if depth == 0 => {
+                return if target_prop == StandardProperty::FontSize {
+                    &raw_text[..tok.span.offset]
+                } else {
+                    &raw_text[tok.span.offset + tok.span.len..]
+                };
+            }
+            _ => {}
+        }
+    }
+    raw_text
+}
+
 fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
+    target_prop: StandardProperty,
     custom: &CustomResolver<'_>,
     dir: CascadeDirection,
     env: &Environment,
 ) -> Result<Option<String>, ResolveError> {
+    let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
 
@@ -668,12 +842,12 @@ fn winning_candidate_var_raw(
                 let raw = raw_var_text
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
-                if custom.references_deferred_font_rel(&raw) {
+                if custom.references_deferred_for(&raw, include_font_rel) {
                     return Ok(Some(raw));
                 }
-                // 若 `var()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号循环。
+                // 若 `var()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, false, 0)? {
-                    match reparse_substituted_value("font-size", &sub) {
+                    match reparse_substituted_value(target_prop.css_name(), &sub) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
                             let win_ll = cand.logical_layer;
                             active.retain(|&i| cands[i].logical_layer < win_ll);
@@ -696,14 +870,17 @@ fn winning_candidate_var_raw(
                 raw_text,
                 ..
             } => {
-                if custom.references_deferred_font_rel(raw_text) {
-                    return Ok(Some(raw_text.clone()));
+                let slice = if *shorthand == StandardProperty::Font {
+                    font_shorthand_cycle_slice(raw_text, target_prop)
+                } else {
+                    raw_text.as_str()
+                };
+                if custom.references_deferred_for(slice, include_font_rel) {
+                    return Ok(Some(slice.to_owned()));
                 }
                 if let Some(sub) = substitute_resolved_vars_checked(raw_text, custom, false, 0)?
                     && let Some(pairs) = expand_shorthand_after_var(*shorthand, &sub, dir)
-                    && let Some((_, val)) = pairs
-                        .into_iter()
-                        .find(|(p, _)| *p == StandardProperty::FontSize)
+                    && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
                 {
                     match val {
                         CssValue::Wide(CssWideKeyword::RevertLayer) => {
@@ -722,7 +899,7 @@ fn winning_candidate_var_raw(
                     }
                 }
                 let _ = env;
-                return Ok(Some(raw_text.clone()));
+                return Ok(Some(slice.to_owned()));
             }
             _ => return Ok(None),
         }
@@ -802,7 +979,6 @@ fn eval_physical_slot(
                             &raw,
                             custom,
                             env.strict_theme_tokens,
-                            env.text_scale.to_f64(),
                             0,
                         )?
                     } else {
@@ -830,7 +1006,6 @@ fn eval_physical_slot(
                         raw_text,
                         custom,
                         env.strict_theme_tokens,
-                        env.text_scale.to_f64(),
                         0,
                     )?
                 } else {
@@ -886,7 +1061,14 @@ fn eval_physical_slot(
     let mut applied_text: Option<String> = None;
     match resolved_css_val {
         Some(CssValue::Wide(CssWideKeyword::Initial)) => {
-            reset_property_to_initial(prop, style, env, color_ctx.current_color, exact_colors);
+            reset_property_to_initial(
+                prop,
+                style,
+                env,
+                color_ctx.current_color,
+                exact_colors,
+                current_color_props,
+            );
             applied_text = Some(format_computed_property_default(
                 prop,
                 style,
@@ -903,6 +1085,7 @@ fn eval_physical_slot(
                 color_ctx.used_color_scheme,
                 color_ctx.current_color,
                 exact_colors,
+                current_color_props,
             );
             applied_text = Some(format_computed_property_default(
                 prop,
@@ -921,9 +1104,17 @@ fn eval_physical_slot(
                     color_ctx.used_color_scheme,
                     color_ctx.current_color,
                     exact_colors,
+                    current_color_props,
                 );
             } else {
-                reset_property_to_initial(prop, style, env, color_ctx.current_color, exact_colors);
+                reset_property_to_initial(
+                    prop,
+                    style,
+                    env,
+                    color_ctx.current_color,
+                    exact_colors,
+                    current_color_props,
+                );
             }
             applied_text = Some(format_computed_property_default(
                 prop,
@@ -983,9 +1174,17 @@ fn eval_physical_slot(
                 color_ctx.used_color_scheme,
                 color_ctx.current_color,
                 exact_colors,
+                current_color_props,
             );
         } else {
-            reset_property_to_initial(prop, style, env, color_ctx.current_color, exact_colors);
+            reset_property_to_initial(
+                prop,
+                style,
+                env,
+                color_ctx.current_color,
+                exact_colors,
+                current_color_props,
+            );
         }
         applied_text = Some(format_computed_property_default(
             prop,
@@ -1018,6 +1217,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.text.color = inherited.color;
     style.color_css = inherited.color_css.clone();
     style.color_system = inherited.color_system;
+    style.root_line_height_px = inherited.root_line_height_px;
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

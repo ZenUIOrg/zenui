@@ -6,7 +6,8 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
-    eval_css_qty, format_css_number, format_css_px, format_length_percentage,
+    eval_angle_deg, eval_css_qty, eval_length_px, format_css_number, format_css_px,
+    format_length_percentage,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
@@ -18,7 +19,7 @@ use super::property::StandardProperty;
 pub(crate) use super::resolve_apply_bg::{
     eval_background_attachment_list, eval_background_box_list, eval_background_image,
     eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_font_style,
-    eval_object_position_value,
+    eval_object_position_value, eval_single_image_fn,
 };
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
@@ -68,7 +69,9 @@ pub(crate) fn eval_lp(
             let lp = LengthPercentage::Px(FixedPx::from_f64_px(v));
             Some((lp, format_css_px(v)))
         }
-        EvalQty::Number(0.0) => Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())),
+        EvalQty::Number(0.0) if !is_calc => {
+            Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned()))
+        }
         EvalQty::Percent(pct) => {
             if non_negative && pct < 0.0 && !is_calc {
                 return None;
@@ -120,13 +123,13 @@ pub(crate) fn eval_lp_or_auto(
 pub(crate) fn eval_size(
     value: &CssValue,
     ctx: &CalcContext,
-    allow_none: bool,
+    is_max: bool,
 ) -> Option<(SizeValue, String)> {
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
         return match lower.as_str() {
-            "auto" => Some((SizeValue::Auto, lower)),
-            "none" if allow_none => Some((SizeValue::None, lower)),
+            "auto" if !is_max => Some((SizeValue::Auto, lower)),
+            "none" if is_max => Some((SizeValue::None, lower)),
             "min-content" => Some((SizeValue::MinContent, lower)),
             "max-content" => Some((SizeValue::MaxContent, lower)),
             "fit-content" => Some((SizeValue::FitContent, lower)),
@@ -171,9 +174,9 @@ pub(crate) fn eval_aspect_ratio(
                 denominator,
             },
         ] if numerator.is_finite()
-            && *numerator > 0.0
+            && *numerator >= 0.0
             && denominator.is_finite()
-            && *denominator > 0.0 =>
+            && *denominator >= 0.0 =>
         {
             (*numerator, *denominator)
         }
@@ -183,7 +186,7 @@ pub(crate) fn eval_aspect_ratio(
                 let val = eval_css_qty(v, ctx)?.to_number()?;
                 if is_calc {
                     Some(css_clamp_non_neg_unbounded(val))
-                } else if val.is_finite() && val > 0.0 {
+                } else if val.is_finite() && val >= 0.0 {
                     Some(val)
                 } else {
                     None
@@ -196,7 +199,7 @@ pub(crate) fn eval_aspect_ratio(
             let val = eval_css_qty(single, ctx)?.to_number()?;
             let n = if is_calc {
                 css_clamp_non_neg_unbounded(val)
-            } else if val.is_finite() && val > 0.0 {
+            } else if val.is_finite() && val >= 0.0 {
                 val
             } else {
                 return None;
@@ -231,7 +234,7 @@ pub(crate) fn eval_border_width(value: &CssValue, ctx: &CalcContext) -> Option<(
         return Some((FixedPx::from_f64_px(px), format_css_px(px)));
     }
     let is_calc = matches!(value, CssValue::Calc(_));
-    let px = eval_css_qty(value, ctx)?.to_px()?;
+    let px = eval_length_px(value, ctx)?;
     if px < 0.0 && !is_calc {
         return None;
     }
@@ -270,15 +273,16 @@ pub(crate) fn eval_align_for_prop(
     value: &CssValue,
 ) -> Option<(AlignVal, String)> {
     use StandardProperty as P;
-    let (allow_auto, allow_self_pos, allow_space, allow_lr, allow_legacy) = match prop {
-        P::AlignContent => (false, false, true, false, false),
-        P::JustifyContent => (false, false, true, true, false),
-        P::AlignItems => (false, true, false, false, false),
-        P::JustifyItems => (false, true, false, true, true),
-        P::AlignSelf => (true, true, false, false, false),
-        P::JustifySelf => (true, true, false, true, false),
-        _ => return None,
-    };
+    let (allow_auto, allow_self_pos, allow_space, allow_lr, allow_legacy, allow_baseline) =
+        match prop {
+            P::AlignContent => (false, false, true, false, false, true),
+            P::JustifyContent => (false, false, true, true, false, false),
+            P::AlignItems => (false, true, false, false, false, true),
+            P::JustifyItems => (false, true, false, true, true, true),
+            P::AlignSelf => (true, true, false, false, false, true),
+            P::JustifySelf => (true, true, false, true, false, true),
+            _ => return None,
+        };
     let items: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -337,9 +341,9 @@ pub(crate) fn eval_align_for_prop(
         ["flex-end"] => AlignVal::FlexEnd,
         ["left"] if allow_lr => AlignVal::Left,
         ["right"] if allow_lr => AlignVal::Right,
-        ["baseline"] if !has_overflow_mod => AlignVal::Baseline,
-        ["first", "baseline"] if !has_overflow_mod => AlignVal::FirstBaseline,
-        ["last", "baseline"] if !has_overflow_mod => AlignVal::LastBaseline,
+        ["baseline"] if allow_baseline && !has_overflow_mod => AlignVal::Baseline,
+        ["first", "baseline"] if allow_baseline && !has_overflow_mod => AlignVal::FirstBaseline,
+        ["last", "baseline"] if allow_baseline && !has_overflow_mod => AlignVal::LastBaseline,
         ["space-between"] if allow_space && !has_overflow_mod => AlignVal::SpaceBetween,
         ["space-around"] if allow_space && !has_overflow_mod => AlignVal::SpaceAround,
         ["space-evenly"] if allow_space && !has_overflow_mod => AlignVal::SpaceEvenly,
@@ -392,7 +396,7 @@ pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(Fix
             let clamped = (ctx.elem_font_size_px * (pct.max(0.0) / 100.0)).max(0.0);
             Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
         }
-        EvalQty::Number(0.0) => Some((FixedPx::ZERO, "0px".to_owned())),
+        EvalQty::Number(0.0) if !is_calc => Some((FixedPx::ZERO, "0px".to_owned())),
         _ => None,
     }
 }
@@ -411,10 +415,10 @@ pub(crate) fn eval_font_weight(
             } else if parent_weight < 550 {
                 700
             } else {
-                900
+                parent_weight.max(900)
             }),
             "lighter" => Some(if parent_weight < 550 {
-                100
+                parent_weight.min(100)
             } else if parent_weight < 750 {
                 400
             } else {
@@ -586,7 +590,7 @@ pub(crate) fn eval_box_shadow(
                 if !lengths.is_empty() {
                     len_ended = true;
                 }
-            } else if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+            } else if let Some(px) = eval_length_px(tok, ctx) {
                 if len_ended {
                     return None;
                 }
@@ -667,7 +671,7 @@ pub(crate) fn eval_text_shadow(
         let mut color = None;
         let mut len_ended = false;
         for tok in tokens {
-            if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+            if let Some(px) = eval_length_px(tok, ctx) {
                 if len_ended {
                     return None;
                 }
@@ -740,7 +744,7 @@ pub(crate) fn eval_filter_list(
                 } else if args.len() == 1 {
                     let arg = &args[0];
                     let is_calc = matches!(arg, CssValue::Calc(_));
-                    let px = eval_css_qty(arg, ctx)?.to_px()?;
+                    let px = eval_length_px(arg, ctx)?;
                     if px < 0.0 && !is_calc {
                         return None;
                     }
@@ -774,11 +778,7 @@ pub(crate) fn eval_filter_list(
                     "hue-rotate(0deg)".to_owned()
                 } else if args.len() == 1 {
                     let arg = &args[0];
-                    let deg = if matches!(arg, CssValue::Number(n) if *n == 0.0) {
-                        0.0
-                    } else {
-                        eval_css_qty(arg, ctx)?.to_deg()?.to_f64_deg()
-                    };
+                    let deg = eval_angle_deg(arg, ctx, true)?.to_f64_deg();
                     format!("hue-rotate({}deg)", format_css_number(deg))
                 } else {
                     return None;
@@ -799,7 +799,7 @@ pub(crate) fn eval_filter_list(
                 let mut color = None;
                 let mut len_ended = false;
                 for tok in tokens {
-                    if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+                    if let Some(px) = eval_length_px(tok, ctx) {
                         if len_ended {
                             return None;
                         }
@@ -868,7 +868,7 @@ pub(crate) fn eval_translate(
         (LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())
     };
     let z_opt = if let Some(third) = items.get(2) {
-        let z_px = eval_css_qty(third, ctx)?.to_px()?;
+        let z_px = eval_length_px(third, ctx)?;
         Some(z_px)
     } else {
         None
@@ -952,7 +952,7 @@ pub(crate) fn eval_rotate(
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
         return Some((None, "none".to_owned()));
     }
-    if let Some(deg) = eval_css_qty(value, ctx).as_ref().and_then(EvalQty::to_deg) {
+    if let Some(deg) = eval_angle_deg(value, ctx, false) {
         return Some((
             Some(deg),
             format!("{}deg", format_css_number(deg.to_f64_deg())),
@@ -971,7 +971,7 @@ pub(crate) fn eval_rotate(
             if !matches!(lower.as_str(), "x" | "y" | "z") {
                 return None;
             }
-            let deg = eval_css_qty(ang, ctx)?.to_deg()?;
+            let deg = eval_angle_deg(ang, ctx, false)?;
             let txt = if lower == "z" {
                 format!("{}deg", format_css_number(deg.to_f64_deg()))
             } else {
@@ -983,10 +983,7 @@ pub(crate) fn eval_rotate(
             let nx = eval_css_qty(x, ctx)?.to_number()?;
             let ny = eval_css_qty(y, ctx)?.to_number()?;
             let nz = eval_css_qty(z, ctx)?.to_number()?;
-            if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
-                return None;
-            }
-            let deg = eval_css_qty(ang, ctx)?.to_deg()?;
+            let deg = eval_angle_deg(ang, ctx, false)?;
             let txt = format!(
                 "{} {} {} {}deg",
                 format_css_number(nx),
@@ -1028,7 +1025,7 @@ pub(crate) fn eval_transform_origin(
     let (xv, xt) = eval_lp(&x_val, ctx, false)?;
     let (yv, yt) = eval_lp(&y_val, ctx, false)?;
     let txt = if let Some(z_item) = z_opt {
-        let z_px = eval_css_qty(z_item, ctx)?.to_px()?;
+        let z_px = eval_length_px(z_item, ctx)?;
         if z_px.abs() >= 1e-9 {
             format!("{xt} {yt} {}", format_css_px(z_px))
         } else {
@@ -1113,7 +1110,12 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
     Some(String::new())
 }
 
-pub(crate) fn eval_content_value(value: &CssValue, facts: &Facts) -> Option<String> {
+pub(crate) fn eval_content_value(
+    value: &CssValue,
+    facts: &Facts,
+    calc_ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
         if matches!(
@@ -1185,12 +1187,12 @@ pub(crate) fn eval_content_value(value: &CssValue, facts: &Facts) -> Option<Stri
                     parts.push(escape_css_string_literal(&eval_attr_fn_raw(args, facts)?));
                 }
                 CssValue::Function { name, .. }
-                    if matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "counter" | "counters" | "url"
-                    ) =>
+                    if matches!(name.to_ascii_lowercase().as_str(), "counter" | "counters") =>
                 {
                     parts.push(serialize_css_value_raw(item));
+                }
+                CssValue::Function { .. } => {
+                    parts.push(eval_single_image_fn(item, calc_ctx, color_ctx)?);
                 }
                 _ => return None,
             }
@@ -1302,12 +1304,39 @@ pub(crate) fn format_grid_value(value: &CssValue, ctx: &CalcContext) -> String {
     }
 }
 
-pub(crate) fn format_number_or_ident(value: &CssValue, ctx: &CalcContext) -> String {
-    if let Some(EvalQty::Number(n)) = eval_css_qty(value, ctx) {
-        format_css_number(n)
-    } else {
-        serialize_css_value_raw(value).to_ascii_lowercase()
+pub(crate) fn eval_animation_iteration_count(
+    value: &CssValue,
+    ctx: &CalcContext,
+) -> Option<String> {
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
     }
+    let mut parts = Vec::with_capacity(layers.len());
+    for layer in layers {
+        if matches!(layer, CssValue::Ident(s) if s.eq_ignore_ascii_case("infinite")) {
+            parts.push("infinite".to_owned());
+            continue;
+        }
+        let is_calc = matches!(layer, CssValue::Calc(_));
+        let n = eval_css_qty(layer, ctx)?.to_number()?;
+        let clamped = if is_calc {
+            css_clamp_non_neg_unbounded(n)
+        } else if n.is_finite() && n >= 0.0 {
+            n
+        } else {
+            return None;
+        };
+        parts.push(format_css_number(clamped));
+    }
+    Some(parts.join(", "))
 }
 
 fn canonical_transform_fn_name(name: &str) -> &str {
@@ -1329,18 +1358,20 @@ fn canonical_transform_fn_name(name: &str) -> &str {
 
 pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> String {
     match value {
-        CssValue::Dimension { .. } | CssValue::Calc(_) => {
-            if let Some(EvalQty::Px(px)) = eval_css_qty(value, ctx) {
-                return format_css_px(px);
+        CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(value, ctx) {
+            Some(EvalQty::Px(px)) => format_css_px(px),
+            Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
+            Some(EvalQty::PxPercent { px, pct }) => {
+                format_length_percentage(LengthPercentage::Calc {
+                    percent: FixedPercent::from_f64_percent(pct),
+                    px: FixedPx::from_f64_px(px),
+                })
             }
-            if let Some(EvalQty::Percent(p)) = eval_css_qty(value, ctx) {
-                return format!("{}%", format_css_number(p));
-            }
-            if let Some(EvalQty::Number(n)) = eval_css_qty(value, ctx) {
-                return format_css_number(n);
-            }
-            serialize_css_value_raw(value)
-        }
+            Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
+            Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+            Some(EvalQty::Number(n)) => format_css_number(n),
+            _ => serialize_css_value_raw(value),
+        },
         CssValue::Percentage(p) => format!("{}%", format_css_number(*p)),
         CssValue::Number(n) => format_css_number(*n),
         CssValue::Function { name, args } => {

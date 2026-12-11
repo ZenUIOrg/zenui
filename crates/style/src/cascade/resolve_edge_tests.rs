@@ -654,20 +654,26 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
     assert_eq!(c3_tr.style.text.font_style, FontStyleVal::Normal);
     assert_eq!(c3_tr.style.props.cursor, CursorVal::Auto);
 
-    // `forced-colors: active` 下系统色沿继承链保留、`preserve-parent-color` 正确配对背景与未声明边框。
+    // `forced-colors: active` 下：`auto` 强制配对系统背景，`preserve-parent-color` 仅使继承 `color`
+    // 取父级 used 颜色，其余显式作者色（`color`/`background-color`）按规范与 `none` 同样保留。
     let fc_env = Environment {
         forced_colors: ForcedColorsPref::Active,
         ..Environment::full_cascade()
     };
     let fc_sheet = CompiledSheet::parse_css(
-        ".btn { color: ButtonText; }
-         .inner { forced-color-adjust: preserve-parent-color; color: red; background-color: yellow; }",
+        ".btn { color: ButtonText; background-color: yellow; }
+         .inner { forced-color-adjust: preserve-parent-color; background-color: yellow; border-top-color: initial; }
+         .inner-explicit { forced-color-adjust: preserve-parent-color; color: red; background-color: yellow; }",
         CapabilityMatrix::FULL_CASCADE,
     )
     .unwrap();
     let mut fc_tree = ElementTree::new();
     let b_id = fc_tree.add_node(None, NodeFacts::new("div").with_classes(["btn"]));
     let i_id = fc_tree.add_node(Some(b_id), NodeFacts::new("div").with_classes(["inner"]));
+    let ie_id = fc_tree.add_node(
+        Some(b_id),
+        NodeFacts::new("div").with_classes(["inner-explicit"]),
+    );
     let fc_tree = Arc::new(fc_tree);
     let b_tr = resolve_full_with_sheets(
         &[],
@@ -678,6 +684,11 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
         &Inherited::root(&fc_env),
         None,
         &fc_env,
+    );
+    assert_eq!(b_tr.style.text.color, fc_env.system_colors.button_text);
+    assert_eq!(
+        b_tr.style.paint.background_color,
+        fc_env.system_colors.button_face
     );
     let i_tr = resolve_full_with_sheets(
         &[],
@@ -692,11 +703,26 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
     assert_eq!(i_tr.style.text.color, fc_env.system_colors.button_text);
     assert_eq!(
         i_tr.style.paint.background_color,
-        fc_env.system_colors.button_face
+        ColorRgba::new(255, 255, 0, 255)
     );
     assert_eq!(
         i_tr.style.paint.border_color.top,
         fc_env.system_colors.button_text
+    );
+    let ie_tr = resolve_full_with_sheets(
+        &[],
+        &[],
+        &[&fc_sheet],
+        &[],
+        &Facts::in_tree(Arc::clone(&fc_tree), ie_id),
+        &Inherited::from_parent(&b_tr.style),
+        Some(&b_tr.style),
+        &fc_env,
+    );
+    assert_eq!(ie_tr.style.text.color, ColorRgba::new(255, 0, 0, 255));
+    assert_eq!(
+        ie_tr.style.paint.background_color,
+        ColorRgba::new(255, 255, 0, 255)
     );
 }
 

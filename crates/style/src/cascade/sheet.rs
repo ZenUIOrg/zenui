@@ -5,7 +5,7 @@
 //! [`SheetBuilder`] 承载统一解析器产出的已排序规则、`@property` 登记与层次化 `@layer`
 //! 顺序表，避免测试或临时解析污染全局驻留池。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -303,62 +303,51 @@ pub(crate) struct LayerRankTable {
 }
 
 impl LayerRankTable {
-    /// 从 `ParsedSheet::layer_order` 按未转义 `.` 切分构造层次树并做后序遍历分配名次。
+    /// 从 `ParsedSheet::layer_order` 按未转义 `.` 切分构造层次树并做迭代后序遍历分配名次
+    /// （零递归调用栈，避免深层点分 `@layer` 栈溢出与二次方前缀拼接开销）。
     pub(crate) fn from_layer_order(order: &[String]) -> Self {
         #[derive(Default)]
-        struct Node {
-            full_name: String,
-            children: Vec<String>,
+        struct TrieNode {
+            full_name: Option<String>,
+            children: Vec<usize>,
         }
-        let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-        let mut roots: Vec<String> = Vec::new();
+        let mut nodes: Vec<TrieNode> = vec![TrieNode::default()];
+        let mut edges: HashMap<(usize, String), usize> = HashMap::new();
         for full in order {
-            let segments = split_unescaped_dots(full);
-            let mut prefix = String::new();
-            let mut parent: Option<String> = None;
-            for seg in segments {
-                if !prefix.is_empty() {
-                    prefix.push('.');
+            let mut cur = 0usize;
+            for seg in split_unescaped_dots(full) {
+                if let Some(&child_idx) = edges.get(&(cur, seg.clone())) {
+                    cur = child_idx;
+                } else {
+                    let child_idx = nodes.len();
+                    nodes.push(TrieNode::default());
+                    nodes[cur].children.push(child_idx);
+                    edges.insert((cur, seg), child_idx);
+                    cur = child_idx;
                 }
-                prefix.push_str(&seg);
-                let current = prefix.clone();
-                if !nodes.contains_key(&current) {
-                    nodes.insert(
-                        current.clone(),
-                        Node {
-                            full_name: current.clone(),
-                            children: Vec::new(),
-                        },
-                    );
-                    if let Some(ref p) = parent {
-                        if let Some(parent_node) = nodes.get_mut(p) {
-                            parent_node.children.push(current.clone());
-                        }
-                    } else {
-                        roots.push(current.clone());
-                    }
-                }
-                parent = Some(current);
+            }
+            if cur != 0 && nodes[cur].full_name.is_none() {
+                nodes[cur].full_name = Some(full.clone());
             }
         }
         let mut normal_ranks = BTreeMap::new();
         let mut next_rank = 0u32;
-        fn postorder(
-            key: &str,
-            nodes: &BTreeMap<String, Node>,
-            ranks: &mut BTreeMap<String, u32>,
-            next: &mut u32,
-        ) {
-            if let Some(node) = nodes.get(key) {
-                for child in &node.children {
-                    postorder(child, nodes, ranks, next);
-                }
-                ranks.insert(node.full_name.clone(), *next);
-                *next += 1;
-            }
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(nodes.len());
+        for &root in nodes[0].children.iter().rev() {
+            stack.push((root, false));
         }
-        for root in &roots {
-            postorder(root, &nodes, &mut normal_ranks, &mut next_rank);
+        while let Some((idx, visited)) = stack.pop() {
+            if visited {
+                if let Some(name) = nodes[idx].full_name.take() {
+                    normal_ranks.insert(name, next_rank);
+                    next_rank = next_rank.saturating_add(1);
+                }
+            } else {
+                stack.push((idx, true));
+                for &child in nodes[idx].children.iter().rev() {
+                    stack.push((child, false));
+                }
+            }
         }
         Self {
             normal_ranks,
@@ -412,10 +401,11 @@ impl OriginLayerTable {
         ];
         for (origin_idx, sheets) in origin_slices.iter().enumerate() {
             let mut merged_order = Vec::new();
+            let mut seen_layers: HashSet<String> = HashSet::new();
             for (sheet_idx, sheet) in sheets.iter().enumerate() {
                 for raw in &sheet.data.layer_order {
                     let qualified = qualify_layer_for_sheet(origin_idx, sheet_idx, raw);
-                    if !merged_order.contains(&qualified) {
+                    if seen_layers.insert(qualified.clone()) {
                         merged_order.push(qualified);
                     }
                 }
@@ -664,7 +654,9 @@ pub struct SheetBuilder {
     properties: Vec<CompiledPropertyRule>,
     keyframes: Vec<KeyframesDef>,
     hooks: Vec<String>,
+    hooks_seen: HashSet<String>,
     layer_order: Vec<String>,
+    layer_order_seen: HashSet<String>,
     next_auto_order: u32,
     next_insertion_seq: u32,
     anon_batch_seq: u32,
@@ -686,7 +678,9 @@ impl SheetBuilder {
             properties: Vec::new(),
             keyframes: Vec::new(),
             hooks: Vec::new(),
+            hooks_seen: HashSet::new(),
             layer_order: Vec::new(),
+            layer_order_seen: HashSet::new(),
             next_auto_order: 0,
             next_insertion_seq: 0,
             anon_batch_seq: 0,
@@ -757,12 +751,12 @@ impl SheetBuilder {
         self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
         for layer in parsed.layer_order {
             let qualified = qualify_builder_anon_layer(&layer, batch_id);
-            if !self.layer_order.contains(&qualified) {
+            if self.layer_order_seen.insert(qualified.clone()) {
                 self.layer_order.push(qualified);
             }
         }
         for hook in parsed.hooks {
-            if !self.hooks.contains(&hook) {
+            if self.hooks_seen.insert(hook.clone()) {
                 self.hooks.push(hook);
             }
         }

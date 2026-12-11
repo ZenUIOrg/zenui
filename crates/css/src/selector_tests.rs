@@ -163,3 +163,55 @@ fn full_cascade_parses_webkit_details_marker() {
         Some(PseudoElement::Other("-webkit-details-marker".to_owned()))
     );
 }
+
+#[test]
+fn selectors_4_nth_child_of_and_strict_supports_selector() {
+    let nth = parse_complex_selector(
+        ":nth-child(2n+1 of .x, #hero)",
+        SelectorProfile::FullCascade,
+    )
+    .expect("parse :nth-child(... of S)");
+    // 特异性为 (0, 1, 0) + max(spec(S)) = (0, 1, 0) + (1, 0, 0) = (1, 1, 0)。
+    assert_eq!(nth.specificity().as_array(), [1, 1, 0]);
+    let mut hooks = Vec::new();
+    nth.collect_class_hooks(&mut hooks);
+    assert_eq!(hooks, vec!["x".to_owned()]);
+
+    let nth_last =
+        parse_complex_selector(":nth-last-child(2 of .a, .b)", SelectorProfile::FullCascade)
+            .expect("parse :nth-last-child(... of S)");
+    assert_eq!(nth_last.specificity().as_array(), [0, 2, 0]);
+
+    // `of S` 按非容错语义解析，拒绝未知伪类、空列表、伪元素、`:nth-of-type(... of ...)` 及受限档位。
+    for bad in [
+        ":nth-child(1 of .x, :unknown-bad)",
+        ":nth-child(1 of )",
+        ":nth-child(1 of .x::before)",
+        ":nth-of-type(1 of .x)",
+    ] {
+        assert!(
+            parse_complex_selector(bad, SelectorProfile::FullCascade).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+    assert!(parse_complex_selector(":nth-child(2n+1 of .x)", SelectorProfile::Restricted).is_err());
+
+    // 嵌套规则中 `of S` 内的 `&` 正确展开。
+    let parsed = crate::parser::parse_stylesheet(
+        ".card { &:nth-child(2n+1 of &.active) { color: red; } }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("nested :nth-child(... of &)");
+    assert_eq!(parsed.rules.len(), 1);
+
+    // `@supports selector(...)` 严格入口：`:dir(up)` / `::marker` / `:-moz-focusring` 合法，未知伪元素/厂商伪类拒绝。
+    assert!(parse_complex_selector_unforgiving(":dir(up)", SelectorProfile::FullCascade).is_ok());
+    assert!(parse_complex_selector_unforgiving("::marker", SelectorProfile::FullCascade).is_ok());
+    assert!(
+        parse_complex_selector_unforgiving(":-moz-focusring", SelectorProfile::FullCascade).is_ok()
+    );
+    assert!(parse_complex_selector_unforgiving("::bogus", SelectorProfile::FullCascade).is_err());
+    assert!(
+        parse_complex_selector_unforgiving(":-webkit-bogus", SelectorProfile::FullCascade).is_err()
+    );
+}

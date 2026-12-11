@@ -15,16 +15,13 @@ use super::computed::{
 use super::resolve_apply_eval::eval_lp;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_to_4;
-use super::types::{FixedPercent, FixedPx, LengthPercentage};
+use super::types::{DeferredMathNode, FixedPercent, FixedPx, LengthPercentage, MathLengthId};
 
-fn eval_single_background_image(
+pub(crate) fn eval_single_image_fn(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
 ) -> Option<String> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some("none".to_owned());
-    }
     let CssValue::Function { name, args } = value else {
         return None;
     };
@@ -47,14 +44,15 @@ fn eval_single_background_image(
     if !is_linear && !is_radial && !is_conic {
         return None;
     }
-    if args.len() < 2 {
+    if args.is_empty() {
         return None;
     }
     let mut parts = Vec::with_capacity(args.len());
     let mut stop_start = 0usize;
-    let has_prelude = (is_linear && is_gradient_direction_arg(&args[0]))
-        || (is_radial && is_radial_prelude_arg(&args[0], color_ctx))
-        || (is_conic && is_conic_prelude_arg(&args[0]));
+    let has_prelude = args.len() >= 2
+        && ((is_linear && is_gradient_direction_arg(&args[0]))
+            || (is_radial && is_radial_prelude_arg(&args[0], color_ctx))
+            || (is_conic && is_conic_prelude_arg(&args[0])));
     if has_prelude {
         let pre_txt = format_gradient_prelude(&args[0], ctx);
         if !pre_txt.is_empty() {
@@ -63,7 +61,7 @@ fn eval_single_background_image(
         stop_start = 1;
     }
     let stop_args = &args[stop_start..];
-    if stop_args.len() < 2 {
+    if stop_args.is_empty() {
         return None;
     }
     let mut prev_was_hint = false;
@@ -80,6 +78,17 @@ fn eval_single_background_image(
         }
     }
     Some(format!("{lower}({})", parts.join(", ")))
+}
+
+fn eval_single_background_image(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some("none".to_owned());
+    }
+    eval_single_image_fn(value, ctx, color_ctx)
 }
 
 pub(crate) fn eval_background_image(
@@ -204,10 +213,12 @@ fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
 
 fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
     if is_conic {
+        if matches!(pos, CssValue::Number(n) if *n == 0.0) {
+            return Some("0deg".to_owned());
+        }
         match eval_css_qty(pos, ctx)? {
             EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
             EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
-            EvalQty::Number(0.0) => Some("0deg".to_owned()),
             _ => None,
         }
     } else {
@@ -321,7 +332,15 @@ fn eval_single_bg_position_axis(
                         };
                         Some((calc_lp, format_length_percentage(calc_lp)))
                     }
-                    LengthPercentage::Math(_) => Some((lp, format!("calc(100% - {txt})"))),
+                    LengthPercentage::Math(id) => {
+                        let inner = id.clone_node()?;
+                        let sub = DeferredMathNode::Sub(
+                            Box::new(DeferredMathNode::Percent(FixedPercent::HUNDRED)),
+                            Box::new(inner),
+                        );
+                        let new_lp = MathLengthId::try_intern(sub).map(LengthPercentage::Math)?;
+                        Some((new_lp, format_length_percentage(new_lp)))
+                    }
                 }
             } else {
                 None
@@ -466,6 +485,7 @@ pub(crate) fn eval_background_box_list(
             "padding-box" => BackgroundBoxVal::PaddingBox,
             "content-box" => BackgroundBoxVal::ContentBox,
             "text" if allow_text => BackgroundBoxVal::Text,
+            "border-area" if allow_text => BackgroundBoxVal::BorderArea,
             _ => return None,
         };
         if first.is_none() {
@@ -591,6 +611,9 @@ pub(crate) fn eval_font_style(
                 return None;
             }
             let deg = css_clamp_f64(raw_deg, -90.0, 90.0);
+            if deg.abs() < 1e-9 {
+                return Some((FontStyleVal::Normal, "normal".to_owned()));
+            }
             Some((
                 FontStyleVal::Oblique,
                 format!("oblique {}deg", format_css_number(deg)),

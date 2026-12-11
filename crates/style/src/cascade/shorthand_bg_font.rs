@@ -329,6 +329,7 @@ fn parse_single_background_layer(
     let mut seen_attachment = false;
     let mut seen_pos = false;
     let mut box_count = 0u8;
+    let mut seen_clip_only = false;
 
     let mut i = 0;
     while i < items.len() {
@@ -383,15 +384,32 @@ fn parse_single_background_layer(
                 "border-box" | "padding-box" | "content-box"
             )
         {
-            if box_count == 0 {
+            if seen_clip_only {
+                if box_count == 0 {
+                    origin = item.clone();
+                    box_count = 1;
+                } else {
+                    return None;
+                }
+            } else if box_count == 0 {
                 origin = item.clone();
                 clip = item.clone();
+                box_count = 1;
             } else if box_count == 1 {
                 clip = item.clone();
+                box_count = 2;
             } else {
                 return None;
             }
-            box_count += 1;
+            i += 1;
+        } else if let CssValue::Ident(s) = item
+            && matches!(s.to_ascii_lowercase().as_str(), "text" | "border-area")
+        {
+            if seen_clip_only || box_count >= 2 {
+                return None;
+            }
+            seen_clip_only = true;
+            clip = item.clone();
             i += 1;
         } else if is_bg_position_item(item) {
             if seen_pos {
@@ -467,6 +485,7 @@ fn is_font_size_token(v: &CssValue) -> bool {
             value.is_finite() && *value >= 0.0 && is_length_unit(unit)
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
+        CssValue::Number(n) => *n == 0.0,
         CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),

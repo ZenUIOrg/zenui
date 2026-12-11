@@ -198,7 +198,11 @@ impl CompoundSelector {
                     }
                 }
                 SimpleSelector::PseudoClass(
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list),
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::NthChildOf(_, list)
+                    | PseudoClass::NthLastChildOf(_, list),
                 ) => {
                     for selector in list {
                         selector.collect_class_hooks_into(out, seen);
@@ -296,6 +300,8 @@ pub enum TextDirection {
     Ltr,
     /// 从右到左。
     Rtl,
+    /// CSS Selectors 4 在 `FullCascade` 下合法但永不匹配已知书写方向的其它 `<ident>`（如 `:dir(up)`）。
+    Other,
 }
 
 /// `:nth-*(An+B)` 的线性位置公式。
@@ -415,8 +421,12 @@ pub enum PseudoClass {
     OnlyOfType,
     /// `:nth-child(An+B)`
     NthChild(AnPlusB),
+    /// `:nth-child(An+B of S)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    NthChildOf(AnPlusB, Vec<ComplexSelector>),
     /// `:nth-last-child(An+B)`
     NthLastChild(AnPlusB),
+    /// `:nth-last-child(An+B of S)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    NthLastChildOf(AnPlusB, Vec<ComplexSelector>),
     /// `:nth-of-type(An+B)`
     NthOfType(AnPlusB),
     /// `:nth-last-of-type(An+B)`
@@ -443,6 +453,14 @@ impl PseudoClass {
                 .map(ComplexSelector::specificity)
                 .max()
                 .unwrap_or(Specificity::ZERO),
+            Self::NthChildOf(_, list) | Self::NthLastChildOf(_, list) => {
+                Specificity::CLASS
+                    + list
+                        .iter()
+                        .map(ComplexSelector::specificity)
+                        .max()
+                        .unwrap_or(Specificity::ZERO)
+            }
             Self::Has(list) => list
                 .iter()
                 .map(|rel| rel.selector.specificity())
@@ -544,7 +562,16 @@ pub fn parse_complex_selector_unforgiving(
     input: &str,
     profile: SelectorProfile,
 ) -> Result<ComplexSelector, ParseError> {
-    let list = parse_selector_list_unforgiving(input, profile)?;
+    let tokens = tokenize(input)?;
+    let mut parser = SelectorParser::new_strict_supports(&tokens, profile);
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
     if list.selectors.len() != 1 {
         return Err(ParseError::new("expected a single selector without `,`", 0));
     }
@@ -607,6 +634,7 @@ struct SelectorParser<'a> {
     in_has: bool,
     depth: usize,
     forgiving: bool,
+    strict_known_pseudos: bool,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -632,6 +660,21 @@ impl<'a> SelectorParser<'a> {
         depth: usize,
         forgiving: bool,
     ) -> Self {
+        Self::new_full(tokens, profile, in_has, depth, forgiving, false)
+    }
+
+    fn new_strict_supports(tokens: &'a [SpannedToken], profile: SelectorProfile) -> Self {
+        Self::new_full(tokens, profile, false, 0, false, true)
+    }
+
+    fn new_full(
+        tokens: &'a [SpannedToken],
+        profile: SelectorProfile,
+        in_has: bool,
+        depth: usize,
+        forgiving: bool,
+        strict_known_pseudos: bool,
+    ) -> Self {
         Self {
             tokens,
             pos: 0,
@@ -639,6 +682,7 @@ impl<'a> SelectorParser<'a> {
             in_has,
             depth,
             forgiving,
+            strict_known_pseudos,
         }
     }
 
@@ -1016,7 +1060,9 @@ impl<'a> SelectorParser<'a> {
             "placeholder" => Ok(PseudoElement::Placeholder),
             "selection" => Ok(PseudoElement::Selection),
             other => {
-                if self.profile == SelectorProfile::FullCascade {
+                if self.profile == SelectorProfile::FullCascade
+                    && (!self.strict_known_pseudos || is_known_full_cascade_pseudo_element(other))
+                {
                     Ok(PseudoElement::Other(other.to_owned()))
                 } else {
                     Err(ParseError::new(
@@ -1078,7 +1124,8 @@ impl<'a> SelectorParser<'a> {
                 "only-of-type" => Ok(PseudoClass::OnlyOfType),
                 other
                     if self.profile == SelectorProfile::FullCascade
-                        && (other.starts_with("-moz-") || other.starts_with("-webkit-")) =>
+                        && (other.starts_with("-moz-") || other.starts_with("-webkit-"))
+                        && (!self.strict_known_pseudos || is_known_vendor_pseudo_class(other)) =>
                 {
                     Ok(PseudoClass::Vendor(other.to_owned()))
                 }
@@ -1141,12 +1188,13 @@ impl<'a> SelectorParser<'a> {
                                 PseudoClass::Where(surviving)
                             });
                         }
-                        let mut sub = SelectorParser::new_with_forgiving(
+                        let mut sub = SelectorParser::new_full(
                             inner,
                             self.profile,
                             self.in_has,
                             self.depth + 1,
                             self.forgiving,
+                            self.strict_known_pseudos,
                         );
                         let list = sub.parse_list()?;
                         sub.skip_ws();
@@ -1191,26 +1239,89 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = SelectorParser::new_with_forgiving(
+                        let mut sub = SelectorParser::new_full(
                             inner,
                             self.profile,
                             true,
                             self.depth + 1,
                             self.forgiving,
+                            self.strict_known_pseudos,
                         );
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
-                    "nth-child" => Ok(PseudoClass::NthChild(parse_an_plus_b(inner, offset)?)),
-                    "nth-last-child" => {
-                        Ok(PseudoClass::NthLastChild(parse_an_plus_b(inner, offset)?))
+                    "nth-child" | "nth-last-child" => {
+                        let is_last = lower == "nth-last-child";
+                        if let Some((ab_tokens, sel_tokens)) = split_nth_of_clause(inner) {
+                            if self.profile != SelectorProfile::FullCascade {
+                                return Err(ParseError::new(
+                                    format!(
+                                        "`:{lower}(… of …)` is outside the restricted selector profile"
+                                    ),
+                                    offset,
+                                ));
+                            }
+                            if self.depth >= MAX_SELECTOR_DEPTH {
+                                return Err(ParseError::new(
+                                    "selector nesting exceeds maximum depth",
+                                    offset,
+                                ));
+                            }
+                            let ab = parse_an_plus_b(ab_tokens, offset)?;
+                            // CSS Selectors 4: `of <complex-selector-list>` 按非容错语义解析，且禁止伪元素与空列表。
+                            let mut sub = SelectorParser::new_full(
+                                sel_tokens,
+                                self.profile,
+                                self.in_has,
+                                self.depth + 1,
+                                false,
+                                self.strict_known_pseudos,
+                            );
+                            let list = sub.parse_list()?;
+                            sub.skip_ws();
+                            if let Some(extra) = sub.peek() {
+                                return Err(ParseError::new(
+                                    format!("unexpected token in `:{lower}(… of …)`"),
+                                    extra.span.offset,
+                                ));
+                            }
+                            if list.selectors.is_empty() {
+                                return Err(ParseError::new(
+                                    format!("empty selector list after `of` in `:{lower}(…)`"),
+                                    offset,
+                                ));
+                            }
+                            for sel in &list.selectors {
+                                if selector_contains_pseudo_element(sel) {
+                                    return Err(ParseError::new(
+                                        format!(
+                                            "pseudo-elements are not allowed inside `:{lower}(… of …)`"
+                                        ),
+                                        offset,
+                                    ));
+                                }
+                            }
+                            Ok(if is_last {
+                                PseudoClass::NthLastChildOf(ab, list.selectors)
+                            } else {
+                                PseudoClass::NthChildOf(ab, list.selectors)
+                            })
+                        } else {
+                            let ab = parse_an_plus_b(inner, offset)?;
+                            Ok(if is_last {
+                                PseudoClass::NthLastChild(ab)
+                            } else {
+                                PseudoClass::NthChild(ab)
+                            })
+                        }
                     }
                     "nth-of-type" => Ok(PseudoClass::NthOfType(parse_an_plus_b(inner, offset)?)),
                     "nth-last-of-type" => {
                         Ok(PseudoClass::NthLastOfType(parse_an_plus_b(inner, offset)?))
                     }
                     "dir" => {
-                        let dir = parse_dir(inner, offset)?;
+                        let dir =
+                            parse_dir(inner, offset, self.profile == SelectorProfile::FullCascade)?;
                         Ok(PseudoClass::Dir(dir))
                     }
                     other => Err(ParseError::new(
@@ -1306,7 +1417,10 @@ impl<'a> SelectorParser<'a> {
     }
 }
 
-use crate::selector_an_plus_b::{parse_an_plus_b, parse_dir, split_top_level_commas};
+use crate::selector_an_plus_b::{
+    is_known_full_cascade_pseudo_element, is_known_vendor_pseudo_class, parse_an_plus_b, parse_dir,
+    split_nth_of_clause, split_top_level_commas,
+};
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
     sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())

@@ -13,8 +13,8 @@ use zenui_css::value::{
 };
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_saturate_i32, eval_css_qty, format_css_number, format_css_px,
-    format_length_percentage,
+    CalcContext, EvalQty, css_saturate_i32, eval_angle_deg, eval_css_qty, eval_length_px,
+    eval_time_ms, format_css_number, format_css_px, format_length_percentage,
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
@@ -23,7 +23,7 @@ use super::capability_calc::{
     is_non_negative_length_value, is_number_or_percentage, top_level_numbers_are_integers,
     value_contains_var,
 };
-use super::capability_images::{is_image_value, is_url_value};
+use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
 use super::color_eval::{ColorEvalCtx, color_space_css_name, eval_css_color};
 use super::property::PropertyId;
@@ -525,7 +525,7 @@ fn matches_single_syntax_type(
     dt: &SyntaxDataType,
     v: &CssValue,
     allow_relative_lengths: bool,
-    allow_all_transforms: bool,
+    full_cascade: bool,
 ) -> bool {
     match dt {
         SyntaxDataType::Length => match v {
@@ -540,13 +540,26 @@ fn matches_single_syntax_type(
             CssValue::Number(n) => *n == 0.0,
             CssValue::Calc(expr) => {
                 (allow_relative_lengths || !calc_has_relative_length_unit(expr))
-                    && check_calc_type(expr, CalcExpected::Length, false)
+                    && if full_cascade {
+                        eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_px().is_some())
+                    } else {
+                        check_calc_type(expr, CalcExpected::Length, false)
+                    }
             }
             _ => false,
         },
         SyntaxDataType::Percentage => match v {
             CssValue::Percentage(p) => p.is_finite(),
-            CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Percentage),
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| matches!(q, EvalQty::Percent(_)))
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Percentage)
+                }
+            }
             _ => false,
         },
         SyntaxDataType::LengthPercentage => {
@@ -554,41 +567,78 @@ fn matches_single_syntax_type(
                 &SyntaxDataType::Length,
                 v,
                 allow_relative_lengths,
-                allow_all_transforms,
+                full_cascade,
             ) || matches_single_syntax_type(
                 &SyntaxDataType::Percentage,
                 v,
                 allow_relative_lengths,
-                allow_all_transforms,
+                full_cascade,
             ) || matches!(
                 v,
                 CssValue::Calc(expr)
                     if (allow_relative_lengths || !calc_has_relative_length_unit(expr))
-                        && check_calc_type(expr, CalcExpected::LengthPercentage, false)
+                        && if full_cascade {
+                            eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                                .is_some_and(|q| q.to_length_percentage().is_some())
+                        } else {
+                            check_calc_type(expr, CalcExpected::LengthPercentage, false)
+                        }
             )
         }
         SyntaxDataType::Number => match v {
             CssValue::Number(n) => n.is_finite(),
-            CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Number),
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_number().is_some())
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Number)
+                }
+            }
             _ => false,
         },
         SyntaxDataType::Integer => match v {
             CssValue::Number(n) => n.is_finite() && n.fract() == 0.0,
-            CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Number),
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_number().is_some())
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Number)
+                }
+            }
             _ => false,
         },
         SyntaxDataType::Angle => match v {
             CssValue::Dimension { value, unit } => {
                 value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
             }
-            CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Angle),
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_deg().is_some())
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Angle)
+                }
+            }
             _ => false,
         },
         SyntaxDataType::Time => match v {
             CssValue::Dimension { value, unit } => {
                 value.is_finite() && matches!(unit, Unit::S | Unit::Ms)
             }
-            CssValue::Calc(expr) => is_finite_calc_expected(expr, CalcExpected::Time),
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_ms().is_some())
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Time)
+                }
+            }
             _ => false,
         },
         SyntaxDataType::Resolution => matches!(
@@ -598,19 +648,31 @@ fn matches_single_syntax_type(
                     && *value >= 0.0
                     && matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
         ),
-        SyntaxDataType::Color => is_color_value(v),
+        SyntaxDataType::Color => {
+            if full_cascade {
+                super::decl_validate::is_color(v)
+            } else {
+                is_color_value(v)
+            }
+        }
         SyntaxDataType::Url => is_url_value(v),
-        SyntaxDataType::Image => is_image_value(v),
+        SyntaxDataType::Image => {
+            if full_cascade {
+                is_full_cascade_image_value(v)
+            } else {
+                is_image_value(v)
+            }
+        }
         SyntaxDataType::TransformFunction => {
-            if allow_all_transforms {
-                is_any_transform_fn(v)
+            if full_cascade {
+                super::decl_validate_fn::is_full_cascade_transform_fn(v)
             } else {
                 is_s01_2d_transform_fn(v)
             }
         }
         SyntaxDataType::TransformList => {
-            let pred = if allow_all_transforms {
-                is_any_transform_fn
+            let pred: fn(&CssValue) -> bool = if full_cascade {
+                super::decl_validate_fn::is_full_cascade_transform_fn
             } else {
                 is_s01_2d_transform_fn
             };
@@ -635,7 +697,7 @@ fn matches_syntax_component(
     val: &CssValue,
     raw: &str,
     allow_relative_lengths: bool,
-    allow_all_transforms: bool,
+    full_cascade: bool,
 ) -> bool {
     if let SyntaxDataType::LiteralIdent(expected) = &comp.data_type {
         return matches_literal_ident_component(expected, comp.multiplier, raw);
@@ -644,12 +706,9 @@ fn matches_syntax_component(
         return false;
     }
     match comp.multiplier {
-        SyntaxMultiplier::Single => matches_single_syntax_type(
-            &comp.data_type,
-            val,
-            allow_relative_lengths,
-            allow_all_transforms,
-        ),
+        SyntaxMultiplier::Single => {
+            matches_single_syntax_type(&comp.data_type, val, allow_relative_lengths, full_cascade)
+        }
         SyntaxMultiplier::Plus => match val {
             CssValue::List {
                 separator: ListSeparator::Space,
@@ -661,7 +720,7 @@ fn matches_syntax_component(
                             &comp.data_type,
                             item,
                             allow_relative_lengths,
-                            allow_all_transforms,
+                            full_cascade,
                         )
                     })
             }
@@ -674,7 +733,7 @@ fn matches_syntax_component(
                 &comp.data_type,
                 other,
                 allow_relative_lengths,
-                allow_all_transforms,
+                full_cascade,
             ),
         },
         SyntaxMultiplier::Hash => match val {
@@ -688,7 +747,7 @@ fn matches_syntax_component(
                             &comp.data_type,
                             item,
                             allow_relative_lengths,
-                            allow_all_transforms,
+                            full_cascade,
                         )
                     })
             }
@@ -697,7 +756,7 @@ fn matches_syntax_component(
                 &comp.data_type,
                 other,
                 allow_relative_lengths,
-                allow_all_transforms,
+                full_cascade,
             ),
         },
     }
@@ -927,7 +986,7 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
     }
 }
 
-/// 检测记号流中是否含依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`/`lh`）。
+/// 检测记号流中是否含仅依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`）。
 pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -938,25 +997,21 @@ pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
             CssToken::Dimension { unit, .. }
                 if matches!(
                     unit.to_ascii_lowercase().as_str(),
-                    "em" | "ex" | "ch" | "cap" | "ic" | "lh"
+                    "em" | "ex" | "ch" | "cap" | "ic"
                 )
         )
     })
 }
 
-/// 检测记号流中是否含任何受系统 `text_scale` 影响的字体相对长度单位（含 `rem`/`rlh` 与 `em` 系列）。
-pub(crate) fn contains_text_scaled_unit(raw: &str) -> bool {
+/// 检测记号流中是否含依赖本元素计算 `line-height` 的 `lh` 单位。
+pub(crate) fn contains_lh_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
     };
     tokens.iter().any(|t| {
         matches!(
             &t.token,
-            CssToken::Dimension { unit, .. }
-                if matches!(
-                    unit.to_ascii_lowercase().as_str(),
-                    "rem" | "rlh" | "em" | "ex" | "ch" | "cap" | "ic" | "lh"
-                )
+            CssToken::Dimension { unit, .. } if unit.eq_ignore_ascii_case("lh")
         )
     })
 }
@@ -1223,26 +1278,29 @@ fn format_validated_syntax_value(
     match syntax {
         PropertySyntax::Universal => Some(raw.to_owned()),
         PropertySyntax::Length => {
-            let px = eval_css_qty(val, calc)?.to_px()?;
+            let px = eval_length_px(val, calc)?;
             Some(format_css_px(px))
         }
         PropertySyntax::Percentage => match eval_css_qty(val, calc)? {
             EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
             _ => None,
         },
-        PropertySyntax::LengthPercentage => match eval_css_qty(val, calc)? {
-            EvalQty::Px(px) => Some(format_css_px(px)),
-            EvalQty::Number(0.0) => Some("0px".to_owned()),
-            EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
-            EvalQty::PxPercent { px, pct } => {
-                Some(format_length_percentage(LengthPercentage::Calc {
-                    percent: FixedPercent::from_f64_percent(pct),
-                    px: FixedPx::from_f64_px(px),
-                }))
+        PropertySyntax::LengthPercentage => {
+            let is_calc = matches!(val, CssValue::Calc(_));
+            match eval_css_qty(val, calc)? {
+                EvalQty::Px(px) => Some(format_css_px(px)),
+                EvalQty::Number(0.0) if !is_calc => Some("0px".to_owned()),
+                EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
+                EvalQty::PxPercent { px, pct } => {
+                    Some(format_length_percentage(LengthPercentage::Calc {
+                        percent: FixedPercent::from_f64_percent(pct),
+                        px: FixedPx::from_f64_px(px),
+                    }))
+                }
+                EvalQty::DeferredMath(node) => Some(node.to_css_string()),
+                _ => None,
             }
-            EvalQty::DeferredMath(node) => Some(node.to_css_string()),
-            _ => None,
-        },
+        }
         PropertySyntax::Color => {
             let collapsed = collapse_light_dark_ast(val, color_ctx)?;
             let c = eval_css_color(&collapsed, color_ctx)?;
@@ -1268,11 +1326,11 @@ fn format_validated_syntax_value(
             _ => None,
         },
         PropertySyntax::Angle => {
-            let d = eval_css_qty(val, calc)?.to_deg()?;
+            let d = eval_angle_deg(val, calc, false)?;
             Some(format!("{}deg", format_css_number(d.to_f64_deg())))
         }
         PropertySyntax::Time => {
-            let ms = eval_css_qty(val, calc)?.to_ms()?;
+            let ms = eval_time_ms(val, calc)?;
             Some(format!(
                 "{}s",
                 format_css_number(f64::from(ms.millis()) / 1000.0)

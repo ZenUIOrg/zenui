@@ -9,8 +9,9 @@
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
-use super::capability_calc::{top_level_numbers_are_integers, value_contains_var};
+use super::capability_calc::value_contains_var;
 use super::decl_validate::is_valid_shorthand_component;
+use super::decl_validate_fn::{steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints};
 use super::property::StandardProperty;
 use super::resolve_custom::reparse_substituted_value;
 use super::shorthand_bg_font::{
@@ -307,10 +308,22 @@ pub(crate) fn expand_shorthand_after_var(
     if value_contains_var(&val) {
         return None;
     }
+    if shorthand == StandardProperty::Columns
+        && !top_level_non_zero_numbers_are_ints(substituted_text, true)
+    {
+        return None;
+    }
     if matches!(
         shorthand,
-        StandardProperty::Columns | StandardProperty::GridColumn | StandardProperty::GridRow
-    ) && !top_level_numbers_are_integers(substituted_text)
+        StandardProperty::GridColumn | StandardProperty::GridRow
+    ) && !top_level_non_zero_numbers_are_ints(substituted_text, false)
+    {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::Animation | StandardProperty::Transition
+    ) && !steps_args_have_strict_ints(substituted_text)
     {
         return None;
     }

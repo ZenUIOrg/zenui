@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use zenui_css::parser::parse_inline_style;
 
-use super::calc_eval::CalcContext;
+use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::computed::{ComputedStyle, Inherited};
 use super::facts::Environment;
@@ -43,26 +43,37 @@ pub(crate) fn compute_used_color_scheme(
     }
 }
 
-/// 从继承上下文重建父级全精度 `color`（优先保留系统色与非 sRGB 全精度文本）。
-pub(crate) fn parent_evaluated_color(
+/// 从指定颜色三元组重建全精度 [`EvaluatedColor`]（优先保留系统色与非 sRGB 文本）。
+pub(crate) fn evaluated_color_from_parts(
+    rgba: super::types::ColorRgba,
+    css: Option<&str>,
+    sys: Option<CascadeSystemColor>,
     inherited: &Inherited,
     env: &Environment,
     used_color_scheme: ColorSchemePref,
 ) -> EvaluatedColor {
-    if let Some(sys) = inherited.color_system {
+    if let Some(sys) = sys {
         return EvaluatedColor::System(sys, env.system_colors.get(sys));
     }
-    if let Some(ref css) = inherited.color_css
+    if let Some(css) = css
         && let Ok(parsed) = parse_inline_style(&format!("color: {css}"))
         && let Some(decl) = parsed.first()
     {
         let ctx = ColorEvalCtx {
-            current_color: EvaluatedColor::from_rgba8(inherited.color),
+            current_color: EvaluatedColor::from_rgba8(rgba),
             system_colors: env.system_colors,
             used_color_scheme,
             calc: CalcContext {
                 root_font_size_px: env.scaled_root_font_size().to_f64_px(),
                 elem_font_size_px: inherited.font_size.to_f64_px(),
+                root_line_height_px: inherited.root_line_height_px.map_or_else(
+                    || env.scaled_root_font_size().to_f64_px() * 1.2,
+                    FixedPx::to_f64_px,
+                ),
+                elem_line_height_px: computed_line_height_px(
+                    inherited.line_height,
+                    inherited.font_size.to_f64_px(),
+                ),
                 viewport_width_px: env.viewport_width.to_f64_px(),
                 viewport_height_px: env.viewport_height.to_f64_px(),
                 text_scale: env.text_scale.to_f64(),
@@ -74,7 +85,23 @@ pub(crate) fn parent_evaluated_color(
             return c;
         }
     }
-    EvaluatedColor::from_rgba8(inherited.color)
+    EvaluatedColor::from_rgba8(rgba)
+}
+
+/// 从继承上下文重建父级全精度 `color`（优先保留系统色与非 sRGB 全精度文本）。
+pub(crate) fn parent_evaluated_color(
+    inherited: &Inherited,
+    env: &Environment,
+    used_color_scheme: ColorSchemePref,
+) -> EvaluatedColor {
+    evaluated_color_from_parts(
+        inherited.color,
+        inherited.color_css.as_deref(),
+        inherited.color_system,
+        inherited,
+        env,
+        used_color_scheme,
+    )
 }
 
 /// 将指定物理长手重置为 CSS 规范初始值（穷举匹配，零通配兜底）。
@@ -84,11 +111,13 @@ pub(crate) fn reset_property_to_initial(
     env: &Environment,
     current_color: EvaluatedColor,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+    current_color_props: &mut BTreeSet<StandardProperty>,
 ) {
     use StandardProperty as P;
     let init = ComputedStyle::initial();
     let cur = current_color.to_rgba8();
     exact_colors.remove(&prop);
+    current_color_props.remove(&prop);
 
     match prop {
         // --- 方向 ---
@@ -213,6 +242,7 @@ pub(crate) fn reset_property_to_initial(
         P::TextDecorationColor => {
             style.text.text_decoration_color = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::TextDecorationStyle => {
             style.text.text_decoration_style = init.text.text_decoration_style
@@ -257,18 +287,22 @@ pub(crate) fn reset_property_to_initial(
         P::BorderTopColor => {
             style.paint.border_color.top = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::BorderRightColor => {
             style.paint.border_color.right = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::BorderBottomColor => {
             style.paint.border_color.bottom = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::BorderLeftColor => {
             style.paint.border_color.left = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::BorderTopStyle => style.paint.border_style.top = init.paint.border_style.top,
         P::BorderRightStyle => style.paint.border_style.right = init.paint.border_style.right,
@@ -314,6 +348,7 @@ pub(crate) fn reset_property_to_initial(
             style.paint.outline_color_auto = false;
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
+            current_color_props.insert(prop);
         }
         P::OutlineStyle => style.paint.outline_style = init.paint.outline_style,
         P::OutlineWidth => style.paint.outline_width = init.paint.outline_width,
@@ -665,39 +700,35 @@ pub(crate) fn apply_border_style_width_zeroing(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,
-    inherited: &Inherited,
     env: &Environment,
-    used_color_scheme: ColorSchemePref,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) {
+    // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色），
+    // 其余全部行为与 `none` 一致（不覆盖显式作者 `color`、背景、边框、轮廓、SVG 与阴影）。
     if env.forced_colors != ForcedColorsPref::Active
-        || style.props.forced_color_adjust == ForcedColorAdjust::None
+        || matches!(
+            style.props.forced_color_adjust,
+            ForcedColorAdjust::None | ForcedColorAdjust::PreserveParentColor
+        )
     {
         return;
     }
     let palette = env.system_colors;
     let color_eval = exact_colors.get(&StandardProperty::Color).copied();
-    let mut fg_sys = color_eval
+    let fg_sys = color_eval
         .and_then(EvaluatedColor::system_kind)
         .or(style.color_system)
         .unwrap_or(CascadeSystemColor::CanvasText);
 
-    if style.props.forced_color_adjust == ForcedColorAdjust::PreserveParentColor {
-        let parent_eval = parent_evaluated_color(inherited, env, used_color_scheme);
-        style.text.color = inherited.color;
-        style.color_css = inherited.color_css.clone();
-        style.color_system = inherited.color_system;
-        fg_sys = inherited
-            .color_system
-            .unwrap_or(CascadeSystemColor::CanvasText);
-        exact_colors.insert(StandardProperty::Color, parent_eval);
-        if record_trace && let Some(tr) = traces.get_mut("color") {
-            tr.value = parent_eval.to_css_string();
-        }
-    } else if !color_eval.is_some_and(EvaluatedColor::is_system) && style.color_system.is_none() {
+    if !color_eval.is_some_and(EvaluatedColor::is_system) && style.color_system.is_none() {
+        style.unforced_color = Some((
+            style.text.color,
+            style.color_css.clone(),
+            style.color_system,
+        ));
         style.text.color = palette.canvas_text;
         style.color_css = None;
         style.color_system = Some(CascadeSystemColor::CanvasText);

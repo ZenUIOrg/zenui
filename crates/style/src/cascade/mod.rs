@@ -918,4 +918,6 @@ mod resolve_root_cause_tests;
 #[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]
+mod resolve_values_and_invariants_tests;
+#[cfg(test)]
 mod tests;

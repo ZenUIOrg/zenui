@@ -255,7 +255,9 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::LastOfType
             | PseudoClass::OnlyOfType
             | PseudoClass::NthChild(_)
+            | PseudoClass::NthChildOf(_, _)
             | PseudoClass::NthLastChild(_)
+            | PseudoClass::NthLastChildOf(_, _)
             | PseudoClass::NthOfType(_)
             | PseudoClass::NthLastOfType(_) => false,
             PseudoClass::Scope => true,
@@ -347,8 +349,16 @@ fn match_simple_in_tree(
             PseudoClass::NthChild(ab) => {
                 child_index_1based(tree, node_id).is_some_and(|idx| ab.matches(idx))
             }
+            PseudoClass::NthChildOf(ab, filter) => {
+                filtered_child_position(tree, node_id, filter, env, budget)
+                    .is_some_and(|(idx, _)| ab.matches(idx))
+            }
             PseudoClass::NthLastChild(ab) => child_position(tree, node_id)
                 .is_some_and(|(idx, total)| ab.matches(total - idx + 1)),
+            PseudoClass::NthLastChildOf(ab, filter) => {
+                filtered_child_position(tree, node_id, filter, env, budget)
+                    .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+            }
             PseudoClass::NthOfType(ab) => {
                 type_position(tree, node_id).is_some_and(|(idx, _)| ab.matches(idx))
             }
@@ -851,6 +861,43 @@ fn child_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)>
     let siblings = tree.children(parent);
     let idx = siblings.iter().position(|&id| id == node_id)?;
     Some((idx + 1, siblings.len()))
+}
+
+fn filtered_child_position(
+    tree: &ElementTree,
+    node_id: NodeId,
+    filter: &[ComplexSelector],
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> Option<(usize, usize)> {
+    let self_matches = filter
+        .iter()
+        .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget));
+    if !self_matches {
+        return None;
+    }
+    let parent = tree.parent(node_id)?;
+    let mut idx = 0usize;
+    let mut total = 0usize;
+    for &sib in tree.children(parent) {
+        if !budget.take_step() {
+            return None;
+        }
+        let matches = if sib == node_id {
+            true
+        } else {
+            filter
+                .iter()
+                .any(|c| match_complex_in_tree(c, tree, sib, env, false, budget))
+        };
+        if matches {
+            total += 1;
+            if sib == node_id {
+                idx = total;
+            }
+        }
+    }
+    (idx > 0).then_some((idx, total))
 }
 
 fn type_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {

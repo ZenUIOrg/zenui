@@ -28,17 +28,68 @@ fn is_resolution_value(v: &CssValue) -> bool {
     )
 }
 
-fn is_gradient_angle(v: &CssValue) -> bool {
-    is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
+fn is_gradient_angle_with(v: &CssValue, full_cascade: bool) -> bool {
+    if full_cascade {
+        super::decl_validate::is_angle_full(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
+    } else {
+        is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
+    }
 }
 
-fn is_angle_percentage(v: &CssValue) -> bool {
-    is_gradient_angle(v)
+fn is_gradient_angle(v: &CssValue) -> bool {
+    is_gradient_angle_with(v, false)
+}
+
+fn is_angle_percentage_with(v: &CssValue, full_cascade: bool) -> bool {
+    if full_cascade {
+        return is_gradient_angle_with(v, true)
+            || matches!(v, CssValue::Percentage(p) if p.is_finite())
+            || (matches!(v, CssValue::Calc(_))
+                && super::calc_eval::eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                    .is_some_and(|q| {
+                        matches!(
+                            q,
+                            super::calc_eval::EvalQty::Deg(_)
+                                | super::calc_eval::EvalQty::Percent(_)
+                        )
+                    }));
+    }
+    is_gradient_angle_with(v, false)
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
         || matches!(
             v,
             CssValue::Calc(expr) if is_finite_calc_expected(expr, CalcExpected::AnglePercentage)
         )
+}
+
+fn is_angle_percentage(v: &CssValue) -> bool {
+    is_angle_percentage_with(v, false)
+}
+
+fn is_grad_lp(v: &CssValue, non_neg: bool, full_cascade: bool) -> bool {
+    if full_cascade {
+        super::decl_validate::is_lp(v, non_neg)
+    } else if non_neg {
+        is_non_negative_length_percentage(v)
+    } else {
+        is_length_percentage(v)
+    }
+}
+
+fn is_grad_nn_len(v: &CssValue, full_cascade: bool) -> bool {
+    if full_cascade {
+        super::decl_validate::is_len(v, true)
+    } else {
+        is_non_negative_length_value(v)
+    }
+}
+
+fn is_grad_color(v: &CssValue, full_cascade: bool) -> bool {
+    if full_cascade {
+        super::decl_validate::is_color(v)
+    } else {
+        is_color_value(v)
+    }
 }
 
 fn color_space_of(v: &CssValue) -> Option<ColorSpace> {
@@ -119,22 +170,24 @@ fn is_gradient_stop_pos(v: &CssValue, kind: GradientKind) -> bool {
     }
 }
 
-fn classify_gradient_stop(v: &CssValue, angular: bool) -> GradientStopKind {
+fn classify_gradient_stop(v: &CssValue, angular: bool, full_cascade: bool) -> GradientStopKind {
     let Some(items) = space_items(v) else {
         return GradientStopKind::Invalid;
     };
     let is_pos = |p: &CssValue| {
         if angular {
-            is_angle_percentage(p)
+            is_angle_percentage_with(p, full_cascade)
         } else {
-            is_length_percentage(p)
+            is_grad_lp(p, false, full_cascade)
         }
     };
     match items {
-        [only] if is_color_value(only) => GradientStopKind::ColorStop,
+        [only] if is_grad_color(only, full_cascade) => GradientStopKind::ColorStop,
         [only] if is_pos(only) => GradientStopKind::Hint,
-        [c, p1] if is_color_value(c) && is_pos(p1) => GradientStopKind::ColorStop,
-        [c, p1, p2] if is_color_value(c) && is_pos(p1) && is_pos(p2) => GradientStopKind::ColorStop,
+        [c, p1] if is_grad_color(c, full_cascade) && is_pos(p1) => GradientStopKind::ColorStop,
+        [c, p1, p2] if is_grad_color(c, full_cascade) && is_pos(p1) && is_pos(p2) => {
+            GradientStopKind::ColorStop
+        }
         _ => GradientStopKind::Invalid,
     }
 }
@@ -151,7 +204,7 @@ fn is_edge_side(v: &CssValue) -> bool {
     is_horiz_side(v) || is_vert_side(v)
 }
 
-fn is_valid_linear_gradient_prelude(v: &CssValue) -> bool {
+fn is_valid_linear_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
@@ -160,7 +213,7 @@ fn is_valid_linear_gradient_prelude(v: &CssValue) -> bool {
     };
     match dir_items {
         [] => has_space,
-        [ang] => is_gradient_angle(ang),
+        [ang] => is_gradient_angle_with(ang, full_cascade),
         [to_kw, side] if as_ident_lower(to_kw).as_deref() == Some("to") => is_edge_side(side),
         [to_kw, s1, s2] if as_ident_lower(to_kw).as_deref() == Some("to") => {
             (is_horiz_side(s1) && is_vert_side(s2)) || (is_vert_side(s1) && is_horiz_side(s2))
@@ -176,7 +229,7 @@ fn is_radial_extent(v: &CssValue) -> bool {
     )
 }
 
-fn is_valid_radial_shape_and_size(items: &[CssValue]) -> bool {
+fn is_valid_radial_shape_and_size(items: &[CssValue], full_cascade: bool) -> bool {
     let as_shape = |v: &CssValue| match as_ident_lower(v).as_deref() {
         Some("circle") => Some("circle"),
         Some("ellipse") => Some("ellipse"),
@@ -191,29 +244,30 @@ fn is_valid_radial_shape_and_size(items: &[CssValue]) -> bool {
     };
     match (shape, size) {
         (Some("circle"), []) => true,
-        (Some("circle"), [s]) => is_radial_extent(s) || is_non_negative_length_value(s),
+        (Some("circle"), [s]) => is_radial_extent(s) || is_grad_nn_len(s, full_cascade),
         (Some("ellipse"), []) => true,
         (Some("ellipse"), [s]) => is_radial_extent(s),
         (Some("ellipse"), [a, b]) => {
-            is_non_negative_length_percentage(a) && is_non_negative_length_percentage(b)
+            is_grad_lp(a, true, full_cascade) && is_grad_lp(b, true, full_cascade)
         }
-        (None, [s]) => is_radial_extent(s) || is_non_negative_length_value(s),
-        (None, [a, b]) => {
-            is_non_negative_length_percentage(a) && is_non_negative_length_percentage(b)
-        }
+        (None, [s]) => is_radial_extent(s) || is_grad_nn_len(s, full_cascade),
+        (None, [a, b]) => is_grad_lp(a, true, full_cascade) && is_grad_lp(b, true, full_cascade),
         _ => false,
     }
 }
 
-fn is_valid_gradient_position(pos: &[CssValue]) -> bool {
+fn is_valid_gradient_position(pos: &[CssValue], full_cascade: bool) -> bool {
     if pos.is_empty() {
         return false;
+    }
+    if full_cascade {
+        return super::shorthand_bg_font::normalize_position_1_to_4(pos).is_some();
     }
     let refs: Vec<&CssValue> = pos.iter().collect();
     is_valid_position(&refs, false)
 }
 
-fn is_valid_radial_gradient_prelude(v: &CssValue) -> bool {
+fn is_valid_radial_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
@@ -228,17 +282,17 @@ fn is_valid_radial_gradient_prelude(v: &CssValue) -> bool {
         None => (head, None),
     };
     if let Some(pos) = pos_part
-        && !is_valid_gradient_position(pos)
+        && !is_valid_gradient_position(pos, full_cascade)
     {
         return false;
     }
     if shape_part.is_empty() {
         return has_space || pos_part.is_some();
     }
-    is_valid_radial_shape_and_size(shape_part)
+    is_valid_radial_shape_and_size(shape_part, full_cascade)
 }
 
-fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
+fn is_valid_conic_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
@@ -253,20 +307,20 @@ fn is_valid_conic_gradient_prelude(v: &CssValue) -> bool {
         None => (head, None),
     };
     if let Some(pos) = pos_part
-        && !is_valid_gradient_position(pos)
+        && !is_valid_gradient_position(pos, full_cascade)
     {
         return false;
     }
     match from_part {
         [] => has_space || pos_part.is_some(),
         [from_kw, ang] if as_ident_lower(from_kw).as_deref() == Some("from") => {
-            is_gradient_angle(ang)
+            is_gradient_angle_with(ang, full_cascade)
         }
         _ => false,
     }
 }
 
-fn is_valid_gradient_stops(stops: &[CssValue], angular: bool) -> bool {
+fn is_valid_gradient_stops(stops: &[CssValue], angular: bool, full_cascade: bool) -> bool {
     // CSS Images 4（与参考 Chrome 158 `CSS.supports('background-image', 'linear-gradient(red)') === true`）
     // 允许单色标渐变，仅拒绝空色标列表与非法位置的裸过渡提示。
     if stops.is_empty() {
@@ -274,7 +328,7 @@ fn is_valid_gradient_stops(stops: &[CssValue], angular: bool) -> bool {
     }
     let mut prev_was_hint = false;
     for (idx, stop) in stops.iter().enumerate() {
-        match classify_gradient_stop(stop, angular) {
+        match classify_gradient_stop(stop, angular, full_cascade) {
             GradientStopKind::ColorStop => {
                 prev_was_hint = false;
             }
@@ -304,7 +358,11 @@ fn is_image_set_type_fn(v: &CssValue, allow_var: bool) -> bool {
     )
 }
 
-fn is_valid_image_set_option_with(opt: &CssValue, allow_deferred_src: bool) -> bool {
+fn is_valid_image_set_option_with(
+    opt: &CssValue,
+    allow_deferred_src: bool,
+    full_cascade: bool,
+) -> bool {
     let Some(items) = space_items(opt) else {
         return false;
     };
@@ -314,7 +372,9 @@ fn is_valid_image_set_option_with(opt: &CssValue, allow_deferred_src: bool) -> b
     let src_ok = if allow_deferred_src {
         is_image_set_source_value(src)
     } else {
-        is_url_value(src) || matches!(src, CssValue::String(_)) || is_gradient_image_value(src)
+        is_url_value(src)
+            || matches!(src, CssValue::String(_))
+            || is_gradient_image_value_with(src, full_cascade)
     };
     if !src_ok || rest.len() > 2 {
         return false;
@@ -333,7 +393,7 @@ fn is_valid_image_set_option_with(opt: &CssValue, allow_deferred_src: bool) -> b
     true
 }
 
-fn is_gradient_image_value(v: &CssValue) -> bool {
+fn is_gradient_image_value_with(v: &CssValue, full_cascade: bool) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };
@@ -342,33 +402,33 @@ fn is_gradient_image_value(v: &CssValue) -> bool {
     }
     match name.to_ascii_lowercase().as_str() {
         "linear-gradient" | "repeating-linear-gradient" => {
-            if args.len() >= 2 && is_valid_linear_gradient_prelude(&args[0]) {
-                is_valid_gradient_stops(&args[1..], false)
+            if args.len() >= 2 && is_valid_linear_gradient_prelude(&args[0], full_cascade) {
+                is_valid_gradient_stops(&args[1..], false, full_cascade)
             } else {
-                is_valid_gradient_stops(args, false)
+                is_valid_gradient_stops(args, false, full_cascade)
             }
         }
         "radial-gradient" | "repeating-radial-gradient" => {
-            if args.len() >= 2 && is_valid_radial_gradient_prelude(&args[0]) {
-                is_valid_gradient_stops(&args[1..], false)
+            if args.len() >= 2 && is_valid_radial_gradient_prelude(&args[0], full_cascade) {
+                is_valid_gradient_stops(&args[1..], false, full_cascade)
             } else {
-                is_valid_gradient_stops(args, false)
+                is_valid_gradient_stops(args, false, full_cascade)
             }
         }
         "conic-gradient" | "repeating-conic-gradient" => {
-            if args.len() >= 2 && is_valid_conic_gradient_prelude(&args[0]) {
-                is_valid_gradient_stops(&args[1..], true)
+            if args.len() >= 2 && is_valid_conic_gradient_prelude(&args[0], full_cascade) {
+                is_valid_gradient_stops(&args[1..], true, full_cascade)
             } else {
-                is_valid_gradient_stops(args, true)
+                is_valid_gradient_stops(args, true, full_cascade)
             }
         }
         _ => false,
     }
 }
 
-pub(super) fn is_image_value(v: &CssValue) -> bool {
+fn is_image_value_with(v: &CssValue, full_cascade: bool) -> bool {
     is_url_value(v)
-        || is_gradient_image_value(v)
+        || is_gradient_image_value_with(v, full_cascade)
         || matches!(
             v,
             CssValue::Function { name, args }
@@ -376,8 +436,17 @@ pub(super) fn is_image_value(v: &CssValue) -> bool {
                     && !args.is_empty()
                     && args
                         .iter()
-                        .all(|arg| is_valid_image_set_option_with(arg, false))
+                        .all(|arg| is_valid_image_set_option_with(arg, false, full_cascade))
         )
+}
+
+pub(super) fn is_image_value(v: &CssValue) -> bool {
+    is_image_value_with(v, false)
+}
+
+/// `FULL_CASCADE` 专用图像文法校验（在完整渐变前奏/`image-set()` 结构之上支持 CSS Values 4 单位与数学函数）。
+pub(crate) fn is_full_cascade_image_value(v: &CssValue) -> bool {
+    is_image_value_with(v, true)
 }
 
 fn has_direct_top_level_var(v: &CssValue) -> bool {
@@ -964,9 +1033,9 @@ fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
             };
             let angular = kind == GradientKind::Conic;
             let valid_prelude = |arg: &CssValue| match kind {
-                GradientKind::Linear => is_valid_linear_gradient_prelude(arg),
-                GradientKind::Radial => is_valid_radial_gradient_prelude(arg),
-                GradientKind::Conic => is_valid_conic_gradient_prelude(arg),
+                GradientKind::Linear => is_valid_linear_gradient_prelude(arg, false),
+                GradientKind::Radial => is_valid_radial_gradient_prelude(arg, false),
+                GradientKind::Conic => is_valid_conic_gradient_prelude(arg, false),
             };
             let mut has_stop = false;
             let mut prev_was_hint = false;
@@ -987,7 +1056,7 @@ fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
                 if idx == 0 && valid_prelude(arg) {
                     continue;
                 }
-                match classify_gradient_stop(arg, angular) {
+                match classify_gradient_stop(arg, angular, false) {
                     GradientStopKind::ColorStop => {
                         has_stop = true;
                         prev_was_hint = false;
@@ -1007,7 +1076,7 @@ fn is_deferred_bg_image_value_inner(v: &CssValue, in_image_set: bool) -> bool {
             if has_direct_top_level_var(arg) {
                 is_valid_var_image_set_option(arg)
             } else {
-                is_valid_image_set_option_with(arg, true)
+                is_valid_image_set_option_with(arg, true, false)
             }
         }),
         "cross-fade" => args

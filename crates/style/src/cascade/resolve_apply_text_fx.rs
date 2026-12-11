@@ -5,8 +5,8 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, format_css_number,
-    format_css_px,
+    CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, eval_length_px,
+    format_css_number, format_css_px,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
@@ -16,23 +16,25 @@ use super::computed::{
     TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
     WhiteSpaceCollapseVal, WordBreakVal,
 };
-use super::decl_validate_fn::{is_valid_cursor, is_valid_timing_fn};
+use super::decl_validate_fn::{eval_color_scheme, is_valid_cursor, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
 use super::resolve_apply_eval::{
-    effects_mut, eval_background_attachment_list, eval_background_box_list, eval_background_image,
-    eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_border_style,
-    eval_border_width, eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size,
-    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
-    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
-    eval_scroll_snap_type, eval_text_decoration_line, eval_text_shadow, eval_time_seconds,
-    eval_transform_origin, eval_transform_text, eval_translate, format_comma_ident_list,
-    format_font_family, format_number_or_ident, format_timing_fn, format_value_with_lengths,
+    effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
+    eval_background_box_list, eval_background_image, eval_background_repeat_list,
+    eval_bg_position_axis, eval_blend_mode_list, eval_border_style, eval_border_width,
+    eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size, eval_font_style,
+    eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height, eval_lp,
+    eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_text_decoration_line, eval_text_shadow, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
+    format_timing_fn, format_value_with_lengths,
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentageOrAuto,
+    FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
+    LengthPercentageOrAuto,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -182,11 +184,15 @@ pub(crate) fn apply_typography_and_effects(
             let (sp, txt) = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal"))
             {
                 (SpacingVal::Normal, "normal".to_owned())
-            } else if let Some(px) = eval_css_qty(value, calc_ctx)
-                .as_ref()
-                .and_then(EvalQty::to_px)
-            {
-                (SpacingVal::Px(FixedPx::from_f64_px(px)), format_css_px(px))
+            } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, false) {
+                match lp {
+                    LengthPercentage::Px(px) if prop == P::LetterSpacing && px == FixedPx::ZERO => {
+                        (SpacingVal::Normal, "normal".to_owned())
+                    }
+                    LengthPercentage::Px(px) => (SpacingVal::Px(px), raw_txt),
+                    LengthPercentage::Percent(p) => (SpacingVal::Percent(p), raw_txt),
+                    other => (SpacingVal::Calc(other), raw_txt),
+                }
             } else {
                 return Ok(None);
             };
@@ -510,10 +516,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::OutlineOffset => {
-            let Some(px) = eval_css_qty(value, calc_ctx)
-                .as_ref()
-                .and_then(EvalQty::to_px)
-            else {
+            let Some(px) = eval_length_px(value, calc_ctx) else {
                 return Ok(None);
             };
             style.paint.outline_offset = FixedPx::from_f64_px(px);
@@ -779,7 +782,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationIterationCount => {
-            let txt = format_number_or_ident(value, calc_ctx);
+            let Some(txt) = eval_animation_iteration_count(value, calc_ctx) else {
+                return Ok(None);
+            };
             effects_mut(style).animation_iteration_count = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -931,10 +936,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
-            let Some(px) = eval_css_qty(value, calc_ctx)
-                .as_ref()
-                .and_then(EvalQty::to_px)
-            else {
+            let Some(px) = eval_length_px(value, calc_ctx) else {
                 return Ok(None);
             };
             let fpx = FixedPx::from_f64_px(px);
@@ -1017,7 +1019,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Content => {
-            let Some(txt) = eval_content_value(value, facts) else {
+            let Some(txt) = eval_content_value(value, facts, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
             style.props.content = Some(Arc::from(txt.as_str()));
@@ -1376,54 +1378,10 @@ fn eval_font_variation_settings(
             return None;
         }
         let num = eval_css_qty(&items[1], calc_ctx)?.to_number()?;
-        if !num.is_finite() {
+        if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
             return None;
         }
         rendered.push(format!("\"{tag}\" {}", format_css_number(num)));
     }
     Some(Some(Arc::from(rendered.join(", ").as_str())))
-}
-
-fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some(None);
-    }
-    let items = match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    if items.is_empty() {
-        return None;
-    }
-    let mut seen_only = false;
-    let mut seen_scheme = false;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let CssValue::Ident(s) = item else {
-            return None;
-        };
-        let lower = s.to_ascii_lowercase();
-        match lower.as_str() {
-            "normal" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
-                return None;
-            }
-            "only" => {
-                if seen_only {
-                    return None;
-                }
-                seen_only = true;
-            }
-            _ => {
-                seen_scheme = true;
-            }
-        }
-        out.push(lower);
-    }
-    if !seen_scheme {
-        return None;
-    }
-    Some(Some(Arc::from(out.join(" ").as_str())))
 }

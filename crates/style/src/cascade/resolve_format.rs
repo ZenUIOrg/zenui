@@ -708,6 +708,8 @@ fn fmt_spacing(v: SpacingVal) -> String {
     match v {
         SpacingVal::Normal => "normal".to_owned(),
         SpacingVal::Px(px) => format_css_px(px.to_f64_px()),
+        SpacingVal::Percent(pct) => format!("{}%", format_css_number(pct.to_f64_percent())),
+        SpacingVal::Calc(lp) => format_length_percentage(lp),
     }
 }
 
