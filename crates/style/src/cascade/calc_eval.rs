@@ -86,12 +86,12 @@ pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
     }
 }
 
-/// CSS Values 4 `mod()` / `rem()` 浮点求值（精确处理 `0`、`NaN` 与 `±∞`）。
+/// CSS Values 4 `mod()` / `rem()` 浮点求值（精确处理 `0`、`-0`、`NaN` 与 `±∞`）。
 pub(crate) fn css_mod_rem(is_rem: bool, a: f64, b: f64) -> f64 {
     if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
         f64::NAN
     } else if b.is_infinite() {
-        if is_rem || a == 0.0 || a.is_sign_positive() == b.is_sign_positive() {
+        if is_rem || a.is_sign_positive() == b.is_sign_positive() {
             a
         } else {
             f64::NAN
@@ -99,11 +99,16 @@ pub(crate) fn css_mod_rem(is_rem: bool, a: f64, b: f64) -> f64 {
     } else if is_rem {
         a % b
     } else {
-        a - b * (a / b).floor()
+        let r = a - b * (a / b).floor();
+        if r == 0.0 {
+            if b.is_sign_negative() { -0.0 } else { 0.0 }
+        } else {
+            r
+        }
     }
 }
 
-/// CSS Values 4 `round()` 浮点求值（精确处理 `0`、`NaN`、`±∞` 与正无穷向中点舍入）。
+/// CSS Values 4 `round()` 浮点求值（精确处理 `0`、`-0`、`NaN`、`±∞` 与正无穷向中点舍入）。
 pub(crate) fn css_round(strategy: RoundStrategy, a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() || b == 0.0 || (a.is_infinite() && b.is_infinite()) {
         return f64::NAN;
@@ -144,12 +149,63 @@ pub(crate) fn css_round(strategy: RoundStrategy, a: f64, b: f64) -> f64 {
     }
     let step = b.abs();
     let q = a / step;
-    match strategy {
+    if q.is_infinite() {
+        return a;
+    }
+    let res = match strategy {
         RoundStrategy::Up => q.ceil() * step,
         RoundStrategy::Down => q.floor() * step,
         RoundStrategy::ToZero => q.trunc() * step,
-        RoundStrategy::Nearest => (q + 0.5).floor() * step,
+        RoundStrategy::Nearest => {
+            let lower = q.floor() * step;
+            let upper = q.ceil() * step;
+            if (upper - a).abs() <= (a - lower).abs() {
+                upper
+            } else {
+                lower
+            }
+        }
+    };
+    if res == 0.0 && a.is_sign_negative() {
+        -0.0
+    } else {
+        res
     }
+}
+
+/// CSS Values 4 `hypot()` 浮点求值：`NaN` 始终传染（与参数顺序无关），并对大有限值做防溢出归一化。
+pub(crate) fn css_hypot(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut vals = Vec::new();
+    let mut has_inf = false;
+    let mut max_abs = 0.0_f64;
+    for v in values {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v.is_infinite() {
+            has_inf = true;
+        } else {
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+            vals.push(av);
+        }
+    }
+    if has_inf {
+        return f64::INFINITY;
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let sum_sq: f64 = vals
+        .into_iter()
+        .map(|v| {
+            let r = v / max_abs;
+            r * r
+        })
+        .sum();
+    max_abs * sum_sq.sqrt()
 }
 
 /// 量纲求值结果。
@@ -299,33 +355,78 @@ pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQt
         CssValue::Number(v) => Some(EvalQty::Number(*v)),
         CssValue::Percentage(p) => Some(eval_percentage(*p, ctx)),
         CssValue::Dimension { value: v, unit } => eval_dimension(*v, unit, ctx),
-        CssValue::Calc(expr) => eval_calc_expr(expr, ctx),
+        CssValue::Calc(expr) => eval_calc_expr_inner(expr, ctx, false),
         _ => None,
     }
 }
 
+/// 按 CSS Values 4 `<angle-percentage>` 语义求值（用于 `conic-gradient` 色标与提示）：
+/// 纯百分比保持 `EvalQty::Percent`；混合角度与百分比的 `calc()` 按 `100% = 360deg` 折叠为 `EvalQty::Deg`。
+pub(crate) fn eval_angle_percentage_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQty> {
+    if matches!(value, CssValue::Number(n) if *n == 0.0) {
+        return Some(EvalQty::Deg(0.0));
+    }
+    if let Some(q) = eval_css_qty(value, ctx)
+        && matches!(q, EvalQty::Deg(_) | EvalQty::Percent(_))
+    {
+        return Some(q);
+    }
+    if let CssValue::Calc(expr) = value
+        && let Some(EvalQty::Deg(d)) = eval_calc_expr_inner(expr, ctx, true)
+    {
+        return Some(EvalQty::Deg(d));
+    }
+    None
+}
+
 /// 递归求值 CSS Values 4 数学表达式树。
 pub(crate) fn eval_calc_expr(expr: &CalcExpr, ctx: &CalcContext) -> Option<EvalQty> {
+    eval_calc_expr_inner(expr, ctx, false)
+}
+
+fn eval_calc_expr_inner(
+    expr: &CalcExpr,
+    ctx: &CalcContext,
+    percent_as_deg: bool,
+) -> Option<EvalQty> {
     match expr {
         CalcExpr::Number(v) => Some(EvalQty::Number(*v)),
         CalcExpr::Const(c) => Some(EvalQty::Number(c.value())),
-        CalcExpr::Percentage(p) => Some(eval_percentage(*p, ctx)),
+        CalcExpr::Percentage(p) => {
+            if percent_as_deg {
+                Some(EvalQty::Deg(*p * 3.6))
+            } else {
+                Some(eval_percentage(*p, ctx))
+            }
+        }
         CalcExpr::Dimension { value, unit } => eval_dimension(*value, unit, ctx),
         CalcExpr::Var { .. } => None,
-        CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr(inner, ctx)?)),
-        CalcExpr::Add(a, b) => add_qty(eval_calc_expr(a, ctx)?, eval_calc_expr(b, ctx)?),
-        CalcExpr::Sub(a, b) => add_qty(eval_calc_expr(a, ctx)?, neg_qty(eval_calc_expr(b, ctx)?)),
-        CalcExpr::Mul(a, b) => mul_qty(eval_calc_expr(a, ctx)?, eval_calc_expr(b, ctx)?),
-        CalcExpr::Div(a, b) => div_qty(eval_calc_expr(a, ctx)?, eval_calc_expr(b, ctx)?),
-        CalcExpr::Min(items) => eval_minmax(items, ctx, true),
-        CalcExpr::Max(items) => eval_minmax(items, ctx, false),
+        CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr_inner(inner, ctx, percent_as_deg)?)),
+        CalcExpr::Add(a, b) => add_qty(
+            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+        ),
+        CalcExpr::Sub(a, b) => add_qty(
+            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
+            neg_qty(eval_calc_expr_inner(b, ctx, percent_as_deg)?),
+        ),
+        CalcExpr::Mul(a, b) => mul_qty(
+            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+        ),
+        CalcExpr::Div(a, b) => div_qty(
+            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+        ),
+        CalcExpr::Min(items) => eval_minmax(items, ctx, true, percent_as_deg),
+        CalcExpr::Max(items) => eval_minmax(items, ctx, false, percent_as_deg),
         CalcExpr::Clamp(min_e, pref_e, max_e) => {
-            let min_v = eval_calc_expr(min_e, ctx)?;
-            let pref_v = eval_calc_expr(pref_e, ctx)?;
-            let max_v = eval_calc_expr(max_e, ctx)?;
+            let min_v = eval_calc_expr_inner(min_e, ctx, percent_as_deg)?;
+            let pref_v = eval_calc_expr_inner(pref_e, ctx, percent_as_deg)?;
+            let max_v = eval_calc_expr_inner(max_e, ctx, percent_as_deg)?;
             clamp_qty(min_v, pref_v, max_v)
         }
-        CalcExpr::MathFn { name, args } => eval_math_fn(name, args, ctx),
+        CalcExpr::MathFn { name, args } => eval_math_fn(name, args, ctx, percent_as_deg),
     }
 }
 
@@ -528,13 +629,18 @@ fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     }
 }
 
-fn eval_minmax(items: &[CalcExpr], ctx: &CalcContext, is_min: bool) -> Option<EvalQty> {
+fn eval_minmax(
+    items: &[CalcExpr],
+    ctx: &CalcContext,
+    is_min: bool,
+    percent_as_deg: bool,
+) -> Option<EvalQty> {
     if items.is_empty() {
         return None;
     }
     let mut vals = Vec::with_capacity(items.len());
     for item in items {
-        vals.push(eval_calc_expr(item, ctx)?);
+        vals.push(eval_calc_expr_inner(item, ctx, percent_as_deg)?);
     }
     // 若所有项属于同一标量维度，直接折叠求值。
     if vals.iter().all(|v| matches!(v, EvalQty::Number(_))) {
@@ -686,9 +792,15 @@ fn clamp_qty(min_v: EvalQty, pref_v: EvalQty, max_v: EvalQty) -> Option<EvalQty>
     }
 }
 
-fn f64_min_css(a: f64, b: f64) -> f64 {
+pub(crate) fn f64_min_css(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
     } else if a < b {
         a
     } else {
@@ -696,9 +808,15 @@ fn f64_min_css(a: f64, b: f64) -> f64 {
     }
 }
 
-fn f64_max_css(a: f64, b: f64) -> f64 {
+pub(crate) fn f64_max_css(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            0.0
+        } else {
+            -0.0
+        }
     } else if a > b {
         a
     } else {
@@ -706,10 +824,15 @@ fn f64_max_css(a: f64, b: f64) -> f64 {
     }
 }
 
-fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<EvalQty> {
+fn eval_math_fn(
+    name: &str,
+    args: &[CalcMathArg],
+    ctx: &CalcContext,
+    percent_as_deg: bool,
+) -> Option<EvalQty> {
     let expr_arg = |idx: usize| -> Option<EvalQty> {
         match args.get(idx)? {
-            CalcMathArg::Expr(e) => eval_calc_expr(e, ctx),
+            CalcMathArg::Expr(e) => eval_calc_expr_inner(e, ctx, percent_as_deg),
             CalcMathArg::Keyword(_) => None,
         }
     };
@@ -792,18 +915,12 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             }
             let first = &vals[0];
             if vals.iter().all(|q| same_unit_pair(first, q).is_some()) {
-                let mut sum_sq = 0.0;
+                let mut scalars = Vec::with_capacity(vals.len());
                 for q in &vals {
                     let (_, v) = same_unit_pair(first, q)?;
-                    if v.is_nan() {
-                        return Some(replace_scalar(first, f64::NAN));
-                    }
-                    if v.is_infinite() {
-                        return Some(replace_scalar(first, f64::INFINITY));
-                    }
-                    sum_sq += v * v;
+                    scalars.push(v);
                 }
-                Some(replace_scalar(first, sum_sq.sqrt()))
+                Some(replace_scalar(first, css_hypot(scalars)))
             } else if vals.iter().all(EvalQty::is_length_percentage_like) {
                 let nodes: Option<Vec<DeferredMathNode>> =
                     vals.iter().map(EvalQty::to_deferred_node).collect();

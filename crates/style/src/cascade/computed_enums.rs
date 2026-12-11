@@ -1239,6 +1239,8 @@ pub enum BackgroundBoxVal {
     Text,
     /// `border-area`（仅 `background-clip`）
     BorderArea,
+    /// `border-area text`（仅 `background-clip`）
+    BorderAreaText,
 }
 
 impl BackgroundBoxVal {
@@ -1250,6 +1252,7 @@ impl BackgroundBoxVal {
             Self::ContentBox => "content-box",
             Self::Text => "text",
             Self::BorderArea => "border-area",
+            Self::BorderAreaText => "border-area text",
         }
     }
 }

@@ -1016,6 +1016,19 @@ pub(crate) fn contains_lh_unit(raw: &str) -> bool {
     })
 }
 
+/// 检测记号流中是否含依赖根元素计算 `line-height` 的 `rlh` 单位。
+pub(crate) fn contains_rlh_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. } if unit.eq_ignore_ascii_case("rlh")
+        )
+    })
+}
+
 /// 检测记号流中是否包含 `light-dark(` 函数调用。
 pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {

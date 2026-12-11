@@ -97,14 +97,19 @@ pub(crate) fn detect_class_conflicts_from_rules(
     let mut shadowed_slots: ClassAtomicSlots = BTreeMap::new();
 
     for ((bucket, atomic_prop), writers) in by_slot {
-        let mut per_class: Vec<SlotWriter> = Vec::new();
+        let mut per_class: Vec<SlotWriter> = Vec::with_capacity(writers.len());
+        let mut index_by_class: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(writers.len());
         for w in writers {
-            if let Some(existing) = per_class.iter_mut().find(|e| e.class_raw == w.class_raw) {
+            if let Some(&idx) = index_by_class.get(&w.class_raw) {
+                let existing = &mut per_class[idx];
                 if (w.important, w.emission_order) >= (existing.important, existing.emission_order)
                 {
                     *existing = w;
                 }
             } else {
+                let idx = per_class.len();
+                index_by_class.insert(w.class_raw.clone(), idx);
                 per_class.push(w);
             }
         }

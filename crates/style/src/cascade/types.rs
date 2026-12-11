@@ -399,37 +399,18 @@ impl DeferredMathNode {
             Self::Min(items) => items
                 .iter()
                 .map(|item| item.evaluate_px(percent_basis_px))
-                .fold(f64::INFINITY, |a, b| {
-                    if a.is_nan() || b.is_nan() {
-                        f64::NAN
-                    } else if a < b {
-                        a
-                    } else {
-                        b
-                    }
-                }),
+                .reduce(super::calc_eval::f64_min_css)
+                .unwrap_or(f64::NAN),
             Self::Max(items) => items
                 .iter()
                 .map(|item| item.evaluate_px(percent_basis_px))
-                .fold(f64::NEG_INFINITY, |a, b| {
-                    if a.is_nan() || b.is_nan() {
-                        f64::NAN
-                    } else if a > b {
-                        a
-                    } else {
-                        b
-                    }
-                }),
+                .reduce(super::calc_eval::f64_max_css)
+                .unwrap_or(f64::NAN),
             Self::Clamp(lo, pref, hi) => {
                 let l = lo.evaluate_px(percent_basis_px);
                 let v = pref.evaluate_px(percent_basis_px);
                 let h = hi.evaluate_px(percent_basis_px);
-                if l.is_nan() || v.is_nan() || h.is_nan() {
-                    f64::NAN
-                } else {
-                    let upper = if v < h { v } else { h };
-                    if l > upper { l } else { upper }
-                }
+                super::calc_eval::f64_max_css(l, super::calc_eval::f64_min_css(v, h))
             }
             Self::Add(a, b) => a.evaluate_px(percent_basis_px) + b.evaluate_px(percent_basis_px),
             Self::Sub(a, b) => a.evaluate_px(percent_basis_px) - b.evaluate_px(percent_basis_px),
@@ -464,20 +445,9 @@ impl DeferredMathNode {
                 a.evaluate_px(percent_basis_px),
                 b.evaluate_px(percent_basis_px),
             ),
-            Self::Hypot(items) => {
-                let mut sum_sq = 0.0;
-                for item in items {
-                    let v = item.evaluate_px(percent_basis_px);
-                    if v.is_nan() {
-                        return f64::NAN;
-                    }
-                    if v.is_infinite() {
-                        return f64::INFINITY;
-                    }
-                    sum_sq += v * v;
-                }
-                sum_sq.sqrt()
-            }
+            Self::Hypot(items) => super::calc_eval::css_hypot(
+                items.iter().map(|item| item.evaluate_px(percent_basis_px)),
+            ),
             Self::ClampNonNegative(inner) => {
                 let v = inner.evaluate_px(percent_basis_px);
                 if v.is_nan() || v < 0.0 { 0.0 } else { v }

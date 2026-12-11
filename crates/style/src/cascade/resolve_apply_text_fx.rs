@@ -996,7 +996,18 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ListStyleType => {
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            let txt = match value {
+                CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+                CssValue::Ident(s) => {
+                    let lower = s.to_ascii_lowercase();
+                    if is_predefined_list_style_keyword(&lower) {
+                        lower
+                    } else {
+                        s.clone()
+                    }
+                }
+                other => serialize_css_value_raw(other),
+            };
             style.props.list_style_type = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -1279,7 +1290,38 @@ fn is_generic_font_family(name: &str) -> bool {
     )
 }
 
-fn is_opentype_tag(s: &str) -> bool {
+fn is_predefined_list_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none"
+            | "disc"
+            | "circle"
+            | "square"
+            | "decimal"
+            | "decimal-leading-zero"
+            | "lower-roman"
+            | "upper-roman"
+            | "lower-greek"
+            | "lower-latin"
+            | "upper-latin"
+            | "armenian"
+            | "georgian"
+            | "lower-alpha"
+            | "upper-alpha"
+            | "disclosure-open"
+            | "disclosure-closed"
+            | "cjk-decimal"
+            | "hiragana"
+            | "katakana"
+            | "hiragana-iroha"
+            | "katakana-iroha"
+            | "korean-hangul-formal"
+            | "simp-chinese-informal"
+            | "trad-chinese-informal"
+    )
+}
+
+pub(crate) fn is_opentype_tag(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
@@ -1325,10 +1367,12 @@ fn eval_font_feature_settings(
                     rendered.push(format!("\"{tag}\" 0"));
                 }
                 other => {
+                    let is_calc = matches!(other, CssValue::Calc(_));
                     let n = eval_integer(other, calc_ctx)?;
-                    if n < 0 {
+                    if !is_calc && n < 0 {
                         return None;
                     }
+                    let n = n.max(0);
                     if n == 1 {
                         rendered.push(format!("\"{tag}\""));
                     } else {

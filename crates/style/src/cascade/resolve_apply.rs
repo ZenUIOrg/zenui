@@ -17,7 +17,7 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{
     eval_align_for_prop, eval_aspect_ratio, eval_border_style, eval_border_width, eval_integer,
-    eval_lp, eval_lp_or_auto, eval_size, format_grid_value,
+    eval_lp, eval_lp_or_auto, eval_size, format_grid_line_value, format_grid_tracks_value,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
 use super::shorthand::serialize_css_value_raw;
@@ -574,7 +574,14 @@ pub(crate) fn apply_standard_longhand(
         | P::GridColumnEnd
         | P::GridRowStart
         | P::GridRowEnd => {
-            let txt = format_grid_value(value, calc_ctx);
+            let txt = if matches!(
+                prop,
+                P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd
+            ) {
+                format_grid_line_value(value, calc_ctx)
+            } else {
+                format_grid_tracks_value(value, calc_ctx)
+            };
             let grid = Arc::make_mut(
                 style
                     .grid

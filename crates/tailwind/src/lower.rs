@@ -230,15 +230,19 @@ fn lower_ordered_emissions(
             &mut hoisted_positions,
         );
         let snap = thresholds.get(&emission.raw);
-        let wrapped_nodes =
-            wrap_variants_recursive(base_nodes, &emission.variants, snap, registry, theme);
-        if wrapped_nodes.is_empty() {
+        let base_selector = format!(".{}", css_escape_ident(&emission.raw));
+        let flat_rules = lower_candidate_top_down(
+            &emission.raw,
+            base_nodes,
+            &emission.variants,
+            &base_selector,
+            snap,
+            registry,
+            theme,
+        )?;
+        if flat_rules.is_empty() {
             continue;
         }
-
-        let base_selector = format!(".{}", css_escape_ident(&emission.raw));
-        let mut flat_rules = Vec::new();
-        flatten_lower_nodes(&wrapped_nodes, &base_selector, "&", &[], &mut flat_rules);
 
         for rule in flat_rules {
             if rule.decls.is_empty() {
@@ -348,39 +352,95 @@ fn convert_ast_nodes(
     out
 }
 
-/// 单个候选下沉阶段允许展开的最大分支规则数上限，防止 `marker:`（4×）/ `selection:`（2×）/
-/// `not-hover:`（2×）重复叠加造成指数级 AST 爆炸。
+/// 单个候选下沉阶段允许展开的最大存活分支规则数上限。
 const MAX_LOWERED_BRANCHES_PER_CANDIDATE: usize = 256;
 
-/// 按 Tailwind 4.3.5 `applyVariant` 语义，从最内层变体到最外层变体（`.iter().rev()`）递归包裹 AST。
-fn wrap_variants_recursive(
-    mut current: Vec<LowerNode>,
+/// 单个下沉选择器文本允许的最大字节上限，防止重复多 `&` 任意变体（如 `[&&&&]:` 叠加）造成指数内存爆炸。
+const MAX_LOWERED_SELECTOR_BYTES: usize = 16_384;
+
+#[derive(Clone, Debug)]
+struct LoweringState {
+    selector: String,
+    selector_pattern: String,
+    at_rules: Vec<(String, String)>,
+}
+
+/// 自顶向下（最外层变体到最内层变体）下沉候选变体栈：
+/// 每层立即裁剪产生非法 CSS 选择器的死分支（如 `::marker::marker`、`::before:hover`），
+/// 并在存活分支数超 [`MAX_LOWERED_BRANCHES_PER_CANDIDATE`] 或选择器长度超 [`MAX_LOWERED_SELECTOR_BYTES`]
+/// 时显式返回 [`SheetParseError`]，避免静默丢失或 OOM。
+fn lower_candidate_top_down(
+    raw_candidate: &str,
+    mut base_nodes: Vec<LowerNode>,
     variants: &[Variant],
+    base_selector: &str,
     snap: Option<&ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Vec<LowerNode> {
-    let mut branch_count = 1usize;
-    for variant in variants.iter().rev() {
+) -> Result<Vec<FlattenedCssRule>, SheetParseError> {
+    if base_selector.len() > MAX_LOWERED_SELECTOR_BYTES {
+        return Err(SheetParseError::Parse(format!(
+            "lowered selector for `{raw_candidate}` exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+        )));
+    }
+    let mut states = vec![LoweringState {
+        selector: base_selector.to_owned(),
+        selector_pattern: "&".to_owned(),
+        at_rules: Vec::new(),
+    }];
+    let mut out_rules: Vec<FlattenedCssRule> = Vec::new();
+
+    for (idx, variant) in variants.iter().enumerate() {
+        let is_last = idx + 1 == variants.len();
         if let Variant::Static { root } = variant
             && (root == "before" || root == "after")
             && registry.is_builtin_static(root)
         {
-            let mut children = Vec::with_capacity(current.len() + 1);
-            children.push(LowerNode::Decl {
-                property: "content".to_owned(),
-                value: "var(--tw-content)".to_owned(),
-                important: false,
-            });
-            children.extend(current);
-            current = vec![LowerNode::Rule {
-                selector: if root == "before" {
-                    "&::before".to_owned()
-                } else {
-                    "&::after".to_owned()
-                },
-                children,
-            }];
+            let tpl = if root == "before" {
+                "&::before"
+            } else {
+                "&::after"
+            };
+            let mut next_states = Vec::with_capacity(states.len());
+            for st in states {
+                let next_sel = substitute_amp_checked(tpl, &st.selector)?;
+                if parse_selector_list(&next_sel, SelectorProfile::FullCascade).is_err() {
+                    continue;
+                }
+                let next_pat = substitute_amp_checked(tpl, &st.selector_pattern)?;
+                if !is_last {
+                    if out_rules.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+                        return Err(SheetParseError::Parse(format!(
+                            "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
+                        )));
+                    }
+                    out_rules.push(FlattenedCssRule {
+                        selector: next_sel.clone(),
+                        selector_pattern: next_pat.clone(),
+                        at_rules: st.at_rules.clone(),
+                        decls: vec![("content".to_owned(), "var(--tw-content)".to_owned(), false)],
+                    });
+                }
+                next_states.push(LoweringState {
+                    selector: next_sel,
+                    selector_pattern: next_pat,
+                    at_rules: st.at_rules,
+                });
+            }
+            if is_last && !next_states.is_empty() {
+                let mut with_content = Vec::with_capacity(base_nodes.len() + 1);
+                with_content.push(LowerNode::Decl {
+                    property: "content".to_owned(),
+                    value: "var(--tw-content)".to_owned(),
+                    important: false,
+                });
+                with_content.extend(base_nodes);
+                base_nodes = with_content;
+            }
+            states = next_states;
+            if states.is_empty() {
+                return Ok(out_rules);
+            }
             continue;
         }
 
@@ -393,54 +453,102 @@ fn wrap_variants_recursive(
             snap,
             registry,
             theme,
-        );
+        )?;
         if wrappers.is_empty() {
-            return Vec::new();
+            return Ok(out_rules);
         }
-        if wrappers.len() > 1 {
-            let next_branches = branch_count.saturating_mul(wrappers.len());
-            if next_branches > MAX_LOWERED_BRANCHES_PER_CANDIDATE {
-                return Vec::new();
+
+        let mut next_states = Vec::new();
+        for st in &states {
+            for w in &wrappers {
+                let next_sel = if w.selector == "&" {
+                    st.selector.clone()
+                } else {
+                    combine_nested_selector(&st.selector, &w.selector)?
+                };
+                if w.selector != "&"
+                    && parse_selector_list(&next_sel, SelectorProfile::FullCascade).is_err()
+                {
+                    continue;
+                }
+                if next_states.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+                    return Err(SheetParseError::Parse(format!(
+                        "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
+                    )));
+                }
+                let next_pat = if w.selector == "&" {
+                    st.selector_pattern.clone()
+                } else {
+                    combine_nested_selector(&st.selector_pattern, &w.selector)?
+                };
+                let mut at_rules = st.at_rules.clone();
+                at_rules.extend(w.at_rules.iter().cloned());
+                next_states.push(LoweringState {
+                    selector: next_sel,
+                    selector_pattern: next_pat,
+                    at_rules,
+                });
             }
-            branch_count = next_branches;
         }
-        let mut next = Vec::with_capacity(wrappers.len());
-        for w in wrappers {
-            let mut branch = current.clone();
-            if w.selector != "&" {
-                branch = vec![LowerNode::Rule {
-                    selector: w.selector,
-                    children: branch,
-                }];
-            }
-            for (name, params) in w.at_rules.into_iter().rev() {
-                branch = vec![LowerNode::AtRule {
-                    name,
-                    params,
-                    children: branch,
-                }];
-            }
-            next.extend(branch);
+        states = next_states;
+        if states.is_empty() {
+            return Ok(out_rules);
         }
-        current = next;
     }
-    current
+
+    for st in states {
+        flatten_lower_nodes(
+            raw_candidate,
+            &base_nodes,
+            &st.selector,
+            &st.selector_pattern,
+            &st.at_rules,
+            &mut out_rules,
+        )?;
+    }
+    Ok(out_rules)
+}
+
+fn combine_nested_selector(outer: &str, nested: &str) -> Result<String, SheetParseError> {
+    if nested.contains('&') {
+        substitute_amp_checked(nested, outer)
+    } else if has_top_level_comma(outer) {
+        let needed = outer.len() + nested.len() + 6;
+        if needed > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        Ok(format!(":is({outer}) {nested}"))
+    } else {
+        let needed = outer.len() + nested.len() + 1;
+        if needed > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        Ok(format!("{outer} {nested}"))
+    }
 }
 
 fn flatten_lower_nodes(
+    raw_candidate: &str,
     nodes: &[LowerNode],
     selector: &str,
     selector_pattern: &str,
     at_rules: &[(String, String)],
     out_rules: &mut Vec<FlattenedCssRule>,
-) {
-    if out_rules.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
-        return;
-    }
+) -> Result<(), SheetParseError> {
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
     let flush_pending = |pending: &mut Vec<(String, String, bool)>,
-                         out: &mut Vec<FlattenedCssRule>| {
+                         out: &mut Vec<FlattenedCssRule>|
+     -> Result<(), SheetParseError> {
         if !pending.is_empty() {
+            if out.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+                return Err(SheetParseError::Parse(format!(
+                    "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
+                )));
+            }
             out.push(FlattenedCssRule {
                 selector: selector.to_owned(),
                 selector_pattern: selector_pattern.to_owned(),
@@ -448,6 +556,7 @@ fn flatten_lower_nodes(
                 decls: std::mem::take(pending),
             });
         }
+        Ok(())
     };
 
     for node in nodes {
@@ -463,36 +572,39 @@ fn flatten_lower_nodes(
                 selector: nested_sel,
                 children,
             } => {
-                flush_pending(&mut pending_decls, out_rules);
-                let combined_sel = if nested_sel.contains('&') {
-                    substitute_amp(nested_sel, selector)
-                } else if has_top_level_comma(selector) {
-                    format!(":is({selector}) {nested_sel}")
-                } else {
-                    format!("{selector} {nested_sel}")
-                };
-                let combined_pat = if nested_sel.contains('&') {
-                    substitute_amp(nested_sel, selector_pattern)
-                } else if has_top_level_comma(selector_pattern) {
-                    format!(":is({selector_pattern}) {nested_sel}")
-                } else {
-                    format!("{selector_pattern} {nested_sel}")
-                };
-                flatten_lower_nodes(children, &combined_sel, &combined_pat, at_rules, out_rules);
+                flush_pending(&mut pending_decls, out_rules)?;
+                let combined_sel = combine_nested_selector(selector, nested_sel)?;
+                let combined_pat = combine_nested_selector(selector_pattern, nested_sel)?;
+                flatten_lower_nodes(
+                    raw_candidate,
+                    children,
+                    &combined_sel,
+                    &combined_pat,
+                    at_rules,
+                    out_rules,
+                )?;
             }
             LowerNode::AtRule {
                 name,
                 params,
                 children,
             } => {
-                flush_pending(&mut pending_decls, out_rules);
+                flush_pending(&mut pending_decls, out_rules)?;
                 let mut child_at = at_rules.to_vec();
                 child_at.push((name.clone(), params.clone()));
-                flatten_lower_nodes(children, selector, selector_pattern, &child_at, out_rules);
+                flatten_lower_nodes(
+                    raw_candidate,
+                    children,
+                    selector,
+                    selector_pattern,
+                    &child_at,
+                    out_rules,
+                )?;
             }
         }
     }
-    flush_pending(&mut pending_decls, out_rules);
+    flush_pending(&mut pending_decls, out_rules)?;
+    Ok(())
 }
 
 fn apply_single_variant(
@@ -501,19 +613,19 @@ fn apply_single_variant(
     snap: Option<&ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Vec<RuleWrapper> {
+) -> Result<Vec<RuleWrapper>, SheetParseError> {
     if let Some(at) = snap.and_then(|s| s.lowered_at_rule(variant)) {
         wrapper.at_rules.push((at.name.clone(), at.params.clone()));
-        return vec![wrapper];
+        return Ok(vec![wrapper]);
     }
     let lookup = VariantThresholdLookup::Registry(registry);
     match lower_variant_at_rule(variant, lookup, Some(theme)) {
         Ok(Some(at)) => {
             wrapper.at_rules.push((at.name, at.params));
-            return vec![wrapper];
+            return Ok(vec![wrapper]);
         }
         Ok(None) => {}
-        Err(()) => return Vec::new(),
+        Err(()) => return Ok(Vec::new()),
     }
 
     match variant {
@@ -529,17 +641,17 @@ fn apply_single_variant(
                 "nth-last" => format!("&:nth-last-child({})", val.value),
                 "nth-of-type" => format!("&:nth-of-type({})", val.value),
                 "nth-last-of-type" => format!("&:nth-last-of-type({})", val.value),
-                _ => return Vec::new(),
+                _ => return Ok(Vec::new()),
             };
-            wrapper.selector = substitute_amp(&template, &wrapper.selector);
-            vec![wrapper]
+            wrapper.selector = substitute_amp_checked(&template, &wrapper.selector)?;
+            Ok(vec![wrapper])
         }
         Variant::Arbitrary { selector, relative } => {
             if *relative || selector.starts_with('@') {
-                return Vec::new();
+                return Ok(Vec::new());
             }
-            wrapper.selector = substitute_amp(selector, &wrapper.selector);
-            vec![wrapper]
+            wrapper.selector = substitute_amp_checked(selector, &wrapper.selector)?;
+            Ok(vec![wrapper])
         }
         Variant::Compound {
             root,
@@ -553,7 +665,7 @@ fn apply_single_variant(
             registry,
             theme,
         ),
-        Variant::Functional { .. } => Vec::new(),
+        Variant::Functional { .. } => Ok(Vec::new()),
     }
 }
 
@@ -561,24 +673,24 @@ fn apply_static_variant(
     mut wrapper: RuleWrapper,
     root: &str,
     registry: &VariantRegistry,
-) -> Vec<RuleWrapper> {
+) -> Result<Vec<RuleWrapper>, SheetParseError> {
     if let Some(threshold) = registry.static_breakpoint_value(root) {
         wrapper
             .at_rules
             .push(("@media".to_owned(), format!("(width >= {threshold})")));
-        return vec![wrapper];
+        return Ok(vec![wrapper]);
     }
     if !registry.is_builtin_static(root) {
-        return vec![wrapper];
+        return Ok(vec![wrapper]);
     }
     match root {
         "*" => {
-            wrapper.selector = substitute_amp(":is(& > *)", &wrapper.selector);
-            vec![wrapper]
+            wrapper.selector = substitute_amp_checked(":is(& > *)", &wrapper.selector)?;
+            Ok(vec![wrapper])
         }
         "**" => {
-            wrapper.selector = substitute_amp(":is(& *)", &wrapper.selector);
-            vec![wrapper]
+            wrapper.selector = substitute_amp_checked(":is(& *)", &wrapper.selector)?;
+            Ok(vec![wrapper])
         }
         "marker" => {
             // Tailwind 4.3.5 `marker:` 精确顺序发射 4 条规则（含 WebKit `<summary>` 标记伪元素）。
@@ -588,18 +700,19 @@ fn apply_static_variant(
                 "& *::-webkit-details-marker",
                 "&::-webkit-details-marker",
             ];
-            templates
-                .iter()
-                .map(|tpl| RuleWrapper {
-                    selector: substitute_amp(tpl, &wrapper.selector),
+            let mut out = Vec::with_capacity(templates.len());
+            for tpl in templates {
+                out.push(RuleWrapper {
+                    selector: substitute_amp_checked(tpl, &wrapper.selector)?,
                     at_rules: wrapper.at_rules.clone(),
-                })
-                .collect()
+                });
+            }
+            Ok(out)
         }
         "selection" => {
-            let sel_desc = substitute_amp("& ::selection", &wrapper.selector);
-            let sel_self = substitute_amp("&::selection", &wrapper.selector);
-            vec![
+            let sel_desc = substitute_amp_checked("& ::selection", &wrapper.selector)?;
+            let sel_self = substitute_amp_checked("&::selection", &wrapper.selector)?;
+            Ok(vec![
                 RuleWrapper {
                     selector: sel_desc,
                     at_rules: wrapper.at_rules.clone(),
@@ -608,14 +721,14 @@ fn apply_static_variant(
                     selector: sel_self,
                     at_rules: wrapper.at_rules,
                 },
-            ]
+            ])
         }
         "hover" => {
             wrapper
                 .at_rules
                 .push(("@media".to_owned(), "(hover: hover)".to_owned()));
-            wrapper.selector = substitute_amp("&:hover", &wrapper.selector);
-            vec![wrapper]
+            wrapper.selector = substitute_amp_checked("&:hover", &wrapper.selector)?;
+            Ok(vec![wrapper])
         }
         "first-letter" => with_selector(wrapper, "&::first-letter"),
         "first-line" => with_selector(wrapper, "&::first-line"),
@@ -660,36 +773,42 @@ fn apply_static_variant(
         "inert" => with_selector(wrapper, "&:is([inert], [inert] *)"),
         "ltr" => with_selector(wrapper, r#"&:where(:dir(ltr), [dir="ltr"], [dir="ltr"] *)"#),
         "rtl" => with_selector(wrapper, r#"&:where(:dir(rtl), [dir="rtl"], [dir="rtl"] *)"#),
-        "motion-safe" => with_media(wrapper, "(prefers-reduced-motion: no-preference)"),
-        "motion-reduce" => with_media(wrapper, "(prefers-reduced-motion: reduce)"),
-        "contrast-more" => with_media(wrapper, "(prefers-contrast: more)"),
-        "contrast-less" => with_media(wrapper, "(prefers-contrast: less)"),
-        "portrait" => with_media(wrapper, "(orientation: portrait)"),
-        "landscape" => with_media(wrapper, "(orientation: landscape)"),
-        "dark" => with_media(wrapper, "(prefers-color-scheme: dark)"),
-        "print" => with_media(wrapper, "print"),
-        "forced-colors" => with_media(wrapper, "(forced-colors: active)"),
-        "inverted-colors" => with_media(wrapper, "(inverted-colors: inverted)"),
-        "pointer-none" => with_media(wrapper, "(pointer: none)"),
-        "pointer-coarse" => with_media(wrapper, "(pointer: coarse)"),
-        "pointer-fine" => with_media(wrapper, "(pointer: fine)"),
-        "any-pointer-none" => with_media(wrapper, "(any-pointer: none)"),
-        "any-pointer-coarse" => with_media(wrapper, "(any-pointer: coarse)"),
-        "any-pointer-fine" => with_media(wrapper, "(any-pointer: fine)"),
-        "noscript" => with_media(wrapper, "(scripting: none)"),
+        "motion-safe" => Ok(with_media(
+            wrapper,
+            "(prefers-reduced-motion: no-preference)",
+        )),
+        "motion-reduce" => Ok(with_media(wrapper, "(prefers-reduced-motion: reduce)")),
+        "contrast-more" => Ok(with_media(wrapper, "(prefers-contrast: more)")),
+        "contrast-less" => Ok(with_media(wrapper, "(prefers-contrast: less)")),
+        "portrait" => Ok(with_media(wrapper, "(orientation: portrait)")),
+        "landscape" => Ok(with_media(wrapper, "(orientation: landscape)")),
+        "dark" => Ok(with_media(wrapper, "(prefers-color-scheme: dark)")),
+        "print" => Ok(with_media(wrapper, "print")),
+        "forced-colors" => Ok(with_media(wrapper, "(forced-colors: active)")),
+        "inverted-colors" => Ok(with_media(wrapper, "(inverted-colors: inverted)")),
+        "pointer-none" => Ok(with_media(wrapper, "(pointer: none)")),
+        "pointer-coarse" => Ok(with_media(wrapper, "(pointer: coarse)")),
+        "pointer-fine" => Ok(with_media(wrapper, "(pointer: fine)")),
+        "any-pointer-none" => Ok(with_media(wrapper, "(any-pointer: none)")),
+        "any-pointer-coarse" => Ok(with_media(wrapper, "(any-pointer: coarse)")),
+        "any-pointer-fine" => Ok(with_media(wrapper, "(any-pointer: fine)")),
+        "noscript" => Ok(with_media(wrapper, "(scripting: none)")),
         "starting" => {
             wrapper
                 .at_rules
                 .push(("@starting-style".to_owned(), String::new()));
-            vec![wrapper]
+            Ok(vec![wrapper])
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 
-fn with_selector(mut wrapper: RuleWrapper, template: &str) -> Vec<RuleWrapper> {
-    wrapper.selector = substitute_amp(template, &wrapper.selector);
-    vec![wrapper]
+fn with_selector(
+    mut wrapper: RuleWrapper,
+    template: &str,
+) -> Result<Vec<RuleWrapper>, SheetParseError> {
+    wrapper.selector = substitute_amp_checked(template, &wrapper.selector)?;
+    Ok(vec![wrapper])
 }
 
 fn with_media(mut wrapper: RuleWrapper, query: &str) -> Vec<RuleWrapper> {
@@ -706,7 +825,7 @@ fn apply_compound_variant(
     modifier: Option<&str>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Vec<RuleWrapper> {
+) -> Result<Vec<RuleWrapper>, SheetParseError> {
     // `has-[>div>&]` / `in-[>&]` 相对任意选择器中的 `&` 按 Tailwind 4.3.5 替换为 `*`，
     // 绝不把外部候选类名替换进 `:has(...)` / `:where(...)` 内部。
     if let Variant::Arbitrary {
@@ -718,7 +837,7 @@ fn apply_compound_variant(
         return match root {
             "has" => with_selector(wrapper, &format!("&:has( {inner_cond})")),
             "in" => with_selector(wrapper, &format!(":where({inner_cond}) &")),
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         };
     }
 
@@ -731,9 +850,9 @@ fn apply_compound_variant(
         None,
         registry,
         theme,
-    );
+    )?;
     if inner_wrappers.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     match root {
@@ -745,13 +864,15 @@ fn apply_compound_variant(
             };
             let mut out = Vec::new();
             for iw in inner_wrappers {
-                let group_sel = substitute_amp(&iw.selector, &format!(":where({group_cls})"));
+                let group_sel =
+                    substitute_amp_checked(&iw.selector, &format!(":where({group_cls})"))?;
                 let group_lhs = if has_top_level_comma(&group_sel) {
                     format!(":is({group_sel})")
                 } else {
                     group_sel
                 };
-                let combined = substitute_amp(&format!(":is({group_lhs} &)"), &wrapper.selector);
+                let combined =
+                    substitute_amp_checked(&format!(":is({group_lhs} &)"), &wrapper.selector)?;
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -759,7 +880,7 @@ fn apply_compound_variant(
                     at_rules,
                 });
             }
-            out
+            Ok(out)
         }
         "peer" => {
             let peer_cls = match modifier {
@@ -768,13 +889,15 @@ fn apply_compound_variant(
             };
             let mut out = Vec::new();
             for iw in inner_wrappers {
-                let peer_sel = substitute_amp(&iw.selector, &format!(":where({peer_cls})"));
+                let peer_sel =
+                    substitute_amp_checked(&iw.selector, &format!(":where({peer_cls})"))?;
                 let peer_lhs = if has_top_level_comma(&peer_sel) {
                     format!(":is({peer_sel})")
                 } else {
                     peer_sel
                 };
-                let combined = substitute_amp(&format!(":is({peer_lhs} ~ &)"), &wrapper.selector);
+                let combined =
+                    substitute_amp_checked(&format!(":is({peer_lhs} ~ &)"), &wrapper.selector)?;
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -782,14 +905,14 @@ fn apply_compound_variant(
                     at_rules,
                 });
             }
-            out
+            Ok(out)
         }
         "in" => {
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let inner_cond = strip_amp_for_compound(&iw.selector);
                 let combined =
-                    substitute_amp(&format!(":where({inner_cond}) &"), &wrapper.selector);
+                    substitute_amp_checked(&format!(":where({inner_cond}) &"), &wrapper.selector)?;
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -797,13 +920,14 @@ fn apply_compound_variant(
                     at_rules,
                 });
             }
-            out
+            Ok(out)
         }
         "has" => {
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let inner_cond = strip_amp_for_compound(&iw.selector);
-                let combined = substitute_amp(&format!("&:has({inner_cond})"), &wrapper.selector);
+                let combined =
+                    substitute_amp_checked(&format!("&:has({inner_cond})"), &wrapper.selector)?;
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -811,9 +935,9 @@ fn apply_compound_variant(
                     at_rules,
                 });
             }
-            out
+            Ok(out)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -829,9 +953,12 @@ fn format_not_inner_cond(selector: &str) -> String {
     }
 }
 
-fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> Vec<RuleWrapper> {
+fn apply_not_compound(
+    wrapper: RuleWrapper,
+    inner_wrappers: &[RuleWrapper],
+) -> Result<Vec<RuleWrapper>, SheetParseError> {
     if inner_wrappers.len() != 1 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for iw in inner_wrappers {
@@ -862,7 +989,10 @@ fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> V
             }
             let inner_cond = format_not_inner_cond(&iw.selector);
             out.push(RuleWrapper {
-                selector: substitute_amp(&format!("&:not({inner_cond})"), &wrapper.selector),
+                selector: substitute_amp_checked(
+                    &format!("&:not({inner_cond})"),
+                    &wrapper.selector,
+                )?,
                 at_rules: other_at.clone(),
             });
             let mut neg_at = other_at;
@@ -894,7 +1024,7 @@ fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> V
         }
         // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`）。
         let inner_cond = format_not_inner_cond(&iw.selector);
-        let combined = substitute_amp(&format!("&:not({inner_cond})"), &wrapper.selector);
+        let combined = substitute_amp_checked(&format!("&:not({inner_cond})"), &wrapper.selector)?;
         let mut at_rules = wrapper.at_rules.clone();
         at_rules.extend(iw.at_rules.clone());
         out.push(RuleWrapper {
@@ -902,7 +1032,7 @@ fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> V
             at_rules,
         });
     }
-    out
+    Ok(out)
 }
 
 /// 判定选择器串在顶层（括号、方括号与引号外）是否包含逗号分隔的多个选择器。
@@ -1010,13 +1140,24 @@ fn has_top_level_combinator(selector: &str) -> bool {
 
 /// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
 /// 按 CSS Nesting Level 1 语义：当 `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置时，
-/// 将 `replacement` 包裹为 `:is(...)` 以保持分组、绑定对象与优先级一致。
-fn substitute_amp(template: &str, replacement: &str) -> String {
+/// 将 `replacement` 包裹为 `:is(...)` 以保持分组、绑定对象与优先级一致；
+/// 输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误以防止指数展开 OOM。
+fn substitute_amp_checked(template: &str, replacement: &str) -> Result<String, SheetParseError> {
     if !template.contains('&') {
-        return template.to_owned();
+        if template.len() > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        return Ok(template.to_owned());
     }
     if template.trim() == "&" {
-        return replacement.to_owned();
+        if replacement.len() > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        return Ok(replacement.to_owned());
     }
     let has_comma = has_top_level_comma(replacement);
     let has_comb = !has_comma && has_top_level_combinator(replacement);
@@ -1025,7 +1166,9 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
     } else {
         None
     };
-    let mut out = String::with_capacity(template.len() + replacement.len() + 6);
+    let mut out = String::with_capacity(
+        (template.len() + replacement.len() + 6).min(MAX_LOWERED_SELECTOR_BYTES),
+    );
     let mut depth = 0usize;
     let mut at_branch_start = true;
     let mut in_quote: Option<char> = None;
@@ -1059,13 +1202,24 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
         }
         if ch == '&' {
             let need_wrap = has_comma || (has_comb && !(depth == 0 && at_branch_start));
-            if need_wrap {
-                out.push_str(wrapped.as_deref().unwrap_or(replacement));
+            let chunk = if need_wrap {
+                wrapped.as_deref().unwrap_or(replacement)
             } else {
-                out.push_str(replacement);
+                replacement
+            };
+            if out.len().saturating_add(chunk.len()) > MAX_LOWERED_SELECTOR_BYTES {
+                return Err(SheetParseError::Parse(format!(
+                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                )));
             }
+            out.push_str(chunk);
             at_branch_start = false;
             continue;
+        }
+        if out.len().saturating_add(ch.len_utf8()) > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
         }
         match ch {
             '(' | '[' => {
@@ -1086,25 +1240,30 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    Ok(out)
 }
 
-/// 将用于复合变体内层的选择器（如 `&:hover`、`&:is(.foo)`、`:is(:where(.group):hover &)`、
-/// `>div>&`）剥去前导 `&` 或将独立 `&` 替换为 `*`，与 Tailwind 4.3.5 `replaceAmps` 语义一致。
+/// 将用于复合变体内层的选择器按连续 `&+` 段落剥去前导 `&+` 或替换为单个 `*`，
+/// 与 Tailwind 4.3.5 `replaceAmps` 语义一致（确保 `&&` → `*`、`&&.foo` → `.foo`、`.a&&.b` → `.a**.b`）。
 fn strip_amp_for_compound(selector: &str) -> String {
     let bytes = selector.as_bytes();
     let mut out = String::with_capacity(selector.len());
     let mut in_quote: Option<u8> = None;
     let mut escaped = false;
-    for (i, ch) in selector.char_indices() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = selector[i..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
         if escaped {
             out.push(ch);
             escaped = false;
+            i += ch_len;
             continue;
         }
         if ch == '\\' {
             out.push(ch);
             escaped = true;
+            i += ch_len;
             continue;
         }
         if let Some(q) = in_quote {
@@ -1112,30 +1271,46 @@ fn strip_amp_for_compound(selector: &str) -> String {
             if ch as u32 == u32::from(q) {
                 in_quote = None;
             }
+            i += ch_len;
             continue;
         }
         if ch == '"' || ch == '\'' {
             in_quote = Some(ch as u8);
             out.push(ch);
+            i += ch_len;
             continue;
         }
         if ch != '&' {
             out.push(ch);
+            i += ch_len;
             continue;
         }
-        let prev_is_compound = i > 0
-            && !matches!(
-                bytes[i - 1],
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'&' {
+            i += 1;
+        }
+        let run_end = i;
+        let at_compound_start = run_start == 0
+            || matches!(
+                bytes[run_start - 1],
                 b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
             );
-        let next_is_compound = bytes.get(i + 1).is_some_and(|&b| {
+        let followed_by_compound = bytes.get(run_end).is_some_and(|&b| {
             !matches!(
                 b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')' | b'&'
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
             )
         });
-        if prev_is_compound || !next_is_compound {
+        if at_compound_start && followed_by_compound {
+            // `&&.foo` / `&[a]` -> 剥去前导 `&+`。
+        } else if at_compound_start {
+            // 独立 `&&` / `&` -> 单个通配符 `*`。
             out.push('*');
+        } else {
+            // 复合选择器中段的 `&` 逐个替换为 `*`（如 `.a&&.b` -> `.a**.b`）。
+            for _ in run_start..run_end {
+                out.push('*');
+            }
         }
     }
     out

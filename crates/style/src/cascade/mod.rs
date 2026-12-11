@@ -43,6 +43,7 @@ mod resolve_apply_bg;
 mod resolve_apply_eval;
 mod resolve_apply_text_fx;
 mod resolve_custom;
+mod resolve_custom_defer;
 mod resolve_format;
 mod resolve_inherit;
 mod resolve_reset;
@@ -589,13 +590,15 @@ impl StyleSetParts {
     /// 每个原点内按首次出现去重，顺序不变；inline 声明不去重。
     fn normalized(self) -> Self {
         fn dedup(sheets: Vec<SheetRef>) -> Vec<SheetRef> {
-            let mut seen: Vec<SheetRef> = Vec::with_capacity(sheets.len());
+            let mut seen_set: std::collections::HashSet<SheetRef> =
+                std::collections::HashSet::with_capacity(sheets.len());
+            let mut out: Vec<SheetRef> = Vec::with_capacity(sheets.len());
             for sheet in sheets {
-                if !seen.contains(&sheet) {
-                    seen.push(sheet);
+                if seen_set.insert(sheet) {
+                    out.push(sheet);
                 }
             }
-            seen
+            out
         }
         Self {
             base: dedup(self.base),

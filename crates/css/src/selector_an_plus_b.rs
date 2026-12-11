@@ -1,7 +1,7 @@
 //! 选择器内的微语法辅助解析（`:dir(...)`、`:nth-*(An+B)` 与顶层逗号切分）。
 
 use crate::lexer::{CssToken, ParseError, SpannedToken};
-use crate::selector::{AnPlusB, TextDirection};
+use crate::selector::{AnPlusB, PseudoClass, PseudoElement, SelectorProfile, TextDirection};
 
 pub(crate) fn parse_dir(
     tokens: &[SpannedToken],
@@ -98,6 +98,146 @@ pub(crate) fn is_known_vendor_pseudo_class(lower: &str) -> bool {
             | "-webkit-full-screen"
             | "-webkit-any-link"
     )
+}
+
+/// 校验 CSS Selectors 4 函数式伪元素（如 `::part(a b)`、`::highlight(x)`、`::picker(select)`、
+/// `::view-transition-*(...)`）的内部参数记号流（`::slotted(...)` 由上层选择器解析器校验复合选择器）。
+pub(crate) fn is_valid_functional_pseudo_element_args(lower: &str, inner: &[SpannedToken]) -> bool {
+    let non_ws: Vec<&CssToken> = inner
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, CssToken::Whitespace))
+        .collect();
+    if non_ws.is_empty() {
+        return false;
+    }
+    match lower {
+        "part" => non_ws.iter().all(|t| matches!(t, CssToken::Ident(_))),
+        "highlight" | "picker" => non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_)),
+        "view-transition-group"
+        | "view-transition-image-pair"
+        | "view-transition-old"
+        | "view-transition-new" => {
+            non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_) | CssToken::Delim('*'))
+        }
+        _ => false,
+    }
+}
+
+/// 校验 CSS Selectors 4 `:lang(<ident-or-string>#)` 内部参数记号流。
+pub(crate) fn is_valid_lang_pseudo_args(inner: &[SpannedToken]) -> bool {
+    let parts = split_top_level_commas(inner);
+    !parts.is_empty()
+        && parts.into_iter().all(|part| {
+            let non_ws: Vec<&CssToken> = part
+                .iter()
+                .map(|t| &t.token)
+                .filter(|t| !matches!(t, CssToken::Whitespace))
+                .collect();
+            non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_) | CssToken::String(_))
+        })
+}
+
+pub(crate) fn is_allowed_after_pseudo_element(pc: &PseudoClass) -> bool {
+    matches!(
+        pc,
+        PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin
+            | PseudoClass::Disabled
+            | PseudoClass::Enabled
+            | PseudoClass::Is(_)
+            | PseudoClass::Where(_)
+            | PseudoClass::Not(_)
+    )
+}
+
+pub(crate) fn parse_ident_pseudo_element(
+    name: &str,
+    offset: usize,
+    profile: SelectorProfile,
+    strict_known_pseudos: bool,
+) -> Result<PseudoElement, ParseError> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "before" => Ok(PseudoElement::Before),
+        "after" => Ok(PseudoElement::After),
+        "placeholder" => Ok(PseudoElement::Placeholder),
+        "selection" => Ok(PseudoElement::Selection),
+        other => {
+            if profile == SelectorProfile::FullCascade
+                && (!strict_known_pseudos || is_known_full_cascade_pseudo_element(other))
+            {
+                Ok(PseudoElement::Other(other.to_owned()))
+            } else {
+                Err(
+                    ParseError::new(format!("unsupported pseudo-element `::{other}`"), offset)
+                        .with_suggestion(
+                            "v1 pseudo-elements are `::before`, `::after`, `::placeholder`, and `::selection`",
+                        ),
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_ident_pseudo_class(
+    name: &str,
+    offset: usize,
+    profile: SelectorProfile,
+    strict_known_pseudos: bool,
+) -> Result<PseudoClass, ParseError> {
+    match name.to_ascii_lowercase().as_str() {
+        "hover" => Ok(PseudoClass::Hover),
+        "focus" => Ok(PseudoClass::Focus),
+        "focus-visible" => Ok(PseudoClass::FocusVisible),
+        "focus-within" => Ok(PseudoClass::FocusWithin),
+        "active" => Ok(PseudoClass::Active),
+        "disabled" => Ok(PseudoClass::Disabled),
+        "enabled" => Ok(PseudoClass::Enabled),
+        "checked" => Ok(PseudoClass::Checked),
+        "indeterminate" => Ok(PseudoClass::Indeterminate),
+        "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
+        "autofill" => Ok(PseudoClass::Autofill),
+        "optional" => Ok(PseudoClass::Optional),
+        "required" => Ok(PseudoClass::Required),
+        "valid" => Ok(PseudoClass::Valid),
+        "invalid" => Ok(PseudoClass::Invalid),
+        "user-valid" => Ok(PseudoClass::UserValid),
+        "user-invalid" => Ok(PseudoClass::UserInvalid),
+        "in-range" => Ok(PseudoClass::InRange),
+        "out-of-range" => Ok(PseudoClass::OutOfRange),
+        "read-only" => Ok(PseudoClass::ReadOnly),
+        "empty" => Ok(PseudoClass::Empty),
+        "target" => Ok(PseudoClass::Target),
+        "visited" => Ok(PseudoClass::Visited),
+        "inert" => Ok(PseudoClass::Inert),
+        "open" => Ok(PseudoClass::Open),
+        "popover-open" if profile == SelectorProfile::FullCascade => Ok(PseudoClass::PopoverOpen),
+        "default" => Ok(PseudoClass::Default),
+        "scope" => Ok(PseudoClass::Scope),
+        "root" => Ok(PseudoClass::Root),
+        "host" => Ok(PseudoClass::Host),
+        "first-child" => Ok(PseudoClass::FirstChild),
+        "last-child" => Ok(PseudoClass::LastChild),
+        "only-child" => Ok(PseudoClass::OnlyChild),
+        "first-of-type" => Ok(PseudoClass::FirstOfType),
+        "last-of-type" => Ok(PseudoClass::LastOfType),
+        "only-of-type" => Ok(PseudoClass::OnlyOfType),
+        other
+            if profile == SelectorProfile::FullCascade
+                && (other.starts_with("-moz-") || other.starts_with("-webkit-"))
+                && (!strict_known_pseudos || is_known_vendor_pseudo_class(other)) =>
+        {
+            Ok(PseudoClass::Vendor(other.to_owned()))
+        }
+        other => Err(ParseError::new(
+            format!("unsupported pseudo-class `:{other}`"),
+            offset,
+        )),
+    }
 }
 
 pub(crate) fn parse_an_plus_b(

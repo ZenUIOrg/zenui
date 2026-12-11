@@ -1212,7 +1212,11 @@ fn compound_contains_has(compound: &CompoundSelector) -> bool {
     compound.simples.iter().any(|simple| match simple {
         SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
         SimpleSelector::PseudoClass(
-            PseudoClass::Not(items) | PseudoClass::Is(items) | PseudoClass::Where(items),
+            PseudoClass::Not(items)
+            | PseudoClass::Is(items)
+            | PseudoClass::Where(items)
+            | PseudoClass::NthChildOf(_, items)
+            | PseudoClass::NthLastChildOf(_, items),
         ) => items.iter().any(complex_contains_has),
         _ => false,
     })

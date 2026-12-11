@@ -904,11 +904,28 @@ impl<'a> SelectorParser<'a> {
                             ));
                         }
                         pseudo_element = Some(self.parse_pseudo_element()?);
-                    } else if pseudo_element.is_some() {
-                        return Err(ParseError::new(
-                            "pseudo-class cannot follow a pseudo-element",
-                            tok.span.offset,
-                        ));
+                    } else if let Some(ref pe) = pseudo_element {
+                        let allows_trailing = self.profile == SelectorProfile::FullCascade
+                            && matches!(
+                                pe,
+                                PseudoElement::Other(name)
+                                    if name == "file-selector-button" || name.starts_with("part(")
+                            );
+                        if !allows_trailing {
+                            return Err(ParseError::new(
+                                "pseudo-class cannot follow a pseudo-element",
+                                tok.span.offset,
+                            ));
+                        }
+                        let pc = self.parse_pseudo_class()?;
+                        if is_allowed_after_pseudo_element(&pc) {
+                            simples.push(SimpleSelector::PseudoClass(pc));
+                        } else {
+                            return Err(ParseError::new(
+                                "pseudo-class cannot follow this pseudo-element",
+                                tok.span.offset,
+                            ));
+                        }
                     } else {
                         simples.push(SimpleSelector::PseudoClass(self.parse_pseudo_class()?));
                     }
@@ -1043,37 +1060,55 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_pseudo_element(&mut self) -> Result<PseudoElement, ParseError> {
         let offset = self.current_offset();
-        let Some(SpannedToken {
-            token: CssToken::Ident(name),
-            ..
-        }) = self.bump()
-        else {
-            return Err(ParseError::new(
+        match self.bump() {
+            Some(SpannedToken {
+                token: CssToken::Ident(name),
+                ..
+            }) => parse_ident_pseudo_element(name, offset, self.profile, self.strict_known_pseudos),
+            Some(SpannedToken {
+                token: CssToken::Function(name),
+                ..
+            }) if self.profile == SelectorProfile::FullCascade => {
+                let lower = name.to_ascii_lowercase();
+                let inner = self.take_balanced_parens(offset)?;
+                if lower == "slotted" {
+                    if self.depth >= MAX_SELECTOR_DEPTH {
+                        return Err(ParseError::new(
+                            "selector nesting exceeds maximum depth",
+                            offset,
+                        ));
+                    }
+                    let mut sub = SelectorParser::new_full(
+                        inner,
+                        self.profile,
+                        self.in_has,
+                        self.depth + 1,
+                        self.forgiving,
+                        self.strict_known_pseudos,
+                    );
+                    sub.skip_ws();
+                    let compound = sub.parse_compound()?;
+                    sub.skip_ws();
+                    if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                        return Err(ParseError::new(
+                            "`::slotted(...)` requires a single compound selector without pseudo-elements",
+                            offset,
+                        ));
+                    }
+                    return Ok(PseudoElement::Other("slotted(...)".to_owned()));
+                }
+                if is_valid_functional_pseudo_element_args(&lower, inner) {
+                    return Ok(PseudoElement::Other(format!("{lower}(...)")));
+                }
+                Err(ParseError::new(
+                    format!("unsupported or invalid functional pseudo-element `::{lower}(…)`"),
+                    offset,
+                ))
+            }
+            _ => Err(ParseError::new(
                 "expected pseudo-element name after `::`",
                 offset,
-            ));
-        };
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "before" => Ok(PseudoElement::Before),
-            "after" => Ok(PseudoElement::After),
-            "placeholder" => Ok(PseudoElement::Placeholder),
-            "selection" => Ok(PseudoElement::Selection),
-            other => {
-                if self.profile == SelectorProfile::FullCascade
-                    && (!self.strict_known_pseudos || is_known_full_cascade_pseudo_element(other))
-                {
-                    Ok(PseudoElement::Other(other.to_owned()))
-                } else {
-                    Err(ParseError::new(
-                        format!("unsupported pseudo-element `::{other}`"),
-                        offset,
-                    )
-                    .with_suggestion(
-                        "v1 pseudo-elements are `::before`, `::after`, `::placeholder`, and `::selection`",
-                    ))
-                }
-            }
+            )),
         }
     }
 
@@ -1083,57 +1118,7 @@ impl<'a> SelectorParser<'a> {
             Some(SpannedToken {
                 token: CssToken::Ident(name),
                 ..
-            }) => match name.to_ascii_lowercase().as_str() {
-                "hover" => Ok(PseudoClass::Hover),
-                "focus" => Ok(PseudoClass::Focus),
-                "focus-visible" => Ok(PseudoClass::FocusVisible),
-                "focus-within" => Ok(PseudoClass::FocusWithin),
-                "active" => Ok(PseudoClass::Active),
-                "disabled" => Ok(PseudoClass::Disabled),
-                "enabled" => Ok(PseudoClass::Enabled),
-                "checked" => Ok(PseudoClass::Checked),
-                "indeterminate" => Ok(PseudoClass::Indeterminate),
-                "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
-                "autofill" => Ok(PseudoClass::Autofill),
-                "optional" => Ok(PseudoClass::Optional),
-                "required" => Ok(PseudoClass::Required),
-                "valid" => Ok(PseudoClass::Valid),
-                "invalid" => Ok(PseudoClass::Invalid),
-                "user-valid" => Ok(PseudoClass::UserValid),
-                "user-invalid" => Ok(PseudoClass::UserInvalid),
-                "in-range" => Ok(PseudoClass::InRange),
-                "out-of-range" => Ok(PseudoClass::OutOfRange),
-                "read-only" => Ok(PseudoClass::ReadOnly),
-                "empty" => Ok(PseudoClass::Empty),
-                "target" => Ok(PseudoClass::Target),
-                "visited" => Ok(PseudoClass::Visited),
-                "inert" => Ok(PseudoClass::Inert),
-                "open" => Ok(PseudoClass::Open),
-                "popover-open" if self.profile == SelectorProfile::FullCascade => {
-                    Ok(PseudoClass::PopoverOpen)
-                }
-                "default" => Ok(PseudoClass::Default),
-                "scope" => Ok(PseudoClass::Scope),
-                "root" => Ok(PseudoClass::Root),
-                "host" => Ok(PseudoClass::Host),
-                "first-child" => Ok(PseudoClass::FirstChild),
-                "last-child" => Ok(PseudoClass::LastChild),
-                "only-child" => Ok(PseudoClass::OnlyChild),
-                "first-of-type" => Ok(PseudoClass::FirstOfType),
-                "last-of-type" => Ok(PseudoClass::LastOfType),
-                "only-of-type" => Ok(PseudoClass::OnlyOfType),
-                other
-                    if self.profile == SelectorProfile::FullCascade
-                        && (other.starts_with("-moz-") || other.starts_with("-webkit-"))
-                        && (!self.strict_known_pseudos || is_known_vendor_pseudo_class(other)) =>
-                {
-                    Ok(PseudoClass::Vendor(other.to_owned()))
-                }
-                other => Err(ParseError::new(
-                    format!("unsupported pseudo-class `:{other}`"),
-                    offset,
-                )),
-            },
+            }) => parse_ident_pseudo_class(name, offset, self.profile, self.strict_known_pseudos),
             Some(SpannedToken {
                 token: CssToken::Function(name),
                 ..
@@ -1268,13 +1253,14 @@ impl<'a> SelectorParser<'a> {
                                 ));
                             }
                             let ab = parse_an_plus_b(ab_tokens, offset)?;
-                            // CSS Selectors 4: `of <complex-selector-list>` 按非容错语义解析，且禁止伪元素与空列表。
+                            // CSS Selectors 4: `of <complex-selector-list>` 顶层非容错（`parse_list()` 严格），
+                            // 同时透传 `self.forgiving` 以保留内层 `:is()` / `:where()` 在样式表中的容错语义。
                             let mut sub = SelectorParser::new_full(
                                 sel_tokens,
                                 self.profile,
                                 self.in_has,
                                 self.depth + 1,
-                                false,
+                                self.forgiving,
                                 self.strict_known_pseudos,
                             );
                             let list = sub.parse_list()?;
@@ -1323,6 +1309,41 @@ impl<'a> SelectorParser<'a> {
                         let dir =
                             parse_dir(inner, offset, self.profile == SelectorProfile::FullCascade)?;
                         Ok(PseudoClass::Dir(dir))
+                    }
+                    "lang" if self.profile == SelectorProfile::FullCascade => {
+                        if !is_valid_lang_pseudo_args(inner) {
+                            return Err(ParseError::new(
+                                "invalid `:lang(...)` language tag list",
+                                offset,
+                            ));
+                        }
+                        Ok(PseudoClass::Vendor("lang".to_owned()))
+                    }
+                    "host" | "host-context" if self.profile == SelectorProfile::FullCascade => {
+                        if self.depth >= MAX_SELECTOR_DEPTH {
+                            return Err(ParseError::new(
+                                "selector nesting exceeds maximum depth",
+                                offset,
+                            ));
+                        }
+                        let mut sub = SelectorParser::new_full(
+                            inner,
+                            self.profile,
+                            self.in_has,
+                            self.depth + 1,
+                            self.forgiving,
+                            self.strict_known_pseudos,
+                        );
+                        sub.skip_ws();
+                        let compound = sub.parse_compound()?;
+                        sub.skip_ws();
+                        if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                            return Err(ParseError::new(
+                                format!("`:{lower}(...)` requires a single compound selector"),
+                                offset,
+                            ));
+                        }
+                        Ok(PseudoClass::Vendor(lower))
                     }
                     other => Err(ParseError::new(
                         format!("unsupported functional pseudo-class `:{other}(…)`"),
@@ -1418,8 +1439,9 @@ impl<'a> SelectorParser<'a> {
 }
 
 use crate::selector_an_plus_b::{
-    is_known_full_cascade_pseudo_element, is_known_vendor_pseudo_class, parse_an_plus_b, parse_dir,
-    split_nth_of_clause, split_top_level_commas,
+    is_allowed_after_pseudo_element, is_valid_functional_pseudo_element_args,
+    is_valid_lang_pseudo_args, parse_an_plus_b, parse_dir, parse_ident_pseudo_class,
+    parse_ident_pseudo_element, split_nth_of_clause, split_top_level_commas,
 };
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {

@@ -973,20 +973,90 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
         ..Environment::full_cascade()
     };
 
-    // 1. 指数型变体堆叠（`marker:` 4^N、`selection:` 2^N、`not-hover:` 2^N）受分支上限约束，毫秒级 fail-closed。
+    // 1. 指数型变体堆叠：
+    //    - `marker:` / `selection:` 在自顶向下逐步剪枝下于第 2 步丢弃非法连续伪元素选择器（`Ok` 且 0 条规则）；
+    //    - `not-hover:`×12 与 `[&&&&]:`×14 触发分支/字节硬上限，显式返回 `Err(LowerError::Parse(...))` 而非静默吞错。
     let marker9 = format!("{}p-4", "marker:".repeat(9));
     let selection12 = format!("{}p-4", "selection:".repeat(12));
-    let not_hover12 = format!("{}p-4", "not-hover:".repeat(12));
-    for stacked in [&marker9, &selection12, &not_hover12] {
+    for pruned in [&marker9, &selection12] {
         let out = ds
-            .lower_candidates(&[stacked.as_str()])
-            .expect("bounded lower");
+            .lower_candidates(&[pruned.as_str()])
+            .expect("pruned stacked pseudo-elements");
         assert_eq!(
             out.sheet.rule_count(),
             0,
-            "pathological stacked variant `{stacked}` must fail closed under branch cap"
+            "consecutive pseudo-element variant `{pruned}` must prune to zero rules"
         );
     }
+    let not_hover12 = format!("{}p-4", "not-hover:".repeat(12));
+    let quad_amp14 = format!("{}p-4", "[&&&&]:".repeat(14));
+    for capped in [&not_hover12, &quad_amp14] {
+        let err = ds
+            .lower_candidates(&[capped.as_str()])
+            .expect_err("pathological variant explosion must return explicit error");
+        assert!(
+            matches!(err, zenui_style::cascade::SheetParseError::Parse(_)),
+            "expected SheetParseError::Parse for `{capped}`, got: {err:?}"
+        );
+        let err_current = ds
+            .lower_candidates_checked(&[capped.as_str()], CapabilityMatrix::CURRENT)
+            .expect_err("checked lowering must also enforce variant explosion budget");
+        assert!(
+            matches!(err_current, LowerError::Parse(_)),
+            "expected LowerError::Parse under CURRENT matrix for `{capped}`, got: {err_current:?}"
+        );
+    }
+
+    // 1b. 连续 `&&` 任意复合变体剥离与 `::file-selector-button:hover` / `::before:hover` 行为对齐。
+    let amp_runs = ds
+        .lower_candidates(&[
+            "has-[&&]:p-4",
+            "has-[&&.foo]:p-4",
+            "in-[&&.foo]:p-4",
+            "not-[&&.foo]:p-4",
+        ])
+        .expect("lower consecutive && arbitrary variants");
+    assert_eq!(
+        amp_runs.sheet.rule_count(),
+        4,
+        "consecutive && arbitrary variants must lower cleanly without malformed selectors"
+    );
+    let file_hover = ds
+        .lower_candidates(&["file:hover:p-4"])
+        .expect("lower file:hover:p-4");
+    assert_eq!(
+        file_hover.sheet.rule_count(),
+        1,
+        "file:hover:p-4 must produce ::file-selector-button:hover rule"
+    );
+    let before_hover = ds
+        .lower_candidates(&["before:hover:p-4"])
+        .expect("lower before:hover:p-4");
+    assert_eq!(
+        before_hover.sheet.rule_count(),
+        1,
+        "before:hover:p-4 keeps only valid ::before generated-content rule and drops invalid ::before:hover"
+    );
+
+    // 1c. 1,000+ 同槽位候选项冲突检测维持线性复杂度并准确报告重叠声明。
+    let mut many_classes = Vec::with_capacity(1024);
+    for i in 0..1000 {
+        many_classes.push(format!("[--shared:{i}px]"));
+    }
+    many_classes.push("p-2".to_owned());
+    many_classes.push("p-4".to_owned());
+    let many_refs: Vec<&str> = many_classes.iter().map(String::as_str).collect();
+    let many_out = ds
+        .lower_candidates(&many_refs)
+        .expect("lower 1000+ candidates in linear time");
+    assert!(
+        many_out.conflicts.iter().any(|w| w.property == "padding"),
+        "expected shorthand padding conflict among 1000+ candidates"
+    );
+    assert!(
+        many_out.conflicts.iter().any(|w| w.property == "--shared"),
+        "expected --shared conflict across 1,000 same-slot writers"
+    );
 
     // 2. `not-[&>.a]` / `in-[&>.a]` / `has-[&>.a]` / `&+.a` / `&~.a` / `&,.a` 保留 `*` 组合符并在 Resolve 中精确命中：
     //    `has-[&>.a]` 展开为 `:has(* > .a)`，仅匹配含孙级 `.a` 的宿主而不匹配直接子级 `.a`；

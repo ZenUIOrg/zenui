@@ -12,7 +12,7 @@ use super::decl_validate::{
     comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, is_lp,
     is_num_or_pct_full, kw,
 };
-use super::shorthand_bg_font::{is_forbidden_family_ident, normalize_position_1_to_4};
+use super::shorthand_bg_font::{is_valid_single_family_entry, normalize_position_strict};
 
 pub(super) fn is_valid_single_shadow(layer: &CssValue, allow_inset_and_spread: bool) -> bool {
     let Some(items) = space_items(layer) else {
@@ -211,13 +211,17 @@ pub(crate) fn is_valid_timing_fn(v: &CssValue) -> bool {
                         };
                         match parts {
                             [val] => eval_finite_number_arg(val).is_some(),
-                            [val, p1] => {
-                                eval_finite_number_arg(val).is_some() && is_finite_pct_arg(p1)
+                            [a, b] => {
+                                (eval_finite_number_arg(a).is_some() && is_finite_pct_arg(b))
+                                    || (is_finite_pct_arg(a) && eval_finite_number_arg(b).is_some())
                             }
-                            [val, p1, p2] => {
-                                eval_finite_number_arg(val).is_some()
-                                    && is_finite_pct_arg(p1)
-                                    && is_finite_pct_arg(p2)
+                            [a, b, c] => {
+                                (eval_finite_number_arg(a).is_some()
+                                    && is_finite_pct_arg(b)
+                                    && is_finite_pct_arg(c))
+                                    || (is_finite_pct_arg(a)
+                                        && is_finite_pct_arg(b)
+                                        && eval_finite_number_arg(c).is_some())
                             }
                             _ => false,
                         }
@@ -304,23 +308,7 @@ pub(crate) fn is_valid_cursor(v: &CssValue) -> bool {
 
 pub(super) fn is_valid_font_family(v: &CssValue) -> bool {
     let entries = comma_items(v);
-    if entries.is_empty() {
-        return false;
-    }
-    entries.into_iter().all(|entry| match entry {
-        CssValue::String(_) => true,
-        CssValue::Ident(s) => !is_forbidden_family_ident(s),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => {
-            !items.is_empty()
-                && items
-                    .iter()
-                    .all(|i| matches!(i, CssValue::Ident(s) if !is_forbidden_family_ident(s)))
-        }
-        _ => false,
-    })
+    !entries.is_empty() && entries.into_iter().all(is_valid_single_family_entry)
 }
 
 /// 校验原始声明文本中所有 `steps(...)` 首参字面数字均为严格 `<integer>`（拒绝 `steps(1.0)`，允许 `steps(calc(1.5 + 0.5))`）。
@@ -539,43 +527,100 @@ fn is_track_size(v: &CssValue) -> bool {
     }
 }
 
-fn is_valid_repeat_fn(v: &CssValue) -> bool {
+fn is_fixed_breadth(v: &CssValue) -> bool {
+    is_lp(v, true)
+}
+
+fn is_fixed_size(v: &CssValue) -> bool {
+    if is_fixed_breadth(v) {
+        return true;
+    }
     let CssValue::Function { name, args } = v else {
         return false;
     };
-    if !name.eq_ignore_ascii_case("repeat") || args.len() != 2 {
-        return false;
-    }
-    let valid_count = kw(&args[0], &["auto-fill", "auto-fit"]) || is_int(&args[0], Some(1), None);
-    if !valid_count {
-        return false;
-    }
-    let Some(items) = space_items(&args[1]) else {
-        return false;
+    name.eq_ignore_ascii_case("minmax")
+        && args.len() == 2
+        && ((is_fixed_breadth(&args[0]) && is_track_breadth(&args[1]))
+            || (is_inflexible_breadth(&args[0]) && is_fixed_breadth(&args[1])))
+}
+
+/// 校验原始声明文本中所有 `repeat(...)` 首参字面数字均为严格 `<integer>`（拒绝 `repeat(1.0, 1fr)`）。
+fn repeat_counts_have_strict_ints(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return true;
     };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("repeat")
+        {
+            let mut j = i + 1;
+            while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
+                j += 1;
+            }
+            if let Some(tok) = tokens.get(j)
+                && matches!(tok.token, CssToken::Number { is_int: false, .. })
+            {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn classify_repeat_fn(v: &CssValue) -> Option<(bool, bool)> {
+    let CssValue::Function { name, args } = v else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("repeat") || args.len() != 2 {
+        return None;
+    }
+    let is_auto = kw(&args[0], &["auto-fill", "auto-fit"]);
+    if !is_auto && !is_int(&args[0], Some(1), None) {
+        return None;
+    }
+    let items = space_items(&args[1])?;
     let mut track_count = 0usize;
+    let mut all_fixed = true;
     let mut prev_bracket = false;
     for item in items {
         if is_valid_line_names_block(item) {
             if prev_bracket {
-                return false;
+                return None;
             }
             prev_bracket = true;
         } else if is_track_size(item) {
+            if !is_fixed_size(item) {
+                all_fixed = false;
+            }
             track_count += 1;
             prev_bracket = false;
         } else {
-            return false;
+            return None;
         }
     }
-    track_count >= 1
+    if track_count == 0 || (is_auto && !all_fixed) {
+        return None;
+    }
+    Some((is_auto, all_fixed))
 }
 
-/// 校验网格轨道列表：区分 `grid-template-*`（支持 `none`/`subgrid`/`repeat()`/`[line-names]`）与 `grid-auto-*`（仅 `<track-size>+`）。
-pub(super) fn is_valid_grid_tracks(v: &CssValue, is_template: bool) -> bool {
+/// 校验网格轨道列表：区分 `grid-template-*`（支持 `none`/`subgrid`/`repeat()`/`[line-names]`，
+/// 并强制 CSS Grid 2 的 `auto-repeat` 固定尺寸与唯一性约束）与 `grid-auto-*`（仅 `<track-size>+`）。
+pub(super) fn is_valid_grid_tracks(
+    v: &CssValue,
+    is_template: bool,
+    raw_value: Option<&str>,
+) -> bool {
     if !is_template {
         return space_items(v)
             .is_some_and(|items| !items.is_empty() && items.iter().all(is_track_size));
+    }
+    if let Some(raw) = raw_value
+        && !repeat_counts_have_strict_ints(raw)
+    {
+        return false;
     }
     if kw(v, &["none", "subgrid", "masonry"]) {
         return true;
@@ -602,6 +647,8 @@ pub(super) fn is_valid_grid_tracks(v: &CssValue, is_template: bool) -> bool {
         });
     }
     let mut track_or_repeat = 0usize;
+    let mut auto_repeat_count = 0usize;
+    let mut all_tracks_fixed = true;
     let mut prev_bracket = false;
     for item in items {
         if is_valid_line_names_block(item) {
@@ -609,30 +656,179 @@ pub(super) fn is_valid_grid_tracks(v: &CssValue, is_template: bool) -> bool {
                 return false;
             }
             prev_bracket = true;
-        } else if is_track_size(item) || is_valid_repeat_fn(item) {
+        } else if let Some((is_auto, fixed)) = classify_repeat_fn(item) {
+            if is_auto {
+                auto_repeat_count += 1;
+            }
+            if !fixed {
+                all_tracks_fixed = false;
+            }
+            track_or_repeat += 1;
+            prev_bracket = false;
+        } else if is_track_size(item) {
+            if !is_fixed_size(item) {
+                all_tracks_fixed = false;
+            }
             track_or_repeat += 1;
             prev_bracket = false;
         } else {
             return false;
         }
     }
-    track_or_repeat >= 1
+    track_or_repeat >= 1 && auto_repeat_count <= 1 && (auto_repeat_count == 0 || all_tracks_fixed)
+}
+
+fn is_shape_radius(v: &CssValue) -> bool {
+    kw(v, &["closest-side", "farthest-side"]) || is_lp(v, true)
+}
+
+fn is_valid_shape_round_radius(items: &[CssValue]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    if let Some(slash) = items.iter().position(|t| matches!(t, CssValue::Delim('/'))) {
+        let lhs = &items[..slash];
+        let rhs = &items[slash + 1..];
+        (1..=4).contains(&lhs.len())
+            && (1..=4).contains(&rhs.len())
+            && lhs.iter().all(|v| is_lp(v, true))
+            && rhs.iter().all(|v| is_lp(v, true))
+    } else {
+        (1..=4).contains(&items.len()) && items.iter().all(|v| is_lp(v, true))
+    }
+}
+
+fn split_shape_round(items: &[CssValue]) -> Option<(&[CssValue], Option<&[CssValue]>)> {
+    if let Some(idx) = items.iter().position(|t| kw(t, &["round"])) {
+        let after = &items[idx + 1..];
+        if after.is_empty() || after.iter().any(|t| kw(t, &["round"])) {
+            return None;
+        }
+        Some((&items[..idx], Some(after)))
+    } else {
+        Some((items, None))
+    }
 }
 
 fn is_basic_shape_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };
-    if is_empty_fn_args(args) {
-        return false;
-    }
     match name.to_ascii_lowercase().as_str() {
-        "inset" | "xywh" | "rect" | "circle" | "ellipse" | "polygon" | "shape" => true,
+        "circle" | "ellipse" => {
+            if is_empty_fn_args(args) {
+                return true;
+            }
+            if args.len() != 1 {
+                return false;
+            }
+            let Some(parts) = space_items(&args[0]) else {
+                return false;
+            };
+            let is_ellipse = name.eq_ignore_ascii_case("ellipse");
+            let at_idx = parts.iter().position(|t| kw(t, &["at"]));
+            let (radii, pos) = match at_idx {
+                Some(idx) => (&parts[..idx], Some(&parts[idx + 1..])),
+                None => (parts, None),
+            };
+            if let Some(pos_items) = pos
+                && (pos_items.is_empty() || normalize_position_strict(pos_items).is_none())
+            {
+                return false;
+            }
+            if is_ellipse {
+                (radii.is_empty() || (radii.len() == 2 && radii.iter().all(is_shape_radius)))
+                    && (!radii.is_empty() || pos.is_some())
+            } else {
+                (radii.is_empty() || (radii.len() == 1 && is_shape_radius(&radii[0])))
+                    && (!radii.is_empty() || pos.is_some())
+            }
+        }
+        "inset" | "xywh" | "rect" => {
+            if args.len() != 1 || is_empty_fn_args(args) {
+                return false;
+            }
+            let Some(parts) = space_items(&args[0]) else {
+                return false;
+            };
+            let Some((head, round_part)) = split_shape_round(parts) else {
+                return false;
+            };
+            if let Some(r) = round_part
+                && !is_valid_shape_round_radius(r)
+            {
+                return false;
+            }
+            match name.to_ascii_lowercase().as_str() {
+                "inset" => (1..=4).contains(&head.len()) && head.iter().all(|t| is_lp(t, false)),
+                "xywh" => {
+                    head.len() == 4
+                        && is_lp(&head[0], false)
+                        && is_lp(&head[1], false)
+                        && is_lp(&head[2], true)
+                        && is_lp(&head[3], true)
+                }
+                "rect" => {
+                    head.len() == 4 && head.iter().all(|t| kw(t, &["auto"]) || is_lp(t, false))
+                }
+                _ => false,
+            }
+        }
+        "polygon" => {
+            if is_empty_fn_args(args) {
+                return false;
+            }
+            let pts = if args.len() >= 2 && kw(&args[0], &["nonzero", "evenodd"]) {
+                &args[1..]
+            } else {
+                args.as_slice()
+            };
+            !pts.is_empty()
+                && pts.iter().all(|p| {
+                    space_items(p).is_some_and(|xy| {
+                        xy.len() == 2 && is_lp(&xy[0], false) && is_lp(&xy[1], false)
+                    })
+                })
+        }
         "path" => match args.as_slice() {
             [CssValue::String(_)] => true,
             [rule, CssValue::String(_)] => kw(rule, &["nonzero", "evenodd"]),
             _ => false,
         },
+        "shape" => {
+            if args.len() < 2 {
+                return false;
+            }
+            let Some(first) = space_items(&args[0]) else {
+                return false;
+            };
+            let rest = if first
+                .first()
+                .is_some_and(|t| kw(t, &["nonzero", "evenodd"]))
+            {
+                &first[1..]
+            } else {
+                first
+            };
+            if rest.len() < 2 || !kw(&rest[0], &["from"]) {
+                return false;
+            }
+            if normalize_position_strict(&rest[1..]).is_none() {
+                return false;
+            }
+            args[1..].iter().all(|cmd| {
+                space_items(cmd).is_some_and(|parts| {
+                    parts.first().is_some_and(|t| {
+                        kw(
+                            t,
+                            &[
+                                "move", "line", "hline", "vline", "curve", "smooth", "arc", "close",
+                            ],
+                        )
+                    })
+                })
+            })
+        }
         _ => false,
     }
 }
@@ -841,14 +1037,18 @@ pub(super) fn is_valid_animation_timeline(v: &CssValue) -> bool {
                     };
                     let mut saw_axis = false;
                     let mut inset_count = 0usize;
+                    let mut insets_ended = false;
                     for p in parts {
                         if kw(p, &["block", "inline", "x", "y"]) {
-                            if saw_axis || inset_count == 1 {
+                            if saw_axis {
                                 return false;
+                            }
+                            if inset_count > 0 {
+                                insets_ended = true;
                             }
                             saw_axis = true;
                         } else if kw(p, &["auto"]) || is_lp(p, false) {
-                            if inset_count >= 2 {
+                            if insets_ended || inset_count >= 2 {
                                 return false;
                             }
                             inset_count += 1;
@@ -867,7 +1067,7 @@ pub(super) fn is_valid_position_value(v: &CssValue) -> bool {
     let Some(parts) = space_items(v) else {
         return false;
     };
-    normalize_position_1_to_4(parts).is_some()
+    normalize_position_strict(parts).is_some()
 }
 
 /// `FULL_CASCADE` 数值判定：字面量须有限，数学表达式（含 `calc(100px / 25px)` 与 `calc(1 / 0)`）求值为无单位数即合法。

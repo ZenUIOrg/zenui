@@ -214,4 +214,66 @@ fn selectors_4_nth_child_of_and_strict_supports_selector() {
     assert!(
         parse_complex_selector_unforgiving(":-webkit-bogus", SelectorProfile::FullCascade).is_err()
     );
+
+    // 样式表中的 `:nth-child(2n of :is(.a, :bogus))` 合法（内层 `:is()` 保持容错），
+    // 但 `@supports selector(...)` 严格入口下内层 `:is()` 也不可容错通过未知伪类。
+    assert!(
+        parse_complex_selector(
+            ":nth-child(2n of :is(.a, :bogus))",
+            SelectorProfile::FullCascade
+        )
+        .is_ok(),
+        "nested forgiving :is() inside `of S` must remain valid in stylesheets"
+    );
+    assert!(
+        parse_complex_selector_unforgiving(
+            ":nth-child(2n of :is(.a, :bogus))",
+            SelectorProfile::FullCascade
+        )
+        .is_err(),
+        "nested :is() inside `of S` must be unforgiving in @supports selector()"
+    );
+    assert!(
+        parse_complex_selector_unforgiving(
+            ":nth-child(2n of :is(.a, .b))",
+            SelectorProfile::FullCascade
+        )
+        .is_ok()
+    );
+
+    // 函数式伪元素、函数式伪类与伪元素后用户交互伪类对齐标准与浏览器规则。
+    for ok in [
+        "::part(foo)",
+        "::part(foo bar)",
+        "::slotted(.item)",
+        "::highlight(search)",
+        "::picker(select)",
+        "::view-transition-group(root)",
+        ":lang(en, \"zh-CN\")",
+        ":host",
+        ":host(.active)",
+        ":host-context(.dark)",
+        "::file-selector-button:hover",
+        "::file-selector-button:focus-visible",
+        "::part(btn):hover:active",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade).is_ok(),
+            "expected `{ok}` to parse under FullCascade"
+        );
+    }
+    for bad in [
+        "::before:hover",
+        "::after:focus",
+        "::marker:hover",
+        "::part()",
+        "::slotted(.a .b)",
+        "::bogus(foo)",
+        ":lang()",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "expected `{bad}` to be rejected under FullCascade"
+        );
+    }
 }

@@ -2,11 +2,15 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number, format_css_px,
-    format_length_percentage,
+    CalcContext, EvalQty, css_clamp_f64, eval_angle_percentage_qty, eval_css_qty,
+    format_css_number, format_css_px, format_length_percentage,
+};
+use super::capability_images::{
+    is_valid_conic_gradient_prelude, is_valid_linear_gradient_prelude,
+    is_valid_radial_gradient_prelude,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
@@ -14,7 +18,7 @@ use super::computed::{
 };
 use super::resolve_apply_eval::eval_lp;
 use super::shorthand::serialize_css_value_raw;
-use super::shorthand_bg_font::normalize_position_1_to_4;
+use super::shorthand_bg_font::normalize_position_strict;
 use super::types::{DeferredMathNode, FixedPercent, FixedPx, LengthPercentage, MathLengthId};
 
 pub(crate) fn eval_single_image_fn(
@@ -50,11 +54,11 @@ pub(crate) fn eval_single_image_fn(
     let mut parts = Vec::with_capacity(args.len());
     let mut stop_start = 0usize;
     let has_prelude = args.len() >= 2
-        && ((is_linear && is_gradient_direction_arg(&args[0]))
-            || (is_radial && is_radial_prelude_arg(&args[0], color_ctx))
-            || (is_conic && is_conic_prelude_arg(&args[0])));
+        && ((is_linear && is_valid_linear_gradient_prelude(&args[0], true))
+            || (is_radial && is_valid_radial_gradient_prelude(&args[0], true))
+            || (is_conic && is_valid_conic_gradient_prelude(&args[0], true)));
     if has_prelude {
-        let pre_txt = format_gradient_prelude(&args[0], ctx);
+        let pre_txt = format_gradient_prelude(&args[0], ctx, is_linear, is_conic);
         if !pre_txt.is_empty() {
             parts.push(pre_txt);
         }
@@ -117,68 +121,12 @@ pub(crate) fn eval_background_image(
     Some((Some(Arc::from(txt.as_str())), txt))
 }
 
-fn is_gradient_direction_arg(arg: &CssValue) -> bool {
-    match arg {
-        CssValue::Dimension { unit, .. } => {
-            matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
-        }
-        CssValue::Calc(_) => true,
-        CssValue::Ident(s) => matches!(s.to_ascii_lowercase().as_str(), "to" | "in"),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.first().is_some_and(is_gradient_direction_arg),
-        _ => false,
-    }
-}
-
-fn is_radial_prelude_arg(arg: &CssValue, color_ctx: &ColorEvalCtx) -> bool {
-    let first = match arg {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.first(),
-        other => Some(other),
-    };
-    let Some(first) = first else {
-        return false;
-    };
-    if eval_css_color(first, color_ctx).is_some() {
-        return false;
-    }
-    match first {
-        CssValue::Ident(s) => matches!(
-            s.to_ascii_lowercase().as_str(),
-            "circle"
-                | "ellipse"
-                | "closest-side"
-                | "closest-corner"
-                | "farthest-side"
-                | "farthest-corner"
-                | "at"
-                | "in"
-        ),
-        CssValue::Dimension { .. } | CssValue::Percentage(_) | CssValue::Calc(_) => true,
-        _ => false,
-    }
-}
-
-fn is_conic_prelude_arg(arg: &CssValue) -> bool {
-    let first = match arg {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.first(),
-        other => Some(other),
-    };
-    matches!(
-        first,
-        Some(CssValue::Ident(s))
-            if matches!(s.to_ascii_lowercase().as_str(), "from" | "at" | "in")
-    )
-}
-
-fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
+fn format_gradient_prelude(
+    arg: &CssValue,
+    ctx: &CalcContext,
+    is_linear: bool,
+    is_conic: bool,
+) -> String {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -188,6 +136,7 @@ fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
     };
     let mut out = Vec::new();
     let mut i = 0;
+    let mut after_at = false;
     while i < items.len() {
         // 省略浏览器默认的 `in oklab` 插值空间后缀（与 Chrome getComputedStyle 一致）
         if matches!(&items[i], CssValue::Ident(s) if s.eq_ignore_ascii_case("in"))
@@ -196,7 +145,17 @@ fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
             i += 2;
             continue;
         }
+        if matches!(&items[i], CssValue::Ident(s) if s.eq_ignore_ascii_case("at")) {
+            after_at = true;
+        }
         let formatted = match &items[i] {
+            CssValue::Number(n) if *n == 0.0 => {
+                if is_linear || (is_conic && !after_at) {
+                    "0deg".to_owned()
+                } else {
+                    "0px".to_owned()
+                }
+            }
             CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(&items[i], ctx) {
                 Some(EvalQty::Px(px)) => format_css_px(px),
                 Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
@@ -213,10 +172,7 @@ fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
 
 fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
     if is_conic {
-        if matches!(pos, CssValue::Number(n) if *n == 0.0) {
-            return Some("0deg".to_owned());
-        }
-        match eval_css_qty(pos, ctx)? {
+        match eval_angle_percentage_qty(pos, ctx)? {
             EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
             EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
             _ => None,
@@ -459,6 +415,36 @@ pub(crate) fn eval_background_repeat_list(
     Some((first?, texts.join(", ")))
 }
 
+pub(crate) fn parse_background_box_layer(
+    layer: &CssValue,
+    allow_text: bool,
+) -> Option<(BackgroundBoxVal, &'static str)> {
+    match layer {
+        CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+            "border-box" => Some((BackgroundBoxVal::BorderBox, "border-box")),
+            "padding-box" => Some((BackgroundBoxVal::PaddingBox, "padding-box")),
+            "content-box" => Some((BackgroundBoxVal::ContentBox, "content-box")),
+            "text" if allow_text => Some((BackgroundBoxVal::Text, "text")),
+            "border-area" if allow_text => Some((BackgroundBoxVal::BorderArea, "border-area")),
+            _ => None,
+        },
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } if allow_text && items.len() == 2 => match (&items[0], &items[1]) {
+            (CssValue::Ident(a), CssValue::Ident(b))
+                if (a.eq_ignore_ascii_case("border-area") && b.eq_ignore_ascii_case("text"))
+                    || (a.eq_ignore_ascii_case("text")
+                        && b.eq_ignore_ascii_case("border-area")) =>
+            {
+                Some((BackgroundBoxVal::BorderAreaText, "border-area text"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_background_box_list(
     value: &CssValue,
     allow_text: bool,
@@ -476,22 +462,11 @@ pub(crate) fn eval_background_box_list(
     let mut first = None;
     let mut texts = Vec::with_capacity(layers.len());
     for layer in layers {
-        let CssValue::Ident(s) = layer else {
-            return None;
-        };
-        let lower = s.to_ascii_lowercase();
-        let v = match lower.as_str() {
-            "border-box" => BackgroundBoxVal::BorderBox,
-            "padding-box" => BackgroundBoxVal::PaddingBox,
-            "content-box" => BackgroundBoxVal::ContentBox,
-            "text" if allow_text => BackgroundBoxVal::Text,
-            "border-area" if allow_text => BackgroundBoxVal::BorderArea,
-            _ => return None,
-        };
+        let (v, canon) = parse_background_box_layer(layer, allow_text)?;
         if first.is_none() {
             first = Some(v);
         }
-        texts.push(lower);
+        texts.push(canon);
     }
     Some((first?, texts.join(", ")))
 }
@@ -541,7 +516,7 @@ pub(crate) fn eval_object_position_value(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    let (x_val, y_val) = normalize_position_1_to_4(items)?;
+    let (x_val, y_val) = normalize_position_strict(items)?;
     let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx, true)?;
     let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx, false)?;
     Some(format!("{xt} {yt}"))

@@ -76,6 +76,7 @@ pub(crate) fn extract_referenced_custom_ids(raw: &str) -> Vec<CustomPropId> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen: HashSet<CustomPropId> = HashSet::new();
     let mut i = 0;
     while i < tokens.len() {
         if let CssToken::Function(name) = &tokens[i].token
@@ -85,7 +86,7 @@ pub(crate) fn extract_referenced_custom_ids(raw: &str) -> Vec<CustomPropId> {
             let inner = &tokens[i + 1..close_idx];
             if let Some((var_name, _)) = split_var_args(raw, inner)
                 && let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(&var_name)
-                && !out.contains(&cid)
+                && seen.insert(cid)
             {
                 out.push(cid);
             }
@@ -102,7 +103,8 @@ pub(crate) fn extract_active_referenced_custom_ids(
     is_valid_now: &impl Fn(&str) -> bool,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
-    collect_active_var_ids(raw, is_valid_now, &mut out, 0);
+    let mut seen: HashSet<CustomPropId> = HashSet::new();
+    collect_active_var_ids(raw, is_valid_now, &mut out, &mut seen, 0);
     out
 }
 
@@ -110,6 +112,7 @@ fn collect_active_var_ids(
     raw: &str,
     is_valid_now: &impl Fn(&str) -> bool,
     out: &mut Vec<CustomPropId>,
+    seen: &mut HashSet<CustomPropId>,
     depth: usize,
 ) {
     if depth > MAX_VAR_DEPTH || (!raw.contains('\\') && !contains_var_call_ascii(raw)) {
@@ -127,14 +130,14 @@ fn collect_active_var_ids(
             let inner = &tokens[i + 1..close_idx];
             if let Some((var_name, fb)) = split_var_args(raw, inner) {
                 if let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(&var_name)
-                    && !out.contains(&cid)
+                    && seen.insert(cid)
                 {
                     out.push(cid);
                 }
                 if !is_valid_now(&var_name)
                     && let Some(fb_raw) = fb
                 {
-                    collect_active_var_ids(fb_raw, is_valid_now, out, depth + 1);
+                    collect_active_var_ids(fb_raw, is_valid_now, out, seen, depth + 1);
                 }
             }
             i = close_idx + 1;
@@ -235,7 +238,7 @@ impl TokenSafeWriter {
 }
 
 /// 判定两个紧邻 CSS 记号直接文本拼接时是否会发生记号黏连（CSS Syntax 3 序列化分隔表）。
-fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> bool {
+pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> bool {
     if matches!(left, CssToken::Whitespace) || matches!(right, CssToken::Whitespace) {
         return false;
     }

@@ -45,14 +45,11 @@ fn is_angle_percentage_with(v: &CssValue, full_cascade: bool) -> bool {
         return is_gradient_angle_with(v, true)
             || matches!(v, CssValue::Percentage(p) if p.is_finite())
             || (matches!(v, CssValue::Calc(_))
-                && super::calc_eval::eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
-                    .is_some_and(|q| {
-                        matches!(
-                            q,
-                            super::calc_eval::EvalQty::Deg(_)
-                                | super::calc_eval::EvalQty::Percent(_)
-                        )
-                    }));
+                && super::calc_eval::eval_angle_percentage_qty(
+                    v,
+                    &super::decl_validate::dummy_calc_ctx(),
+                )
+                .is_some());
     }
     is_gradient_angle_with(v, false)
         || matches!(v, CssValue::Percentage(p) if p.is_finite())
@@ -204,7 +201,7 @@ fn is_edge_side(v: &CssValue) -> bool {
     is_horiz_side(v) || is_vert_side(v)
 }
 
-fn is_valid_linear_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
+pub(crate) fn is_valid_linear_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
@@ -261,13 +258,13 @@ fn is_valid_gradient_position(pos: &[CssValue], full_cascade: bool) -> bool {
         return false;
     }
     if full_cascade {
-        return super::shorthand_bg_font::normalize_position_1_to_4(pos).is_some();
+        return super::shorthand_bg_font::normalize_position_strict(pos).is_some();
     }
     let refs: Vec<&CssValue> = pos.iter().collect();
     is_valid_position(&refs, false)
 }
 
-fn is_valid_radial_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
+pub(crate) fn is_valid_radial_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };
@@ -292,7 +289,7 @@ fn is_valid_radial_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     is_valid_radial_shape_and_size(shape_part, full_cascade)
 }
 
-fn is_valid_conic_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
+pub(crate) fn is_valid_conic_gradient_prelude(v: &CssValue, full_cascade: bool) -> bool {
     let Some(items) = space_items(v) else {
         return false;
     };

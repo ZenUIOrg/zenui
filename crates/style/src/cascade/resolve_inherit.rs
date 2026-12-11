@@ -33,6 +33,7 @@ pub(crate) fn copy_property_from_parent(
     // 继承属性直接从 `Inherited` 复制（无论 `parent_style` 是否提供）。
     match prop {
         P::Color => {
+            current_color_props.insert(P::Color);
             if env.forced_colors == ForcedColorsPref::Active
                 && style.props.forced_color_adjust == ForcedColorAdjust::None
                 && let Some((uc, ref ucss, usys)) = inherited.unforced_color

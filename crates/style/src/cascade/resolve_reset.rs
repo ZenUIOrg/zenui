@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::parser::parse_inline_style;
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
@@ -700,14 +701,16 @@ pub(crate) fn apply_border_style_width_zeroing(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,
+    inherited: &Inherited,
+    color_inherited_from_parent: bool,
     env: &Environment,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) {
-    // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色），
-    // 其余全部行为与 `none` 一致（不覆盖显式作者 `color`、背景、边框、轮廓、SVG 与阴影）。
+    // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色）
+    // 且截断祖先未强制色向下传播，其余全部行为与 `none` 一致（不覆盖显式作者色、背景、边框、轮廓、阴影）。
     if env.forced_colors != ForcedColorsPref::Active
         || matches!(
             style.props.forced_color_adjust,
@@ -737,6 +740,10 @@ pub(crate) fn apply_forced_colors(
         if record_trace && let Some(tr) = traces.get_mut("color") {
             tr.value = forced.to_css_string();
         }
+    } else if color_inherited_from_parent {
+        // 中间 `forced-color-adjust: auto` 祖先继承父级已被强制为 `CanvasText` 的 `color` 时，
+        // 必须向后代透传 `inherited.unforced_color`，确保任意深度的 `forced-color-adjust: none` 后代取到未强制色。
+        style.unforced_color = inherited.unforced_color.clone();
     }
 
     let final_fg_rgba = style.text.color;
@@ -870,6 +877,34 @@ pub(crate) fn apply_forced_colors(
         style.paint.accent_color = None;
         exact_colors.remove(&StandardProperty::AccentColor);
         if record_trace && let Some(tr) = traces.get_mut("accent-color") {
+            tr.value = "auto".to_owned();
+        }
+    }
+
+    // `background-image` 在强制配色下（不含 `url()` 时）计算为 `none`。
+    if let Some(ref bg_img) = style.paint.background_image {
+        let has_url = tokenize(bg_img).is_ok_and(|toks| {
+            toks.iter().any(|t| {
+                matches!(t.token, CssToken::Url(_))
+                    || matches!(&t.token, CssToken::Function(n) if n.eq_ignore_ascii_case("url"))
+            })
+        });
+        if !has_url {
+            style.paint.background_image = None;
+            if record_trace && let Some(tr) = traces.get_mut("background-image") {
+                tr.value = "none".to_owned();
+            }
+        }
+    }
+
+    // `color-scheme` 在强制配色下计算为 `light dark`，`scrollbar-color` 计算为 `auto`。
+    style.props.color_scheme = Some(Arc::from("light dark"));
+    if record_trace && let Some(tr) = traces.get_mut("color-scheme") {
+        tr.value = "light dark".to_owned();
+    }
+    if style.props.scrollbar_color.is_some() {
+        style.props.scrollbar_color = None;
+        if record_trace && let Some(tr) = traces.get_mut("scrollbar-color") {
             tr.value = "auto".to_owned();
         }
     }

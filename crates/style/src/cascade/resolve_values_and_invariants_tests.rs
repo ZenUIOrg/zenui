@@ -829,4 +829,655 @@ fn color4_5_comma_rejection_hwb_wide_gamut_mix_clamping_and_forced_colors() {
         la_tr.style.paint.border_color.top,
         fc_env.system_colors.link_text
     );
+
+    // 三代强制配色继承：`.gp -> .p-auto -> .c-none` 跨多层 `auto` 祖先保留未强制作者色，
+    // 而 `.gp -> .p-preserve -> .c-none` 中途被 `preserve-parent-color` 截断为 `CanvasText`。
+    let sheet_fc3 = CompiledSheet::parse_css(
+        ".gp { color: rgb(12, 34, 56); }
+         .p-auto-mid { forced-color-adjust: auto; }
+         .p-preserve-mid { forced-color-adjust: preserve-parent-color; }
+         .c-none-leaf { forced-color-adjust: none; }
+         .fc-props {
+           forced-color-adjust: auto;
+           color-scheme: only dark;
+           scrollbar-color: rgb(1, 2, 3) rgb(4, 5, 6);
+           background-image: linear-gradient(red, blue);
+         }
+         .fc-url {
+           forced-color-adjust: auto;
+           background-image: url(\"a.png\");
+         }
+         .fc-mixed {
+           forced-color-adjust: auto;
+           background-image: linear-gradient(red, blue), url(\"b.png\");
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let fc3_layers = StyleLayers {
+        components: &[&sheet_fc3],
+        ..StyleLayers::EMPTY
+    };
+    let resolve_fc = |cls: &str, parent: Option<&super::ComputedStyle>| {
+        let inherited = parent.map_or_else(|| Inherited::root(&fc_env), Inherited::from_parent);
+        Resolve::resolve_layers_with_trace(
+            &fc3_layers,
+            &Facts::standalone(NodeFacts::new("div").with_classes([cls])),
+            &inherited,
+            parent,
+            &fc_env,
+        )
+        .unwrap()
+    };
+    let gp_tr = resolve_fc("gp", None);
+    assert_eq!(gp_tr.style.text.color, fc_env.system_colors.canvas_text);
+
+    let mid_auto_tr = resolve_fc("p-auto-mid", Some(&gp_tr.style));
+    assert_eq!(
+        mid_auto_tr.style.text.color,
+        fc_env.system_colors.canvas_text
+    );
+    let leaf_via_auto = resolve_fc("c-none-leaf", Some(&mid_auto_tr.style));
+    assert_eq!(
+        leaf_via_auto.style.text.color,
+        ColorRgba::new(12, 34, 56, 255)
+    );
+
+    let mid_preserve_tr = resolve_fc("p-preserve-mid", Some(&gp_tr.style));
+    let leaf_via_preserve = resolve_fc("c-none-leaf", Some(&mid_preserve_tr.style));
+    assert_eq!(
+        leaf_via_preserve.style.text.color,
+        fc_env.system_colors.canvas_text
+    );
+
+    let fc_props_tr = resolve_fc("fc-props", None);
+    assert_eq!(
+        fc_props_tr.style.props.color_scheme.as_deref(),
+        Some("light dark")
+    );
+    assert_eq!(fc_props_tr.style.props.scrollbar_color, None);
+    assert_eq!(fc_props_tr.style.paint.background_image, None);
+
+    let fc_url_tr = resolve_fc("fc-url", None);
+    assert_eq!(
+        fc_url_tr.style.paint.background_image.as_deref(),
+        Some("url(\"a.png\")")
+    );
+
+    let fc_mixed_tr = resolve_fc("fc-mixed", None);
+    assert!(
+        fc_mixed_tr
+            .style
+            .paint
+            .background_image
+            .as_deref()
+            .is_some_and(|s| s.contains("url(\"b.png\")")),
+        "mixed gradient + url() background-image must not be wiped to none under forced-colors"
+    );
+}
+
+#[test]
+fn custom_prop_topological_barrier_cycle_irreversibility_and_unscaled_track() {
+    // 1. 宽扇入无环 DAG（70 跳链 + 聚合同时引用全部 71 个变量，超过 MAX_VAR_DEPTH=64）在任意声明顺序下均一次性收敛。
+    let expected_long = std::iter::repeat_n("1px", 71).collect::<Vec<_>>().join(" ");
+    for composite_first in [false, true] {
+        let mut css = String::from(".box { ");
+        let mut refs = Vec::new();
+        for i in 0..=70 {
+            refs.push(format!("var(--p{i})"));
+        }
+        let long_decl = format!("--long: {}; ", refs.join(" "));
+        if composite_first {
+            css.push_str(&long_decl);
+        }
+        css.push_str("--p70: 1px; ");
+        for i in (0..70).rev() {
+            css.push_str(&format!("--p{i}: var(--p{}); ", i + 1));
+        }
+        if !composite_first {
+            css.push_str(&long_decl);
+        }
+        css.push_str("width: var(--p0); }");
+        let tr = resolve_box(&css, &Environment::full_cascade());
+        assert_eq!(
+            tr.computed_value("--long"),
+            expected_long,
+            "wide fan-in acyclic DAG failed (composite_first={composite_first})"
+        );
+        assert_eq!(
+            tr.style.layout.width,
+            SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(1)))
+        );
+    }
+
+    // 2. 延迟环路断环不可复活：含 `em` 字体相对节点的环及其下游回退不可因 Pass 5c 脏重算复活。
+    let tr_cycle_a = resolve_box(
+        "@property --em { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         .box {
+           font-size: 20px;
+           --em: 1em;
+           --mid: var(--em);
+           --a: var(--b, var(--mid));
+           --b: var(--a);
+           width: var(--a, 13px);
+         }",
+        &Environment::full_cascade(),
+    );
+    assert_eq!(
+        tr_cycle_a.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(13)))
+    );
+
+    let tr_cycle_b = resolve_box(
+        "@property --em1 { syntax: \"<length>\"; inherits: false; initial-value: 5px; }
+         @property --em2 { syntax: \"<length>\"; inherits: false; initial-value: 7px; }
+         @property --em-live { syntax: \"<length>\"; inherits: false; initial-value: 1px; }
+         @property --em-indep { syntax: \"<length>\"; inherits: false; initial-value: 2px; }
+         .box {
+           font-size: var(--em1);
+           --em1: var(--em2);
+           --em2: calc(1em + var(--em-live));
+           --em-live: 1em;
+           --em-indep: 1em;
+           width: var(--em2);
+           height: var(--em-live);
+           min-width: var(--em-indep);
+         }",
+        &Environment::full_cascade(),
+    );
+    assert_eq!(tr_cycle_b.style.text.font_size, FixedPx::from_px_i32(16));
+    assert_eq!(
+        tr_cycle_b.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(7))),
+        "cycle-broken --em2 must stay at initial-value 7px"
+    );
+    assert_eq!(
+        tr_cycle_b.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(1))),
+        "--em-live lies on font-size -> --em1 -> --em2 -> --em-live -> font-size cycle and must fall back to 1px"
+    );
+    assert_eq!(
+        tr_cycle_b.style.layout.min_width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16))),
+        "independent --em-indep outside the cycle must resolve to 1em = 16px"
+    );
+
+    let tr_cycle_lh = resolve_box(
+        "@property --em { syntax: \"<length>\"; inherits: false; initial-value: 3px; }
+         @property --lh { syntax: \"<length>\"; inherits: false; initial-value: 9px; }
+         .box {
+           font-size: 20px;
+           line-height: var(--lh);
+           --em: 1em;
+           --lh: calc(1lh + var(--em));
+           width: var(--lh);
+           height: var(--em);
+         }",
+        &Environment::full_cascade(),
+    );
+    assert_eq!(
+        tr_cycle_lh.style.text.line_height,
+        ComputedLineHeight::Normal
+    );
+    assert_eq!(
+        tr_cycle_lh.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(9)))
+    );
+    assert_eq!(
+        tr_cycle_lh.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+
+    // 3. `:root` 上 `@property` 含 `rlh`：无环时以根 line-height 计算，与 `font-size` 成环时断环回退。
+    let sheet_rlh = CompiledSheet::parse_css(
+        "@property --root-rlh { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         @property --cyc-rlh { syntax: \"<length>\"; inherits: true; initial-value: 9px; }
+         :root {
+           font-size: 20px;
+           line-height: 2;
+           --root-rlh: 1rlh;
+           width: var(--root-rlh);
+         }
+         :root.cyc {
+           font-size: var(--cyc-rlh);
+           line-height: 2;
+           --cyc-rlh: 1rlh;
+           height: var(--cyc-rlh);
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let rlh_layers = StyleLayers {
+        components: &[&sheet_rlh],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let root_ok = tree.add_node(None, NodeFacts::new("html"));
+    let tree = Arc::new(tree);
+    let tr_root_ok = Resolve::resolve_layers_with_trace(
+        &rlh_layers,
+        &Facts::in_tree(tree, root_ok),
+        &Inherited::root(&Environment::full_cascade()),
+        None,
+        &Environment::full_cascade(),
+    )
+    .unwrap();
+    assert_eq!(
+        tr_root_ok.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(40)))
+    );
+
+    let mut tree_cyc = ElementTree::new();
+    let root_cyc = tree_cyc.add_node(None, NodeFacts::new("html").with_classes(["cyc"]));
+    let tree_cyc = Arc::new(tree_cyc);
+    let tr_root_cyc = Resolve::resolve_layers_with_trace(
+        &rlh_layers,
+        &Facts::in_tree(tree_cyc, root_cyc),
+        &Inherited::root(&Environment::full_cascade()),
+        None,
+        &Environment::full_cascade(),
+    )
+    .unwrap();
+    assert_eq!(tr_root_cyc.style.text.font_size, FixedPx::from_px_i32(16));
+    assert_eq!(
+        tr_root_cyc.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(9)))
+    );
+
+    // 4. 非 `<length>` `@property <number>` 内部含 `em`（经 `calc(1em / 1px)`）正确延迟并在缩放下精确收敛。
+    let scaled_env = Environment {
+        text_scale: FixedFactor::from_f64(2.0),
+        ..Environment::full_cascade()
+    };
+    let tr_num_em = resolve_box(
+        "@property --scale-num { syntax: \"<number>\"; inherits: true; initial-value: 1; }
+         .box {
+           font-size: 20px;
+           --scale-num: calc(1em / 1px);
+           width: calc(var(--scale-num) * 1px);
+         }",
+        &Environment::full_cascade(),
+    );
+    assert_eq!(
+        tr_num_em.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(20)))
+    );
+
+    // 5. `text_scale = 2.0` 下经 `var()` 展开 `revert` 时双轨未缩放缓存不残留过时值（避免二次缩放）。
+    let sheet_rev = CompiledSheet::parse_css(
+        "@property --fs { syntax: \"<length>\"; inherits: true; initial-value: 10px; }
+         .parent { --fs: 1rem; font-size: 16px; }
+         .box {
+           --fs: var(--missing, revert);
+           font-size: calc(var(--fs) + 1px);
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let rev_layers = StyleLayers {
+        components: &[&sheet_rev],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &rev_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["parent"])),
+        &Inherited::root(&scaled_env),
+        None,
+        &scaled_env,
+    )
+    .unwrap();
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &rev_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["box"])),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &scaled_env,
+    )
+    .unwrap();
+    // 1rem(=32px) + 1px*text_scale(2.0) = 34px（若二次缩放会错算为 66px）。
+    assert_eq!(c_tr.style.text.font_size, FixedPx::from_px_i32(34));
+
+    // 6. 注释分隔词法边界：`--x: 1/**/2` 在替换后保留 `/**/` 分隔，不会拼成 `12`。
+    let tr_comment = resolve_box(
+        ".box { --x: 1/**/2; width: calc(var(--x) * 1px); }",
+        &Environment::full_cascade(),
+    );
+    assert_eq!(tr_comment.style.layout.width, SizeValue::Auto);
+
+    // 7. `Compose::run` 对重复样式表句柄 O(N) 去重并保持首次出现顺序。
+    static DEDUP_SHEET_A: super::Sheet = super::Sheet::scope(&[]);
+    static DEDUP_SHEET_B: super::Sheet = super::Sheet::scope(&[]);
+    let mut compose_in = super::ComposeInput::new();
+    for _ in 0..2_000 {
+        compose_in.push_scope(super::SheetRef::new(&DEDUP_SHEET_A));
+        compose_in.push_scope(super::SheetRef::new(&DEDUP_SHEET_B));
+    }
+    let set = super::Compose::run(compose_in).expect("compose dedup");
+    assert_eq!(set.parts().components().len(), 2);
+    assert_eq!(
+        set.parts().components()[0],
+        super::SheetRef::new(&DEDUP_SHEET_A)
+    );
+    assert_eq!(
+        set.parts().components()[1],
+        super::SheetRef::new(&DEDUP_SHEET_B)
+    );
+}
+
+#[test]
+fn css_values_4_ieee_math_signed_zero_and_nan_invariants() {
+    let env = Environment::full_cascade();
+
+    // 1. `hypot(infinity, NaN)` 与 `hypot(NaN, infinity)` 顺序无关，均为 NaN（非负宽度夹紧为 0px，opacity 夹紧为 0）。
+    let tr_hypot = resolve_box(
+        ".box {
+           width: calc(hypot(infinity, NaN) * 1px);
+           height: calc(hypot(NaN, infinity) * 1px);
+           opacity: calc(hypot(NaN, infinity));
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_hypot.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::ZERO))
+    );
+    assert_eq!(
+        tr_hypot.style.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::ZERO))
+    );
+    assert_eq!(tr_hypot.style.paint.opacity, FixedFactor::ZERO);
+
+    // 2. 负零穿透 `atan2(..., -1)`（+0 -> +180deg，-0 -> -180deg）检验 `min`/`max`/`round`/`mod` 及 ValuePool 区分。
+    let tr_neg_zero = resolve_box(
+        ".box {
+           --a: atan2(min(-0, 0), -1);
+           --b: atan2(max(0, -0), -1);
+           --c: atan2(round(nearest, -0.4, 1), -1);
+           --d: atan2(round(nearest, -0.5, 1), -1);
+           --e: atan2(mod(0, -1), -1);
+           rotate: calc(atan2(min(-0, 0), -1));
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_neg_zero.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(-180.0))
+    );
+
+    let tr_pos_zero = resolve_box(
+        ".box {
+           rotate: calc(atan2(max(0, -0), -1));
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_pos_zero.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(180.0))
+    );
+
+    for expr in [
+        "atan2(round(nearest, -0.4, 1), -1)",
+        "atan2(round(nearest, -0.5, 1), -1)",
+        "atan2(mod(0, -1), -1)",
+        "atan2(-0, -1)",
+    ] {
+        let tr = resolve_box(&format!(".box {{ rotate: calc({expr}); }}"), &env);
+        assert_eq!(
+            tr.style.effects.as_ref().and_then(|e| e.rotate),
+            Some(FixedDeg::from_f64_deg(-180.0)),
+            "expected -180deg for `{expr}`"
+        );
+    }
+
+    // 同一张样式表中 `atan2(-0, -1)` 与 `atan2(0, -1)` 不可在 ValuePool 中被错误去重合并。
+    let sheet_pool = CompiledSheet::parse_css(
+        ".neg { rotate: calc(atan2(-0, -1)); }
+         .pos { rotate: calc(atan2(0, -1)); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let pool_layers = StyleLayers {
+        components: &[&sheet_pool],
+        ..StyleLayers::EMPTY
+    };
+    let neg_tr = Resolve::resolve_layers_with_trace(
+        &pool_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["neg"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let pos_tr = Resolve::resolve_layers_with_trace(
+        &pool_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["pos"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        neg_tr.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(-180.0))
+    );
+    assert_eq!(
+        pos_tr.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(180.0))
+    );
+
+    // 3. `mod(-0, infinity)` 为 NaN，经 `atan2(NaN, -1)` 不应得出 -180deg（NaN 旋转夹紧为 0deg）。
+    let tr_mod_inf = resolve_box(".box { rotate: calc(atan2(mod(-0, infinity), -1)); }", &env);
+    assert_eq!(
+        tr_mod_inf.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(0.0))
+    );
+}
+
+#[test]
+fn shorthands_gradients_validators_and_grid_single_source_invariants() {
+    let env = Environment::full_cascade();
+
+    // 1. `animation` 简写：`none` 优先匹配 `fill-mode`、`ease` 首个占位 timing 后第二个落入 `name`。
+    let tr_anim1 = resolve_box(".box { animation: 3s none backwards; }", &env);
+    let eff1 = tr_anim1.style.effects.as_ref().expect("effects");
+    assert_eq!(eff1.animation_fill_mode.as_deref(), Some("none"));
+    assert_eq!(eff1.animation_name.as_deref(), Some("backwards"));
+
+    let tr_anim2 = resolve_box(".box { animation: 1s ease ease; }", &env);
+    let eff2 = tr_anim2.style.effects.as_ref().expect("effects");
+    assert_eq!(eff2.animation_timing_function.as_deref(), Some("ease"));
+    assert_eq!(eff2.animation_name.as_deref(), Some("ease"));
+
+    // 2. `list-style-type` 保留 `<string>` 与 `<custom-ident>` 原始大小写。
+    let tr_list_str = resolve_box(".box { list-style-type: \"ABC\"; }", &env);
+    assert_eq!(
+        tr_list_str.style.props.list_style_type.as_deref(),
+        Some("\"ABC\"")
+    );
+    let tr_list_ident = resolve_box(".box { list-style-type: MyCounter; }", &env);
+    assert_eq!(
+        tr_list_ident.style.props.list_style_type.as_deref(),
+        Some("MyCounter")
+    );
+
+    // 3. `background-clip: text border-area` / `border-area text` 与 `background: border-area`（origin=border-box）。
+    let tr_bg_clip = resolve_box(".box { background-clip: text border-area; }", &env);
+    assert_eq!(
+        tr_bg_clip.style.paint.background_clip,
+        BackgroundBoxVal::BorderAreaText
+    );
+    let tr_bg_sh = resolve_box(".box { background: border-area; }", &env);
+    assert_eq!(
+        tr_bg_sh.style.paint.background_origin,
+        BackgroundBoxVal::BorderBox
+    );
+    assert_eq!(
+        tr_bg_sh.style.paint.background_clip,
+        BackgroundBoxVal::BorderArea
+    );
+
+    // 4. `conic-gradient` `<angle-percentage>` `calc(10% + 1deg)` -> `37deg`，以及无单位 `0` 上下文格式。
+    let tr_conic = resolve_box(
+        ".box { background-image: conic-gradient(red calc(10% + 1deg), blue); }",
+        &env,
+    );
+    assert_eq!(
+        tr_conic.style.paint.background_image.as_deref(),
+        Some("conic-gradient(rgb(255, 0, 0) 37deg, rgb(0, 0, 255))")
+    );
+    let tr_grad0 = resolve_box(
+        ".box {
+           background-image: linear-gradient(0, red, blue);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_grad0.style.paint.background_image.as_deref(),
+        Some("linear-gradient(0deg, rgb(255, 0, 0), rgb(0, 0, 255))")
+    );
+    let tr_rad0 = resolve_box(
+        ".box { background-image: radial-gradient(0, red, blue); }",
+        &env,
+    );
+    assert_eq!(
+        tr_rad0.style.paint.background_image.as_deref(),
+        Some("radial-gradient(0px, rgb(255, 0, 0), rgb(0, 0, 255))")
+    );
+
+    // 5. OpenType 标签、字体族与互斥关键字严格校验（含 `calc(-1)` 夹紧为 0、字面量 `-1` 拒绝）。
+    let tr_otf = resolve_box(
+        ".box {
+           font-feature-settings: \"liga\" calc(-1);
+           font-feature-settings: \"中a\" 1;
+           font-feature-settings: \"kern\" -1;
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_otf.style.props.font_feature_settings.as_deref(),
+        Some("\"liga\" 0")
+    );
+
+    let tr_ff = resolve_box(
+        ".box {
+           font-family: \"GoodFont\";
+           font-family: serif Arial;
+         }",
+        &env,
+    );
+    assert_ne!(
+        tr_ff.style.text.font_family,
+        super::types::FontFamilyId::DEFAULT_SANS
+    );
+    assert_eq!(tr_ff.computed_value("font-family"), "\"GoodFont\"");
+
+    // 互斥/重复关键字拒绝：`font-variant-numeric`、`text-decoration-line`、`contain`、`touch-action`。
+    let tr_mut = resolve_box(
+        ".box {
+           font-variant-numeric: lining-nums;
+           font-variant-numeric: lining-nums oldstyle-nums;
+           text-decoration-line: underline;
+           text-decoration-line: underline underline;
+           contain: layout;
+           contain: strict layout;
+           touch-action: pan-x;
+           touch-action: pan-x pan-left;
+         }",
+        &env,
+    );
+    assert_eq!(tr_mut.computed_value("font-variant-numeric"), "lining-nums");
+    assert_eq!(tr_mut.computed_value("text-decoration-line"), "underline");
+    assert_eq!(tr_mut.computed_value("contain"), "layout");
+    assert_eq!(tr_mut.style.props.touch_action.as_deref(), Some("pan-x"));
+
+    // 6. `object-position` 拒绝 3 值语法；`animation-range-start` 拒绝双长度与双命名；
+    //    `view(10px inline)` 合法而 `view(10px inline 20px)` 拒绝；`linear(0% 0, 100% 1)` 合法。
+    let tr_strict = resolve_box(
+        ".box {
+           object-position: left top;
+           object-position: left top 10px;
+           animation-range-start: entry 20%;
+           animation-range-start: 10px 20px;
+           animation-range-start: entry cover;
+           animation-timeline: view(10px inline);
+           animation-timeline: view(10px inline 20px);
+           animation-timing-function: linear(0% 0, 100% 1);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_strict.style.paint.object_position.as_deref(),
+        Some("0% 0%")
+    );
+    assert_eq!(
+        tr_strict.computed_value("animation-range-start"),
+        "entry 20%"
+    );
+    assert_eq!(
+        tr_strict.computed_value("animation-timeline"),
+        "view(10px inline)"
+    );
+    assert!(
+        tr_strict
+            .style
+            .effects
+            .as_ref()
+            .and_then(|e| e.animation_timing_function.as_deref())
+            .is_some_and(|s| s.starts_with("linear(")),
+        "percentage-first linear() stop syntax must be accepted"
+    );
+
+    // 7. `clip-path` 基本图形语法：无参 `circle()`/`ellipse()` 合法，非法参数拒绝。
+    let tr_clip_ok = resolve_box(".box { clip-path: circle(); }", &env);
+    assert_eq!(
+        tr_clip_ok
+            .style
+            .effects
+            .as_ref()
+            .and_then(|e| e.clip_path.as_deref()),
+        Some("circle()")
+    );
+    let tr_clip_ell = resolve_box(".box { clip-path: ellipse(); }", &env);
+    assert_eq!(
+        tr_clip_ell
+            .style
+            .effects
+            .as_ref()
+            .and_then(|e| e.clip_path.as_deref()),
+        Some("ellipse()")
+    );
+    let tr_clip_bad = resolve_box(
+        ".box {
+           clip-path: circle(10px);
+           clip-path: inset(bogus);
+           clip-path: ellipse(10px);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_clip_bad
+            .style
+            .effects
+            .as_ref()
+            .and_then(|e| e.clip_path.as_deref()),
+        Some("circle(10px)")
+    );
+
+    // 8. CSS Grid `auto-repeat` 与 `<integer>` calc 舍入/夹紧。
+    let tr_grid = resolve_box(
+        ".box {
+           grid-template-columns: repeat(calc(2.5), 1fr);
+           grid-template-columns: repeat(auto-fill, 1fr);
+           grid-template-columns: repeat(1.0, 1fr);
+           grid-template-rows: repeat(calc(0), 1fr);
+           grid-column-start: calc(2.5);
+           grid-column-end: span calc(1.4);
+         }",
+        &env,
+    );
+    let grid = tr_grid.style.grid.as_ref().expect("grid");
+    assert_eq!(grid.template_columns.as_deref(), Some("repeat(3, 1fr)"));
+    assert_eq!(grid.template_rows.as_deref(), Some("repeat(1, 1fr)"));
+    assert_eq!(grid.column_start.as_deref(), Some("3"));
+    assert_eq!(grid.column_end.as_deref(), Some("span 1"));
 }

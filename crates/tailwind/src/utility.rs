@@ -407,7 +407,9 @@ fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) ->
             zenui_css::selector::SimpleSelector::PseudoClass(
                 zenui_css::selector::PseudoClass::Is(items)
                 | zenui_css::selector::PseudoClass::Where(items)
-                | zenui_css::selector::PseudoClass::Not(items),
+                | zenui_css::selector::PseudoClass::Not(items)
+                | zenui_css::selector::PseudoClass::NthChildOf(_, items)
+                | zenui_css::selector::PseudoClass::NthLastChildOf(_, items),
             ) => items.iter().any(|sel| {
                 compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c))
             }),

@@ -300,6 +300,25 @@ pub(crate) fn resolve_layers_with_trace_inner(
         used_color_scheme: inherited_scheme,
         calc: base_calc_ctx,
     };
+    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
+        eval_physical_slot(
+            StandardProperty::ForcedColorAdjust,
+            cands,
+            &mut style,
+            &custom_state,
+            &base_calc_ctx,
+            &bootstrap_color_ctx,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            resolved_dir,
+            &mut exact_colors,
+            &mut current_color_props,
+            &mut prop_traces,
+            record_trace,
+        )?;
+    }
     if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme) {
         eval_physical_slot(
             StandardProperty::ColorScheme,
@@ -318,6 +337,14 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &mut prop_traces,
             record_trace,
         )?;
+    }
+    if env.forced_colors == ForcedColorsPref::Active
+        && style.props.forced_color_adjust == ForcedColorAdjust::Auto
+    {
+        style.props.color_scheme = Some(Arc::from("light dark"));
+        if record_trace && let Some(tr) = prop_traces.get_mut("color-scheme") {
+            tr.value = "light dark".to_owned();
+        }
     }
     let used_color_scheme =
         compute_used_color_scheme(style.props.color_scheme.as_deref(), env.color_scheme);
@@ -522,27 +549,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     custom_state.finalize_lh_typed(&elem_calc_ctx, &color_ctx_self_color)?;
 
-    // 阶段 6a：先求值 `forced-color-adjust`（决定 `none` vs `preserve-parent-color` 继承父级未强制/已强制色），
-    // 再求值 `color`（自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
-    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
-        eval_physical_slot(
-            StandardProperty::ForcedColorAdjust,
-            cands,
-            &mut style,
-            &custom_state,
-            &elem_calc_ctx,
-            &color_ctx_self_color,
-            facts,
-            inherited,
-            parent_style,
-            env,
-            resolved_dir,
-            &mut exact_colors,
-            &mut current_color_props,
-            &mut prop_traces,
-            record_trace,
-        )?;
-    }
+    // 阶段 6a：求值 `color`（`forced-color-adjust` 已在阶段 5a 定稿；`none` 继承父级未强制色，
+    // `preserve-parent-color` 继承父级已强制色；自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
     let effective_parent_color = if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::None
         && let Some((uc, ref ucss, usys)) = inherited.unforced_color
@@ -579,6 +587,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
             record_trace,
         )?;
     }
+    let color_inherited_from_parent = !exact_colors.contains_key(&StandardProperty::Color)
+        || current_color_props.contains(&StandardProperty::Color);
     let resolved_color = exact_colors
         .get(&StandardProperty::Color)
         .copied()
@@ -638,6 +648,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_forced_colors(
         &mut style,
+        inherited,
+        color_inherited_from_parent,
         env,
         &mut exact_colors,
         &current_color_props,

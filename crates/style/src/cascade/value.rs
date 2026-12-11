@@ -1021,11 +1021,19 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
         .rposition(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))
         .unwrap_or(first);
     let mut out = String::with_capacity(raw_value.len());
+    let mut prev_tok: Option<&zenui_css::lexer::CssToken> = None;
     for tok in &tokens[first..=last] {
         if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
             out.push(' ');
+            prev_tok = Some(&tok.token);
         } else {
+            if let Some(prev) = prev_tok
+                && super::resolve_var::needs_css_comment_separator(prev, &tok.token)
+            {
+                out.push_str("/**/");
+            }
             out.push_str(&raw_value[tok.span.offset..tok.span.offset + tok.span.len]);
+            prev_tok = Some(&tok.token);
         }
     }
     out
@@ -1038,6 +1046,16 @@ fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError>
     let canon = if v == 0.0 { 0.0_f64 } else { v };
     use std::fmt::Write;
     let _ = write!(out, "{:016x}", canon.to_bits());
+    Ok(())
+}
+
+/// `calc()` 内部数字保留 IEEE 754 符号位，确保 `-0` 与 `+0` 在 `atan2()`/`min()`/`round()` 中不被池化混淆。
+fn write_calc_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
+    if !v.is_finite() {
+        return Err(DeclInternError::NonFiniteNumber);
+    }
+    use std::fmt::Write;
+    let _ = write!(out, "{:016x}", v.to_bits());
     Ok(())
 }
 
@@ -1222,7 +1240,7 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
     match expr {
         CalcExpr::Number(v) => {
             out.push('n');
-            write_finite_f64_key(*v, out)?;
+            write_calc_f64_key(*v, out)?;
             out.push(';');
         }
         CalcExpr::Const(c) => {
@@ -1230,11 +1248,11 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
         }
         CalcExpr::Percentage(v) => {
             out.push('p');
-            write_finite_f64_key(*v, out)?;
+            write_calc_f64_key(*v, out)?;
         }
         CalcExpr::Dimension { value, unit } => {
             out.push('d');
-            write_finite_f64_key(*value, out)?;
+            write_calc_f64_key(*value, out)?;
             let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }

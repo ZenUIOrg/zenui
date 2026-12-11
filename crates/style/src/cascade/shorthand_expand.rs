@@ -791,7 +791,6 @@ fn parse_single_animation(
     let mut seen_fill = false;
     let mut seen_play = false;
     let mut seen_name = false;
-    let mut none_count = 0u8;
 
     for item in items {
         match item {
@@ -835,10 +834,7 @@ fn parse_single_animation(
                 seen_iter = true;
                 iter_count = item.clone();
             }
-            _ if is_timing_fn_value(item) => {
-                if seen_timing {
-                    return None;
-                }
+            _ if !seen_timing && is_timing_fn_value(item) => {
                 seen_timing = true;
                 timing = item.clone();
             }
@@ -858,7 +854,7 @@ fn parse_single_animation(
                     seen_dir = true;
                     direction = item.clone();
                 }
-                "forwards" | "backwards" | "both" if !seen_fill => {
+                "none" | "forwards" | "backwards" | "both" if !seen_fill => {
                     seen_fill = true;
                     fill_mode = item.clone();
                 }
@@ -866,11 +862,9 @@ fn parse_single_animation(
                     seen_play = true;
                     play_state = item.clone();
                 }
-                "none" => {
-                    none_count += 1;
-                    if none_count > 2 {
-                        return None;
-                    }
+                "none" if !seen_name => {
+                    seen_name = true;
+                    name = item.clone();
                 }
                 _ if !is_css_wide_ident(s) && !s.eq_ignore_ascii_case("default") && !seen_name => {
                     seen_name = true;
@@ -880,9 +874,6 @@ fn parse_single_animation(
             },
             _ => return None,
         }
-    }
-    if usize::from(seen_fill) + usize::from(seen_name) + usize::from(none_count) > 2 {
-        return None;
     }
     Some((
         name, dur, timing, delay, iter_count, direction, fill_mode, play_state,

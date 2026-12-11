@@ -224,30 +224,6 @@ impl PropertySyntax {
     pub fn parse(raw: &str) -> Option<Self> {
         parse_public_property_syntax(raw)
     }
-
-    /// 语法是否包含 `<length>`、`<length-percentage>` 或含长度参数的变换函数（含联合与列表乘法器），
-    /// 供 `CustomResolver` 判定是否需要延迟 `em` 绝对化。
-    pub(crate) fn contains_length_like(&self) -> bool {
-        match self {
-            Self::Length
-            | Self::LengthPercentage
-            | Self::TransformFunction
-            | Self::TransformList => true,
-            Self::Union(branches) => branches.iter().any(Self::contains_length_like),
-            Self::Multiplier(inner, _) => inner.contains_length_like(),
-            _ => false,
-        }
-    }
-
-    /// 语法是否包含 `<color>`（含联合与列表乘法器），供 `CustomResolver` 延迟 `light-dark()` 求值。
-    pub(crate) fn contains_color_like(&self) -> bool {
-        match self {
-            Self::Color => true,
-            Self::Union(branches) => branches.iter().any(Self::contains_color_like),
-            Self::Multiplier(inner, _) => inner.contains_color_like(),
-            _ => false,
-        }
-    }
 }
 
 /// 一条解析后的 `@property` 自定义属性登记。

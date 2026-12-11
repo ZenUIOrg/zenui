@@ -26,7 +26,11 @@ use super::decl_validate_fn::{
 use super::facts::SystemColorPalette;
 use super::property::StandardProperty;
 use super::property_syntax::is_strict_integer_raw;
-use super::resolve_apply_eval::eval_align_for_prop;
+use super::resolve_apply_bg::parse_background_box_layer;
+use super::resolve_apply_eval::{
+    eval_align_for_prop, eval_font_variant_numeric, eval_text_decoration_line,
+};
+use super::resolve_apply_text_fx::is_opentype_tag;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
@@ -524,26 +528,28 @@ pub(crate) fn is_valid_physical_longhand(
         }
         P::AnimationTimeline => is_valid_animation_timeline(v),
         P::AnimationRangeStart | P::AnimationRangeEnd => {
+            let is_range_name = |i: &CssValue| {
+                kw(
+                    i,
+                    &[
+                        "cover",
+                        "contain",
+                        "entry",
+                        "exit",
+                        "entry-crossing",
+                        "exit-crossing",
+                    ],
+                )
+            };
             let layers = comma_items(v);
             !layers.is_empty()
                 && layers.into_iter().all(|layer| {
                     kw(layer, &["normal"])
                         || is_lp(layer, false)
-                        || space_items(layer).is_some_and(|items| {
-                            (1..=2).contains(&items.len())
-                                && items.iter().all(|i| {
-                                    kw(
-                                        i,
-                                        &[
-                                            "cover",
-                                            "contain",
-                                            "entry",
-                                            "exit",
-                                            "entry-crossing",
-                                            "exit-crossing",
-                                        ],
-                                    ) || is_lp(i, false)
-                                })
+                        || space_items(layer).is_some_and(|items| match items {
+                            [name] => is_range_name(name),
+                            [name, off] => is_range_name(name) && is_lp(off, false),
+                            _ => false,
                         })
                 })
         }
@@ -551,21 +557,31 @@ pub(crate) fn is_valid_physical_longhand(
         P::TouchAction => {
             kw(v, &["auto", "none", "manipulation"])
                 || space_items(v).is_some_and(|items| {
-                    !items.is_empty()
-                        && items.iter().all(|i| {
-                            kw(
-                                i,
-                                &[
-                                    "pan-x",
-                                    "pan-left",
-                                    "pan-right",
-                                    "pan-y",
-                                    "pan-up",
-                                    "pan-down",
-                                    "pinch-zoom",
-                                ],
-                            )
-                        })
+                    if items.is_empty() {
+                        return false;
+                    }
+                    let (mut seen_x, mut seen_y, mut seen_pinch) = (false, false, false);
+                    for i in items {
+                        if kw(i, &["pan-x", "pan-left", "pan-right"]) {
+                            if seen_x {
+                                return false;
+                            }
+                            seen_x = true;
+                        } else if kw(i, &["pan-y", "pan-up", "pan-down"]) {
+                            if seen_y {
+                                return false;
+                            }
+                            seen_y = true;
+                        } else if kw(i, &["pinch-zoom"]) {
+                            if seen_pinch {
+                                return false;
+                            }
+                            seen_pinch = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    true
                 })
         }
         P::Resize => kw(
@@ -664,8 +680,8 @@ pub(crate) fn is_valid_physical_longhand(
             ],
         ),
         P::BreakInside => kw(v, &["auto", "avoid", "avoid-page", "avoid-column"]),
-        P::GridAutoColumns | P::GridAutoRows => is_valid_grid_tracks(v, false),
-        P::GridTemplateColumns | P::GridTemplateRows => is_valid_grid_tracks(v, true),
+        P::GridAutoColumns | P::GridAutoRows => is_valid_grid_tracks(v, false, None),
+        P::GridTemplateColumns | P::GridTemplateRows => is_valid_grid_tracks(v, true, raw_value),
         P::GridAutoFlow => space_items(v).is_some_and(|items| match items {
             [a] => kw(a, &["row", "column", "dense"]),
             [a, b] => {
@@ -738,18 +754,9 @@ pub(crate) fn is_valid_physical_longhand(
         P::BackgroundClip => {
             let items = comma_items(v);
             !items.is_empty()
-                && items.into_iter().all(|i| {
-                    kw(
-                        i,
-                        &[
-                            "border-box",
-                            "padding-box",
-                            "content-box",
-                            "text",
-                            "border-area",
-                        ],
-                    )
-                })
+                && items
+                    .into_iter()
+                    .all(|i| parse_background_box_layer(i, true).is_some())
         }
         P::MaskClip => {
             let items = comma_items(v);
@@ -917,9 +924,9 @@ pub(crate) fn is_valid_physical_longhand(
             !items.is_empty()
                 && items.into_iter().all(|entry| {
                     space_items(entry).is_some_and(|parts| match parts {
-                        [CssValue::String(tag)] => tag.len() == 4,
+                        [CssValue::String(tag)] => is_opentype_tag(tag),
                         [CssValue::String(tag), flag] => {
-                            tag.len() == 4
+                            is_opentype_tag(tag)
                                 && (kw(flag, &["on", "off"]) || is_int(flag, Some(0), None))
                         }
                         _ => false,
@@ -934,7 +941,7 @@ pub(crate) fn is_valid_physical_longhand(
             !items.is_empty()
                 && items.into_iter().all(|entry| {
                     space_items(entry).is_some_and(|parts| match parts {
-                        [CssValue::String(tag), num] => tag.len() == 4 && is_full_number(num),
+                        [CssValue::String(tag), num] => is_opentype_tag(tag) && is_full_number(num),
                         _ => false,
                     })
                 })
@@ -1036,36 +1043,8 @@ pub(crate) fn is_valid_physical_longhand(
                     && eval_css_qty(v, &dummy_calc_ctx())
                         .is_some_and(|q| matches!(q, EvalQty::Percent(_)))
         }
-        P::FontVariantNumeric => {
-            kw(v, &["normal"])
-                || space_items(v).is_some_and(|items| {
-                    !items.is_empty()
-                        && items.iter().all(|i| {
-                            kw(
-                                i,
-                                &[
-                                    "ordinal",
-                                    "slashed-zero",
-                                    "lining-nums",
-                                    "oldstyle-nums",
-                                    "proportional-nums",
-                                    "tabular-nums",
-                                    "diagonal-fractions",
-                                    "stacked-fractions",
-                                ],
-                            )
-                        })
-                })
-        }
-        P::TextDecorationLine => {
-            kw(v, &["none"])
-                || space_items(v).is_some_and(|items| {
-                    !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|i| kw(i, &["underline", "overline", "line-through", "blink"]))
-                })
-        }
+        P::FontVariantNumeric => eval_font_variant_numeric(v).is_some(),
+        P::TextDecorationLine => eval_text_decoration_line(v).is_some(),
         P::TextDecorationStyle => kw(v, &["solid", "double", "dotted", "dashed", "wavy"]),
         P::TextDecorationThickness => kw(v, &["auto", "from-font"]) || is_lp(v, false),
         P::TextUnderlineOffset => kw(v, &["auto"]) || is_lp(v, false),
@@ -1124,10 +1103,37 @@ pub(crate) fn is_valid_physical_longhand(
         P::Contain => {
             kw(v, &["none", "strict", "content"])
                 || space_items(v).is_some_and(|items| {
-                    !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|i| kw(i, &["size", "inline-size", "layout", "style", "paint"]))
+                    if items.is_empty() {
+                        return false;
+                    }
+                    let (mut seen_size, mut seen_layout, mut seen_style, mut seen_paint) =
+                        (false, false, false, false);
+                    for i in items {
+                        if kw(i, &["size", "inline-size"]) {
+                            if seen_size {
+                                return false;
+                            }
+                            seen_size = true;
+                        } else if kw(i, &["layout"]) {
+                            if seen_layout {
+                                return false;
+                            }
+                            seen_layout = true;
+                        } else if kw(i, &["style"]) {
+                            if seen_style {
+                                return false;
+                            }
+                            seen_style = true;
+                        } else if kw(i, &["paint"]) {
+                            if seen_paint {
+                                return false;
+                            }
+                            seen_paint = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    true
                 })
         }
         P::Content => is_valid_content(v),

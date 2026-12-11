@@ -110,15 +110,24 @@ pub(crate) fn normalize_position_1_or_2(items: &[CssValue]) -> Option<(CssValue,
     }
 }
 
-/// 将 1~4 记号 `<position>` 归一化为 `(x, y)` 轴分量（支持 3/4 记号边偏移如 `right 10px bottom 20px`）。
+/// 将 1~4 记号 `<bg-position>` 归一化为 `(x, y)` 轴分量（允许 3 记号边偏移，仅限 `background-position` 与 `background` 简写）。
 pub(crate) fn normalize_position_1_to_4(items: &[CssValue]) -> Option<(CssValue, CssValue)> {
+    normalize_position(items, true)
+}
+
+/// 将 1/2/4 记号 `<position>` 归一化为 `(x, y)` 轴分量（拒绝 3 记号形式，用于 `object-position`、`mask-position`、渐变与图形定位）。
+pub(crate) fn normalize_position_strict(items: &[CssValue]) -> Option<(CssValue, CssValue)> {
+    normalize_position(items, false)
+}
+
+fn normalize_position(items: &[CssValue], allow_three_value: bool) -> Option<(CssValue, CssValue)> {
     let make_edge_offset = |edge: &CssValue, off: &CssValue| CssValue::List {
         separator: ListSeparator::Space,
         items: vec![edge.clone(), off.clone()],
     };
     match items {
         [_] | [_, _] => normalize_position_1_or_2(items),
-        [a, b, c] => {
+        [a, b, c] if allow_three_value => {
             let (ka, kb, kc) = (
                 classify_position_item(a)?,
                 classify_position_item(b)?,
@@ -408,9 +417,35 @@ fn parse_single_background_layer(
             if seen_clip_only || box_count >= 2 {
                 return None;
             }
+            let first_lower = s.to_ascii_lowercase();
             seen_clip_only = true;
-            clip = item.clone();
-            i += 1;
+            let mut has_border_area = first_lower == "border-area";
+            // CSS Backgrounds 4 `<bg-clip>` 允许紧邻的 `[ border-area || text ]` 组合。
+            if let Some(CssValue::Ident(next_s)) = items.get(i + 1) {
+                let next_lower = next_s.to_ascii_lowercase();
+                if (first_lower == "text" && next_lower == "border-area")
+                    || (first_lower == "border-area" && next_lower == "text")
+                {
+                    has_border_area = true;
+                    clip = CssValue::List {
+                        separator: ListSeparator::Space,
+                        items: vec![
+                            CssValue::Ident("border-area".to_owned()),
+                            CssValue::Ident("text".to_owned()),
+                        ],
+                    };
+                    i += 2;
+                } else {
+                    clip = item.clone();
+                    i += 1;
+                }
+            } else {
+                clip = item.clone();
+                i += 1;
+            }
+            if has_border_area && box_count == 0 {
+                origin = CssValue::Ident("border-box".to_owned());
+            }
         } else if is_bg_position_item(item) {
             if seen_pos {
                 return None;
@@ -511,7 +546,26 @@ pub(crate) fn is_forbidden_family_ident(s: &str) -> bool {
     )
 }
 
-fn is_valid_single_family_entry(v: &CssValue) -> bool {
+pub(crate) fn is_generic_family_ident(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+    )
+}
+
+pub(crate) fn is_valid_single_family_entry(v: &CssValue) -> bool {
     match v {
         CssValue::String(_) => true,
         CssValue::Ident(s) => !is_forbidden_family_ident(s),
@@ -520,6 +574,7 @@ fn is_valid_single_family_entry(v: &CssValue) -> bool {
             items,
         } => {
             !items.is_empty()
+                && !matches!(items.first(), Some(CssValue::Ident(first)) if items.len() > 1 && is_generic_family_ident(first))
                 && items
                     .iter()
                     .all(|i| matches!(i, CssValue::Ident(s) if !is_forbidden_family_ident(s)))

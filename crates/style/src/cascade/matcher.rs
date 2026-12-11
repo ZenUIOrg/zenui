@@ -873,7 +873,7 @@ fn filtered_child_position(
     let self_matches = filter
         .iter()
         .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget));
-    if !self_matches {
+    if budget.exhausted || !self_matches {
         return None;
     }
     let parent = tree.parent(node_id)?;
@@ -890,12 +890,18 @@ fn filtered_child_position(
                 .iter()
                 .any(|c| match_complex_in_tree(c, tree, sib, env, false, budget))
         };
+        if budget.exhausted {
+            return None;
+        }
         if matches {
             total += 1;
             if sib == node_id {
                 idx = total;
             }
         }
+    }
+    if budget.exhausted {
+        return None;
     }
     (idx > 0).then_some((idx, total))
 }
