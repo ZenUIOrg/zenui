@@ -802,16 +802,20 @@ impl DesignSystem {
             .as_ref()
             .is_some_and(|c| c.parsed_count == current_size);
         if !hit {
-            let mut ptrs: Vec<(&str, Option<&Variant>)> = self
-                .variant_cache
-                .entries
-                .iter()
-                .map(|(raw, opt)| (raw.as_str(), opt.as_deref()))
-                .collect();
+            let mut ptr_ids = HashMap::with_capacity(self.variant_cache.entries.len());
+            let mut ptrs: Vec<(&str, Option<&Variant>)> =
+                Vec::with_capacity(self.variant_cache.entries.len());
+            for (idx, (raw, opt)) in self.variant_cache.entries.iter().enumerate() {
+                let var_ref = opt.as_deref();
+                if let Some(v) = var_ref {
+                    ptr_ids.insert(std::ptr::from_ref(v), idx);
+                }
+                ptrs.push((raw.as_str(), var_ref));
+            }
             let registry = &self.variants;
-            // `slice::sort_by` 是稳定排序，与 JS `Array.prototype.sort` 一致：对归一化后文本相等
-            // 的不同任意变体实例保持原始插入顺序，再通过 `registry.compare` 的指针身份分配独立名次。
-            ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z));
+            // `total_cmp_for_sort` 用 `ptr_ids` 为非反对称分支建立严格弱序，既保证 `slice::sort_by`
+            // 在任意输入下无 panic，又使复合变体在同文本异指针内层上保留插入顺序、不再错误穿透到修饰符。
+            ptrs.sort_by(|&(_, a), &(_, z)| registry.total_cmp_for_sort(a, z, &ptr_ids));
 
             let mut order = HashMap::new();
             let mut raw_order = HashMap::new();

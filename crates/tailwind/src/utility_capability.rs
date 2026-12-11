@@ -276,7 +276,6 @@ fn is_static_at_rule_variant_name(root: &str, lookup: VariantThresholdLookup<'_>
                 | "any-pointer-coarse"
                 | "any-pointer-fine"
                 | "noscript"
-                | "scripting"
         )
 }
 
@@ -646,6 +645,7 @@ pub(crate) fn check_variant_capability_ctx(
             Ok(Some(lowered)) => return check_lowered_at_rule_capability(&lowered, matrix, false),
             Ok(None) => {}
             Err(()) => {
+                // `theme` 为 `None` 时 `lower_variant_at_rule` 仅在 `not-*` 拒绝非 `@media`/`@supports`/`@container` 或逗号前奏时返回 `Err(())`。
                 return Err(unsupported(
                     "not-*",
                     "at-rule variant cannot be negated with `not-*`",
@@ -681,7 +681,7 @@ pub(crate) fn check_variant_capability_ctx(
                 | "first-line" | "marker" | "file" | "backdrop" | "details-content" => {
                     check_pe(matrix, root, &format!("::{root}"))
                 }
-                "visited" | "target" | "autofill" | "link" | "any-link" => Err(unsupported(
+                "visited" | "target" | "autofill" => Err(unsupported(
                     format!("{root}:"),
                     "browser navigation/autofill variants do not apply in ZenUI",
                     "use `data-*` attributes or supported state variants",
@@ -694,7 +694,7 @@ pub(crate) fn check_variant_capability_ctx(
                         suggestion: None,
                     },
                 )),
-                "inverted-colors" | "noscript" | "scripting" => Err(unsupported(
+                "inverted-colors" | "noscript" => Err(unsupported(
                     format!("{root}:"),
                     "unsupported `@media` feature in ZenUI",
                     "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",

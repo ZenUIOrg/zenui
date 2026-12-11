@@ -1002,6 +1002,17 @@ fn breakpoint_override_registration_precedence_and_order_parity() {
                 .is_some()
         );
     }
+    assert_eq!(
+        pre_fn_ds.variants().static_breakpoint_value("**"),
+        Some("40rem")
+    );
+    let mut star_bp_ds = DesignSystem::with_theme_overrides(&[("--breakpoint-**", "40rem")]);
+    assert!(
+        star_bp_ds
+            .compile_checked("not-**:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
     for dropped in [
         "max-md:p-4",
         "max-[400px]:p-4",

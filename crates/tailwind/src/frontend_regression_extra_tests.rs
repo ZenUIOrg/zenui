@@ -930,3 +930,378 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         );
     }
 }
+
+#[test]
+fn variant_sort_identity_shared_order_and_infinite_breakpoint_regressions() {
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use crate::order::{
+        BreakpointDirection, Variant, VariantModifier, VariantRegistry, VariantValue,
+        VariantValueKind, total_cmp_breakpoints,
+    };
+
+    // 1. 复合变体携带同归一化文本但异对象身份的内层（任意变体与功能变体）时不得穿透到修饰符重排；
+    //    共享同一内层缓存对象时仍按修饰符排序；同值有限断点内层仍合并并穿透到修饰符。
+    for pair in [
+        ["group-[.foo]/z:p-4", "group-[&:is(.foo)]/a:p-4"],
+        ["group-[&:is(.foo)]/a:p-4", "group-[.foo]/z:p-4"],
+        ["not-group-[.foo]/z:p-4", "not-group-[&:is(.foo)]/a:p-4"],
+        ["not-group-[&:is(.foo)]/a:p-4", "not-group-[.foo]/z:p-4"],
+        ["group-not-[.foo]/z:p-4", "group-not-[&:is(.foo)]/a:p-4"],
+        ["group-not-[&:is(.foo)]/a:p-4", "group-not-[.foo]/z:p-4"],
+        ["group-has-[.foo]/z:p-4", "group-has-[&:is(.foo)]/a:p-4"],
+        ["group-has-[&:is(.foo)]/a:p-4", "group-has-[.foo]/z:p-4"],
+        ["group-nth-(--foo)/z:p-4", "group-nth-[var(--foo)]/a:p-4"],
+        ["group-nth-[var(--foo)]/a:p-4", "group-nth-(--foo)/z:p-4"],
+        [
+            "group-data-[a=calc(1+2)]/z:p-4",
+            "group-data-[a=calc(1_+_2)]/a:p-4",
+        ],
+        [
+            "group-data-[a=calc(1_+_2)]/a:p-4",
+            "group-data-[a=calc(1+2)]/z:p-4",
+        ],
+        ["group-hover/foo:p-4", "group-hover/[foo]:p-4"],
+        ["group-hover/[foo]:p-4", "group-hover/foo:p-4"],
+    ] {
+        let mut ds = DesignSystem::new();
+        assert_eq!(
+            ds.get_class_order(&pair),
+            vec![(pair[0].to_owned(), Some(0)), (pair[1].to_owned(), Some(1))],
+            "distinct inner/modifier identity pair `{pair:?}` must preserve input order"
+        );
+    }
+
+    let mut shared_ds = DesignSystem::new();
+    assert_eq!(
+        shared_ds.get_class_order(&["group-[.foo]/z:p-4", "group-[.foo]/b:p-4"]),
+        vec![
+            ("group-[.foo]/z:p-4".to_owned(), Some(1)),
+            ("group-[.foo]/b:p-4".to_owned(), Some(0)),
+        ]
+    );
+    let mut eq_bp_ds = DesignSystem::new();
+    assert_eq!(
+        eq_bp_ds.get_class_order(&["not-min-[400px]:p-4", "not-min-[400.0px]:p-4"]),
+        vec![
+            ("not-min-[400px]:p-4".to_owned(), Some(1)),
+            ("not-min-[400.0px]:p-4".to_owned(), Some(0)),
+        ]
+    );
+    let mut eq_bp_mod_ds = DesignSystem::new();
+    assert!(
+        eq_bp_mod_ds
+            .parse_variant("group-not-min-[400px]/z")
+            .is_some()
+    );
+    assert!(
+        eq_bp_mod_ds
+            .parse_variant("group-not-min-[400.0px]/a")
+            .is_some()
+    );
+    let (_, raw_ranks) = eq_bp_mod_ds.get_variant_order_by_raw();
+    assert!(
+        raw_ranks["group-not-min-[400.0px]/a"] < raw_ranks["group-not-min-[400px]/z"],
+        "equal finite breakpoint inner must collapse and compare modifiers"
+    );
+
+    // 3 元素混合共享 + 异指针排列：严格弱序无 panic，且共享内层的 `/b` 始终早于 `/z`。
+    let z = "group-[.foo]/z:p-4";
+    let a = "group-[&:is(.foo)]/a:p-4";
+    let b = "group-[.foo]/b:p-4";
+    for perm in [
+        [z, a, b],
+        [z, b, a],
+        [a, z, b],
+        [a, b, z],
+        [b, z, a],
+        [b, a, z],
+    ] {
+        let mut ds = DesignSystem::new();
+        let ord: HashMap<String, Option<usize>> = ds.get_class_order(&perm).into_iter().collect();
+        assert!(
+            ord[b].unwrap() < ord[z].unwrap(),
+            "shared inner `/b` must sort before `/z` for permutation {perm:?}"
+        );
+    }
+
+    // 2. 与复合/组内变体共享 `order` 的自定义静态变体按根名与组比较规则排序，不强行排在复合变体之后。
+    let mut shared_group_ds = DesignSystem::new();
+    shared_group_ds.register_static_variant("aaa", 4);
+    shared_group_ds.register_static_variant("zzz", 4);
+    assert_eq!(
+        shared_group_ds.get_class_order(&[
+            "zzz:p-4",
+            "group-focus:p-4",
+            "group-hover:p-4",
+            "aaa:p-4"
+        ]),
+        vec![
+            ("zzz:p-4".to_owned(), Some(3)),
+            ("group-focus:p-4".to_owned(), Some(2)),
+            ("group-hover:p-4".to_owned(), Some(1)),
+            ("aaa:p-4".to_owned(), Some(0)),
+        ]
+    );
+
+    let mut shared_not_ds = DesignSystem::new();
+    shared_not_ds.register_static_variant("aaa", 3);
+    assert_eq!(
+        shared_not_ds.get_class_order(&["not-hover:p-4", "aaa:p-4"]),
+        vec![
+            ("not-hover:p-4".to_owned(), Some(1)),
+            ("aaa:p-4".to_owned(), Some(0)),
+        ]
+    );
+
+    let mut shared_asc_ds = DesignSystem::new();
+    shared_asc_ds.register_static_variant("aaa", 64);
+    shared_asc_ds.register_static_variant("bbb", 64);
+    assert_eq!(
+        shared_asc_ds.get_class_order(&["aaa:p-4", "bbb:p-4", "md:p-4", "sm:p-4"]),
+        vec![
+            ("aaa:p-4".to_owned(), Some(1)),
+            ("bbb:p-4".to_owned(), Some(0)),
+            ("md:p-4".to_owned(), Some(3)),
+            ("sm:p-4".to_owned(), Some(2)),
+        ]
+    );
+
+    let mut shared_desc_ds = DesignSystem::new();
+    shared_desc_ds.register_static_variant("aaa", 63);
+    shared_desc_ds.register_static_variant("bbb", 63);
+    assert_eq!(
+        shared_desc_ds.get_class_order(&["aaa:p-4", "bbb:p-4", "max-sm:p-4", "max-md:p-4"]),
+        vec![
+            ("aaa:p-4".to_owned(), Some(2)),
+            ("bbb:p-4".to_owned(), Some(3)),
+            ("max-sm:p-4".to_owned(), Some(1)),
+            ("max-md:p-4".to_owned(), Some(0)),
+        ]
+    );
+
+    // 3. 等号无穷大断点（`±Infinity - ±Infinity = NaN`）按升序字典序破平，并同步覆盖 `container` 顺序。
+    let mut inf_ds = DesignSystem::with_theme(&[
+        ("--spacing", "0.25rem"),
+        ("--breakpoint-a", "2e999px"),
+        ("--breakpoint-b", "10e999px"),
+    ]);
+    assert_eq!(
+        inf_ds.get_class_order(&["a:p-4", "b:p-4"]),
+        vec![("a:p-4".to_owned(), Some(1)), ("b:p-4".to_owned(), Some(0))]
+    );
+    assert_eq!(
+        inf_ds.get_class_order(&["max-a:p-4", "max-b:p-4"]),
+        vec![
+            ("max-a:p-4".to_owned(), Some(1)),
+            ("max-b:p-4".to_owned(), Some(0)),
+        ]
+    );
+    let cont_pos: Vec<String> = inf_ds
+        .compile_candidate("container")
+        .unwrap()
+        .all_nodes()
+        .filter_map(|n| match n {
+            AstNode::AtRule { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cont_pos, vec!["(width >= 10e999px)", "(width >= 2e999px)"]);
+
+    let mut neg_inf_ds = DesignSystem::with_theme(&[
+        ("--spacing", "0.25rem"),
+        ("--breakpoint-a", "-2e999px"),
+        ("--breakpoint-b", "-10e999px"),
+        ("--breakpoint-c", "-1e2px"),
+    ]);
+    assert_eq!(
+        neg_inf_ds.get_class_order(&["c:p-4", "a:p-4", "b:p-4"]),
+        vec![
+            ("c:p-4".to_owned(), Some(2)),
+            ("a:p-4".to_owned(), Some(1)),
+            ("b:p-4".to_owned(), Some(0)),
+        ]
+    );
+    assert_eq!(
+        neg_inf_ds.get_class_order(&["max-b:p-4", "max-a:p-4", "max-c:p-4"]),
+        vec![
+            ("max-b:p-4".to_owned(), Some(1)),
+            ("max-a:p-4".to_owned(), Some(2)),
+            ("max-c:p-4".to_owned(), Some(0)),
+        ]
+    );
+    let cont_neg: Vec<String> = neg_inf_ds
+        .compile_candidate("container")
+        .unwrap()
+        .all_nodes()
+        .filter_map(|n| match n {
+            AstNode::AtRule { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cont_neg,
+        vec![
+            "(width >= -10e999px)",
+            "(width >= -2e999px)",
+            "(width >= -1e2px)",
+        ]
+    );
+    assert_eq!(
+        total_cmp_breakpoints("-0px", "0-px", BreakpointDirection::Asc),
+        Ordering::Equal
+    );
+
+    // 4. 严格弱序公理穷举自检（自反、反对称、`<` 与 `==` 传递性）：断点与变体（含合成同序多复合）零违例。
+    let bp_samples = [
+        "0.5rem",
+        ".9rem",
+        ".rem",
+        "..rem",
+        "0px",
+        "-0px",
+        "0-px",
+        "00px",
+        "10px",
+        "10.0px",
+        "1e2px",
+        "2e999px",
+        "10e999px",
+        "epx",
+        "-1e2px",
+        "-2e999px",
+        "-10e999px",
+        "-epx",
+        "2e+999px",
+        "calc(1px)",
+        "var(--x)",
+        "",
+    ];
+    for dir in [BreakpointDirection::Asc, BreakpointDirection::Desc] {
+        for &x in &bp_samples {
+            assert_eq!(total_cmp_breakpoints(x, x, dir), Ordering::Equal);
+            for &y in &bp_samples {
+                let xy = total_cmp_breakpoints(x, y, dir);
+                let yx = total_cmp_breakpoints(y, x, dir);
+                assert_eq!(xy, yx.reverse(), "antisymmetry failed on ({x}, {y})");
+                for &z in &bp_samples {
+                    let yz = total_cmp_breakpoints(y, z, dir);
+                    let xz = total_cmp_breakpoints(x, z, dir);
+                    if xy == Ordering::Less && yz != Ordering::Greater {
+                        assert_eq!(xz, Ordering::Less, "transitivity < failed on ({x},{y},{z})");
+                    }
+                    if xy == Ordering::Equal && yz == Ordering::Equal {
+                        assert_eq!(
+                            xz,
+                            Ordering::Equal,
+                            "transitivity == failed on ({x},{y},{z})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reg = VariantRegistry::new();
+    reg.register_static("aaa", 4);
+    reg.register_static("zzz", 4);
+    let inner1 = Arc::new(Variant::Arbitrary {
+        selector: "&:is(.x)".into(),
+        relative: false,
+    });
+    let inner2 = Arc::new(Variant::Arbitrary {
+        selector: "&:is(.x)".into(),
+        relative: false,
+    });
+    let hover = Arc::new(Variant::Static {
+        root: "hover".into(),
+    });
+    let focus = Arc::new(Variant::Static {
+        root: "focus".into(),
+    });
+    let variants = vec![
+        Variant::Static { root: "aaa".into() },
+        Variant::Static { root: "zzz".into() },
+        Variant::Static { root: "m".into() },
+        Variant::Compound {
+            root: "agroup".into(),
+            variant: Arc::clone(&hover),
+            modifier: None,
+        },
+        Variant::Compound {
+            root: "zgroup".into(),
+            variant: Arc::clone(&focus),
+            modifier: None,
+        },
+        Variant::Compound {
+            root: "group".into(),
+            variant: Arc::clone(&inner1),
+            modifier: Some(VariantModifier {
+                arbitrary: false,
+                value: "z".into(),
+            }),
+        },
+        Variant::Compound {
+            root: "group".into(),
+            variant: Arc::clone(&inner2),
+            modifier: Some(VariantModifier {
+                arbitrary: false,
+                value: "a".into(),
+            }),
+        },
+        Variant::Compound {
+            root: "group".into(),
+            variant: Arc::clone(&inner1),
+            modifier: Some(VariantModifier {
+                arbitrary: false,
+                value: "b".into(),
+            }),
+        },
+        Variant::Functional {
+            root: "data".into(),
+            value: Some(VariantValue {
+                kind: VariantValueKind::Arbitrary,
+                value: "a=1".into(),
+            }),
+            modifier: None,
+        },
+        Variant::Functional {
+            root: "data".into(),
+            value: None,
+            modifier: None,
+        },
+        (*inner1).clone(),
+        (*inner2).clone(),
+    ];
+    let mut ptr_ids = HashMap::new();
+    ptr_ids.insert(std::ptr::from_ref(inner1.as_ref()), 0);
+    ptr_ids.insert(std::ptr::from_ref(inner2.as_ref()), 1);
+    ptr_ids.insert(std::ptr::from_ref(hover.as_ref()), 2);
+    ptr_ids.insert(std::ptr::from_ref(focus.as_ref()), 3);
+    for (i, v) in variants.iter().enumerate() {
+        ptr_ids.insert(std::ptr::from_ref(v), 10 + i);
+    }
+    for x in &variants {
+        assert_eq!(
+            reg.total_cmp_for_sort(Some(x), Some(x), &ptr_ids),
+            Ordering::Equal
+        );
+        for y in &variants {
+            let xy = reg.total_cmp_for_sort(Some(x), Some(y), &ptr_ids);
+            let yx = reg.total_cmp_for_sort(Some(y), Some(x), &ptr_ids);
+            assert_eq!(xy, yx.reverse());
+            for z in &variants {
+                let yz = reg.total_cmp_for_sort(Some(y), Some(z), &ptr_ids);
+                let xz = reg.total_cmp_for_sort(Some(x), Some(z), &ptr_ids);
+                if xy == Ordering::Less && yz != Ordering::Greater {
+                    assert_eq!(xz, Ordering::Less);
+                }
+                if xy == Ordering::Equal && yz == Ordering::Equal {
+                    assert_eq!(xz, Ordering::Equal);
+                }
+            }
+        }
+    }
+}

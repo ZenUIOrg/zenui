@@ -124,11 +124,24 @@ pub fn compare_breakpoints(a: &str, z: &str, direction: BreakpointDirection) -> 
     }
 }
 
+fn breakpoint_tier(n: f64, direction: BreakpointDirection) -> u8 {
+    if n.is_nan() {
+        3
+    } else if n.is_finite() {
+        1
+    } else {
+        match (direction, n.is_sign_negative()) {
+            (BreakpointDirection::Asc, true) | (BreakpointDirection::Desc, false) => 0,
+            (BreakpointDirection::Asc, false) | (BreakpointDirection::Desc, true) => 2,
+        }
+    }
+}
+
 /// 用于 Rust `slice::sort_by` 的严格全序断点比较。
 ///
-/// 保持 Tailwind 4.3.5 的桶顺序与有限数值顺序，同时在同桶内将有限数值与 `NaN` 明确分区
-/// （有限数值在前、`NaN` 在后），彻底消除 `0.5rem < .9rem < .rem < 0.5rem` 这类混合数值
-/// 与字典序回退造成的非传递三元环，防止 `slice::sort_by` 运行期 panic。
+/// 在同桶内按 4 层严格分区（`Asc`：`-Inf` < 有限值 < `+Inf` < `NaN`；`Desc`：`+Inf` < 有限值 < `-Inf` < `NaN`）：
+/// 有限值将 `-0.0` 归零后按数值排序，同号无穷大与 `NaN` 均按升序 UTF-16 字典序破平（对齐 Tailwind `Ne` 的
+/// `Infinity - Infinity => NaN` 回退），同时彻底消除 `0.5rem < .9rem < .rem < 0.5rem` 等非传递环。
 pub(crate) fn total_cmp_breakpoints(a: &str, z: &str, direction: BreakpointDirection) -> Ordering {
     if a == z {
         return Ordering::Equal;
@@ -141,20 +154,20 @@ pub(crate) fn total_cmp_breakpoints(a: &str, z: &str, direction: BreakpointDirec
     }
     let a_num = js_parse_float(a);
     let z_num = js_parse_float(z);
-    match (a_num.is_nan(), z_num.is_nan()) {
-        (false, true) => Ordering::Less,
-        (true, false) => Ordering::Greater,
-        (true, true) => cmp_js_str(a, z),
-        (false, false) => {
-            if a_num == z_num {
-                Ordering::Equal
-            } else {
-                match direction {
-                    BreakpointDirection::Asc => a_num.total_cmp(&z_num),
-                    BreakpointDirection::Desc => z_num.total_cmp(&a_num),
-                }
-            }
+    let a_tier = breakpoint_tier(a_num, direction);
+    let z_tier = breakpoint_tier(z_num, direction);
+    if a_tier != z_tier {
+        return a_tier.cmp(&z_tier);
+    }
+    if a_tier == 1 {
+        let a_norm = if a_num == 0.0 { 0.0 } else { a_num };
+        let z_norm = if z_num == 0.0 { 0.0 } else { z_num };
+        match direction {
+            BreakpointDirection::Asc => a_norm.total_cmp(&z_norm),
+            BreakpointDirection::Desc => z_norm.total_cmp(&a_norm),
         }
+    } else {
+        cmp_js_str(a, z)
     }
 }
 
@@ -806,9 +819,15 @@ impl VariantRegistry {
 
     /// 供 `slice::sort_by` 使用的严格弱序变体比较器。
     ///
-    /// 在保留 Tailwind 4.3.5 变体排序规则的同时，消除 `compare` 在相同值、双 `None`
-    /// 或 `NaN` 断点上的非反对称与非传递环，保证排序在任意输入下都不会触发 panic。
-    pub(crate) fn total_cmp_for_sort(&self, a: Option<&Variant>, z: Option<&Variant>) -> Ordering {
+    /// 与纯键函数 `variant_key` 同构：对 `Variants.compare` 返回 `+1`/`-1` 的非反对称分支按 `ptr_ids`
+    /// 缓存插入序破平（`+1` 保持插入序、`-1` 反序），对返回 `0` 的分支（同指针、双无修饰复合、同值有限断点）
+    /// 保持 `Ordering::Equal`；先判 `group_compare` 再比根名最后解构同根复合/功能变体，消除任何传递环。
+    pub(crate) fn total_cmp_for_sort(
+        &self,
+        a: Option<&Variant>,
+        z: Option<&Variant>,
+        ptr_ids: &HashMap<*const Variant, usize>,
+    ) -> Ordering {
         match (a, z) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Less,
@@ -817,15 +836,27 @@ impl VariantRegistry {
                 if std::ptr::eq(a, z) {
                     return Ordering::Equal;
                 }
-                self.total_cmp_non_null(a, z)
+                self.total_cmp_non_null(a, z, ptr_ids)
             }
         }
     }
 
-    fn total_cmp_non_null(&self, a: &Variant, z: &Variant) -> Ordering {
+    fn total_cmp_non_null(
+        &self,
+        a: &Variant,
+        z: &Variant,
+        ptr_ids: &HashMap<*const Variant, usize>,
+    ) -> Ordering {
+        let ptr_id = |v: &Variant| -> usize {
+            ptr_ids
+                .get(&std::ptr::from_ref(v))
+                .copied()
+                .unwrap_or(usize::MAX)
+        };
+
         match (a, z) {
             (Variant::Arbitrary { selector: sa, .. }, Variant::Arbitrary { selector: sz, .. }) => {
-                return cmp_js_str(sa, sz);
+                return cmp_js_str(sa, sz).then_with(|| ptr_id(a).cmp(&ptr_id(z)));
             }
             (Variant::Arbitrary { .. }, _) => return Ordering::Greater,
             (_, Variant::Arbitrary { .. }) => return Ordering::Less,
@@ -839,35 +870,6 @@ impl VariantRegistry {
         let by_order = a_order.cmp(&z_order);
         if by_order != Ordering::Equal {
             return by_order;
-        }
-
-        match (a, z) {
-            (
-                Variant::Compound {
-                    variant: av,
-                    modifier: am,
-                    ..
-                },
-                Variant::Compound {
-                    variant: zv,
-                    modifier: zm,
-                    ..
-                },
-            ) => {
-                let inner = self.total_cmp_for_sort(Some(av.as_ref()), Some(zv.as_ref()));
-                if inner != Ordering::Equal {
-                    return inner;
-                }
-                return match (am, zm) {
-                    (None, None) => Ordering::Equal,
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (Some(am), Some(zm)) => cmp_js_str(&am.value, &zm.value),
-                };
-            }
-            (Variant::Compound { .. }, _) => return Ordering::Less,
-            (_, Variant::Compound { .. }) => return Ordering::Greater,
-            _ => {}
         }
 
         if let Some(&group_cmp) = self.group_compare.get(&a_order) {
@@ -884,7 +886,10 @@ impl VariantRegistry {
                 ),
             };
             return match (a_val, z_val) {
-                (None, None) => Ordering::Equal,
+                (None, None) => match direction {
+                    BreakpointDirection::Asc => ptr_id(z).cmp(&ptr_id(a)),
+                    BreakpointDirection::Desc => ptr_id(a).cmp(&ptr_id(z)),
+                },
                 (None, Some(_)) => match direction {
                     BreakpointDirection::Asc => Ordering::Less,
                     BreakpointDirection::Desc => Ordering::Greater,
@@ -902,6 +907,37 @@ impl VariantRegistry {
             return by_root;
         }
 
+        match (a, z) {
+            (
+                Variant::Compound {
+                    variant: av,
+                    modifier: am,
+                    ..
+                },
+                Variant::Compound {
+                    variant: zv,
+                    modifier: zm,
+                    ..
+                },
+            ) => {
+                let inner = self.total_cmp_for_sort(Some(av.as_ref()), Some(zv.as_ref()), ptr_ids);
+                if inner != Ordering::Equal {
+                    return inner;
+                }
+                return match (am, zm) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(am), Some(zm)) => {
+                        cmp_js_str(&am.value, &zm.value).then_with(|| ptr_id(a).cmp(&ptr_id(z)))
+                    }
+                };
+            }
+            (Variant::Compound { .. }, _) => return Ordering::Greater,
+            (_, Variant::Compound { .. }) => return Ordering::Less,
+            _ => {}
+        }
+
         let a_val = match a {
             Variant::Functional { value, .. } => value.as_ref(),
             _ => None,
@@ -911,7 +947,7 @@ impl VariantRegistry {
             _ => None,
         };
         match (a_val, z_val) {
-            (None, None) => Ordering::Equal,
+            (None, None) => ptr_id(z).cmp(&ptr_id(a)),
             (None, Some(_)) => Ordering::Less,
             (Some(_), None) => Ordering::Greater,
             (Some(av), Some(zv)) => {
@@ -922,11 +958,16 @@ impl VariantRegistry {
                 kind_rank(&av.kind)
                     .cmp(&kind_rank(&zv.kind))
                     .then_with(|| cmp_js_str(&av.value, &zv.value))
+                    .then_with(|| ptr_id(a).cmp(&ptr_id(z)))
             }
         }
     }
 
-    /// 解析断点变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。
+    /// 按 Tailwind 4.3.5 断点比较器规则解析变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。
+    ///
+    /// 对齐上游 `m`：`Static` 直接查 `--breakpoint-*`（不过滤空串/`var(` 也不要求静态断点所有权，供同组排序复用；
+    /// 判定静态断点下沉请用 [`Self::static_breakpoint_value`]）；`Functional` 不按根名过滤（兼容 `--breakpoint-@` 等同组冲突），
+    /// 要求无修饰符且值非空、不含 `var(`。
     pub fn resolve_breakpoint_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
         match v {
             Variant::Static { root } => self.breakpoint_value(root),
@@ -945,7 +986,9 @@ impl VariantRegistry {
         }
     }
 
-    /// 解析容器断点变体对应的 CSS 宽度字符串（如 `@md` -> `"28rem"`，`@min-[400px]` -> `"400px"`）。
+    /// 按 Tailwind 4.3.5 容器比较器规则解析功能变体对应的 CSS 宽度字符串（如 `@md` -> `"28rem"`，`@min-[400px]` -> `"400px"`）。
+    ///
+    /// 与上游一致仅匹配携带值的 `Functional` 变体且不按根名过滤，值非空且不含 `var(` 时返回宽度串。
     pub fn resolve_container_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
         match v {
             Variant::Functional {
