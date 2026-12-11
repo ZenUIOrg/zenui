@@ -21,7 +21,7 @@ fn is_line_style_ident(v: &CssValue) -> bool {
     )
 }
 
-fn is_length_unit(unit: &Unit) -> bool {
+pub(super) fn is_length_unit(unit: &Unit) -> bool {
     !matches!(
         unit,
         Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad | Unit::Ms | Unit::S | Unit::Fr
@@ -42,7 +42,7 @@ fn is_border_width_val(v: &CssValue) -> bool {
     }
 }
 
-fn is_color_val(v: &CssValue) -> bool {
+pub(super) fn is_color_val(v: &CssValue) -> bool {
     match v {
         CssValue::Color(_) => true,
         CssValue::Ident(s) => {
@@ -92,7 +92,7 @@ fn is_non_neg_number(v: &CssValue) -> Option<f64> {
     }
 }
 
-fn is_length_or_pct_val(v: &CssValue) -> bool {
+pub(super) fn is_length_or_pct_val(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
         CssValue::Percentage(p) => p.is_finite(),
@@ -102,7 +102,7 @@ fn is_length_or_pct_val(v: &CssValue) -> bool {
     }
 }
 
-fn is_non_neg_length_or_pct_val(v: &CssValue) -> bool {
+pub(super) fn is_non_neg_length_or_pct_val(v: &CssValue) -> bool {
     match v {
         CssValue::Dimension { value, unit } => {
             value.is_finite() && *value >= 0.0 && is_length_unit(unit)
@@ -110,49 +110,6 @@ fn is_non_neg_length_or_pct_val(v: &CssValue) -> bool {
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
         CssValue::Calc(_) => true,
-        _ => false,
-    }
-}
-
-fn is_bg_position_item(v: &CssValue) -> bool {
-    if is_length_or_pct_val(v) {
-        return true;
-    }
-    matches!(
-        v,
-        CssValue::Ident(s)
-            if matches!(
-                s.to_ascii_lowercase().as_str(),
-                "left" | "right" | "top" | "bottom" | "center"
-            )
-    )
-}
-
-fn is_bg_size_item(v: &CssValue) -> bool {
-    if is_non_neg_length_or_pct_val(v) {
-        return true;
-    }
-    matches!(
-        v,
-        CssValue::Ident(s)
-            if matches!(s.to_ascii_lowercase().as_str(), "auto" | "cover" | "contain")
-    )
-}
-
-fn is_bg_image_item(v: &CssValue) -> bool {
-    match v {
-        CssValue::Ident(s) => s.eq_ignore_ascii_case("none"),
-        CssValue::Function { name, .. } => {
-            let l = name.to_ascii_lowercase();
-            l == "url"
-                || l == "image-set"
-                || l == "linear-gradient"
-                || l == "radial-gradient"
-                || l == "conic-gradient"
-                || l == "repeating-linear-gradient"
-                || l == "repeating-radial-gradient"
-                || l == "repeating-conic-gradient"
-        }
         _ => false,
     }
 }
@@ -358,231 +315,6 @@ pub(crate) fn expand_grid_line_shorthand(
             (start_prop, single),
             (end_prop, CssValue::Ident("auto".to_owned())),
         ])
-    }
-}
-
-pub(crate) fn expand_background_shorthand(
-    items: &[CssValue],
-) -> Option<Vec<(StandardProperty, CssValue)>> {
-    if items.is_empty() {
-        return None;
-    }
-    // 支持逗号分隔多层背景（颜色仅允许出现在末层）。
-    if let [
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items: layers,
-        },
-    ] = items
-    {
-        if layers.is_empty() {
-            return None;
-        }
-        let mut last_expanded = None;
-        for (idx, layer) in layers.iter().enumerate() {
-            let layer_items = space_items(layer);
-            let allow_color = idx + 1 == layers.len();
-            let parsed = parse_single_background_layer(&layer_items, allow_color)?;
-            last_expanded = Some(parsed);
-        }
-        return last_expanded;
-    }
-    parse_single_background_layer(items, true)
-}
-
-fn parse_single_background_layer(
-    items: &[CssValue],
-    allow_color: bool,
-) -> Option<Vec<(StandardProperty, CssValue)>> {
-    use StandardProperty as P;
-    if items.is_empty() {
-        return None;
-    }
-    let mut color = CssValue::Color(zenui_css::value::CssColor::Named {
-        name: "transparent",
-        rgba: [0, 0, 0, 0],
-    });
-    let mut image = CssValue::Ident("none".to_owned());
-    let mut repeat = CssValue::Ident("repeat".to_owned());
-    let mut attachment = CssValue::Ident("scroll".to_owned());
-    let mut pos_x = CssValue::Percentage(0.0);
-    let mut pos_y = CssValue::Percentage(0.0);
-    let mut size = CssValue::Ident("auto".to_owned());
-    let mut origin = CssValue::Ident("padding-box".to_owned());
-    let mut clip = CssValue::Ident("border-box".to_owned());
-
-    let mut seen_color = false;
-    let mut seen_image = false;
-    let mut seen_repeat = false;
-    let mut seen_attachment = false;
-    let mut seen_pos = false;
-    let mut box_count = 0u8;
-
-    let mut i = 0;
-    while i < items.len() {
-        let item = &items[i];
-        if is_color_val(item) {
-            if !allow_color || seen_color {
-                return None;
-            }
-            seen_color = true;
-            color = item.clone();
-            i += 1;
-        } else if is_bg_image_item(item) {
-            if seen_image {
-                return None;
-            }
-            seen_image = true;
-            image = item.clone();
-            i += 1;
-        } else if let CssValue::Ident(s) = item
-            && matches!(
-                s.to_ascii_lowercase().as_str(),
-                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space"
-            )
-        {
-            if seen_repeat {
-                return None;
-            }
-            seen_repeat = true;
-            repeat = item.clone();
-            i += 1;
-        } else if let CssValue::Ident(s) = item
-            && matches!(
-                s.to_ascii_lowercase().as_str(),
-                "scroll" | "fixed" | "local"
-            )
-        {
-            if seen_attachment {
-                return None;
-            }
-            seen_attachment = true;
-            attachment = item.clone();
-            i += 1;
-        } else if let CssValue::Ident(s) = item
-            && matches!(
-                s.to_ascii_lowercase().as_str(),
-                "border-box" | "padding-box" | "content-box"
-            )
-        {
-            if box_count == 0 {
-                origin = item.clone();
-                clip = item.clone();
-            } else if box_count == 1 {
-                clip = item.clone();
-            } else {
-                return None;
-            }
-            box_count += 1;
-            i += 1;
-        } else if is_bg_position_item(item) {
-            if seen_pos {
-                return None;
-            }
-            seen_pos = true;
-            let pos_start = i;
-            i += 1;
-            if i < items.len() && is_bg_position_item(&items[i]) {
-                i += 1;
-            }
-            let pos_pairs = expand_background_position(&items[pos_start..i])?;
-            for (p, v) in pos_pairs {
-                if p == P::BackgroundPositionX {
-                    pos_x = v;
-                } else {
-                    pos_y = v;
-                }
-            }
-            // 可选 `/ <bg-size>`
-            if matches!(items.get(i), Some(CssValue::Delim('/'))) {
-                i += 1;
-                let size_start = i;
-                if i >= items.len() || !is_bg_size_item(&items[i]) {
-                    return None;
-                }
-                let is_cover_contain = matches!(
-                    &items[i],
-                    CssValue::Ident(s)
-                        if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
-                );
-                i += 1;
-                if !is_cover_contain
-                    && i < items.len()
-                    && is_bg_size_item(&items[i])
-                    && !matches!(
-                        &items[i],
-                        CssValue::Ident(s)
-                            if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
-                    )
-                {
-                    i += 1;
-                }
-                size = slice_to_css_value(&items[size_start..i])?;
-            }
-        } else {
-            return None;
-        }
-    }
-    Some(vec![
-        (P::BackgroundColor, color),
-        (P::BackgroundImage, image),
-        (P::BackgroundPositionX, pos_x),
-        (P::BackgroundPositionY, pos_y),
-        (P::BackgroundSize, size),
-        (P::BackgroundRepeat, repeat),
-        (P::BackgroundOrigin, origin),
-        (P::BackgroundClip, clip),
-        (P::BackgroundAttachment, attachment),
-    ])
-}
-
-pub(crate) fn expand_background_position(
-    items: &[CssValue],
-) -> Option<Vec<(StandardProperty, CssValue)>> {
-    use StandardProperty as P;
-    if items.is_empty() || items.len() > 2 || !items.iter().all(is_bg_position_item) {
-        return None;
-    }
-    let kw_to_pct = |v: &CssValue| -> CssValue {
-        match v {
-            CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
-                "left" | "top" => CssValue::Percentage(0.0),
-                "center" => CssValue::Percentage(50.0),
-                "right" | "bottom" => CssValue::Percentage(100.0),
-                _ => v.clone(),
-            },
-            other => other.clone(),
-        }
-    };
-    match items {
-        [a] => {
-            if let CssValue::Ident(s) = a {
-                match s.to_ascii_lowercase().as_str() {
-                    "top" => Some(vec![
-                        (P::BackgroundPositionX, CssValue::Percentage(50.0)),
-                        (P::BackgroundPositionY, CssValue::Percentage(0.0)),
-                    ]),
-                    "bottom" => Some(vec![
-                        (P::BackgroundPositionX, CssValue::Percentage(50.0)),
-                        (P::BackgroundPositionY, CssValue::Percentage(100.0)),
-                    ]),
-                    _ => Some(vec![
-                        (P::BackgroundPositionX, kw_to_pct(a)),
-                        (P::BackgroundPositionY, CssValue::Percentage(50.0)),
-                    ]),
-                }
-            } else {
-                Some(vec![
-                    (P::BackgroundPositionX, a.clone()),
-                    (P::BackgroundPositionY, CssValue::Percentage(50.0)),
-                ])
-            }
-        }
-        [a, b] => Some(vec![
-            (P::BackgroundPositionX, kw_to_pct(a)),
-            (P::BackgroundPositionY, kw_to_pct(b)),
-        ]),
-        _ => None,
     }
 }
 
@@ -1121,134 +853,7 @@ pub(crate) fn expand_container(items: &[CssValue]) -> Option<Vec<(StandardProper
     }
 }
 
-fn is_font_size_token(v: &CssValue) -> bool {
-    match v {
-        CssValue::Dimension { value, unit } => {
-            value.is_finite() && *value >= 0.0 && is_length_unit(unit)
-        }
-        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
-        CssValue::Calc(_) => true,
-        CssValue::Ident(s) => matches!(
-            s.to_ascii_lowercase().as_str(),
-            "xx-small"
-                | "x-small"
-                | "small"
-                | "medium"
-                | "large"
-                | "x-large"
-                | "xx-large"
-                | "smaller"
-                | "larger"
-        ),
-        _ => false,
-    }
-}
-
-fn is_valid_font_family_slice(slice: &[CssValue]) -> bool {
-    if slice.is_empty() {
-        return false;
-    }
-    slice.iter().all(|v| match v {
-        CssValue::Ident(_) | CssValue::String(_) => true,
-        CssValue::List {
-            separator: ListSeparator::Comma | ListSeparator::Space,
-            items,
-        } => is_valid_font_family_slice(items),
-        _ => false,
-    })
-}
-
-pub(crate) fn expand_font_shorthand(
-    items: &[CssValue],
-) -> Option<Vec<(StandardProperty, CssValue)>> {
-    use StandardProperty as P;
-    if items.is_empty() {
-        return None;
-    }
-    if let [CssValue::Wide(kw)] = items {
-        return Some(
-            shorthand_targets(P::Font, CascadeDirection::Ltr)
-                .into_iter()
-                .map(|p| (p, CssValue::Wide(*kw)))
-                .collect(),
-        );
-    }
-    let size_idx = items.iter().position(is_font_size_token)?;
-    let mut style = CssValue::Ident("normal".to_owned());
-    let mut weight = CssValue::Number(400.0);
-    let mut stretch = CssValue::Percentage(100.0);
-    let mut seen_style = false;
-    let mut seen_weight = false;
-    let mut seen_stretch = false;
-    let mut seen_variant = false;
-
-    for item in &items[..size_idx] {
-        match item {
-            CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
-                "normal" => {}
-                "italic" | "oblique" => {
-                    if seen_style {
-                        return None;
-                    }
-                    seen_style = true;
-                    style = item.clone();
-                }
-                "bold" | "bolder" | "lighter" => {
-                    if seen_weight {
-                        return None;
-                    }
-                    seen_weight = true;
-                    weight = item.clone();
-                }
-                "small-caps" => {
-                    if seen_variant {
-                        return None;
-                    }
-                    seen_variant = true;
-                }
-                "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
-                | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {
-                    if seen_stretch {
-                        return None;
-                    }
-                    seen_stretch = true;
-                    stretch = item.clone();
-                }
-                _ => return None,
-            },
-            CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n) => {
-                if seen_weight {
-                    return None;
-                }
-                seen_weight = true;
-                weight = item.clone();
-            }
-            _ => return None,
-        }
-    }
-    let size = items[size_idx].clone();
-    let (lh, family_start) = if matches!(items.get(size_idx + 1), Some(CssValue::Delim('/'))) {
-        (items.get(size_idx + 2)?.clone(), size_idx + 3)
-    } else {
-        (CssValue::Ident("normal".to_owned()), size_idx + 1)
-    };
-    let family_slice = &items[family_start..];
-    if !is_valid_font_family_slice(family_slice) {
-        return None;
-    }
-    let family = slice_to_css_value(family_slice)?;
-    Some(vec![
-        (P::FontStyle, style),
-        (P::FontVariantNumeric, CssValue::Ident("normal".to_owned())),
-        (P::FontWeight, weight),
-        (P::FontStretch, stretch),
-        (P::FontSize, size),
-        (P::LineHeight, lh),
-        (P::FontFamily, family),
-    ])
-}
-
-fn slice_to_css_value(slice: &[CssValue]) -> Option<CssValue> {
+pub(super) fn slice_to_css_value(slice: &[CssValue]) -> Option<CssValue> {
     match slice {
         [] => None,
         [one] => Some(one.clone()),

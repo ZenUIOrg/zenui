@@ -7,24 +7,25 @@ use zenui_css::value::{CssValue, ListSeparator};
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_css_number, format_css_px};
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal, ComputedStyle,
-    ContainerTypeVal, CursorVal, FontSmoothingVal, FontStyleVal, HyphensVal, ImageRenderingVal,
-    ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
-    ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
-    TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
-    WhiteSpaceCollapseVal, WordBreakVal,
+    BlendModeVal, ComputedStyle, ContainerTypeVal, CursorVal, FontSmoothingVal, FontStyleVal,
+    HyphensVal, ImageRenderingVal, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
+    PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
+    TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
+    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
 };
+use super::decl_validate_fn::{is_valid_cursor, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
 use super::resolve_apply_eval::{
-    effects_mut, eval_background_image, eval_bg_position_axis, eval_border_style,
-    eval_border_width, eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size,
+    effects_mut, eval_background_attachment_list, eval_background_box_list, eval_background_image,
+    eval_background_repeat_list, eval_bg_position_axis, eval_border_style, eval_border_width,
+    eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size,
     eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height, eval_lp,
-    eval_lp_or_auto, eval_rotate, eval_scale, eval_scroll_snap_type, eval_text_decoration_line,
-    eval_text_shadow, eval_time_seconds, eval_transform_origin, eval_transform_text,
-    eval_translate, format_comma_ident_list, format_font_family, format_number_or_ident,
-    format_timing_fn, format_value_with_lengths,
+    eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_text_decoration_line, eval_text_shadow, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
+    format_number_or_ident, format_timing_fn, format_value_with_lengths,
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust};
@@ -402,23 +403,28 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::TabSize => match eval_css_qty(value, calc_ctx) {
-            Some(EvalQty::Number(n)) if n >= 0.0 => {
-                style.text.tab_size = TabSizeVal::Number(FixedFactor::from_f64(n));
-                AppliedOutcome {
-                    color: None,
-                    css_text: format_css_number(n),
+        P::TabSize => {
+            let is_calc = matches!(value, CssValue::Calc(_));
+            match eval_css_qty(value, calc_ctx) {
+                Some(EvalQty::Number(n)) if n.is_finite() && (n >= 0.0 || is_calc) => {
+                    let clamped = n.max(0.0);
+                    style.text.tab_size = TabSizeVal::Number(FixedFactor::from_f64(clamped));
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format_css_number(clamped),
+                    }
                 }
-            }
-            Some(EvalQty::Px(px)) if px >= 0.0 => {
-                style.text.tab_size = TabSizeVal::Px(FixedPx::from_f64_px(px));
-                AppliedOutcome {
-                    color: None,
-                    css_text: format_css_px(px),
+                Some(EvalQty::Px(px)) if px.is_finite() && (px >= 0.0 || is_calc) => {
+                    let clamped = px.max(0.0);
+                    style.text.tab_size = TabSizeVal::Px(FixedPx::from_f64_px(clamped));
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format_css_px(clamped),
+                    }
                 }
+                _ => return Ok(None),
             }
-            _ => return Ok(None),
-        },
+        }
         P::WebkitFontSmoothing => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
@@ -573,35 +579,18 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BackgroundRepeat => {
-            let CssValue::Ident(s) = value else {
+            let Some((rep, txt)) = eval_background_repeat_list(value) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.paint.background_repeat = match lower.as_str() {
-                "repeat" => BackgroundRepeatVal::Repeat,
-                "no-repeat" => BackgroundRepeatVal::NoRepeat,
-                "repeat-x" => BackgroundRepeatVal::RepeatX,
-                "repeat-y" => BackgroundRepeatVal::RepeatY,
-                "round" => BackgroundRepeatVal::Round,
-                "space" => BackgroundRepeatVal::Space,
-                _ => return Ok(None),
-            };
+            style.paint.background_repeat = rep;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: txt,
             }
         }
         P::BackgroundOrigin | P::BackgroundClip => {
-            let CssValue::Ident(s) = value else {
+            let Some((v, txt)) = eval_background_box_list(value, prop == P::BackgroundClip) else {
                 return Ok(None);
-            };
-            let lower = s.to_ascii_lowercase();
-            let v = match lower.as_str() {
-                "border-box" => BackgroundBoxVal::BorderBox,
-                "padding-box" => BackgroundBoxVal::PaddingBox,
-                "content-box" => BackgroundBoxVal::ContentBox,
-                "text" if prop == P::BackgroundClip => BackgroundBoxVal::Text,
-                _ => return Ok(None),
             };
             if prop == P::BackgroundOrigin {
                 style.paint.background_origin = v;
@@ -610,23 +599,17 @@ pub(crate) fn apply_typography_and_effects(
             }
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: txt,
             }
         }
         P::BackgroundAttachment => {
-            let CssValue::Ident(s) = value else {
+            let Some((att, txt)) = eval_background_attachment_list(value) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.paint.background_attachment = match lower.as_str() {
-                "scroll" => BackgroundAttachmentVal::Scroll,
-                "fixed" => BackgroundAttachmentVal::Fixed,
-                "local" => BackgroundAttachmentVal::Local,
-                _ => return Ok(None),
-            };
+            style.paint.background_attachment = att;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: txt,
             }
         }
         P::BackgroundBlendMode | P::MixBlendMode => {
@@ -767,6 +750,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TransitionTimingFunction | P::AnimationTimingFunction => {
+            if !is_valid_timing_fn(value) {
+                return Ok(None);
+            }
             let txt = format_timing_fn(value);
             let eff = effects_mut(style);
             if prop == P::TransitionTimingFunction {
@@ -822,7 +808,22 @@ pub(crate) fn apply_typography_and_effects(
 
         // --- Interaction / Scroll / Lists / Content / Forced Colors ---
         P::Cursor => {
-            let CssValue::Ident(s) = value else {
+            if !is_valid_cursor(value) {
+                return Ok(None);
+            }
+            let (kw_item, has_prefix) = match value {
+                CssValue::List {
+                    separator: ListSeparator::Comma,
+                    items,
+                } => {
+                    let Some(last) = items.last() else {
+                        return Ok(None);
+                    };
+                    (last, items.len() > 1)
+                }
+                other => (other, false),
+            };
+            let CssValue::Ident(s) = kw_item else {
                 return Ok(None);
             };
             let lower = s.to_ascii_lowercase();
@@ -867,7 +868,11 @@ pub(crate) fn apply_typography_and_effects(
             };
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: if has_prefix {
+                    serialize_css_value_raw(value)
+                } else {
+                    lower
+                },
             }
         }
         P::PointerEvents => {
@@ -1102,7 +1107,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ObjectPosition => {
-            let Some(txt) = eval_object_position(value, calc_ctx) else {
+            let Some(txt) = eval_object_position_value(value, calc_ctx) else {
                 return Ok(None);
             };
             style.paint.object_position = Some(Arc::from(txt.as_str()));
@@ -1402,37 +1407,4 @@ fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
         return None;
     }
     Some(Some(Arc::from(out.join(" ").as_str())))
-}
-
-fn eval_object_position(value: &CssValue, calc_ctx: &CalcContext) -> Option<String> {
-    let items = match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    match items {
-        [a] => {
-            if let CssValue::Ident(s) = a {
-                match s.to_ascii_lowercase().as_str() {
-                    "top" => Some("50% 0%".to_owned()),
-                    "bottom" => Some("50% 100%".to_owned()),
-                    _ => {
-                        let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
-                        Some(format!("{xt} 50%"))
-                    }
-                }
-            } else {
-                let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
-                Some(format!("{xt} 50%"))
-            }
-        }
-        [a, b] => {
-            let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
-            let (_, yt) = eval_bg_position_axis(b, calc_ctx)?;
-            Some(format!("{xt} {yt}"))
-        }
-        _ => None,
-    }
 }

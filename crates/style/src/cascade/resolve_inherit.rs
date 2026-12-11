@@ -365,16 +365,48 @@ pub(crate) fn copy_property_from_parent(
         P::BorderBottomStyle => style.paint.border_style.bottom = parent.paint.border_style.bottom,
         P::BorderLeftStyle => style.paint.border_style.left = parent.paint.border_style.left,
         P::BorderTopLeftRadius => {
-            style.paint.border_radius.top_left = parent.paint.border_radius.top_left
+            let rx = parent.paint.border_radius.top_left;
+            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.top_left);
+            let prev = style.paint.border_radius;
+            style.paint.border_radius.top_left = rx;
+            if rx != ry || style.paint.border_radius_y.is_some() {
+                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                y.top_left = ry;
+                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+            }
         }
         P::BorderTopRightRadius => {
-            style.paint.border_radius.top_right = parent.paint.border_radius.top_right
+            let rx = parent.paint.border_radius.top_right;
+            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.top_right);
+            let prev = style.paint.border_radius;
+            style.paint.border_radius.top_right = rx;
+            if rx != ry || style.paint.border_radius_y.is_some() {
+                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                y.top_right = ry;
+                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+            }
         }
         P::BorderBottomRightRadius => {
-            style.paint.border_radius.bottom_right = parent.paint.border_radius.bottom_right
+            let rx = parent.paint.border_radius.bottom_right;
+            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.bottom_right);
+            let prev = style.paint.border_radius;
+            style.paint.border_radius.bottom_right = rx;
+            if rx != ry || style.paint.border_radius_y.is_some() {
+                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                y.bottom_right = ry;
+                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+            }
         }
         P::BorderBottomLeftRadius => {
-            style.paint.border_radius.bottom_left = parent.paint.border_radius.bottom_left
+            let rx = parent.paint.border_radius.bottom_left;
+            let ry = parent.paint.border_radius_y.map_or(rx, |y| y.bottom_left);
+            let prev = style.paint.border_radius;
+            style.paint.border_radius.bottom_left = rx;
+            if rx != ry || style.paint.border_radius_y.is_some() {
+                let mut y = style.paint.border_radius_y.unwrap_or(prev);
+                y.bottom_left = ry;
+                style.paint.border_radius_y = (y != style.paint.border_radius).then_some(y);
+            }
         }
         P::OutlineColor => {
             style.paint.outline_color = parent.paint.outline_color;

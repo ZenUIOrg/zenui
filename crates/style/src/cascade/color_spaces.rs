@@ -43,6 +43,10 @@ pub(crate) enum EvalColorSpace {
     Lab,
     /// `lch(...)`
     Lch,
+    /// `hsl(...)`（保留缺失分量 `none`，无 `none` 时对外按传统 sRGB 序列化）。
+    Hsl,
+    /// `hwb(...)`（保留缺失分量 `none`，无 `none` 时对外按传统 sRGB 序列化）。
+    Hwb,
 }
 
 impl EvalColorSpace {
@@ -64,7 +68,7 @@ impl EvalColorSpace {
     /// 从 CSS `ColorSpace` 映射到 `EvalColorSpace`。
     pub(crate) const fn from_css_space(space: ColorSpace) -> Self {
         match space {
-            ColorSpace::Srgb | ColorSpace::Hsl | ColorSpace::Hwb => Self::Srgb,
+            ColorSpace::Srgb => Self::Srgb,
             ColorSpace::SrgbLinear => Self::SrgbLinear,
             ColorSpace::DisplayP3 => Self::DisplayP3,
             ColorSpace::A98Rgb => Self::A98Rgb,
@@ -76,6 +80,8 @@ impl EvalColorSpace {
             ColorSpace::Oklch => Self::Oklch,
             ColorSpace::Lab => Self::Lab,
             ColorSpace::Lch => Self::Lch,
+            ColorSpace::Hsl => Self::Hsl,
+            ColorSpace::Hwb => Self::Hwb,
         }
     }
 }
@@ -128,6 +134,32 @@ impl EvaluatedColor {
                         channel_to_byte(c2),
                         channel_to_byte(a),
                     ),
+                    EvalColorSpace::Hsl => {
+                        let (r, g, b) = hsl_to_srgb(
+                            c0,
+                            (c1 / 100.0).clamp(0.0, 1.0),
+                            (c2 / 100.0).clamp(0.0, 1.0),
+                        );
+                        ColorRgba::new(
+                            channel_to_byte(r),
+                            channel_to_byte(g),
+                            channel_to_byte(b),
+                            channel_to_byte(a),
+                        )
+                    }
+                    EvalColorSpace::Hwb => {
+                        let (r, g, b) = hwb_to_srgb(
+                            c0,
+                            (c1 / 100.0).clamp(0.0, 1.0),
+                            (c2 / 100.0).clamp(0.0, 1.0),
+                        );
+                        ColorRgba::new(
+                            channel_to_byte(r),
+                            channel_to_byte(g),
+                            channel_to_byte(b),
+                            channel_to_byte(a),
+                        )
+                    }
                     EvalColorSpace::Oklab => ColorRgba(oklab_to_rgba8(c0, c1, c2, a)),
                     EvalColorSpace::Oklch => ColorRgba(oklch_to_rgba8(c0, c1, c2, a)),
                     _ => {
@@ -165,7 +197,16 @@ impl EvaluatedColor {
     pub(crate) fn needs_exact_css_text(self) -> bool {
         match self {
             Self::System(_, _) => false,
-            Self::Color { space, .. } => space != EvalColorSpace::LegacySrgb,
+            Self::Color {
+                space: EvalColorSpace::LegacySrgb,
+                ..
+            } => false,
+            Self::Color {
+                space: EvalColorSpace::Hsl | EvalColorSpace::Hwb,
+                channels,
+                alpha,
+            } => channels.iter().any(Option::is_none) || alpha.is_none(),
+            Self::Color { .. } => true,
         }
     }
 
@@ -187,6 +228,44 @@ impl EvaluatedColor {
                 } else {
                     format!("rgba({rb}, {gb}, {bb}, {})", fmt_color_float(a))
                 }
+            }
+            Self::Color {
+                space: EvalColorSpace::Hsl | EvalColorSpace::Hwb,
+                channels,
+                alpha,
+            } => {
+                let has_none = channels.iter().any(Option::is_none) || alpha.is_none();
+                if !has_none {
+                    let (r, g, b) = to_srgb_rgb(self);
+                    return Self::Color {
+                        space: EvalColorSpace::LegacySrgb,
+                        channels: [Some(r), Some(g), Some(b)],
+                        alpha,
+                    }
+                    .to_css_string();
+                }
+                let fn_name = match self {
+                    Self::Color {
+                        space: EvalColorSpace::Hsl,
+                        ..
+                    } => "hsl",
+                    _ => "hwb",
+                };
+                let c0 = fmt_opt_channel(channels[0]);
+                let c1 = fmt_opt_pct_channel(channels[1]);
+                let c2 = fmt_opt_pct_channel(channels[2]);
+                let alpha_suffix = match alpha {
+                    None => " / none".to_owned(),
+                    Some(a) => {
+                        let a = a.clamp(0.0, 1.0);
+                        if (a - 1.0).abs() < 1e-4 {
+                            String::new()
+                        } else {
+                            format!(" / {}", fmt_color_float(a))
+                        }
+                    }
+                };
+                format!("{fn_name}({c0} {c1} {c2}{alpha_suffix})")
             }
             Self::Color {
                 space,
@@ -227,6 +306,13 @@ impl EvaluatedColor {
 fn fmt_opt_channel(v: Option<f64>) -> String {
     match v {
         Some(x) => fmt_color_float(x),
+        None => "none".to_owned(),
+    }
+}
+
+fn fmt_opt_pct_channel(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{}%", fmt_color_float(x)),
         None => "none".to_owned(),
     }
 }
@@ -327,7 +413,9 @@ fn channel_analogous_kind(space: EvalColorSpace, idx: usize) -> Option<Analogous
             | EvalColorSpace::DisplayP3
             | EvalColorSpace::A98Rgb
             | EvalColorSpace::ProphotoRgb
-            | EvalColorSpace::Rec2020,
+            | EvalColorSpace::Rec2020
+            | EvalColorSpace::XyzD50
+            | EvalColorSpace::XyzD65,
             0,
         ) => Some(AnalogousKind::Red),
         (
@@ -337,7 +425,9 @@ fn channel_analogous_kind(space: EvalColorSpace, idx: usize) -> Option<Analogous
             | EvalColorSpace::DisplayP3
             | EvalColorSpace::A98Rgb
             | EvalColorSpace::ProphotoRgb
-            | EvalColorSpace::Rec2020,
+            | EvalColorSpace::Rec2020
+            | EvalColorSpace::XyzD50
+            | EvalColorSpace::XyzD65,
             1,
         ) => Some(AnalogousKind::Green),
         (
@@ -347,7 +437,9 @@ fn channel_analogous_kind(space: EvalColorSpace, idx: usize) -> Option<Analogous
             | EvalColorSpace::DisplayP3
             | EvalColorSpace::A98Rgb
             | EvalColorSpace::ProphotoRgb
-            | EvalColorSpace::Rec2020,
+            | EvalColorSpace::Rec2020
+            | EvalColorSpace::XyzD50
+            | EvalColorSpace::XyzD65,
             2,
         ) => Some(AnalogousKind::Blue),
         (
@@ -361,17 +453,17 @@ fn channel_analogous_kind(space: EvalColorSpace, idx: usize) -> Option<Analogous
         (EvalColorSpace::Oklab | EvalColorSpace::Lab, 2) => Some(AnalogousKind::OpponentB),
         (EvalColorSpace::Oklch | EvalColorSpace::Lch, 1) => Some(AnalogousKind::Colorfulness),
         (EvalColorSpace::Oklch | EvalColorSpace::Lch, 2) => Some(AnalogousKind::Hue),
+        (EvalColorSpace::Hsl | EvalColorSpace::Hwb, 0) => Some(AnalogousKind::Hue),
+        (EvalColorSpace::Hsl, 1) => Some(AnalogousKind::Colorfulness),
+        (EvalColorSpace::Hsl, 2) => Some(AnalogousKind::Lightness),
+        // CSS Color 4: `hwb()` 白度/黑度（通道 1/2）不存在同类映射，必须显式返回 `None`。
+        (EvalColorSpace::Hwb, _) => None,
         _ => None,
     }
 }
 
 fn css_space_analogous_kind(space: ColorSpace, idx: usize) -> Option<AnalogousKind> {
-    match (space, idx) {
-        (ColorSpace::Hsl, 0) | (ColorSpace::Hwb, 0) => Some(AnalogousKind::Hue),
-        (ColorSpace::Hsl, 1) => Some(AnalogousKind::Colorfulness),
-        (ColorSpace::Hsl, 2) => Some(AnalogousKind::Lightness),
-        _ => channel_analogous_kind(EvalColorSpace::from_css_space(space), idx),
-    }
+    channel_analogous_kind(EvalColorSpace::from_css_space(space), idx)
 }
 
 /// 将任意 [`EvaluatedColor`] 转换到指定插值/相对色 [`ColorSpace`]，并保留缺失/无力分量。
@@ -380,7 +472,7 @@ pub(crate) fn to_space_components(
     target: ColorSpace,
 ) -> ([Option<f64>; 3], Option<f64>) {
     let alpha = c.alpha_opt();
-    // 同空间直接返回（无转换精度损失，完整保留所有 `None`）。
+    // 同空间直接返回（无转换精度损失，完整保留所有显式分量与 `None`；不因同空间零彩度抹除作者显式色相）。
     if let EvaluatedColor::Color {
         space, channels, ..
     } = c
@@ -401,16 +493,11 @@ pub(crate) fn to_space_components(
                 | (EvalColorSpace::Oklch, ColorSpace::Oklch)
                 | (EvalColorSpace::Lab, ColorSpace::Lab)
                 | (EvalColorSpace::Lch, ColorSpace::Lch)
+                | (EvalColorSpace::Hsl, ColorSpace::Hsl)
+                | (EvalColorSpace::Hwb, ColorSpace::Hwb)
         );
         if same {
-            let mut out = channels;
-            // 极坐标中彩度接近 0 时色相无力，按 CSS Color 4 置为 `None`。
-            if matches!(target, ColorSpace::Oklch | ColorSpace::Lch)
-                && out[1].is_some_and(|ch| ch.abs() < 1e-6)
-            {
-                out[2] = None;
-            }
-            return (out, alpha);
+            return (channels, alpha);
         }
     }
 
@@ -506,6 +593,17 @@ pub(crate) fn from_space_components(
 ) -> EvaluatedColor {
     match space {
         ColorSpace::Hsl => {
+            if c.iter().any(Option::is_none) || alpha.is_none() {
+                return EvaluatedColor::Color {
+                    space: EvalColorSpace::Hsl,
+                    channels: [
+                        c[0].map(normalize_hue),
+                        c[1].map(|v| v.clamp(0.0, 100.0)),
+                        c[2].map(|v| v.clamp(0.0, 100.0)),
+                    ],
+                    alpha,
+                };
+            }
             let (r, g, b) = hsl_to_srgb(
                 c[0].unwrap_or(0.0),
                 (c[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
@@ -518,6 +616,17 @@ pub(crate) fn from_space_components(
             }
         }
         ColorSpace::Hwb => {
+            if c.iter().any(Option::is_none) || alpha.is_none() {
+                return EvaluatedColor::Color {
+                    space: EvalColorSpace::Hwb,
+                    channels: [
+                        c[0].map(normalize_hue),
+                        c[1].map(|v| v.clamp(0.0, 100.0)),
+                        c[2].map(|v| v.clamp(0.0, 100.0)),
+                    ],
+                    alpha,
+                };
+            }
             let (r, g, b) = hwb_to_srgb(
                 c[0].unwrap_or(0.0),
                 (c[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
@@ -564,6 +673,30 @@ pub(crate) fn to_xyz_d65_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
                     decode_srgb_channel(c1),
                     decode_srgb_channel(c2),
                 ),
+                EvalColorSpace::Hsl => {
+                    let (r, g, b) = hsl_to_srgb(
+                        c0,
+                        (c1 / 100.0).clamp(0.0, 1.0),
+                        (c2 / 100.0).clamp(0.0, 1.0),
+                    );
+                    linear_srgb_to_xyz_d65(
+                        decode_srgb_channel(r),
+                        decode_srgb_channel(g),
+                        decode_srgb_channel(b),
+                    )
+                }
+                EvalColorSpace::Hwb => {
+                    let (r, g, b) = hwb_to_srgb(
+                        c0,
+                        (c1 / 100.0).clamp(0.0, 1.0),
+                        (c2 / 100.0).clamp(0.0, 1.0),
+                    );
+                    linear_srgb_to_xyz_d65(
+                        decode_srgb_channel(r),
+                        decode_srgb_channel(g),
+                        decode_srgb_channel(b),
+                    )
+                }
                 EvalColorSpace::SrgbLinear => linear_srgb_to_xyz_d65(c0, c1, c2),
                 EvalColorSpace::XyzD65 => (c0, c1, c2),
                 EvalColorSpace::XyzD50 => xyz_d50_to_d65(c0, c1, c2),
@@ -640,6 +773,17 @@ pub(crate) fn to_linear_srgb_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
             decode_srgb_channel(channels[2].unwrap_or(0.0)),
         ),
         EvaluatedColor::Color {
+            space: EvalColorSpace::Hsl | EvalColorSpace::Hwb,
+            ..
+        } => {
+            let (r, g, b) = to_srgb_rgb(c);
+            (
+                decode_srgb_channel(r),
+                decode_srgb_channel(g),
+                decode_srgb_channel(b),
+            )
+        }
+        EvaluatedColor::Color {
             space: EvalColorSpace::SrgbLinear,
             channels,
             ..
@@ -684,6 +828,24 @@ pub(crate) fn to_srgb_rgb(c: EvaluatedColor) -> (f64, f64, f64) {
             channels[0].unwrap_or(0.0),
             channels[1].unwrap_or(0.0),
             channels[2].unwrap_or(0.0),
+        ),
+        EvaluatedColor::Color {
+            space: EvalColorSpace::Hsl,
+            channels,
+            ..
+        } => hsl_to_srgb(
+            channels[0].unwrap_or(0.0),
+            (channels[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+            (channels[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        ),
+        EvaluatedColor::Color {
+            space: EvalColorSpace::Hwb,
+            channels,
+            ..
+        } => hwb_to_srgb(
+            channels[0].unwrap_or(0.0),
+            (channels[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+            (channels[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
         ),
         EvaluatedColor::System(_, rgba) => (
             f64::from(rgba.0[0]) / 255.0,
@@ -772,7 +934,7 @@ pub(crate) fn xyz_d65_to_space(space: ColorSpace, x: f64, y: f64, z: f64) -> (f6
         }
         ColorSpace::DisplayP3 => {
             let pr = 2.493496911941425 * x - 0.9313836179191239 * y - 0.40271078445071684 * z;
-            let pg = -0.8294889695615747 * x + 1.9103667568403185 * y + 0.03354242343892891 * z;
+            let pg = -0.8294889695615747 * x + 1.7626640603183459 * y + 0.023624685841943584 * z;
             let pb = 0.03584583024378447 * x - 0.07617238926804182 * y + 0.9568845240076872 * z;
             (
                 encode_srgb_channel(pr),

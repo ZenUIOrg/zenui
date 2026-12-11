@@ -346,22 +346,51 @@ pub(crate) fn apply_standard_longhand(
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => {
-            let first = match value {
+            let items: &[CssValue] = match value {
                 CssValue::List {
                     separator: ListSeparator::Space,
                     items,
-                } => items.first().unwrap_or(value),
-                other => other,
+                } => items.as_slice(),
+                other => std::slice::from_ref(other),
             };
-            let Some((lp, txt)) = eval_lp(first, calc_ctx, true) else {
-                return Ok(None);
+            let (rx, ry, txt) = match items {
+                [x] => {
+                    let Some((lp, t)) = eval_lp(x, calc_ctx, true) else {
+                        return Ok(None);
+                    };
+                    (lp, lp, t)
+                }
+                [x, y] => {
+                    let Some((lx, tx)) = eval_lp(x, calc_ctx, true) else {
+                        return Ok(None);
+                    };
+                    let Some((ly, ty)) = eval_lp(y, calc_ctx, true) else {
+                        return Ok(None);
+                    };
+                    let txt = if lx == ly { tx } else { format!("{tx} {ty}") };
+                    (lx, ly, txt)
+                }
+                _ => return Ok(None),
             };
+            let prev_x = style.paint.border_radius;
             match prop {
-                P::BorderTopLeftRadius => style.paint.border_radius.top_left = lp,
-                P::BorderTopRightRadius => style.paint.border_radius.top_right = lp,
-                P::BorderBottomRightRadius => style.paint.border_radius.bottom_right = lp,
-                P::BorderBottomLeftRadius => style.paint.border_radius.bottom_left = lp,
+                P::BorderTopLeftRadius => style.paint.border_radius.top_left = rx,
+                P::BorderTopRightRadius => style.paint.border_radius.top_right = rx,
+                P::BorderBottomRightRadius => style.paint.border_radius.bottom_right = rx,
+                P::BorderBottomLeftRadius => style.paint.border_radius.bottom_left = rx,
                 _ => {}
+            }
+            if rx != ry || style.paint.border_radius_y.is_some() {
+                let mut y_radii = style.paint.border_radius_y.unwrap_or(prev_x);
+                match prop {
+                    P::BorderTopLeftRadius => y_radii.top_left = ry,
+                    P::BorderTopRightRadius => y_radii.top_right = ry,
+                    P::BorderBottomRightRadius => y_radii.bottom_right = ry,
+                    P::BorderBottomLeftRadius => y_radii.bottom_left = ry,
+                    _ => {}
+                }
+                style.paint.border_radius_y =
+                    (y_radii != style.paint.border_radius).then_some(y_radii);
             }
             AppliedOutcome {
                 color: None,

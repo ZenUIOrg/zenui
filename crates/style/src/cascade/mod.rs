@@ -31,6 +31,7 @@ mod color_spaces;
 pub mod computed;
 mod computed_enums;
 mod decl_validate;
+mod decl_validate_fn;
 pub mod facts;
 mod matcher;
 mod matcher_conditions;
@@ -38,14 +39,17 @@ pub mod property;
 mod property_syntax;
 pub mod resolve;
 mod resolve_apply;
+mod resolve_apply_bg;
 mod resolve_apply_eval;
 mod resolve_apply_text_fx;
 mod resolve_custom;
 mod resolve_format;
 mod resolve_inherit;
 mod resolve_reset;
+mod resolve_var;
 pub mod sheet;
 mod shorthand;
+mod shorthand_bg_font;
 mod shorthand_expand;
 pub mod types;
 pub mod value;
@@ -329,7 +333,11 @@ impl InlineDecl {
             if is_full {
                 let lower = decl.property.to_ascii_lowercase();
                 if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                    && !decl_validate::is_valid_full_cascade_decl(std_prop, &decl.value)
+                    && !decl_validate::is_valid_full_cascade_decl(
+                        std_prop,
+                        &decl.value,
+                        Some(&decl.raw_value),
+                    )
                 {
                     continue;
                 }
@@ -901,6 +909,8 @@ impl<'a> AnimateInput<'a> {
 
 #[cfg(test)]
 mod capability_tests;
+#[cfg(test)]
+mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
 #[cfg(test)]

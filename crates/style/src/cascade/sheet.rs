@@ -235,6 +235,16 @@ impl PropertySyntax {
             _ => false,
         }
     }
+
+    /// 语法是否包含 `<color>`（含联合与列表乘法器），供 `CustomResolver` 延迟 `light-dark()` 求值。
+    pub(crate) fn contains_color_like(&self) -> bool {
+        match self {
+            Self::Color => true,
+            Self::Union(branches) => branches.iter().any(Self::contains_color_like),
+            Self::Multiplier(inner, _) => inner.contains_color_like(),
+            _ => false,
+        }
+    }
 }
 
 /// 一条解析后的 `@property` 自定义属性登记。
@@ -268,6 +278,8 @@ pub(crate) struct CompiledRule {
     pub(crate) rule_order: u32,
     pub(crate) layer: Option<String>,
     pub(crate) label: Option<String>,
+    /// 仅 `ParseInput::StyleText` 构造的规则为 `true`，直接命中当前被解析主体节点。
+    pub(crate) match_subject_directly: bool,
 }
 
 /// 已解析的一条条件化 `@property` 登记。
@@ -275,6 +287,7 @@ pub(crate) struct CompiledRule {
 pub(crate) struct CompiledPropertyRule {
     pub(crate) prop: RegisteredProperty,
     pub(crate) conditions: Vec<RuleCondition>,
+    pub(crate) layer: Option<String>,
 }
 
 /// 层次化 `@layer` 名次表（按 CSS Cascade 5 嵌套子层先于父层的后序遍历计算）。
@@ -449,6 +462,23 @@ impl OriginLayerTable {
     }
 }
 
+fn qualify_builder_anon_layer(full: &str, batch_id: u32) -> String {
+    if !full.contains("(anonymous#") {
+        return full.to_owned();
+    }
+    split_unescaped_dots(full)
+        .into_iter()
+        .map(|seg| {
+            if let Some(rest) = seg.strip_prefix("(anonymous#") {
+                format!("(anonymous#b{batch_id}#{rest}")
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// 将匿名 `@layer` 段 `(anonymous#N)` 限定到所属 `(origin, sheet)`，确保不同样式表中的
 /// 匿名层绝不会发生名称碰撞，而具名层段保持原名以便跨表按 CSS Cascade 5 合并。
 fn qualify_layer_for_sheet(origin_idx: usize, sheet_idx: usize, raw: &str) -> String {
@@ -582,7 +612,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
         if is_full {
             if let Some(std_prop) =
                 StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
-                && !is_valid_full_cascade_decl(std_prop, &decl.value)
+                && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
             {
                 continue;
             }
@@ -607,6 +637,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             rule_order: 0,
             layer: None,
             label: None,
+            match_subject_directly: true,
         });
     }
     Ok(CompiledSheet {
@@ -633,6 +664,7 @@ pub struct SheetBuilder {
     layer_order: Vec<String>,
     next_auto_order: u32,
     next_insertion_seq: u32,
+    anon_batch_seq: u32,
 }
 
 impl SheetBuilder {
@@ -654,6 +686,7 @@ impl SheetBuilder {
             layer_order: Vec::new(),
             next_auto_order: 0,
             next_insertion_seq: 0,
+            anon_batch_seq: 0,
         }
     }
 
@@ -717,9 +750,12 @@ impl SheetBuilder {
         explicit_order: Option<u32>,
         label: Option<&str>,
     ) -> Result<(), SheetParseError> {
+        let batch_id = self.anon_batch_seq;
+        self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
         for layer in parsed.layer_order {
-            if !self.layer_order.contains(&layer) {
-                self.layer_order.push(layer);
+            let qualified = qualify_builder_anon_layer(&layer, batch_id);
+            if !self.layer_order.contains(&qualified) {
+                self.layer_order.push(qualified);
             }
         }
         for hook in parsed.hooks {
@@ -760,17 +796,25 @@ impl SheetBuilder {
                             conditions,
                             decls: Arc::from(decls),
                             rule_order: primary_order,
-                            layer,
+                            layer: layer.map(|l| qualify_builder_anon_layer(&l, batch_id)),
                             label: label.map(str::to_owned),
+                            match_subject_directly: false,
                         },
                     ));
                 }
-                ParsedRule::Property { rule, conditions } => {
+                ParsedRule::Property {
+                    rule,
+                    conditions,
+                    layer,
+                } => {
                     if let Some(prop) =
                         convert_property_rule(&rule, self.ignore_unknown_standard_props)?
                     {
-                        self.properties
-                            .push(CompiledPropertyRule { prop, conditions });
+                        self.properties.push(CompiledPropertyRule {
+                            prop,
+                            conditions,
+                            layer: layer.map(|l| qualify_builder_anon_layer(&l, batch_id)),
+                        });
                     }
                 }
                 ParsedRule::Keyframes { rule, .. } => {
@@ -811,7 +855,7 @@ impl SheetBuilder {
             if self.ignore_unknown_standard_props {
                 let lower = decl.property.to_ascii_lowercase();
                 if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                    && !is_valid_full_cascade_decl(std_prop, &decl.value)
+                    && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
                 {
                     // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
                     // 避免其遮蔽低优先级合法声明或误走 IACVT。

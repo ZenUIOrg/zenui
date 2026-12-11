@@ -74,20 +74,14 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
             })
         }
         CssColor::Hsl { h, s, l, alpha } => {
-            let hv = eval_angle_deg(h, ctx)?;
-            // CSS Color 4: `hsl()` S/L 接受 `[0..100]` 数值或百分比，均需归一到 `[0..1]`。
-            let sv = eval_channel_01(s, 100.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let lv = eval_channel_01(l, 100.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
+            let hv = eval_angle_deg(h, ctx)?.map(normalize_hue);
+            // CSS Color 4: `hsl()` S/L 接受 `[0..100]` 数值或百分比，保留原生 `EvalColorSpace::Hsl` 与 `none` 通道。
+            let sv = eval_percent_or_number(s, 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
+            let lv = eval_percent_or_number(l, 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
             let av = eval_alpha_opt(alpha.as_deref(), ctx)?;
-            let has_none = hv.is_none() || sv.is_none() || lv.is_none() || av.is_none();
-            let (r, g, b) = hsl_to_srgb(hv.unwrap_or(0.0), sv.unwrap_or(0.0), lv.unwrap_or(0.0));
             Some(EvaluatedColor::Color {
-                space: if has_none {
-                    EvalColorSpace::Srgb
-                } else {
-                    EvalColorSpace::LegacySrgb
-                },
-                channels: [Some(r), Some(g), Some(b)],
+                space: EvalColorSpace::Hsl,
+                channels: [hv, sv, lv],
                 alpha: av,
             })
         }
@@ -197,19 +191,13 @@ fn eval_color_function(
             if ch.len() != 3 {
                 return None;
             }
-            let h = eval_angle_deg(ch[0], ctx)?;
-            let w = eval_channel_01(ch[1], 100.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let bk = eval_channel_01(ch[2], 100.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
+            let h = eval_angle_deg(ch[0], ctx)?.map(normalize_hue);
+            let w = eval_percent_or_number(ch[1], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
+            let bk = eval_percent_or_number(ch[2], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
-            let has_none = h.is_none() || w.is_none() || bk.is_none() || alpha.is_none();
-            let (r, g, b) = hwb_to_srgb(h.unwrap_or(0.0), w.unwrap_or(0.0), bk.unwrap_or(0.0));
             Some(EvaluatedColor::Color {
-                space: if has_none {
-                    EvalColorSpace::Srgb
-                } else {
-                    EvalColorSpace::LegacySrgb
-                },
-                channels: [Some(r), Some(g), Some(b)],
+                space: EvalColorSpace::Hwb,
+                channels: [h, w, bk],
                 alpha,
             })
         }
@@ -556,15 +544,16 @@ fn eval_relative_rgb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
+    // CSS Color 5: 相对 `rgb()` 允许超 sRGB 色域浮点通道，不钳制到 `[0, 1]`。
     let r = bindings
         .eval_channel(ch[0], 255.0, false, ctx)?
-        .map(|v| (v / 255.0).clamp(0.0, 1.0));
+        .map(|v| v / 255.0);
     let g = bindings
         .eval_channel(ch[1], 255.0, false, ctx)?
-        .map(|v| (v / 255.0).clamp(0.0, 1.0));
+        .map(|v| v / 255.0);
     let b = bindings
         .eval_channel(ch[2], 255.0, false, ctx)?
-        .map(|v| (v / 255.0).clamp(0.0, 1.0));
+        .map(|v| v / 255.0);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
@@ -588,15 +577,28 @@ fn eval_relative_hsl(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
-    let h = bindings.eval_channel(ch[0], 360.0, true, ctx)?;
+    let h = bindings
+        .eval_channel(ch[0], 360.0, true, ctx)?
+        .map(normalize_hue);
     let s = bindings
         .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+        .map(|v| v.clamp(0.0, 100.0));
     let l = bindings
         .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+        .map(|v| v.clamp(0.0, 100.0));
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    let (r, g, b) = hsl_to_srgb(h.unwrap_or(0.0), s.unwrap_or(0.0), l.unwrap_or(0.0));
+    if h.is_none() || s.is_none() || l.is_none() || alpha.is_none() {
+        return Some(EvaluatedColor::Color {
+            space: EvalColorSpace::Hsl,
+            channels: [h, s, l],
+            alpha,
+        });
+    }
+    let (r, g, b) = hsl_to_srgb(
+        h.unwrap_or(0.0),
+        (s.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        (l.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+    );
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
         channels: [Some(r), Some(g), Some(b)],
@@ -619,15 +621,28 @@ fn eval_relative_hwb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
-    let h = bindings.eval_channel(ch[0], 360.0, true, ctx)?;
+    let h = bindings
+        .eval_channel(ch[0], 360.0, true, ctx)?
+        .map(normalize_hue);
     let w = bindings
         .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+        .map(|v| v.clamp(0.0, 100.0));
     let bk = bindings
         .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+        .map(|v| v.clamp(0.0, 100.0));
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
-    let (r, g, b) = hwb_to_srgb(h.unwrap_or(0.0), w.unwrap_or(0.0), bk.unwrap_or(0.0));
+    if h.is_none() || w.is_none() || bk.is_none() || alpha.is_none() {
+        return Some(EvaluatedColor::Color {
+            space: EvalColorSpace::Hwb,
+            channels: [h, w, bk],
+            alpha,
+        });
+    }
+    let (r, g, b) = hwb_to_srgb(
+        h.unwrap_or(0.0),
+        (w.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        (bk.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+    );
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
         channels: [Some(r), Some(g), Some(b)],
@@ -817,10 +832,13 @@ fn eval_color_mix(
         return None;
     }
     let sum = p1 + p2;
-    if sum <= 0.0 || !sum.is_finite() {
+    if !sum.is_finite() || sum < 0.0 {
         return None;
     }
-    let (w1, w2, alpha_mult) = if sum < 100.0 {
+    let (w1, w2, alpha_mult) = if sum == 0.0 {
+        // CSS Color 5: 双方均为 `0%` 时按 50/50 混合通道且 alpha 倍率为 `0`。
+        (0.5, 0.5, 0.0)
+    } else if sum < 100.0 {
         (p1 / sum, p2 / sum, sum / 100.0)
     } else {
         (p1 / sum, p2 / sum, 1.0)

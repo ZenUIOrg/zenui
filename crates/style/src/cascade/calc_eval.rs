@@ -239,18 +239,24 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Grad => Some(EvalQty::Deg(value * 0.9)),
         Unit::Ms => Some(EvalQty::Ms(value)),
         Unit::S => Some(EvalQty::Ms(value * 1000.0)),
-        Unit::Other(u) => match u.as_str() {
+        Unit::Other(u) => match u.to_ascii_lowercase().as_str() {
             "in" => Some(EvalQty::Px(value * 96.0 * abs_scale)),
             "cm" => Some(EvalQty::Px(value * (96.0 / 2.54) * abs_scale)),
             "mm" => Some(EvalQty::Px(value * (96.0 / 25.4) * abs_scale)),
             "pc" => Some(EvalQty::Px(value * 16.0 * abs_scale)),
             "q" => Some(EvalQty::Px(value * (96.0 / 101.6) * abs_scale)),
-            "vmin" => Some(EvalQty::Px(
+            "vmin" | "svmin" | "lvmin" | "dvmin" => Some(EvalQty::Px(
                 value * ctx.viewport_width_px.min(ctx.viewport_height_px) / 100.0,
             )),
-            "vmax" => Some(EvalQty::Px(
+            "vmax" | "svmax" | "lvmax" | "dvmax" => Some(EvalQty::Px(
                 value * ctx.viewport_width_px.max(ctx.viewport_height_px) / 100.0,
             )),
+            "vi" | "svi" | "lvi" | "dvi" => {
+                Some(EvalQty::Px(value * ctx.viewport_width_px / 100.0))
+            }
+            "vb" | "svb" | "lvb" | "dvb" => {
+                Some(EvalQty::Px(value * ctx.viewport_height_px / 100.0))
+            }
             _ => None,
         },
         _ => None,

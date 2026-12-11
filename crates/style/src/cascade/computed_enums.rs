@@ -448,6 +448,8 @@ pub enum AspectRatioVal {
     Auto,
     /// 显式宽高比（分子与分母均以 `FixedFactor` 定点表示）。
     Ratio(FixedFactor, FixedFactor),
+    /// `auto <ratio>`（兼具固有宽高比回退与显式首选宽高比）。
+    AutoRatio(FixedFactor, FixedFactor),
 }
 
 /// `border-style` / `outline-style` 计算值。

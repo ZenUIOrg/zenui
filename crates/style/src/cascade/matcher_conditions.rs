@@ -117,17 +117,36 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
     let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
         return false;
     };
-    is_valid_full_cascade_decl(std_prop, &decl.value)
+    is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
 }
 
 fn is_balanced_custom_value(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
     };
+    let mut slice = tokens.as_slice();
+    while matches!(slice.first().map(|t| &t.token), Some(CssToken::Whitespace)) {
+        slice = &slice[1..];
+    }
+    while matches!(slice.last().map(|t| &t.token), Some(CssToken::Whitespace)) {
+        slice = &slice[..slice.len() - 1];
+    }
+    // CSS Syntax 3：允许尾部 `!important`，但禁止其它顶层 `!` 或 `;`。
+    if slice.len() >= 2
+        && matches!(&slice[slice.len() - 1].token, CssToken::Ident(kw) if kw.eq_ignore_ascii_case("important"))
+    {
+        let mut bang_idx = slice.len() - 2;
+        while bang_idx > 0 && matches!(slice[bang_idx].token, CssToken::Whitespace) {
+            bang_idx -= 1;
+        }
+        if matches!(slice[bang_idx].token, CssToken::Delim('!')) {
+            slice = &slice[..bang_idx];
+        }
+    }
     let mut stack: Vec<u8> = Vec::new();
-    for tok in &tokens {
+    for tok in slice {
         match tok.token {
-            CssToken::Semicolon if stack.is_empty() => return false,
+            CssToken::Semicolon | CssToken::Delim('!') if stack.is_empty() => return false,
             CssToken::Function(_) | CssToken::LeftParen => stack.push(b')'),
             CssToken::LeftBracket => stack.push(b']'),
             CssToken::LeftBrace => stack.push(b'}'),
@@ -383,12 +402,28 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
             Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
                 Some(*v * env.viewport_height.to_f64_px() / 100.0)
             }
-            Unit::Other(u) => match u.as_str() {
+            Unit::Other(u) => match u.to_ascii_lowercase().as_str() {
                 "in" => Some(*v * 96.0),
                 "cm" => Some(*v * (96.0 / 2.54)),
                 "mm" => Some(*v * (96.0 / 25.4)),
                 "pc" => Some(*v * 16.0),
                 "q" => Some(*v * (96.0 / 101.6)),
+                "vmin" | "svmin" | "lvmin" | "dvmin" => Some(
+                    *v * env
+                        .viewport_width
+                        .to_f64_px()
+                        .min(env.viewport_height.to_f64_px())
+                        / 100.0,
+                ),
+                "vmax" | "svmax" | "lvmax" | "dvmax" => Some(
+                    *v * env
+                        .viewport_width
+                        .to_f64_px()
+                        .max(env.viewport_height.to_f64_px())
+                        / 100.0,
+                ),
+                "vi" | "svi" | "lvi" | "dvi" => Some(*v * env.viewport_width.to_f64_px() / 100.0),
+                "vb" | "svb" | "lvb" | "dvb" => Some(*v * env.viewport_height.to_f64_px() / 100.0),
                 _ => None,
             },
             _ => None,

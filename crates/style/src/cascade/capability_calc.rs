@@ -456,6 +456,14 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
                     | "lvmax"
                     | "dvmin"
                     | "dvmax"
+                    | "vi"
+                    | "svi"
+                    | "lvi"
+                    | "dvi"
+                    | "vb"
+                    | "svb"
+                    | "lvb"
+                    | "dvb"
             )
     )
 }

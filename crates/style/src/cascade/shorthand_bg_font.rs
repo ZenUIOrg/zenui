@@ -1,0 +1,519 @@
+//! `background`、`background-position` 与 `font` 简写展开及二维 `<position>` 轴向归一化。
+
+use zenui_css::value::{CssValue, ListSeparator};
+
+use super::property::StandardProperty;
+use super::shorthand::space_items;
+use super::shorthand_expand::{
+    is_color_val, is_length_or_pct_val, is_length_unit, is_non_neg_length_or_pct_val,
+    slice_to_css_value,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosAxisKind {
+    HorizKw,
+    VertKw,
+    Center,
+    LengthPct,
+}
+
+fn classify_position_item(v: &CssValue) -> Option<PosAxisKind> {
+    if let CssValue::Ident(s) = v {
+        match s.to_ascii_lowercase().as_str() {
+            "left" | "right" => return Some(PosAxisKind::HorizKw),
+            "top" | "bottom" => return Some(PosAxisKind::VertKw),
+            "center" => return Some(PosAxisKind::Center),
+            _ => return None,
+        }
+    }
+    if is_length_or_pct_val(v) {
+        Some(PosAxisKind::LengthPct)
+    } else {
+        None
+    }
+}
+
+fn is_bg_position_item(v: &CssValue) -> bool {
+    classify_position_item(v).is_some()
+}
+
+fn is_bg_size_item(v: &CssValue) -> bool {
+    if is_non_neg_length_or_pct_val(v) {
+        return true;
+    }
+    matches!(
+        v,
+        CssValue::Ident(s)
+            if matches!(s.to_ascii_lowercase().as_str(), "auto" | "cover" | "contain")
+    )
+}
+
+fn is_bg_image_item(v: &CssValue) -> bool {
+    match v {
+        CssValue::Ident(s) => s.eq_ignore_ascii_case("none"),
+        CssValue::Function { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "url"
+                | "image-set"
+                | "linear-gradient"
+                | "radial-gradient"
+                | "conic-gradient"
+                | "repeating-linear-gradient"
+                | "repeating-radial-gradient"
+                | "repeating-conic-gradient"
+        ),
+        _ => false,
+    }
+}
+
+fn position_kw_to_pct(v: &CssValue) -> CssValue {
+    match v {
+        CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+            "left" | "top" => CssValue::Percentage(0.0),
+            "center" => CssValue::Percentage(50.0),
+            "right" | "bottom" => CssValue::Percentage(100.0),
+            _ => v.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// 将 1 或 2 记号 `<position>` 按 CSS Backgrounds 3 规则归一化为 `(x, y)` 轴值；
+/// 垂直关键字在前配水平关键字或 `center` 时交换轴向（如 `bottom left` -> `0% 100%`），
+/// 拒绝同轴冲突（`left right`/`top bottom`）以及垂直关键字后接长度/百分比（`top 10px`）。
+pub(crate) fn normalize_position_1_or_2(items: &[CssValue]) -> Option<(CssValue, CssValue)> {
+    match items {
+        [a] => {
+            let kind = classify_position_item(a)?;
+            match kind {
+                PosAxisKind::VertKw => Some((CssValue::Percentage(50.0), position_kw_to_pct(a))),
+                _ => Some((position_kw_to_pct(a), CssValue::Percentage(50.0))),
+            }
+        }
+        [a, b] => {
+            let ka = classify_position_item(a)?;
+            let kb = classify_position_item(b)?;
+            match (ka, kb) {
+                (
+                    PosAxisKind::HorizKw | PosAxisKind::Center | PosAxisKind::LengthPct,
+                    PosAxisKind::VertKw | PosAxisKind::Center | PosAxisKind::LengthPct,
+                ) => Some((position_kw_to_pct(a), position_kw_to_pct(b))),
+                (PosAxisKind::VertKw, PosAxisKind::HorizKw | PosAxisKind::Center)
+                | (PosAxisKind::Center, PosAxisKind::HorizKw) => {
+                    Some((position_kw_to_pct(b), position_kw_to_pct(a)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn expand_background_position(
+    items: &[CssValue],
+) -> Option<Vec<(StandardProperty, CssValue)>> {
+    use StandardProperty as P;
+    let (x, y) = normalize_position_1_or_2(items)?;
+    Some(vec![
+        (P::BackgroundPositionX, x),
+        (P::BackgroundPositionY, y),
+    ])
+}
+
+struct BackgroundLayerValues {
+    color: CssValue,
+    image: CssValue,
+    pos_x: CssValue,
+    pos_y: CssValue,
+    size: CssValue,
+    repeat: CssValue,
+    origin: CssValue,
+    clip: CssValue,
+    attachment: CssValue,
+}
+
+fn wrap_comma_layers(mut items: Vec<CssValue>) -> CssValue {
+    if items.len() == 1 {
+        items.pop().unwrap()
+    } else {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        }
+    }
+}
+
+pub(crate) fn expand_background_shorthand(
+    value: &CssValue,
+) -> Option<Vec<(StandardProperty, CssValue)>> {
+    use StandardProperty as P;
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
+    }
+
+    let mut images = Vec::with_capacity(layers.len());
+    let mut pos_xs = Vec::with_capacity(layers.len());
+    let mut pos_ys = Vec::with_capacity(layers.len());
+    let mut sizes = Vec::with_capacity(layers.len());
+    let mut repeats = Vec::with_capacity(layers.len());
+    let mut origins = Vec::with_capacity(layers.len());
+    let mut clips = Vec::with_capacity(layers.len());
+    let mut attachments = Vec::with_capacity(layers.len());
+    let mut final_color = None;
+
+    for (idx, layer) in layers.iter().enumerate() {
+        let layer_items = space_items(layer);
+        let allow_color = idx + 1 == layers.len();
+        let parsed = parse_single_background_layer(&layer_items, allow_color)?;
+        images.push(parsed.image);
+        pos_xs.push(parsed.pos_x);
+        pos_ys.push(parsed.pos_y);
+        sizes.push(parsed.size);
+        repeats.push(parsed.repeat);
+        origins.push(parsed.origin);
+        clips.push(parsed.clip);
+        attachments.push(parsed.attachment);
+        if allow_color {
+            final_color = Some(parsed.color);
+        }
+    }
+
+    Some(vec![
+        (P::BackgroundColor, final_color?),
+        (P::BackgroundImage, wrap_comma_layers(images)),
+        (P::BackgroundPositionX, wrap_comma_layers(pos_xs)),
+        (P::BackgroundPositionY, wrap_comma_layers(pos_ys)),
+        (P::BackgroundSize, wrap_comma_layers(sizes)),
+        (P::BackgroundRepeat, wrap_comma_layers(repeats)),
+        (P::BackgroundOrigin, wrap_comma_layers(origins)),
+        (P::BackgroundClip, wrap_comma_layers(clips)),
+        (P::BackgroundAttachment, wrap_comma_layers(attachments)),
+    ])
+}
+
+fn is_single_axis_repeat_kw(v: &CssValue) -> bool {
+    matches!(
+        v,
+        CssValue::Ident(s)
+            if matches!(
+                s.to_ascii_lowercase().as_str(),
+                "repeat" | "no-repeat" | "round" | "space"
+            )
+    )
+}
+
+fn is_any_repeat_kw(v: &CssValue) -> bool {
+    is_single_axis_repeat_kw(v)
+        || matches!(
+            v,
+            CssValue::Ident(s)
+                if s.eq_ignore_ascii_case("repeat-x") || s.eq_ignore_ascii_case("repeat-y")
+        )
+}
+
+fn parse_single_background_layer(
+    items: &[CssValue],
+    allow_color: bool,
+) -> Option<BackgroundLayerValues> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut color = CssValue::Color(zenui_css::value::CssColor::Named {
+        name: "transparent",
+        rgba: [0, 0, 0, 0],
+    });
+    let mut image = CssValue::Ident("none".to_owned());
+    let mut repeat = CssValue::Ident("repeat".to_owned());
+    let mut attachment = CssValue::Ident("scroll".to_owned());
+    let mut pos_x = CssValue::Percentage(0.0);
+    let mut pos_y = CssValue::Percentage(0.0);
+    let mut size = CssValue::Ident("auto".to_owned());
+    let mut origin = CssValue::Ident("padding-box".to_owned());
+    let mut clip = CssValue::Ident("border-box".to_owned());
+
+    let mut seen_color = false;
+    let mut seen_image = false;
+    let mut seen_repeat = false;
+    let mut seen_attachment = false;
+    let mut seen_pos = false;
+    let mut box_count = 0u8;
+
+    let mut i = 0;
+    while i < items.len() {
+        let item = &items[i];
+        if is_color_val(item) {
+            if !allow_color || seen_color {
+                return None;
+            }
+            seen_color = true;
+            color = item.clone();
+            i += 1;
+        } else if is_bg_image_item(item) {
+            if seen_image {
+                return None;
+            }
+            seen_image = true;
+            image = item.clone();
+            i += 1;
+        } else if is_any_repeat_kw(item) {
+            if seen_repeat {
+                return None;
+            }
+            seen_repeat = true;
+            if is_single_axis_repeat_kw(item)
+                && let Some(next) = items.get(i + 1)
+                && is_single_axis_repeat_kw(next)
+            {
+                repeat = CssValue::List {
+                    separator: ListSeparator::Space,
+                    items: vec![item.clone(), next.clone()],
+                };
+                i += 2;
+            } else {
+                repeat = item.clone();
+                i += 1;
+            }
+        } else if let CssValue::Ident(s) = item
+            && matches!(
+                s.to_ascii_lowercase().as_str(),
+                "scroll" | "fixed" | "local"
+            )
+        {
+            if seen_attachment {
+                return None;
+            }
+            seen_attachment = true;
+            attachment = item.clone();
+            i += 1;
+        } else if let CssValue::Ident(s) = item
+            && matches!(
+                s.to_ascii_lowercase().as_str(),
+                "border-box" | "padding-box" | "content-box"
+            )
+        {
+            if box_count == 0 {
+                origin = item.clone();
+                clip = item.clone();
+            } else if box_count == 1 {
+                clip = item.clone();
+            } else {
+                return None;
+            }
+            box_count += 1;
+            i += 1;
+        } else if is_bg_position_item(item) {
+            if seen_pos {
+                return None;
+            }
+            seen_pos = true;
+            let pos_start = i;
+            i += 1;
+            if i < items.len() && is_bg_position_item(&items[i]) {
+                i += 1;
+            }
+            let (px, py) = normalize_position_1_or_2(&items[pos_start..i])?;
+            pos_x = px;
+            pos_y = py;
+            if matches!(items.get(i), Some(CssValue::Delim('/'))) {
+                i += 1;
+                let size_start = i;
+                if i >= items.len() || !is_bg_size_item(&items[i]) {
+                    return None;
+                }
+                let is_cover_contain = matches!(
+                    &items[i],
+                    CssValue::Ident(s)
+                        if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
+                );
+                i += 1;
+                if !is_cover_contain
+                    && i < items.len()
+                    && is_bg_size_item(&items[i])
+                    && !matches!(
+                        &items[i],
+                        CssValue::Ident(s)
+                            if s.eq_ignore_ascii_case("cover") || s.eq_ignore_ascii_case("contain")
+                    )
+                {
+                    i += 1;
+                }
+                size = slice_to_css_value(&items[size_start..i])?;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    Some(BackgroundLayerValues {
+        color,
+        image,
+        pos_x,
+        pos_y,
+        size,
+        repeat,
+        origin,
+        clip,
+        attachment,
+    })
+}
+
+fn is_font_size_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            value.is_finite() && *value >= 0.0 && is_length_unit(unit)
+        }
+        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
+        CssValue::Calc(_) => true,
+        CssValue::Ident(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "xx-small"
+                | "x-small"
+                | "small"
+                | "medium"
+                | "large"
+                | "x-large"
+                | "xx-large"
+                | "xxx-large"
+                | "smaller"
+                | "larger"
+        ),
+        _ => false,
+    }
+}
+
+fn is_valid_single_family_entry(v: &CssValue) -> bool {
+    match v {
+        CssValue::String(_) | CssValue::Ident(_) => true,
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => !items.is_empty() && items.iter().all(|i| matches!(i, CssValue::Ident(_))),
+        _ => false,
+    }
+}
+
+pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardProperty, CssValue)>> {
+    use StandardProperty as P;
+    // 逗号在外层优先级解析：`font: 16px/1.5 "Inter", sans-serif` 的首项携带前置修饰、字号、行高与首字体，
+    // 后续逗号项均为回退字体族。
+    let (first_items, fallback_families): (Vec<CssValue>, &[CssValue]) = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => {
+            if items.is_empty() {
+                return None;
+            }
+            (space_items(&items[0]), &items[1..])
+        }
+        CssValue::Empty => return None,
+        other => (space_items(other), &[]),
+    };
+    if first_items.is_empty() {
+        return None;
+    }
+
+    let size_idx = first_items.iter().position(is_font_size_token)?;
+    let mut style = CssValue::Ident("normal".to_owned());
+    let mut weight = CssValue::Number(400.0);
+    let mut stretch = CssValue::Percentage(100.0);
+    let mut seen_style = false;
+    let mut seen_weight = false;
+    let mut seen_stretch = false;
+    let mut seen_variant = false;
+
+    for item in &first_items[..size_idx] {
+        match item {
+            CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                "normal" => {}
+                "italic" | "oblique" => {
+                    if seen_style {
+                        return None;
+                    }
+                    seen_style = true;
+                    style = item.clone();
+                }
+                "bold" | "bolder" | "lighter" => {
+                    if seen_weight {
+                        return None;
+                    }
+                    seen_weight = true;
+                    weight = item.clone();
+                }
+                "small-caps" => {
+                    if seen_variant {
+                        return None;
+                    }
+                    seen_variant = true;
+                }
+                "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+                | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {
+                    if seen_stretch {
+                        return None;
+                    }
+                    seen_stretch = true;
+                    stretch = item.clone();
+                }
+                _ => return None,
+            },
+            CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n) => {
+                if seen_weight {
+                    return None;
+                }
+                seen_weight = true;
+                weight = item.clone();
+            }
+            _ => return None,
+        }
+    }
+
+    let size = first_items[size_idx].clone();
+    let (lh, family_start) = if matches!(first_items.get(size_idx + 1), Some(CssValue::Delim('/')))
+    {
+        (first_items.get(size_idx + 2)?.clone(), size_idx + 3)
+    } else {
+        (CssValue::Ident("normal".to_owned()), size_idx + 1)
+    };
+    let first_family_slice = &first_items[family_start..];
+    let first_family = slice_to_css_value(first_family_slice)?;
+    if !is_valid_single_family_entry(&first_family)
+        || !fallback_families.iter().all(is_valid_single_family_entry)
+    {
+        return None;
+    }
+
+    let family = if fallback_families.is_empty() {
+        first_family
+    } else {
+        let mut all = Vec::with_capacity(1 + fallback_families.len());
+        all.push(first_family);
+        all.extend(fallback_families.iter().cloned());
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items: all,
+        }
+    };
+
+    Some(vec![
+        (P::FontStyle, style),
+        (P::FontVariantNumeric, CssValue::Ident("normal".to_owned())),
+        (P::FontWeight, weight),
+        (P::FontStretch, stretch),
+        (P::FontSize, size),
+        (P::LineHeight, lh),
+        (P::FontFamily, family),
+        (P::FontFeatureSettings, CssValue::Ident("normal".to_owned())),
+        (
+            P::FontVariationSettings,
+            CssValue::Ident("normal".to_owned()),
+        ),
+    ])
+}

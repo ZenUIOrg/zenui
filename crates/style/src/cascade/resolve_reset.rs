@@ -275,16 +275,40 @@ pub(crate) fn reset_property_to_initial(
         P::BorderBottomStyle => style.paint.border_style.bottom = init.paint.border_style.bottom,
         P::BorderLeftStyle => style.paint.border_style.left = init.paint.border_style.left,
         P::BorderTopLeftRadius => {
-            style.paint.border_radius.top_left = init.paint.border_radius.top_left
+            style.paint.border_radius.top_left = init.paint.border_radius.top_left;
+            if let Some(ref mut y) = style.paint.border_radius_y {
+                y.top_left = init.paint.border_radius.top_left;
+                if *y == style.paint.border_radius {
+                    style.paint.border_radius_y = None;
+                }
+            }
         }
         P::BorderTopRightRadius => {
-            style.paint.border_radius.top_right = init.paint.border_radius.top_right
+            style.paint.border_radius.top_right = init.paint.border_radius.top_right;
+            if let Some(ref mut y) = style.paint.border_radius_y {
+                y.top_right = init.paint.border_radius.top_right;
+                if *y == style.paint.border_radius {
+                    style.paint.border_radius_y = None;
+                }
+            }
         }
         P::BorderBottomRightRadius => {
-            style.paint.border_radius.bottom_right = init.paint.border_radius.bottom_right
+            style.paint.border_radius.bottom_right = init.paint.border_radius.bottom_right;
+            if let Some(ref mut y) = style.paint.border_radius_y {
+                y.bottom_right = init.paint.border_radius.bottom_right;
+                if *y == style.paint.border_radius {
+                    style.paint.border_radius_y = None;
+                }
+            }
         }
         P::BorderBottomLeftRadius => {
-            style.paint.border_radius.bottom_left = init.paint.border_radius.bottom_left
+            style.paint.border_radius.bottom_left = init.paint.border_radius.bottom_left;
+            if let Some(ref mut y) = style.paint.border_radius_y {
+                y.bottom_left = init.paint.border_radius.bottom_left;
+                if *y == style.paint.border_radius {
+                    style.paint.border_radius_y = None;
+                }
+            }
         }
         P::OutlineColor => {
             style.paint.outline_color_auto = false;

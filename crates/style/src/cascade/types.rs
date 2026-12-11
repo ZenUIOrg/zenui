@@ -354,6 +354,8 @@ pub(crate) enum DeferredMathNode {
     Add(Box<Self>, Box<Self>),
     /// 按无单位标量缩放。
     Scale(Box<Self>, FixedFactor),
+    /// 非负属性使用值期钳制（求值结果 `max(0px, inner)`，保持原始计算值文本序列化）。
+    ClampNonNegative(Box<Self>),
 }
 
 impl DeferredMathNode {
@@ -380,6 +382,7 @@ impl DeferredMathNode {
             }
             Self::Add(a, b) => a.evaluate_px(percent_basis_px) + b.evaluate_px(percent_basis_px),
             Self::Scale(inner, s) => inner.evaluate_px(percent_basis_px) * s.to_f64(),
+            Self::ClampNonNegative(inner) => inner.evaluate_px(percent_basis_px).max(0.0),
         }
     }
 
@@ -418,6 +421,7 @@ impl DeferredMathNode {
                 inner.to_css_string(),
                 super::calc_eval::format_css_number(s.to_f64())
             ),
+            Self::ClampNonNegative(inner) => inner.to_css_string(),
         }
     }
 }

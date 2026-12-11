@@ -255,6 +255,7 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::NthLastChild(ab)
             | PseudoClass::NthOfType(ab)
             | PseudoClass::NthLastOfType(ab) => ab.matches(1),
+            PseudoClass::Scope => true,
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
@@ -346,6 +347,12 @@ fn match_simple_in_tree(
             }
             PseudoClass::Root => {
                 t_node.parent.is_none() || node.states.contains(PseudoStateFlags::ROOT)
+            }
+            PseudoClass::Scope => {
+                node.states.contains(PseudoStateFlags::SCOPE)
+                    || (!ancestor_chain_has_scope(tree, node_id)
+                        && (t_node.parent.is_none()
+                            || node.states.contains(PseudoStateFlags::ROOT)))
             }
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
@@ -526,7 +533,7 @@ fn match_complex_anchored_at(
         return false;
     }
     if sel.tail.is_empty() {
-        return is_related_to_anchor(leading, anchor, tree, subject);
+        return is_related_to_anchor(leading, anchor, tree, subject, budget);
     }
     match_chain_to_anchor(
         sel,
@@ -567,7 +574,7 @@ fn match_chain_to_anchor(
             return false;
         }
         if tail_idx == 0 {
-            is_related_to_anchor(leading, anchor, tree, candidate)
+            is_related_to_anchor(leading, anchor, tree, candidate, budget)
         } else {
             match_chain_to_anchor(
                 sel,
@@ -632,12 +639,16 @@ fn is_related_to_anchor(
     anchor: NodeId,
     tree: &ElementTree,
     node: NodeId,
+    budget: &mut MatchBudget,
 ) -> bool {
     match leading {
         Combinator::Child => tree.parent(node) == Some(anchor),
         Combinator::Descendant => {
             let mut c = tree.parent(node);
             while let Some(ancestor) = c {
+                if !budget.take_step() {
+                    return false;
+                }
                 if ancestor == anchor {
                     return true;
                 }
@@ -651,6 +662,9 @@ fn is_related_to_anchor(
         Combinator::SubsequentSibling => {
             let mut s = tree.tree_node(anchor).and_then(|n| n.next_sibling);
             while let Some(sib) = s {
+                if !budget.take_step() {
+                    return false;
+                }
                 if sib == node {
                     return true;
                 }
@@ -658,6 +672,30 @@ fn is_related_to_anchor(
             }
             false
         }
+    }
+}
+
+fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        let Some(node) = tree.tree_node(id) else {
+            break;
+        };
+        if node.facts.states.contains(PseudoStateFlags::SCOPE) {
+            return true;
+        }
+        cursor = node.parent;
+    }
+    false
+}
+
+/// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取当前主体元素的局部书写方向提示。
+pub(crate) fn resolve_facts_direction_hint(facts: &Facts) -> Option<CascadeDirection> {
+    match &facts.inner {
+        FactsInner::Standalone(node) => resolve_single_node_direction(node),
+        FactsInner::InTree { tree, node } => tree
+            .tree_node(*node)
+            .and_then(|t| resolve_single_node_direction(&t.facts)),
     }
 }
 

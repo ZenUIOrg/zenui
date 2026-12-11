@@ -483,3 +483,135 @@ fn conflict_detection_distinguishes_variant_order_and_expands_same_axis_shorthan
         }]
     );
 }
+
+#[test]
+fn comma_arbitrary_variant_wraps_parent_in_is_and_before_hover_keeps_base_content() {
+    use zenui_style::cascade::{
+        CascadePseudoElement, ElementTree, Environment, Facts, Inherited, LengthPercentage,
+        NodeFacts, PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
+    };
+
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates(&[
+            "[&_a,&_b]:hover:p-4",
+            "[&_a,&_b]:before:p-4",
+            "before:hover:p-4",
+        ])
+        .expect("lower");
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let util = [&lowered.sheet];
+    let layers = StyleLayers {
+        utilities: &util,
+        ..StyleLayers::EMPTY
+    };
+
+    // 构建包含未悬停/已悬停 `<a>` 与 `<b>` 的元素树，验证顶层逗号列表经 `:is(...)` 包裹后
+    // 未悬停的 `<a>` 绝不误命中 `[&_a,&_b]:hover:p-4`，也不误命中 `[&_a,&_b]:before:p-4`。
+    let mut tree = ElementTree::new();
+    let parent = tree.add_node(
+        None,
+        NodeFacts::new("div").with_classes([
+            "[&_a,&_b]:hover:p-4",
+            "[&_a,&_b]:before:p-4",
+            "before:hover:p-4",
+        ]),
+    );
+    let a_idle = tree.add_node(Some(parent), NodeFacts::new("a"));
+    let a_hover = tree.add_node(
+        Some(parent),
+        NodeFacts::new("a").with_states(PseudoStateFlags::HOVER),
+    );
+    let b_idle = tree.add_node(Some(parent), NodeFacts::new("b"));
+    let b_hover = tree.add_node(
+        Some(parent),
+        NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
+    );
+    let tree = Arc::new(tree);
+
+    let tr_a_idle = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), a_idle),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_a_idle.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO),
+        "unhovered <a> must not match [&_a,&_b]:hover:p-4 or [&_a,&_b]:before:p-4"
+    );
+
+    let tr_a_hover = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), a_hover),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_a_hover.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    let tr_b_idle = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), b_idle),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_b_idle.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+
+    let tr_b_hover = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), b_hover),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_b_hover.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    let tr_a_before = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), a_idle)
+            .with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_a_before.computed_value("content"), "\"\"");
+    assert_eq!(
+        tr_a_before.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // `before:hover:p-4` 外层 `::before` 声明的 `content: var(--tw-content)` 必须独立保留，
+    // 即使内层 `::before:hover` 无效被裁减也不丢失。
+    let tr_before_hover = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, parent).with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_before_hover.computed_value("content"), "\"\"");
+}

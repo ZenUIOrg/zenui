@@ -60,6 +60,13 @@ pub(crate) fn format_computed_property_default(
                     format_css_number(d.to_f64())
                 )
             }
+            AspectRatioVal::AutoRatio(n, d) => {
+                format!(
+                    "auto {} / {}",
+                    format_css_number(n.to_f64()),
+                    format_css_number(d.to_f64())
+                )
+            }
         },
         P::MarginTop => fmt_lp_auto(style.layout.margin.top),
         P::MarginRight => fmt_lp_auto(style.layout.margin.right),
@@ -236,14 +243,22 @@ pub(crate) fn format_computed_property_default(
         P::BorderRightStyle => style.paint.border_style.right.as_css_str().to_owned(),
         P::BorderBottomStyle => style.paint.border_style.bottom.as_css_str().to_owned(),
         P::BorderLeftStyle => style.paint.border_style.left.as_css_str().to_owned(),
-        P::BorderTopLeftRadius => format_length_percentage(style.paint.border_radius.top_left),
-        P::BorderTopRightRadius => format_length_percentage(style.paint.border_radius.top_right),
-        P::BorderBottomRightRadius => {
-            format_length_percentage(style.paint.border_radius.bottom_right)
-        }
-        P::BorderBottomLeftRadius => {
-            format_length_percentage(style.paint.border_radius.bottom_left)
-        }
+        P::BorderTopLeftRadius => format_corner_radius(
+            style.paint.border_radius.top_left,
+            style.paint.border_radius_y.map(|y| y.top_left),
+        ),
+        P::BorderTopRightRadius => format_corner_radius(
+            style.paint.border_radius.top_right,
+            style.paint.border_radius_y.map(|y| y.top_right),
+        ),
+        P::BorderBottomRightRadius => format_corner_radius(
+            style.paint.border_radius.bottom_right,
+            style.paint.border_radius_y.map(|y| y.bottom_right),
+        ),
+        P::BorderBottomLeftRadius => format_corner_radius(
+            style.paint.border_radius.bottom_left,
+            style.paint.border_radius_y.map(|y| y.bottom_left),
+        ),
         P::OutlineColor => {
             if style.paint.outline_color_auto {
                 "auto".to_owned()
@@ -770,6 +785,17 @@ fn fmt_box_shadows(layers: &[BoxShadowLayer]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn format_corner_radius(
+    x: super::types::LengthPercentage,
+    y_opt: Option<super::types::LengthPercentage>,
+) -> String {
+    let tx = format_length_percentage(x);
+    match y_opt {
+        Some(y) if y != x => format!("{tx} {}", format_length_percentage(y)),
+        _ => tx,
+    }
 }
 
 fn fmt_text_shadows(layers: &[TextShadowLayer]) -> String {

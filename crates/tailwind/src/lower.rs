@@ -451,11 +451,15 @@ fn flatten_lower_nodes(
                 flush_pending(&mut pending_decls, out_rules);
                 let combined_sel = if nested_sel.contains('&') {
                     substitute_amp(nested_sel, selector)
+                } else if has_top_level_comma(selector) {
+                    format!(":is({selector}) {nested_sel}")
                 } else {
                     format!("{selector} {nested_sel}")
                 };
                 let combined_pat = if nested_sel.contains('&') {
                     substitute_amp(nested_sel, selector_pattern)
+                } else if has_top_level_comma(selector_pattern) {
+                    format!(":is({selector_pattern}) {nested_sel}")
                 } else {
                     format!("{selector_pattern} {nested_sel}")
                 };
@@ -860,12 +864,51 @@ fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> V
     out
 }
 
-/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）。
+/// 判定选择器串在顶层（括号、方括号与引号外）是否包含逗号分隔的多个选择器。
+fn has_top_level_comma(selector: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in selector.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
+/// 当 `replacement` 含顶层逗号列表时按 CSS Nesting 1 包裹为 `:is(...)` 保持分组与优先级。
 fn substitute_amp(template: &str, replacement: &str) -> String {
     if !template.contains('&') {
         return template.to_owned();
     }
-    let mut out = String::with_capacity(template.len() + replacement.len());
+    let wrapped;
+    let rep = if has_top_level_comma(replacement) {
+        wrapped = format!(":is({replacement})");
+        wrapped.as_str()
+    } else {
+        replacement
+    };
+    let mut out = String::with_capacity(template.len() + rep.len());
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for ch in template.chars() {
@@ -892,7 +935,7 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
             continue;
         }
         if ch == '&' {
-            out.push_str(replacement);
+            out.push_str(rep);
         } else {
             out.push(ch);
         }

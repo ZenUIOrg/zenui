@@ -21,6 +21,7 @@ use super::computed::{ComputedStyle, Inherited};
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::property_syntax::is_strict_integer_raw;
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
 use super::resolve_custom::{
@@ -145,7 +146,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
 ) -> Result<ResolveTrace, ResolveError> {
     // 阶段 1：跨样式表构造全原点层次化 `@layer` 顺序，收集活动 `@property` 与全部命中规则声明。
     let layer_table = OriginLayerTable::build(layers);
-    let mut prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = BTreeMap::new();
+    let mut prop_defs_ranked: BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)> =
+        BTreeMap::new();
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
     let mut raw_standard: Vec<RawCandidate> = Vec::new();
     let mut matched_specificity: BTreeMap<String, CascadeSpecificity> = BTreeMap::new();
@@ -161,13 +163,17 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &layer_table,
             facts,
             env,
-            &mut prop_defs,
+            &mut prop_defs_ranked,
             &mut raw_custom,
             &mut raw_standard,
             &mut matched_specificity,
             record_trace,
         );
     }
+    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = prop_defs_ranked
+        .into_iter()
+        .map(|(k, (_, v))| (k, v))
+        .collect();
 
     // Inline 声明
     let inline_ll = layer_table.inline_logical_layer();
@@ -216,6 +222,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let (resolved_dir, dir_trace) = resolve_direction(
         &direction_cands,
         &custom_state,
+        facts,
         inherited,
         env,
         record_trace,
@@ -299,8 +306,17 @@ pub(crate) fn resolve_layers_with_trace_inner(
     }
     let used_color_scheme =
         compute_used_color_scheme(style.props.color_scheme.as_deref(), env.color_scheme);
+    let parent_eval_color = parent_evaluated_color(inherited, env, used_color_scheme);
+    let color_ctx_scheme = ColorEvalCtx {
+        current_color: parent_eval_color,
+        system_colors: env.system_colors,
+        used_color_scheme,
+        calc: base_calc_ctx,
+    };
+    custom_state.finalize_color_scheme_typed(&base_calc_ctx, &color_ctx_scheme)?;
 
-    // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`）。
+    // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`；
+    // 若 `font-size` 与含字体相对单位的已注册自定义属性构成循环，双方均回退）。
     let font_size_ctx = CalcContext {
         root_font_size_px: env.scaled_root_font_size().to_f64_px(),
         elem_font_size_px: inherited.font_size.to_f64_px(),
@@ -310,7 +326,6 @@ pub(crate) fn resolve_layers_with_trace_inner(
         scale_absolute_lengths: true,
         percent_basis_px: Some(inherited.font_size.to_f64_px()),
     };
-    let parent_eval_color = parent_evaluated_color(inherited, env, used_color_scheme);
     let color_ctx_for_font = ColorEvalCtx {
         current_color: parent_eval_color,
         system_colors: env.system_colors,
@@ -318,22 +333,55 @@ pub(crate) fn resolve_layers_with_trace_inner(
         calc: font_size_ctx,
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
-        eval_physical_slot(
-            StandardProperty::FontSize,
-            cands,
-            &mut style,
-            &custom_state,
-            &font_size_ctx,
-            &color_ctx_for_font,
-            facts,
-            inherited,
-            parent_style,
-            env,
-            resolved_dir,
-            &mut exact_colors,
-            &mut prop_traces,
-            record_trace,
-        )?;
+        let mut font_size_cyclic = false;
+        if let Some(raw_fs) = winning_candidate_var_raw(cands)
+            && custom_state.detect_and_break_font_size_cycle(
+                &raw_fs,
+                &font_size_ctx,
+                &color_ctx_for_font,
+            )?
+        {
+            font_size_cyclic = true;
+        }
+        if font_size_cyclic {
+            style.text.font_size = inherited.font_size;
+            if record_trace {
+                let mut matched: Vec<String> =
+                    cands.iter().filter_map(|c| c.label.clone()).collect();
+                matched.sort();
+                matched.dedup();
+                prop_traces.insert(
+                    "font-size".to_owned(),
+                    PropertyTrace {
+                        value: format_computed_property_default(
+                            StandardProperty::FontSize,
+                            &style,
+                            None,
+                        ),
+                        winner: None,
+                        matched,
+                        invalid_at_computed_value_time: true,
+                    },
+                );
+            }
+        } else {
+            eval_physical_slot(
+                StandardProperty::FontSize,
+                cands,
+                &mut style,
+                &custom_state,
+                &font_size_ctx,
+                &color_ctx_for_font,
+                facts,
+                inherited,
+                parent_style,
+                env,
+                resolved_dir,
+                &mut exact_colors,
+                &mut prop_traces,
+                record_trace,
+            )?;
+        }
     }
 
     // 阶段 5c：用当前元素最终 `font-size` 与 `used_color_scheme` 完成延迟已注册 `@property` 绝对化。
@@ -352,7 +400,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    custom_state.finalize_em_typed(&elem_calc_ctx, &color_ctx_self_color);
+    custom_state.finalize_em_typed(&elem_calc_ctx, &color_ctx_self_color)?;
 
     // 阶段 6a：求值 `color`（自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
     if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
@@ -457,23 +505,39 @@ fn collect_origin_sheets(
     layer_table: &OriginLayerTable,
     facts: &Facts,
     env: &Environment,
-    prop_defs: &mut BTreeMap<CustomPropId, RegisteredProperty>,
+    prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
     raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
     raw_standard: &mut Vec<RawCandidate>,
     matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
     record_trace: bool,
 ) {
     for (sheet_idx, sheet) in sheets.iter().enumerate() {
-        for prop_rule in &sheet.data.properties {
+        for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
             if conditions_active(&prop_rule.conditions, facts, env) {
-                prop_defs.insert(prop_rule.prop.name, prop_rule.prop.clone());
+                let (_, logical_layer) = layer_table.resolve_rank(
+                    origin,
+                    sheet_idx,
+                    prop_rule.layer.as_deref(),
+                    Importance::Normal,
+                );
+                let rank = (logical_layer, sheet_idx, prop_idx);
+                let replace = prop_defs
+                    .get(&prop_rule.prop.name)
+                    .is_none_or(|(prev, _)| rank >= *prev);
+                if replace {
+                    prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
+                }
             }
         }
         for rule in &sheet.data.rules {
             if !conditions_active(&rule.conditions, facts, env) {
                 continue;
             }
-            let Some(spec) = match_selector_list(&rule.selector, facts, env) else {
+            let Some(spec) = (if rule.match_subject_directly {
+                Some(CascadeSpecificity::new(0, 1, 0))
+            } else {
+                match_selector_list(&rule.selector, facts, env)
+            }) else {
                 continue;
             };
             if record_trace && let Some(ref lbl) = rule.label {
@@ -554,6 +618,35 @@ pub(crate) fn select_winner_index<T>(
     None
 }
 
+fn winning_candidate_var_raw(cands: &[PhysicalCandidate]) -> Option<String> {
+    let idx = select_winner_index(
+        cands,
+        |c| c.key,
+        |c| c.origin,
+        |c| c.logical_layer,
+        |c| match &c.expanded {
+            ExpandedDecl::Direct {
+                value: CssValue::Wide(kw),
+                ..
+            } => Some(*kw),
+            _ => None,
+        },
+    )?;
+    match &cands[idx].expanded {
+        ExpandedDecl::Direct {
+            value,
+            raw_var_text,
+            ..
+        } if css_value_contains_var(value) => Some(
+            raw_var_text
+                .clone()
+                .unwrap_or_else(|| serialize_css_value_raw(value)),
+        ),
+        ExpandedDecl::PendingShorthand { raw_text, .. } => Some(raw_text.clone()),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_physical_slot(
     prop: StandardProperty,
@@ -571,19 +664,6 @@ fn eval_physical_slot(
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) -> Result<(), ResolveError> {
-    let win_idx = select_winner_index(
-        cands,
-        |c| c.key,
-        |c| c.origin,
-        |c| c.logical_layer,
-        |c| match &c.expanded {
-            ExpandedDecl::Direct {
-                value: CssValue::Wide(kw),
-                ..
-            } => Some(*kw),
-            _ => None,
-        },
-    );
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -593,7 +673,105 @@ fn eval_physical_slot(
         Vec::new()
     };
 
-    let Some(idx) = win_idx else {
+    let mut active: Vec<usize> = (0..cands.len()).collect();
+    active.sort_by_key(|&i| cands[i].key);
+
+    let mut chosen: Option<(usize, Option<CssValue>)> = None;
+    while let Some(idx) = active.pop() {
+        let cand = &cands[idx];
+        if let ExpandedDecl::Direct {
+            value: CssValue::Wide(kw),
+            ..
+        } = &cand.expanded
+        {
+            match kw {
+                CssWideKeyword::RevertLayer => {
+                    let win_ll = cand.logical_layer;
+                    active.retain(|&i| cands[i].logical_layer < win_ll);
+                    continue;
+                }
+                CssWideKeyword::Revert => {
+                    if cand.origin == Origin::Base {
+                        break;
+                    }
+                    active.retain(|&i| cands[i].origin == Origin::Base);
+                    continue;
+                }
+                _ => {
+                    chosen = Some((idx, Some(CssValue::Wide(*kw))));
+                    break;
+                }
+            }
+        }
+        let resolved: Option<CssValue> = match &cand.expanded {
+            ExpandedDecl::Direct {
+                value,
+                raw_var_text,
+                ..
+            } => {
+                if css_value_contains_var(value) {
+                    let raw = raw_var_text
+                        .clone()
+                        .unwrap_or_else(|| serialize_css_value_raw(value));
+                    match substitute_resolved_vars_checked(
+                        &raw,
+                        custom,
+                        env.strict_theme_tokens,
+                        0,
+                    )? {
+                        Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
+                            !(matches!(
+                                prop,
+                                StandardProperty::Order
+                                    | StandardProperty::ZIndex
+                                    | StandardProperty::ColumnCount
+                                    | StandardProperty::WebkitLineClamp
+                            ) && matches!(v, CssValue::Number(_))
+                                && !is_strict_integer_raw(&sub))
+                        }),
+                        None => None,
+                    }
+                } else {
+                    Some(value.clone())
+                }
+            }
+            ExpandedDecl::PendingShorthand {
+                shorthand,
+                raw_text,
+                ..
+            } => {
+                match substitute_resolved_vars_checked(
+                    raw_text,
+                    custom,
+                    env.strict_theme_tokens,
+                    0,
+                )? {
+                    Some(sub) => {
+                        expand_shorthand_after_var(*shorthand, &sub, dir).and_then(|pairs| {
+                            pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
+                        })
+                    }
+                    None => None,
+                }
+            }
+        };
+        if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
+            let win_ll = cand.logical_layer;
+            active.retain(|&i| cands[i].logical_layer < win_ll);
+            continue;
+        }
+        if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {
+            if cand.origin == Origin::Base {
+                break;
+            }
+            active.retain(|&i| cands[i].origin == Origin::Base);
+            continue;
+        }
+        chosen = Some((idx, resolved));
+        break;
+    }
+
+    let Some((idx, resolved_css_val)) = chosen else {
         if record_trace && !matched.is_empty() {
             let txt =
                 format_computed_property_default(prop, style, exact_colors.get(&prop).copied());
@@ -613,37 +791,6 @@ fn eval_physical_slot(
     let winner = &cands[idx];
     let winner_label = winner.label.clone();
     let mut iacvt = false;
-
-    let resolved_css_val: Option<CssValue> = match &winner.expanded {
-        ExpandedDecl::Direct {
-            value,
-            raw_var_text,
-            ..
-        } => {
-            if css_value_contains_var(value) {
-                let raw = raw_var_text
-                    .clone()
-                    .unwrap_or_else(|| serialize_css_value_raw(value));
-                match substitute_resolved_vars_checked(&raw, custom, env.strict_theme_tokens, 0)? {
-                    Some(sub) => reparse_substituted_value(prop.css_name(), &sub),
-                    None => None,
-                }
-            } else {
-                Some(value.clone())
-            }
-        }
-        ExpandedDecl::PendingShorthand {
-            shorthand,
-            raw_text,
-            ..
-        } => {
-            match substitute_resolved_vars_checked(raw_text, custom, env.strict_theme_tokens, 0)? {
-                Some(sub) => expand_shorthand_after_var(*shorthand, &sub, dir)
-                    .and_then(|pairs| pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)),
-                None => None,
-            }
-        }
-    };
 
     let mut applied_text: Option<String> = None;
     match resolved_css_val {

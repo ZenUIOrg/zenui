@@ -730,7 +730,9 @@ impl CapabilityMatrix {
                     },
                 ))
             }
-            ParsedRule::Property { rule, conditions } => {
+            ParsedRule::Property {
+                rule, conditions, ..
+            } => {
                 for cond in conditions {
                     check_rule_condition(cond)?;
                 }

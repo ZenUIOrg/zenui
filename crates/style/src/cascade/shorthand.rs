@@ -9,13 +9,16 @@
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
+use super::decl_validate::is_valid_shorthand_component;
 use super::property::StandardProperty;
 use super::resolve_custom::reparse_substituted_value;
+use super::shorthand_bg_font::{
+    expand_background_position, expand_background_shorthand, expand_font_shorthand,
+};
 pub(crate) use super::shorthand_expand::serialize_css_value_raw;
 use super::shorthand_expand::{
-    expand_animation_shorthand, expand_background_position, expand_background_shorthand,
-    expand_border_shorthand, expand_columns, expand_container, expand_flex_shorthand,
-    expand_font_shorthand, expand_grid_line_shorthand, expand_list_style, expand_outline_shorthand,
+    expand_animation_shorthand, expand_border_shorthand, expand_columns, expand_container,
+    expand_flex_shorthand, expand_grid_line_shorthand, expand_list_style, expand_outline_shorthand,
     expand_text_decoration, expand_text_wrap, expand_transition_shorthand, expand_white_space,
 };
 use super::types::CascadeDirection;
@@ -283,8 +286,8 @@ pub(crate) fn expand_to_physical(
         .collect()
 }
 
-/// 在 `var()` 代换完成后重新解析并展开待代换简写，返回全部目标物理长手的值；
-/// 若代换后语法非法或包含 `!important` 注入则返回 `None`（触发 IACVT）。
+/// 在 `var()` 代换完成后重新解析并展开待代换简写，校验全部分量合法性（整条简写原子 IACVT）；
+/// 若代换后语法非法、含嵌套 CSS 全局关键字或包含 `!important` 注入则返回 `None`。
 pub(crate) fn expand_shorthand_after_var(
     shorthand: StandardProperty,
     substituted_text: &str,
@@ -299,7 +302,14 @@ pub(crate) fn expand_shorthand_after_var(
                 .collect(),
         );
     }
-    expand_concrete_shorthand(shorthand, &val, dir)
+    let expanded = expand_concrete_shorthand(shorthand, &val, dir)?;
+    if !expanded
+        .iter()
+        .all(|(lh, sub)| is_valid_shorthand_component(*lh, sub))
+    {
+        return None;
+    }
+    Some(expanded)
 }
 
 /// 返回某简写属性在给定方向下影响的全部物理长手列表。
@@ -557,6 +567,8 @@ pub(crate) fn shorthand_targets(
             P::FontSize,
             P::LineHeight,
             P::FontFamily,
+            P::FontFeatureSettings,
+            P::FontVariationSettings,
         ],
         P::TextDecoration => vec![
             P::TextDecorationLine,
@@ -817,7 +829,7 @@ pub(crate) fn expand_concrete_shorthand(
         | P::BorderBlockEnd => expand_border_shorthand(prop, &items, dir),
 
         P::BorderRadius => {
-            // 校验可选单一 `/` 两侧半径分量（每侧 1..=4 个合法非负长度/百分比），拒绝多个 `/` 或空侧/非法记号。
+            // 校验可选单一 `/` 两侧半径分量（每侧 1..=4 个合法非负长度/百分比），保留水平/垂直椭圆半径。
             let mut slash_positions = items
                 .iter()
                 .enumerate()
@@ -826,7 +838,13 @@ pub(crate) fn expand_concrete_shorthand(
             if slash_positions.next().is_some() {
                 return None;
             }
-            let horiz: &[CssValue] = if let Some(si) = first_slash {
+            let corners = [
+                P::BorderTopLeftRadius,
+                P::BorderTopRightRadius,
+                P::BorderBottomRightRadius,
+                P::BorderBottomLeftRadius,
+            ];
+            if let Some(si) = first_slash {
                 let left = &items[..si];
                 let right = &items[si + 1..];
                 if left.is_empty()
@@ -838,22 +856,28 @@ pub(crate) fn expand_concrete_shorthand(
                 {
                     return None;
                 }
-                left
+                let hx = expand_four_sides(left, corners)?;
+                let vy = expand_four_sides(right, corners)?;
+                Some(
+                    hx.into_iter()
+                        .zip(vy)
+                        .map(|((prop_c, x), (_, y))| {
+                            (
+                                prop_c,
+                                CssValue::List {
+                                    separator: ListSeparator::Space,
+                                    items: vec![x, y],
+                                },
+                            )
+                        })
+                        .collect(),
+                )
             } else {
                 if items.is_empty() || items.len() > 4 || !items.iter().all(is_valid_radius_item) {
                     return None;
                 }
-                &items
-            };
-            expand_four_sides(
-                horiz,
-                [
-                    P::BorderTopLeftRadius,
-                    P::BorderTopRightRadius,
-                    P::BorderBottomRightRadius,
-                    P::BorderBottomLeftRadius,
-                ],
-            )
+                expand_four_sides(&items, corners)
+            }
         }
         P::BorderTopRadius
         | P::BorderRightRadius
@@ -882,7 +906,7 @@ pub(crate) fn expand_concrete_shorthand(
         P::GridColumn => expand_grid_line_shorthand(&items, P::GridColumnStart, P::GridColumnEnd),
         P::GridRow => expand_grid_line_shorthand(&items, P::GridRowStart, P::GridRowEnd),
         P::Outline => expand_outline_shorthand(&items),
-        P::Background => expand_background_shorthand(&items),
+        P::Background => expand_background_shorthand(value),
         P::BackgroundPosition => expand_background_position(&items),
         P::TextDecoration => expand_text_decoration(&items),
         P::TextWrap => expand_text_wrap(&items),
@@ -892,7 +916,7 @@ pub(crate) fn expand_concrete_shorthand(
         P::ListStyle => expand_list_style(&items),
         P::Columns => expand_columns(&items),
         P::Container => expand_container(&items),
-        P::Font => expand_font_shorthand(&items),
+        P::Font => expand_font_shorthand(value),
         _ => None,
     }
 }

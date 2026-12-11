@@ -80,12 +80,14 @@ pub enum ParsedRule {
         /// 包围本定义的条件链（由外到内）。
         conditions: Vec<RuleCondition>,
     },
-    /// `@property` 自定义属性登记（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
+    /// `@property` 自定义属性登记（保留包围它的条件链与可选 `@layer` 层名）。
     Property {
         /// 自定义属性规则体。
         rule: PropertyRule,
         /// 包围本登记的条件链（由外到内）。
         conditions: Vec<RuleCondition>,
+        /// 若登记位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
+        layer: Option<String>,
     },
 }
 
@@ -389,6 +391,7 @@ fn parse_rule_list(
                     out.sheet.rules.push(ParsedRule::Property {
                         rule,
                         conditions: conditions.to_vec(),
+                        layer: layer.map(str::to_owned),
                     });
                 }
                 "layer" if profile == SelectorProfile::FullCascade => {

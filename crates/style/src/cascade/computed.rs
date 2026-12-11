@@ -268,8 +268,10 @@ pub struct PaintStyle {
     pub border_color: BoxEdges<ColorRgba>,
     /// `border-{top,right,bottom,left}-style`
     pub border_style: BoxEdges<BorderStyleVal>,
-    /// 四角圆角半径。
+    /// 四角圆角半径（水平轴；等圆角时垂直轴与之相同）。
     pub border_radius: BorderRadii,
+    /// 四角垂直圆角半径（仅存在椭圆角 `x / y` 或 `x y` 且任一角 `y != x` 时分配）。
+    pub(crate) border_radius_y: Option<BorderRadii>,
     /// `outline-color`（RGBA8）
     pub outline_color: ColorRgba,
     /// `outline-color: auto` 标志（为 `true` 时遵循平台焦点环色）。
@@ -318,6 +320,7 @@ impl Default for PaintStyle {
             border_color: BoxEdges::all(ColorRgba::BLACK),
             border_style: BoxEdges::all(BorderStyleVal::None),
             border_radius: BorderRadii::default(),
+            border_radius_y: None,
             outline_color: ColorRgba::BLACK,
             outline_color_auto: false,
             outline_style: BorderStyleVal::None,

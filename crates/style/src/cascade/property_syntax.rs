@@ -9,6 +9,10 @@ use zenui_css::at_rule::PropertyRule;
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value};
 
+use super::calc_eval::{
+    CalcContext, EvalQty, css_round_to_i32, eval_css_qty, format_css_number, format_css_px,
+    format_length_percentage,
+};
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
     CalcExpected, as_ident_lower, check_calc_type, is_angle_value, is_color_value,
@@ -18,8 +22,12 @@ use super::capability_calc::{
 };
 use super::capability_images::{is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
+use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::property::PropertyId;
+use super::resolve_custom::reparse_substituted_value;
 use super::sheet::PropertySyntax;
+use super::shorthand::serialize_css_value_raw;
+use super::types::{ColorSchemePref, FixedPercent, FixedPx, LengthPercentage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyntaxMultiplier {
@@ -913,5 +921,225 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
             }
             Ok(())
         }
+    }
+}
+
+/// 检测记号流中是否含依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`/`lh`）。
+pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. }
+                if matches!(
+                    unit.to_ascii_lowercase().as_str(),
+                    "em" | "ex" | "ch" | "cap" | "ic" | "lh"
+                )
+        )
+    })
+}
+
+/// 检测记号流中是否包含 `light-dark(` 函数调用。
+pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(
+        |t| matches!(&t.token, CssToken::Function(name) if name.eq_ignore_ascii_case("light-dark")),
+    )
+}
+
+/// 检查 CSS 值 AST 中是否引用了 `currentColor`（用于已注册 `<color>` 保持关键字延迟至消费处求值）。
+pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
+    match val {
+        CssValue::Color(CssColor::CurrentColor) => true,
+        CssValue::Ident(s) => s.eq_ignore_ascii_case("currentcolor"),
+        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+            css_value_contains_current_color(&left.color)
+                || css_value_contains_current_color(&right.color)
+        }
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            args.iter().any(css_value_contains_current_color)
+        }
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            css_value_contains_current_color(inner)
+        }
+        _ => false,
+    }
+}
+
+/// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
+pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let mut non_ws = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace));
+    let Some(first) = non_ws.next() else {
+        return false;
+    };
+    if non_ws.next().is_some() {
+        return false;
+    }
+    matches!(first.token, CssToken::Number { is_int: true, .. })
+}
+
+/// 校验并规范化已注册 `@property` 的运行时计算值（支持 `+`/`#` 乘法器逐项绝对化、`calc(% + em)`
+/// 绝对化与 `<color>` 下 `currentColor` 保留）。
+pub(crate) fn validate_syntax_value(
+    syntax: &PropertySyntax,
+    raw: &str,
+    calc: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
+    if *syntax == PropertySyntax::Universal {
+        return Some(raw.to_owned());
+    }
+    let val = reparse_substituted_value("--p", raw)?;
+    if !matches_public_syntax_runtime(syntax, &val, raw) {
+        return None;
+    }
+    format_validated_syntax_value(syntax, &val, raw, calc, color_ctx)
+}
+
+fn format_validated_syntax_value(
+    syntax: &PropertySyntax,
+    val: &CssValue,
+    raw: &str,
+    calc: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
+    match syntax {
+        PropertySyntax::Universal => Some(raw.to_owned()),
+        PropertySyntax::Length => {
+            let px = eval_css_qty(val, calc)?.to_px()?;
+            Some(format_css_px(px))
+        }
+        PropertySyntax::Percentage => match eval_css_qty(val, calc)? {
+            EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
+            _ => None,
+        },
+        PropertySyntax::LengthPercentage => match eval_css_qty(val, calc)? {
+            EvalQty::Px(px) => Some(format_css_px(px)),
+            EvalQty::Number(0.0) => Some("0px".to_owned()),
+            EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
+            EvalQty::PxPercent { px, pct } => {
+                Some(format_length_percentage(LengthPercentage::Calc {
+                    percent: FixedPercent::from_f64_percent(pct),
+                    px: FixedPx::from_f64_px(px),
+                }))
+            }
+            EvalQty::DeferredMath(node) => Some(node.to_css_string()),
+            _ => None,
+        },
+        PropertySyntax::Color => {
+            if matches!(val, CssValue::Color(CssColor::CurrentColor))
+                || matches!(val, CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor"))
+            {
+                return Some("currentcolor".to_owned());
+            }
+            if let CssValue::Function { name, args } = val
+                && name.eq_ignore_ascii_case("light-dark")
+            {
+                let pair: Vec<&CssValue> = match args.as_slice() {
+                    [
+                        CssValue::List {
+                            separator: ListSeparator::Comma,
+                            items,
+                        },
+                    ] => items.iter().collect(),
+                    other => other.iter().collect(),
+                };
+                if pair.len() != 2 {
+                    return None;
+                }
+                eval_css_color(pair[0], color_ctx)?;
+                eval_css_color(pair[1], color_ctx)?;
+                let chosen = match color_ctx.used_color_scheme {
+                    ColorSchemePref::Light => pair[0],
+                    ColorSchemePref::Dark => pair[1],
+                };
+                let chosen_raw = serialize_css_value_raw(chosen);
+                return format_validated_syntax_value(
+                    &PropertySyntax::Color,
+                    chosen,
+                    &chosen_raw,
+                    calc,
+                    color_ctx,
+                );
+            }
+            let c = eval_css_color(val, color_ctx)?;
+            if css_value_contains_current_color(val) {
+                return Some(raw.trim().to_owned());
+            }
+            Some(c.to_css_string())
+        }
+        PropertySyntax::Number => {
+            let n = eval_css_qty(val, calc)?.to_number()?;
+            Some(format_css_number(n))
+        }
+        PropertySyntax::Integer => match val {
+            CssValue::Number(n)
+                if n.is_finite() && n.fract() == 0.0 && is_strict_integer_raw(raw) =>
+            {
+                Some((*n as i64).to_string())
+            }
+            CssValue::Calc(_) => {
+                let n = eval_css_qty(val, calc)?.to_number()?;
+                Some(css_round_to_i32(n)?.to_string())
+            }
+            _ => None,
+        },
+        PropertySyntax::Angle => {
+            let d = eval_css_qty(val, calc)?.to_deg()?;
+            Some(format!("{}deg", format_css_number(d.to_f64_deg())))
+        }
+        PropertySyntax::Time => {
+            let ms = eval_css_qty(val, calc)?.to_ms()?;
+            Some(format!(
+                "{}s",
+                format_css_number(f64::from(ms.millis()) / 1000.0)
+            ))
+        }
+        PropertySyntax::Union(branches) => branches.iter().find_map(|b| {
+            if matches_public_syntax_runtime(b, val, raw) {
+                format_validated_syntax_value(b, val, raw, calc, color_ctx)
+            } else {
+                None
+            }
+        }),
+        PropertySyntax::Multiplier(inner, sep) => {
+            let expected_sep = if *sep == '#' {
+                ListSeparator::Comma
+            } else {
+                ListSeparator::Space
+            };
+            let items: &[CssValue] = match val {
+                CssValue::List { separator, items } if *separator == expected_sep => {
+                    items.as_slice()
+                }
+                other => std::slice::from_ref(other),
+            };
+            let mut formatted = Vec::with_capacity(items.len());
+            for item in items {
+                let item_raw = serialize_css_value_raw(item);
+                formatted.push(format_validated_syntax_value(
+                    inner, item, &item_raw, calc, color_ctx,
+                )?);
+            }
+            let joiner = if *sep == '#' { ", " } else { " " };
+            Some(formatted.join(joiner))
+        }
+        PropertySyntax::Resolution
+        | PropertySyntax::CustomIdent
+        | PropertySyntax::StringVal
+        | PropertySyntax::Url
+        | PropertySyntax::Image
+        | PropertySyntax::TransformFunction
+        | PropertySyntax::TransformList
+        | PropertySyntax::Ident(_) => Some(raw.trim().to_owned()),
     }
 }
