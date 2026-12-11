@@ -727,4 +727,45 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             "valid quoted/escaped delimiter candidate `{ok_quoted_or_escaped}` must still compile"
         );
     }
+
+    // 7. 自定义 `--breakpoint-before`/`--breakpoint-after` 覆写同名伪元素变体时按 `@media` 断点编译，
+    //    不注入 `--tw-content`/`content: var(--tw-content)`，且允许 `not-before:` 而拒绝 `group-before:`。
+    let mut bp_override_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-before", "40rem"),
+        ("--breakpoint-after", "48rem"),
+    ]);
+    for ok_bp in ["before:p-4", "after:p-4", "not-before:p-4", "not-after:p-4"] {
+        let compiled = bp_override_ds
+            .compile_checked(ok_bp, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{ok_bp}` with breakpoint override failed CURRENT: {e}"))
+            .unwrap_or_else(|| panic!("`{ok_bp}` should compile"));
+        assert!(
+            !compiled.all_nodes().any(|n| matches!(
+                n,
+                AstNode::Declaration { property, .. } if property == "content"
+            )),
+            "`{ok_bp}` overridden as breakpoint must not inject `content: var(--tw-content)`"
+        );
+    }
+    assert!(
+        bp_override_ds
+            .compile_candidate("group-before:p-4")
+            .is_none()
+    );
+    assert!(matches!(
+        ds.compile_checked("before:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 8. `ResolvedVariantThresholds::collect_from` 长度失配时闭默认返回空快照（不依赖 debug_assert）。
+    let md_var = crate::order::Variant::Static { root: "md".into() };
+    let mismatched = crate::utility_capability::ResolvedVariantThresholds::collect_from(
+        std::slice::from_ref(&md_var),
+        ds.variants(),
+        Vec::new(),
+    );
+    assert!(mismatched.lowered_at_rule(&md_var).is_none());
+    assert!(mismatched.breakpoint_value("md").is_none());
 }

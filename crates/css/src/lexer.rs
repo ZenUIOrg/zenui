@@ -965,4 +965,54 @@ mod tests {
         assert_eq!(nul_esc[0].token, CssToken::Ident("\u{FFFD}".to_owned()));
         assert_eq!(nul_esc[0].span, Span::new(0, 2));
     }
+
+    #[test]
+    fn unquoted_url_escapes_and_hex_newline_boundaries_match_css_syntax_3() {
+        for (input, expected) in [
+            (r"url(foo\ bar)", "foo bar"),
+            ("url(foo\\\tbar)", "foo\tbar"),
+            (r"url(foo\ )", "foo "),
+            ("url(foo )", "foo"),
+            (r"url(foo\  )", "foo "),
+            (r"url(\ foo)", " foo"),
+            (r"url(foo\20 bar)", "foo bar"),
+            ("url(foo\\20\r\nbar)", "foo bar"),
+            ("url(foo\\20\x0cbar)", "foo bar"),
+            (r"url(foo\)bar)", "foo)bar"),
+            (r#"url(foo\"bar)"#, "foo\"bar"),
+            (r#"url(\"foo\")"#, "\"foo\""),
+            (r"u\72 l(foo\ bar)", "foo bar"),
+            (r"u\72 l(a/*c*/b.png)", "a/*c*/b.png"),
+            ("url(foo\\\x0bbar)", "foo\x0bbar"),
+        ] {
+            let tokens = tokenize(input).unwrap_or_else(|e| panic!("`{input:?}` failed: {e}"));
+            assert_eq!(tokens.len(), 1, "`{input:?}`");
+            assert_eq!(
+                tokens[0].token,
+                CssToken::Url(expected.to_owned()),
+                "`{input:?}`"
+            );
+        }
+        for invalid in [
+            "url(foo\\20  bar)",
+            "url(foo\\\nbar)",
+            "url(foo\\\rbar)",
+            "url(foo\\\r\nbar)",
+            "url(foo\\\x0cbar)",
+            "url(foo\x01bar)",
+            "url(foo\x0bbar)",
+            "url(foo\x7fbar)",
+        ] {
+            assert!(tokenize(invalid).is_err(), "`{invalid:?}` must fail");
+        }
+        // 十六进制转义后的 `\r\n` 按单个空白吞并，而 `\r\x0c` 仅吞并 `\r` 并保留 `\x0c` 空白 token。
+        let crlf = tokenize(".\\61\r\nb").unwrap();
+        assert_eq!(crlf.len(), 2);
+        assert_eq!(crlf[1].token, CssToken::Ident("ab".to_owned()));
+        let crff = tokenize(".\\61\r\x0cb").unwrap();
+        assert_eq!(crff.len(), 4);
+        assert_eq!(crff[1].token, CssToken::Ident("a".to_owned()));
+        assert_eq!(crff[2].token, CssToken::Whitespace);
+        assert_eq!(crff[3].token, CssToken::Ident("b".to_owned()));
+    }
 }

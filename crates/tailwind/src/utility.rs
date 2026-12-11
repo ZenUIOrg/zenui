@@ -482,26 +482,30 @@ pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
 }
 
 /// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含双冒号伪元素的任意变体，
-/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹；遗留单冒号伪元素
+/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹；若自定义主题通过
+/// `--breakpoint-<name>` 覆写了同名静态变体，则按 `@media` 断点参与复合；遗留单冒号伪元素
 /// （`:before`/`:after`/`:first-line`/`:first-letter`）与 Tailwind 一致留待 `CapabilityMatrix::CURRENT`
 /// 由 `zenui_css::selector` 闭默认拒绝。
-pub(crate) fn variant_cannot_compound(v: &Variant) -> bool {
+pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
-        Variant::Static { root } => matches!(
-            root.as_str(),
-            "*" | "**"
-                | "first-letter"
-                | "first-line"
-                | "marker"
-                | "selection"
-                | "file"
-                | "placeholder"
-                | "backdrop"
-                | "details-content"
-                | "before"
-                | "after"
-                | "starting"
-        ),
+        Variant::Static { root } => {
+            lookup.breakpoint_value(root).is_none()
+                && matches!(
+                    root.as_str(),
+                    "*" | "**"
+                        | "first-letter"
+                        | "first-line"
+                        | "marker"
+                        | "selection"
+                        | "file"
+                        | "placeholder"
+                        | "backdrop"
+                        | "details-content"
+                        | "before"
+                        | "after"
+                        | "starting"
+                )
+        }
         Variant::Arbitrary { selector, .. } => {
             if selector.starts_with('@') {
                 return compoundable_at_rule_params(selector).is_none();
@@ -513,7 +517,7 @@ pub(crate) fn variant_cannot_compound(v: &Variant) -> bool {
                 )
                 .is_ok_and(|list| selector_list_has_pseudo_element(&list))
         }
-        Variant::Compound { variant, .. } => variant_cannot_compound(variant),
+        Variant::Compound { variant, .. } => variant_cannot_compound(variant, lookup),
         Variant::Functional { .. } => false,
     }
 }
@@ -718,6 +722,9 @@ impl DesignSystem {
     }
 
     /// 注册额外静态变体到指定 `order`（供参考向量测试注册 `zz-alpha`/`zz-beta`）。
+    ///
+    /// 该入口面向排序/对标测试与 [`CapabilityMatrix::FULL_CASCADE`]；自定义静态变体无内建下沉快照，
+    /// 在 [`CapabilityMatrix::CURRENT`] 下按闭默认策略被拒绝（主题 `--breakpoint-*` 请通过主题构造注册）。
     pub fn register_static_variant(&mut self, name: impl Into<String>, order: u16) {
         let name = name.into();
         self.variants.register_static(name.clone(), order);
@@ -889,18 +896,16 @@ impl DesignSystem {
             } => {
                 // `parse_variant` 已把 `not`/`has`/`in` 的修饰符透传给内层变体；此处保留
                 // `modifier.is_some()` 守卫，防程序直接构造的 `Variant::Compound` 绕过校验。
+                let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
                 if (modifier.is_some() && matches!(root.as_str(), "not" | "has" | "in"))
-                    || variant_cannot_compound(variant)
+                    || variant_cannot_compound(variant, reg_lookup)
                     || variant_has_not_over_hover(variant)
                     || not_rejects_comma_at_rule(root, variant)
                 {
                     return false;
                 }
                 if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                    && variant_wraps_at_rule(
-                        variant,
-                        VariantThresholdLookup::Registry(&self.variants),
-                    )
+                    && variant_wraps_at_rule(variant, reg_lookup)
                 {
                     return false;
                 }
@@ -944,10 +949,14 @@ impl DesignSystem {
         candidate.variants = expanded_variants;
         let raw_emissions =
             compile_utility_emissions(&self.theme, &self.custom_utilities, &candidate.utility);
-        let has_before_or_after = candidate
-            .variants
-            .iter()
-            .any(|v| matches!(v, Variant::Static { root } if root == "before" || root == "after"));
+        let has_before_or_after = candidate.variants.iter().any(|v| {
+            matches!(
+                v,
+                Variant::Static { root }
+                    if (root == "before" || root == "after")
+                        && self.variants.breakpoint_value(root).is_none()
+            )
+        });
         let mut emissions = Vec::with_capacity(raw_emissions.len());
         for raw_em in raw_emissions {
             if raw_em.nodes.is_empty() {

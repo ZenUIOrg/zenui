@@ -60,7 +60,9 @@ impl ResolvedVariantThresholds {
         registry: &VariantRegistry,
         lowered_at_rules: Vec<Option<LoweredVariantAtRule>>,
     ) -> Self {
-        debug_assert_eq!(variants.len(), lowered_at_rules.len());
+        if variants.len() != lowered_at_rules.len() {
+            return Self::default();
+        }
         let mut bound = Vec::new();
         for (variant, lowered) in variants.iter().zip(lowered_at_rules) {
             if let Some(at) = lowered
@@ -431,6 +433,8 @@ pub(crate) fn check_lowered_at_rule_capability(
                         CapabilityStatus::Unsupported { reason, suggestion },
                     )
                 })?;
+            // 此分支仅约束结构化 `@*`/`@min-*`/`@max-*` 功能变体（含外层 `not-@*`，取反记在 `cq.negated`），
+            // 防止修饰符注入额外复合条件；原始 `[@container ...]` 任意复合查询走 `AtRuleVariantSource::Arbitrary`。
             if cq.features.len() != 1
                 || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
             {
@@ -595,54 +599,59 @@ pub(crate) fn check_variant_capability_ctx(
         return check_lowered_at_rule_capability(&lowered, matrix, false);
     }
     match variant {
-        Variant::Static { root } => match root.as_str() {
-            "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => Err(unsupported(
-                format!("{root}:"),
-                "child/descendant `*`/`**` combinator variants cannot be wrapped inside compound variants in ZenUI",
-                "place `*:` / `**:` at the outer level without `group-*`/`peer-*`/`in-*`/`has-*`/`not-*`",
-            )),
-            "before" | "after" | "placeholder" | "selection" | "first-letter" | "first-line"
-            | "marker" | "file" | "backdrop" | "details-content" => {
-                check_pe(matrix, root, &format!("::{root}"))
+        Variant::Static { root } => {
+            if (ctx.in_selector_compound || ctx.not_depth > 0)
+                && lookup.breakpoint_value(root).is_some()
+                && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
+            {
+                return check_lowered_at_rule_capability(&lowered, matrix, false);
             }
-            "visited" | "target" | "autofill" | "link" | "any-link" => Err(unsupported(
-                format!("{root}:"),
-                "browser navigation/autofill variants do not apply in ZenUI",
-                "use `data-*` attributes or supported state variants",
-            )),
-            "starting" => Err(CapabilityError::new(
-                "starting:",
-                CapabilityStatus::Deferred {
-                    step: "S06",
-                    reason: "`@starting-style` entry transitions land in step S06",
-                    suggestion: None,
-                },
-            )),
-            "inverted-colors" | "noscript" | "scripting" => Err(unsupported(
-                format!("{root}:"),
-                "unsupported `@media` feature in ZenUI",
-                "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
-            )),
-            _ => {
-                if (ctx.in_selector_compound || ctx.not_depth > 0)
-                    && lookup.breakpoint_value(root).is_some()
-                    && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
-                {
-                    return check_lowered_at_rule_capability(&lowered, matrix, false);
-                }
-                if crate::tables::variant_order::get(root).is_some_and(|v| {
-                    v.kind == crate::tables::variant_order::VariantKind::Static && v.theme.is_none()
-                }) {
-                    Ok(())
-                } else {
+            match root.as_str() {
+                "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => {
                     Err(unsupported(
                         format!("{root}:"),
-                        "unknown or un-snapshotted static variant",
-                        "use a supported built-in static variant or compile theme breakpoints through `DesignSystem`",
+                        "child/descendant `*`/`**` combinator variants cannot be wrapped inside compound variants in ZenUI",
+                        "place `*:` / `**:` at the outer level without `group-*`/`peer-*`/`in-*`/`has-*`/`not-*`",
                     ))
                 }
+                "before" | "after" | "placeholder" | "selection" | "first-letter"
+                | "first-line" | "marker" | "file" | "backdrop" | "details-content" => {
+                    check_pe(matrix, root, &format!("::{root}"))
+                }
+                "visited" | "target" | "autofill" | "link" | "any-link" => Err(unsupported(
+                    format!("{root}:"),
+                    "browser navigation/autofill variants do not apply in ZenUI",
+                    "use `data-*` attributes or supported state variants",
+                )),
+                "starting" => Err(CapabilityError::new(
+                    "starting:",
+                    CapabilityStatus::Deferred {
+                        step: "S06",
+                        reason: "`@starting-style` entry transitions land in step S06",
+                        suggestion: None,
+                    },
+                )),
+                "inverted-colors" | "noscript" | "scripting" => Err(unsupported(
+                    format!("{root}:"),
+                    "unsupported `@media` feature in ZenUI",
+                    "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
+                )),
+                _ => {
+                    if crate::tables::variant_order::get(root).is_some_and(|v| {
+                        v.kind == crate::tables::variant_order::VariantKind::Static
+                            && v.theme.is_none()
+                    }) {
+                        Ok(())
+                    } else {
+                        Err(unsupported(
+                            format!("{root}:"),
+                            "unknown or un-snapshotted static variant",
+                            "use a supported built-in static variant or compile theme breakpoints through `DesignSystem`",
+                        ))
+                    }
+                }
             }
-        },
+        }
         Variant::Compound {
             root,
             variant: inner,
@@ -688,7 +697,7 @@ pub(crate) fn check_variant_capability_ctx(
                     "place `group-*`/`peer-*`/`in-*` outside `has-*` or `not-*`",
                 ));
             }
-            if crate::utility::variant_cannot_compound(inner)
+            if crate::utility::variant_cannot_compound(inner, lookup)
                 || crate::utility::variant_has_not_over_hover(inner)
                 || crate::utility::not_rejects_comma_at_rule(root, inner)
             {

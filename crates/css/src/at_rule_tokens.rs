@@ -641,5 +641,29 @@ mod tests {
                 "`@container {bad_container}` must fail to parse"
             );
         }
+
+        // 无引号转义 `url(...)` 经 `@supports` 解析、渲染回写与二次词法化往返无损。
+        for (cond_src, expected_url) in [
+            (r"(background-image: url(foo\ bar))", "foo bar"),
+            (r"(background-image: url(foo\)bar))", "foo)bar"),
+            (r"(background-image: url(foo\a bar))", "foo\nbar"),
+        ] {
+            let parsed =
+                crate::at_rule::parse_supports_condition(cond_src, SelectorProfile::FullCascade)
+                    .unwrap_or_else(|e| panic!("`@supports {cond_src}` failed: {e}"));
+            let crate::at_rule::SupportsCondition::Declaration { property, value } = parsed else {
+                panic!("expected declaration in `{cond_src}`");
+            };
+            assert_eq!(property, "background-image");
+            let reparsed = crate::value::parse_value(&value)
+                .unwrap_or_else(|e| panic!("reparse `{value:?}` failed: {e}"));
+            assert_eq!(
+                reparsed,
+                crate::value::CssValue::Function {
+                    name: "url".to_owned(),
+                    args: vec![crate::value::CssValue::String(expected_url.to_owned())],
+                }
+            );
+        }
     }
 }

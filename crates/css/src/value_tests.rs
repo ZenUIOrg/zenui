@@ -488,4 +488,28 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
             "`{bad_math}` must fail to parse"
         );
     }
+
+    for (raw_url, expected) in [
+        (r"url(foo\ bar)", "foo bar"),
+        ("url(foo\\\tbar)", "foo\tbar"),
+        (r"url(foo\20 bar)", "foo bar"),
+        (r"u\72 l(foo\ bar)", "foo bar"),
+    ] {
+        assert_eq!(
+            parse_value(raw_url).unwrap_or_else(|e| panic!("`{raw_url:?}` failed: {e}")),
+            CssValue::Function {
+                name: "url".to_owned(),
+                args: vec![CssValue::String(expected.to_owned())],
+            },
+            "`{raw_url:?}`"
+        );
+    }
+    for bad_url in [
+        "url(foo\\\nbar)",
+        "url(foo\\\rbar)",
+        "url(foo\\\r\nbar)",
+        "url(foo\\\x0cbar)",
+    ] {
+        assert!(parse_value(bad_url).is_err(), "`{bad_url:?}` must fail");
+    }
 }
