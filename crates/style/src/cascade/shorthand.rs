@@ -9,6 +9,7 @@
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
+use super::capability_calc::{top_level_numbers_are_integers, value_contains_var};
 use super::decl_validate::is_valid_shorthand_component;
 use super::property::StandardProperty;
 use super::resolve_custom::reparse_substituted_value;
@@ -19,7 +20,8 @@ pub(crate) use super::shorthand_expand::serialize_css_value_raw;
 use super::shorthand_expand::{
     expand_animation_shorthand, expand_border_shorthand, expand_columns, expand_container,
     expand_flex_shorthand, expand_grid_line_shorthand, expand_list_style, expand_outline_shorthand,
-    expand_text_decoration, expand_text_wrap, expand_transition_shorthand, expand_white_space,
+    expand_place_shorthand, expand_text_decoration, expand_text_wrap, expand_transition_shorthand,
+    expand_white_space,
 };
 use super::types::CascadeDirection;
 use super::value::css_value_contains_var;
@@ -301,6 +303,16 @@ pub(crate) fn expand_shorthand_after_var(
                 .map(|t| (t, CssValue::Wide(kw)))
                 .collect(),
         );
+    }
+    if value_contains_var(&val) {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::Columns | StandardProperty::GridColumn | StandardProperty::GridRow
+    ) && !top_level_numbers_are_integers(substituted_text)
+    {
+        return None;
     }
     let expanded = expand_concrete_shorthand(shorthand, &val, dir)?;
     if !expanded
@@ -898,16 +910,16 @@ pub(crate) fn expand_concrete_shorthand(
         P::OverscrollBehavior => {
             expand_two_sides(&items, P::OverscrollBehaviorX, P::OverscrollBehaviorY)
         }
-        P::PlaceContent => expand_two_sides(&items, P::AlignContent, P::JustifyContent),
-        P::PlaceItems => expand_two_sides(&items, P::AlignItems, P::JustifyItems),
-        P::PlaceSelf => expand_two_sides(&items, P::AlignSelf, P::JustifySelf),
+        P::PlaceContent => expand_place_shorthand(&items, P::AlignContent, P::JustifyContent),
+        P::PlaceItems => expand_place_shorthand(&items, P::AlignItems, P::JustifyItems),
+        P::PlaceSelf => expand_place_shorthand(&items, P::AlignSelf, P::JustifySelf),
 
         P::Flex => expand_flex_shorthand(&items),
         P::GridColumn => expand_grid_line_shorthand(&items, P::GridColumnStart, P::GridColumnEnd),
         P::GridRow => expand_grid_line_shorthand(&items, P::GridRowStart, P::GridRowEnd),
         P::Outline => expand_outline_shorthand(&items),
         P::Background => expand_background_shorthand(value),
-        P::BackgroundPosition => expand_background_position(&items),
+        P::BackgroundPosition => expand_background_position(value),
         P::TextDecoration => expand_text_decoration(&items),
         P::TextWrap => expand_text_wrap(&items),
         P::WhiteSpace => expand_white_space(&items),

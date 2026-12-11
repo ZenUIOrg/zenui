@@ -368,6 +368,9 @@ fn parse_rule_list(
                 }
                 "property" => {
                     let Some(block) = block else {
+                        if profile == SelectorProfile::FullCascade {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@property` must have a `{ … }` block",
                             at_offset,
@@ -381,18 +384,28 @@ fn parse_rule_list(
                             },
                         ] if n.starts_with("--") && n.len() >= 3 => n.as_str(),
                         _ => {
+                            if profile == SelectorProfile::FullCascade {
+                                continue;
+                            }
                             return Err(ParseError::new(
                                 "`@property` requires a single `--custom-property` identifier",
                                 at_offset,
                             ));
                         }
                     };
-                    let rule = parse_property_block(src, prop_name, block, at_offset)?;
-                    out.sheet.rules.push(ParsedRule::Property {
-                        rule,
-                        conditions: conditions.to_vec(),
-                        layer: layer.map(str::to_owned),
-                    });
+                    match parse_property_block(src, prop_name, block, at_offset, profile) {
+                        Ok(rule) => {
+                            out.sheet.rules.push(ParsedRule::Property {
+                                rule,
+                                conditions: conditions.to_vec(),
+                                layer: layer.map(str::to_owned),
+                            });
+                        }
+                        Err(_) if profile == SelectorProfile::FullCascade => {
+                            // CSS Properties & Values 1：非法 `@property` 仅忽略该规则，不中止样式表。
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 "layer" if profile == SelectorProfile::FullCascade => {
                     let trimmed_prelude = trim_ws(prelude_tokens);
@@ -707,6 +720,7 @@ fn parse_property_block(
     name: &str,
     block: &[SpannedToken],
     offset: usize,
+    profile: SelectorProfile,
 ) -> Result<PropertyRule, ParseError> {
     let decls = parse_declaration_list(src, block, DeclListMode::PropertyRule)?;
     let mut rule = PropertyRule {
@@ -715,10 +729,12 @@ fn parse_property_block(
         inherits: None,
         initial_value: None,
     };
+    let tolerant = profile == SelectorProfile::FullCascade;
     for decl in decls {
         match decl.property.as_str() {
             "syntax" => match decl.value {
                 CssValue::String(s) => rule.syntax = Some(s),
+                _ if tolerant => {}
                 _ => {
                     return Err(ParseError::new(
                         "`@property` `syntax` descriptor must be a string",
@@ -733,6 +749,7 @@ fn parse_property_block(
                 CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("false") => {
                     rule.inherits = Some(false);
                 }
+                _ if tolerant => {}
                 _ => {
                     return Err(ParseError::new(
                         "`@property` `inherits` descriptor must be `true` or `false`",
@@ -741,6 +758,7 @@ fn parse_property_block(
                 }
             },
             "initial-value" => rule.initial_value = Some(decl.raw_value),
+            _ if tolerant => {}
             other => {
                 return Err(ParseError::new(
                     format!("unknown `@property` descriptor `{other}`"),

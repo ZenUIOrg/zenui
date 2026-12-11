@@ -17,6 +17,7 @@ use zenui_css::parser::{
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
+    parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
@@ -387,7 +388,11 @@ impl CapabilityMatrix {
             } else {
                 SelectorProfile::Restricted
             };
-        let list = parse_selector_list(selector, profile).map_err(|_| {
+        let list = match self.profile {
+            CapabilityProfile::Current => parse_selector_list_unforgiving(selector, profile),
+            CapabilityProfile::FullCascade => parse_selector_list(selector, profile),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 selector,
                 CapabilityStatus::Unsupported {

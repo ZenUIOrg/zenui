@@ -5,6 +5,7 @@ use zenui_css::parser::parse_inline_style;
 use zenui_css::value::{CssValue, CssWideKeyword};
 
 use super::Origin;
+use super::calc_eval::format_css_px;
 use super::computed::Inherited;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::resolve_facts_direction_hint;
@@ -29,9 +30,10 @@ pub(crate) fn contains_var_call_ascii(s: &str) -> bool {
     false
 }
 
-/// 词法级判定字符串中是否真正包含 `var(...)` 函数记号（排除字符串字面量与 `myvar(` 假阳性）。
+/// 词法级判定字符串中是否真正包含 `var(...)` 函数记号（排除字符串字面量与 `myvar(` 假阳性，
+/// 含 `\` 转义字符如 `\76 ar(--x)` 时绕过纯 ASCII 快速路径直接词法化）。
 pub(crate) fn has_real_var_token(s: &str) -> bool {
-    if !contains_var_call_ascii(s) {
+    if !s.contains('\\') && !contains_var_call_ascii(s) {
         return false;
     }
     let Ok(tokens) = tokenize(s) else {
@@ -65,7 +67,7 @@ pub(crate) fn parse_single_wide_keyword(raw: &str) -> Option<CssWideKeyword> {
 }
 
 pub(crate) fn extract_referenced_custom_ids(raw: &str) -> Vec<CustomPropId> {
-    if !contains_var_call_ascii(raw) {
+    if !raw.contains('\\') && !contains_var_call_ascii(raw) {
         return Vec::new();
     }
     let Ok(tokens) = tokenize(raw) else {
@@ -89,6 +91,55 @@ pub(crate) fn extract_referenced_custom_ids(raw: &str) -> Vec<CustomPropId> {
         i += 1;
     }
     out
+}
+
+/// 仅沿当前处于活跃求值路径的 `var()` 边收集自定义属性依赖：
+/// 若 `var(--x, <fb>)` 中的 `--x` 已是合法值，则跳过未激活回退 `<fb>`，避免误报 `font-size` 循环。
+pub(crate) fn extract_active_referenced_custom_ids(
+    raw: &str,
+    is_valid_now: &impl Fn(&str) -> bool,
+) -> Vec<CustomPropId> {
+    let mut out = Vec::new();
+    collect_active_var_ids(raw, is_valid_now, &mut out, 0);
+    out
+}
+
+fn collect_active_var_ids(
+    raw: &str,
+    is_valid_now: &impl Fn(&str) -> bool,
+    out: &mut Vec<CustomPropId>,
+    depth: usize,
+) {
+    if depth > MAX_VAR_DEPTH || (!raw.contains('\\') && !contains_var_call_ascii(raw)) {
+        return;
+    }
+    let Ok(tokens) = tokenize(raw) else {
+        return;
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("var")
+            && let Some(close_idx) = find_matching_paren(&tokens, i)
+        {
+            let inner = &tokens[i + 1..close_idx];
+            if let Some((var_name, fb)) = split_var_args(raw, inner) {
+                if let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(&var_name)
+                    && !out.contains(&cid)
+                {
+                    out.push(cid);
+                }
+                if !is_valid_now(&var_name)
+                    && let Some(fb_raw) = fb
+                {
+                    collect_active_var_ids(fb_raw, is_valid_now, out, depth + 1);
+                }
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 /// 统一复解析代换后的声明值：拒绝顶层 `;`（含尾部 `;`）与 `!important` 注入，要求恰好产出单条声明。
@@ -120,34 +171,64 @@ pub(crate) fn reparse_substituted_value(prop_name: &str, substituted: &str) -> O
     Some(decl.value)
 }
 
-/// 在保留 CSS 记号边界的前提下拼接代换文本：若相邻非空白记号直接拼接会被词法器合并为
-/// 单一新记号（例如 `10` + `px` -> `10px`），插入空注释 `/**/` 保持记号独立。
-pub(crate) fn push_token_safe(
-    out: &mut String,
-    prev_tok: Option<&CssToken>,
-    replacement: &str,
-    next_tok: Option<&CssToken>,
-) {
-    let rep_tokens = tokenize(replacement).ok();
-    let rep_first = rep_tokens
-        .as_ref()
-        .and_then(|ts| ts.first())
-        .map(|t| &t.token);
-    let rep_last = rep_tokens
-        .as_ref()
-        .and_then(|ts| ts.last())
-        .map(|t| &t.token);
+/// 按真实已产出记号流执行边界保护的写入器：防止相邻 `var()`、空代换 `var(--e)` 或字面记号
+/// 在文本拼接后发生词法黏连（如 `/` + `*` -> `/*`、`-` + `10px` -> `-10px`、`10` + `px` -> `10px`）。
+pub(crate) struct TokenSafeWriter {
+    out: String,
+    last_emitted: Option<CssToken>,
+}
 
-    if let (Some(prev), Some(first)) = (prev_tok, rep_first)
-        && needs_css_comment_separator(prev, first)
-    {
-        out.push_str("/**/");
+impl TokenSafeWriter {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            last_emitted: None,
+        }
     }
-    out.push_str(replacement);
-    if let (Some(last), Some(next)) = (rep_last, next_tok)
-        && needs_css_comment_separator(last, next)
-    {
-        out.push_str("/**/");
+
+    pub(crate) fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.out
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        self.out
+    }
+
+    pub(crate) fn push_literal(&mut self, tok: &CssToken, slice: &str) {
+        if let Some(prev) = &self.last_emitted
+            && needs_css_comment_separator(prev, tok)
+        {
+            self.out.push_str("/**/");
+        }
+        self.out.push_str(slice);
+        self.last_emitted = Some(tok.clone());
+    }
+
+    pub(crate) fn push_substituted(&mut self, replacement: &str) {
+        let Ok(ts) = tokenize(replacement) else {
+            self.out.push_str(replacement);
+            self.last_emitted = None;
+            return;
+        };
+        if ts.is_empty() {
+            // 空代换（如 `--e: ;`）绝不清空 `last_emitted`，确保两侧记号仍接受黏连检查。
+            return;
+        }
+        if let Some(prev) = &self.last_emitted
+            && needs_css_comment_separator(prev, &ts[0].token)
+        {
+            self.out.push_str("/**/");
+        }
+        self.out.push_str(replacement);
+        self.last_emitted = Some(ts[ts.len() - 1].token.clone());
+    }
+
+    pub(crate) fn push_raw_tokens(&mut self, slice: &str) {
+        self.push_substituted(slice);
     }
 }
 
@@ -183,27 +264,71 @@ fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> bool {
         (
             CssToken::Delim('#'),
             CssToken::Ident(_)
+                | CssToken::Function(_)
+                | CssToken::Url(_)
                 | CssToken::Number { .. }
                 | CssToken::Dimension { .. }
+                | CssToken::Percentage { .. }
                 | CssToken::Delim('-'),
-        ) | (CssToken::Delim('@'), CssToken::Ident(_))
-            | (CssToken::Delim('/'), CssToken::Delim('*'))
+        ) | (
+            CssToken::Delim('@'),
+            CssToken::Ident(_) | CssToken::Function(_) | CssToken::Url(_) | CssToken::Delim('-'),
+        ) | (CssToken::Delim('/'), CssToken::Delim('*'))
             | (CssToken::Delim('<'), CssToken::Delim('!'))
-            | (CssToken::Delim('-'), CssToken::Delim('-'))
             | (
                 CssToken::Delim('-'),
-                CssToken::Ident(_) | CssToken::Number { .. } | CssToken::Dimension { .. }
+                CssToken::Ident(_)
+                    | CssToken::Function(_)
+                    | CssToken::Url(_)
+                    | CssToken::Number { .. }
+                    | CssToken::Dimension { .. }
+                    | CssToken::Percentage { .. }
+                    | CssToken::Delim('-' | '.'),
             )
             | (
                 CssToken::Delim('+'),
-                CssToken::Number { .. } | CssToken::Dimension { .. }
+                CssToken::Number { .. }
+                    | CssToken::Dimension { .. }
+                    | CssToken::Percentage { .. }
+                    | CssToken::Delim('.'),
             )
             | (
                 CssToken::Delim('.'),
-                CssToken::Number { .. } | CssToken::Dimension { .. }
+                CssToken::Number { .. } | CssToken::Dimension { .. } | CssToken::Percentage { .. },
             )
-            | (CssToken::Delim('!'), CssToken::Ident(_))
+            | (
+                CssToken::Delim('!'),
+                CssToken::Ident(_) | CssToken::Function(_)
+            )
+            | (
+                CssToken::Delim('$' | '*' | '^' | '|' | '~'),
+                CssToken::Delim('=')
+            )
+            | (CssToken::Delim('|'), CssToken::Delim('|'))
+            | (CssToken::Delim('\\'), _)
     )
+}
+
+/// 将已含系统 `text_scale` 的自定义属性代换文本中的 `px` 维度除回 `text_scale`，
+/// 避免 `font-size` 求值阶段对其施加二次缩放。
+fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
+    if !text_scale.is_finite() || (text_scale - 1.0).abs() < 1e-9 || text_scale <= 0.0 {
+        return input.to_owned();
+    }
+    let Ok(tokens) = tokenize(input) else {
+        return input.to_owned();
+    };
+    let mut out = String::with_capacity(input.len());
+    for tok in &tokens {
+        if let CssToken::Dimension { value, unit, .. } = &tok.token
+            && unit.eq_ignore_ascii_case("px")
+        {
+            out.push_str(&format_css_px(*value / text_scale));
+        } else {
+            out.push_str(&input[tok.span.offset..tok.span.offset + tok.span.len]);
+        }
+    }
+    out
 }
 
 /// 转义任意文本为合法 CSS 双引号字符串字面量（含 `\n`、`\r`、`\x0c`、`\0`）。
@@ -280,11 +405,11 @@ pub(crate) fn eval_attr_tokens_to_css_string(
 }
 
 pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> {
-    if !input.to_ascii_lowercase().contains("attr(") {
+    if !input.contains('\\') && !input.to_ascii_lowercase().contains("attr(") {
         return Some(input.to_owned());
     }
     let tokens = tokenize(input).ok()?;
-    let mut out = String::with_capacity(input.len());
+    let mut writer = TokenSafeWriter::with_capacity(input.len());
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -294,15 +419,18 @@ pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> 
             let close_idx = find_matching_paren(&tokens, i)?;
             let inner = &tokens[i + 1..close_idx];
             if let Some(rep) = eval_attr_tokens_to_css_string(input, inner, facts) {
-                out.push_str(&rep);
+                writer.push_substituted(&rep);
                 i = close_idx + 1;
                 continue;
             }
         }
-        out.push_str(&input[tok.span.offset..tok.span.offset + tok.span.len]);
+        writer.push_literal(
+            &tok.token,
+            &input[tok.span.offset..tok.span.offset + tok.span.len],
+        );
         i += 1;
     }
-    Some(out)
+    Some(writer.into_string())
 }
 
 pub(crate) fn find_matching_paren(tokens: &[SpannedToken], func_idx: usize) -> Option<usize> {
@@ -363,10 +491,12 @@ pub(crate) fn resolve_direction(
     custom: &CustomResolver<'_>,
     facts: &Facts,
     inherited: &Inherited,
+    has_parent_style: bool,
     env: &Environment,
     record_trace: bool,
 ) -> Result<(CascadeDirection, Option<PropertyTrace>), ResolveError> {
-    let fallback_dir = resolve_facts_direction_hint(facts).unwrap_or(inherited.direction);
+    let fallback_dir =
+        resolve_facts_direction_hint(facts, !has_parent_style).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
 
@@ -464,6 +594,32 @@ pub(crate) fn substitute_resolved_vars_checked(
     strict_missing: bool,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
+    substitute_resolved_vars_inner(input, custom, strict_missing, None, depth)
+}
+
+/// 供 `font-size` 专用的 `var()` 代换入口：对已含系统 `text_scale` 的自定义属性去重缩放。
+pub(crate) fn substitute_resolved_vars_for_font_size(
+    input: &str,
+    custom: &CustomResolver<'_>,
+    strict_missing: bool,
+    text_scale: f64,
+    depth: usize,
+) -> Result<Option<String>, ResolveError> {
+    let factor = if (text_scale - 1.0).abs() > 1e-9 && text_scale > 0.0 {
+        Some(text_scale)
+    } else {
+        None
+    };
+    substitute_resolved_vars_inner(input, custom, strict_missing, factor, depth)
+}
+
+fn substitute_resolved_vars_inner(
+    input: &str,
+    custom: &CustomResolver<'_>,
+    strict_missing: bool,
+    unscale_text_factor: Option<f64>,
+    depth: usize,
+) -> Result<Option<String>, ResolveError> {
     if depth > MAX_VAR_DEPTH {
         return Err(ResolveError::EvalDepthExceeded {
             property: input.chars().take(64).collect(),
@@ -475,7 +631,7 @@ pub(crate) fn substitute_resolved_vars_checked(
     let Ok(tokens) = tokenize(input) else {
         return Ok(None);
     };
-    let mut out = String::with_capacity(input.len());
+    let mut writer = TokenSafeWriter::with_capacity(input.len());
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -490,13 +646,22 @@ pub(crate) fn substitute_resolved_vars_checked(
                 return Ok(None);
             };
             let rep = match custom.lookup_for_var(&var_name) {
-                VarLookup::Valid(val) => val,
+                VarLookup::Valid(val) => {
+                    if let Some(scale) = unscale_text_factor
+                        && custom.is_already_text_scaled(&var_name)
+                    {
+                        unscale_px_tokens(&val, scale)
+                    } else {
+                        val
+                    }
+                }
                 VarLookup::GuaranteedInvalid => {
                     if let Some(fb_raw) = fb {
-                        match substitute_resolved_vars_checked(
+                        match substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
                             strict_missing,
+                            unscale_text_factor,
                             depth + 1,
                         )? {
                             Some(s) => s,
@@ -508,10 +673,11 @@ pub(crate) fn substitute_resolved_vars_checked(
                 }
                 VarLookup::Missing(missing_name) => {
                     if let Some(fb_raw) = fb {
-                        match substitute_resolved_vars_checked(
+                        match substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
                             strict_missing,
+                            unscale_text_factor,
                             depth + 1,
                         )? {
                             Some(s) => s,
@@ -525,20 +691,18 @@ pub(crate) fn substitute_resolved_vars_checked(
                     }
                 }
             };
-            let prev_tok = i
-                .checked_sub(1)
-                .and_then(|p| tokens.get(p))
-                .map(|t| &t.token);
-            let next_tok = tokens.get(close_idx + 1).map(|t| &t.token);
-            push_token_safe(&mut out, prev_tok, &rep, next_tok);
-            if out.len() > MAX_VAR_EXPANDED_BYTES {
+            writer.push_substituted(&rep);
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded { property: var_name });
             }
             i = close_idx + 1;
             continue;
         }
-        out.push_str(&input[tok.span.offset..tok.span.offset + tok.span.len]);
+        writer.push_literal(
+            &tok.token,
+            &input[tok.span.offset..tok.span.offset + tok.span.len],
+        );
         i += 1;
     }
-    Ok(Some(out))
+    Ok(Some(writer.into_string()))
 }

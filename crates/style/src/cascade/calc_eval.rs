@@ -40,13 +40,36 @@ impl CalcContext {
     }
 }
 
-/// CSS Values 4 整数舍入：中点向 `+∞` 舍入（`(n + 0.5).floor()`）。
-pub(crate) fn css_round_to_i32(n: f64) -> Option<i32> {
-    if !n.is_finite() {
-        return None;
+/// CSS Values 4 整数舍入与饱和：中点向 `+∞` 舍入，`NaN -> 0`，`±∞` 饱和至 `i32::MAX / i32::MIN`。
+pub(crate) fn css_saturate_i32(n: f64) -> i32 {
+    if n.is_nan() {
+        0
+    } else if n.is_infinite() {
+        if n.is_sign_positive() {
+            i32::MAX
+        } else {
+            i32::MIN
+        }
+    } else {
+        let r = (n + 0.5).floor();
+        r.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
     }
-    let r = (n + 0.5).floor();
-    Some(r.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+}
+
+/// CSS Values 4 有界数值钳制：`NaN` 钳制至下界 `lo`，其余夹紧至 `[lo, hi]`。
+pub(crate) fn css_clamp_f64(n: f64, lo: f64, hi: f64) -> f64 {
+    if n.is_nan() { lo } else { n.clamp(lo, hi) }
+}
+
+/// CSS Values 4 非负无上界实数钳制：`NaN` / `-∞` 归零，`+∞` 饱和至 `f32::MAX`。
+pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
+    if n.is_nan() || n <= 0.0 {
+        0.0
+    } else if n.is_infinite() {
+        f64::from(f32::MAX)
+    } else {
+        n
+    }
 }
 
 /// 量纲求值结果。
@@ -170,11 +193,6 @@ pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQt
         CssValue::Calc(expr) => eval_calc_expr(expr, ctx),
         _ => None,
     }
-}
-
-/// 仅将 `calc()` 表达式求值为像素（供 `@media` / `@container` 查询使用）。
-pub(crate) fn eval_calc_to_px(expr: &CalcExpr, ctx: &CalcContext) -> Option<f64> {
-    eval_calc_expr(expr, ctx)?.to_px()
 }
 
 /// 递归求值 CSS Values 4 数学表达式树。
@@ -341,8 +359,12 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
 }
 
 fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
-    match b {
-        EvalQty::Number(d) => Some(scale_qty(a, 1.0 / d)),
+    match (a, b) {
+        (lhs, EvalQty::Number(d)) => Some(scale_qty(lhs, 1.0 / d)),
+        (EvalQty::Px(x), EvalQty::Px(y))
+        | (EvalQty::Deg(x), EvalQty::Deg(y))
+        | (EvalQty::Ms(x), EvalQty::Ms(y))
+        | (EvalQty::Percent(x), EvalQty::Percent(y)) => Some(EvalQty::Number(x / y)),
         _ => None,
     }
 }
@@ -589,6 +611,12 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             let (a, b) = same_unit_pair(&lhs, &rhs)?;
             let r = if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
                 f64::NAN
+            } else if b.is_infinite() {
+                if name == "rem" || a == 0.0 || a.is_sign_positive() == b.is_sign_positive() {
+                    a
+                } else {
+                    f64::NAN
+                }
             } else if name == "rem" {
                 a % b
             } else {
@@ -679,9 +707,27 @@ pub(crate) fn format_css_px(px: f64) -> String {
     format!("{}px", format_css_number(clamped))
 }
 
-/// 将有限浮点数规范格式化为无尾随零的小数串（`-0` 归零，保留最多 4 位有效小数）。
+/// 将浮点数规范格式化为无尾随零的小数串（`-0` / `NaN` 归零，极大值用科学计数法，永不泄漏裸 `NaN`/`inf`）。
 pub(crate) fn format_css_number(v: f64) -> String {
-    let clean = if v.abs() < 1e-9 { 0.0 } else { v };
+    if v.is_nan() {
+        return "0".to_owned();
+    }
+    let finite = if v.is_infinite() {
+        if v.is_sign_positive() {
+            f64::from(f32::MAX)
+        } else {
+            -f64::from(f32::MAX)
+        }
+    } else {
+        v
+    };
+    if finite.abs() >= 1e15 {
+        let exp = finite.abs().log10().floor() as i32;
+        let mantissa = finite / 10.0_f64.powi(exp);
+        let sign = if exp >= 0 { "+" } else { "-" };
+        return format!("{mantissa:.5}e{sign}{:02}", exp.abs());
+    }
+    let clean = if finite.abs() < 1e-9 { 0.0 } else { finite };
     let rounded = (clean * 10_000.0).round() / 10_000.0;
     if (rounded - rounded.round()).abs() < 1e-6 {
         format!("{}", rounded.round() as i64)

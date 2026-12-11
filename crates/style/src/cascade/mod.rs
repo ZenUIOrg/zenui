@@ -914,6 +914,8 @@ mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
 #[cfg(test)]
+mod resolve_root_cause_tests;
+#[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]
 mod tests;

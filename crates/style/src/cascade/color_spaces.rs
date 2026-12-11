@@ -123,7 +123,7 @@ impl EvaluatedColor {
                 channels,
                 alpha,
             } => {
-                let a = alpha.unwrap_or(0.0).clamp(0.0, 1.0);
+                let a = sanitize_bounded(alpha.unwrap_or(0.0), 0.0, 1.0);
                 let c0 = channels[0].unwrap_or(0.0);
                 let c1 = channels[1].unwrap_or(0.0);
                 let c2 = channels[2].unwrap_or(0.0);
@@ -135,11 +135,7 @@ impl EvaluatedColor {
                         channel_to_byte(a),
                     ),
                     EvalColorSpace::Hsl => {
-                        let (r, g, b) = hsl_to_srgb(
-                            c0,
-                            (c1 / 100.0).clamp(0.0, 1.0),
-                            (c2 / 100.0).clamp(0.0, 1.0),
-                        );
+                        let (r, g, b) = hsl_to_srgb(c0, c1 / 100.0, c2 / 100.0);
                         ColorRgba::new(
                             channel_to_byte(r),
                             channel_to_byte(g),
@@ -148,11 +144,7 @@ impl EvaluatedColor {
                         )
                     }
                     EvalColorSpace::Hwb => {
-                        let (r, g, b) = hwb_to_srgb(
-                            c0,
-                            (c1 / 100.0).clamp(0.0, 1.0),
-                            (c2 / 100.0).clamp(0.0, 1.0),
-                        );
+                        let (r, g, b) = hwb_to_srgb(c0, c1 / 100.0, c2 / 100.0);
                         ColorRgba::new(
                             channel_to_byte(r),
                             channel_to_byte(g),
@@ -188,7 +180,7 @@ impl EvaluatedColor {
     /// Alpha 通道（保留 `None` 缺失语义）。
     pub(crate) fn alpha_opt(self) -> Option<f64> {
         match self {
-            Self::Color { alpha, .. } => alpha.map(|a| a.clamp(0.0, 1.0)),
+            Self::Color { alpha, .. } => alpha.map(|a| sanitize_bounded(a, 0.0, 1.0)),
             Self::System(_, rgba) => Some(f64::from(rgba.alpha()) / 255.0),
         }
     }
@@ -222,7 +214,7 @@ impl EvaluatedColor {
                 let rb = channel_to_byte(channels[0].unwrap_or(0.0));
                 let gb = channel_to_byte(channels[1].unwrap_or(0.0));
                 let bb = channel_to_byte(channels[2].unwrap_or(0.0));
-                let a = alpha.unwrap_or(0.0).clamp(0.0, 1.0);
+                let a = sanitize_bounded(alpha.unwrap_or(0.0), 0.0, 1.0);
                 if (a - 1.0).abs() < 1e-4 {
                     format!("rgb({rb}, {gb}, {bb})")
                 } else {
@@ -317,7 +309,25 @@ fn fmt_opt_pct_channel(v: Option<f64>) -> String {
     }
 }
 
+pub(crate) fn sanitize_bounded(v: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_nan() { lo } else { v.clamp(lo, hi) }
+}
+
+pub(crate) fn sanitize_non_neg(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v.max(0.0) }
+}
+
 pub(crate) fn fmt_color_float(v: f64) -> String {
+    if v.is_nan() {
+        return "0".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_positive() {
+            "calc(infinity)".to_owned()
+        } else {
+            "calc(-infinity)".to_owned()
+        };
+    }
     let clean = if v.abs() < 1e-7 { 0.0 } else { v };
     let s = format!("{clean:.6}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
@@ -350,6 +360,9 @@ pub(crate) const fn color_space_css_name(space: ColorSpace) -> &'static str {
 }
 
 pub(crate) fn normalize_hue(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
     let m = deg.rem_euclid(360.0);
     if (m - 360.0).abs() < 1e-9 || m.abs() < 1e-9 {
         0.0
@@ -530,7 +543,7 @@ pub(crate) fn to_space_components(
         ColorSpace::Oklch => {
             let (l, oa, ob) = to_oklab_xyz(c);
             let ch = oa.hypot(ob);
-            let h = if ch < 1e-6 {
+            let h = if ch < 1e-4 {
                 None
             } else {
                 Some(normalize_hue(ob.atan2(oa).to_degrees()))
@@ -544,7 +557,8 @@ pub(crate) fn to_space_components(
         ColorSpace::Lch => {
             let (l, la, lb) = to_lab_xyz(c);
             let ch = la.hypot(lb);
-            let h = if ch < 1e-6 {
+            // Bradford D65->D50 浮点残差在纯白处约为 `1.03e-5`，阈值 `1e-3` 确保中性灰/纯白色相置 `none`。
+            let h = if ch < 1e-3 {
                 None
             } else {
                 Some(normalize_hue(lb.atan2(la).to_degrees()))
@@ -596,18 +610,14 @@ pub(crate) fn from_space_components(
             if c.iter().any(Option::is_none) || alpha.is_none() {
                 return EvaluatedColor::Color {
                     space: EvalColorSpace::Hsl,
-                    channels: [
-                        c[0].map(normalize_hue),
-                        c[1].map(|v| v.clamp(0.0, 100.0)),
-                        c[2].map(|v| v.clamp(0.0, 100.0)),
-                    ],
+                    channels: [c[0].map(normalize_hue), c[1], c[2]],
                     alpha,
                 };
             }
             let (r, g, b) = hsl_to_srgb(
                 c[0].unwrap_or(0.0),
-                (c[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-                (c[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+                c[1].unwrap_or(0.0) / 100.0,
+                c[2].unwrap_or(0.0) / 100.0,
             );
             EvaluatedColor::Color {
                 space: EvalColorSpace::Srgb,
@@ -619,18 +629,14 @@ pub(crate) fn from_space_components(
             if c.iter().any(Option::is_none) || alpha.is_none() {
                 return EvaluatedColor::Color {
                     space: EvalColorSpace::Hwb,
-                    channels: [
-                        c[0].map(normalize_hue),
-                        c[1].map(|v| v.clamp(0.0, 100.0)),
-                        c[2].map(|v| v.clamp(0.0, 100.0)),
-                    ],
+                    channels: [c[0].map(normalize_hue), c[1], c[2]],
                     alpha,
                 };
             }
             let (r, g, b) = hwb_to_srgb(
                 c[0].unwrap_or(0.0),
-                (c[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-                (c[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+                c[1].unwrap_or(0.0) / 100.0,
+                c[2].unwrap_or(0.0) / 100.0,
             );
             EvaluatedColor::Color {
                 space: EvalColorSpace::Srgb,
@@ -640,7 +646,7 @@ pub(crate) fn from_space_components(
         }
         ColorSpace::Oklch | ColorSpace::Lch => EvaluatedColor::Color {
             space: EvalColorSpace::from_css_space(space),
-            channels: [c[0], c[1].map(|v| v.max(0.0)), c[2].map(normalize_hue)],
+            channels: [c[0], c[1].map(sanitize_non_neg), c[2].map(normalize_hue)],
             alpha,
         },
         _ => EvaluatedColor::Color {
@@ -674,11 +680,7 @@ pub(crate) fn to_xyz_d65_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
                     decode_srgb_channel(c2),
                 ),
                 EvalColorSpace::Hsl => {
-                    let (r, g, b) = hsl_to_srgb(
-                        c0,
-                        (c1 / 100.0).clamp(0.0, 1.0),
-                        (c2 / 100.0).clamp(0.0, 1.0),
-                    );
+                    let (r, g, b) = hsl_to_srgb(c0, c1 / 100.0, c2 / 100.0);
                     linear_srgb_to_xyz_d65(
                         decode_srgb_channel(r),
                         decode_srgb_channel(g),
@@ -686,11 +688,7 @@ pub(crate) fn to_xyz_d65_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
                     )
                 }
                 EvalColorSpace::Hwb => {
-                    let (r, g, b) = hwb_to_srgb(
-                        c0,
-                        (c1 / 100.0).clamp(0.0, 1.0),
-                        (c2 / 100.0).clamp(0.0, 1.0),
-                    );
+                    let (r, g, b) = hwb_to_srgb(c0, c1 / 100.0, c2 / 100.0);
                     linear_srgb_to_xyz_d65(
                         decode_srgb_channel(r),
                         decode_srgb_channel(g),
@@ -835,8 +833,8 @@ pub(crate) fn to_srgb_rgb(c: EvaluatedColor) -> (f64, f64, f64) {
             ..
         } => hsl_to_srgb(
             channels[0].unwrap_or(0.0),
-            (channels[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-            (channels[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+            channels[1].unwrap_or(0.0) / 100.0,
+            channels[2].unwrap_or(0.0) / 100.0,
         ),
         EvaluatedColor::Color {
             space: EvalColorSpace::Hwb,
@@ -844,8 +842,8 @@ pub(crate) fn to_srgb_rgb(c: EvaluatedColor) -> (f64, f64, f64) {
             ..
         } => hwb_to_srgb(
             channels[0].unwrap_or(0.0),
-            (channels[1].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-            (channels[2].unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+            channels[1].unwrap_or(0.0) / 100.0,
+            channels[2].unwrap_or(0.0) / 100.0,
         ),
         EvaluatedColor::System(_, rgba) => (
             f64::from(rgba.0[0]) / 255.0,
@@ -1119,17 +1117,21 @@ pub(crate) fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
     let min = r.min(g).min(b);
     let l = (max + min) / 2.0;
     let d = max - min;
-    if d.abs() < 1e-9 {
+    if d.abs() < 1e-9 || l.abs() < 1e-9 || (l - 1.0).abs() < 1e-9 {
         return (None, 0.0, l);
     }
-    let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let h = if (max - r).abs() < 1e-9 {
+    let mut h = if (max - r).abs() < 1e-9 {
         60.0 * (((g - b) / d) % 6.0)
     } else if (max - g).abs() < 1e-9 {
         60.0 * ((b - r) / d + 2.0)
     } else {
         60.0 * ((r - g) / d + 4.0)
     };
+    let mut s = (max - l) / l.min(1.0 - l);
+    if s < 0.0 {
+        s = -s;
+        h += 180.0;
+    }
     (Some(normalize_hue(h)), s, l)
 }
 

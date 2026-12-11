@@ -23,17 +23,20 @@ const MAX_MATCH_STEPS: usize = 65_536;
 
 struct MatchBudget {
     remaining: usize,
+    exhausted: bool,
 }
 
 impl MatchBudget {
     const fn new() -> Self {
         Self {
             remaining: MAX_MATCH_STEPS,
+            exhausted: false,
         }
     }
 
     fn take_step(&mut self) -> bool {
         if self.remaining == 0 {
+            self.exhausted = true;
             return false;
         }
         self.remaining -= 1;
@@ -50,7 +53,7 @@ pub(crate) fn match_selector_list(
     let mut best: Option<CascadeSpecificity> = None;
     for sel in &list.selectors {
         let mut budget = MatchBudget::new();
-        if match_complex_for_subject(sel, facts, env, &mut budget) {
+        if match_complex_for_subject(sel, facts, env, &mut budget) && !budget.exhausted {
             let spec = CascadeSpecificity::from_css(sel.specificity());
             best = Some(best.map_or(spec, |prev| prev.max(spec)));
         }
@@ -250,11 +253,11 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::OnlyChild
             | PseudoClass::FirstOfType
             | PseudoClass::LastOfType
-            | PseudoClass::OnlyOfType => true,
-            PseudoClass::NthChild(ab)
-            | PseudoClass::NthLastChild(ab)
-            | PseudoClass::NthOfType(ab)
-            | PseudoClass::NthLastOfType(ab) => ab.matches(1),
+            | PseudoClass::OnlyOfType
+            | PseudoClass::NthChild(_)
+            | PseudoClass::NthLastChild(_)
+            | PseudoClass::NthOfType(_)
+            | PseudoClass::NthLastOfType(_) => false,
             PseudoClass::Scope => true,
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
@@ -302,9 +305,16 @@ fn match_simple_in_tree(
                 let resolved = resolve_node_direction(tree, node_id, env.direction);
                 dir_matches(*dir, resolved)
             }
-            PseudoClass::Not(list) => !list
-                .iter()
-                .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget)),
+            PseudoClass::Not(list) => {
+                let any_matched = list
+                    .iter()
+                    .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget));
+                // 步数预算耗尽时必须 fail-closed，绝不因取反翻转为假阳性命中。
+                if budget.exhausted {
+                    return false;
+                }
+                !any_matched
+            }
             PseudoClass::Is(list) | PseudoClass::Where(list) => list
                 .iter()
                 .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget)),
@@ -689,13 +699,32 @@ fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
     false
 }
 
-/// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取当前主体元素的局部书写方向提示。
-pub(crate) fn resolve_facts_direction_hint(facts: &Facts) -> Option<CascadeDirection> {
+/// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取书写方向提示；
+/// 当 `walk_ancestors` 为 `true` 时，对树内节点沿祖先链向上查找（与 `:dir()` 语义一致）。
+pub(crate) fn resolve_facts_direction_hint(
+    facts: &Facts,
+    walk_ancestors: bool,
+) -> Option<CascadeDirection> {
     match &facts.inner {
         FactsInner::Standalone(node) => resolve_single_node_direction(node),
-        FactsInner::InTree { tree, node } => tree
-            .tree_node(*node)
-            .and_then(|t| resolve_single_node_direction(&t.facts)),
+        FactsInner::InTree { tree, node } => {
+            if !walk_ancestors {
+                return tree
+                    .tree_node(*node)
+                    .and_then(|t| resolve_single_node_direction(&t.facts));
+            }
+            let mut cursor = Some(*node);
+            while let Some(id) = cursor {
+                let Some(t_node) = tree.tree_node(id) else {
+                    break;
+                };
+                if let Some(dir) = resolve_single_node_direction(&t_node.facts) {
+                    return Some(dir);
+                }
+                cursor = t_node.parent;
+            }
+            None
+        }
     }
 }
 

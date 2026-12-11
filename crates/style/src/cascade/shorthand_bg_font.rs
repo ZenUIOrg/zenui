@@ -2,11 +2,12 @@
 
 use zenui_css::value::{CssValue, ListSeparator};
 
+use super::calc_eval::EvalQty;
 use super::property::StandardProperty;
 use super::shorthand::space_items;
 use super::shorthand_expand::{
-    is_color_val, is_length_or_pct_val, is_length_unit, is_non_neg_length_or_pct_val,
-    slice_to_css_value,
+    calc_eval_kind, is_color_val, is_length_or_pct_val, is_length_unit,
+    is_non_neg_length_or_pct_val, slice_to_css_value,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,14 +110,97 @@ pub(crate) fn normalize_position_1_or_2(items: &[CssValue]) -> Option<(CssValue,
     }
 }
 
+/// 将 1~4 记号 `<position>` 归一化为 `(x, y)` 轴分量（支持 3/4 记号边偏移如 `right 10px bottom 20px`）。
+pub(crate) fn normalize_position_1_to_4(items: &[CssValue]) -> Option<(CssValue, CssValue)> {
+    let make_edge_offset = |edge: &CssValue, off: &CssValue| CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![edge.clone(), off.clone()],
+    };
+    match items {
+        [_] | [_, _] => normalize_position_1_or_2(items),
+        [a, b, c] => {
+            let (ka, kb, kc) = (
+                classify_position_item(a)?,
+                classify_position_item(b)?,
+                classify_position_item(c)?,
+            );
+            match (ka, kb, kc) {
+                (
+                    PosAxisKind::HorizKw,
+                    PosAxisKind::LengthPct,
+                    PosAxisKind::VertKw | PosAxisKind::Center,
+                ) => Some((make_edge_offset(a, b), position_kw_to_pct(c))),
+                (
+                    PosAxisKind::VertKw,
+                    PosAxisKind::LengthPct,
+                    PosAxisKind::HorizKw | PosAxisKind::Center,
+                ) => Some((position_kw_to_pct(c), make_edge_offset(a, b))),
+                (
+                    PosAxisKind::HorizKw | PosAxisKind::Center,
+                    PosAxisKind::VertKw,
+                    PosAxisKind::LengthPct,
+                ) => Some((position_kw_to_pct(a), make_edge_offset(b, c))),
+                (
+                    PosAxisKind::VertKw | PosAxisKind::Center,
+                    PosAxisKind::HorizKw,
+                    PosAxisKind::LengthPct,
+                ) => Some((make_edge_offset(b, c), position_kw_to_pct(a))),
+                _ => None,
+            }
+        }
+        [a, b, c, d] => {
+            let (ka, kb, kc, kd) = (
+                classify_position_item(a)?,
+                classify_position_item(b)?,
+                classify_position_item(c)?,
+                classify_position_item(d)?,
+            );
+            match (ka, kb, kc, kd) {
+                (
+                    PosAxisKind::HorizKw,
+                    PosAxisKind::LengthPct,
+                    PosAxisKind::VertKw,
+                    PosAxisKind::LengthPct,
+                ) => Some((make_edge_offset(a, b), make_edge_offset(c, d))),
+                (
+                    PosAxisKind::VertKw,
+                    PosAxisKind::LengthPct,
+                    PosAxisKind::HorizKw,
+                    PosAxisKind::LengthPct,
+                ) => Some((make_edge_offset(c, d), make_edge_offset(a, b))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn expand_background_position(
-    items: &[CssValue],
+    value: &CssValue,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
     use StandardProperty as P;
-    let (x, y) = normalize_position_1_or_2(items)?;
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
+    }
+    let mut xs = Vec::with_capacity(layers.len());
+    let mut ys = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let items = space_items(layer);
+        let (x, y) = normalize_position_1_to_4(&items)?;
+        xs.push(x);
+        ys.push(y);
+    }
     Some(vec![
-        (P::BackgroundPositionX, x),
-        (P::BackgroundPositionY, y),
+        (P::BackgroundPositionX, wrap_comma_layers(xs)),
+        (P::BackgroundPositionY, wrap_comma_layers(ys)),
     ])
 }
 
@@ -132,7 +216,7 @@ struct BackgroundLayerValues {
     attachment: CssValue,
 }
 
-fn wrap_comma_layers(mut items: Vec<CssValue>) -> CssValue {
+pub(super) fn wrap_comma_layers(mut items: Vec<CssValue>) -> CssValue {
     if items.len() == 1 {
         items.pop().unwrap()
     } else {
@@ -315,11 +399,23 @@ fn parse_single_background_layer(
             }
             seen_pos = true;
             let pos_start = i;
-            i += 1;
-            if i < items.len() && is_bg_position_item(&items[i]) {
-                i += 1;
+            let mut max_pos_end = i + 1;
+            while max_pos_end < items.len()
+                && max_pos_end - pos_start < 4
+                && is_bg_position_item(&items[max_pos_end])
+            {
+                max_pos_end += 1;
             }
-            let (px, py) = normalize_position_1_or_2(&items[pos_start..i])?;
+            // 最长合法 `<position>` 前缀匹配（支持 1~4 记号如 `right 10px bottom 20px / cover`）。
+            let mut chosen = None;
+            for end in (pos_start + 1..=max_pos_end).rev() {
+                if let Some((px, py)) = normalize_position_1_to_4(&items[pos_start..end]) {
+                    chosen = Some((end, px, py));
+                    break;
+                }
+            }
+            let (end, px, py) = chosen?;
+            i = end;
             pos_x = px;
             pos_y = py;
             if matches!(items.get(i), Some(CssValue::Delim('/'))) {
@@ -371,7 +467,7 @@ fn is_font_size_token(v: &CssValue) -> bool {
             value.is_finite() && *value >= 0.0 && is_length_unit(unit)
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
-        CssValue::Calc(_) => true,
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
             "xx-small"
@@ -389,13 +485,45 @@ fn is_font_size_token(v: &CssValue) -> bool {
     }
 }
 
+pub(crate) fn is_forbidden_family_ident(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+    )
+}
+
 fn is_valid_single_family_entry(v: &CssValue) -> bool {
     match v {
-        CssValue::String(_) | CssValue::Ident(_) => true,
+        CssValue::String(_) => true,
+        CssValue::Ident(s) => !is_forbidden_family_ident(s),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
-        } => !items.is_empty() && items.iter().all(|i| matches!(i, CssValue::Ident(_))),
+        } => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|i| matches!(i, CssValue::Ident(s) if !is_forbidden_family_ident(s)))
+        }
+        _ => false,
+    }
+}
+
+fn is_oblique_angle_token(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit }
+            if value.is_finite()
+                && matches!(
+                    unit,
+                    zenui_css::value::Unit::Deg
+                        | zenui_css::value::Unit::Rad
+                        | zenui_css::value::Unit::Turn
+                        | zenui_css::value::Unit::Grad
+                ) =>
+        {
+            true
+        }
+        CssValue::Calc(_) => matches!(calc_eval_kind(v), Some(EvalQty::Deg(_))),
         _ => false,
     }
 }
@@ -429,17 +557,40 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
     let mut seen_weight = false;
     let mut seen_stretch = false;
     let mut seen_variant = false;
+    let mut normal_count = 0usize;
 
-    for item in &first_items[..size_idx] {
+    let prefix = &first_items[..size_idx];
+    let mut idx = 0usize;
+    while idx < prefix.len() {
+        let item = &prefix[idx];
         match item {
             CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
-                "normal" => {}
-                "italic" | "oblique" => {
+                "normal" => {
+                    normal_count += 1;
+                }
+                "italic" => {
                     if seen_style {
                         return None;
                     }
                     seen_style = true;
                     style = item.clone();
+                }
+                "oblique" => {
+                    if seen_style {
+                        return None;
+                    }
+                    seen_style = true;
+                    if let Some(next) = prefix.get(idx + 1)
+                        && is_oblique_angle_token(next)
+                    {
+                        style = CssValue::List {
+                            separator: ListSeparator::Space,
+                            items: vec![item.clone(), next.clone()],
+                        };
+                        idx += 1;
+                    } else {
+                        style = item.clone();
+                    }
                 }
                 "bold" | "bolder" | "lighter" => {
                     if seen_weight {
@@ -471,8 +622,23 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
                 seen_weight = true;
                 weight = item.clone();
             }
+            CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Number(_))) => {
+                if seen_weight {
+                    return None;
+                }
+                seen_weight = true;
+                weight = item.clone();
+            }
             _ => return None,
         }
+        idx += 1;
+    }
+    let used_slots = usize::from(seen_style)
+        + usize::from(seen_weight)
+        + usize::from(seen_stretch)
+        + usize::from(seen_variant);
+    if normal_count + used_slots > 4 {
+        return None;
     }
 
     let size = first_items[size_idx].clone();

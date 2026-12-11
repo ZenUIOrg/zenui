@@ -4,14 +4,17 @@ use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
 
-use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_css_number, format_css_px};
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, format_css_number,
+    format_css_px,
+};
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    BlendModeVal, ComputedStyle, ContainerTypeVal, CursorVal, FontSmoothingVal, FontStyleVal,
-    HyphensVal, ImageRenderingVal, ListStylePositionVal, ObjectFitVal, OverflowWrapVal,
-    PointerEventsVal, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
-    TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
-    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
+    ComputedStyle, ContainerTypeVal, CursorVal, FontSmoothingVal, HyphensVal, ImageRenderingVal,
+    ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
+    ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
+    TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
+    WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::decl_validate_fn::{is_valid_cursor, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
@@ -19,16 +22,18 @@ use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
 use super::resolve_apply_eval::{
     effects_mut, eval_background_attachment_list, eval_background_box_list, eval_background_image,
-    eval_background_repeat_list, eval_bg_position_axis, eval_border_style, eval_border_width,
-    eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size,
-    eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height, eval_lp,
-    eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_text_decoration_line, eval_text_shadow, eval_time_seconds, eval_transform_origin,
-    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
-    format_number_or_ident, format_timing_fn, format_value_with_lengths,
+    eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_border_style,
+    eval_border_width, eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size,
+    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
+    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
+    eval_scroll_snap_type, eval_text_decoration_line, eval_text_shadow, eval_time_seconds,
+    eval_transform_origin, eval_transform_text, eval_translate, format_comma_ident_list,
+    format_font_family, format_number_or_ident, format_timing_fn, format_value_with_lengths,
 };
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust};
+use super::types::{
+    FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentageOrAuto,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_typography_and_effects(
@@ -93,19 +98,13 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontStyle => {
-            let CssValue::Ident(s) = value else {
+            let Some((fs, txt)) = eval_font_style(value, calc_ctx) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.font_style = match lower.as_str() {
-                "normal" => FontStyleVal::Normal,
-                "italic" => FontStyleVal::Italic,
-                "oblique" => FontStyleVal::Oblique,
-                _ => return Ok(None),
-            };
+            style.text.font_style = fs;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: txt,
             }
         }
         P::FontStretch => {
@@ -127,10 +126,10 @@ pub(crate) fn apply_typography_and_effects(
                     let Some(EvalQty::Percent(p)) = eval_css_qty(value, calc_ctx) else {
                         return Ok(None);
                     };
-                    if !p.is_finite() || (p < 0.0 && !is_calc) {
+                    if !is_calc && (!p.is_finite() || p < 0.0) {
                         return Ok(None);
                     }
-                    p.max(0.0)
+                    css_clamp_non_neg_unbounded(p)
                 }
             };
             style.text.font_stretch = FixedPercent::from_f64_percent(pct);
@@ -213,6 +212,7 @@ pub(crate) fn apply_typography_and_effects(
                 "right" => TextAlignVal::Right,
                 "center" => TextAlignVal::Center,
                 "justify" => TextAlignVal::Justify,
+                "match-parent" => TextAlignVal::Start,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -240,6 +240,7 @@ pub(crate) fn apply_typography_and_effects(
                 "uppercase" => TextTransformVal::Uppercase,
                 "lowercase" => TextTransformVal::Lowercase,
                 "capitalize" => TextTransformVal::Capitalize,
+                "full-width" | "full-size-kana" => TextTransformVal::None,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -291,8 +292,15 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TextDecorationThickness | P::TextUnderlineOffset => {
-            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
-                return Ok(None);
+            let (v, txt) = if prop == P::TextDecorationThickness
+                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font"))
+            {
+                (LengthPercentageOrAuto::Auto, "from-font".to_owned())
+            } else {
+                let Some(pair) = eval_lp_or_auto(value, calc_ctx, false) else {
+                    return Ok(None);
+                };
+                pair
             };
             if prop == P::TextDecorationThickness {
                 style.text.text_decoration_thickness = v;
@@ -364,6 +372,7 @@ pub(crate) fn apply_typography_and_effects(
                 "break-all" => WordBreakVal::BreakAll,
                 "keep-all" => WordBreakVal::KeepAll,
                 "auto-phrase" => WordBreakVal::AutoPhrase,
+                "break-word" => WordBreakVal::Normal,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -406,16 +415,16 @@ pub(crate) fn apply_typography_and_effects(
         P::TabSize => {
             let is_calc = matches!(value, CssValue::Calc(_));
             match eval_css_qty(value, calc_ctx) {
-                Some(EvalQty::Number(n)) if n.is_finite() && (n >= 0.0 || is_calc) => {
-                    let clamped = n.max(0.0);
+                Some(EvalQty::Number(n)) if is_calc || (n.is_finite() && n >= 0.0) => {
+                    let clamped = css_clamp_non_neg_unbounded(n);
                     style.text.tab_size = TabSizeVal::Number(FixedFactor::from_f64(clamped));
                     AppliedOutcome {
                         color: None,
                         css_text: format_css_number(clamped),
                     }
                 }
-                Some(EvalQty::Px(px)) if px.is_finite() && (px >= 0.0 || is_calc) => {
-                    let clamped = px.max(0.0);
+                Some(EvalQty::Px(px)) if is_calc || (px.is_finite() && px >= 0.0) => {
+                    let clamped = css_clamp_non_neg_unbounded(px);
                     style.text.tab_size = TabSizeVal::Px(FixedPx::from_f64_px(clamped));
                     AppliedOutcome {
                         color: None,
@@ -565,7 +574,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BackgroundPositionX | P::BackgroundPositionY => {
-            let Some((lp, txt)) = eval_bg_position_axis(value, calc_ctx) else {
+            let Some((lp, txt)) =
+                eval_bg_position_axis(value, calc_ctx, prop == P::BackgroundPositionX)
+            else {
                 return Ok(None);
             };
             if prop == P::BackgroundPositionX {
@@ -613,27 +624,18 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BackgroundBlendMode | P::MixBlendMode => {
-            let CssValue::Ident(s) = value else {
+            let is_bg = prop == P::BackgroundBlendMode;
+            let Some((v, txt)) = eval_blend_mode_list(value, is_bg, !is_bg) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            let v = match lower.as_str() {
-                "normal" => BlendModeVal::Normal,
-                "multiply" => BlendModeVal::Multiply,
-                "screen" => BlendModeVal::Screen,
-                "overlay" => BlendModeVal::Overlay,
-                "darken" => BlendModeVal::Darken,
-                "lighten" => BlendModeVal::Lighten,
-                _ => return Ok(None),
-            };
-            if prop == P::BackgroundBlendMode {
+            if is_bg {
                 style.paint.background_blend_mode = v;
             } else {
                 effects_mut(style).mix_blend_mode = v;
             }
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: txt,
             }
         }
         P::BackgroundSize => {
@@ -685,7 +687,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TransformOrigin => {
-            let (origin, txt) = eval_transform_origin(value, calc_ctx);
+            let Some((origin, txt)) = eval_transform_origin(value, calc_ctx) else {
+                return Ok(None);
+            };
             effects_mut(style).transform_origin = origin;
             AppliedOutcome {
                 color: None,
@@ -725,7 +729,8 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TransitionDuration | P::TransitionDelay | P::AnimationDuration | P::AnimationDelay => {
-            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx) else {
+            let non_neg = matches!(prop, P::TransitionDuration | P::AnimationDuration);
+            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg) else {
                 return Ok(None);
             };
             let eff = effects_mut(style);
@@ -881,8 +886,9 @@ pub(crate) fn apply_typography_and_effects(
             };
             let lower = s.to_ascii_lowercase();
             style.props.pointer_events = match lower.as_str() {
-                "auto" => PointerEventsVal::Auto,
                 "none" => PointerEventsVal::None,
+                "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
+                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEventsVal::Auto,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -915,8 +921,8 @@ pub(crate) fn apply_typography_and_effects(
             style.props.resize = match lower.as_str() {
                 "none" => ResizeVal::None,
                 "both" => ResizeVal::Both,
-                "horizontal" => ResizeVal::Horizontal,
-                "vertical" => ResizeVal::Vertical,
+                "horizontal" | "inline" => ResizeVal::Horizontal,
+                "vertical" | "block" => ResizeVal::Vertical,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -1161,6 +1167,7 @@ pub(crate) fn apply_typography_and_effects(
                             | "and"
                             | "not"
                             | "or"
+                            | "default"
                             | "initial"
                             | "inherit"
                             | "unset"
@@ -1185,7 +1192,9 @@ pub(crate) fn apply_typography_and_effects(
             };
             let lower = s.to_ascii_lowercase();
             style.props.image_rendering = match lower.as_str() {
-                "auto" => ImageRenderingVal::Auto,
+                "auto" | "smooth" | "high-quality" | "-webkit-optimize-contrast" => {
+                    ImageRenderingVal::Auto
+                }
                 "crisp-edges" => ImageRenderingVal::CrispEdges,
                 "pixelated" => ImageRenderingVal::Pixelated,
                 _ => return Ok(None),
@@ -1196,7 +1205,17 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ColumnCount => {
-            let txt = format_number_or_ident(value, calc_ctx);
+            let txt = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+                "auto".to_owned()
+            } else if let Some(n) = eval_integer(value, calc_ctx) {
+                let is_calc = matches!(value, CssValue::Calc(_));
+                if !is_calc && n < 1 {
+                    return Ok(None);
+                }
+                n.max(1).to_string()
+            } else {
+                return Ok(None);
+            };
             AppliedOutcome {
                 color: None,
                 css_text: txt,

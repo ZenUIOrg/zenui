@@ -3,7 +3,7 @@
 //! 所有属性分支均按 [`StandardProperty`] 穷举匹配（零 `_ => {}` 通配兜底），
 //! 确保任何新增物理长手都完整支持 CSS-wide 关键字与 IACVT 回退。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use zenui_css::parser::parse_inline_style;
@@ -662,12 +662,14 @@ pub(crate) fn apply_border_style_width_zeroing(
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,
     inherited: &Inherited,
     env: &Environment,
     used_color_scheme: ColorSchemePref,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+    current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) {
@@ -707,6 +709,10 @@ pub(crate) fn apply_forced_colors(
     }
 
     let final_fg_rgba = style.text.color;
+    let final_fg_eval = exact_colors
+        .get(&StandardProperty::Color)
+        .copied()
+        .unwrap_or_else(|| EvaluatedColor::from_rgba8(final_fg_rgba));
 
     // `background-color` 取配对反色并保留原 alpha 通道（透明底保持透明）。
     let bg_eval = exact_colors
@@ -725,8 +731,8 @@ pub(crate) fn apply_forced_colors(
         }
     }
 
-    // 边框、轮廓与文字装饰色：未显式声明（沿用初始 `currentColor`）时同步到最终前景色；
-    // 显式作者非系统色覆盖为 `CanvasText`（保留透明 alpha）；系统色与 `outline-color: auto` 保留。
+    // 边框、轮廓与文字装饰色：未显式声明或显式/简写来自 `currentColor`（如 `border: 1px solid`）时
+    // 同步到最终前景色（确保 `preserve-parent-color` 生效）；显式作者非系统色覆盖为 `CanvasText`。
     let outline_auto = style.paint.outline_color_auto;
     let border_slots = [
         (
@@ -758,10 +764,17 @@ pub(crate) fn apply_forced_colors(
         if prop == StandardProperty::OutlineColor && outline_auto {
             continue;
         }
+        let is_current_color = current_color_props.contains(&prop);
         match exact_colors.get(&prop).copied() {
             None => {
-                // 未显式声明 -> 遵循 CSS 初始值 `currentColor`（跟随最终前景色，含系统色与 preserve-parent-color）。
                 *field = final_fg_rgba;
+            }
+            Some(_) if is_current_color => {
+                *field = final_fg_rgba;
+                exact_colors.insert(prop, final_fg_eval);
+                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                    tr.value = final_fg_eval.to_css_string();
+                }
             }
             Some(eval) if eval.is_system() => {}
             Some(_) => {
@@ -776,6 +789,57 @@ pub(crate) fn apply_forced_colors(
                     }
                 }
             }
+        }
+    }
+
+    // SVG 与光标颜色（`fill`、`stroke`、`caret-color`）同样遵循强制配色调整。
+    let optional_color_slots = [
+        (StandardProperty::Fill, &mut style.paint.fill),
+        (StandardProperty::Stroke, &mut style.paint.stroke),
+        (StandardProperty::CaretColor, &mut style.paint.caret_color),
+    ];
+    for (prop, field_opt) in optional_color_slots {
+        let Some(field) = field_opt.as_mut() else {
+            continue;
+        };
+        if current_color_props.contains(&prop) {
+            *field = final_fg_rgba;
+            exact_colors.insert(prop, final_fg_eval);
+            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                tr.value = final_fg_eval.to_css_string();
+            }
+            continue;
+        }
+        if exact_colors
+            .get(&prop)
+            .copied()
+            .is_some_and(EvaluatedColor::is_system)
+        {
+            continue;
+        }
+        let alpha = field.alpha();
+        if alpha > 0 {
+            let forced_rgba = palette.canvas_text.with_alpha(alpha);
+            *field = forced_rgba;
+            let forced = EvaluatedColor::from_rgba8(forced_rgba);
+            exact_colors.insert(prop, forced);
+            if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                tr.value = forced.to_css_string();
+            }
+        }
+    }
+
+    // `accent-color` 在强制配色下（除非显式系统色）回退为 `auto`。
+    if style.paint.accent_color.is_some()
+        && !exact_colors
+            .get(&StandardProperty::AccentColor)
+            .copied()
+            .is_some_and(EvaluatedColor::is_system)
+    {
+        style.paint.accent_color = None;
+        exact_colors.remove(&StandardProperty::AccentColor);
+        if record_trace && let Some(tr) = traces.get_mut("accent-color") {
+            tr.value = "auto".to_owned();
         }
     }
 

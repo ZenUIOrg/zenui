@@ -423,7 +423,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
 }
 
 /// S01 放行绝对长度、根/元素字号（`rem`/`em`）与视口长度；依赖字体度量的单位
-/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）留待后续字体度量接入。
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）在 `CURRENT` 下留待后续字体度量接入，
+/// 在 `FULL_CASCADE` 下经 [`is_full_cascade_length_unit`] 统一放行。
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
     matches!(
         unit,
@@ -466,6 +467,16 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
                     | "dvb"
             )
     )
+}
+
+/// `FULL_CASCADE` 统一长度单位表：在 [`is_length_unit`] 基础上纳入字体度量单位（`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`），
+/// 与 `calc_eval::eval_dimension` 和媒体/容器查询共享同一权威。
+pub(super) fn is_full_cascade_length_unit(unit: &Unit) -> bool {
+    is_length_unit(unit)
+        || matches!(
+            unit,
+            Unit::Ch | Unit::Ex | Unit::Cap | Unit::Ic | Unit::Lh | Unit::Rlh
+        )
 }
 
 pub(super) fn is_angle_unit(unit: &Unit) -> bool {

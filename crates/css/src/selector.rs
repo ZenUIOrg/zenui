@@ -509,6 +509,48 @@ pub fn parse_selector_list(
     Ok(list)
 }
 
+/// 解析选择器列表，且 `:is()`/`:where()` 按非容错规则严格校验。
+///
+/// 供 `CapabilityProfile::Current` 与 `@supports selector(...)` 等需要拒绝非法分支的场景使用。
+///
+/// # Errors
+///
+/// 语法非法、`:is()`/`:where()` 为空或含非法分支时返回 [`ParseError`]。
+pub fn parse_selector_list_unforgiving(
+    input: &str,
+    profile: SelectorProfile,
+) -> Result<SelectorList, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = SelectorParser::new_with_forgiving(&tokens, profile, false, 0, false);
+    let list = parser.parse_list()?;
+    parser.skip_ws();
+    if let Some(tok) = parser.peek() {
+        return Err(ParseError::new(
+            format!("unexpected token in selector: {:?}", tok.token),
+            tok.span.offset,
+        ));
+    }
+    Ok(list)
+}
+
+/// 解析单个复杂选择器（不允许顶层逗号），且 `:is()`/`:where()` 按非容错规则严格校验。
+///
+/// 供 `@supports selector(...)` 等需要按 CSS Conditional Rules 4 非容错语义判定支持度的调用方使用。
+///
+/// # Errors
+///
+/// 语法非法、包含多个逗号分支、`:is()`/`:where()` 为空或含非法分支时返回 [`ParseError`]。
+pub fn parse_complex_selector_unforgiving(
+    input: &str,
+    profile: SelectorProfile,
+) -> Result<ComplexSelector, ParseError> {
+    let list = parse_selector_list_unforgiving(input, profile)?;
+    if list.selectors.len() != 1 {
+        return Err(ParseError::new("expected a single selector without `,`", 0));
+    }
+    Ok(list.selectors.into_iter().next().expect("checked length 1"))
+}
+
 /// 解析单个复杂选择器（不允许顶层逗号）。
 ///
 /// # Errors
@@ -564,6 +606,7 @@ struct SelectorParser<'a> {
     profile: SelectorProfile,
     in_has: bool,
     depth: usize,
+    forgiving: bool,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -573,12 +616,29 @@ impl<'a> SelectorParser<'a> {
         in_has: bool,
         depth: usize,
     ) -> Self {
+        Self::new_with_forgiving(
+            tokens,
+            profile,
+            in_has,
+            depth,
+            profile == SelectorProfile::FullCascade,
+        )
+    }
+
+    fn new_with_forgiving(
+        tokens: &'a [SpannedToken],
+        profile: SelectorProfile,
+        in_has: bool,
+        depth: usize,
+        forgiving: bool,
+    ) -> Self {
         Self {
             tokens,
             pos: 0,
             profile,
             in_has,
             depth,
+            forgiving,
         }
     }
 
@@ -1041,8 +1101,53 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub =
-                            SelectorParser::new(inner, self.profile, self.in_has, self.depth + 1);
+                        if self.forgiving && matches!(lower.as_str(), "is" | "where") {
+                            let mut surviving = Vec::new();
+                            for branch in split_top_level_commas(inner) {
+                                if branch
+                                    .iter()
+                                    .all(|t| matches!(t.token, CssToken::Whitespace))
+                                {
+                                    continue;
+                                }
+                                let mut sub = SelectorParser::new_with_forgiving(
+                                    branch,
+                                    self.profile,
+                                    self.in_has,
+                                    self.depth + 1,
+                                    true,
+                                );
+                                match sub.parse_complex() {
+                                    Ok(sel) => {
+                                        sub.skip_ws();
+                                        if sub.peek().is_none()
+                                            && !selector_contains_pseudo_element(&sel)
+                                        {
+                                            surviving.push(sel);
+                                        }
+                                    }
+                                    Err(err)
+                                        if err.message().contains("maximum depth")
+                                            || err.message().contains("combinator chain") =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            return Ok(if lower == "is" {
+                                PseudoClass::Is(surviving)
+                            } else {
+                                PseudoClass::Where(surviving)
+                            });
+                        }
+                        let mut sub = SelectorParser::new_with_forgiving(
+                            inner,
+                            self.profile,
+                            self.in_has,
+                            self.depth + 1,
+                            self.forgiving,
+                        );
                         let list = sub.parse_list()?;
                         sub.skip_ws();
                         if let Some(extra) = sub.peek() {
@@ -1086,8 +1191,13 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub =
-                            SelectorParser::new(inner, self.profile, true, self.depth + 1);
+                        let mut sub = SelectorParser::new_with_forgiving(
+                            inner,
+                            self.profile,
+                            true,
+                            self.depth + 1,
+                            self.forgiving,
+                        );
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
@@ -1196,222 +1306,7 @@ impl<'a> SelectorParser<'a> {
     }
 }
 
-fn parse_dir(tokens: &[SpannedToken], offset: usize) -> Result<TextDirection, ParseError> {
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    match non_ws.as_slice() {
-        [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("ltr") => Ok(TextDirection::Ltr),
-        [CssToken::Ident(dir)] if dir.eq_ignore_ascii_case("rtl") => Ok(TextDirection::Rtl),
-        _ => Err(ParseError::new("`:dir(…)` expects `ltr` or `rtl`", offset)),
-    }
-}
-
-fn parse_an_plus_b(tokens: &[SpannedToken], offset: usize) -> Result<AnPlusB, ParseError> {
-    // 按 CSS Syntax Level 3 `An+B` 词法产生式逐 token 匹配，避免拼接相邻数字/标识符或接受
-    // 注释拆开的负号（如 `n-1 2`、`2n-1 2`、`2/*c*/n`、`-/*c*/3`、`-/*c*/n`）。
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    let slice = &tokens[start..end];
-    if slice.is_empty() {
-        return Err(ParseError::new("empty `An+B` expression", offset));
-    }
-
-    let parse_int_raw = |raw: &str| -> Option<i32> {
-        if raw.contains(['.', 'e', 'E']) {
-            return None;
-        }
-        raw.parse::<i32>().ok()
-    };
-    let parse_signed_int = |tok: &CssToken| -> Option<i32> {
-        match tok {
-            CssToken::Number {
-                raw, is_int: true, ..
-            } if raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
-            _ => None,
-        }
-    };
-    let parse_signless_int = |tok: &CssToken| -> Option<i32> {
-        match tok {
-            CssToken::Number {
-                raw, is_int: true, ..
-            } if !raw.starts_with(['+', '-']) => raw.parse::<i32>().ok(),
-            _ => None,
-        }
-    };
-    let parse_ndashdigit = |digits: &str| -> Result<i32, ParseError> {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ParseError::new("invalid `An+B` offset digits", offset));
-        }
-        digits
-            .parse::<i32>()
-            .ok()
-            .and_then(i32::checked_neg)
-            .ok_or_else(|| ParseError::new("`An+B` offset out of range", offset))
-    };
-    let parse_tail_b = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
-        let non_ws: Vec<&CssToken> = rest
-            .iter()
-            .map(|t| &t.token)
-            .filter(|t| !matches!(t, CssToken::Whitespace))
-            .collect();
-        match non_ws.as_slice() {
-            [] => Ok(0),
-            [tok] => parse_signed_int(tok)
-                .ok_or_else(|| ParseError::new("invalid signed offset in `An+B`", offset)),
-            [CssToken::Delim('+'), tok] => parse_signless_int(tok)
-                .ok_or_else(|| ParseError::new("expected signless integer after `+`", offset)),
-            [CssToken::Delim('-'), tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
-                .ok_or_else(|| ParseError::new("expected signless integer after `-`", offset)),
-            _ => Err(ParseError::new("invalid trailing tokens in `An+B`", offset)),
-        }
-    };
-    let parse_ndash_tail = |rest: &[SpannedToken]| -> Result<i32, ParseError> {
-        let non_ws: Vec<&CssToken> = rest
-            .iter()
-            .map(|t| &t.token)
-            .filter(|t| !matches!(t, CssToken::Whitespace))
-            .collect();
-        match non_ws.as_slice() {
-            [tok] => parse_signless_int(tok)
-                .and_then(i32::checked_neg)
-                .ok_or_else(|| ParseError::new("expected signless integer after `n-`", offset)),
-            _ => Err(ParseError::new(
-                "expected signless integer after `n-`",
-                offset,
-            )),
-        }
-    };
-
-    if slice.len() == 1 {
-        match &slice[0].token {
-            CssToken::Ident(s) if s.eq_ignore_ascii_case("odd") => {
-                return Ok(AnPlusB { a: 2, b: 1 });
-            }
-            CssToken::Ident(s) if s.eq_ignore_ascii_case("even") => {
-                return Ok(AnPlusB { a: 2, b: 0 });
-            }
-            CssToken::Number {
-                raw, is_int: true, ..
-            } => {
-                let b = raw
-                    .parse::<i32>()
-                    .map_err(|_| ParseError::new("`An+B` integer out of range", offset))?;
-                return Ok(AnPlusB { a: 0, b });
-            }
-            _ => {}
-        }
-    }
-
-    match &slice[0].token {
-        CssToken::Dimension { raw, unit, .. } => {
-            let a = parse_int_raw(raw)
-                .ok_or_else(|| ParseError::new("`An+B` coefficient must be an integer", offset))?;
-            let u = unit.to_ascii_lowercase();
-            let rest = &slice[1..];
-            if u == "n" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if u == "n-" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = u.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new("invalid `An+B` dimension syntax", offset))
-        }
-        CssToken::Delim('+') => {
-            // `+` 后不得隔空白，只允许紧接无前导负号的 `n` / `n-` / `n-<digits>` 标识符。
-            let Some(SpannedToken {
-                token: CssToken::Ident(s),
-                ..
-            }) = slice.get(1)
-            else {
-                return Err(ParseError::new("invalid `+` prefix in `An+B`", offset));
-            };
-            let lower = s.to_ascii_lowercase();
-            let rest = &slice[2..];
-            if lower == "n" {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if lower == "n-" {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = lower.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a: 1,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new("invalid `+n` syntax in `An+B`", offset))
-        }
-        CssToken::Ident(s) => {
-            let lower = s.to_ascii_lowercase();
-            let (a, body) = if let Some(stripped) = lower.strip_prefix('-') {
-                (-1, stripped)
-            } else {
-                (1, lower.as_str())
-            };
-            let rest = &slice[1..];
-            if body == "n" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_tail_b(rest)?,
-                });
-            }
-            if body == "n-" {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndash_tail(rest)?,
-                });
-            }
-            if let Some(digits) = body.strip_prefix("n-")
-                && rest.is_empty()
-            {
-                return Ok(AnPlusB {
-                    a,
-                    b: parse_ndashdigit(digits)?,
-                });
-            }
-            Err(ParseError::new(
-                format!("invalid `An+B` expression `{s}`"),
-                offset,
-            ))
-        }
-        _ => Err(ParseError::new(
-            "invalid `An+B` syntax in `:nth-*()`",
-            offset,
-        )),
-    }
-}
+use crate::selector_an_plus_b::{parse_an_plus_b, parse_dir, split_top_level_commas};
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {
     sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())

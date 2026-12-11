@@ -9,7 +9,7 @@ use zenui_css::at_rule::{
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
-    parse_selector_list,
+    parse_selector_list, parse_selector_list_unforgiving,
 };
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
@@ -1173,7 +1173,12 @@ fn check_arbitrary_variant(
 
     matrix.check_selector_css(trimmed, true)?;
     if in_has {
-        let list = parse_selector_list(trimmed, SelectorProfile::FullCascade).map_err(|_| {
+        let list = if matrix.profile() == CapabilityProfile::Current {
+            parse_selector_list_unforgiving(trimmed, SelectorProfile::FullCascade)
+        } else {
+            parse_selector_list(trimmed, SelectorProfile::FullCascade)
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 format!("[{selector}]"),
                 CapabilityStatus::Unsupported {

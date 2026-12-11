@@ -4,7 +4,7 @@
 //! 不包含浮点字段。[`Inherited`] 严格限定于遵循 CSS 继承语义的属性与可继承自定义
 //! 属性，确保后续按节点剪枝继承失效时不会出现误标脏。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub use super::computed_enums::*;
@@ -528,6 +528,8 @@ pub struct ComputedStyle {
     pub(crate) color_css: Option<Arc<str>>,
     /// 若 `color` 为 CSS Color 4 系统色，则保留系统色语义以在 `forced-colors` 下正确继承与配对。
     pub(crate) color_system: Option<CascadeSystemColor>,
+    /// 已包含系统 `text_scale` 缩放的自定义属性集合（防止 `font-size: var(--fs)` 二次缩放）。
+    pub(crate) text_scaled_custom: Option<Arc<BTreeSet<CustomPropId>>>,
 }
 
 impl ComputedStyle {
@@ -626,6 +628,8 @@ pub struct Inherited {
     pub(crate) color_css: Option<Arc<str>>,
     /// 父级 `color` 若为系统色，沿继承链保留系统色语义。
     pub(crate) color_system: Option<CascadeSystemColor>,
+    /// 沿树继承且已含 `text_scale` 缩放的自定义属性集合。
+    pub(crate) text_scaled_custom: Option<Arc<BTreeSet<CustomPropId>>>,
 }
 
 impl Default for Inherited {
@@ -684,6 +688,7 @@ impl Inherited {
             custom_props: None,
             color_css: None,
             color_system: None,
+            text_scaled_custom: None,
         }
     }
 
@@ -707,6 +712,18 @@ impl Inherited {
                 values: merged_custom,
             }))
         };
+        let text_scaled_custom = parent.text_scaled_custom.as_ref().and_then(|set| {
+            let kept: BTreeSet<CustomPropId> = set
+                .iter()
+                .copied()
+                .filter(|id| {
+                    custom_props
+                        .as_ref()
+                        .is_some_and(|cp| cp.values.contains_key(id))
+                })
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
         Self {
             color: parent.text.color,
             direction: parent.props.direction,
@@ -751,6 +768,7 @@ impl Inherited {
             custom_props,
             color_css: parent.color_css.clone(),
             color_system: parent.color_system,
+            text_scaled_custom,
         }
     }
 }

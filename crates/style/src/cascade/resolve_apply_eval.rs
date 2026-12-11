@@ -5,8 +5,8 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_round_to_i32, eval_css_qty, format_css_number, format_css_px,
-    format_length_percentage,
+    CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
+    eval_css_qty, format_css_number, format_css_px, format_length_percentage,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
@@ -14,12 +14,15 @@ use super::computed::{
     Effects, FontVariantNumericFlags, TextDecorationLineFlags, TextShadowLayer,
 };
 use super::facts::Facts;
+use super::property::StandardProperty;
 pub(crate) use super::resolve_apply_bg::{
     eval_background_attachment_list, eval_background_box_list, eval_background_image,
-    eval_background_repeat_list, eval_bg_position_axis, eval_object_position_value,
+    eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_font_style,
+    eval_object_position_value,
 };
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
+use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{
     DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
     LengthPercentageOrAuto, MathLengthId, SizeValue,
@@ -43,7 +46,7 @@ pub(crate) fn eval_integer(value: &CssValue, ctx: &CalcContext) -> Option<i32> {
         }
         CssValue::Calc(_) => {
             let n = eval_css_qty(value, ctx)?.to_number()?;
-            css_round_to_i32(n)
+            Some(css_saturate_i32(n))
         }
         _ => None,
     }
@@ -175,18 +178,29 @@ pub(crate) fn eval_aspect_ratio(
             (*numerator, *denominator)
         }
         [a, CssValue::Delim('/'), b] => {
-            let n = eval_css_qty(a, ctx)?.to_number()?;
-            let d = eval_css_qty(b, ctx)?.to_number()?;
-            if !n.is_finite() || n <= 0.0 || !d.is_finite() || d <= 0.0 {
-                return None;
-            }
-            (n, d)
+            let eval_part = |v: &CssValue| -> Option<f64> {
+                let is_calc = matches!(v, CssValue::Calc(_));
+                let val = eval_css_qty(v, ctx)?.to_number()?;
+                if is_calc {
+                    Some(css_clamp_non_neg_unbounded(val))
+                } else if val.is_finite() && val > 0.0 {
+                    Some(val)
+                } else {
+                    None
+                }
+            };
+            (eval_part(a)?, eval_part(b)?)
         }
         [single] => {
-            let n = eval_css_qty(single, ctx)?.to_number()?;
-            if !n.is_finite() || n <= 0.0 {
+            let is_calc = matches!(single, CssValue::Calc(_));
+            let val = eval_css_qty(single, ctx)?.to_number()?;
+            let n = if is_calc {
+                css_clamp_non_neg_unbounded(val)
+            } else if val.is_finite() && val > 0.0 {
+                val
+            } else {
                 return None;
-            }
+            };
             (n, 1.0)
         }
         _ => return None,
@@ -250,47 +264,73 @@ pub(crate) fn eval_border_style(
     Some((v, lower))
 }
 
-pub(crate) fn eval_align(
+/// 单一真源对齐属性解析器（供 `decl_validate`、`place-*` 简写与 `resolve_apply` 共同复用）。
+pub(crate) fn eval_align_for_prop(
+    prop: StandardProperty,
     value: &CssValue,
-    allow_auto: bool,
-    allow_self_pos: bool,
-    allow_space: bool,
-    allow_lr: bool,
 ) -> Option<(AlignVal, String)> {
-    let raw = serialize_css_value_raw(value).to_ascii_lowercase();
-    let mut parts: Vec<&str> = raw.split_ascii_whitespace().collect();
-    if parts.is_empty() {
+    use StandardProperty as P;
+    let (allow_auto, allow_self_pos, allow_space, allow_lr, allow_legacy) = match prop {
+        P::AlignContent => (false, false, true, false, false),
+        P::JustifyContent => (false, false, true, true, false),
+        P::AlignItems => (false, true, false, false, false),
+        P::JustifyItems => (false, true, false, true, true),
+        P::AlignSelf => (true, true, false, false, false),
+        P::JustifySelf => (true, true, false, true, false),
+        _ => return None,
+    };
+    let items: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        CssValue::List { .. } | CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() || items.len() > 2 {
         return None;
     }
-    // 处理可选溢出对齐前缀 `safe` / `unsafe` 与 `justify-items` 的 `legacy` 修饰符。
+    let mut parts: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        parts.push(s.to_ascii_lowercase());
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    if allow_legacy {
+        match refs.as_slice() {
+            ["legacy"] => return Some((AlignVal::Normal, "legacy".to_owned())),
+            ["legacy", dir @ ("left" | "right" | "center")]
+            | [dir @ ("left" | "right" | "center"), "legacy"] => {
+                let v = match *dir {
+                    "left" => AlignVal::Left,
+                    "right" => AlignVal::Right,
+                    _ => AlignVal::Center,
+                };
+                return Some((v, format!("legacy {dir}")));
+            }
+            _ => {}
+        }
+    }
+    let raw = refs.join(" ");
     let mut has_overflow_mod = false;
-    if matches!(parts[0], "safe" | "unsafe") {
-        if parts.len() != 2 {
+    let tail: &[&str] = if matches!(refs.first(), Some(&"safe" | &"unsafe")) {
+        if refs.len() != 2 {
             return None;
         }
         has_overflow_mod = true;
-        parts.remove(0);
-    } else if parts[0] == "legacy" && allow_lr && allow_self_pos && !allow_auto {
-        if parts.len() == 1 {
-            return Some((AlignVal::Normal, raw));
-        }
-        if parts.len() == 2 && matches!(parts[1], "left" | "right" | "center") {
-            let v = match parts[1] {
-                "left" => AlignVal::Left,
-                "right" => AlignVal::Right,
-                _ => AlignVal::Center,
-            };
-            return Some((v, raw));
-        }
-        return None;
-    }
-    let val = match parts.as_slice() {
+        &refs[1..]
+    } else {
+        refs.as_slice()
+    };
+    let val = match tail {
         ["normal"] if !has_overflow_mod => AlignVal::Normal,
         ["auto"] if allow_auto && !has_overflow_mod => AlignVal::Auto,
         ["stretch"] if !has_overflow_mod => AlignVal::Stretch,
         ["center"] => AlignVal::Center,
-        ["start" | "flow-start"] => AlignVal::Start,
-        ["end" | "flow-end"] => AlignVal::End,
+        ["start"] => AlignVal::Start,
+        ["end"] => AlignVal::End,
         ["self-start"] if allow_self_pos => AlignVal::SelfStart,
         ["self-end"] if allow_self_pos => AlignVal::SelfEnd,
         ["flex-start"] => AlignVal::FlexStart,
@@ -318,6 +358,7 @@ pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(Fix
             "large" => 18.0,
             "x-large" => 24.0,
             "xx-large" => 32.0,
+            "xxx-large" => 48.0,
             "smaller" => {
                 return Some((
                     FixedPx::from_f64_px(ctx.elem_font_size_px / 1.2),
@@ -384,13 +425,10 @@ pub(crate) fn eval_font_weight(
     }
     let is_calc = matches!(value, CssValue::Calc(_));
     let n = eval_css_qty(value, ctx)?.to_number()?;
-    if !n.is_finite() {
+    if !is_calc && (!n.is_finite() || !(1.0..=1000.0).contains(&n)) {
         return None;
     }
-    if !(1.0..=1000.0).contains(&n) && !is_calc {
-        return None;
-    }
-    Some(n.clamp(1.0, 1000.0).round() as u16)
+    Some(css_clamp_f64(n, 1.0, 1000.0).round() as u16)
 }
 
 pub(crate) fn eval_font_variant_numeric(
@@ -502,6 +540,7 @@ pub(crate) fn eval_text_decoration_line(
             "underline" => flags = flags.union(TextDecorationLineFlags::UNDERLINE),
             "overline" => flags = flags.union(TextDecorationLineFlags::OVERLINE),
             "line-through" => flags = flags.union(TextDecorationLineFlags::LINE_THROUGH),
+            "blink" => {}
             _ => return None,
         }
         parts.push(lower);
@@ -537,18 +576,28 @@ pub(crate) fn eval_box_shadow(
         let mut inset = false;
         let mut lengths: Vec<(f64, bool)> = Vec::new();
         let mut color = None;
+        let mut len_ended = false;
         for tok in tokens {
             if matches!(tok, CssValue::Ident(s) if s.eq_ignore_ascii_case("inset")) {
                 if inset {
                     return None;
                 }
                 inset = true;
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
             } else if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+                if len_ended {
+                    return None;
+                }
                 lengths.push((px, matches!(tok, CssValue::Calc(_))));
             } else if color.is_none()
                 && let Some(c) = eval_css_color(tok, color_ctx)
             {
                 color = Some(c);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
             } else {
                 return None;
             }
@@ -616,13 +665,20 @@ pub(crate) fn eval_text_shadow(
         };
         let mut lengths: Vec<(f64, bool)> = Vec::new();
         let mut color = None;
+        let mut len_ended = false;
         for tok in tokens {
             if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+                if len_ended {
+                    return None;
+                }
                 lengths.push((px, matches!(tok, CssValue::Calc(_))));
             } else if color.is_none()
                 && let Some(c) = eval_css_color(tok, color_ctx)
             {
                 color = Some(c);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
             } else {
                 return None;
             }
@@ -741,13 +797,20 @@ pub(crate) fn eval_filter_list(
                 };
                 let mut lengths: Vec<(f64, bool)> = Vec::new();
                 let mut color = None;
+                let mut len_ended = false;
                 for tok in tokens {
                     if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
+                        if len_ended {
+                            return None;
+                        }
                         lengths.push((px, matches!(tok, CssValue::Calc(_))));
                     } else if color.is_none()
                         && let Some(c) = eval_css_color(tok, color_ctx)
                     {
                         color = Some(c);
+                        if !lengths.is_empty() {
+                            len_ended = true;
+                        }
                     } else {
                         return None;
                     }
@@ -792,15 +855,33 @@ pub(crate) fn eval_translate(
             separator: ListSeparator::Space,
             items,
         } => items.as_slice(),
+        CssValue::List { .. } | CssValue::Empty => return None,
         other => std::slice::from_ref(other),
     };
-    let (x, x_txt) = eval_lp(items.first()?, ctx, false)?;
+    if items.is_empty() || items.len() > 3 {
+        return None;
+    }
+    let (x, x_txt) = eval_lp(&items[0], ctx, false)?;
     let (y, y_txt) = if let Some(second) = items.get(1) {
         eval_lp(second, ctx, false)?
     } else {
         (LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())
     };
-    let txt = if y == LengthPercentage::Px(FixedPx::ZERO) && items.len() <= 2 {
+    let z_opt = if let Some(third) = items.get(2) {
+        let z_px = eval_css_qty(third, ctx)?.to_px()?;
+        Some(z_px)
+    } else {
+        None
+    };
+    let txt = if let Some(z_px) = z_opt {
+        if z_px.abs() >= 1e-9 {
+            format!("{x_txt} {y_txt} {}", format_css_px(z_px))
+        } else if y == LengthPercentage::Px(FixedPx::ZERO) {
+            x_txt
+        } else {
+            format!("{x_txt} {y_txt}")
+        }
+    } else if y == LengthPercentage::Px(FixedPx::ZERO) {
         x_txt
     } else {
         format!("{x_txt} {y_txt}")
@@ -820,8 +901,12 @@ pub(crate) fn eval_scale(
             separator: ListSeparator::Space,
             items,
         } => items.as_slice(),
+        CssValue::List { .. } | CssValue::Empty => return None,
         other => std::slice::from_ref(other),
     };
+    if items.is_empty() || items.len() > 3 {
+        return None;
+    }
     let parse_one = |v: &CssValue| -> Option<f64> {
         match eval_css_qty(v, ctx)? {
             EvalQty::Number(n) => Some(n),
@@ -829,13 +914,27 @@ pub(crate) fn eval_scale(
             _ => None,
         }
     };
-    let sx = parse_one(items.first()?)?;
+    let sx = parse_one(&items[0])?;
     let sy = if let Some(s) = items.get(1) {
         parse_one(s)?
     } else {
         sx
     };
-    let txt = if (sx - sy).abs() < 1e-6 {
+    let sz_opt = if let Some(s) = items.get(2) {
+        Some(parse_one(s)?)
+    } else {
+        None
+    };
+    let txt = if let Some(sz) = sz_opt
+        && (sz - 1.0).abs() >= 1e-6
+    {
+        format!(
+            "{} {} {}",
+            format_css_number(sx),
+            format_css_number(sy),
+            format_css_number(sz)
+        )
+    } else if (sx - sy).abs() < 1e-6 {
         format_css_number(sx)
     } else {
         format!("{} {}", format_css_number(sx), format_css_number(sy))
@@ -853,11 +952,52 @@ pub(crate) fn eval_rotate(
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
         return Some((None, "none".to_owned()));
     }
-    let deg = eval_css_qty(value, ctx)?.to_deg()?;
-    Some((
-        Some(deg),
-        format!("{}deg", format_css_number(deg.to_f64_deg())),
-    ))
+    if let Some(deg) = eval_css_qty(value, ctx).as_ref().and_then(EvalQty::to_deg) {
+        return Some((
+            Some(deg),
+            format!("{}deg", format_css_number(deg.to_f64_deg())),
+        ));
+    }
+    let CssValue::List {
+        separator: ListSeparator::Space,
+        items,
+    } = value
+    else {
+        return None;
+    };
+    match items.as_slice() {
+        [CssValue::Ident(axis), ang] => {
+            let lower = axis.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "x" | "y" | "z") {
+                return None;
+            }
+            let deg = eval_css_qty(ang, ctx)?.to_deg()?;
+            let txt = if lower == "z" {
+                format!("{}deg", format_css_number(deg.to_f64_deg()))
+            } else {
+                format!("{lower} {}deg", format_css_number(deg.to_f64_deg()))
+            };
+            Some((Some(deg), txt))
+        }
+        [x, y, z, ang] => {
+            let nx = eval_css_qty(x, ctx)?.to_number()?;
+            let ny = eval_css_qty(y, ctx)?.to_number()?;
+            let nz = eval_css_qty(z, ctx)?.to_number()?;
+            if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+                return None;
+            }
+            let deg = eval_css_qty(ang, ctx)?.to_deg()?;
+            let txt = format!(
+                "{} {} {} {}deg",
+                format_css_number(nx),
+                format_css_number(ny),
+                format_css_number(nz),
+                format_css_number(deg.to_f64_deg())
+            );
+            Some((Some(deg), txt))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn eval_transform_text(value: &CssValue, ctx: &CalcContext) -> String {
@@ -870,78 +1010,77 @@ pub(crate) fn eval_transform_text(value: &CssValue, ctx: &CalcContext) -> String
 pub(crate) fn eval_transform_origin(
     value: &CssValue,
     ctx: &CalcContext,
-) -> (Option<(LengthPercentage, LengthPercentage)>, String) {
+) -> Option<(Option<(LengthPercentage, LengthPercentage)>, String)> {
     let items = match value {
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => items.as_slice(),
+        CssValue::List { .. } | CssValue::Empty => return None,
         other => std::slice::from_ref(other),
     };
-    let mut x = None;
-    let mut y = None;
-    for item in items {
-        if let CssValue::Ident(s) = item {
-            match s.to_ascii_lowercase().as_str() {
-                "left" => x = Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())),
-                "top" => y = Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())),
-                "center" => {
-                    if x.is_none() {
-                        x = Some((
-                            LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
-                            "50%".to_owned(),
-                        ));
-                    } else if y.is_none() {
-                        y = Some((
-                            LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
-                            "50%".to_owned(),
-                        ));
-                    }
-                }
-                "right" => {
-                    x = Some((
-                        LengthPercentage::Percent(FixedPercent::HUNDRED),
-                        "100%".to_owned(),
-                    ))
-                }
-                "bottom" => {
-                    y = Some((
-                        LengthPercentage::Percent(FixedPercent::HUNDRED),
-                        "100%".to_owned(),
-                    ))
-                }
-                _ => {}
-            }
-        } else if let Some(pair) = eval_lp(item, ctx, false) {
-            if x.is_none() {
-                x = Some(pair);
-            } else if y.is_none() {
-                y = Some(pair);
-            }
+    let (xy_slice, z_opt) = match items.len() {
+        1 | 2 => (items, None),
+        3 => (&items[..2], Some(&items[2])),
+        _ => return None,
+    };
+    let (x_val, y_val) = normalize_position_1_or_2(xy_slice)?;
+    let (xv, xt) = eval_lp(&x_val, ctx, false)?;
+    let (yv, yt) = eval_lp(&y_val, ctx, false)?;
+    let txt = if let Some(z_item) = z_opt {
+        let z_px = eval_css_qty(z_item, ctx)?.to_px()?;
+        if z_px.abs() >= 1e-9 {
+            format!("{xt} {yt} {}", format_css_px(z_px))
+        } else {
+            format!("{xt} {yt}")
         }
-    }
-    let (xv, xt) = x.unwrap_or((
-        LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
-        "50%".to_owned(),
-    ));
-    let (yv, yt) = y.unwrap_or((
-        LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0)),
-        "50%".to_owned(),
-    ));
-    (Some((xv, yv)), format!("{xt} {yt}"))
+    } else {
+        format!("{xt} {yt}")
+    };
+    Some((Some((xv, yv)), txt))
 }
 
-pub(crate) fn eval_time_seconds(value: &CssValue, ctx: &CalcContext) -> Option<(FixedMs, String)> {
-    let first = match value {
+pub(crate) fn eval_time_seconds(
+    value: &CssValue,
+    ctx: &CalcContext,
+    non_negative: bool,
+) -> Option<(FixedMs, String)> {
+    let layers: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
             items,
-        } => items.first()?,
-        other => other,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
     };
-    let ms = eval_css_qty(first, ctx)?.to_ms()?;
-    let secs = f64::from(ms.millis()) / 1000.0;
-    Some((ms, format!("{}s", format_css_number(secs))))
+    if layers.is_empty() {
+        return None;
+    }
+    let mut first_ms = None;
+    let mut parts = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let is_calc = matches!(layer, CssValue::Calc(_));
+        let EvalQty::Ms(raw_ms) = eval_css_qty(layer, ctx)? else {
+            return None;
+        };
+        if !is_calc && (!raw_ms.is_finite() || (non_negative && raw_ms < 0.0)) {
+            return None;
+        }
+        let ms_f = if non_negative {
+            css_clamp_non_neg_unbounded(raw_ms)
+        } else if raw_ms.is_nan() {
+            0.0
+        } else {
+            raw_ms
+        };
+        let ms = FixedMs::from_f64_ms(ms_f);
+        if first_ms.is_none() {
+            first_ms = Some(ms);
+        }
+        let secs = f64::from(ms.millis()) / 1000.0;
+        parts.push(format!("{}s", format_css_number(secs)));
+    }
+    Some((first_ms?, parts.join(", ")))
 }
 
 fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
@@ -975,32 +1114,95 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
 }
 
 pub(crate) fn eval_content_value(value: &CssValue, facts: &Facts) -> Option<String> {
-    match value {
-        CssValue::Ident(s) if s.eq_ignore_ascii_case("none") => Some("none".to_owned()),
-        CssValue::Ident(s) if s.eq_ignore_ascii_case("normal") => Some("normal".to_owned()),
-        CssValue::String(s) => Some(escape_css_string_literal(s)),
-        CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-            let val = eval_attr_fn_raw(args, facts)?;
-            Some(escape_css_string_literal(&val))
+    if let CssValue::Ident(s) = value {
+        let lower = s.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "none" | "normal" | "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+        ) {
+            return Some(lower);
         }
+        return None;
+    }
+    let items: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Space,
             items,
-        } => {
+        } => items.as_slice(),
+        CssValue::List { .. } | CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    // 处理可选的 `/ <alt-text>` 分隔符（CSS Content 3）。
+    let slash_pos = items.iter().position(|v| matches!(v, CssValue::Delim('/')));
+    let (main_items, alt_items) = if let Some(pos) = slash_pos {
+        if pos == 0 || pos + 1 >= items.len() {
+            return None;
+        }
+        if items[pos + 1..]
+            .iter()
+            .any(|v| matches!(v, CssValue::Delim('/')))
+        {
+            return None;
+        }
+        (&items[..pos], Some(&items[pos + 1..]))
+    } else {
+        (items, None)
+    };
+    let format_content_seq = |seq: &[CssValue]| -> Option<String> {
+        let all_string_or_attr = seq.iter().all(|item| {
+            matches!(item, CssValue::String(_))
+                || matches!(item, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("attr"))
+        });
+        if all_string_or_attr {
             let mut combined = String::new();
-            for item in items {
+            for item in seq {
                 match item {
                     CssValue::String(s) => combined.push_str(s),
                     CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                        let v = eval_attr_fn_raw(args, facts)?;
-                        combined.push_str(&v);
+                        combined.push_str(&eval_attr_fn_raw(args, facts)?);
                     }
                     _ => return None,
                 }
             }
-            Some(escape_css_string_literal(&combined))
+            return Some(escape_css_string_literal(&combined));
         }
-        _ => None,
+        let mut parts = Vec::with_capacity(seq.len());
+        for item in seq {
+            match item {
+                CssValue::String(s) => parts.push(escape_css_string_literal(s)),
+                CssValue::Ident(s)
+                    if matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+                    ) =>
+                {
+                    parts.push(s.to_ascii_lowercase());
+                }
+                CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
+                    parts.push(escape_css_string_literal(&eval_attr_fn_raw(args, facts)?));
+                }
+                CssValue::Function { name, .. }
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "counter" | "counters" | "url"
+                    ) =>
+                {
+                    parts.push(serialize_css_value_raw(item));
+                }
+                _ => return None,
+            }
+        }
+        Some(parts.join(" "))
+    };
+    let main_txt = format_content_seq(main_items)?;
+    if let Some(alt_seq) = alt_items {
+        let alt_txt = format_content_seq(alt_seq)?;
+        Some(format!("{main_txt} / {alt_txt}"))
+    } else {
+        Some(main_txt)
     }
 }
 

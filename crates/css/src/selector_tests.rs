@@ -100,6 +100,61 @@ fn combinator_chain_length_is_bounded() {
 }
 
 #[test]
+fn full_cascade_is_and_where_are_forgiving_while_not_and_unforgiving_stay_strict() {
+    // FullCascade `:is()` 与 `:where()` 丢弃非法分支并保留有效分支。
+    let is_mixed = parse_complex_selector(
+        ":is(.a, .b::before, :unknown-foo)",
+        SelectorProfile::FullCascade,
+    )
+    .expect("forgiving :is");
+    assert_eq!(is_mixed.specificity().as_array(), [0, 1, 0]);
+    match &is_mixed.head.simples[0] {
+        SimpleSelector::PseudoClass(PseudoClass::Is(list)) => assert_eq!(list.len(), 1),
+        other => panic!("expected :is(), got {other:?}"),
+    }
+
+    let where_mixed =
+        parse_complex_selector(":where(.a, .b::before)", SelectorProfile::FullCascade)
+            .expect("forgiving :where");
+    assert_eq!(where_mixed.specificity().as_array(), [0, 0, 0]);
+    match &where_mixed.head.simples[0] {
+        SimpleSelector::PseudoClass(PseudoClass::Where(list)) => assert_eq!(list.len(), 1),
+        other => panic!("expected :where(), got {other:?}"),
+    }
+
+    // 空列表或全部非法时返回合法但不命中任何元素的空列表，特异性为 0。
+    for empty_like in [":is()", ":is(,)", ":is(.a::before)", ":where(.a::before)"] {
+        let parsed = parse_complex_selector(empty_like, SelectorProfile::FullCascade)
+            .expect("empty forgiving selector");
+        assert_eq!(parsed.specificity().as_array(), [0, 0, 0]);
+    }
+
+    // `:not()`、受限档位与非容错入口保持严格校验。
+    assert!(parse_complex_selector(":not(.a, .b::before)", SelectorProfile::FullCascade).is_err());
+    assert!(parse_complex_selector(":is(.a, :unknown-foo)", SelectorProfile::Restricted).is_err());
+    assert!(
+        parse_complex_selector_unforgiving(":is(.a, :unknown-foo)", SelectorProfile::FullCascade)
+            .is_err()
+    );
+    assert!(parse_complex_selector_unforgiving(":is()", SelectorProfile::FullCascade).is_err());
+    assert!(
+        parse_complex_selector_unforgiving(":is(.a, .b)", SelectorProfile::FullCascade).is_ok()
+    );
+
+    // 嵌套深度上限仍不可被容错解析静默吞掉。
+    let mut deep = ".a".to_owned();
+    for _ in 0..=MAX_SELECTOR_DEPTH {
+        deep = format!(":is({deep})");
+    }
+    let err = parse_complex_selector(&deep, SelectorProfile::FullCascade).unwrap_err();
+    assert!(
+        err.message().contains("maximum depth"),
+        "expected depth error, got: {}",
+        err.message()
+    );
+}
+
+#[test]
 fn full_cascade_parses_webkit_details_marker() {
     let sel = parse_complex_selector(".m *::-webkit-details-marker", SelectorProfile::FullCascade)
         .unwrap();

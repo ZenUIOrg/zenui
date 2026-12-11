@@ -10,7 +10,7 @@ use zenui_css::at_rule::{
 };
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::parser::{RuleCondition, parse_inline_style};
-use zenui_css::value::{CssValue, Unit};
+use zenui_css::value::CssValue;
 
 use super::capability::{CapabilityMatrix, CapabilityProfile};
 use super::decl_validate::is_valid_full_cascade_decl;
@@ -84,11 +84,11 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
         return matrix.evaluate_supports(cond);
     }
     cond.evaluate(&full_cascade_supports_decl, &|sel| {
-        zenui_css::selector::parse_selector_list(
+        zenui_css::selector::parse_complex_selector_unforgiving(
             sel,
             zenui_css::selector::SelectorProfile::FullCascade,
         )
-        .is_ok_and(|list| list.selectors.len() == 1)
+        .is_ok()
     })
 }
 
@@ -103,7 +103,7 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         return is_balanced_custom_value(value);
     }
     let val_trimmed = value.trim();
-    if val_trimmed.is_empty() {
+    if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
         return false;
     }
     let decl_text = format!("{prop_trimmed}: {val_trimmed}");
@@ -387,61 +387,20 @@ fn eval_container_condition(
     }
 }
 
-/// 媒体/容器查询中的长度换算：`rem`/`em` 始终按未乘 `text_scale` 的初始根字号计算（ADR-0075）。
+/// 媒体/容器查询中的长度换算：`rem`/`em` 始终按未乘 `text_scale` 的初始根字号计算（ADR-0075），
+/// 直接复用 `calc_eval::eval_css_qty` 单一长度单位表。
 fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
     let base_rem = env.initial_root_font_size.to_f64_px();
-    match value {
-        CssValue::Number(v) if *v == 0.0 => Some(0.0),
-        CssValue::Dimension { value: v, unit } => match unit {
-            Unit::Px => Some(*v),
-            Unit::Pt => Some(*v * (96.0 / 72.0)),
-            Unit::Rem | Unit::Em => Some(*v * base_rem),
-            Unit::Vw | Unit::Dvw | Unit::Svw | Unit::Lvw => {
-                Some(*v * env.viewport_width.to_f64_px() / 100.0)
-            }
-            Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
-                Some(*v * env.viewport_height.to_f64_px() / 100.0)
-            }
-            Unit::Other(u) => match u.to_ascii_lowercase().as_str() {
-                "in" => Some(*v * 96.0),
-                "cm" => Some(*v * (96.0 / 2.54)),
-                "mm" => Some(*v * (96.0 / 25.4)),
-                "pc" => Some(*v * 16.0),
-                "q" => Some(*v * (96.0 / 101.6)),
-                "vmin" | "svmin" | "lvmin" | "dvmin" => Some(
-                    *v * env
-                        .viewport_width
-                        .to_f64_px()
-                        .min(env.viewport_height.to_f64_px())
-                        / 100.0,
-                ),
-                "vmax" | "svmax" | "lvmax" | "dvmax" => Some(
-                    *v * env
-                        .viewport_width
-                        .to_f64_px()
-                        .max(env.viewport_height.to_f64_px())
-                        / 100.0,
-                ),
-                "vi" | "svi" | "lvi" | "dvi" => Some(*v * env.viewport_width.to_f64_px() / 100.0),
-                "vb" | "svb" | "lvb" | "dvb" => Some(*v * env.viewport_height.to_f64_px() / 100.0),
-                _ => None,
-            },
-            _ => None,
-        },
-        CssValue::Calc(expr) => {
-            let ctx = super::calc_eval::CalcContext {
-                root_font_size_px: base_rem,
-                elem_font_size_px: base_rem,
-                viewport_width_px: env.viewport_width.to_f64_px(),
-                viewport_height_px: env.viewport_height.to_f64_px(),
-                text_scale: 1.0,
-                scale_absolute_lengths: false,
-                percent_basis_px: None,
-            };
-            super::calc_eval::eval_calc_to_px(expr, &ctx)
-        }
-        _ => None,
-    }
+    let ctx = super::calc_eval::CalcContext {
+        root_font_size_px: base_rem,
+        elem_font_size_px: base_rem,
+        viewport_width_px: env.viewport_width.to_f64_px(),
+        viewport_height_px: env.viewport_height.to_f64_px(),
+        text_scale: 1.0,
+        scale_absolute_lengths: false,
+        percent_basis_px: None,
+    };
+    super::calc_eval::eval_css_qty(value, &ctx)?.to_px()
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {

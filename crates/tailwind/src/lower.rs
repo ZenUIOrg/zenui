@@ -727,7 +727,12 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let group_sel = substitute_amp(&iw.selector, &format!(":where({group_cls})"));
-                let combined = substitute_amp(&format!(":is({group_sel} &)"), &wrapper.selector);
+                let group_lhs = if has_top_level_comma(&group_sel) {
+                    format!(":is({group_sel})")
+                } else {
+                    group_sel
+                };
+                let combined = substitute_amp(&format!(":is({group_lhs} &)"), &wrapper.selector);
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -745,7 +750,12 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let peer_sel = substitute_amp(&iw.selector, &format!(":where({peer_cls})"));
-                let combined = substitute_amp(&format!(":is({peer_sel} ~ &)"), &wrapper.selector);
+                let peer_lhs = if has_top_level_comma(&peer_sel) {
+                    format!(":is({peer_sel})")
+                } else {
+                    peer_sel
+                };
+                let combined = substitute_amp(&format!(":is({peer_lhs} ~ &)"), &wrapper.selector);
                 let mut at_rules = wrapper.at_rules.clone();
                 at_rules.extend(iw.at_rules);
                 out.push(RuleWrapper {
@@ -803,6 +813,15 @@ fn format_not_inner_cond(selector: &str) -> String {
 fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> Vec<RuleWrapper> {
     let mut out = Vec::new();
     for iw in inner_wrappers {
+        // 不可取反的 at-rule（如 `@starting-style`）与伪元素选择器不得生成 `not-*` 规则。
+        if iw
+            .at_rules
+            .iter()
+            .any(|(name, _)| !matches!(name.as_str(), "@media" | "@supports" | "@container"))
+            || has_unquoted_double_colon(&iw.selector)
+        {
+            continue;
+        }
         // Tailwind 4.3.5 De Morgan 双分支下沉：凡内层含 `@media (hover: hover)` 的变体
         // （含 `not-hover:`、`not-group-hover:`、`not-peer-hover:`、`not-in-hover:`、`not-has-hover:`），
         // 统一产出：
@@ -895,31 +914,111 @@ fn has_top_level_comma(selector: &str) -> bool {
     false
 }
 
+/// 判定选择器串在引号与转义之外是否包含伪元素双冒号 `::`。
+fn has_unquoted_double_colon(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 判定选择器串在顶层（括号、方括号与引号外）是否包含组合符（空白、`>`、`+`、`~`）。
+fn has_top_level_combinator(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
-/// 当 `replacement` 含顶层逗号列表时按 CSS Nesting 1 包裹为 `:is(...)` 保持分组与优先级。
+/// 按 CSS Nesting Level 1 语义：当 `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置时，
+/// 将 `replacement` 包裹为 `:is(...)` 以保持分组、绑定对象与优先级一致。
 fn substitute_amp(template: &str, replacement: &str) -> String {
     if !template.contains('&') {
         return template.to_owned();
     }
-    let wrapped;
-    let rep = if has_top_level_comma(replacement) {
-        wrapped = format!(":is({replacement})");
-        wrapped.as_str()
+    if template.trim() == "&" {
+        return replacement.to_owned();
+    }
+    let has_comma = has_top_level_comma(replacement);
+    let has_comb = !has_comma && has_top_level_combinator(replacement);
+    let wrapped = if has_comma || has_comb {
+        Some(format!(":is({replacement})"))
     } else {
-        replacement
+        None
     };
-    let mut out = String::with_capacity(template.len() + rep.len());
+    let mut out = String::with_capacity(template.len() + replacement.len() + 6);
+    let mut depth = 0usize;
+    let mut at_branch_start = true;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for ch in template.chars() {
         if escaped {
             out.push(ch);
             escaped = false;
+            at_branch_start = false;
             continue;
         }
         if ch == '\\' {
             out.push(ch);
             escaped = true;
+            at_branch_start = false;
             continue;
         }
         if let Some(q) = in_quote {
@@ -927,18 +1026,43 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
             if ch == q {
                 in_quote = None;
             }
+            at_branch_start = false;
             continue;
         }
         if ch == '"' || ch == '\'' {
             in_quote = Some(ch);
             out.push(ch);
+            at_branch_start = false;
             continue;
         }
         if ch == '&' {
-            out.push_str(rep);
-        } else {
-            out.push(ch);
+            let need_wrap = has_comma || (has_comb && !(depth == 0 && at_branch_start));
+            if need_wrap {
+                out.push_str(wrapped.as_deref().unwrap_or(replacement));
+            } else {
+                out.push_str(replacement);
+            }
+            at_branch_start = false;
+            continue;
         }
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                at_branch_start = false;
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                at_branch_start = false;
+            }
+            ',' if depth == 0 => {
+                at_branch_start = true;
+            }
+            c if depth == 0 && c.is_ascii_whitespace() => {}
+            _ => {
+                at_branch_start = false;
+            }
+        }
+        out.push(ch);
     }
     out
 }

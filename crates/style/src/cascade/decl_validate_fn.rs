@@ -5,47 +5,9 @@ use zenui_css::value::{CssValue, ListSeparator};
 use super::calc_eval::{EvalQty, eval_css_qty};
 use super::capability_calc::space_items;
 use super::decl_validate::{
-    comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, is_lp, kw,
+    comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, kw,
 };
-use super::shorthand_bg_font::normalize_position_1_or_2;
-
-pub(super) fn is_align_val(
-    v: &CssValue,
-    allow_auto: bool,
-    allow_space: bool,
-    allow_lr: bool,
-) -> bool {
-    let Some(items) = space_items(v) else {
-        return false;
-    };
-    let tail = match items {
-        [first, rest @ ..] if kw(first, &["safe", "unsafe", "legacy"]) && !rest.is_empty() => rest,
-        slice => slice,
-    };
-    match tail {
-        [single] => {
-            kw(
-                single,
-                &[
-                    "normal",
-                    "stretch",
-                    "center",
-                    "start",
-                    "end",
-                    "self-start",
-                    "self-end",
-                    "flex-start",
-                    "flex-end",
-                    "baseline",
-                ],
-            ) || (allow_auto && kw(single, &["auto"]))
-                || (allow_space && kw(single, &["space-between", "space-around", "space-evenly"]))
-                || (allow_lr && kw(single, &["left", "right"]))
-        }
-        [first, second] => kw(first, &["first", "last"]) && kw(second, &["baseline"]),
-        _ => false,
-    }
-}
+use super::shorthand_bg_font::{is_forbidden_family_ident, normalize_position_1_to_4};
 
 pub(super) fn is_valid_single_shadow(layer: &CssValue, allow_inset_and_spread: bool) -> bool {
     let Some(items) = space_items(layer) else {
@@ -341,11 +303,17 @@ pub(super) fn is_valid_font_family(v: &CssValue) -> bool {
         return false;
     }
     entries.into_iter().all(|entry| match entry {
-        CssValue::String(_) | CssValue::Ident(_) => true,
+        CssValue::String(_) => true,
+        CssValue::Ident(s) => !is_forbidden_family_ident(s),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
-        } => !items.is_empty() && items.iter().all(|i| matches!(i, CssValue::Ident(_))),
+        } => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|i| matches!(i, CssValue::Ident(s) if !is_forbidden_family_ident(s)))
+        }
         _ => false,
     })
 }
@@ -378,32 +346,5 @@ pub(super) fn is_valid_position_value(v: &CssValue) -> bool {
     let Some(parts) = space_items(v) else {
         return false;
     };
-    match parts.len() {
-        1 | 2 => normalize_position_1_or_2(parts).is_some(),
-        3 => {
-            (kw(&parts[0], &["left", "right"])
-                && is_lp(&parts[1], false)
-                && kw(&parts[2], &["top", "bottom", "center"]))
-                || (kw(&parts[0], &["top", "bottom"])
-                    && is_lp(&parts[1], false)
-                    && kw(&parts[2], &["left", "right", "center"]))
-                || (kw(&parts[0], &["left", "right", "center"])
-                    && kw(&parts[1], &["top", "bottom"])
-                    && is_lp(&parts[2], false))
-                || (kw(&parts[0], &["top", "bottom", "center"])
-                    && kw(&parts[1], &["left", "right"])
-                    && is_lp(&parts[2], false))
-        }
-        4 => {
-            (kw(&parts[0], &["left", "right"])
-                && is_lp(&parts[1], false)
-                && kw(&parts[2], &["top", "bottom"])
-                && is_lp(&parts[3], false))
-                || (kw(&parts[0], &["top", "bottom"])
-                    && is_lp(&parts[1], false)
-                    && kw(&parts[2], &["left", "right"])
-                    && is_lp(&parts[3], false))
-        }
-        _ => false,
-    }
+    normalize_position_1_to_4(parts).is_some()
 }

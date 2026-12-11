@@ -4,10 +4,14 @@ use zenui_css::value::{
     CalcConst, CalcExpr, CalcMathArg, CssValue, CssWideKeyword, ListSeparator, Unit,
 };
 
+use super::calc_eval::{EvalQty, eval_css_qty};
+use super::capability_calc::is_full_cascade_length_unit;
 use super::color_eval::color_space_css_name;
+use super::decl_validate::dummy_calc_ctx;
 use super::property::StandardProperty;
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::{shorthand_targets, space_items};
+use super::shorthand_bg_font::wrap_comma_layers;
 use super::types::CascadeDirection;
 
 fn is_line_style_ident(v: &CssValue) -> bool {
@@ -22,10 +26,14 @@ fn is_line_style_ident(v: &CssValue) -> bool {
 }
 
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
-    !matches!(
-        unit,
-        Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad | Unit::Ms | Unit::S | Unit::Fr
-    )
+    is_full_cascade_length_unit(unit)
+}
+
+pub(super) fn calc_eval_kind(v: &CssValue) -> Option<EvalQty> {
+    if !matches!(v, CssValue::Calc(_)) {
+        return None;
+    }
+    eval_css_qty(v, &dummy_calc_ctx())
 }
 
 fn is_border_width_val(v: &CssValue) -> bool {
@@ -76,7 +84,7 @@ fn is_valid_flex_basis(v: &CssValue) -> bool {
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => true,
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
             "auto" | "content" | "min-content" | "max-content" | "fit-content"
@@ -85,10 +93,11 @@ fn is_valid_flex_basis(v: &CssValue) -> bool {
     }
 }
 
-fn is_non_neg_number(v: &CssValue) -> Option<f64> {
+fn is_flex_number_val(v: &CssValue) -> bool {
     match v {
-        CssValue::Number(n) if n.is_finite() && *n >= 0.0 => Some(*n),
-        _ => None,
+        CssValue::Number(n) => n.is_finite() && *n >= 0.0,
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_number().is_some()),
+        _ => false,
     }
 }
 
@@ -97,7 +106,7 @@ pub(super) fn is_length_or_pct_val(v: &CssValue) -> bool {
         CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
         CssValue::Percentage(p) => p.is_finite(),
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => true,
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         _ => false,
     }
 }
@@ -109,9 +118,41 @@ pub(super) fn is_non_neg_length_or_pct_val(v: &CssValue) -> bool {
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => true,
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
         _ => false,
     }
+}
+
+/// 按 CSS Box Alignment 3 拆分 1~2 个对齐分量（支持 `safe center`、`first baseline`、`legacy right` 等多记号值）。
+pub(crate) fn expand_place_shorthand(
+    items: &[CssValue],
+    first_prop: StandardProperty,
+    second_prop: StandardProperty,
+) -> Option<Vec<(StandardProperty, CssValue)>> {
+    if items.is_empty() || items.len() > 4 {
+        return None;
+    }
+    let first_len = match items.first() {
+        Some(CssValue::Ident(s))
+            if matches!(
+                s.to_ascii_lowercase().as_str(),
+                "safe" | "unsafe" | "first" | "last"
+            ) =>
+        {
+            2
+        }
+        _ => 1,
+    };
+    if items.len() < first_len {
+        return None;
+    }
+    let first_val = slice_to_css_value(&items[..first_len])?;
+    let second_val = if first_len == items.len() {
+        first_val.clone()
+    } else {
+        slice_to_css_value(&items[first_len..])?
+    };
+    Some(vec![(first_prop, first_val), (second_prop, second_val)])
 }
 
 pub(crate) fn expand_border_shorthand(
@@ -222,9 +263,9 @@ pub(crate) fn expand_flex_shorthand(
             (P::FlexBasis, auto),
         ]),
         [a] => {
-            if let Some(grow) = is_non_neg_number(a) {
+            if is_flex_number_val(a) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
+                    (P::FlexGrow, a.clone()),
                     (P::FlexShrink, CssValue::Number(1.0)),
                     (P::FlexBasis, zero_pct),
                 ])
@@ -239,25 +280,21 @@ pub(crate) fn expand_flex_shorthand(
             }
         }
         [a, b] => {
-            if let (Some(grow), Some(shrink)) = (is_non_neg_number(a), is_non_neg_number(b)) {
+            if is_flex_number_val(a) && is_flex_number_val(b) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
-                    (P::FlexShrink, CssValue::Number(shrink)),
+                    (P::FlexGrow, a.clone()),
+                    (P::FlexShrink, b.clone()),
                     (P::FlexBasis, zero_pct),
                 ])
-            } else if let Some(grow) = is_non_neg_number(a)
-                && is_valid_flex_basis(b)
-            {
+            } else if is_flex_number_val(a) && is_valid_flex_basis(b) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
+                    (P::FlexGrow, a.clone()),
                     (P::FlexShrink, CssValue::Number(1.0)),
                     (P::FlexBasis, b.clone()),
                 ])
-            } else if is_valid_flex_basis(a)
-                && let Some(grow) = is_non_neg_number(b)
-            {
+            } else if is_valid_flex_basis(a) && is_flex_number_val(b) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
+                    (P::FlexGrow, b.clone()),
                     (P::FlexShrink, CssValue::Number(1.0)),
                     (P::FlexBasis, a.clone()),
                 ])
@@ -266,20 +303,16 @@ pub(crate) fn expand_flex_shorthand(
             }
         }
         [a, b, c] => {
-            if let (Some(grow), Some(shrink)) = (is_non_neg_number(a), is_non_neg_number(b))
-                && is_valid_flex_basis(c)
-            {
+            if is_flex_number_val(a) && is_flex_number_val(b) && is_valid_flex_basis(c) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
-                    (P::FlexShrink, CssValue::Number(shrink)),
+                    (P::FlexGrow, a.clone()),
+                    (P::FlexShrink, b.clone()),
                     (P::FlexBasis, c.clone()),
                 ])
-            } else if is_valid_flex_basis(a)
-                && let (Some(grow), Some(shrink)) = (is_non_neg_number(b), is_non_neg_number(c))
-            {
+            } else if is_valid_flex_basis(a) && is_flex_number_val(b) && is_flex_number_val(c) {
                 Some(vec![
-                    (P::FlexGrow, CssValue::Number(grow)),
-                    (P::FlexShrink, CssValue::Number(shrink)),
+                    (P::FlexGrow, b.clone()),
+                    (P::FlexShrink, c.clone()),
                     (P::FlexBasis, a.clone()),
                 ])
             } else {
@@ -311,10 +344,19 @@ pub(crate) fn expand_grid_line_shorthand(
         Some(vec![(start_prop, lhs), (end_prop, rhs)])
     } else {
         let single = slice_to_css_value(items)?;
-        Some(vec![
-            (start_prop, single),
-            (end_prop, CssValue::Ident("auto".to_owned())),
-        ])
+        // CSS Grid 2：省略 `/` 时若首值为单个 `<custom-ident>`（非 `auto`/`span` 及全局关键字），
+        // 则 `end` 复写同一 `<custom-ident>`；其余形态（整数、`span`、`auto`）置为 `auto`。
+        let end = match items {
+            [CssValue::Ident(s)]
+                if !s.eq_ignore_ascii_case("auto")
+                    && !s.eq_ignore_ascii_case("span")
+                    && !is_css_wide_ident(s) =>
+            {
+                single.clone()
+            }
+            _ => CssValue::Ident("auto".to_owned()),
+        };
+        Some(vec![(start_prop, single), (end_prop, end)])
     }
 }
 
@@ -345,7 +387,7 @@ pub(crate) fn expand_text_decoration(
                     seen_line_none = true;
                     lines.push(item.clone());
                 }
-                "underline" | "overline" | "line-through" => {
+                "underline" | "overline" | "line-through" | "blink" => {
                     if seen_line_none
                         || lines.iter().any(
                             |x| matches!(x, CssValue::Ident(k) if k.eq_ignore_ascii_case(&lower)),
@@ -414,51 +456,85 @@ pub(crate) fn expand_text_decoration(
 
 pub(crate) fn expand_text_wrap(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
     use StandardProperty as P;
-    let [CssValue::Ident(s)] = items else {
+    if items.is_empty() || items.len() > 2 {
         return None;
-    };
-    match s.to_ascii_lowercase().as_str() {
-        "wrap" => Some(vec![
-            (P::TextWrapMode, CssValue::Ident("wrap".to_owned())),
-            (P::TextWrapStyle, CssValue::Ident("auto".to_owned())),
-        ]),
-        "nowrap" => Some(vec![
-            (P::TextWrapMode, CssValue::Ident("nowrap".to_owned())),
-            (P::TextWrapStyle, CssValue::Ident("auto".to_owned())),
-        ]),
-        "balance" => Some(vec![
-            (P::TextWrapMode, CssValue::Ident("wrap".to_owned())),
-            (P::TextWrapStyle, CssValue::Ident("balance".to_owned())),
-        ]),
-        "pretty" => Some(vec![
-            (P::TextWrapMode, CssValue::Ident("wrap".to_owned())),
-            (P::TextWrapStyle, CssValue::Ident("pretty".to_owned())),
-        ]),
-        "stable" => Some(vec![
-            (P::TextWrapMode, CssValue::Ident("wrap".to_owned())),
-            (P::TextWrapStyle, CssValue::Ident("stable".to_owned())),
-        ]),
-        _ => None,
     }
+    let mut mode: Option<&'static str> = None;
+    let mut style: Option<&'static str> = None;
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "wrap" if mode.is_none() => mode = Some("wrap"),
+            "nowrap" if mode.is_none() => mode = Some("nowrap"),
+            "auto" if style.is_none() => style = Some("auto"),
+            "balance" if style.is_none() => style = Some("balance"),
+            "pretty" if style.is_none() => style = Some("pretty"),
+            "stable" if style.is_none() => style = Some("stable"),
+            _ => return None,
+        }
+    }
+    Some(vec![
+        (
+            P::TextWrapMode,
+            CssValue::Ident(mode.unwrap_or("wrap").to_owned()),
+        ),
+        (
+            P::TextWrapStyle,
+            CssValue::Ident(style.unwrap_or("auto").to_owned()),
+        ),
+    ])
 }
 
 pub(crate) fn expand_white_space(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
     use StandardProperty as P;
-    let [CssValue::Ident(s)] = items else {
+    if let [CssValue::Ident(s)] = items {
+        let legacy = match s.to_ascii_lowercase().as_str() {
+            "normal" => Some(("collapse", "wrap")),
+            "nowrap" => Some(("collapse", "nowrap")),
+            "pre" => Some(("preserve", "nowrap")),
+            "pre-wrap" => Some(("preserve", "wrap")),
+            "pre-line" => Some(("preserve-breaks", "wrap")),
+            "break-spaces" => Some(("break-spaces", "wrap")),
+            _ => None,
+        };
+        if let Some((collapse, mode)) = legacy {
+            return Some(vec![
+                (P::WhiteSpaceCollapse, CssValue::Ident(collapse.to_owned())),
+                (P::TextWrapMode, CssValue::Ident(mode.to_owned())),
+            ]);
+        }
+    }
+    if items.is_empty() || items.len() > 2 {
         return None;
-    };
-    let (collapse, mode) = match s.to_ascii_lowercase().as_str() {
-        "normal" => ("collapse", "wrap"),
-        "nowrap" => ("collapse", "nowrap"),
-        "pre" => ("preserve", "nowrap"),
-        "pre-wrap" => ("preserve", "wrap"),
-        "pre-line" => ("preserve-breaks", "wrap"),
-        "break-spaces" => ("break-spaces", "wrap"),
-        _ => return None,
-    };
+    }
+    let mut collapse: Option<&'static str> = None;
+    let mut mode: Option<&'static str> = None;
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "collapse" if collapse.is_none() => collapse = Some("collapse"),
+            "preserve" if collapse.is_none() => collapse = Some("preserve"),
+            "preserve-breaks" if collapse.is_none() => collapse = Some("preserve-breaks"),
+            "preserve-spaces" if collapse.is_none() => collapse = Some("preserve-spaces"),
+            "break-spaces" if collapse.is_none() => collapse = Some("break-spaces"),
+            "wrap" if mode.is_none() => mode = Some("wrap"),
+            "nowrap" if mode.is_none() => mode = Some("nowrap"),
+            _ => return None,
+        }
+    }
     Some(vec![
-        (P::WhiteSpaceCollapse, CssValue::Ident(collapse.to_owned())),
-        (P::TextWrapMode, CssValue::Ident(mode.to_owned())),
+        (
+            P::WhiteSpaceCollapse,
+            CssValue::Ident(collapse.unwrap_or("collapse").to_owned()),
+        ),
+        (
+            P::TextWrapMode,
+            CssValue::Ident(mode.unwrap_or("wrap").to_owned()),
+        ),
     ])
 }
 
@@ -486,28 +562,43 @@ fn is_css_wide_ident(s: &str) -> bool {
 pub(crate) fn expand_transition_shorthand(
     value: &CssValue,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
-    if let CssValue::List {
-        separator: ListSeparator::Comma,
-        items: layers,
-    } = value
-    {
-        if layers.is_empty() {
-            return None;
-        }
-        let mut first = None;
-        for layer in layers {
-            let parsed = parse_single_transition(&space_items(layer))?;
-            if first.is_none() {
-                first = Some(parsed);
-            }
-        }
-        return first;
+    use StandardProperty as P;
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
     }
-    parse_single_transition(&space_items(value))
+    let mut props = Vec::with_capacity(layers.len());
+    let mut durs = Vec::with_capacity(layers.len());
+    let mut timings = Vec::with_capacity(layers.len());
+    let mut delays = Vec::with_capacity(layers.len());
+    let mut behaviors = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let (p, d, t, dl, b) = parse_single_transition(&space_items(layer))?;
+        props.push(p);
+        durs.push(d);
+        timings.push(t);
+        delays.push(dl);
+        behaviors.push(b);
+    }
+    Some(vec![
+        (P::TransitionProperty, wrap_comma_layers(props)),
+        (P::TransitionDuration, wrap_comma_layers(durs)),
+        (P::TransitionTimingFunction, wrap_comma_layers(timings)),
+        (P::TransitionDelay, wrap_comma_layers(delays)),
+        (P::TransitionBehavior, wrap_comma_layers(behaviors)),
+    ])
 }
 
-fn parse_single_transition(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
-    use StandardProperty as P;
+fn parse_single_transition(
+    items: &[CssValue],
+) -> Option<(CssValue, CssValue, CssValue, CssValue, CssValue)> {
     if items.is_empty() {
         return None;
     }
@@ -545,6 +636,16 @@ fn parse_single_transition(items: &[CssValue]) -> Option<Vec<(StandardProperty, 
                 }
                 time_count += 1;
             }
+            CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Ms(_))) => {
+                if time_count == 0 {
+                    dur = item.clone();
+                } else if time_count == 1 {
+                    delay = item.clone();
+                } else {
+                    return None;
+                }
+                time_count += 1;
+            }
             _ if is_timing_fn_value(item) => {
                 if seen_timing {
                     return None;
@@ -571,40 +672,77 @@ fn parse_single_transition(items: &[CssValue]) -> Option<Vec<(StandardProperty, 
             _ => return None,
         }
     }
-    Some(vec![
-        (P::TransitionProperty, prop),
-        (P::TransitionDuration, dur),
-        (P::TransitionTimingFunction, timing),
-        (P::TransitionDelay, delay),
-        (P::TransitionBehavior, behavior),
-    ])
+    Some((prop, dur, timing, delay, behavior))
 }
 
 pub(crate) fn expand_animation_shorthand(
     value: &CssValue,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
-    if let CssValue::List {
-        separator: ListSeparator::Comma,
-        items: layers,
-    } = value
-    {
-        if layers.is_empty() {
-            return None;
-        }
-        let mut first = None;
-        for layer in layers {
-            let parsed = parse_single_animation(&space_items(layer))?;
-            if first.is_none() {
-                first = Some(parsed);
-            }
-        }
-        return first;
+    use StandardProperty as P;
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        CssValue::Empty => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
     }
-    parse_single_animation(&space_items(value))
+    let mut names = Vec::with_capacity(layers.len());
+    let mut durs = Vec::with_capacity(layers.len());
+    let mut timings = Vec::with_capacity(layers.len());
+    let mut delays = Vec::with_capacity(layers.len());
+    let mut iters = Vec::with_capacity(layers.len());
+    let mut dirs = Vec::with_capacity(layers.len());
+    let mut fills = Vec::with_capacity(layers.len());
+    let mut plays = Vec::with_capacity(layers.len());
+    let mut timelines = Vec::with_capacity(layers.len());
+    let mut r_starts = Vec::with_capacity(layers.len());
+    let mut r_ends = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let p = parse_single_animation(&space_items(layer))?;
+        names.push(p.0);
+        durs.push(p.1);
+        timings.push(p.2);
+        delays.push(p.3);
+        iters.push(p.4);
+        dirs.push(p.5);
+        fills.push(p.6);
+        plays.push(p.7);
+        timelines.push(CssValue::Ident("auto".to_owned()));
+        r_starts.push(CssValue::Ident("normal".to_owned()));
+        r_ends.push(CssValue::Ident("normal".to_owned()));
+    }
+    Some(vec![
+        (P::AnimationName, wrap_comma_layers(names)),
+        (P::AnimationDuration, wrap_comma_layers(durs)),
+        (P::AnimationTimingFunction, wrap_comma_layers(timings)),
+        (P::AnimationDelay, wrap_comma_layers(delays)),
+        (P::AnimationIterationCount, wrap_comma_layers(iters)),
+        (P::AnimationDirection, wrap_comma_layers(dirs)),
+        (P::AnimationFillMode, wrap_comma_layers(fills)),
+        (P::AnimationPlayState, wrap_comma_layers(plays)),
+        (P::AnimationTimeline, wrap_comma_layers(timelines)),
+        (P::AnimationRangeStart, wrap_comma_layers(r_starts)),
+        (P::AnimationRangeEnd, wrap_comma_layers(r_ends)),
+    ])
 }
 
-fn parse_single_animation(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
-    use StandardProperty as P;
+#[allow(clippy::type_complexity)]
+fn parse_single_animation(
+    items: &[CssValue],
+) -> Option<(
+    CssValue,
+    CssValue,
+    CssValue,
+    CssValue,
+    CssValue,
+    CssValue,
+    CssValue,
+    CssValue,
+)> {
     if items.is_empty() {
         return None;
     }
@@ -649,7 +787,24 @@ fn parse_single_animation(items: &[CssValue]) -> Option<Vec<(StandardProperty, C
                 }
                 time_count += 1;
             }
+            CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Ms(_))) => {
+                if time_count == 0 {
+                    dur = item.clone();
+                } else if time_count == 1 {
+                    delay = item.clone();
+                } else {
+                    return None;
+                }
+                time_count += 1;
+            }
             CssValue::Number(n) if n.is_finite() && *n >= 0.0 => {
+                if seen_iter {
+                    return None;
+                }
+                seen_iter = true;
+                iter_count = item.clone();
+            }
+            CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Number(_))) => {
                 if seen_iter {
                     return None;
                 }
@@ -693,19 +848,9 @@ fn parse_single_animation(items: &[CssValue]) -> Option<Vec<(StandardProperty, C
             _ => return None,
         }
     }
-    Some(vec![
-        (P::AnimationName, name),
-        (P::AnimationDuration, dur),
-        (P::AnimationTimingFunction, timing),
-        (P::AnimationDelay, delay),
-        (P::AnimationIterationCount, iter_count),
-        (P::AnimationDirection, direction),
-        (P::AnimationFillMode, fill_mode),
-        (P::AnimationPlayState, play_state),
-        (P::AnimationTimeline, CssValue::Ident("auto".to_owned())),
-        (P::AnimationRangeStart, CssValue::Ident("normal".to_owned())),
-        (P::AnimationRangeEnd, CssValue::Ident("normal".to_owned())),
-    ])
+    Some((
+        name, dur, timing, delay, iter_count, direction, fill_mode, play_state,
+    ))
 }
 
 pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
@@ -805,17 +950,17 @@ pub(crate) fn expand_columns(items: &[CssValue]) -> Option<Vec<(StandardProperty
                 seen_width = true;
                 width = item.clone();
             }
-            CssValue::Calc(_) => {
-                if !seen_width {
-                    seen_width = true;
-                    width = item.clone();
-                } else if !seen_count {
+            CssValue::Calc(_) => match calc_eval_kind(item) {
+                Some(EvalQty::Number(_)) if !seen_count => {
                     seen_count = true;
                     count = item.clone();
-                } else {
-                    return None;
                 }
-            }
+                Some(EvalQty::Px(_)) if !seen_width => {
+                    seen_width = true;
+                    width = item.clone();
+                }
+                _ => return None,
+            },
             CssValue::Ident(s) if s.eq_ignore_ascii_case("auto") => {}
             _ => return None,
         }

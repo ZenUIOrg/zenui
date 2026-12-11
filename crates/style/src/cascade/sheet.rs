@@ -225,11 +225,14 @@ impl PropertySyntax {
         parse_public_property_syntax(raw)
     }
 
-    /// 语法是否包含 `<length>` 或 `<length-percentage>`（含联合与列表乘法器），
+    /// 语法是否包含 `<length>`、`<length-percentage>` 或含长度参数的变换函数（含联合与列表乘法器），
     /// 供 `CustomResolver` 判定是否需要延迟 `em` 绝对化。
     pub(crate) fn contains_length_like(&self) -> bool {
         match self {
-            Self::Length | Self::LengthPercentage => true,
+            Self::Length
+            | Self::LengthPercentage
+            | Self::TransformFunction
+            | Self::TransformList => true,
             Self::Union(branches) => branches.iter().any(Self::contains_length_like),
             Self::Multiplier(inner, _) => inner.contains_length_like(),
             _ => false,

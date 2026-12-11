@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
 
-use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_css_number, format_css_px};
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, format_css_number,
+    format_css_px,
+};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::computed::{
     ClearVal, ComputedStyle, DisplayVal, FlexDirectionVal, FlexWrapVal, FloatVal, GridAutoFlowVal,
@@ -13,12 +16,12 @@ use super::computed::{
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{
-    eval_align, eval_aspect_ratio, eval_border_style, eval_border_width, eval_integer, eval_lp,
-    eval_lp_or_auto, eval_size, format_grid_value,
+    eval_align_for_prop, eval_aspect_ratio, eval_border_style, eval_border_width, eval_integer,
+    eval_lp, eval_lp_or_auto, eval_size, format_grid_value,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedFactor, FixedPx, LengthPercentage};
+use super::types::{FixedFactor, FixedPx, LengthPercentage, SizeValue};
 
 /// 单条长手属性的应用结果。
 pub(crate) struct AppliedOutcome {
@@ -268,8 +271,15 @@ pub(crate) fn apply_standard_longhand(
 
         // --- Sizing ---
         P::Width | P::Height | P::MinWidth | P::MinHeight | P::FlexBasis => {
-            let Some((sz, txt)) = eval_size(value, calc_ctx, false) else {
-                return Ok(None);
+            let (sz, txt) = if prop == P::FlexBasis
+                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("content"))
+            {
+                (SizeValue::Auto, "content".to_owned())
+            } else {
+                let Some(pair) = eval_size(value, calc_ctx, false) else {
+                    return Ok(None);
+                };
+                pair
             };
             match prop {
                 P::Width => style.layout.width = sz,
@@ -440,10 +450,10 @@ pub(crate) fn apply_standard_longhand(
             else {
                 return Ok(None);
             };
-            if !n.is_finite() || (n < 0.0 && !is_calc) {
+            if !is_calc && (!n.is_finite() || n < 0.0) {
                 return Ok(None);
             }
-            let clamped = n.max(0.0);
+            let clamped = css_clamp_non_neg_unbounded(n);
             let f = FixedFactor::from_f64(clamped);
             if prop == P::FlexGrow {
                 style.layout.flex_grow = f;
@@ -461,18 +471,7 @@ pub(crate) fn apply_standard_longhand(
         | P::JustifyContent
         | P::JustifyItems
         | P::JustifySelf => {
-            let (allow_auto, allow_self_pos, allow_space, allow_lr) = match prop {
-                P::AlignContent => (false, false, true, false),
-                P::JustifyContent => (false, false, true, true),
-                P::AlignItems => (false, true, false, false),
-                P::JustifyItems => (false, true, false, true),
-                P::AlignSelf => (true, true, false, false),
-                P::JustifySelf => (true, true, false, true),
-                _ => (false, false, false, false),
-            };
-            let Some((al, txt)) =
-                eval_align(value, allow_auto, allow_self_pos, allow_space, allow_lr)
-            else {
+            let Some((al, txt)) = eval_align_for_prop(prop, value) else {
                 return Ok(None);
             };
             match prop {
@@ -554,16 +553,17 @@ pub(crate) fn apply_standard_longhand(
         }
         P::GridAutoFlow => {
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            style.layout.grid_auto_flow = match txt.as_str() {
-                "row" => GridAutoFlowVal::Row,
-                "column" => GridAutoFlowVal::Column,
-                "row dense" | "dense" => GridAutoFlowVal::RowDense,
-                "column dense" => GridAutoFlowVal::ColumnDense,
+            let (val, canon) = match txt.as_str() {
+                "row" => (GridAutoFlowVal::Row, "row"),
+                "column" => (GridAutoFlowVal::Column, "column"),
+                "row dense" | "dense row" | "dense" => (GridAutoFlowVal::RowDense, "row dense"),
+                "column dense" | "dense column" => (GridAutoFlowVal::ColumnDense, "column dense"),
                 _ => return Ok(None),
             };
+            style.layout.grid_auto_flow = val;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: canon.to_owned(),
             }
         }
         P::GridTemplateColumns
@@ -699,7 +699,12 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::Fill | P::Stroke => {
-            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+            if let CssValue::Ident(s) = value
+                && matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "none" | "context-fill" | "context-stroke"
+                )
+            {
                 if prop == P::Fill {
                     style.paint.fill = None;
                 } else {
@@ -707,7 +712,18 @@ pub(crate) fn apply_standard_longhand(
                 }
                 AppliedOutcome {
                     color: None,
-                    css_text: "none".to_owned(),
+                    css_text: s.to_ascii_lowercase(),
+                }
+            } else if matches!(value, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
+            {
+                if prop == P::Fill {
+                    style.paint.fill = None;
+                } else {
+                    style.paint.stroke = None;
+                }
+                AppliedOutcome {
+                    color: None,
+                    css_text: serialize_css_value_raw(value),
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 if prop == P::Fill {
@@ -724,11 +740,13 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::StrokeWidth => {
-            let (lp, txt) = if let CssValue::Number(n) = value {
-                if !n.is_finite() || *n < 0.0 {
+            let is_calc = matches!(value, CssValue::Calc(_));
+            let (lp, txt) = if let Some(EvalQty::Number(n)) = eval_css_qty(value, calc_ctx) {
+                if !is_calc && (!n.is_finite() || n < 0.0) {
                     return Ok(None);
                 }
-                let px = FixedPx::from_f64_px(*n);
+                let clamped = css_clamp_non_neg_unbounded(n);
+                let px = FixedPx::from_f64_px(clamped);
                 (LengthPercentage::Px(px), format_css_px(px.to_f64_px()))
             } else {
                 let Some(res) = eval_lp(value, calc_ctx, true) else {

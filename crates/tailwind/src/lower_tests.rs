@@ -615,3 +615,350 @@ fn comma_arbitrary_variant_wraps_parent_in_is_and_before_hover_keeps_base_conten
     .unwrap();
     assert_eq!(tr_before_hover.computed_value("content"), "\"\"");
 }
+
+#[test]
+fn rc5_css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflicts() {
+    use zenui_style::cascade::{ElementTree, SizeValue};
+
+    let mut ds = DesignSystem::new();
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    // 1. 复合变体组合符包装：`in-[.card]:peer-checked:p-4`、`in-[.card]:in-[.theme]:p-4`、
+    //    `[&>div]:peer-checked:p-4`、`[&>div]:group-hover:p-4`、`[&_a]:[.active&]:p-4`、
+    //    `group-[&.a,&.b]:p-4`、`peer-[&.a,&.b]:p-4`、`[&_a::before,&_b]:hover:p-4`。
+    let classes = [
+        "in-[.card]:peer-checked:p-4",
+        "in-[.card]:in-[.theme]:p-4",
+        "[&>div]:peer-checked:p-4",
+        "[&>div]:group-hover:p-4",
+        "[&_a]:[.active&]:p-4",
+        "group-[&.a,&.b]:p-4",
+        "peer-[&.a,&.b]:p-4",
+        "[&_a::before,&_b]:hover:p-4",
+        "max-w-prose",
+    ];
+    let lowered = ds.lower_candidates(&classes).expect("lower rc5 classes");
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // (a) `in-[.card]:peer-checked:p-4`：`.peer:checked` 应是 `.cls` 的兄节点而非 `.card` 的兄节点。
+    let mut t1 = ElementTree::new();
+    let card = t1.add_node(None, NodeFacts::new("div").with_classes(["card"]));
+    let _peer = t1.add_node(
+        Some(card),
+        NodeFacts::new("input")
+            .with_classes(["peer"])
+            .with_states(PseudoStateFlags::CHECKED),
+    );
+    let target = t1.add_node(
+        Some(card),
+        NodeFacts::new("div").with_classes(["in-[.card]:peer-checked:p-4"]),
+    );
+    let t1 = Arc::new(t1);
+    let tr1 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(t1, target),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr1.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // (b) `in-[.card]:in-[.theme]:p-4` 在 `<.card><.theme><.cls/></.theme></.card>` 上必须命中。
+    let mut t2 = ElementTree::new();
+    let c2 = t2.add_node(None, NodeFacts::new("div").with_classes(["card"]));
+    let th2 = t2.add_node(Some(c2), NodeFacts::new("div").with_classes(["theme"]));
+    let tgt2 = t2.add_node(
+        Some(th2),
+        NodeFacts::new("div").with_classes(["in-[.card]:in-[.theme]:p-4"]),
+    );
+    let t2 = Arc::new(t2);
+    let tr2 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(t2, tgt2),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr2.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // (c) `[&>div]:group-hover:p-4` 当 `.group:hover` 就是外层节点自身时，子 `div` 必须命中；
+    //     `[&>div]:peer-checked:p-4` 要求 `.peer:checked` 是子 `div` 的兄节点而非外层容器的兄节点。
+    let mut t3 = ElementTree::new();
+    let root3 = t3.add_node(None, NodeFacts::new("div"));
+    // 即使外层容器旁有 `.peer:checked`，子 `div` 若自身无 `.peer:checked` 兄节点，也不得命中 `[&>div]:peer-checked:p-4`。
+    let _outer_peer = t3.add_node(
+        Some(root3),
+        NodeFacts::new("input")
+            .with_classes(["peer"])
+            .with_states(PseudoStateFlags::CHECKED),
+    );
+    let g3_peer_only = t3.add_node(
+        Some(root3),
+        NodeFacts::new("div").with_classes(["[&>div]:peer-checked:p-4"]),
+    );
+    let div_no_peer = t3.add_node(Some(g3_peer_only), NodeFacts::new("div"));
+    let _inner_peer = t3.add_node(
+        Some(g3_peer_only),
+        NodeFacts::new("input")
+            .with_classes(["peer"])
+            .with_states(PseudoStateFlags::CHECKED),
+    );
+    let div_with_peer = t3.add_node(Some(g3_peer_only), NodeFacts::new("div"));
+
+    let g3 = t3.add_node(
+        Some(root3),
+        NodeFacts::new("div")
+            .with_classes(["group", "[&>div]:group-hover:p-4"])
+            .with_states(PseudoStateFlags::HOVER),
+    );
+    let child_div = t3.add_node(Some(g3), NodeFacts::new("div"));
+    let t3 = Arc::new(t3);
+    let tr3_group = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&t3), child_div),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr3_group.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    let tr3_no_peer = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&t3), div_no_peer),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr3_no_peer.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO),
+        "`[&>div]:peer-checked:p-4` must NOT match when `.peer:checked` is sibling of outer host"
+    );
+    let tr3_with_peer = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(t3, div_with_peer),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr3_with_peer.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16)),
+        "`[&>div]:peer-checked:p-4` must match when `.peer:checked` is sibling of inner `div`"
+    );
+
+    // (d) `[&_a]:[.active&]:p-4` 检查 `.active` 在 `<a>` 上，而非祖先容器上。
+    let mut t4 = ElementTree::new();
+    let host4 = t4.add_node(
+        None,
+        NodeFacts::new("div").with_classes(["active", "[&_a]:[.active&]:p-4"]),
+    );
+    let a_plain = t4.add_node(Some(host4), NodeFacts::new("a"));
+    let a_active = t4.add_node(Some(host4), NodeFacts::new("a").with_classes(["active"]));
+    let t4 = Arc::new(t4);
+    let tr4_plain = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&t4), a_plain),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let tr4_active = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(t4, a_active),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr4_plain.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+    assert_eq!(
+        tr4_active.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // (e) `group-[&.a,&.b]:p-4` 与 `peer-[&.a,&.b]:p-4` 绝不让第一分支脱钩命中 `.group.a` 自身。
+    let mut t5 = ElementTree::new();
+    let root5 = t5.add_node(None, NodeFacts::new("div"));
+    let grp_a = t5.add_node(
+        Some(root5),
+        NodeFacts::new("div").with_classes(["group", "a"]),
+    );
+    let grp_child = t5.add_node(
+        Some(grp_a),
+        NodeFacts::new("span").with_classes(["group-[&.a,&.b]:p-4"]),
+    );
+    let peer_a = t5.add_node(
+        Some(root5),
+        NodeFacts::new("div").with_classes(["peer", "a"]),
+    );
+    let peer_sib = t5.add_node(
+        Some(root5),
+        NodeFacts::new("span").with_classes(["peer-[&.a,&.b]:p-4"]),
+    );
+    let t5 = Arc::new(t5);
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&t5), grp_a),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .style
+        .layout
+        .padding
+        .top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&t5), grp_child),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .style
+        .layout
+        .padding
+        .top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&t5), peer_a),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .style
+        .layout
+        .padding
+        .top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(t5, peer_sib),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .style
+        .layout
+        .padding
+        .top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // (f) 容错 `:is()` 使 `[&_a::before,&_b]:hover:p-4` 丢弃 `a::before` 并保留 `b:hover`。
+    let mut t6 = ElementTree::new();
+    let host6 = t6.add_node(
+        None,
+        NodeFacts::new("div").with_classes(["[&_a::before,&_b]:hover:p-4"]),
+    );
+    let b_hover = t6.add_node(
+        Some(host6),
+        NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
+    );
+    let t6 = Arc::new(t6);
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(t6, b_hover),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .style
+        .layout
+        .padding
+        .top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // (g) `max-w-prose` 端到端下沉并解析为 `65ch` = `520px`。
+    let tr_prose = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["max-w-prose"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_prose.style.layout.max_width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(520)))
+    );
+
+    // 2. 不可取反变体（`not-starting:p-4`、`not-before:p-4`、`not-[&::before]:p-4`）不产出规则。
+    for bad_not in ["not-starting:p-4", "not-before:p-4", "not-[&::before]:p-4"] {
+        let out = ds.lower_candidates(&[bad_not]).expect("lower bad not");
+        assert_eq!(
+            out.sheet.rule_count(),
+            0,
+            "`{bad_not}` must not emit any CSS rule"
+        );
+    }
+
+    // 3. 冲突检测覆盖新增简写（`columns` vs `column-count`、`transition` vs `transition-duration`、`border-inline`）。
+    let c_out = ds
+        .lower_candidates(&[
+            "[columns:2]",
+            "[column-count:3]",
+            "[border-inline:1px_solid_red]",
+            "[border-inline-start-width:4px]",
+        ])
+        .expect("lower conflicts");
+    assert!(
+        c_out
+            .conflicts
+            .iter()
+            .any(|w| w.property == "column-count" && w.winner == "[column-count:3]"),
+        "expected column-count conflict, got: {:?}",
+        c_out.conflicts
+    );
+    assert!(
+        c_out.conflicts.iter().any(|w| {
+            w.property == "border-inline-start-width"
+                && w.winner == "[border-inline:1px_solid_red]"
+                && w.overridden == "[border-inline-start-width:4px]"
+                && w.completely_shadowed
+        }),
+        "expected border-inline-start-width conflict, got: {:?}",
+        c_out.conflicts
+    );
+}

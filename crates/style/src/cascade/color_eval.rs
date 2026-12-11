@@ -12,7 +12,7 @@ use super::calc_eval::{CalcContext, EvalQty, eval_calc_expr, eval_css_qty};
 pub(crate) use super::color_spaces::{EvalColorSpace, EvaluatedColor, color_space_css_name};
 use super::color_spaces::{
     from_space_components, hsl_to_srgb, hwb_to_srgb, interpolate_hue, normalize_hue,
-    to_space_components,
+    sanitize_bounded, sanitize_non_neg, to_space_components,
 };
 use super::facts::SystemColorPalette;
 use super::types::{ColorRgba, ColorSchemePref};
@@ -58,9 +58,9 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
             Some(EvaluatedColor::System(cs, ctx.system_colors.get(cs)))
         }
         CssColor::Rgb { r, g, b, alpha } => {
-            let rv = eval_channel_01(r, 255.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let gv = eval_channel_01(g, 255.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let bv = eval_channel_01(b, 255.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
+            let rv = eval_channel_01(r, 255.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
+            let gv = eval_channel_01(g, 255.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
+            let bv = eval_channel_01(b, 255.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
             let av = eval_alpha_opt(alpha.as_deref(), ctx)?;
             let has_none = rv.is_none() || gv.is_none() || bv.is_none() || av.is_none();
             Some(EvaluatedColor::Color {
@@ -76,8 +76,10 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
         CssColor::Hsl { h, s, l, alpha } => {
             let hv = eval_angle_deg(h, ctx)?.map(normalize_hue);
             // CSS Color 4: `hsl()` S/L 接受 `[0..100]` 数值或百分比，保留原生 `EvalColorSpace::Hsl` 与 `none` 通道。
-            let sv = eval_percent_or_number(s, 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
-            let lv = eval_percent_or_number(l, 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
+            let sv =
+                eval_percent_or_number(s, 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
+            let lv =
+                eval_percent_or_number(l, 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
             let av = eval_alpha_opt(alpha.as_deref(), ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Hsl,
@@ -86,8 +88,8 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
             })
         }
         CssColor::Oklch { l, c, h, alpha } => {
-            let lv = eval_percent_or_number(l, 1.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let cv = eval_oklch_chroma(c, ctx)?.map(|v| v.max(0.0));
+            let lv = eval_percent_or_number(l, 1.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
+            let cv = eval_oklch_chroma(c, ctx)?.map(sanitize_non_neg);
             let hv = eval_angle_deg(h, ctx)?.map(normalize_hue);
             let av = eval_alpha_opt(alpha.as_deref(), ctx)?;
             Some(EvaluatedColor::Color {
@@ -131,7 +133,7 @@ fn eval_color_function(
             if ch.len() != 3 {
                 return None;
             }
-            let l = eval_percent_or_number(ch[0], 1.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
+            let l = eval_percent_or_number(ch[0], 1.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
             let a = eval_percent_or_number(ch[1], 0.4, ctx)?;
             let b = eval_percent_or_number(ch[2], 0.4, ctx)?;
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
@@ -146,8 +148,8 @@ fn eval_color_function(
             if ch.len() != 3 {
                 return None;
             }
-            let l = eval_percent_or_number(ch[0], 1.0, ctx)?.map(|v| v.clamp(0.0, 1.0));
-            let c = eval_oklch_chroma(ch[1], ctx)?.map(|v| v.max(0.0));
+            let l = eval_percent_or_number(ch[0], 1.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
+            let c = eval_oklch_chroma(ch[1], ctx)?.map(sanitize_non_neg);
             let h = eval_angle_deg(ch[2], ctx)?.map(normalize_hue);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
@@ -161,7 +163,8 @@ fn eval_color_function(
             if ch.len() != 3 {
                 return None;
             }
-            let l = eval_percent_or_number(ch[0], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
+            let l =
+                eval_percent_or_number(ch[0], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
             let a = eval_percent_or_number(ch[1], 125.0, ctx)?;
             let b = eval_percent_or_number(ch[2], 125.0, ctx)?;
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
@@ -176,8 +179,9 @@ fn eval_color_function(
             if ch.len() != 3 {
                 return None;
             }
-            let l = eval_percent_or_number(ch[0], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
-            let c = eval_percent_or_number(ch[1], 150.0, ctx)?.map(|v| v.max(0.0));
+            let l =
+                eval_percent_or_number(ch[0], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
+            let c = eval_percent_or_number(ch[1], 150.0, ctx)?.map(sanitize_non_neg);
             let h = eval_angle_deg(ch[2], ctx)?.map(normalize_hue);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
@@ -192,8 +196,10 @@ fn eval_color_function(
                 return None;
             }
             let h = eval_angle_deg(ch[0], ctx)?.map(normalize_hue);
-            let w = eval_percent_or_number(ch[1], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
-            let bk = eval_percent_or_number(ch[2], 100.0, ctx)?.map(|v| v.clamp(0.0, 100.0));
+            let w =
+                eval_percent_or_number(ch[1], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
+            let bk =
+                eval_percent_or_number(ch[2], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Hwb,
@@ -306,7 +312,7 @@ impl RelBindings<'_> {
             let qty = eval_calc_expr(expr, &ctx.calc)?;
             return match qty {
                 EvalQty::Number(n) => Some(Some(n)),
-                EvalQty::Percent(p) => Some(Some(p * pct_ref / 100.0)),
+                EvalQty::Percent(p) if !as_angle => Some(Some(p * pct_ref / 100.0)),
                 EvalQty::Deg(d) if as_angle => Some(Some(d)),
                 _ => None,
             };
@@ -328,10 +334,10 @@ impl RelBindings<'_> {
         if let CssValue::Ident(ident) = v {
             return self
                 .lookup_ident(ident)
-                .map(|o| o.map(|a| a.clamp(0.0, 1.0)));
+                .map(|o| o.map(|a| sanitize_bounded(a, 0.0, 1.0)));
         }
         self.eval_channel(v, 1.0, false, ctx)
-            .map(|o| o.map(|a| a.clamp(0.0, 1.0)))
+            .map(|o| o.map(|a| sanitize_bounded(a, 0.0, 1.0)))
     }
 
     /// 针对相对色中的 `calc(...)`/`min(...)`/`max(...)`/`clamp(...)` 等数学函数，
@@ -356,12 +362,12 @@ impl RelBindings<'_> {
         match v {
             CssValue::Calc(expr) => match eval_calc_expr(&expr, &ctx.calc)? {
                 EvalQty::Number(n) => Some(n),
-                EvalQty::Percent(p) => Some(p * pct_ref / 100.0),
+                EvalQty::Percent(p) if !as_angle => Some(p * pct_ref / 100.0),
                 EvalQty::Deg(d) if as_angle => Some(d),
                 _ => None,
             },
             CssValue::Number(n) => Some(n),
-            CssValue::Percentage(p) => Some(p * pct_ref / 100.0),
+            CssValue::Percentage(p) if !as_angle => Some(p * pct_ref / 100.0),
             _ => None,
         }
     }
@@ -577,15 +583,12 @@ fn eval_relative_hsl(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
+    // CSS Color 5: 相对 `hsl()` 保留超 sRGB 宽色域通道（不钳制 `s`/`l` 到 `[0, 100]`）。
     let h = bindings
         .eval_channel(ch[0], 360.0, true, ctx)?
         .map(normalize_hue);
-    let s = bindings
-        .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
-    let l = bindings
-        .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
+    let s = bindings.eval_channel(ch[1], 100.0, false, ctx)?;
+    let l = bindings.eval_channel(ch[2], 100.0, false, ctx)?;
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     if h.is_none() || s.is_none() || l.is_none() || alpha.is_none() {
         return Some(EvaluatedColor::Color {
@@ -596,8 +599,8 @@ fn eval_relative_hsl(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     }
     let (r, g, b) = hsl_to_srgb(
         h.unwrap_or(0.0),
-        (s.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-        (l.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        s.unwrap_or(0.0) / 100.0,
+        l.unwrap_or(0.0) / 100.0,
     );
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
@@ -621,15 +624,12 @@ fn eval_relative_hwb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
+    // CSS Color 5: 相对 `hwb()` 保留超 sRGB 宽色域通道（不钳制 `w`/`b` 到 `[0, 100]`）。
     let h = bindings
         .eval_channel(ch[0], 360.0, true, ctx)?
         .map(normalize_hue);
-    let w = bindings
-        .eval_channel(ch[1], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
-    let bk = bindings
-        .eval_channel(ch[2], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
+    let w = bindings.eval_channel(ch[1], 100.0, false, ctx)?;
+    let bk = bindings.eval_channel(ch[2], 100.0, false, ctx)?;
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     if h.is_none() || w.is_none() || bk.is_none() || alpha.is_none() {
         return Some(EvaluatedColor::Color {
@@ -640,8 +640,8 @@ fn eval_relative_hwb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     }
     let (r, g, b) = hwb_to_srgb(
         h.unwrap_or(0.0),
-        (w.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-        (bk.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        w.unwrap_or(0.0) / 100.0,
+        bk.unwrap_or(0.0) / 100.0,
     );
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
@@ -667,7 +667,7 @@ fn eval_relative_oklab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluat
     }
     let l = bindings
         .eval_channel(ch[0], 1.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 1.0));
+        .map(|v| sanitize_bounded(v, 0.0, 1.0));
     let a = bindings.eval_channel(ch[1], 0.4, false, ctx)?;
     let b = bindings.eval_channel(ch[2], 0.4, false, ctx)?;
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
@@ -695,10 +695,10 @@ fn eval_relative_oklch(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluat
     }
     let l = bindings
         .eval_channel(ch[0], 1.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 1.0));
+        .map(|v| sanitize_bounded(v, 0.0, 1.0));
     let c = bindings
         .eval_channel(ch[1], 0.4, false, ctx)?
-        .map(|v| v.max(0.0));
+        .map(sanitize_non_neg);
     let h = bindings
         .eval_channel(ch[2], 360.0, true, ctx)?
         .map(normalize_hue);
@@ -727,7 +727,7 @@ fn eval_relative_lab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     }
     let l = bindings
         .eval_channel(ch[0], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
+        .map(|v| sanitize_bounded(v, 0.0, 100.0));
     let a = bindings.eval_channel(ch[1], 125.0, false, ctx)?;
     let b = bindings.eval_channel(ch[2], 125.0, false, ctx)?;
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
@@ -755,10 +755,10 @@ fn eval_relative_lch(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     }
     let l = bindings
         .eval_channel(ch[0], 100.0, false, ctx)?
-        .map(|v| v.clamp(0.0, 100.0));
+        .map(|v| sanitize_bounded(v, 0.0, 100.0));
     let c = bindings
         .eval_channel(ch[1], 150.0, false, ctx)?
-        .map(|v| v.max(0.0));
+        .map(sanitize_non_neg);
     let h = bindings
         .eval_channel(ch[2], 360.0, true, ctx)?
         .map(normalize_hue);
@@ -984,8 +984,8 @@ fn eval_alpha_opt(val: Option<&CssValue>, ctx: &ColorEvalCtx) -> Option<Option<f
         return Some(None);
     }
     match eval_css_qty(v, &ctx.calc)? {
-        EvalQty::Number(n) => Some(Some(n.clamp(0.0, 1.0))),
-        EvalQty::Percent(p) => Some(Some((p / 100.0).clamp(0.0, 1.0))),
+        EvalQty::Number(n) => Some(Some(sanitize_bounded(n, 0.0, 1.0))),
+        EvalQty::Percent(p) => Some(Some(sanitize_bounded(p / 100.0, 0.0, 1.0))),
         _ => None,
     }
 }

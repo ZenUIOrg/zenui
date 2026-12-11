@@ -1113,9 +1113,57 @@ pub enum BlendModeVal {
     Darken,
     /// `lighten`
     Lighten,
+    /// `color-dodge`
+    ColorDodge,
+    /// `color-burn`
+    ColorBurn,
+    /// `hard-light`
+    HardLight,
+    /// `soft-light`
+    SoftLight,
+    /// `difference`
+    Difference,
+    /// `exclusion`
+    Exclusion,
+    /// `hue`
+    Hue,
+    /// `saturation`
+    Saturation,
+    /// `color`
+    Color,
+    /// `luminosity`
+    Luminosity,
+    /// `plus-darker`
+    PlusDarker,
+    /// `plus-lighter`
+    PlusLighter,
 }
 
 impl BlendModeVal {
+    /// 从标准 CSS 混合模式关键字解析（`allow_plus_lighter` 仅在 `mix-blend-mode` 下放行 `plus-lighter`）。
+    pub(crate) fn from_css(s: &str, allow_plus_lighter: bool) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "overlay" => Some(Self::Overlay),
+            "darken" => Some(Self::Darken),
+            "lighten" => Some(Self::Lighten),
+            "color-dodge" => Some(Self::ColorDodge),
+            "color-burn" => Some(Self::ColorBurn),
+            "hard-light" => Some(Self::HardLight),
+            "soft-light" => Some(Self::SoftLight),
+            "difference" => Some(Self::Difference),
+            "exclusion" => Some(Self::Exclusion),
+            "hue" => Some(Self::Hue),
+            "saturation" => Some(Self::Saturation),
+            "color" => Some(Self::Color),
+            "luminosity" => Some(Self::Luminosity),
+            "plus-lighter" if allow_plus_lighter => Some(Self::PlusLighter),
+            _ => None,
+        }
+    }
+
     /// 返回标准 CSS 关键字文本。
     pub const fn as_css_str(self) -> &'static str {
         match self {
@@ -1125,6 +1173,18 @@ impl BlendModeVal {
             Self::Overlay => "overlay",
             Self::Darken => "darken",
             Self::Lighten => "lighten",
+            Self::ColorDodge => "color-dodge",
+            Self::ColorBurn => "color-burn",
+            Self::HardLight => "hard-light",
+            Self::SoftLight => "soft-light",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Hue => "hue",
+            Self::Saturation => "saturation",
+            Self::Color => "color",
+            Self::Luminosity => "luminosity",
+            Self::PlusDarker => "plus-darker",
+            Self::PlusLighter => "plus-lighter",
         }
     }
 }

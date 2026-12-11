@@ -4,13 +4,18 @@ use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
-use super::calc_eval::{CalcContext, format_css_number};
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number, format_css_px,
+    format_length_percentage,
+};
 use super::color_eval::{ColorEvalCtx, eval_css_color};
-use super::computed::{BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal};
+use super::computed::{
+    BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal, FontStyleVal,
+};
 use super::resolve_apply_eval::eval_lp;
 use super::shorthand::serialize_css_value_raw;
-use super::shorthand_bg_font::normalize_position_1_or_2;
-use super::types::{FixedPercent, LengthPercentage};
+use super::shorthand_bg_font::normalize_position_1_to_4;
+use super::types::{FixedPercent, FixedPx, LengthPercentage};
 
 fn eval_single_background_image(
     value: &CssValue,
@@ -27,33 +32,51 @@ fn eval_single_background_image(
     if lower == "url" || lower == "image-set" {
         return Some(serialize_css_value_raw(value));
     }
-    if !matches!(
+    let is_linear = matches!(
         lower.as_str(),
-        "linear-gradient"
-            | "radial-gradient"
-            | "conic-gradient"
-            | "repeating-linear-gradient"
-            | "repeating-radial-gradient"
-            | "repeating-conic-gradient"
-    ) {
+        "linear-gradient" | "repeating-linear-gradient"
+    );
+    let is_radial = matches!(
+        lower.as_str(),
+        "radial-gradient" | "repeating-radial-gradient"
+    );
+    let is_conic = matches!(
+        lower.as_str(),
+        "conic-gradient" | "repeating-conic-gradient"
+    );
+    if !is_linear && !is_radial && !is_conic {
         return None;
     }
     if args.len() < 2 {
         return None;
     }
     let mut parts = Vec::with_capacity(args.len());
-    for (idx, arg) in args.iter().enumerate() {
-        if idx == 0
-            && (lower == "linear-gradient" || lower == "repeating-linear-gradient")
-            && is_gradient_direction_arg(arg)
-        {
-            let dir_txt = format_gradient_direction(arg);
-            if !dir_txt.is_empty() {
-                parts.push(dir_txt);
-            }
-        } else {
-            let stop_txt = format_gradient_stop(arg, ctx, color_ctx)?;
+    let mut stop_start = 0usize;
+    let has_prelude = (is_linear && is_gradient_direction_arg(&args[0]))
+        || (is_radial && is_radial_prelude_arg(&args[0], color_ctx))
+        || (is_conic && is_conic_prelude_arg(&args[0]));
+    if has_prelude {
+        let pre_txt = format_gradient_prelude(&args[0], ctx);
+        if !pre_txt.is_empty() {
+            parts.push(pre_txt);
+        }
+        stop_start = 1;
+    }
+    let stop_args = &args[stop_start..];
+    if stop_args.len() < 2 {
+        return None;
+    }
+    let mut prev_was_hint = false;
+    for (rel_idx, arg) in stop_args.iter().enumerate() {
+        let can_be_hint = rel_idx > 0 && rel_idx + 1 < stop_args.len() && !prev_was_hint;
+        if let Some(stop_txt) = format_gradient_stop(arg, ctx, color_ctx, is_conic) {
             parts.push(stop_txt);
+            prev_was_hint = false;
+        } else if can_be_hint && let Some(hint_txt) = format_gradient_hint(arg, ctx, is_conic) {
+            parts.push(hint_txt);
+            prev_was_hint = true;
+        } else {
+            return None;
         }
     }
     Some(format!("{lower}({})", parts.join(", ")))
@@ -90,6 +113,7 @@ fn is_gradient_direction_arg(arg: &CssValue) -> bool {
         CssValue::Dimension { unit, .. } => {
             matches!(unit, Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad)
         }
+        CssValue::Calc(_) => true,
         CssValue::Ident(s) => matches!(s.to_ascii_lowercase().as_str(), "to" | "in"),
         CssValue::List {
             separator: ListSeparator::Space,
@@ -99,7 +123,53 @@ fn is_gradient_direction_arg(arg: &CssValue) -> bool {
     }
 }
 
-fn format_gradient_direction(arg: &CssValue) -> String {
+fn is_radial_prelude_arg(arg: &CssValue, color_ctx: &ColorEvalCtx) -> bool {
+    let first = match arg {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.first(),
+        other => Some(other),
+    };
+    let Some(first) = first else {
+        return false;
+    };
+    if eval_css_color(first, color_ctx).is_some() {
+        return false;
+    }
+    match first {
+        CssValue::Ident(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "circle"
+                | "ellipse"
+                | "closest-side"
+                | "closest-corner"
+                | "farthest-side"
+                | "farthest-corner"
+                | "at"
+                | "in"
+        ),
+        CssValue::Dimension { .. } | CssValue::Percentage(_) | CssValue::Calc(_) => true,
+        _ => false,
+    }
+}
+
+fn is_conic_prelude_arg(arg: &CssValue) -> bool {
+    let first = match arg {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.first(),
+        other => Some(other),
+    };
+    matches!(
+        first,
+        Some(CssValue::Ident(s))
+            if matches!(s.to_ascii_lowercase().as_str(), "from" | "at" | "in")
+    )
+}
+
+fn format_gradient_prelude(arg: &CssValue, ctx: &CalcContext) -> String {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -117,16 +187,46 @@ fn format_gradient_direction(arg: &CssValue) -> String {
             i += 2;
             continue;
         }
-        out.push(serialize_css_value_raw(&items[i]).to_ascii_lowercase());
+        let formatted = match &items[i] {
+            CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(&items[i], ctx) {
+                Some(EvalQty::Px(px)) => format_css_px(px),
+                Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+                Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
+                _ => serialize_css_value_raw(&items[i]).to_ascii_lowercase(),
+            },
+            other => serialize_css_value_raw(other).to_ascii_lowercase(),
+        };
+        out.push(formatted);
         i += 1;
     }
     out.join(" ")
+}
+
+fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
+    if is_conic {
+        match eval_css_qty(pos, ctx)? {
+            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
+            EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
+            EvalQty::Number(0.0) => Some("0deg".to_owned()),
+            _ => None,
+        }
+    } else {
+        eval_lp(pos, ctx, false).map(|(_, txt)| txt)
+    }
+}
+
+fn format_gradient_hint(arg: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
+    if matches!(arg, CssValue::List { .. }) {
+        return None;
+    }
+    format_gradient_stop_pos(arg, ctx, is_conic)
 }
 
 fn format_gradient_stop(
     arg: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
+    is_conic: bool,
 ) -> Option<String> {
     let items = match arg {
         CssValue::List {
@@ -135,10 +235,13 @@ fn format_gradient_stop(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
+    if items.len() > 3 {
+        return None;
+    }
     let color = eval_css_color(items.first()?, color_ctx)?;
     let mut out = color.to_css_string();
     for pos in &items[1..] {
-        let (_, ptxt) = eval_lp(pos, ctx, false)?;
+        let ptxt = format_gradient_stop_pos(pos, ctx, is_conic)?;
         out.push(' ');
         out.push_str(&ptxt);
     }
@@ -148,25 +251,90 @@ fn format_gradient_stop(
 fn eval_single_bg_position_axis(
     value: &CssValue,
     ctx: &CalcContext,
+    is_x_axis: bool,
 ) -> Option<(LengthPercentage, String)> {
-    if let CssValue::Ident(s) = value {
-        let pct = match s.to_ascii_lowercase().as_str() {
-            "left" | "top" => 0.0,
-            "center" => 50.0,
-            "right" | "bottom" => 100.0,
-            _ => return None,
-        };
-        return Some((
-            LengthPercentage::Percent(FixedPercent::from_f64_percent(pct)),
-            format!("{}%", format_css_number(pct)),
-        ));
+    let parts: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let (start_kw, end_kw) = if is_x_axis {
+        ("left", "right")
+    } else {
+        ("top", "bottom")
+    };
+    match parts {
+        [CssValue::Ident(s)] => {
+            let lower = s.to_ascii_lowercase();
+            let pct = if lower == start_kw {
+                0.0
+            } else if lower == "center" {
+                50.0
+            } else if lower == end_kw {
+                100.0
+            } else {
+                return None;
+            };
+            Some((
+                LengthPercentage::Percent(FixedPercent::from_f64_percent(pct)),
+                format!("{}%", format_css_number(pct)),
+            ))
+        }
+        [single] => eval_lp(single, ctx, false),
+        [CssValue::Ident(edge), offset] => {
+            let lower = edge.to_ascii_lowercase();
+            let (lp, txt) = eval_lp(offset, ctx, false)?;
+            if lower == start_kw {
+                Some((lp, txt))
+            } else if lower == end_kw {
+                match lp {
+                    LengthPercentage::Px(px) => {
+                        let v = px.to_f64_px();
+                        if v.abs() < 1e-9 {
+                            Some((
+                                LengthPercentage::Percent(FixedPercent::HUNDRED),
+                                "100%".to_owned(),
+                            ))
+                        } else {
+                            let calc_lp = LengthPercentage::Calc {
+                                percent: FixedPercent::HUNDRED,
+                                px: FixedPx::from_f64_px(-v),
+                            };
+                            Some((calc_lp, format_length_percentage(calc_lp)))
+                        }
+                    }
+                    LengthPercentage::Percent(pct) => {
+                        let rem = 100.0 - pct.to_f64_percent();
+                        Some((
+                            LengthPercentage::Percent(FixedPercent::from_f64_percent(rem)),
+                            format!("{}%", format_css_number(rem)),
+                        ))
+                    }
+                    LengthPercentage::Calc { percent, px } => {
+                        let calc_lp = LengthPercentage::Calc {
+                            percent: FixedPercent::from_f64_percent(
+                                100.0 - percent.to_f64_percent(),
+                            ),
+                            px: FixedPx::from_f64_px(-px.to_f64_px()),
+                        };
+                        Some((calc_lp, format_length_percentage(calc_lp)))
+                    }
+                    LengthPercentage::Math(_) => Some((lp, format!("calc(100% - {txt})"))),
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    eval_lp(value, ctx, false)
 }
 
 pub(crate) fn eval_bg_position_axis(
     value: &CssValue,
     ctx: &CalcContext,
+    is_x_axis: bool,
 ) -> Option<(LengthPercentage, String)> {
     let layers: &[CssValue] = match value {
         CssValue::List {
@@ -181,7 +349,7 @@ pub(crate) fn eval_bg_position_axis(
     let mut first_lp = None;
     let mut parts = Vec::with_capacity(layers.len());
     for layer in layers {
-        let (lp, txt) = eval_single_bg_position_axis(layer, ctx)?;
+        let (lp, txt) = eval_single_bg_position_axis(layer, ctx, is_x_axis)?;
         if first_lp.is_none() {
             first_lp = Some(lp);
         }
@@ -353,8 +521,81 @@ pub(crate) fn eval_object_position_value(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    let (x_val, y_val) = normalize_position_1_or_2(items)?;
-    let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx)?;
-    let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx)?;
+    let (x_val, y_val) = normalize_position_1_to_4(items)?;
+    let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx, true)?;
+    let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx, false)?;
     Some(format!("{xt} {yt}"))
+}
+
+pub(crate) fn eval_blend_mode_list(
+    value: &CssValue,
+    allow_comma: bool,
+    allow_plus_lighter: bool,
+) -> Option<(BlendModeVal, String)> {
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } if allow_comma => items.as_slice(),
+        CssValue::List { .. } => return None,
+        other => std::slice::from_ref(other),
+    };
+    if layers.is_empty() {
+        return None;
+    }
+    let mut first = None;
+    let mut texts = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let CssValue::Ident(s) = layer else {
+            return None;
+        };
+        let mode = BlendModeVal::from_css(s, allow_plus_lighter)?;
+        if first.is_none() {
+            first = Some(mode);
+        }
+        texts.push(mode.as_css_str());
+    }
+    Some((first?, texts.join(", ")))
+}
+
+pub(crate) fn eval_font_style(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<(FontStyleVal, String)> {
+    match value {
+        CssValue::Ident(s) => {
+            let lower = s.to_ascii_lowercase();
+            let val = match lower.as_str() {
+                "normal" => FontStyleVal::Normal,
+                "italic" => FontStyleVal::Italic,
+                "oblique" => FontStyleVal::Oblique,
+                _ => return None,
+            };
+            Some((val, lower))
+        }
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } if items.len() == 2 => {
+            let CssValue::Ident(kw) = &items[0] else {
+                return None;
+            };
+            if !kw.eq_ignore_ascii_case("oblique") {
+                return None;
+            }
+            let is_calc = matches!(items[1], CssValue::Calc(_));
+            let EvalQty::Deg(raw_deg) = eval_css_qty(&items[1], calc_ctx)? else {
+                return None;
+            };
+            if !is_calc && (!raw_deg.is_finite() || !(-90.0..=90.0).contains(&raw_deg)) {
+                return None;
+            }
+            let deg = css_clamp_f64(raw_deg, -90.0, 90.0);
+            Some((
+                FontStyleVal::Oblique,
+                format!("oblique {}deg", format_css_number(deg)),
+            ))
+        }
+        _ => None,
+    }
 }

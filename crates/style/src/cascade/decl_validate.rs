@@ -1,29 +1,32 @@
-//! `FULL_CASCADE` 共享 CSS 声明文法校验器（供预级联非法字面量过滤与 `@supports` 复用）。
+//! `FULL_CASCADE` 共享 CSS 声明文法校验器（供预级联非法字面量过滤、post-`var()` 复校验与 `@supports` 复用）。
 //!
 //! 严格区分两类无效声明：
-//! - 含 `var()` / `env()` / `attr()` 代换函数的声明在解析期保留合法（仅校验 `var()` 形态），
-//!   求值期失败再按 CSS Variables 1 触发 IACVT；
+//! - 含 `var()` 代换函数的声明在解析期保留合法（仅校验 `var()` 形态），
+//!   求值期代换后再经同一 [`is_valid_physical_longhand`] 校验，失败按 CSS Variables 1 触发 IACVT；
 //! - 不含代换函数的静态字面量必须满足属性文法，否则在构表期被静默丢弃（不遮蔽低优先级合法声明），
 //!   同时使 `@supports (<prop>: <val>)` 求值为 `false`。
 
-use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability_calc::{
-    as_ident_lower, is_angle_value, is_finite_number, is_length_percentage, is_length_value,
-    is_non_negative_length_percentage, is_non_negative_length_value, is_number_or_percentage,
-    is_time_unit, space_items, value_contains_var,
+    as_ident_lower, is_angle_value, is_finite_number, is_full_cascade_length_unit,
+    is_number_or_percentage, is_time_unit, space_items, top_level_numbers_are_integers,
+    value_contains_var,
 };
 use super::capability_images::is_image_value;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
+use super::computed::BlendModeVal;
 use super::decl_validate_fn::{
-    is_align_val, is_valid_color_scheme, is_valid_cursor, is_valid_filter_list,
-    is_valid_font_family, is_valid_position_value, is_valid_shadow_list, is_valid_timing_fn,
+    is_valid_color_scheme, is_valid_cursor, is_valid_filter_list, is_valid_font_family,
+    is_valid_position_value, is_valid_shadow_list, is_valid_timing_fn,
 };
 use super::facts::SystemColorPalette;
 use super::property::StandardProperty;
 use super::property_syntax::{is_any_transform_fn, is_strict_integer_raw};
+use super::resolve_apply_eval::eval_align_for_prop;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
+use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
 
 pub(super) fn dummy_calc_ctx() -> CalcContext {
@@ -47,51 +50,9 @@ fn dummy_color_ctx() -> ColorEvalCtx {
     }
 }
 
-/// 检查值 AST 中是否包含延迟代换函数（`var()` / `env()` / `attr()`）且不含语法畸形的 `var(...)`。
+/// 检查值 AST 中是否包含延迟 `var()` 代换（与 `css_value_contains_var` 严格一致）。
 pub(crate) fn value_has_substitution(value: &CssValue) -> bool {
-    if value_contains_var(value) {
-        return true;
-    }
-    match value {
-        CssValue::Function { name, args } => {
-            if matches!(name.to_ascii_lowercase().as_str(), "env" | "attr") {
-                return true;
-            }
-            args.iter().any(value_has_substitution)
-        }
-        CssValue::List { items, .. } => items.iter().any(value_has_substitution),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            value_has_substitution(inner)
-        }
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            value_has_substitution(r)
-                || value_has_substitution(g)
-                || value_has_substitution(b)
-                || alpha.as_deref().is_some_and(value_has_substitution)
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
-            value_has_substitution(h)
-                || value_has_substitution(s)
-                || value_has_substitution(l)
-                || alpha.as_deref().is_some_and(value_has_substitution)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            value_has_substitution(l)
-                || value_has_substitution(c)
-                || value_has_substitution(h)
-                || alpha.as_deref().is_some_and(value_has_substitution)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            value_has_substitution(&left.color)
-                || value_has_substitution(&right.color)
-                || left.percentage.as_ref().is_some_and(value_has_substitution)
-                || right
-                    .percentage
-                    .as_ref()
-                    .is_some_and(value_has_substitution)
-        }
-        _ => false,
-    }
+    value_contains_var(value)
 }
 
 fn contains_malformed_var_fn(value: &CssValue) -> bool {
@@ -129,6 +90,14 @@ pub(crate) fn is_valid_full_cascade_decl(
         return false;
     }
     if prop.is_shorthand() {
+        if matches!(
+            prop,
+            StandardProperty::Columns | StandardProperty::GridColumn | StandardProperty::GridRow
+        ) && let Some(raw) = raw_value
+            && !top_level_numbers_are_integers(raw)
+        {
+            return false;
+        }
         let Some(expanded) = expand_concrete_shorthand(prop, value, CascadeDirection::Ltr) else {
             return false;
         };
@@ -162,26 +131,29 @@ pub(super) fn kw(v: &CssValue, allowed: &[&str]) -> bool {
 }
 
 pub(super) fn is_lp(v: &CssValue, non_negative: bool) -> bool {
-    if matches!(v, CssValue::Calc(_)) {
-        let ctx = dummy_calc_ctx();
-        return eval_css_qty(v, &ctx).is_some_and(|q| q.to_length_percentage().is_some());
-    }
-    if non_negative {
-        is_non_negative_length_percentage(v)
-    } else {
-        is_length_percentage(v)
+    match v {
+        CssValue::Calc(_) => {
+            let ctx = dummy_calc_ctx();
+            eval_css_qty(v, &ctx).is_some_and(|q| q.to_length_percentage().is_some())
+        }
+        CssValue::Percentage(p) => p.is_finite() && (!non_negative || *p >= 0.0),
+        other => is_len(other, non_negative),
     }
 }
 
 pub(super) fn is_len(v: &CssValue, non_negative: bool) -> bool {
-    if matches!(v, CssValue::Calc(_)) {
-        let ctx = dummy_calc_ctx();
-        return eval_css_qty(v, &ctx).is_some_and(|q| q.to_px().is_some());
-    }
-    if non_negative {
-        is_non_negative_length_value(v)
-    } else {
-        is_length_value(v)
+    match v {
+        CssValue::Calc(_) => {
+            let ctx = dummy_calc_ctx();
+            eval_css_qty(v, &ctx).is_some_and(|q| q.to_px().is_some())
+        }
+        CssValue::Dimension { value, unit } => {
+            value.is_finite()
+                && (!non_negative || *value >= 0.0)
+                && is_full_cascade_length_unit(unit)
+        }
+        CssValue::Number(n) => *n == 0.0,
+        _ => false,
     }
 }
 
@@ -208,8 +180,7 @@ fn is_pos_ratio_num(v: &CssValue) -> bool {
         CssValue::Number(n) => n.is_finite() && *n > 0.0,
         CssValue::Calc(_) => {
             let ctx = dummy_calc_ctx();
-            eval_css_qty(v, &ctx)
-                .is_some_and(|q| matches!(q, EvalQty::Number(n) if n.is_finite() && n > 0.0))
+            eval_css_qty(v, &ctx).is_some_and(|q| q.to_number().is_some())
         }
         _ => false,
     }
@@ -248,13 +219,6 @@ fn is_size_val(v: &CssValue, allow_none: bool) -> bool {
         return true;
     }
     if allow_none && kw(v, &["none"]) {
-        return true;
-    }
-    if let CssValue::Function { name, args } = v
-        && name.eq_ignore_ascii_case("fit-content")
-        && args.len() == 1
-        && is_lp(&args[0], true)
-    {
         return true;
     }
     is_lp(v, true)
@@ -302,7 +266,7 @@ pub(super) fn comma_items(v: &CssValue) -> Vec<&CssValue> {
     }
 }
 
-fn is_valid_physical_longhand(
+pub(crate) fn is_valid_physical_longhand(
     prop: StandardProperty,
     v: &CssValue,
     raw_value: Option<&str>,
@@ -320,7 +284,16 @@ fn is_valid_physical_longhand(
                     && items.iter().all(|item| {
                         matches!(item, CssValue::Ident(s) if !matches!(
                             s.to_ascii_lowercase().as_str(),
-                            "none" | "and" | "or" | "not" | "default"
+                            "none"
+                                | "and"
+                                | "or"
+                                | "not"
+                                | "default"
+                                | "initial"
+                                | "inherit"
+                                | "unset"
+                                | "revert"
+                                | "revert-layer"
                         ))
                     })
             })
@@ -452,15 +425,10 @@ fn is_valid_physical_longhand(
         P::BorderSpacing => space_items(v).is_some_and(|items| {
             (1..=2).contains(&items.len()) && items.iter().all(|i| is_len(i, true))
         }),
-        P::TransformOrigin => space_items(v).is_some_and(|items| {
-            (1..=3).contains(&items.len())
-                && items.iter().enumerate().all(|(idx, i)| {
-                    if idx == 2 {
-                        is_len(i, false)
-                    } else {
-                        kw(i, &["left", "right", "top", "bottom", "center"]) || is_lp(i, false)
-                    }
-                })
+        P::TransformOrigin => space_items(v).is_some_and(|items| match items.len() {
+            1 | 2 => normalize_position_1_or_2(items).is_some(),
+            3 => normalize_position_1_or_2(&items[..2]).is_some() && is_len(&items[2], false),
+            _ => false,
         }),
         P::Translate => {
             kw(v, &["none"])
@@ -559,22 +527,26 @@ fn is_valid_physical_longhand(
                 })
         }
         P::AnimationRangeStart | P::AnimationRangeEnd => {
-            kw(v, &["normal"])
-                || is_lp(v, false)
-                || space_items(v).is_some_and(|items| {
-                    (1..=2).contains(&items.len())
-                        && items.iter().all(|i| {
-                            kw(
-                                i,
-                                &[
-                                    "cover",
-                                    "contain",
-                                    "entry",
-                                    "exit",
-                                    "entry-crossing",
-                                    "exit-crossing",
-                                ],
-                            ) || is_lp(i, false)
+            let layers = comma_items(v);
+            !layers.is_empty()
+                && layers.into_iter().all(|layer| {
+                    kw(layer, &["normal"])
+                        || is_lp(layer, false)
+                        || space_items(layer).is_some_and(|items| {
+                            (1..=2).contains(&items.len())
+                                && items.iter().all(|i| {
+                                    kw(
+                                        i,
+                                        &[
+                                            "cover",
+                                            "contain",
+                                            "entry",
+                                            "exit",
+                                            "entry-crossing",
+                                            "exit-crossing",
+                                        ],
+                                    ) || is_lp(i, false)
+                                })
                         })
                 })
         }
@@ -699,12 +671,12 @@ fn is_valid_physical_longhand(
         }),
         P::FlexDirection => kw(v, &["row", "row-reverse", "column", "column-reverse"]),
         P::FlexWrap => kw(v, &["nowrap", "wrap", "wrap-reverse"]),
-        P::AlignContent => is_align_val(v, false, true, false),
-        P::JustifyContent => is_align_val(v, false, true, true),
-        P::AlignItems => is_align_val(v, false, false, false),
-        P::JustifyItems => is_align_val(v, false, false, true),
-        P::AlignSelf => is_align_val(v, true, false, false),
-        P::JustifySelf => is_align_val(v, true, false, true),
+        P::AlignContent
+        | P::JustifyContent
+        | P::AlignItems
+        | P::JustifyItems
+        | P::AlignSelf
+        | P::JustifySelf => eval_align_for_prop(prop, v).is_some(),
         P::ColumnGap | P::RowGap => kw(v, &["normal"]) || is_lp(v, true),
         P::OverflowX | P::OverflowY => kw(v, &["visible", "hidden", "clip", "scroll", "auto"]),
         P::OverscrollBehaviorX | P::OverscrollBehaviorY => kw(v, &["auto", "contain", "none"]),
@@ -731,7 +703,7 @@ fn is_valid_physical_longhand(
         | P::BackgroundColor
         | P::Color
         | P::TextDecorationColor => is_color(v),
-        P::OutlineColor => kw(v, &["auto", "invert"]) || is_color(v),
+        P::OutlineColor => kw(v, &["auto"]) || is_color(v),
         P::BackgroundImage | P::MaskImage => {
             let items = comma_items(v);
             !items.is_empty()
@@ -758,7 +730,14 @@ fn is_valid_physical_longhand(
                     .into_iter()
                     .all(|i| kw(i, &["scroll", "fixed", "local"]))
         }
-        P::BackgroundClip | P::MaskClip => {
+        P::BackgroundClip => {
+            let items = comma_items(v);
+            !items.is_empty()
+                && items
+                    .into_iter()
+                    .all(|i| kw(i, &["border-box", "padding-box", "content-box", "text"]))
+        }
+        P::MaskClip => {
             let items = comma_items(v);
             !items.is_empty()
                 && items.into_iter().all(|i| {
@@ -768,7 +747,6 @@ fn is_valid_physical_longhand(
                             "border-box",
                             "padding-box",
                             "content-box",
-                            "text",
                             "no-clip",
                             "fill-box",
                             "stroke-box",
@@ -777,7 +755,14 @@ fn is_valid_physical_longhand(
                     )
                 })
         }
-        P::BackgroundOrigin | P::MaskOrigin => {
+        P::BackgroundOrigin => {
+            let items = comma_items(v);
+            !items.is_empty()
+                && items
+                    .into_iter()
+                    .all(|i| kw(i, &["border-box", "padding-box", "content-box"]))
+        }
+        P::MaskOrigin => {
             let items = comma_items(v);
             !items.is_empty()
                 && items.into_iter().all(|i| {
@@ -795,20 +780,20 @@ fn is_valid_physical_longhand(
                 })
         }
         P::BackgroundPositionX | P::BackgroundPositionY => {
+            let edges: &[&str] = if prop == P::BackgroundPositionX {
+                &["left", "right"]
+            } else {
+                &["top", "bottom"]
+            };
             let items = comma_items(v);
             !items.is_empty()
                 && items.into_iter().all(|layer| {
-                    space_items(layer).is_some_and(|parts| {
-                        (1..=2).contains(&parts.len())
-                            && parts.iter().all(|i| {
-                                kw(
-                                    i,
-                                    &[
-                                        "left", "right", "top", "bottom", "center", "x-start",
-                                        "x-end", "y-start", "y-end",
-                                    ],
-                                ) || is_lp(i, false)
-                            })
+                    space_items(layer).is_some_and(|parts| match parts {
+                        [single] => {
+                            kw(single, edges) || kw(single, &["center"]) || is_lp(single, false)
+                        }
+                        [edge, offset] => kw(edge, edges) && is_lp(offset, false),
+                        _ => false,
                     })
                 })
         }
@@ -1019,7 +1004,14 @@ fn is_valid_physical_longhand(
         P::FontStyle => {
             kw(v, &["normal", "italic", "oblique"])
                 || space_items(v).is_some_and(|parts| match parts {
-                    [a, b] => kw(a, &["oblique"]) && is_angle_full(b),
+                    [a, b] => {
+                        kw(a, &["oblique"])
+                            && is_angle_full(b)
+                            && (matches!(b, CssValue::Calc(_))
+                                || eval_css_qty(b, &dummy_calc_ctx()).is_some_and(
+                                    |q| matches!(q, EvalQty::Deg(d) if (-90.0..=90.0).contains(&d)),
+                                ))
+                    }
                     _ => false,
                 })
         }
@@ -1079,38 +1071,19 @@ fn is_valid_physical_longhand(
         P::MozOsxFontSmoothing => kw(v, &["auto", "grayscale"]),
         P::WebkitLineClamp => kw(v, &["none"]) || is_int(v, Some(1), raw_value),
         P::WebkitBoxOrient => kw(v, &["horizontal", "vertical", "inline-axis", "block-axis"]),
-        P::UserSelect | P::WebkitUserSelect => kw(v, &["auto", "none", "text", "all", "contain"]),
+        P::UserSelect | P::WebkitUserSelect => kw(v, &["auto", "none", "text", "all"]),
         P::CaretColor | P::AccentColor => kw(v, &["auto"]) || is_color(v),
         P::ColorScheme => is_valid_color_scheme(v),
         P::Opacity => is_num_or_pct_full(v),
-        P::BackgroundBlendMode | P::MixBlendMode => {
+        P::BackgroundBlendMode => {
             let items = comma_items(v);
             !items.is_empty()
                 && items.into_iter().all(|i| {
-                    kw(
-                        i,
-                        &[
-                            "normal",
-                            "multiply",
-                            "screen",
-                            "overlay",
-                            "darken",
-                            "lighten",
-                            "color-dodge",
-                            "color-burn",
-                            "hard-light",
-                            "soft-light",
-                            "difference",
-                            "exclusion",
-                            "hue",
-                            "saturation",
-                            "color",
-                            "luminosity",
-                            "plus-darker",
-                            "plus-lighter",
-                        ],
-                    )
+                    matches!(i, CssValue::Ident(s) if BlendModeVal::from_css(s, false).is_some())
                 })
+        }
+        P::MixBlendMode => {
+            matches!(v, CssValue::Ident(s) if BlendModeVal::from_css(s, true).is_some())
         }
         P::BoxShadow => is_valid_shadow_list(v, true),
         P::OutlineOffset => is_len(v, false),
