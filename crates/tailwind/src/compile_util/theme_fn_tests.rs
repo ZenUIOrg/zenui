@@ -1016,3 +1016,246 @@ fn theme_fn_and_var_fallbacks_match_tailwind_value_ast_on_cr_comments_and_whites
         Some("var(--a, var(--b, 10px))")
     );
 }
+
+#[test]
+fn variant_at_rule_qe_trim_not_before_theme_and_container_modifiers() {
+    let mut ds = DesignSystem::with_theme_overrides(&[
+        ("--mq", "(width >= 1px)"),
+        ("--sq", "(display: flex)"),
+        ("--cq", "(width >= 1px)"),
+        ("--name", "card"),
+        ("--bp-ok", "48rem"),
+        ("--cq-ok", "28rem"),
+        ("--breakpoint-fn-th", "--theme(--bp-ok)"),
+        ("--container-fn-th", "--theme(--cq-ok)"),
+        ("--breakpoint-miss", "--theme(--missing)"),
+    ]);
+
+    // 1. `Qe()` 先对前奏执行 ECMA-262 `trim_js`，再执行 `Me()` 主题展开。
+    for missing_qe in [
+        "[@media_\u{00A0}--theme(--missing)]:p-4",
+        "[@media_\u{FEFF}--theme(--missing)]:p-4",
+        "[@media_\r--theme(--missing)]:p-4",
+        "[@media_\x0C--theme(--missing)]:p-4",
+        "not-[@media_\u{00A0}--theme(--missing)]:p-4",
+        "[@custom-media_--foo_--theme(--missing)]:p-4",
+        "miss:p-4",
+        "min-miss:p-4",
+        "@md/[--theme(--missing)]:p-4",
+        "@[30rem]/[--theme(--missing)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(missing_qe).is_none(),
+            "`{missing_qe:?}` must fail compilation"
+        );
+        assert!(
+            ds.compile_checked(missing_qe, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_none(),
+            "`{missing_qe:?}` must return Ok(None)"
+        );
+    }
+
+    for ok_at in [
+        "[@media_\u{00A0}--theme(--mq)]:p-4",
+        "[@media_\r--theme(--mq)]:p-4",
+        "[@media_\x0C--theme(--mq)]:p-4",
+        "[@media\u{00A0}(--theme(--mq))]:p-4",
+        "[@supports_\r--theme(--sq)]:p-4",
+        "[@container_\x0C--theme(--cq)]:p-4",
+        "fn-th:p-4",
+        "min-fn-th:p-4",
+        "not-fn-th:p-4",
+        "@fn-th:p-4",
+        "not-@fn-th:p-4",
+        "@md/[--theme(--missing,_card)]:p-4",
+        "@[30rem]/[--theme(--missing,_card)]:p-4",
+        "not-not-@md/[--theme(--missing,_card)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(ok_at, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{ok_at:?}` should pass CURRENT, got {e:?}"))
+            .unwrap_or_else(|| panic!("`{ok_at:?}` should compile"));
+        assert!(!compiled.is_empty(), "`{ok_at:?}` must stay active");
+    }
+
+    // `Qe()` 拆分点不在 NBSP，且 `Me()` 仅精确小写匹配 `@media`；保留原样并在 CURRENT 报错。
+    for literal_err in [
+        "[@media\u{00A0}--theme(--mq)]:p-4",
+        "[@MEDIA_--theme(--missing)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(literal_err).is_some(),
+            "`{literal_err:?}` compiles without Me() expansion"
+        );
+        assert!(
+            ds.compile_checked(literal_err, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{literal_err:?}` must fail CURRENT validation"
+        );
+    }
+
+    // 2. `not` 严格早于 `Me()` 展开：双 `not` 与错误 `not card` 均被 CURRENT 闭默认拒绝。
+    for bad_post_not in [
+        "not-supports-[--theme(--missing,_not_(display:flex))]:p-4",
+        "not-supports-[--theme(--missing,_not_(display:flex)_and_(color:red))]:p-4",
+        "not-[@media_--theme(--missing,_not_(width>=1px))]:p-4",
+        "not-[@container_--theme(--missing,_card_(width>=1px))]:p-4",
+        "not-[@container_--theme(--missing,_not_(width>=1px))]:p-4",
+        "not-[@container_--theme(--name)_(width>=1px)]:p-4",
+        "not-@md/[--theme(--missing,_card)]:p-4",
+        "not-@md/[--theme(--name)]:p-4",
+        "not-@md/[\u{00A0}--theme(--missing)]:p-4",
+        "@md/[\u{00A0}--theme(--missing)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_post_not).is_some(),
+            "`{bad_post_not:?}` compiles in Tailwind"
+        );
+        assert!(
+            ds.compile_checked(bad_post_not, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{bad_post_not:?}` must fail CURRENT post-not validation"
+        );
+    }
+
+    // `not-not-supports-[--theme(--missing, not (display:flex))]` -> `@supports not (display:flex)`，静态裁剪为空。
+    let pruned_double_not = ds
+        .compile_checked(
+            "not-not-supports-[--theme(--missing,_not_(display:flex))]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .expect("double-negated supports should compile");
+    assert!(pruned_double_not.is_empty());
+
+    // 合法的 `not` + 主题展开组合保持活动。
+    for active_post_not in [
+        "not-supports-[not_--theme(--missing,_(display:flex))]:p-4",
+        "not-supports-[not(--theme(--missing,_display:flex))]:p-4",
+        "not-not-[@media_--theme(--missing,_not_(width>=1px))]:p-4",
+        "not-not-[@container_--theme(--name)_(width>=1px)]:p-4",
+        "not-[@container_card_(--theme(--missing,_width>=1px))]:p-4",
+        "not-[@container_card_--theme(--missing,_(width>=1px))]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(active_post_not, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("`{active_post_not}` should pass CURRENT, got {e:?}"))
+            .unwrap_or_else(|| panic!("`{active_post_not}` should compile"));
+        assert!(!compiled.is_empty(), "`{active_post_not}` must stay active");
+    }
+
+    // 选择器变体永不进入 `Me()`，保留字面 `--theme(--missing)`。
+    for literal_selector in [
+        "data-[x=--theme(--missing)]:p-4",
+        "aria-[x=--theme(--missing)]:p-4",
+        "nth-[--theme(--missing)]:p-4",
+        "group-hover/[--theme(--missing)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(literal_selector).is_some(),
+            "`{literal_selector}` selector variant must not expand theme functions"
+        );
+    }
+}
+
+#[test]
+fn theme_fn_single_pass_replace_empty_var_and_dos_bounds() {
+    let mut ds = DesignSystem::with_theme_overrides(&[
+        ("--v-empty", "var()"),
+        ("--v-nested", "var(--a, var())"),
+        ("--v-ws", "var( )"),
+        ("--x", "0 2px ) red"),
+        ("--crlf", "0 2px\r\nred"),
+        ("--my-sp", "--spacing"),
+        ("--bad-inj", "40rem) and (height >= 10px"),
+        ("--u1", "--spacing(4 "),
+        ("--u4", "var(--a"),
+        ("--cycle", "--theme(--cycle inline)"),
+        ("--b0", "--theme(--b1 inline) --theme(--b1 inline)"),
+        ("--b1", "--theme(--b2 inline) --theme(--b2 inline)"),
+        ("--b2", "--theme(--b3 inline) --theme(--b3 inline)"),
+        ("--b3", "--theme(--b4 inline) --theme(--b4 inline)"),
+        ("--b4", "--theme(--b5 inline) --theme(--b5 inline)"),
+        ("--b5", "--theme(--b6 inline) --theme(--b6 inline)"),
+        ("--b6", "--theme(--b7 inline) --theme(--b7 inline)"),
+        ("--b7", "--theme(--b8 inline) --theme(--b8 inline)"),
+        ("--b8", "--theme(--b9 inline) --theme(--b9 inline)"),
+        ("--b9", "--theme(--b10 inline) --theme(--b10 inline)"),
+        ("--b10", "--theme(--b11 inline) --theme(--b11 inline)"),
+        ("--b11", "1px"),
+    ]);
+
+    // 1. `Sl()` 对空 `var()` / 嵌套 `var()` / 未闭合 `var(--a` 返回 None，无回退或 `var( )` 保留原语义。
+    assert!(
+        ds.compile_candidate("w-[--theme(--v-empty_inline,10px)]")
+            .is_none()
+    );
+    assert!(
+        ds.compile_candidate("w-[--theme(--v-nested_inline,10px)]")
+            .is_none()
+    );
+    assert!(
+        ds.compile_candidate("w-[--theme(--u4_inline,10px)]")
+            .is_none()
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[--theme(--v-empty_inline)]", "width"),
+        "var()"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[--theme(--v-ws_inline,10px)]", "width"),
+        "var( , 10px)"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "[--y:--theme(--u4_inline)]", "--y"),
+        "var()--a"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "[--y:--theme(--u1_inline)]", "--y"),
+        "calc(var(--spacing) * 4)"
+    );
+
+    // 2. `yi()` 单遍 `V.Replace(Y(l))`：剔除未配对 `)`、规范化 CRLF、不跨兄弟合并、外层优先前序展开。
+    assert_eq!(
+        compiled_decl(&mut ds, "[--y:--theme(--x_inline)]", "--y"),
+        "0 2px  red"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "[--y:--theme(--crlf_inline)]", "--y"),
+        "0 2px\nred"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[theme(--my-sp)(4)]", "width"),
+        "--spacing(4)"
+    );
+    assert_eq!(
+        compiled_decl(
+            &mut ds,
+            "w-[--alpha(--theme(--color-red-500)/50%)]",
+            "width"
+        ),
+        "color-mix(in oklab, var(--color-red-500) 50%, transparent)"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[--spacing(--theme(--missing,_0))]", "width"),
+        "calc(var(--spacing) * 0)"
+    );
+
+    // 3. `Y(l)` 阻止右括号逃逸注入，最终畸形 `@media` 前奏被 CURRENT 拒绝。
+    assert!(
+        ds.compile_candidate("min-[--theme(--bad-inj)]:p-4")
+            .is_some()
+    );
+    assert!(
+        ds.compile_checked("min-[--theme(--bad-inj)]:p-4", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+
+    // 4. 自引用环与指数扇出均在有界步数内安全返回 `None`。
+    assert!(
+        ds.compile_candidate("w-[--theme(--cycle_inline)]")
+            .is_none()
+    );
+    assert!(ds.compile_candidate("w-[--theme(--b0_inline)]").is_none());
+}

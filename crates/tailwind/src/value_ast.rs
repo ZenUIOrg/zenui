@@ -156,7 +156,10 @@ impl FlatValueAst {
                         FlatValueNode::Function {
                             value: fn_name,
                             children: Vec::new(),
-                            closed: false,
+                            closed: matches!(
+                                unmatched_close,
+                                UnmatchedCloseParen::DiscardWordAndParen
+                            ),
                         },
                     );
                     stack.push(id);
@@ -206,7 +209,18 @@ impl FlatValueAst {
             }
         }
         if !word.is_empty() {
-            push_node(&mut nodes, &mut roots, &stack, FlatValueNode::Word(word));
+            // Tailwind 4.3.5 `Y()` 在 EOF 直接把未提交残词推入顶层 roots，而非挂进未闭合函数子节点；
+            // `KeepAsWord` 仅供 `decode_arbitrary_value` 保持无损往返，继续沿当前栈挂接。
+            let target_stack: &[usize] = match unmatched_close {
+                UnmatchedCloseParen::DiscardWordAndParen => &[],
+                UnmatchedCloseParen::KeepAsWord => &stack,
+            };
+            push_node(
+                &mut nodes,
+                &mut roots,
+                target_stack,
+                FlatValueNode::Word(word),
+            );
         }
         Self { nodes, roots }
     }
@@ -294,5 +308,21 @@ mod tests {
         let mut out4 = String::new();
         ast4.serialize_into(&mut out4);
         assert_eq!(out4, "a)b");
+
+        // Tailwind `Y()`/`B()` 在未闭合 `(` 遇 EOF 时始终闭合函数并把残词推入顶层 roots。
+        let ast5 = FlatValueAst::parse("var(--a", UnmatchedCloseParen::DiscardWordAndParen);
+        let mut out5 = String::new();
+        ast5.serialize_into(&mut out5);
+        assert_eq!(out5, "var()--a");
+
+        let ast6 = FlatValueAst::parse("--spacing(4 ", UnmatchedCloseParen::DiscardWordAndParen);
+        let mut out6 = String::new();
+        ast6.serialize_into(&mut out6);
+        assert_eq!(out6, "--spacing(4 )");
+
+        let ast7 = FlatValueAst::parse("var(--a", UnmatchedCloseParen::KeepAsWord);
+        let mut out7 = String::new();
+        ast7.serialize_into(&mut out7);
+        assert_eq!(out7, "var(--a");
     }
 }

@@ -34,7 +34,7 @@ mod theme_fn_tests;
 mod vector_parity_tests;
 
 pub(crate) use self::registry::compile_utility_emissions;
-pub(crate) use self::theme_fn::expand_theme_functions_in_at_rule;
+pub(crate) use self::theme_fn::{contains_theme_function, expand_theme_functions_in_at_rule};
 
 /// 主题变量查找视图（供工具编译按命名空间解析 `--spacing`、`--color-*`、`--text-*` 等）。
 ///

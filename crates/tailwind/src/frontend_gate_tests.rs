@@ -725,7 +725,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             &synthetic_unbalanced,
             CapabilityMatrix::CURRENT,
             &crate::utility_capability::ResolvedVariantThresholds::default(),
-            &mut 0,
+            0,
         )
         .unwrap_err()
         .status,
@@ -789,4 +789,94 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             "`{rejected_num_util}` must not compile as a Tailwind candidate"
         );
     }
+}
+
+#[test]
+fn non_at_byte_zero_variants_and_post_not_container_modifiers_match_tailwind() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 字节 0 非 `@` 的任意变体均按选择器规则编译（含 `group`/`peer`/`has`/`in`/`not`），
+    //    并在 `CapabilityMatrix::CURRENT` 下作为非法选择器闭默认报错（不可被当作 `@supports` 误裁剪）。
+    let non_at_cases = [
+        "[_@media_(width>=1px)_/*&*/]:p-4",
+        "[/*x*/@media_(width>=1px)_/*&*/]:p-4",
+        "not-[_@media_(width>=1px)_/*&*/]:p-4",
+        "[/*x*/@supports_(display:table)_/*&*/]:p-4",
+        "group-[/*x*/@media_(width>=1px)_/*&*/]:p-4",
+        "group-[_@media_(width>=1px)_/*&*/]:p-4",
+        "peer-[/*x*/@media_(width>=1px)_/*&*/]:p-4",
+        "has-[/*x*/@media_(width>=1px)_/*&*/]:p-4",
+        "in-[/*x*/@media_(width>=1px)_/*&*/]:p-4",
+    ];
+    for cls in non_at_cases {
+        assert!(
+            ds.compile_candidate(cls).is_some(),
+            "`{cls}` must compile as style rule in FullCascade parity"
+        );
+        assert!(
+            ds.compile_checked(cls, CapabilityMatrix::CURRENT).is_err(),
+            "`{cls}` must fail closed under CURRENT selector validation (not prune)"
+        );
+    }
+    let mut order_ds = DesignSystem::new();
+    let order = order_ds.get_class_order(&non_at_cases);
+    for (cls, rank) in &order {
+        assert!(
+            rank.is_some(),
+            "`{cls}` must receive a non-None get_class_order rank"
+        );
+    }
+
+    // 字节 0 为 `@` 的 CSS 注释/转义 `@supports` 保持受支持与裁剪语义；外层 `not-` 仍因非精确小写而拒编。
+    for ok_at_sup in [
+        "[@supports/*x*/(display:flex)]:p-4",
+        "[@sup\\70_orts(display:flex)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(ok_at_sup, CapabilityMatrix::CURRENT)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`{ok_at_sup}` must compile"));
+        assert!(!compiled.is_empty(), "`{ok_at_sup}` must stay active");
+    }
+    let pruned_at_sup = ds
+        .compile_checked(
+            "[@supports/*x*/(display:table)]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .expect("commented @supports with unsupported decl should compile and prune");
+    assert!(pruned_at_sup.is_empty());
+    for rejected_not_at in [
+        "not-[@supports/*x*/(display:flex)]:p-4",
+        "not-[@sup\\70_orts(display:flex)]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected_not_at).is_none(),
+            "`{rejected_not_at}` must fail compilation"
+        );
+    }
+
+    // 2. `@*` 容器修饰符按最终 post-`not` `@container` 前奏校验：注释与多词被拒，`not-@md/[not]` 合法。
+    for bad_not_container in [
+        "not-@md/[/*x*/card]:p-4",
+        "not-@md/[card/*x*/]:p-4",
+        "not-not-@md/[/*x*/card]:p-4",
+        "not-@md/[a_b]:p-4",
+        "@md/[card_(width>=1px)_and]:p-4",
+    ] {
+        assert!(
+            ds.compile_candidate(bad_not_container).is_some(),
+            "`{bad_not_container}` compiles in Tailwind"
+        );
+        assert!(
+            ds.compile_checked(bad_not_container, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{bad_not_container}` must fail CURRENT post-not container validation"
+        );
+    }
+    assert!(
+        ds.compile_checked("not-@md/[not]:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
 }

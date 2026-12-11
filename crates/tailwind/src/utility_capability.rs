@@ -1,5 +1,7 @@
 //! Tailwind 候选变体链与 AST 节点的能力矩阵校验与 `@supports` 静态裁剪。
 
+use std::borrow::Cow;
+
 use zenui_css::at_rule::{
     ContainerCondition, MediaCondition, parse_container_query, parse_media_query_list,
     parse_supports_condition,
@@ -9,7 +11,6 @@ use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
     parse_selector_list,
 };
-use zenui_css::value::parse_value;
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus,
 };
@@ -18,13 +19,12 @@ use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
 use crate::utility_capability_slots::{
-    check_single_container_name, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
-    has_unbalanced_or_top_level_semi, toggle_not_at_rule_prelude,
-    unwrap_compound_arbitrary_selector,
+    AtRuleVariantSource, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
+    has_unbalanced_or_top_level_semi, unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
-    check_utility_data_type_hints, format_data_or_aria_attr_selector,
-    format_raw_supports_for_expansion, split_at_rule_qe,
+    LoweredVariantAtRule, check_utility_data_type_hints, format_data_or_aria_attr_selector,
+    format_raw_supports_for_expansion, lower_variant_at_rule, split_at_rule_qe,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -35,24 +35,25 @@ pub(crate) struct VariantCtx {
     pub(crate) in_selector_compound: bool,
 }
 
-/// 候选编译期从 `VariantRegistry` 与主题展开期捕获的命名断点、容器查询阈值与
-/// 预格式化 `@supports` 前奏快照，使独立的 `CompiledCandidate::check_capability`
+/// 候选编译期从 `VariantRegistry` 与下沉管线捕获的命名断点、容器查询阈值与
+/// 逐变体下沉 at-rule 快照，使独立的 `CompiledCandidate::check_capability`
 /// 与 `DesignSystem::compile_checked` 走同一套闭默认（fail-closed）校验路径。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedVariantThresholds {
     breakpoints: Vec<(String, String)>,
     containers: Vec<(String, String)>,
-    supports_preludes: Vec<(bool, String)>,
+    /// 与 `CompiledCandidate.candidate.variants` 1:1 下标对齐的下沉 at-rule 快照。
+    lowered_at_rules: Vec<Option<LoweredVariantAtRule>>,
 }
 
 impl ResolvedVariantThresholds {
     pub(crate) fn collect_from(
         variants: &[Variant],
         registry: &VariantRegistry,
-        supports_preludes: Vec<(bool, String)>,
+        lowered_at_rules: Vec<Option<LoweredVariantAtRule>>,
     ) -> Self {
         let mut out = Self {
-            supports_preludes,
+            lowered_at_rules,
             ..Self::default()
         };
         for variant in variants {
@@ -61,12 +62,10 @@ impl ResolvedVariantThresholds {
         out
     }
 
-    pub(crate) fn take_supports_prelude(&self, cursor: &mut usize) -> Option<(bool, &str)> {
-        let idx = *cursor;
-        *cursor += 1;
-        self.supports_preludes
-            .get(idx)
-            .map(|(raw_invalid, s)| (*raw_invalid, s.as_str()))
+    pub(crate) fn lowered_at_rule(&self, variant_idx: usize) -> Option<&LoweredVariantAtRule> {
+        self.lowered_at_rules
+            .get(variant_idx)
+            .and_then(Option::as_ref)
     }
 
     fn collect_variant(&mut self, variant: &Variant, registry: &VariantRegistry) {
@@ -129,36 +128,19 @@ pub(crate) enum VariantThresholdLookup<'a> {
 }
 
 impl<'a> VariantThresholdLookup<'a> {
-    fn breakpoint_value(self, key: &str) -> Option<&'a str> {
+    pub(crate) fn breakpoint_value(self, key: &str) -> Option<&'a str> {
         match self {
             Self::Registry(reg) => reg.breakpoint_value(key),
             Self::Snapshot(snap) => snap.breakpoint_value(key),
         }
     }
 
-    fn container_value(self, key: &str) -> Option<&'a str> {
+    pub(crate) fn container_value(self, key: &str) -> Option<&'a str> {
         match self {
             Self::Registry(reg) => reg.container_value(key),
             Self::Snapshot(snap) => snap.container_value(key),
         }
     }
-}
-
-/// 判断文本经 CSS 词法化后是否以 `@keyword` 开头（正确处理前导注释与 CSS 转义）。
-fn starts_with_at_keyword(raw: &str) -> bool {
-    let trimmed = raw.trim_ascii();
-    if trimmed.starts_with('@') {
-        return true;
-    }
-    tokenize(trimmed).is_ok_and(|tokens| {
-        matches!(
-            tokens
-                .iter()
-                .find(|t| !matches!(t.token, CssToken::Whitespace))
-                .map(|t| &t.token),
-            Some(CssToken::AtKeyword(_))
-        )
-    })
 }
 
 /// 按 CSS 词法流提取单条 `@keyword ...` 前奏并拒绝顶层 `{`/`}`/`;` 或未配对分隔符注入。
@@ -230,8 +212,8 @@ fn is_static_at_rule_variant_name(root: &str, lookup: VariantThresholdLookup<'_>
     lookup.breakpoint_value(root).is_some()
 }
 
-/// 判断变体或其嵌套内层是否为 at-rule 条件（`@media`/`@container`/`@supports`/`@starting-style`、
-/// 断点或媒体静态变体），用于阻止 `group-*`/`peer-*`/`has-*`/`in-*` 包裹非选择器条件。
+/// 判断变体或其嵌套内层是否为 at-rule 条件（字节 0 为 `'@'` 的任意 at-rule、
+/// 断点或媒体/容器/`supports` 变体），用于阻止 `group-*`/`peer-*`/`has-*`/`in-*` 包裹非选择器条件。
 pub(crate) fn variant_wraps_at_rule(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
         Variant::Functional { root, .. } => {
@@ -240,32 +222,34 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, lookup: VariantThresholdLookup<
                 "supports" | "min" | "max" | "@" | "@min" | "@max"
             )
         }
-        Variant::Arbitrary { selector, .. } => starts_with_at_keyword(selector),
+        Variant::Arbitrary { selector, .. } => selector.starts_with('@'),
         Variant::Static { root } => is_static_at_rule_variant_name(root, lookup),
         Variant::Compound { variant, .. } => variant_wraps_at_rule(variant, lookup),
     }
 }
 
-/// 校验已按 Tailwind 4.3.5 顺序完成“原始包装/规范化 → 主题函数展开 → `not` 取反”后的 `supports-*` 前奏。
-fn validate_supports_variant_prelude(
-    raw_invalid: bool,
-    cond_str: &str,
-    not_depth: usize,
-    label: &str,
-) -> Result<String, CapabilityError> {
-    if raw_invalid || crate::ecma::trim_js(cond_str).is_empty() {
+fn lowered_arbitrary_prelude(at: &LoweredVariantAtRule) -> Cow<'_, str> {
+    if at.params.is_empty() {
+        Cow::Borrowed(at.name.as_str())
+    } else {
+        Cow::Owned(format!("{} {}", at.name, at.params))
+    }
+}
+
+/// 校验已完成 `applyVariant` → `not` → `Me()` 下沉后的 `supports-*` 最终前奏。
+fn validate_lowered_supports(at: &LoweredVariantAtRule) -> Result<&str, CapabilityError> {
+    if at.raw_invalid || crate::ecma::trim_js(&at.params).is_empty() {
         return Err(CapabilityError::new(
-            label,
+            at.label.clone(),
             CapabilityStatus::Unsupported {
                 reason: "`supports-*` condition must be non-empty with balanced delimiters and no top-level `;`",
                 suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
             },
         ));
     }
-    let effective = toggle_not_at_rule_prelude("supports", cond_str, not_depth);
-    let cond_tokens = tokenize(&effective).map_err(|_| {
+    let cond_tokens = tokenize(&at.params).map_err(|_| {
         CapabilityError::new(
-            label,
+            at.label.clone(),
             CapabilityStatus::Unsupported {
                 reason: "invalid `@supports` condition in `supports-*` variant",
                 suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
@@ -274,15 +258,15 @@ fn validate_supports_variant_prelude(
     })?;
     if has_forbidden_prelude_tokens(&cond_tokens) {
         return Err(CapabilityError::new(
-            label,
+            at.label.clone(),
             CapabilityStatus::Unsupported {
                 reason: "`supports-*` condition must not contain top-level `{`, `}`, `;`, or unbalanced delimiters",
                 suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
             },
         ));
     }
-    let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(|_| {
-        let (reason, suggestion) = if not_depth > 0 {
+    let _ = parse_supports_condition(&at.params, SelectorProfile::Restricted).map_err(|_| {
+        let (reason, suggestion) = if at.negated {
             (
                 "invalid negated `@supports` condition in `not-supports-*` variant",
                 "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
@@ -294,11 +278,153 @@ fn validate_supports_variant_prelude(
             )
         };
         CapabilityError::new(
-            label,
+            at.label.clone(),
             CapabilityStatus::Unsupported { reason, suggestion },
         )
     })?;
-    Ok(effective)
+    Ok(at.params.as_str())
+}
+
+fn eval_lowered_supports(
+    at: &LoweredVariantAtRule,
+    matrix: CapabilityMatrix,
+) -> Result<Option<bool>, CapabilityError> {
+    match at.source {
+        AtRuleVariantSource::SupportsFunctional => {
+            let effective = validate_lowered_supports(at)?;
+            Ok(Some(matrix.evaluate_supports_css(effective)?))
+        }
+        AtRuleVariantSource::Arbitrary => {
+            let raw_prelude = lowered_arbitrary_prelude(at);
+            let (kw, params) = extract_at_rule_prelude(
+                &raw_prelude,
+                &at.label,
+                "invalid at-rule condition in arbitrary variant",
+                "provide a valid `@media`, `@container`, or `@supports` query",
+            )?;
+            if kw != "supports" {
+                return Ok(None);
+            }
+            let _ =
+                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        at.label.clone(),
+                        CapabilityStatus::Unsupported {
+                            reason: "invalid `@supports` condition in arbitrary variant",
+                            suggestion: "provide a valid `@supports (...)` query",
+                        },
+                    )
+                })?;
+            Ok(Some(matrix.evaluate_supports_css(params)?))
+        }
+        AtRuleVariantSource::BreakpointMedia | AtRuleVariantSource::ContainerFunctional => Ok(None),
+    }
+}
+
+/// 按统一 `LoweredVariantAtRule` 快照校验最终下沉后的 `@media`/`@container`/`@supports` 条件。
+pub(crate) fn check_lowered_at_rule_capability(
+    at: &LoweredVariantAtRule,
+    matrix: CapabilityMatrix,
+    supports_already_checked: bool,
+) -> Result<(), CapabilityError> {
+    if matrix.profile() == CapabilityProfile::FullCascade {
+        return Ok(());
+    }
+    match at.source {
+        AtRuleVariantSource::SupportsFunctional => {
+            if !supports_already_checked {
+                let _ = validate_lowered_supports(at)?;
+            }
+            Ok(())
+        }
+        AtRuleVariantSource::Arbitrary => {
+            let raw_prelude = lowered_arbitrary_prelude(at);
+            let (kw, params) = extract_at_rule_prelude(
+                &raw_prelude,
+                &at.label,
+                "arbitrary at-rule variant is not supported in ZenUI",
+                "use supported `@media`, `@container`, or `@supports` queries",
+            )?;
+            if supports_already_checked && kw == "supports" {
+                return Ok(());
+            }
+            check_extracted_at_rule_prelude(
+                &kw,
+                params,
+                &at.label,
+                "arbitrary at-rule variant is not supported in ZenUI",
+                "use supported `@media`, `@container`, or `@supports` queries",
+                matrix,
+            )
+        }
+        AtRuleVariantSource::BreakpointMedia => {
+            let reason = "invalid breakpoint length in `@media` variant";
+            let suggestion =
+                "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`";
+            let tokens = tokenize(&at.params).map_err(|_| {
+                CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                )
+            })?;
+            if has_forbidden_prelude_tokens(&tokens) {
+                return Err(CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
+            }
+            let mq =
+                parse_media_query_list(&at.params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        at.label.clone(),
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                })?;
+            if mq.queries.len() != 1
+                || mq.queries[0].media_type.is_some()
+                || mq.queries[0].features.len() != 1
+                || !matches!(mq.queries[0].condition, Some(MediaCondition::Feature(_)))
+            {
+                return Err(CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
+            }
+            matrix.check_media_query_css(&at.params)
+        }
+        AtRuleVariantSource::ContainerFunctional => {
+            let reason = "invalid container query condition or name";
+            let suggestion = "use a single valid container name and static CSS length such as `@md/card` or `@[30rem]`";
+            let tokens = tokenize(&at.params).map_err(|_| {
+                CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                )
+            })?;
+            if has_forbidden_prelude_tokens(&tokens) {
+                return Err(CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
+            }
+            let cq =
+                parse_container_query(&at.params, SelectorProfile::Restricted).map_err(|_| {
+                    CapabilityError::new(
+                        at.label.clone(),
+                        CapabilityStatus::Unsupported { reason, suggestion },
+                    )
+                })?;
+            if cq.features.len() != 1
+                || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
+            {
+                return Err(CapabilityError::new(
+                    at.label.clone(),
+                    CapabilityStatus::Unsupported { reason, suggestion },
+                ));
+            }
+            matrix.check_container_query_css(&at.params)
+        }
+    }
 }
 
 /// 统一校验并静态求值变体链上的 `@supports` 条件。
@@ -310,98 +436,67 @@ pub(crate) fn eval_variant_supports(
     variant: &Variant,
     matrix: CapabilityMatrix,
     thresholds: &ResolvedVariantThresholds,
-    supports_cursor: &mut usize,
+    variant_idx: usize,
 ) -> Result<Option<bool>, CapabilityError> {
-    eval_variant_supports_depth(variant, matrix, thresholds, supports_cursor, 0)
+    if let Some(lowered) = thresholds.lowered_at_rule(variant_idx) {
+        return eval_lowered_supports(lowered, matrix);
+    }
+    eval_variant_supports_fallback(variant, matrix, thresholds)
 }
 
-fn eval_variant_supports_depth(
+fn eval_variant_supports_fallback(
     variant: &Variant,
     matrix: CapabilityMatrix,
     thresholds: &ResolvedVariantThresholds,
-    supports_cursor: &mut usize,
-    not_depth: usize,
 ) -> Result<Option<bool>, CapabilityError> {
-    match variant {
-        Variant::Functional { root, value, .. } if root == "supports" => {
-            let Some(val) = value else {
-                return Err(CapabilityError::new(
-                    "supports:",
-                    CapabilityStatus::Unsupported {
-                        reason: "functional variant requires a value",
-                        suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-                    },
-                ));
-            };
-            let label = match val.kind {
-                VariantValueKind::Named => format!("supports-{}", val.value),
-                VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
-            };
-            let effective = if let Some((raw_invalid, pre)) =
-                thresholds.take_supports_prelude(supports_cursor)
-            {
-                validate_supports_variant_prelude(raw_invalid, pre, not_depth, &label)?
-            } else {
-                let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
-                validate_supports_variant_prelude(raw_invalid, &formatted, not_depth, &label)?
-            };
-            Ok(Some(matrix.evaluate_supports_css(&effective)?))
+    let mut cur = variant;
+    while let Variant::Compound {
+        root,
+        variant: inner,
+        ..
+    } = cur
+    {
+        if root == "not" {
+            cur = inner.as_ref();
+            continue;
         }
-        Variant::Arbitrary { selector, .. } => {
-            let qe_owned = format_arbitrary_at_rule_qe(selector);
-            let raw_prelude = qe_owned.as_deref().unwrap_or_else(|| selector.trim_ascii());
-            if !starts_with_at_keyword(raw_prelude) {
-                return Ok(None);
-            }
-            let label = format!("[{selector}]");
-            let (kw, params) = extract_at_rule_prelude(
-                raw_prelude,
-                &label,
-                "invalid at-rule condition in arbitrary variant",
-                "provide a valid `@media`, `@container`, or `@supports` query",
-            )?;
-            if kw != "supports" {
-                return Ok(None);
-            }
-            let effective = toggle_not_at_rule_prelude("supports", params, not_depth);
-            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
-                |_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported {
-                            reason: "invalid `@supports` condition in arbitrary variant",
-                            suggestion: "provide a valid `@supports (...)` query",
-                        },
-                    )
-                },
-            )?;
-            Ok(Some(matrix.evaluate_supports_css(&effective)?))
-        }
-        Variant::Compound { root, variant, .. } => {
-            if root == "not" {
-                eval_variant_supports_depth(
-                    variant,
-                    matrix,
-                    thresholds,
-                    supports_cursor,
-                    not_depth + 1,
-                )
-            } else {
-                let Some(_) =
-                    eval_variant_supports_depth(variant, matrix, thresholds, supports_cursor, 0)?
-                else {
-                    return Ok(None);
-                };
-                Err(CapabilityError::new(
-                    format!("{root}-supports"),
-                    CapabilityStatus::Unsupported {
-                        reason: "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap `@supports` queries",
-                        suggestion: "write `supports-[…]:group-hover:…` or `not-supports-[…]:…` instead",
-                    },
-                ))
-            }
-        }
-        _ => Ok(None),
+        let Some(_) = eval_variant_supports_fallback(inner, matrix, thresholds)? else {
+            return Ok(None);
+        };
+        return Err(CapabilityError::new(
+            format!("{root}-supports"),
+            CapabilityStatus::Unsupported {
+                reason: "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap `@supports` queries",
+                suggestion: "write `supports-[…]:group-hover:…` or `not-supports-[…]:…` instead",
+            },
+        ));
+    }
+    if matches!(cur, Variant::Functional { root, value: None, .. } if root == "supports") {
+        return Err(CapabilityError::new(
+            "supports:",
+            CapabilityStatus::Unsupported {
+                reason: "functional variant requires a value",
+                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+            },
+        ));
+    }
+    let lowered = lower_variant_at_rule(
+        variant,
+        VariantThresholdLookup::Snapshot(thresholds),
+        None,
+    )
+    .map_err(|()| {
+        CapabilityError::new(
+            "not-*",
+            CapabilityStatus::Unsupported {
+                reason: "variant cannot be wrapped by `not-*`",
+                suggestion: "place the variant at the outer level or split comma-separated queries",
+            },
+        )
+    })?;
+    match lowered {
+        Some(at) => eval_lowered_supports(&at, matrix),
+        None => Ok(None),
     }
 }
 
@@ -409,9 +504,9 @@ pub(crate) fn variant_supports_active(
     variant: &Variant,
     matrix: CapabilityMatrix,
     thresholds: &ResolvedVariantThresholds,
-    supports_cursor: &mut usize,
+    variant_idx: usize,
 ) -> bool {
-    eval_variant_supports(variant, matrix, thresholds, supports_cursor)
+    eval_variant_supports(variant, matrix, thresholds, variant_idx)
         .is_ok_and(|opt| opt.unwrap_or(true))
 }
 
@@ -453,6 +548,12 @@ pub(crate) fn check_variant_capability_ctx(
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
     }
+    if !ctx.in_selector_compound
+        && ctx.not_depth == 0
+        && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
+    {
+        return check_lowered_at_rule_capability(&lowered, matrix, false);
+    }
     match variant {
         Variant::Static { root } => match root.as_str() {
             "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => {
@@ -491,16 +592,8 @@ pub(crate) fn check_variant_capability_ctx(
                 },
             )),
             _ => {
-                if let Some(threshold) = lookup.breakpoint_value(root) {
-                    check_single_length_condition(
-                        threshold,
-                        "@media",
-                        ">=",
-                        &format!("{root}:"),
-                        "invalid breakpoint length in theme breakpoint variant",
-                        "define `--breakpoint-*` as a single static CSS length such as `48rem` or `768px`",
-                        matrix,
-                    )?;
+                if let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) {
+                    check_lowered_at_rule_capability(&lowered, matrix, false)?;
                 }
                 Ok(())
             }
@@ -592,7 +685,7 @@ pub(crate) fn check_variant_capability_ctx(
             if root == "not"
                 && let Variant::Arbitrary { selector, .. } = variant.as_ref()
             {
-                if starts_with_at_keyword(selector) {
+                if selector.starts_with('@') {
                     if ctx.in_selector_compound {
                         return Err(CapabilityError::new(
                             format!("not-[{selector}]"),
@@ -602,12 +695,7 @@ pub(crate) fn check_variant_capability_ctx(
                             },
                         ));
                     }
-                    return check_arbitrary_variant(
-                        selector,
-                        matrix,
-                        ctx.in_has,
-                        ctx.not_depth + 1,
-                    );
+                    return check_arbitrary_variant(selector, matrix, ctx.in_has);
                 }
                 let inner = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
@@ -629,19 +717,19 @@ pub(crate) fn check_variant_capability_ctx(
             check_variant_capability_ctx(variant, matrix, next_ctx, lookup)
         }
         Variant::Arbitrary { selector, .. } => {
-            check_arbitrary_variant(selector, matrix, ctx.in_has, ctx.not_depth)
+            check_arbitrary_variant(selector, matrix, ctx.in_has)
         }
         Variant::Functional {
             root,
             value,
             modifier,
         } => check_functional_variant(
+            variant,
             root,
             value.as_ref(),
             modifier.as_ref(),
             matrix,
             lookup,
-            ctx.not_depth,
         ),
     }
 }
@@ -774,10 +862,20 @@ fn check_single_at_rule_prelude(
     reason: &'static str,
     suggestion: &'static str,
     matrix: CapabilityMatrix,
-    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let (kw, params) = extract_at_rule_prelude(raw, label, reason, suggestion)?;
-    match kw.as_str() {
+    check_extracted_at_rule_prelude(&kw, params, label, reason, suggestion, matrix)
+}
+
+fn check_extracted_at_rule_prelude(
+    kw: &str,
+    params: &str,
+    label: &str,
+    reason: &'static str,
+    suggestion: &'static str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    match kw {
         "starting-style" => {
             let has_non_ws = tokenize(params)
                 .map(|toks| {
@@ -804,37 +902,25 @@ fn check_single_at_rule_prelude(
             ))
         }
         "media" => {
-            let effective = toggle_not_at_rule_prelude("media", params, not_depth);
-            let _ =
-                parse_media_query_list(&effective, SelectorProfile::Restricted).map_err(|_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported { reason, suggestion },
-                    )
-                })?;
-            matrix.check_media_query_css(&effective)
+            let _ = parse_media_query_list(params, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            matrix.check_media_query_css(params)
         }
         "container" => {
-            let effective = toggle_not_at_rule_prelude("container", params, not_depth);
+            let _ = parse_container_query(params, SelectorProfile::Restricted).map_err(|_| {
+                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
+            })?;
+            matrix.check_container_query_css(params)
+        }
+        "supports" => {
             let _ =
-                parse_container_query(&effective, SelectorProfile::Restricted).map_err(|_| {
+                parse_supports_condition(params, SelectorProfile::Restricted).map_err(|_| {
                     CapabilityError::new(
                         label,
                         CapabilityStatus::Unsupported { reason, suggestion },
                     )
                 })?;
-            matrix.check_container_query_css(&effective)
-        }
-        "supports" => {
-            let effective = toggle_not_at_rule_prelude("supports", params, not_depth);
-            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
-                |_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported { reason, suggestion },
-                    )
-                },
-            )?;
             Ok(())
         }
         _ => Err(CapabilityError::new(
@@ -844,85 +930,13 @@ fn check_single_at_rule_prelude(
     }
 }
 
-fn check_single_length_condition(
-    raw: &str,
-    at_keyword: &str,
-    op: &str,
-    label: &str,
-    reason: &'static str,
-    suggestion: &'static str,
-    matrix: CapabilityMatrix,
-) -> Result<(), CapabilityError> {
-    // 先直接词法与单值解析，彻底阻止 `{` / `}` / `;` / `)` / `,` / `and (...)` 注入。
-    let raw_tokens = tokenize(raw).map_err(|_| {
-        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-    })?;
-    if has_forbidden_prelude_tokens(&raw_tokens) {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        ));
-    }
-    let parsed_val = parse_value(raw).map_err(|_| {
-        CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-    })?;
-    if matches!(
-        parsed_val,
-        zenui_css::value::CssValue::Empty | zenui_css::value::CssValue::List { .. }
-    ) {
-        return Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        ));
-    }
-    let expr = format!("(width {op} {raw})");
-    match at_keyword {
-        "@media" => {
-            let mq = parse_media_query_list(&expr, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-            })?;
-            if mq.queries.len() != 1
-                || mq.queries[0].negated
-                || mq.queries[0].features.len() != 1
-                || !matches!(mq.queries[0].condition, Some(MediaCondition::Feature(_)))
-            {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported { reason, suggestion },
-                ));
-            }
-            matrix.check_media_query_css(&expr)
-        }
-        "@container" => {
-            let cq = parse_container_query(&expr, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(label, CapabilityStatus::Unsupported { reason, suggestion })
-            })?;
-            if cq.name.is_some()
-                || cq.negated
-                || cq.features.len() != 1
-                || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
-            {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported { reason, suggestion },
-                ));
-            }
-            matrix.check_container_query_css(&expr)
-        }
-        _ => Err(CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported { reason, suggestion },
-        )),
-    }
-}
-
 fn check_functional_variant(
+    variant: &Variant,
     root: &str,
     value: Option<&VariantValue>,
     modifier: Option<&VariantModifier>,
     matrix: CapabilityMatrix,
     lookup: VariantThresholdLookup<'_>,
-    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let Some(val) = value else {
         return Err(CapabilityError::new(
@@ -967,21 +981,8 @@ fn check_functional_variant(
             )
         }
         "min" | "max" => {
-            if val.value.trim_ascii().is_empty() {
-                return Err(CapabilityError::new(
-                    label,
-                    CapabilityStatus::Unsupported {
-                        reason: "empty breakpoint value",
-                        suggestion: "provide a named breakpoint or CSS length such as `min-[40rem]`",
-                    },
-                ));
-            }
-            let op = if root == "min" { ">=" } else { "<" };
-            let threshold = match val.kind {
-                VariantValueKind::Arbitrary => Some(val.value.as_str()),
-                VariantValueKind::Named => lookup.breakpoint_value(&val.value),
-            };
-            let Some(len) = threshold else {
+            if val.kind == VariantValueKind::Named && lookup.breakpoint_value(&val.value).is_none()
+            {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -989,37 +990,20 @@ fn check_functional_variant(
                         suggestion: "define `--breakpoint-*` in theme or use an arbitrary length such as `min-[40rem]`",
                     },
                 ));
-            };
-            check_single_length_condition(
-                len,
-                "@media",
-                op,
-                &label,
-                "invalid breakpoint length in `min-*`/`max-*` variant",
-                "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
-                matrix,
-            )?;
-            Ok(())
-        }
-        "@" | "@min" | "@max" => {
-            if val.value.trim_ascii().is_empty() {
+            }
+            let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
-                        reason: "empty container query value",
-                        suggestion: "provide a named container size or CSS length such as `@[30rem]`",
+                        reason: "invalid breakpoint length in `min-*`/`max-*` variant",
+                        suggestion: "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
                     },
                 ));
-            }
-            if let Some(m) = modifier {
-                check_single_container_name(&m.value, &label)?;
-            }
-            let op = if root == "@max" { "<" } else { ">=" };
-            let threshold = match val.kind {
-                VariantValueKind::Arbitrary => Some(val.value.as_str()),
-                VariantValueKind::Named => lookup.container_value(&val.value),
             };
-            let Some(len) = threshold else {
+            check_lowered_at_rule_capability(&lowered, matrix, false)
+        }
+        "@" | "@min" | "@max" => {
+            if val.kind == VariantValueKind::Named && lookup.container_value(&val.value).is_none() {
                 return Err(CapabilityError::new(
                     label,
                     CapabilityStatus::Unsupported {
@@ -1027,27 +1011,29 @@ fn check_functional_variant(
                         suggestion: "define `--container-*` in theme or use an arbitrary length such as `@[30rem]`",
                     },
                 ));
+            }
+            let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid container query condition or name",
+                        suggestion: "use a single valid container name and static CSS length such as `@md/card` or `@[30rem]`",
+                    },
+                ));
             };
-            check_single_length_condition(
-                len,
-                "@container",
-                op,
-                &label,
-                "invalid container query length",
-                "provide a single static CSS length such as `@[30rem]`",
-                matrix,
-            )?;
-            Ok(())
+            check_lowered_at_rule_capability(&lowered, matrix, false)
         }
         "supports" => {
-            // `CompiledCandidate::check_capability` 已通过 `eval_variant_supports` 使用预格式化且
-            // 主题展开后的快照完成 `supports-*` 语法校验与静态求值；此处仅对未带快照的回退路径兜底。
-            if !matches!(lookup, VariantThresholdLookup::Snapshot(_)) {
-                let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
-                let _ =
-                    validate_supports_variant_prelude(raw_invalid, &formatted, not_depth, &label)?;
-            }
-            Ok(())
+            let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
+                return Err(CapabilityError::new(
+                    label,
+                    CapabilityStatus::Unsupported {
+                        reason: "invalid `@supports` condition in `supports-*` variant",
+                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+                    },
+                ));
+            };
+            check_lowered_at_rule_capability(&lowered, matrix, false)
         }
         "data" | "aria" => {
             let wrapped = format_data_or_aria_attr_selector(root, val);
@@ -1094,7 +1080,6 @@ fn check_arbitrary_variant(
     selector: &str,
     matrix: CapabilityMatrix,
     in_has: bool,
-    not_depth: usize,
 ) -> Result<(), CapabilityError> {
     let trimmed = selector.trim_ascii();
     if trimmed.is_empty() {
@@ -1106,16 +1091,13 @@ fn check_arbitrary_variant(
             },
         ));
     }
-    let qe_owned = format_arbitrary_at_rule_qe(selector);
-    let raw_prelude = qe_owned.as_deref().unwrap_or(trimmed);
-    if qe_owned.is_some() || starts_with_at_keyword(trimmed) {
+    if let Some(raw_prelude) = format_arbitrary_at_rule_qe(selector) {
         return check_single_at_rule_prelude(
-            raw_prelude,
+            &raw_prelude,
             &format!("[{selector}]"),
             "arbitrary at-rule variant is not supported in ZenUI",
             "use supported `@media`, `@container`, or `@supports` queries",
             matrix,
-            not_depth,
         );
     }
 
@@ -1312,7 +1294,6 @@ pub(crate) fn check_ast_nodes_capability(
                         "unsupported at-rule condition emitted by utility",
                         "use supported `@media`, `@container`, or `@supports` queries",
                         matrix,
-                        0,
                     )?;
                     true
                 } else if lower == "@property" {

@@ -14,17 +14,19 @@ use crate::candidate::{
     parse_candidate_utility, parse_variant_with_resolver, split_top_level,
 };
 use crate::compile_util::{
-    ThemeLookup, compile_utility_emissions, expand_theme_functions_in_at_rule,
+    ThemeLookup, compile_utility_emissions, contains_theme_function,
+    expand_theme_functions_in_at_rule,
 };
 use crate::order::{
-    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantRegistry, VariantValue,
-    VariantValueKind, compare_rule_sort, compute_property_sort,
+    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantModifier, VariantRegistry,
+    VariantValue, VariantValueKind, compare_rule_sort, compute_property_sort,
 };
 use crate::utility_capability::{
-    ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
-    check_utility_data_type_hints, check_variant_capability_ctx, eval_variant_supports,
-    format_data_or_aria_attr_selector, format_raw_supports_for_expansion,
-    prune_inactive_supports_ast, split_at_rule_qe, variant_supports_active, variant_wraps_at_rule,
+    LoweredVariantAtRule, ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup,
+    check_ast_nodes_capability, check_lowered_at_rule_capability, check_utility_data_type_hints,
+    check_variant_capability_ctx, eval_variant_supports, format_data_or_aria_attr_selector,
+    format_raw_supports_for_expansion, lower_variant_at_rule, prune_inactive_supports_ast,
+    split_at_rule_qe, variant_supports_active, variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
@@ -106,10 +108,11 @@ impl CompiledCandidate {
         if matrix.profile() == CapabilityProfile::FullCascade {
             return true;
         }
-        let mut supports_cursor = 0usize;
-        self.candidate.variants.iter().all(|v| {
-            variant_supports_active(v, matrix, &self.resolved_thresholds, &mut supports_cursor)
-        })
+        self.candidate
+            .variants
+            .iter()
+            .enumerate()
+            .all(|(idx, v)| variant_supports_active(v, matrix, &self.resolved_thresholds, idx))
     }
 
     /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与各条发射声明是否允许进入生产作者面。
@@ -131,14 +134,8 @@ impl CompiledCandidate {
         }
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
-        let mut supports_cursor = 0usize;
-        for variant in &self.candidate.variants {
-            match eval_variant_supports(
-                variant,
-                matrix,
-                &self.resolved_thresholds,
-                &mut supports_cursor,
-            )? {
+        for (idx, variant) in self.candidate.variants.iter().enumerate() {
+            match eval_variant_supports(variant, matrix, &self.resolved_thresholds, idx)? {
                 Some(active) => {
                     if !active {
                         all_supports_active = false;
@@ -153,8 +150,12 @@ impl CompiledCandidate {
             return Ok(());
         }
         let lookup = VariantThresholdLookup::Snapshot(&self.resolved_thresholds);
-        for variant in &self.candidate.variants {
-            check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
+        for (idx, variant) in self.candidate.variants.iter().enumerate() {
+            if let Some(lowered) = self.resolved_thresholds.lowered_at_rule(idx) {
+                check_lowered_at_rule_capability(lowered, matrix, true)?;
+            } else {
+                check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
+            }
         }
         for emission in &self.emissions {
             check_ast_nodes_capability(&emission.nodes, matrix, has_dynamic_variant)?;
@@ -297,86 +298,76 @@ fn is_valid_tailwind_attr_selector(selector: &str) -> bool {
     i == t
 }
 
-/// 在变体的条件 at-rule 前奏上下文（精确小写 `@media`/`@custom-media`/`@container`/`@supports` 与
-/// `min-[…]`/`max-[…]`/`@[…]`/`@min-[…]`/`@max-[…]`/`supports-[…]`）中展开 Tailwind 主题函数。
-///
-/// 对 `supports-*` 严格按 Tailwind 4.3.5 管线顺序先完成原始包装与运算符规范化，再展开主题函数并
-/// 写入 `supports_preludes`；不改动 `variant_cache` 内的原始变体键以保留 `get_variant_order`/
-/// `get_class_order` 身份，非 at-rule 选择器变体保持字面不展开。
-fn expand_variant_theme_functions(
-    theme: &ThemeLookup,
+/// 为未受外层 `not-*` 包裹的条件 at-rule 变体同步刷新公开 `CompiledCandidate.candidate.variants`
+/// 的展示字段（不影响 `variant_cache` 排位身份；外层含 `not-*` 时原样保留已解析变体结构，
+/// 由 `ResolvedVariantThresholds::lowered_at_rule` 保存完整 post-`not` post-`Me()` 真源前奏）。
+fn apply_non_negated_display_expansion(
     variant: &Variant,
-    supports_preludes: &mut Vec<(bool, String)>,
-) -> Option<Variant> {
+    lowered: Option<&LoweredVariantAtRule>,
+    theme: &ThemeLookup,
+) -> Variant {
+    let Some(at) = lowered.filter(|at| !at.negated) else {
+        return variant.clone();
+    };
     match variant {
         Variant::Arbitrary {
             selector,
             relative: false,
         } => {
-            if let Some((name, params, split_at)) = split_at_rule_qe(selector)
+            if let Some((name, orig_params, split_at)) = split_at_rule_qe(selector)
                 && matches!(
                     name,
                     "@media" | "@custom-media" | "@container" | "@supports"
                 )
-                && !params.is_empty()
+                && at.params != orig_params
             {
-                let expanded_params =
-                    expand_theme_functions_in_at_rule(theme, &selector[split_at..])?;
-                let mut rebuilt = String::with_capacity(split_at + expanded_params.len());
-                rebuilt.push_str(&selector[..split_at]);
-                rebuilt.push_str(&expanded_params);
-                return Some(Variant::Arbitrary {
+                let rebuilt = if selector[split_at..].starts_with('(') {
+                    format!("{}{}", &selector[..split_at], at.params)
+                } else {
+                    format!("{name} {}", at.params)
+                };
+                return Variant::Arbitrary {
                     selector: rebuilt,
                     relative: false,
-                });
+                };
             }
-            Some(variant.clone())
-        }
-        Variant::Functional {
-            root,
-            value: Some(val),
-            ..
-        } if root == "supports" => {
-            let (raw_invalid, raw_formatted) = format_raw_supports_for_expansion(val);
-            let expanded = if val.kind == VariantValueKind::Arbitrary {
-                expand_theme_functions_in_at_rule(theme, &raw_formatted)?
-            } else {
-                raw_formatted
-            };
-            supports_preludes.push((raw_invalid, expanded));
-            Some(variant.clone())
+            variant.clone()
         }
         Variant::Functional {
             root,
             value: Some(val),
             modifier,
-        } if val.kind == VariantValueKind::Arbitrary
-            && matches!(root.as_str(), "min" | "max" | "@" | "@min" | "@max") =>
-        {
-            let expanded = expand_theme_functions_in_at_rule(theme, &val.value)?;
-            Some(Variant::Functional {
+        } if matches!(root.as_str(), "min" | "max" | "@" | "@min" | "@max") => {
+            let new_val =
+                if val.kind == VariantValueKind::Arbitrary && contains_theme_function(&val.value) {
+                    VariantValue {
+                        kind: val.kind.clone(),
+                        value: expand_theme_functions_in_at_rule(theme, &val.value)
+                            .unwrap_or_else(|| val.value.clone()),
+                    }
+                } else {
+                    val.clone()
+                };
+            let new_mod = modifier.as_ref().map(|m| {
+                if matches!(root.as_str(), "@" | "@min" | "@max")
+                    && contains_theme_function(&m.value)
+                {
+                    VariantModifier {
+                        value: expand_theme_functions_in_at_rule(theme, &m.value)
+                            .unwrap_or_else(|| m.value.clone()),
+                        arbitrary: m.arbitrary,
+                    }
+                } else {
+                    m.clone()
+                }
+            });
+            Variant::Functional {
                 root: root.clone(),
-                value: Some(VariantValue {
-                    kind: val.kind.clone(),
-                    value: expanded,
-                }),
-                modifier: modifier.clone(),
-            })
+                value: Some(new_val),
+                modifier: new_mod,
+            }
         }
-        Variant::Compound {
-            root,
-            modifier,
-            variant: inner,
-        } => Some(Variant::Compound {
-            root: root.clone(),
-            modifier: modifier.clone(),
-            variant: Arc::new(expand_variant_theme_functions(
-                theme,
-                inner,
-                supports_preludes,
-            )?),
-        }),
-        _ => Some(variant.clone()),
+        _ => variant.clone(),
     }
 }
 
@@ -922,13 +913,16 @@ impl DesignSystem {
             return None;
         }
         let mut expanded_variants = Vec::with_capacity(candidate.variants.len());
-        let mut supports_preludes = Vec::new();
+        let mut lowered_at_rules = Vec::with_capacity(candidate.variants.len());
+        let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
         for v in &candidate.variants {
-            expanded_variants.push(expand_variant_theme_functions(
-                &self.theme,
+            let lowered = lower_variant_at_rule(v, reg_lookup, Some(&self.theme)).ok()?;
+            expanded_variants.push(apply_non_negated_display_expansion(
                 v,
-                &mut supports_preludes,
-            )?);
+                lowered.as_ref(),
+                &self.theme,
+            ));
+            lowered_at_rules.push(lowered);
         }
         candidate.variants = expanded_variants;
         let raw_emissions =
@@ -971,7 +965,7 @@ impl DesignSystem {
         let resolved_thresholds = ResolvedVariantThresholds::collect_from(
             &candidate.variants,
             &self.variants,
-            supports_preludes,
+            lowered_at_rules,
         );
         Some(CompiledCandidate {
             raw: raw.to_owned(),

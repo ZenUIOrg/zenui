@@ -15,8 +15,10 @@ use super::legacy_theme::resolve_legacy_dot_path;
 use super::{ThemeLookup, with_alpha};
 
 const MAX_THEME_FN_PASSES: usize = 32;
+const MAX_THEME_FN_EXPANSIONS: usize = 1_024;
+const MAX_THEME_FN_OUTPUT_LEN: usize = 65_536;
 
-pub(super) fn contains_theme_function(s: &str) -> bool {
+pub(crate) fn contains_theme_function(s: &str) -> bool {
     s.contains("--spacing(")
         || s.contains("--alpha(")
         || s.contains("--theme(")
@@ -76,70 +78,118 @@ pub(crate) fn expand_theme_functions_in_at_rule(
     expand_theme_functions(theme, input, true)
 }
 
+/// 对应 Tailwind 4.3.5 `yi()`：经 `FlatValueAst`（`Y()`/`B()`）单遍前序迭代遍历展开
+/// `--spacing()`、`--alpha()`、`--theme()` 与 `theme()`；每次展开结果经 `Y(replacement)`
+/// 独立切片替换当前节点（对应 `V.Replace(Y(l))`），递归遍历替换子树但不与兄弟节点重新拼合，
+/// 同时以嵌套深度、总展开次数与输出字节上限封顶防环与指数膨胀。
 fn expand_theme_functions(theme: &ThemeLookup, input: &str, in_at_rule: bool) -> Option<String> {
-    let mut current = input.to_owned();
-    for _ in 0..MAX_THEME_FN_PASSES {
-        if !contains_theme_function(&current) {
-            return Some(current);
-        }
-        let (next, changed) = expand_one_pass(theme, &current, in_at_rule)?;
-        if !changed {
-            return Some(next);
-        }
-        current = next;
-    }
-    (!contains_theme_function(&current)).then_some(current)
-}
-
-/// 对应 Tailwind 4.3.5 `yi()`：经 `FlatValueAst`（`Y()`/`B()`）按前序遍历展开
-/// `--spacing()`、`--alpha()`、`--theme()` 与 `theme()` 函数节点。
-fn expand_one_pass(theme: &ThemeLookup, input: &str, in_at_rule: bool) -> Option<(String, bool)> {
-    let ast = FlatValueAst::parse(input, UnmatchedCloseParen::DiscardWordAndParen);
     enum Step {
-        Node(usize),
+        Node {
+            ast_idx: usize,
+            node_id: usize,
+            depth: usize,
+        },
         CloseParen,
     }
-    let mut work: Vec<Step> = ast.roots.iter().rev().map(|&id| Step::Node(id)).collect();
+
+    let initial_ast = FlatValueAst::parse(input, UnmatchedCloseParen::DiscardWordAndParen);
+    let mut work: Vec<Step> = initial_ast
+        .roots
+        .iter()
+        .rev()
+        .map(|&node_id| Step::Node {
+            ast_idx: 0,
+            node_id,
+            depth: 0,
+        })
+        .collect();
+    let mut asts = vec![initial_ast];
     let mut out = String::with_capacity(input.len() + 16);
-    let mut changed = false;
+    let mut expansions = 0usize;
 
     while let Some(step) = work.pop() {
         match step {
-            Step::CloseParen => out.push(')'),
-            Step::Node(id) => match &ast.nodes[id] {
-                FlatValueNode::Word(w) | FlatValueNode::Separator(w) => out.push_str(w),
-                FlatValueNode::Function {
-                    value,
-                    children,
-                    closed,
-                } => {
-                    if matches!(
-                        value.as_str(),
-                        "--spacing" | "--alpha" | "--theme" | "theme"
-                    ) {
-                        if !*closed {
+            Step::CloseParen => {
+                if out.len() >= MAX_THEME_FN_OUTPUT_LEN {
+                    return None;
+                }
+                out.push(')');
+            }
+            Step::Node {
+                ast_idx,
+                node_id,
+                depth,
+            } => {
+                let replacement_ast = match &asts[ast_idx].nodes[node_id] {
+                    FlatValueNode::Word(w) | FlatValueNode::Separator(w) => {
+                        if out.len().saturating_add(w.len()) > MAX_THEME_FN_OUTPUT_LEN {
                             return None;
                         }
-                        let mut inner = String::new();
-                        ast.serialize_ids(children, &mut inner);
-                        let replacement = eval_theme_fn(theme, value, &inner, in_at_rule)?;
-                        out.push_str(&replacement);
-                        changed = true;
-                    } else {
-                        out.push_str(value);
-                        out.push('(');
-                        if *closed {
-                            work.push(Step::CloseParen);
-                        }
-                        for &cid in children.iter().rev() {
-                            work.push(Step::Node(cid));
+                        out.push_str(w);
+                        None
+                    }
+                    FlatValueNode::Function {
+                        value,
+                        children,
+                        closed,
+                    } => {
+                        if matches!(
+                            value.as_str(),
+                            "--spacing" | "--alpha" | "--theme" | "theme"
+                        ) {
+                            if depth >= MAX_THEME_FN_PASSES || expansions >= MAX_THEME_FN_EXPANSIONS
+                            {
+                                return None;
+                            }
+                            expansions += 1;
+                            let mut inner = String::new();
+                            asts[ast_idx].serialize_ids(children, &mut inner);
+                            let replacement = eval_theme_fn(theme, value, &inner, in_at_rule)?;
+                            if replacement.len() > MAX_THEME_FN_OUTPUT_LEN {
+                                return None;
+                            }
+                            Some(FlatValueAst::parse(
+                                &replacement,
+                                UnmatchedCloseParen::DiscardWordAndParen,
+                            ))
+                        } else {
+                            if out.len().saturating_add(value.len()).saturating_add(1)
+                                > MAX_THEME_FN_OUTPUT_LEN
+                            {
+                                return None;
+                            }
+                            out.push_str(value);
+                            out.push('(');
+                            if *closed {
+                                work.push(Step::CloseParen);
+                            }
+                            for &cid in children.iter().rev() {
+                                work.push(Step::Node {
+                                    ast_idx,
+                                    node_id: cid,
+                                    depth,
+                                });
+                            }
+                            None
                         }
                     }
+                };
+                if let Some(rep_ast) = replacement_ast {
+                    let rep_idx = asts.len();
+                    let next_depth = depth + 1;
+                    for &rid in rep_ast.roots.iter().rev() {
+                        work.push(Step::Node {
+                            ast_idx: rep_idx,
+                            node_id: rid,
+                            depth: next_depth,
+                        });
+                    }
+                    asts.push(rep_ast);
                 }
-            },
+            }
         }
     }
-    Some((out, changed))
+    Some(out)
 }
 
 fn eval_theme_fn(
@@ -288,6 +338,10 @@ pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> Option<String
         let next_depth = if is_var_fn {
             let d = var_depth + 1;
             if d > MAX_VAR_FALLBACK_DEPTH {
+                return None;
+            }
+            if children_len == 0 {
+                // 对齐 Tailwind `Sl()`：空 `var()`/`theme()`/`--theme()` 访问末节点抛出 `TypeError` 导致编译失败。
                 return None;
             }
             if children_len == 1 {

@@ -8,8 +8,10 @@ use crate::candidate::{
     CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level,
     trailing_arbitrary_value_group,
 };
+use crate::compile_util::{ThemeLookup, expand_theme_functions_in_at_rule};
 use crate::ecma::trim_js;
-use crate::order::{AstNode, VariantValue, VariantValueKind};
+use crate::order::{AstNode, Variant, VariantValue, VariantValueKind};
+use crate::utility_capability::VariantThresholdLookup;
 use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
 /// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
@@ -669,10 +671,10 @@ pub(crate) fn format_arbitrary_at_rule_qe(selector: &str) -> Option<String> {
 pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usize) -> String {
     let mut cur = params.to_owned();
     for _ in 0..not_depth {
-        let trimmed = trim_js(&cur);
         if kw == "container" {
-            cur = toggle_not_container_params(trimmed);
+            cur = toggle_not_container_params(&cur);
         } else {
+            let trimmed = trim_js(&cur);
             let parts = crate::candidate::split_top_level(trimmed, ' ');
             if parts.first().copied() == Some("not") {
                 cur = parts[1..].join(" ");
@@ -684,7 +686,8 @@ pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usiz
     cur
 }
 
-fn toggle_not_container_params(trimmed: &str) -> String {
+fn toggle_not_container_params(raw: &str) -> String {
+    let trimmed = trim_js(raw);
     let mut ast = FlatValueAst::parse(trimmed, UnmatchedCloseParen::DiscardWordAndParen);
     let is_fn = |ast: &FlatValueAst, idx: usize| {
         ast.roots
@@ -698,8 +701,10 @@ fn toggle_not_container_params(trimmed: &str) -> String {
             _ => None,
         }
     }
+    // 对齐 Tailwind 4.3.5 `@container` 取反分支 1/5：回退到 `not ${m}` 时保留未裁剪原串 `raw`，
+    // 使 `not-@md/[\u{00A0}--theme(--missing)]` 保留前导 `\u{00A0}` 而不触发后续 `Me()` 误展开。
     if is_fn(&ast, 0) {
-        return format!("not {trimmed}");
+        return format!("not {raw}");
     }
     if ast.roots.len() >= 3 && word_at(&ast, 0) == Some("not") && is_fn(&ast, 2) {
         ast.roots.drain(0..2);
@@ -727,49 +732,210 @@ fn toggle_not_container_params(trimmed: &str) -> String {
         ast.serialize_into(&mut out);
         return out;
     }
-    format!("not {trimmed}")
+    format!("not {raw}")
 }
 
-/// 校验 `@container` 变体的 `/name` 必须为单个合法且非保留的 CSS 标识符。
-pub(crate) fn check_single_container_name(raw: &str, label: &str) -> Result<(), CapabilityError> {
-    let tokens = zenui_css::lexer::tokenize(raw).map_err(|_| {
-        CapabilityError::new(
-            label,
-            CapabilityStatus::Unsupported {
-                reason: "invalid container query name",
-                suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
-            },
-        )
-    })?;
-    let non_ws: Vec<&zenui_css::lexer::CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, zenui_css::lexer::CssToken::Whitespace))
-        .collect();
-    if let [zenui_css::lexer::CssToken::Ident(name)] = non_ws.as_slice()
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "and"
-                | "or"
-                | "not"
-                | "none"
-                | "default"
-                | "initial"
-                | "inherit"
-                | "unset"
-                | "revert"
-                | "revert-layer"
+/// 变体下沉为条件 at-rule 时的来源类别，供能力校验区分通用任意前奏与单特性断点/容器前奏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtRuleVariantSource {
+    /// 任意 `[@...]` 变体（仅当字节 0 为 `'@'`）。
+    Arbitrary,
+    /// `supports-*` 功能变体。
+    SupportsFunctional,
+    /// 静态断点与 `min-*`/`max-*` 功能变体（单特性 `@media` 长度约束）。
+    BreakpointMedia,
+    /// `@*`/`@min-*`/`@max-*` 功能变体（单特性 `@container` 长度约束）。
+    ContainerFunctional,
+}
+
+/// 变体经历完整 Tailwind 4.3.5 管线（`applyVariant` → 逐层 `not` 取反 → `Me()` 主题展开）
+/// 后的规范 at-rule 快照，作为编译期展开、`@supports` 静态求值与能力门禁的唯一真源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoweredVariantAtRule {
+    /// 原始 at-rule 名称（保留精确大小写、注释与 CSS 转义，如 `"@media"`、`"@MEDIA"`、`"@supports/*x*/"`）。
+    pub(crate) name: String,
+    /// 最终 CSS 前奏参数文本（已按上游顺序完成 `not` 取反与主题函数展开）。
+    pub(crate) params: String,
+    /// `supports-*` 原始值在包装前是否存在词法错误、失衡分隔符或顶层 `;`。
+    pub(crate) raw_invalid: bool,
+    /// 外层是否存在至少一层 `not-*` 复合变体。
+    pub(crate) negated: bool,
+    /// 能力诊断展示的源变体标签。
+    pub(crate) label: String,
+    /// 来源变体类别。
+    pub(crate) source: AtRuleVariantSource,
+}
+
+/// 按 Tailwind 4.3.5 管线顺序下沉单个变体的条件 at-rule 前奏：
+/// 1. 剥离外层无修饰 `not-*` 复合层（遇到非 `not` 复合层或带修饰符的 `not` 返回 `Ok(None)`）；
+/// 2. 执行 `applyVariant`（`Ge()`）：仅字节 0 为 `'@'` 的 `Variant::Arbitrary` 按 `Qe()` 拆分，
+///    `supports-*` 执行原始包装与运算符规范化，断点与 `@*` 容器变体装配基础 `@media`/`@container` 前奏；
+/// 3. 若外层含 `not`：仅允许精确小写 `@media`/`@supports`/`@container`，逐层拒绝顶层逗号并执行取反；
+/// 4. 若提供 `theme` 且规则名为精确小写 `@media`/`@custom-media`/`@container`/`@supports`，
+///    执行 `Me()` 主题函数展开；失败返回 `Err(())`。
+pub(crate) fn lower_variant_at_rule(
+    variant: &Variant,
+    lookup: VariantThresholdLookup<'_>,
+    theme: Option<&ThemeLookup>,
+) -> Result<Option<LoweredVariantAtRule>, ()> {
+    let mut cur = variant;
+    let mut not_depth = 0usize;
+    while let Variant::Compound {
+        root,
+        variant: inner,
+        modifier,
+    } = cur
+    {
+        if root != "not" || modifier.is_some() {
+            return Ok(None);
+        }
+        not_depth += 1;
+        cur = inner.as_ref();
+    }
+
+    let (name, mut params, raw_invalid, label, source) = match cur {
+        Variant::Arbitrary {
+            selector,
+            relative: false,
+        } => {
+            let Some((raw_name, raw_params, _)) = split_at_rule_qe(selector) else {
+                return Ok(None);
+            };
+            (
+                raw_name.to_owned(),
+                raw_params.to_owned(),
+                false,
+                format!("[{selector}]"),
+                AtRuleVariantSource::Arbitrary,
+            )
+        }
+        Variant::Functional {
+            root,
+            value: Some(val),
+            modifier: None,
+        } if root == "supports" => {
+            let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
+            let label = match val.kind {
+                VariantValueKind::Named => format!("supports-{}", val.value),
+                VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
+            };
+            (
+                "@supports".to_owned(),
+                formatted,
+                raw_invalid,
+                label,
+                AtRuleVariantSource::SupportsFunctional,
+            )
+        }
+        Variant::Functional {
+            root,
+            value: Some(val),
+            modifier: None,
+        } if root == "min" || root == "max" => {
+            let len = match val.kind {
+                VariantValueKind::Arbitrary => val.value.as_str(),
+                VariantValueKind::Named => {
+                    let Some(resolved) = lookup.breakpoint_value(&val.value) else {
+                        return Ok(None);
+                    };
+                    resolved
+                }
+            };
+            let op = if root == "min" { ">=" } else { "<" };
+            let label = match val.kind {
+                VariantValueKind::Named => format!("{root}-{}", val.value),
+                VariantValueKind::Arbitrary => format!("{root}-[{}]", val.value),
+            };
+            (
+                "@media".to_owned(),
+                format!("(width {op} {len})"),
+                false,
+                label,
+                AtRuleVariantSource::BreakpointMedia,
+            )
+        }
+        Variant::Static { root } => {
+            let Some(threshold) = lookup.breakpoint_value(root) else {
+                return Ok(None);
+            };
+            (
+                "@media".to_owned(),
+                format!("(width >= {threshold})"),
+                false,
+                format!("{root}:"),
+                AtRuleVariantSource::BreakpointMedia,
+            )
+        }
+        Variant::Functional {
+            root,
+            value: Some(val),
+            modifier,
+        } if matches!(root.as_str(), "@" | "@min" | "@max") => {
+            let len = match val.kind {
+                VariantValueKind::Arbitrary => val.value.as_str(),
+                VariantValueKind::Named => {
+                    let Some(resolved) = lookup.container_value(&val.value) else {
+                        return Ok(None);
+                    };
+                    resolved
+                }
+            };
+            let op = if root == "@max" { "<" } else { ">=" };
+            let raw_params = match modifier {
+                Some(m) => format!("{} (width {op} {len})", m.value),
+                None => format!("(width {op} {len})"),
+            };
+            let base_label = match val.kind {
+                VariantValueKind::Named => format!("{root}-{}", val.value),
+                VariantValueKind::Arbitrary => format!("{root}-[{}]", val.value),
+            };
+            let label = match modifier {
+                Some(m) => format!("{base_label}/{}", m.value),
+                None => base_label,
+            };
+            (
+                "@container".to_owned(),
+                raw_params,
+                false,
+                label,
+                AtRuleVariantSource::ContainerFunctional,
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    if not_depth > 0 {
+        let kw = match name.as_str() {
+            "@media" => "media",
+            "@supports" => "supports",
+            "@container" => "container",
+            _ => return Err(()),
+        };
+        for _ in 0..not_depth {
+            if split_top_level(&params, ',').len() > 1 {
+                return Err(());
+            }
+            params = toggle_not_at_rule_prelude(kw, &params, 1);
+        }
+    }
+
+    if let Some(theme) = theme
+        && matches!(
+            name.as_str(),
+            "@media" | "@custom-media" | "@container" | "@supports"
         )
     {
-        return Ok(());
+        params = expand_theme_functions_in_at_rule(theme, &params).ok_or(())?;
     }
-    Err(CapabilityError::new(
+
+    Ok(Some(LoweredVariantAtRule {
+        name,
+        params,
+        raw_invalid,
+        negated: not_depth > 0,
         label,
-        CapabilityStatus::Unsupported {
-            reason: "invalid container query name",
-            suggestion: "use a single valid CSS identifier after `/` such as `@md/card`",
-        },
-    ))
+        source,
+    }))
 }
 
 /// 判断任意 `supports-[...]` 条件是否匹配 Tailwind 4.3.5 的 `/^[\w-]*\s*\(/`。
@@ -1117,5 +1283,96 @@ mod tests {
             toggle_not_at_rule_prelude("container", "card (width>=1px)", 1),
             "card not (width>=1px)"
         );
+        // 分支 1/5 保留原始前导非 ASCII 空白，与 Tailwind `not ${m}` 对齐。
+        assert_eq!(
+            toggle_not_at_rule_prelude(
+                "container",
+                "\u{00A0}--theme(--missing) (width >= 28rem)",
+                1
+            ),
+            "not \u{00A0}--theme(--missing) (width >= 28rem)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "\u{00A0}card/*x*/ (width >= 28rem)", 1),
+            "not \u{00A0}card/*x*/ (width >= 28rem)"
+        );
+    }
+
+    #[test]
+    fn lowers_variant_at_rules_in_tailwind_not_before_theme_order() {
+        use std::sync::Arc;
+
+        use super::{AtRuleVariantSource, lower_variant_at_rule};
+        use crate::compile_util::ThemeLookup;
+        use crate::order::{Variant, VariantModifier, VariantRegistry};
+        use crate::utility_capability::VariantThresholdLookup;
+
+        let reg = VariantRegistry::new();
+        let theme = ThemeLookup::from_default_with_overrides(&[
+            ("--mq", "(width >= 1px)"),
+            ("--name", "card"),
+        ]);
+        let lookup = VariantThresholdLookup::Registry(&reg);
+
+        // 1. 字节 0 非 `@` 的任意变体不作为 at-rule 下沉。
+        let non_at = Variant::Arbitrary {
+            selector: " @media (width>=1px) /*&*/".to_owned(),
+            relative: false,
+        };
+        assert_eq!(
+            lower_variant_at_rule(&non_at, lookup, Some(&theme)),
+            Ok(None)
+        );
+
+        // 2. `Qe()` 裁剪 `\u{00A0}` 后执行 `Me()` 展开。
+        let nbsp_mq = Variant::Arbitrary {
+            selector: "@media \u{00A0}--theme(--mq)".to_owned(),
+            relative: false,
+        };
+        let lowered_mq = lower_variant_at_rule(&nbsp_mq, lookup, Some(&theme))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lowered_mq.source, AtRuleVariantSource::Arbitrary);
+        assert_eq!(lowered_mq.params, "(width >= 1px)");
+
+        // 3. `not` 先于 `Me()` 执行：`not-supports-[--theme(--missing, not (display:flex))]` -> `not not (display:flex)`。
+        let not_sup = Variant::Compound {
+            root: "not".to_owned(),
+            modifier: None,
+            variant: Arc::new(Variant::Functional {
+                root: "supports".to_owned(),
+                value: Some(VariantValue {
+                    kind: VariantValueKind::Arbitrary,
+                    value: "--theme(--missing, not (display:flex))".to_owned(),
+                }),
+                modifier: None,
+            }),
+        };
+        let lowered_sup = lower_variant_at_rule(&not_sup, lookup, Some(&theme))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lowered_sup.params, "not not (display:flex)");
+
+        // 4. `not-@md/[--theme(--name)]` 先取反为 `not --theme(--name) (width >= 28rem)`，再展开为 `not card (width >= 28rem)`。
+        let not_container = Variant::Compound {
+            root: "not".to_owned(),
+            modifier: None,
+            variant: Arc::new(Variant::Functional {
+                root: "@".to_owned(),
+                value: Some(VariantValue {
+                    kind: VariantValueKind::Named,
+                    value: "md".to_owned(),
+                }),
+                modifier: Some(VariantModifier {
+                    value: "--theme(--name)".to_owned(),
+                    arbitrary: true,
+                }),
+            }),
+        };
+        let lowered_cq = lower_variant_at_rule(&not_container, lookup, Some(&theme))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lowered_cq.source, AtRuleVariantSource::ContainerFunctional);
+        assert_eq!(lowered_cq.params, "not card (width >= 28rem)");
     }
 }

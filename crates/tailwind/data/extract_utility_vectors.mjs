@@ -698,6 +698,9 @@ function buildFunctionalSamples(defaultDs) {
     '[a(b:c):d]', '[a[b:c]:d]', '[--a(b:c):d]', '[--a[b:c]:d]',
     '[--a(b):c]', '[--a[b]:c]', '[a():b]',
     '[color:a(b)]', '[color:a)b]', '[color:a]b]', '[color:"a:b"]', '[color:url(a:b)]', '[color:a({b})]',
+    // `yi()` 单遍 `V.Replace(Y(l))` 嵌套展开与禁止跨兄弟合并向量
+    'w-[--theme(--missing,_--spacing)(4)]', 'w-[--alpha(--theme(--color-red-500)/50%)]',
+    'w-[--spacing(--theme(--missing,_0))]',
   ]
   for (const s of extraDefault) samples.add(s)
   return [...samples].sort()
@@ -748,6 +751,7 @@ function buildThemeVectors() {
     'leading-custom', 'font-display', 'text-hero', 'text-hero/custom', 'text-hero/6',
     'text-sm', 'border-2', 'ring-2', 'ring-offset-2', 'decoration-2', 'stroke-2', 'divide-solid',
     'shadow-unmatched', 'shadow-unmatched-bare', 'shadow-unmatched-word',
+    '[--y:--theme(--shadow-unmatched_inline)]', '[--y:--theme(--shadow-unmatched-word_inline)]',
   ]
   for (const cls of overrideCases) add('overrides', cls)
 
@@ -832,6 +836,9 @@ const ORDER_VECTORS = [
   // `not-supports-*` 取反后解析、`Y()` 注释内 `selector(` 与命名 `var(`/空值/小数点回退断点排序
   ['default', 'not-supports-[not_(display:flex)_and_(color:red)]:p-4 not-supports-[not(display:flex)_and_(color:red)]:p-4 supports-[((display:flex)_/*_selector(*/and(color:red)/*)*/)]:p-4'],
   ['var-theme', 'foo:p-4 min-foo:p-4 max-foo:p-4 @foo:p-4 @min-foo:p-4 @max-foo:p-4 empty:p-4 min-empty:p-4 @empty:p-4 min-1.5:p-4 @2.5xl:p-4 1.5:p-4 1_5:p-4 sm:p-4'],
+  // 字节 0 非 `@` 任意变体、`Qe()` 裁剪后 `Me()`、`not` 先于 `Me()` 与 `@*` 容器修饰符主题展开
+  ['default', '[_@media_(width>=1px)_/*&*/]:p-4 [/*x*/@media_(width>=1px)_/*&*/]:p-4 not-[_@media_(width>=1px)_/*&*/]:p-4 [/*x*/@supports_(display:table)_/*&*/]:p-4 group-[/*x*/@media_(width>=1px)_/*&*/]:p-4 group-[_@media_(width>=1px)_/*&*/]:p-4 peer-[/*x*/@media_(width>=1px)_/*&*/]:p-4 has-[/*x*/@media_(width>=1px)_/*&*/]:p-4 in-[/*x*/@media_(width>=1px)_/*&*/]:p-4'],
+  ['default', '[@media_\u00A0--theme(--missing)]:p-4 not-[@media_\u00A0--theme(--missing)]:p-4 @md/[--theme(--missing)]:p-4 @[30rem]/[--theme(--missing)]:p-4 @md/[--theme(--missing,_card)]:p-4 not-@md/[--theme(--missing,_card)]:p-4 not-@md/[/*x*/card]:p-4 not-@md/[not]:p-4 not-supports-[--theme(--missing,_not_(display:flex))]:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [

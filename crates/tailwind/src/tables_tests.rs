@@ -107,7 +107,7 @@ const TABLES: [(&str, &str, &str, &str, &str); 14] = [
         UTILITY_PARITY_VECTORS,
         "npm:tailwindcss@4.3.5/dist/lib.mjs",
         "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
-        "daa3beaa285dcd8be82a4a4dc3e22ef1aba2fa3eeef128bd2ef17d69706a0c53",
+        "a8d334afd5806ea3453ec6a32f7827a87731b725cc880c7837847f2ef2933f74",
     ),
 ];
 
