@@ -88,17 +88,72 @@ impl ThemeLookup {
         }
     }
 
+    fn remove_key(&mut self, key: &str) {
+        if self.vars.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+        self.inline_vars.remove(key);
+        self.default_vars.remove(key);
+    }
+
+    fn clear_all(&mut self) {
+        self.vars.clear();
+        self.order.clear();
+        self.inline_vars.clear();
+        self.default_vars.clear();
+    }
+
+    fn clear_namespace(&mut self, ns: &str) {
+        let excluded = Self::excluded_sub_namespaces(ns);
+        let to_remove: Vec<String> = self
+            .vars
+            .keys()
+            .filter(|k| k.starts_with(ns) && !excluded.iter().any(|&ex| k.starts_with(ex)))
+            .cloned()
+            .collect();
+        for key in to_remove {
+            self.remove_key(&key);
+        }
+    }
+
+    /// 对齐 Tailwind 4.3.5 `Theme.add`：处理 `--*: initial` / `--<ns>-*: initial` 命名空间清空与单键 `initial` 移除；
+    /// 非 `initial` 的通配符键（上游抛错）在非可失败构造器中静默忽略，防止注册字面 `"*"` 断点。
+    fn apply_entry(&mut self, key: &str, value: &str, inline: bool) {
+        if let Some(ns) = key.strip_suffix("-*")
+            && key.starts_with("--")
+        {
+            if value != "initial" {
+                return;
+            }
+            if key == "--*" {
+                self.clear_all();
+            } else {
+                self.clear_namespace(ns);
+            }
+            return;
+        }
+        if value == "initial" {
+            self.remove_key(key);
+            return;
+        }
+        Self::insert_ordered(
+            &mut self.vars,
+            &mut self.order,
+            key.to_owned(),
+            value.to_owned(),
+        );
+        if inline {
+            self.inline_vars.insert(key.to_owned());
+        } else {
+            self.inline_vars.remove(key);
+        }
+        self.default_vars.remove(key);
+    }
+
     pub(crate) fn from_default_with_overrides(overrides: &[(&str, &str)]) -> Self {
         let mut lookup = Self::from_default_theme();
         for &(k, v) in overrides {
-            Self::insert_ordered(
-                &mut lookup.vars,
-                &mut lookup.order,
-                k.to_owned(),
-                v.to_owned(),
-            );
-            lookup.inline_vars.remove(k);
-            lookup.default_vars.remove(k);
+            lookup.apply_entry(k, v, false);
         }
         lookup
     }
@@ -106,30 +161,22 @@ impl ThemeLookup {
     pub(crate) fn from_default_with_inline_overrides(overrides: &[(&str, &str)]) -> Self {
         let mut lookup = Self::from_default_theme();
         for &(k, v) in overrides {
-            Self::insert_ordered(
-                &mut lookup.vars,
-                &mut lookup.order,
-                k.to_owned(),
-                v.to_owned(),
-            );
-            lookup.inline_vars.insert(k.to_owned());
-            lookup.default_vars.remove(k);
+            lookup.apply_entry(k, v, true);
         }
         lookup
     }
 
     pub(crate) fn from_pairs(pairs: &[(&str, &str)]) -> Self {
-        let mut vars = HashMap::new();
-        let mut order = Vec::new();
-        for &(k, v) in pairs {
-            Self::insert_ordered(&mut vars, &mut order, k.to_owned(), v.to_owned());
-        }
-        Self {
-            vars,
-            order,
+        let mut lookup = Self {
+            vars: HashMap::new(),
+            order: Vec::new(),
             inline_vars: HashSet::new(),
             default_vars: HashSet::new(),
+        };
+        for &(k, v) in pairs {
+            lookup.apply_entry(k, v, false);
         }
+        lookup
     }
 
     pub(crate) fn get_var(&self, name: &str) -> Option<&str> {
@@ -163,10 +210,9 @@ impl ThemeLookup {
         namespaces.iter().find_map(|&ns| self.resolve_var(ns))
     }
 
-    /// 对应 Tailwind 4.3.5 `Theme` 子命名空间排除表，防止 `--inset-shadow-*`、`--font-weight-*`、
-    /// `--text-shadow-*` 等独立命名空间被更短前缀错误吞并。
-    fn is_excluded_sub_namespace(key: &str, ns: &str) -> bool {
-        let excluded: &[&str] = match ns {
+    /// 对应 Tailwind 4.3.5 `Theme` 子命名空间排除表，供 `resolve` 与 `clearNamespace` 共用。
+    fn excluded_sub_namespaces(ns: &str) -> &'static [&'static str] {
+        match ns {
             "--font" => &["--font-weight", "--font-size"],
             "--inset" => &["--inset-shadow", "--inset-ring"],
             "--text" => &[
@@ -179,9 +225,13 @@ impl ThemeLookup {
             ],
             "--grid-column" => &["--grid-column-start", "--grid-column-end"],
             "--grid-row" => &["--grid-row-start", "--grid-row-end"],
-            _ => return false,
-        };
-        excluded.iter().any(|&ex| {
+            _ => &[],
+        }
+    }
+
+    /// 防止 `--inset-shadow-*`、`--font-weight-*`、`--text-shadow-*` 等独立命名空间被更短前缀错误吞并。
+    fn is_excluded_sub_namespace(key: &str, ns: &str) -> bool {
+        Self::excluded_sub_namespaces(ns).iter().any(|&ex| {
             key == ex
                 || (key.len() > ex.len() && key.starts_with(ex) && key.as_bytes()[ex.len()] == b'-')
         })
@@ -270,11 +320,11 @@ impl ThemeLookup {
         map
     }
 
-    /// 按 `@theme` 插入顺序返回全部 `--breakpoint-*` 断点值（供 `container` 稳定排序保持等宽顺序）。
+    /// 按 `@theme` 插入顺序返回全部 `--breakpoint` / `--breakpoint-*` 断点值（供 `container` 稳定排序保持等宽顺序）。
     pub(crate) fn breakpoints_ordered(&self) -> Vec<String> {
         self.order
             .iter()
-            .filter(|k| k.starts_with("--breakpoint-"))
+            .filter(|k| *k == "--breakpoint" || k.starts_with("--breakpoint-"))
             .filter_map(|k| self.vars.get(k).cloned())
             .collect()
     }

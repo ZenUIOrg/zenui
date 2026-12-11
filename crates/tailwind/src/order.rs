@@ -276,6 +276,14 @@ fn default_variant_compounds(name: &str) -> (u8, u8) {
     }
 }
 
+/// 变体注册条目的语义归属（区分内建变体、主题 `--breakpoint-*` 静态断点与测试/API 自定义静态变体）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VariantOwner {
+    Builtin,
+    ThemeBreakpoint(String),
+    CustomStatic,
+}
+
 /// 已注册变体条目。
 #[derive(Clone, Debug)]
 pub struct VariantRegistration {
@@ -287,6 +295,87 @@ pub struct VariantRegistration {
     pub(crate) compounds: u8,
     /// 该复合父变体允许包裹的内层类别位掩码（仅 `not`/`group`/`peer`/`in`/`has` 非零）。
     pub(crate) compounds_with: u8,
+    /// 该条目的当前语义归属，避免把主题断点查询（`min-*`/`max-*`）与静态断点所有权混为一谈。
+    pub(crate) owner: VariantOwner,
+}
+
+/// 按 Tailwind 4.3.5 `Variants` 精确语义（`set`/`group`/`nextOrder`）顺序构建注册表。
+struct VariantsBuilder {
+    entries: HashMap<String, VariantRegistration>,
+    group_compare: HashMap<u16, GroupCompare>,
+    group_order: Option<u16>,
+    last_order: u16,
+}
+
+impl VariantsBuilder {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            group_compare: HashMap::new(),
+            group_order: None,
+            last_order: 0,
+        }
+    }
+
+    fn next_order(&self) -> u16 {
+        self.group_order.unwrap_or(self.last_order + 1)
+    }
+
+    fn group<F: FnOnce(&mut Self)>(&mut self, cmp: GroupCompare, f: F) {
+        let ord = self.next_order();
+        self.group_order = Some(ord);
+        self.group_compare.insert(ord, cmp);
+        f(self);
+        self.group_order = None;
+    }
+
+    /// 对齐 Tailwind 4.3.5 `Variants.set`：同名条目已存在时覆写 `kind`/`compounds`/`owner`
+    /// 并保留原 `order` 与 `compounds_with`（不推进 `last_order`）；新条目按显式顺序或 `next_order()` 入表。
+    fn set(
+        &mut self,
+        name: String,
+        kind: variant_order::VariantKind,
+        compounds: u8,
+        compounds_with: u8,
+        owner: VariantOwner,
+        explicit_order: Option<u16>,
+    ) {
+        if let Some(existing) = self.entries.get_mut(&name) {
+            existing.kind = kind;
+            existing.compounds = compounds;
+            existing.owner = owner;
+            return;
+        }
+        let order = match explicit_order {
+            Some(ord) => ord,
+            None => {
+                self.last_order = self.next_order();
+                self.last_order
+            }
+        };
+        self.entries.insert(
+            name,
+            VariantRegistration {
+                order,
+                kind,
+                compounds,
+                compounds_with,
+                owner,
+            },
+        );
+    }
+
+    fn register_builtin(&mut self, v: &variant_order::Variant) {
+        let (compounds, compounds_with) = default_variant_compounds(v.name);
+        self.set(
+            v.name.to_owned(),
+            v.kind,
+            compounds,
+            compounds_with,
+            VariantOwner::Builtin,
+            None,
+        );
+    }
 }
 
 /// Tailwind 4.3.5 变体注册表与比较器。
@@ -296,7 +385,7 @@ pub struct VariantRegistry {
     group_compare: HashMap<u16, GroupCompare>,
     breakpoints: HashMap<String, String>,
     containers: HashMap<String, String>,
-    breakpoint_order: u16,
+    custom_statics: Vec<(String, u16)>,
 }
 
 impl Default for VariantRegistry {
@@ -308,36 +397,6 @@ impl Default for VariantRegistry {
 impl VariantRegistry {
     /// 使用钉住的 Tailwind 4.3.5 `variant-order.tsv` 与默认 `theme.tsv` 构造注册表。
     pub fn new() -> Self {
-        let mut entries = HashMap::new();
-        let mut group_compare = HashMap::new();
-        let mut breakpoint_order = 64u16;
-
-        for v in variant_order::variants() {
-            let (compounds, compounds_with) = default_variant_compounds(v.name);
-            entries.insert(
-                v.name.to_owned(),
-                VariantRegistration {
-                    order: v.order,
-                    kind: v.kind,
-                    compounds,
-                    compounds_with,
-                },
-            );
-            if let Some(group) = v.group {
-                let cmp = match group {
-                    "max" => GroupCompare::Breakpoint(BreakpointDirection::Desc),
-                    "min" => {
-                        breakpoint_order = v.order;
-                        GroupCompare::Breakpoint(BreakpointDirection::Asc)
-                    }
-                    "@max" => GroupCompare::Container(BreakpointDirection::Desc),
-                    "@" => GroupCompare::Container(BreakpointDirection::Asc),
-                    _ => continue,
-                };
-                group_compare.insert(v.order, cmp);
-            }
-        }
-
         let mut breakpoints = HashMap::new();
         for var in theme::namespace("--breakpoint") {
             if let Some(key) = var.name.strip_prefix("--breakpoint-") {
@@ -352,33 +411,118 @@ impl VariantRegistry {
             }
         }
 
-        Self {
-            entries,
-            group_compare,
+        let mut registry = Self {
+            entries: HashMap::new(),
+            group_compare: HashMap::new(),
             breakpoints,
             containers,
-            breakpoint_order,
-        }
+            custom_statics: Vec::new(),
+        };
+        registry.rebuild_entries();
+        registry
     }
 
-    /// 替换主题断点映射，并同步刷新注册表中的静态断点变体（移除旧断点、注册新断点）。
-    pub fn set_breakpoints(&mut self, breakpoints: HashMap<String, String>) {
-        let bp_order = self.breakpoint_order;
-        self.entries.retain(|_, reg| {
-            !(reg.order == bp_order && reg.kind == variant_order::VariantKind::Static)
+    /// 按 Tailwind 4.3.5 `createVariants` 精确阶段重放注册顺序：
+    /// 1. 断点前内建变体（`order < 63`）；
+    /// 2. `max` 降序断点组；
+    /// 3. 主题 `--breakpoint-*` 静态断点与 `min` 升序断点组（后注册的 `min` 胜过同名 `--breakpoint-min`）；
+    /// 4. `@max` 降序容器组；
+    /// 5. `@`/`@min` 升序容器组；
+    /// 6. 断点后内建变体（`portrait`..=`noscript`，后注册内建恢复自身语义并保留 `Variants.set` 既有 `order`）；
+    /// 7. 通过 [`Self::register_static`] 追加的自定义静态变体。
+    fn rebuild_entries(&mut self) {
+        let mut b = VariantsBuilder::new();
+        for v in variant_order::variants() {
+            if v.order < 63 {
+                b.register_builtin(v);
+            }
+        }
+        b.group(GroupCompare::Breakpoint(BreakpointDirection::Desc), |b| {
+            b.set(
+                "max".to_owned(),
+                variant_order::VariantKind::Functional,
+                COMPOUNDS_AT_RULES,
+                COMPOUNDS_NEVER,
+                VariantOwner::Builtin,
+                None,
+            );
         });
-        for key in breakpoints.keys() {
-            self.entries.insert(
-                key.clone(),
-                VariantRegistration {
-                    order: bp_order,
-                    kind: variant_order::VariantKind::Static,
-                    compounds: COMPOUNDS_AT_RULES,
-                    compounds_with: COMPOUNDS_NEVER,
-                },
+        b.group(GroupCompare::Breakpoint(BreakpointDirection::Asc), |b| {
+            // 对齐 `Theme.namespace("--breakpoint")`：`--breakpoint--foo` 映射为静态变体 `--foo`。
+            for (k, val) in &self.breakpoints {
+                let variant_name = if k.starts_with('-') {
+                    format!("-{k}")
+                } else {
+                    k.clone()
+                };
+                b.set(
+                    variant_name,
+                    variant_order::VariantKind::Static,
+                    COMPOUNDS_AT_RULES,
+                    COMPOUNDS_NEVER,
+                    VariantOwner::ThemeBreakpoint(val.clone()),
+                    None,
+                );
+            }
+            b.set(
+                "min".to_owned(),
+                variant_order::VariantKind::Functional,
+                COMPOUNDS_AT_RULES,
+                COMPOUNDS_NEVER,
+                VariantOwner::Builtin,
+                None,
+            );
+        });
+        b.group(GroupCompare::Container(BreakpointDirection::Desc), |b| {
+            b.set(
+                "@max".to_owned(),
+                variant_order::VariantKind::Functional,
+                COMPOUNDS_AT_RULES,
+                COMPOUNDS_NEVER,
+                VariantOwner::Builtin,
+                None,
+            );
+        });
+        b.group(GroupCompare::Container(BreakpointDirection::Asc), |b| {
+            for root in ["@", "@min"] {
+                b.set(
+                    root.to_owned(),
+                    variant_order::VariantKind::Functional,
+                    COMPOUNDS_AT_RULES,
+                    COMPOUNDS_NEVER,
+                    VariantOwner::Builtin,
+                    None,
+                );
+            }
+        });
+        for v in variant_order::variants() {
+            if v.order >= 67 {
+                b.register_builtin(v);
+            }
+        }
+        for (name, order) in &self.custom_statics {
+            b.set(
+                name.clone(),
+                variant_order::VariantKind::Static,
+                COMPOUNDS_STYLE_RULES,
+                COMPOUNDS_NEVER,
+                VariantOwner::CustomStatic,
+                Some(*order),
             );
         }
+        self.entries = b.entries;
+        self.group_compare = b.group_compare;
+    }
+
+    /// 替换主题断点映射，并按 Tailwind 4.3.5 注册阶段幂等重建变体注册表。
+    ///
+    /// 仅在断点组之前注册的内建变体（如 `before`/`after`/`hover`/`max`）会被同名 `--breakpoint-*`
+    /// 覆写为静态 `@media` 断点且保留原注册顺序；断点组之后注册的 `min`、`@*`、`ltr`/`rtl`、`dark`、
+    /// `starting`、`inverted-colors`、`noscript` 等保留内建语义，同时同名 `--breakpoint-*` 仍可用于
+    /// `min-*`/`max-*` 与同组排序比较。
+    pub fn set_breakpoints(&mut self, breakpoints: HashMap<String, String>) {
         self.breakpoints = breakpoints;
+        self.rebuild_entries();
     }
 
     /// 替换主题容器断点映射。
@@ -387,16 +531,30 @@ impl VariantRegistry {
     }
 
     /// 额外注册一个静态变体到指定 `order`（例如参考向量测试里的 `zz-alpha`/`zz-beta`）。
+    ///
+    /// 对齐 Tailwind 4.3.5 `Variants.static`：若同名变体已存在，则保留其既有 `order` 与 `compounds_with`，
+    /// 仅把种类与语义归属切换为自定义静态变体（不移除主题断点表供 `min-*`/`max-*` 查询）。
     pub fn register_static(&mut self, name: impl Into<String>, order: u16) {
-        self.entries.insert(
-            name.into(),
-            VariantRegistration {
-                order,
-                kind: variant_order::VariantKind::Static,
-                compounds: COMPOUNDS_STYLE_RULES,
-                compounds_with: COMPOUNDS_NEVER,
-            },
-        );
+        let name = name.into();
+        if !self.custom_statics.iter().any(|(k, _)| k == &name) {
+            self.custom_statics.push((name.clone(), order));
+        }
+        if let Some(existing) = self.entries.get_mut(&name) {
+            existing.kind = variant_order::VariantKind::Static;
+            existing.compounds = COMPOUNDS_STYLE_RULES;
+            existing.owner = VariantOwner::CustomStatic;
+        } else {
+            self.entries.insert(
+                name,
+                VariantRegistration {
+                    order,
+                    kind: variant_order::VariantKind::Static,
+                    compounds: COMPOUNDS_STYLE_RULES,
+                    compounds_with: COMPOUNDS_NEVER,
+                    owner: VariantOwner::CustomStatic,
+                },
+            );
+        }
     }
 
     /// 对齐 Tailwind 4.3.5 `Variants.compoundsWith(parent, variant)`：
@@ -405,7 +563,9 @@ impl VariantRegistry {
         let Some(parent) = self.entries.get(parent_root) else {
             return false;
         };
-        if parent.compounds_with == COMPOUNDS_NEVER {
+        if parent.kind != variant_order::VariantKind::Compound
+            || parent.compounds_with == COMPOUNDS_NEVER
+        {
             return false;
         }
         let inner_compounds = match inner {
@@ -452,6 +612,31 @@ impl VariantRegistry {
                 .map(String::as_str);
         }
         None
+    }
+
+    /// 若 `root` 当前在注册表中由主题 `--breakpoint-*` 静态断点生效（未被后注册内建变体或自定义静态变体覆写），
+    /// 返回其断点宽度字符串；否则返回 `None`。
+    pub fn static_breakpoint_value(&self, root: &str) -> Option<&str> {
+        match self.entries.get(root) {
+            Some(VariantRegistration {
+                kind: variant_order::VariantKind::Static,
+                owner: VariantOwner::ThemeBreakpoint(val),
+                ..
+            }) => Some(val.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_builtin_static(&self, root: &str) -> bool {
+        self.entries.get(root).is_some_and(|e| {
+            e.kind == variant_order::VariantKind::Static && e.owner == VariantOwner::Builtin
+        })
+    }
+
+    pub(crate) fn is_custom_static(&self, root: &str) -> bool {
+        self.entries.get(root).is_some_and(|e| {
+            e.kind == variant_order::VariantKind::Static && e.owner == VariantOwner::CustomStatic
+        })
     }
 
     /// 查询某容器断点值（对齐 `Theme.resolveValue` 的 `.` → `_` 回退）。
@@ -744,12 +929,12 @@ impl VariantRegistry {
     /// 解析断点变体对应的 CSS 宽度字符串（如 `md` / `min-md` -> `"48rem"`，`min-[400px]` -> `"400px"`）。
     pub fn resolve_breakpoint_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
         match v {
-            Variant::Static { root } => self.breakpoints.get(root.as_str()).map(String::as_str),
+            Variant::Static { root } => self.breakpoint_value(root),
             Variant::Functional {
-                root,
                 value: Some(val),
                 modifier: None,
-            } if root == "min" || root == "max" => {
+                ..
+            } => {
                 let resolved = match val.kind {
                     VariantValueKind::Arbitrary => val.value.as_str(),
                     VariantValueKind::Named => self.breakpoint_value(&val.value)?,
@@ -764,10 +949,8 @@ impl VariantRegistry {
     pub fn resolve_container_str<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
         match v {
             Variant::Functional {
-                root,
-                value: Some(val),
-                ..
-            } if root == "@" || root == "@min" || root == "@max" => {
+                value: Some(val), ..
+            } => {
                 let resolved = match val.kind {
                     VariantValueKind::Arbitrary => val.value.as_str(),
                     VariantValueKind::Named => self.container_value(&val.value)?,

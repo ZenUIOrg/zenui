@@ -433,21 +433,22 @@ pub(crate) fn compoundable_at_rule_params(selector: &str) -> Option<&str> {
     matches!(name, "@media" | "@supports" | "@container").then_some(params)
 }
 
-fn variant_contains_hover(v: &Variant) -> bool {
+fn variant_contains_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
-        Variant::Static { root } => root == "hover",
-        Variant::Compound { variant, .. } => variant_contains_hover(variant),
+        Variant::Static { root } => root == "hover" && lookup.is_builtin_static("hover"),
+        Variant::Compound { variant, .. } => variant_contains_hover(variant, lookup),
         _ => false,
     }
 }
 
-/// 对应 Tailwind 4.3.5 双分支 `not-hover` 限制：凡内层包含 `not(...hover...)` 的复合链，
-/// 不得再被任何外层复合变体（`group`/`peer`/`has`/`in`/`not`）包裹。
-pub(crate) fn variant_has_not_over_hover(v: &Variant) -> bool {
+/// 对应 Tailwind 4.3.5 双分支 `not-hover` 限制：凡内层包含内建 `not(...hover...)` 的复合链，
+/// 不得再被任何外层复合变体（`group`/`peer`/`has`/`in`/`not`）包裹；若 `hover` 已被
+/// `--breakpoint-hover` 或自定义静态变体覆写，则不再触发此双分支限制。
+pub(crate) fn variant_has_not_over_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
         Variant::Compound { root, variant, .. } => {
-            (root == "not" && variant_contains_hover(variant))
-                || variant_has_not_over_hover(variant)
+            (root == "not" && variant_contains_hover(variant, lookup))
+                || variant_has_not_over_hover(variant, lookup)
         }
         _ => false,
     }
@@ -481,15 +482,15 @@ pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
     }
 }
 
-/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止 `*`/`**`、伪元素、`starting`、含双冒号伪元素的任意变体，
-/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹；若自定义主题通过
-/// `--breakpoint-<name>` 覆写了同名静态变体，则按 `@media` 断点参与复合；遗留单冒号伪元素
-/// （`:before`/`:after`/`:first-line`/`:first-letter`）与 Tailwind 一致留待 `CapabilityMatrix::CURRENT`
-/// 由 `zenui_css::selector` 闭默认拒绝。
+/// 对应 Tailwind 4.3.5 `Compounds.Never`：禁止内建 `*`/`**`、伪元素、`starting`、含双冒号伪元素的任意变体，
+/// 以及非 `@media`/`@supports`/`@container` 的任意 `@` 规则被复合变体包裹；按注册顺序，仅断点组之前注册的
+/// 内建静态变体（如 `before`/`after`/`backdrop`）会被同名 `--breakpoint-*` 覆写为 `@media` 断点并参与复合，
+/// 断点组之后注册的 `starting` 等始终保留内建语义；遗留单冒号伪元素（`:before`/`:after`/`:first-line`/`:first-letter`）
+/// 与 Tailwind 一致留待 `CapabilityMatrix::CURRENT` 由 `zenui_css::selector` 闭默认拒绝。
 pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
     match v {
         Variant::Static { root } => {
-            lookup.breakpoint_value(root).is_none()
+            lookup.is_builtin_static(root)
                 && matches!(
                     root.as_str(),
                     "*" | "**"
@@ -529,6 +530,14 @@ fn variant_compound_depth(v: &Variant) -> usize {
     }
 }
 
+fn variant_uses_root(v: &Variant, name: &str) -> bool {
+    match v {
+        Variant::Static { root } | Variant::Functional { root, .. } => root == name,
+        Variant::Compound { root, variant, .. } => root == name || variant_uses_root(variant, name),
+        Variant::Arbitrary { .. } => false,
+    }
+}
+
 /// 保持插入顺序的变体解析缓存（既避免 `HashMap` 遍历非确定性，又维护 `Arc` 对象身份）。
 struct VariantCache {
     entries: Vec<(String, Option<Arc<Variant>>)>,
@@ -552,14 +561,23 @@ impl VariantCache {
     }
 
     fn invalidate_for_static_variant(&mut self, name: &str) {
-        let suffix = format!("-{name}");
-        let mid = format!("-{name}/");
+        let prefix_dash = format!("{name}-");
+        let prefix_slash = format!("{name}/");
+        let suffix_dash = format!("-{name}");
+        let mid_dash = format!("-{name}-");
+        let mid_slash = format!("-{name}/");
         self.entries.retain(|(raw, v)| {
-            v.is_some()
+            let Some(parsed) = v.as_deref() else {
+                return false;
+            };
+            !variant_uses_root(parsed, name)
                 && raw != name
-                && !raw.ends_with(&suffix)
-                && !raw.contains(&mid)
-                && !raw.starts_with(&format!("{name}/"))
+                && !raw.starts_with(&prefix_dash)
+                && !raw.starts_with(&prefix_slash)
+                && !raw.ends_with(&suffix_dash)
+                && !raw.contains(&mid_dash)
+                && !raw.contains(&mid_slash)
+                && !(name == "@" && raw.starts_with('@'))
         });
         self.invalid_count = 0;
         self.index.clear();
@@ -850,7 +868,10 @@ impl DesignSystem {
 
     fn variant_is_compilable_in(&self, v: &Variant, allows_relative: bool) -> bool {
         match v {
-            Variant::Static { root } => self.variants.get(root).is_some(),
+            Variant::Static { root } => self
+                .variants
+                .get(root)
+                .is_some_and(|r| r.kind == crate::tables::variant_order::VariantKind::Static),
             Variant::Arbitrary { relative, .. } => !*relative || allows_relative,
             Variant::Functional { root, .. } if root == "min" || root == "max" => {
                 self.variants.resolve_breakpoint_str(v).is_some()
@@ -899,7 +920,7 @@ impl DesignSystem {
                 let reg_lookup = VariantThresholdLookup::Registry(&self.variants);
                 if (modifier.is_some() && matches!(root.as_str(), "not" | "has" | "in"))
                     || variant_cannot_compound(variant, reg_lookup)
-                    || variant_has_not_over_hover(variant)
+                    || variant_has_not_over_hover(variant, reg_lookup)
                     || not_rejects_comma_at_rule(root, variant)
                 {
                     return false;
@@ -954,7 +975,7 @@ impl DesignSystem {
                 v,
                 Variant::Static { root }
                     if (root == "before" || root == "after")
-                        && self.variants.breakpoint_value(root).is_none()
+                        && self.variants.is_builtin_static(root)
             )
         });
         let mut emissions = Vec::with_capacity(raw_emissions.len());

@@ -855,7 +855,7 @@ pub(crate) fn lower_variant_at_rule(
             )
         }
         Variant::Static { root } => {
-            let Some(threshold) = lookup.breakpoint_value(root) else {
+            let Some(threshold) = lookup.static_breakpoint_value(root) else {
                 return Ok(None);
             };
             (
@@ -1043,8 +1043,11 @@ pub(crate) fn format_raw_supports_for_expansion(val: &VariantValue) -> (bool, St
     (raw_invalid, formatted)
 }
 
-/// 检查原始 `supports-*` 值词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。
-pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
+/// 检查词法流是否存在未配对分隔符、顶层 `;` 或（可选）顶层 `{`。
+fn has_unbalanced_or_forbidden_tokens(
+    tokens: &[SpannedToken],
+    forbid_top_level_brace: bool,
+) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Delim {
         Paren,
@@ -1056,7 +1059,12 @@ pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool 
         match tok.token {
             CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
             CssToken::LeftBracket => stack.push(Delim::Bracket),
-            CssToken::LeftBrace => stack.push(Delim::Brace),
+            CssToken::LeftBrace => {
+                if forbid_top_level_brace && stack.is_empty() {
+                    return true;
+                }
+                stack.push(Delim::Brace);
+            }
             CssToken::RightParen => {
                 if stack.pop() != Some(Delim::Paren) {
                     return true;
@@ -1077,6 +1085,16 @@ pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool 
         }
     }
     !stack.is_empty()
+}
+
+/// 检查原始 `supports-*` 值或 `@property` 描述符词法流是否存在未配对分隔符或顶层 `;`（允许合法自定义属性块如 `--x:{color:red;}`）。
+pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool {
+    has_unbalanced_or_forbidden_tokens(tokens, false)
+}
+
+/// 检查 at-rule 前奏词法流是否含顶层 `{`/`}`/`;` 或未闭合/错配分隔符。
+pub(crate) fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
+    has_unbalanced_or_forbidden_tokens(tokens, true)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use zenui_css::at_rule::{
     ContainerCondition, MediaCondition, parse_container_query, parse_media_query_list,
     parse_supports_condition,
 };
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
     parse_selector_list,
@@ -20,7 +20,8 @@ use crate::order::{
 };
 use crate::utility_capability_slots::{
     AtRuleVariantSource, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
-    has_unbalanced_or_top_level_semi, unwrap_compound_arbitrary_selector,
+    has_forbidden_prelude_tokens, has_unbalanced_or_top_level_semi,
+    unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
     LoweredVariantAtRule, check_utility_data_type_hints, format_data_or_aria_attr_selector,
@@ -43,12 +44,17 @@ fn unsupported(
     CapabilityError::new(target, CapabilityStatus::Unsupported { reason, suggestion })
 }
 
-/// 候选编译期从 `VariantRegistry` 与下沉管线捕获的命名断点、容器查询阈值与
+/// 候选编译期从 `VariantRegistry` 与下沉管线捕获的命名断点、容器查询阈值、自定义静态变体与
 /// 按 `Variant` 键控的下沉 at-rule 快照，使独立的 `CompiledCandidate::check_capability`
 /// 与 `DesignSystem::compile_checked` 走同一套闭默认（fail-closed）校验路径。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedVariantThresholds {
-    breakpoints: Vec<(String, String)>,
+    /// `min-*`/`max-*` 引用的主题 `--breakpoint-*` 阈值（不授予同名静态变体断点身份）。
+    theme_breakpoints: Vec<(String, String)>,
+    /// 经注册顺序胜出的静态断点变体（`VariantOwner::ThemeBreakpoint`）。
+    static_breakpoints: Vec<(String, String)>,
+    /// 经 `register_static_variant` 覆写/新增的自定义静态变体名。
+    custom_statics: Vec<String>,
     containers: Vec<(String, String)>,
     /// 按展示展开后的源 `Variant` 绑定的下沉 at-rule 快照，避免下标错位命中陈旧快照。
     lowered_at_rules: Vec<(Variant, LoweredVariantAtRule)>,
@@ -90,10 +96,14 @@ impl ResolvedVariantThresholds {
     fn collect_variant(&mut self, variant: &Variant, registry: &VariantRegistry) {
         match variant {
             Variant::Static { root } => {
-                if let Some(val) = registry.breakpoint_value(root)
-                    && !self.breakpoints.iter().any(|(k, _)| k == root)
+                if let Some(val) = registry.static_breakpoint_value(root) {
+                    if !self.static_breakpoints.iter().any(|(k, _)| k == root) {
+                        self.static_breakpoints.push((root.clone(), val.to_owned()));
+                    }
+                } else if registry.is_custom_static(root)
+                    && !self.custom_statics.iter().any(|k| k == root)
                 {
-                    self.breakpoints.push((root.clone(), val.to_owned()));
+                    self.custom_statics.push(root.clone());
                 }
             }
             Variant::Functional {
@@ -102,9 +112,9 @@ impl ResolvedVariantThresholds {
                 ..
             } if (root == "min" || root == "max") && val.kind == VariantValueKind::Named => {
                 if let Some(threshold) = registry.breakpoint_value(&val.value)
-                    && !self.breakpoints.iter().any(|(k, _)| k == &val.value)
+                    && !self.theme_breakpoints.iter().any(|(k, _)| k == &val.value)
                 {
-                    self.breakpoints
+                    self.theme_breakpoints
                         .push((val.value.clone(), threshold.to_owned()));
                 }
             }
@@ -128,9 +138,19 @@ impl ResolvedVariantThresholds {
     }
 
     pub(crate) fn breakpoint_value(&self, key: &str) -> Option<&str> {
-        self.breakpoints
+        self.theme_breakpoints
             .iter()
             .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+
+    pub(crate) fn static_breakpoint_value(&self, key: &str) -> Option<&str> {
+        self.static_breakpoints
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+
+    pub(crate) fn is_custom_static(&self, key: &str) -> bool {
+        self.custom_statics.iter().any(|k| k == key)
     }
 
     pub(crate) fn container_value(&self, key: &str) -> Option<&str> {
@@ -151,6 +171,34 @@ impl<'a> VariantThresholdLookup<'a> {
         match self {
             Self::Registry(reg) => reg.breakpoint_value(key),
             Self::Snapshot(snap) => snap.breakpoint_value(key),
+        }
+    }
+
+    pub(crate) fn static_breakpoint_value(self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Registry(reg) => reg.static_breakpoint_value(key),
+            Self::Snapshot(snap) => snap.static_breakpoint_value(key),
+        }
+    }
+
+    pub(crate) fn is_custom_static(self, key: &str) -> bool {
+        match self {
+            Self::Registry(reg) => reg.is_custom_static(key),
+            Self::Snapshot(snap) => snap.is_custom_static(key),
+        }
+    }
+
+    pub(crate) fn is_builtin_static(self, key: &str) -> bool {
+        match self {
+            Self::Registry(reg) => reg.is_builtin_static(key),
+            Self::Snapshot(snap) => {
+                snap.static_breakpoint_value(key).is_none()
+                    && !snap.is_custom_static(key)
+                    && crate::tables::variant_order::get(key).is_some_and(|v| {
+                        v.kind == crate::tables::variant_order::VariantKind::Static
+                            && v.theme.is_none()
+                    })
+            }
         }
     }
 
@@ -204,31 +252,32 @@ fn extract_at_rule_prelude<'a>(
 }
 
 fn is_static_at_rule_variant_name(root: &str, lookup: VariantThresholdLookup<'_>) -> bool {
-    if matches!(
-        root,
-        "motion-safe"
-            | "motion-reduce"
-            | "contrast-more"
-            | "contrast-less"
-            | "portrait"
-            | "landscape"
-            | "dark"
-            | "starting"
-            | "print"
-            | "forced-colors"
-            | "inverted-colors"
-            | "pointer-none"
-            | "pointer-coarse"
-            | "pointer-fine"
-            | "any-pointer-none"
-            | "any-pointer-coarse"
-            | "any-pointer-fine"
-            | "noscript"
-            | "scripting"
-    ) {
+    if lookup.static_breakpoint_value(root).is_some() {
         return true;
     }
-    lookup.breakpoint_value(root).is_some()
+    lookup.is_builtin_static(root)
+        && matches!(
+            root,
+            "motion-safe"
+                | "motion-reduce"
+                | "contrast-more"
+                | "contrast-less"
+                | "portrait"
+                | "landscape"
+                | "dark"
+                | "starting"
+                | "print"
+                | "forced-colors"
+                | "inverted-colors"
+                | "pointer-none"
+                | "pointer-coarse"
+                | "pointer-fine"
+                | "any-pointer-none"
+                | "any-pointer-coarse"
+                | "any-pointer-fine"
+                | "noscript"
+                | "scripting"
+        )
 }
 
 /// 判断变体或其嵌套内层是否为 at-rule 条件（字节 0 为 `'@'` 的任意 at-rule、
@@ -592,19 +641,33 @@ pub(crate) fn check_variant_capability_ctx(
     if matrix.profile() == CapabilityProfile::FullCascade {
         return Ok(());
     }
-    if !ctx.in_selector_compound
-        && ctx.not_depth == 0
-        && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
-    {
-        return check_lowered_at_rule_capability(&lowered, matrix, false);
+    if !ctx.in_selector_compound && ctx.not_depth == 0 {
+        match lower_variant_at_rule(variant, lookup, None) {
+            Ok(Some(lowered)) => return check_lowered_at_rule_capability(&lowered, matrix, false),
+            Ok(None) => {}
+            Err(()) => {
+                return Err(unsupported(
+                    "not-*",
+                    "at-rule variant cannot be negated with `not-*`",
+                    "use a single `@media`, `@container`, or `@supports` query without commas",
+                ));
+            }
+        }
     }
     match variant {
         Variant::Static { root } => {
             if (ctx.in_selector_compound || ctx.not_depth > 0)
-                && lookup.breakpoint_value(root).is_some()
+                && lookup.static_breakpoint_value(root).is_some()
                 && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
             {
                 return check_lowered_at_rule_capability(&lowered, matrix, false);
+            }
+            if lookup.is_custom_static(root) {
+                return Err(unsupported(
+                    format!("{root}:"),
+                    "unknown or un-snapshotted static variant",
+                    "use a supported built-in static variant or compile theme breakpoints through `DesignSystem`",
+                ));
             }
             match root.as_str() {
                 "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => {
@@ -698,7 +761,7 @@ pub(crate) fn check_variant_capability_ctx(
                 ));
             }
             if crate::utility::variant_cannot_compound(inner, lookup)
-                || crate::utility::variant_has_not_over_hover(inner)
+                || crate::utility::variant_has_not_over_hover(inner, lookup)
                 || crate::utility::not_rejects_comma_at_rule(root, inner)
             {
                 return Err(unsupported(
@@ -879,50 +942,6 @@ fn check_single_pseudo_selector(
         ));
     }
     Ok(())
-}
-
-/// 检查 at-rule 前奏词法流是否含顶层 `{`/`}`/`;` 或未闭合/错配分隔符。
-///
-/// 括号内的配对 `{ ... ; ... }` 块（如 `@supports (--tokens: { color: red; })`）合法，
-/// 交由对应 at-rule 解析器按文法继续校验；顶层 `{`/`;` 与任何错配或未闭合分隔符直接拒绝。
-fn has_forbidden_prelude_tokens(tokens: &[SpannedToken]) -> bool {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Delim {
-        Paren,
-        Bracket,
-        Brace,
-    }
-    let mut stack: Vec<Delim> = Vec::new();
-    for tok in tokens {
-        match tok.token {
-            CssToken::LeftParen | CssToken::Function(_) => stack.push(Delim::Paren),
-            CssToken::LeftBracket => stack.push(Delim::Bracket),
-            CssToken::LeftBrace => {
-                if stack.is_empty() {
-                    return true;
-                }
-                stack.push(Delim::Brace);
-            }
-            CssToken::RightParen => {
-                if stack.pop() != Some(Delim::Paren) {
-                    return true;
-                }
-            }
-            CssToken::RightBracket => {
-                if stack.pop() != Some(Delim::Bracket) {
-                    return true;
-                }
-            }
-            CssToken::RightBrace => {
-                if stack.pop() != Some(Delim::Brace) {
-                    return true;
-                }
-            }
-            CssToken::Semicolon if stack.is_empty() => return true,
-            _ => {}
-        }
-    }
-    !stack.is_empty()
 }
 
 /// 直接按词法流校验单条 at-rule 前奏，拒绝顶层 `{`/`}`/`;` 或未配对分隔符注入，不经字符串拼接合成样式表。

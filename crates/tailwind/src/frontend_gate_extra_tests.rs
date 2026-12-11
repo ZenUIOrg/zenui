@@ -728,8 +728,9 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         );
     }
 
-    // 7. 自定义 `--breakpoint-before`/`--breakpoint-after` 覆写同名伪元素变体时按 `@media` 断点编译，
-    //    不注入 `--tw-content`/`content: var(--tw-content)`，且允许 `not-before:` 而拒绝 `group-before:`。
+    // 7. 断点组之前注册的内建静态变体（如 `before`/`after`）可被 `--breakpoint-*` 覆写为 `@media` 断点，
+    //    不注入 `--tw-content`/`content: var(--tw-content)`，允许 `not-before:` 而拒绝 `group`/`peer`/`has`/`in-before:`；
+    //    断点组之后注册的内建变体则保留原语义（详见独立注册顺序测试）。
     let mut bp_override_ds = DesignSystem::with_theme_overrides(&[
         ("--breakpoint-before", "40rem"),
         ("--breakpoint-after", "48rem"),
@@ -747,11 +748,17 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
             "`{ok_bp}` overridden as breakpoint must not inject `content: var(--tw-content)`"
         );
     }
-    assert!(
-        bp_override_ds
-            .compile_candidate("group-before:p-4")
-            .is_none()
-    );
+    for rejected in [
+        "group-before:p-4",
+        "peer-before:p-4",
+        "has-before:p-4",
+        "in-before:p-4",
+    ] {
+        assert!(
+            bp_override_ds.compile_candidate(rejected).is_none(),
+            "`{rejected}` must be rejected when `before` is a breakpoint"
+        );
+    }
     assert!(matches!(
         ds.compile_checked("before:p-4", CapabilityMatrix::CURRENT)
             .unwrap_err()
@@ -768,4 +775,447 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
     );
     assert!(mismatched.lowered_at_rule(&md_var).is_none());
     assert!(mismatched.breakpoint_value("md").is_none());
+    assert!(mismatched.static_breakpoint_value("md").is_none());
+}
+
+#[test]
+fn breakpoint_override_registration_precedence_and_order_parity() {
+    // 1. 断点组之后注册的内建变体（`starting`/`inverted-colors`/`noscript`/`min`/`@*`/`ltr`/`rtl`/`dark`）
+    //    不被 `--breakpoint-*` 覆写语义，同时仍保留 `Variants.set` 顺序并可供 `min-*`/`max-*` 读取阈值。
+    let mut post_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-starting", "50rem"),
+        ("--breakpoint-inverted-colors", "40rem"),
+        ("--breakpoint-noscript", "40rem"),
+        ("--breakpoint-ltr", "30rem"),
+        ("--breakpoint-rtl", "50rem"),
+        ("--breakpoint-dark", "50rem"),
+    ]);
+    assert!(matches!(
+        post_ds
+            .compile_checked("starting:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    assert!(
+        post_ds
+            .compile_checked("starting:p-4", CapabilityMatrix::FULL_CASCADE)
+            .unwrap()
+            .is_some()
+    );
+    assert!(post_ds.compile_candidate("not-starting:p-4").is_none());
+    assert!(
+        post_ds
+            .compile_checked("min-starting:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+    // 跨变体快照隔离：`min-starting:starting:p-4` 不得因 `min-starting` 捕获阈值而把 `starting:` 当作断点放行。
+    assert!(matches!(
+        post_ds
+            .compile_checked("min-starting:starting:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    let compiled_pair = post_ds
+        .compile_candidate("min-starting:starting:p-4")
+        .expect("min-starting:starting:p-4 compiles in FULL_CASCADE");
+    assert!(matches!(
+        compiled_pair
+            .check_capability(CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    for unsup in [
+        "inverted-colors:p-4",
+        "not-inverted-colors:p-4",
+        "noscript:p-4",
+        "not-noscript:p-4",
+        "min-noscript:noscript:p-4",
+    ] {
+        assert!(
+            matches!(
+                post_ds
+                    .compile_checked(unsup, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "`{unsup}` must fail CURRENT even with `--breakpoint-*` collision"
+        );
+    }
+    for ok_post in [
+        "min-noscript:p-4",
+        "ltr:p-4",
+        "group-ltr:p-4",
+        "rtl:p-4",
+        "group-rtl:p-4",
+        "dark:p-4",
+    ] {
+        assert!(
+            post_ds
+                .compile_checked(ok_post, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_post}` failed CURRENT: {e}"))
+                .is_some(),
+            "`{ok_post}` must remain valid under CURRENT"
+        );
+    }
+    // `starting`/`rtl` 已被断点组占住 order=64，组内按 `--breakpoint-*` 宽度（50rem 介于 md=48rem 与 lg=64rem 之间）排序。
+    let post_order =
+        post_ds.get_class_order(&["lg:p-4", "starting:p-4", "md:p-4", "sm:p-4", "print:p-4"]);
+    assert_eq!(
+        post_order,
+        vec![
+            ("lg:p-4".to_owned(), Some(3)),
+            ("starting:p-4".to_owned(), Some(2)),
+            ("md:p-4".to_owned(), Some(1)),
+            ("sm:p-4".to_owned(), Some(0)),
+            ("print:p-4".to_owned(), Some(4)),
+        ]
+    );
+
+    // 2. `min`/`@`/`@max`/`@min` 在断点循环之后注册：保留功能变体语义，裸静态无效；
+    //    `--breakpoint-@` 让 `@` 留在 order=64，组内比较按 `--breakpoint-*`（`@md` -> 48rem）对齐 Tailwind。
+    let mut fn_post_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-min", "30rem"),
+        ("--breakpoint-@", "30rem"),
+        ("--breakpoint-@max", "30rem"),
+        ("--breakpoint-@min", "35rem"),
+    ]);
+    for bare in ["min:p-4", "@:p-4", "@max:p-4", "@min:p-4"] {
+        assert!(
+            fn_post_ds.compile_candidate(bare).is_none(),
+            "post-breakpoint functional root `{bare}` must not compile as bare static"
+        );
+    }
+    for valid_fn in [
+        "min-md:p-4",
+        "min-min:p-4",
+        "min-[40rem]:p-4",
+        "@md:p-4",
+        "@[30rem]:p-4",
+        "@max-md:p-4",
+        "@min-md:p-4",
+    ] {
+        assert!(
+            fn_post_ds
+                .compile_checked(valid_fn, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{valid_fn}` failed CURRENT: {e}"))
+                .is_some(),
+            "`{valid_fn}` must pass CURRENT"
+        );
+    }
+    let at_order =
+        fn_post_ds.get_class_order(&["lg:p-4", "@[30rem]:p-4", "sm:p-4", "portrait:p-4"]);
+    assert_eq!(
+        at_order,
+        vec![
+            ("lg:p-4".to_owned(), Some(2)),
+            ("@[30rem]:p-4".to_owned(), Some(0)),
+            ("sm:p-4".to_owned(), Some(1)),
+            ("portrait:p-4".to_owned(), Some(3)),
+        ]
+    );
+
+    // 3. 断点组之前注册的内建变体被 `--breakpoint-*` 覆写后保留原 `order`；`hover` 允许 `not-not-hover:`；
+    //    `max`/`not`/`group`/`supports` 转为静态断点；混合 `after:before:` 仅覆写一侧时仍注入 `content`。
+    let mut pre_order_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-before", "60rem"),
+        ("--breakpoint-after", "30rem"),
+    ]);
+    assert_eq!(
+        pre_order_ds.get_class_order(&["hover:p-4", "before:p-4", "after:p-4", "sm:p-4"]),
+        vec![
+            ("hover:p-4".to_owned(), Some(2)),
+            ("before:p-4".to_owned(), Some(0)),
+            ("after:p-4".to_owned(), Some(1)),
+            ("sm:p-4".to_owned(), Some(3)),
+        ]
+    );
+    let mut half_ds = DesignSystem::with_theme_overrides(&[("--breakpoint-after", "30rem")]);
+    let mixed = half_ds
+        .compile_candidate("after:before:p-4")
+        .expect("after:before:p-4 compiles when only after is overridden");
+    assert!(mixed.all_nodes().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "content" && v == "var(--tw-content)"
+    )));
+    assert!(matches!(
+        mixed
+            .check_capability(CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    let mut hover_bp_ds = DesignSystem::with_theme_overrides(&[("--breakpoint-hover", "40rem")]);
+    for ok_hover in ["hover:p-4", "not-hover:p-4", "not-not-hover:p-4"] {
+        assert!(
+            hover_bp_ds
+                .compile_checked(ok_hover, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_hover}` failed CURRENT: {e}"))
+                .is_some()
+        );
+    }
+    assert!(hover_bp_ds.compile_candidate("group-hover:p-4").is_none());
+    assert!(hover_bp_ds.compile_candidate("peer-hover:p-4").is_none());
+    assert_eq!(
+        hover_bp_ds.get_class_order(&["focus:p-4", "hover:p-4", "focus-within:p-4", "sm:p-4"]),
+        vec![
+            ("focus:p-4".to_owned(), Some(2)),
+            ("hover:p-4".to_owned(), Some(1)),
+            ("focus-within:p-4".to_owned(), Some(0)),
+            ("sm:p-4".to_owned(), Some(3)),
+        ]
+    );
+
+    let mut pre_fn_ds = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-max", "40rem"),
+        ("--breakpoint-not", "40rem"),
+        ("--breakpoint-group", "40rem"),
+        ("--breakpoint-supports", "40rem"),
+        ("--breakpoint-backdrop", "40rem"),
+        ("--breakpoint-visited", "40rem"),
+        ("--breakpoint-**", "40rem"),
+        ("--breakpoint-bad", "invalid-len"),
+        ("--breakpoint-varbp", "var(--x)"),
+        ("--breakpoint--foo", "50rem"),
+    ]);
+    for ok_static in [
+        "max:p-4",
+        "not:p-4",
+        "group:p-4",
+        "supports:p-4",
+        "backdrop:p-4",
+        "visited:p-4",
+        "**:p-4",
+        "--foo:p-4",
+        "min--foo:p-4",
+    ] {
+        assert!(
+            pre_fn_ds
+                .compile_checked(ok_static, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_static}` failed CURRENT: {e}"))
+                .is_some()
+        );
+    }
+    for dropped in [
+        "max-md:p-4",
+        "max-[400px]:p-4",
+        "not-hover:p-4",
+        "group-hover:p-4",
+        "supports-[display:grid]:p-4",
+    ] {
+        assert!(
+            pre_fn_ds.compile_candidate(dropped).is_none(),
+            "overwritten pre-breakpoint root `{dropped}` must return None"
+        );
+    }
+    for bad_bp in ["bad:p-4", "varbp:p-4"] {
+        assert!(pre_fn_ds.compile_candidate(bad_bp).is_some());
+        assert!(matches!(
+            pre_fn_ds
+                .compile_checked(bad_bp, CapabilityMatrix::CURRENT)
+                .unwrap_err()
+                .status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+    }
+    assert_eq!(
+        pre_fn_ds.get_class_order(&["sm:p-4", "--foo:p-4"]),
+        vec![
+            ("sm:p-4".to_owned(), Some(1)),
+            ("--foo:p-4".to_owned(), Some(0))
+        ]
+    );
+
+    // 4. `register_static_variant` 覆写内建/断点变体时在 CURRENT 闭默认拒绝、在 FULL_CASCADE 对齐自定义语义，
+    //    并失效复合/功能变体缓存；重复 `VariantRegistry::set_breakpoints` 幂等恢复内建条目。
+    let mut custom_ds = DesignSystem::new();
+    assert!(custom_ds.compile_candidate("group-hover:p-4").is_some());
+    assert!(custom_ds.compile_candidate("data-open:p-4").is_some());
+    for name in ["md", "hover", "focus", "before"] {
+        custom_ds.register_static_variant(name, 99);
+    }
+    for denied in [
+        "md:p-4",
+        "min-md:md:p-4",
+        "hover:p-4",
+        "focus:p-4",
+        "before:p-4",
+    ] {
+        assert!(
+            matches!(
+                custom_ds
+                    .compile_checked(denied, CapabilityMatrix::CURRENT)
+                    .unwrap_err()
+                    .status,
+                CapabilityStatus::Unsupported { .. }
+            ),
+            "custom-overridden `{denied}` must fail closed under CURRENT"
+        );
+    }
+    assert!(
+        custom_ds
+            .compile_checked("min-md:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+    assert!(custom_ds.compile_candidate("group-md:p-4").is_some());
+    assert!(custom_ds.compile_candidate("not-not-hover:p-4").is_some());
+    let custom_before = custom_ds.compile_candidate("before:p-4").unwrap();
+    assert!(!custom_before.all_nodes().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, .. } if property == "content"
+    )));
+    custom_ds.register_static_variant("group", 99);
+    custom_ds.register_static_variant("data", 99);
+    assert!(custom_ds.compile_candidate("group-hover:p-4").is_none());
+    assert!(custom_ds.compile_candidate("data-open:p-4").is_none());
+    assert!(custom_ds.compile_candidate("group:p-4").is_some());
+    assert!(custom_ds.compile_candidate("data:p-4").is_some());
+
+    let mut reg = crate::order::VariantRegistry::new();
+    reg.set_breakpoints(std::collections::HashMap::from([
+        ("before".to_owned(), "40rem".to_owned()),
+        ("starting".to_owned(), "30rem".to_owned()),
+    ]));
+    assert_eq!(reg.static_breakpoint_value("before"), Some("40rem"));
+    assert_eq!(reg.static_breakpoint_value("starting"), None);
+    assert_eq!(reg.get("starting").unwrap().order, 64);
+    reg.set_breakpoints(std::collections::HashMap::new());
+    assert_eq!(reg.static_breakpoint_value("before"), None);
+    assert_eq!(reg.get("before").unwrap().order, 14);
+    assert_eq!(reg.get("starting").unwrap().order, 72);
+}
+
+#[test]
+fn theme_initial_and_wildcard_removal_parity() {
+    // 1. `--breakpoint-before: initial` 删除覆写（空操作），`before:p-4` 保持 `::before` 并注入 `--tw-content`。
+    let mut init_before = DesignSystem::with_theme_overrides(&[("--breakpoint-before", "initial")]);
+    let compiled_before = init_before
+        .compile_candidate("before:p-4")
+        .expect("before:p-4 must still compile as ::before");
+    assert!(compiled_before.all_nodes().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "content" && v == "var(--tw-content)"
+    )));
+    assert!(matches!(
+        init_before
+            .compile_checked("before:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Deferred { step: "S03", .. }
+    ));
+
+    // 2. 单键 `initial` 删除在 overrides / inline_overrides / with_theme 均生效；大小写精确区分。
+    let mut removed = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-sm", "initial"),
+        ("--color-red-500", "initial"),
+        ("--spacing", "initial"),
+        ("--container-md", "initial"),
+    ]);
+    for gone in ["sm:p-4", "min-sm:p-4", "text-red-500", "p-4", "@md:flex"] {
+        assert!(
+            removed.compile_candidate(gone).is_none(),
+            "`{gone}` must not compile after `initial` removal"
+        );
+    }
+    let container_nodes = removed.compile_candidate("container").unwrap();
+    assert!(!container_nodes.all_nodes().any(|n| matches!(
+        n,
+        AstNode::AtRule { params, .. } if params.contains("40rem")
+    )));
+    let fallback = removed
+        .compile_candidate("[width:--theme(--breakpoint-sm,20rem)]")
+        .unwrap();
+    assert!(fallback.all_nodes().any(|n| matches!(
+        n,
+        AstNode::Declaration { property, value: Some(v), .. }
+            if property == "width" && v == "20rem"
+    )));
+
+    let mut inline_rm =
+        DesignSystem::with_theme_inline_overrides(&[("--breakpoint-sm", "initial")]);
+    assert!(inline_rm.compile_candidate("sm:flex").is_none());
+
+    let mut pairs_rm =
+        DesignSystem::with_theme(&[("--spacing", "0.25rem"), ("--spacing", "initial")]);
+    assert!(pairs_rm.compile_candidate("p-4").is_none());
+
+    let mut upper_case = DesignSystem::with_theme_overrides(&[("--breakpoint-sm", "INITIAL")]);
+    assert!(upper_case.compile_candidate("sm:p-4").is_some());
+    assert!(matches!(
+        upper_case
+            .compile_checked("sm:p-4", CapabilityMatrix::CURRENT)
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+
+    // 3. 通配符 `--*: initial` / `--<ns>-*: initial`、子命名空间排除、非 initial 通配符忽略、删后重插与裸 `--breakpoint`。
+    let mut bp_reset_then_add = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-*", "initial"),
+        ("--breakpoint-tablet", "50rem"),
+    ]);
+    assert!(bp_reset_then_add.compile_candidate("sm:p-4").is_none());
+    assert!(
+        bp_reset_then_add
+            .compile_checked("tablet:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+
+    let mut bp_add_then_reset = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-tablet", "50rem"),
+        ("--breakpoint-*", "initial"),
+    ]);
+    assert!(bp_add_then_reset.compile_candidate("tablet:p-4").is_none());
+
+    let mut clear_all =
+        DesignSystem::with_theme_overrides(&[("--*", "initial"), ("--spacing", "0.25rem")]);
+    assert!(clear_all.compile_candidate("text-red-500").is_none());
+    assert!(clear_all.compile_candidate("sm:p-4").is_none());
+    assert!(clear_all.compile_candidate("p-4").is_some());
+
+    let mut excl = DesignSystem::with_theme_overrides(&[
+        ("--text-*", "initial"),
+        ("--font-*", "initial"),
+        ("--inset-*", "initial"),
+    ]);
+    assert!(excl.compile_candidate("text-sm").is_none());
+    assert!(excl.compile_candidate("text-shadow-sm").is_some());
+    assert!(excl.compile_candidate("font-sans").is_none());
+    assert!(excl.compile_candidate("font-bold").is_some());
+    assert!(excl.compile_candidate("inset-shadow-sm").is_some());
+
+    let mut non_init_wild = DesignSystem::with_theme_overrides(&[("--breakpoint-*", "40rem")]);
+    assert!(
+        non_init_wild
+            .variants()
+            .static_breakpoint_value("*")
+            .is_none()
+    );
+    assert!(non_init_wild.compile_candidate("*:p-4").is_some());
+
+    let mut reinsert = DesignSystem::with_theme_overrides(&[
+        ("--breakpoint-sm", "initial"),
+        ("--breakpoint-sm", "48rem"),
+        ("--breakpoint", "35rem"),
+    ]);
+    assert!(
+        reinsert
+            .compile_checked("sm:p-4", CapabilityMatrix::CURRENT)
+            .unwrap()
+            .is_some()
+    );
+    let cont = reinsert.compile_candidate("container").unwrap();
+    assert!(cont.all_nodes().any(|n| matches!(
+        n,
+        AstNode::AtRule { params, .. } if params.contains("35rem")
+    )));
 }
