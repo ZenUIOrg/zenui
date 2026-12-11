@@ -1,0 +1,763 @@
+//! resolve 阶段读取的节点事实、元素树、环境与错误类型。
+//!
+//! 全部数据结构按确定性顺序存储（`BTreeMap` / 有序切片），遍历不依赖哈希随机种子；
+//! 所有公开错误枚举标记 `#[non_exhaustive]`，不暴露 `zenui-css` 内部 AST 类型。
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use zenui_css::parser::{ParsedRule, parse_stylesheet};
+use zenui_css::selector::SelectorProfile;
+
+use super::capability::CapabilityMatrix;
+use super::property::{CustomPropId, PropertyId};
+use super::types::{
+    CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
+    ContrastPref, FixedFactor, FixedPx, ForcedColorsPref, HoverPref, PointerPref,
+    ReducedMotionPref,
+};
+use super::value::{CascadeSystemColor, DeclInternError};
+
+/// 节点伪类状态位集（单 `u32` 紧凑表示，支持按位组合与零分配查询）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PseudoStateFlags(u32);
+
+impl PseudoStateFlags {
+    /// 空状态集。
+    pub const EMPTY: Self = Self(0);
+    /// `:hover`
+    pub const HOVER: Self = Self(1 << 0);
+    /// `:focus`
+    pub const FOCUS: Self = Self(1 << 1);
+    /// `:focus-visible`
+    pub const FOCUS_VISIBLE: Self = Self(1 << 2);
+    /// `:focus-within`
+    pub const FOCUS_WITHIN: Self = Self(1 << 3);
+    /// `:active`
+    pub const ACTIVE: Self = Self(1 << 4);
+    /// `:disabled`
+    pub const DISABLED: Self = Self(1 << 5);
+    /// `:enabled`
+    pub const ENABLED: Self = Self(1 << 6);
+    /// `:checked`
+    pub const CHECKED: Self = Self(1 << 7);
+    /// `:indeterminate`
+    pub const INDETERMINATE: Self = Self(1 << 8);
+    /// `:placeholder-shown`
+    pub const PLACEHOLDER_SHOWN: Self = Self(1 << 9);
+    /// `:autofill`
+    pub const AUTOFILL: Self = Self(1 << 10);
+    /// `:optional`
+    pub const OPTIONAL: Self = Self(1 << 11);
+    /// `:required`
+    pub const REQUIRED: Self = Self(1 << 12);
+    /// `:valid`
+    pub const VALID: Self = Self(1 << 13);
+    /// `:invalid`
+    pub const INVALID: Self = Self(1 << 14);
+    /// `:user-valid`
+    pub const USER_VALID: Self = Self(1 << 15);
+    /// `:user-invalid`
+    pub const USER_INVALID: Self = Self(1 << 16);
+    /// `:in-range`
+    pub const IN_RANGE: Self = Self(1 << 17);
+    /// `:out-of-range`
+    pub const OUT_OF_RANGE: Self = Self(1 << 18);
+    /// `:read-only`
+    pub const READ_ONLY: Self = Self(1 << 19);
+    /// `:empty`
+    pub const EMPTY_STATE: Self = Self(1 << 20);
+    /// `:target`
+    pub const TARGET: Self = Self(1 << 21);
+    /// `:visited`
+    pub const VISITED: Self = Self(1 << 22);
+    /// `:inert`
+    pub const INERT: Self = Self(1 << 23);
+    /// `:open`
+    pub const OPEN: Self = Self(1 << 24);
+    /// `:popover-open`
+    pub const POPOVER_OPEN: Self = Self(1 << 25);
+    /// `:default`
+    pub const DEFAULT_STATE: Self = Self(1 << 26);
+    /// `:root`
+    pub const ROOT: Self = Self(1 << 27);
+    /// `:host`
+    pub const HOST: Self = Self(1 << 28);
+    /// `:scope`
+    pub const SCOPE: Self = Self(1 << 29);
+    /// `@starting-style`
+    pub const STARTING_STYLE: Self = Self(1 << 30);
+
+    /// 按位合并两个状态集。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 去除指定标志位。
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// 是否包含指定全部标志位。
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 底层位掩码。
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// 按 CSS 伪类名（不含前导 `:`）查找对应状态位。
+    pub fn from_pseudo_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "hover" => Some(Self::HOVER),
+            "focus" => Some(Self::FOCUS),
+            "focus-visible" => Some(Self::FOCUS_VISIBLE),
+            "focus-within" => Some(Self::FOCUS_WITHIN),
+            "active" => Some(Self::ACTIVE),
+            "disabled" => Some(Self::DISABLED),
+            "enabled" => Some(Self::ENABLED),
+            "checked" => Some(Self::CHECKED),
+            "indeterminate" => Some(Self::INDETERMINATE),
+            "placeholder-shown" => Some(Self::PLACEHOLDER_SHOWN),
+            "autofill" => Some(Self::AUTOFILL),
+            "optional" => Some(Self::OPTIONAL),
+            "required" => Some(Self::REQUIRED),
+            "valid" => Some(Self::VALID),
+            "invalid" => Some(Self::INVALID),
+            "user-valid" => Some(Self::USER_VALID),
+            "user-invalid" => Some(Self::USER_INVALID),
+            "in-range" => Some(Self::IN_RANGE),
+            "out-of-range" => Some(Self::OUT_OF_RANGE),
+            "read-only" => Some(Self::READ_ONLY),
+            "empty" => Some(Self::EMPTY_STATE),
+            "target" => Some(Self::TARGET),
+            "visited" => Some(Self::VISITED),
+            "inert" => Some(Self::INERT),
+            "open" => Some(Self::OPEN),
+            "popover-open" => Some(Self::POPOVER_OPEN),
+            "default" => Some(Self::DEFAULT_STATE),
+            "root" => Some(Self::ROOT),
+            "host" => Some(Self::HOST),
+            "scope" => Some(Self::SCOPE),
+            _ => None,
+        }
+    }
+}
+
+/// 元素是否建立 `@container` 尺寸查询容器及其包含轴。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContainerTypeFact {
+    /// 不建立尺寸容器。
+    #[default]
+    Normal,
+    /// `container-type: inline-size`（仅回答 `width` / `inline-size` 查询）。
+    InlineSize,
+    /// `container-type: size`（同时回答行内轴与块轴查询）。
+    Size,
+}
+
+/// 单个元素节点用于选择器与容器查询匹配的事实快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// 元素标签名（小写，如 `"view"`、`"button"`、`"div"`）。
+    pub tag: String,
+    /// 可选 `#id`。
+    pub id: Option<String>,
+    /// 元素挂载的全部 class token。
+    pub classes: Vec<String>,
+    /// 开放命名空间属性表（按字典序存储，确定性遍历）。
+    pub attrs: BTreeMap<String, String>,
+    /// 伪类状态位集。
+    pub states: PseudoStateFlags,
+    /// 元素局部覆盖的书写方向；`None` 时继承环境方向。
+    pub direction: Option<CascadeDirection>,
+    /// 容器查询包含轴类型。
+    pub container_type: ContainerTypeFact,
+    /// 空格分隔的具名容器名列表（`container-name`）。
+    pub container_names: Vec<String>,
+    /// 容器已测量的 `(width, height)`；`None` 表示尚未测量或非容器。
+    pub container_size: Option<(FixedPx, FixedPx)>,
+    /// 是否包含非空文本子节点（供 `:empty` 区分 `<div data-probe> </div>` 与 `<div></div>`）。
+    pub has_text_content: bool,
+}
+
+impl NodeFacts {
+    /// 创建指定标签的节点事实。
+    pub fn new(tag: impl Into<String>) -> Self {
+        Self {
+            tag: tag.into().to_ascii_lowercase(),
+            ..Self::default()
+        }
+    }
+
+    /// 设置 `#id`。
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// 追加一个 class。
+    #[must_use]
+    pub fn with_class(mut self, class: impl Into<String>) -> Self {
+        self.classes.push(class.into());
+        self
+    }
+
+    /// 批量追加 class。
+    #[must_use]
+    pub fn with_classes<I, S>(mut self, classes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.classes.extend(classes.into_iter().map(Into::into));
+        self
+    }
+
+    /// 设置一个属性键值对（布尔属性传入空串 `""`）。
+    #[must_use]
+    pub fn with_attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attrs
+            .insert(name.into().to_ascii_lowercase(), value.into());
+        self
+    }
+
+    /// 合并伪类状态位。
+    #[must_use]
+    pub fn with_states(mut self, states: PseudoStateFlags) -> Self {
+        self.states = self.states.union(states);
+        self
+    }
+
+    /// 声明容器查询事实（类型、可选名称列表与已测量尺寸）。
+    #[must_use]
+    pub fn with_container(
+        mut self,
+        container_type: ContainerTypeFact,
+        names: Vec<String>,
+        size: Option<(FixedPx, FixedPx)>,
+    ) -> Self {
+        self.container_type = container_type;
+        self.container_names = names;
+        self.container_size = size;
+        self
+    }
+
+    /// 检查节点是否带有指定 class。
+    pub fn has_class(&self, class: &str) -> bool {
+        self.classes.iter().any(|c| c == class)
+    }
+
+    /// 读取属性（键按 ASCII 小写查找）。
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        if let Some(v) = self.attrs.get(name) {
+            return Some(v.as_str());
+        }
+        let lower = name.to_ascii_lowercase();
+        self.attrs.get(&lower).map(String::as_str)
+    }
+}
+
+/// [`ElementTree`] 中的节点标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(usize);
+
+impl NodeId {
+    /// 节点在 arena 中的下标。
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TreeNode {
+    pub(crate) facts: NodeFacts,
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) children: Vec<NodeId>,
+    pub(crate) prev_sibling: Option<NodeId>,
+    pub(crate) next_sibling: Option<NodeId>,
+}
+
+/// 轻量 arena 元素树，支持全部 CSS 结构组合符、`:nth-*`、`:has()` 与最近容器查询。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElementTree {
+    pub(crate) nodes: Vec<TreeNode>,
+}
+
+impl ElementTree {
+    /// 创建空元素树。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 添加一个节点，可选挂接到父节点末尾并维护兄弟链表。
+    pub fn add_node(&mut self, parent: Option<NodeId>, facts: NodeFacts) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        let prev_sibling = parent.and_then(|p| self.nodes.get(p.0)?.children.last().copied());
+        self.nodes.push(TreeNode {
+            facts,
+            parent,
+            children: Vec::new(),
+            prev_sibling,
+            next_sibling: None,
+        });
+        if let Some(prev) = prev_sibling
+            && let Some(prev_node) = self.nodes.get_mut(prev.0)
+        {
+            prev_node.next_sibling = Some(id);
+        }
+        if let Some(p) = parent
+            && let Some(parent_node) = self.nodes.get_mut(p.0)
+        {
+            parent_node.children.push(id);
+        }
+        id
+    }
+
+    /// 按 [`NodeId`] 读取节点事实。
+    pub fn node(&self, id: NodeId) -> Option<&NodeFacts> {
+        self.nodes.get(id.0).map(|n| &n.facts)
+    }
+
+    /// 按 [`NodeId`] 可变修改节点事实（例如附加强制伪类或更新容器尺寸）。
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut NodeFacts> {
+        self.nodes.get_mut(id.0).map(|n| &mut n.facts)
+    }
+
+    /// 读取节点的父节点。
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id.0).and_then(|n| n.parent)
+    }
+
+    /// 读取节点的直接子节点列表。
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        self.nodes.get(id.0).map_or(&[], |n| n.children.as_slice())
+    }
+
+    /// 树内节点总数。
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// 树是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub(crate) fn tree_node(&self, id: NodeId) -> Option<&TreeNode> {
+        self.nodes.get(id.0)
+    }
+}
+
+/// resolve 阶段读取的关系与状态事实。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub(crate) inner: FactsInner,
+    pub(crate) pseudo_element: Option<CascadePseudoElement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FactsInner {
+    Standalone(NodeFacts),
+    InTree {
+        tree: Arc<ElementTree>,
+        node: NodeId,
+    },
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self::standalone(NodeFacts::new("view"))
+    }
+}
+
+impl Facts {
+    /// 构造孤立单节点事实（无父子/兄弟关系）。
+    pub fn standalone(node: NodeFacts) -> Self {
+        Self {
+            inner: FactsInner::Standalone(node),
+            pseudo_element: None,
+        }
+    }
+
+    /// 构造带完整树关系的节点事实。
+    pub fn in_tree(tree: Arc<ElementTree>, node: NodeId) -> Self {
+        Self {
+            inner: FactsInner::InTree { tree, node },
+            pseudo_element: None,
+        }
+    }
+
+    /// 指定本次 resolve 针对的伪元素目标（`::before` / `::after` / `::placeholder` / `::selection`）。
+    #[must_use]
+    pub const fn with_pseudo_element(mut self, pseudo: Option<CascadePseudoElement>) -> Self {
+        self.pseudo_element = pseudo;
+        self
+    }
+
+    /// 当前目标伪元素。
+    pub const fn pseudo_element(&self) -> Option<CascadePseudoElement> {
+        self.pseudo_element
+    }
+
+    /// 读取当前主体节点的 [`NodeFacts`]。
+    pub fn subject(&self) -> Option<&NodeFacts> {
+        match &self.inner {
+            FactsInner::Standalone(n) => Some(n),
+            FactsInner::InTree { tree, node } => tree.node(*node),
+        }
+    }
+}
+
+/// CSS Color 4 系统色调色板（供 `forced-colors: active` 与系统色关键字求值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SystemColorPalette {
+    /// `Canvas`
+    pub canvas: ColorRgba,
+    /// `CanvasText`
+    pub canvas_text: ColorRgba,
+    /// `LinkText`
+    pub link_text: ColorRgba,
+    /// `VisitedText`
+    pub visited_text: ColorRgba,
+    /// `ActiveText`
+    pub active_text: ColorRgba,
+    /// `ButtonFace`
+    pub button_face: ColorRgba,
+    /// `ButtonText`
+    pub button_text: ColorRgba,
+    /// `ButtonBorder`
+    pub button_border: ColorRgba,
+    /// `Field`
+    pub field: ColorRgba,
+    /// `FieldText`
+    pub field_text: ColorRgba,
+    /// `Highlight`
+    pub highlight: ColorRgba,
+    /// `HighlightText`
+    pub highlight_text: ColorRgba,
+    /// `SelectedItem`
+    pub selected_item: ColorRgba,
+    /// `SelectedItemText`
+    pub selected_item_text: ColorRgba,
+    /// `Mark`
+    pub mark: ColorRgba,
+    /// `MarkText`
+    pub mark_text: ColorRgba,
+    /// `GrayText`
+    pub gray_text: ColorRgba,
+    /// `AccentColor`
+    pub accent_color: ColorRgba,
+    /// `AccentColorText`
+    pub accent_color_text: ColorRgba,
+}
+
+impl Default for SystemColorPalette {
+    fn default() -> Self {
+        Self::light()
+    }
+}
+
+impl SystemColorPalette {
+    /// 浅色高对比度默认系统色板（与 Windows/Chrome 浅色基线一致）。
+    pub const fn light() -> Self {
+        Self {
+            canvas: ColorRgba::WHITE,
+            canvas_text: ColorRgba::BLACK,
+            link_text: ColorRgba::new(0, 0, 238, 255),
+            visited_text: ColorRgba::new(85, 26, 139, 255),
+            active_text: ColorRgba::new(255, 0, 0, 255),
+            button_face: ColorRgba::new(240, 240, 240, 255),
+            button_text: ColorRgba::BLACK,
+            button_border: ColorRgba::BLACK,
+            field: ColorRgba::WHITE,
+            field_text: ColorRgba::BLACK,
+            highlight: ColorRgba::new(0, 120, 215, 255),
+            highlight_text: ColorRgba::WHITE,
+            selected_item: ColorRgba::new(0, 120, 215, 255),
+            selected_item_text: ColorRgba::WHITE,
+            mark: ColorRgba::new(255, 255, 0, 255),
+            mark_text: ColorRgba::BLACK,
+            gray_text: ColorRgba::new(109, 109, 109, 255),
+            accent_color: ColorRgba::new(0, 120, 215, 255),
+            accent_color_text: ColorRgba::WHITE,
+        }
+    }
+
+    /// 深色高对比度默认系统色板。
+    pub const fn dark() -> Self {
+        Self {
+            canvas: ColorRgba::BLACK,
+            canvas_text: ColorRgba::WHITE,
+            link_text: ColorRgba::new(158, 158, 255, 255),
+            visited_text: ColorRgba::new(208, 173, 240, 255),
+            active_text: ColorRgba::new(255, 102, 102, 255),
+            button_face: ColorRgba::new(32, 32, 32, 255),
+            button_text: ColorRgba::WHITE,
+            button_border: ColorRgba::WHITE,
+            field: ColorRgba::BLACK,
+            field_text: ColorRgba::WHITE,
+            highlight: ColorRgba::new(26, 235, 255, 255),
+            highlight_text: ColorRgba::BLACK,
+            selected_item: ColorRgba::new(26, 235, 255, 255),
+            selected_item_text: ColorRgba::BLACK,
+            mark: ColorRgba::new(255, 255, 0, 255),
+            mark_text: ColorRgba::BLACK,
+            gray_text: ColorRgba::new(166, 166, 166, 255),
+            accent_color: ColorRgba::new(26, 235, 255, 255),
+            accent_color_text: ColorRgba::BLACK,
+        }
+    }
+
+    /// 按系统色枚举查表返回 RGBA8。
+    pub const fn get(self, color: CascadeSystemColor) -> ColorRgba {
+        match color {
+            CascadeSystemColor::Canvas => self.canvas,
+            CascadeSystemColor::CanvasText => self.canvas_text,
+            CascadeSystemColor::LinkText => self.link_text,
+            CascadeSystemColor::VisitedText => self.visited_text,
+            CascadeSystemColor::ActiveText => self.active_text,
+            CascadeSystemColor::ButtonFace => self.button_face,
+            CascadeSystemColor::ButtonText => self.button_text,
+            CascadeSystemColor::ButtonBorder => self.button_border,
+            CascadeSystemColor::Field => self.field,
+            CascadeSystemColor::FieldText => self.field_text,
+            CascadeSystemColor::Highlight => self.highlight,
+            CascadeSystemColor::HighlightText => self.highlight_text,
+            CascadeSystemColor::SelectedItem => self.selected_item,
+            CascadeSystemColor::SelectedItemText => self.selected_item_text,
+            CascadeSystemColor::Mark => self.mark,
+            CascadeSystemColor::MarkText => self.mark_text,
+            CascadeSystemColor::GrayText => self.gray_text,
+            CascadeSystemColor::AccentColor => self.accent_color,
+            CascadeSystemColor::AccentColorText => self.accent_color_text,
+        }
+    }
+
+    /// 返回与前景色系统色配对的背景系统色（按 CSS Color Adjust Level 1 强制配色规则）。
+    pub const fn paired_background(self, fg: CascadeSystemColor) -> ColorRgba {
+        match fg {
+            CascadeSystemColor::ButtonText => self.button_face,
+            CascadeSystemColor::HighlightText => self.highlight,
+            CascadeSystemColor::SelectedItemText => self.selected_item,
+            CascadeSystemColor::FieldText => self.field,
+            CascadeSystemColor::MarkText => self.mark,
+            CascadeSystemColor::AccentColorText => self.accent_color,
+            _ => self.canvas,
+        }
+    }
+}
+
+/// 根主题自定义属性表（有序 `BTreeMap`，确定性遍历）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThemeVars {
+    vars: BTreeMap<CustomPropId, String>,
+}
+
+impl ThemeVars {
+    /// 空主题变量表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一条主题自定义属性（名称须以 `--` 开头）。
+    ///
+    /// # Errors
+    ///
+    /// 名称不合法或属性驻留表满时返回 [`DeclInternError`]。
+    pub fn insert(&mut self, name: &str, value: impl Into<String>) -> Result<(), DeclInternError> {
+        let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
+            return Err(DeclInternError::UnknownProperty(name.to_owned()));
+        };
+        self.vars.insert(id, value.into());
+        Ok(())
+    }
+
+    /// 解析 `@layer theme { :root, :host { --a: ...; } }` 文本中的所有自定义属性。
+    ///
+    /// # Errors
+    ///
+    /// CSS 语法错误或驻留表容量耗尽时返回 [`DeclInternError`]。
+    pub fn parse_theme_css(css: &str) -> Result<Self, String> {
+        let parsed =
+            parse_stylesheet(css, SelectorProfile::FullCascade).map_err(|e| e.to_string())?;
+        let mut out = Self::new();
+        for rule in parsed.rules {
+            if let ParsedRule::Style { declarations, .. } = rule {
+                for decl in declarations {
+                    if PropertyId::is_valid_custom_name(&decl.property) {
+                        out.insert(&decl.property, decl.raw_value)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 按自定义属性句柄读取原始主题值。
+    pub fn get(&self, id: CustomPropId) -> Option<&str> {
+        self.vars.get(&id).map(String::as_str)
+    }
+
+    /// 迭代全部已登记主题变量（按句柄顺序确定性遍历）。
+    pub fn iter(&self) -> impl Iterator<Item = (CustomPropId, &str)> {
+        self.vars.iter().map(|(&id, v)| (id, v.as_str()))
+    }
+
+    /// 变量条数。
+    pub fn len(&self) -> usize {
+        self.vars.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+}
+
+/// resolve 阶段读取的全局环境（视口、根字号、文本缩放、方向、媒体偏好、系统色与主题表）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    /// 视口宽度（默认 `1024px`）。
+    pub viewport_width: FixedPx,
+    /// 视口高度（默认 `768px`）。
+    pub viewport_height: FixedPx,
+    /// 媒体与容器查询使用的初始根字号（不受系统文本缩放影响，默认 `16px`）。
+    pub initial_root_font_size: FixedPx,
+    /// 内容 `rem` 使用的根字号基准（默认 `16px`，未乘 `text_scale`）。
+    pub root_font_size: FixedPx,
+    /// 系统文本缩放倍数（默认 `1.0`；仅缩放绝对字号与派生 `em`，不重复缩放已放大的 `rem`/`em`）。
+    pub text_scale: FixedFactor,
+    /// 文档根书写方向。
+    pub direction: CascadeDirection,
+    /// 当前媒体类型。
+    pub media_type: CascadeMediaType,
+    /// 配色方案偏好。
+    pub color_scheme: ColorSchemePref,
+    /// 减少动效偏好。
+    pub reduced_motion: ReducedMotionPref,
+    /// 对比度偏好。
+    pub contrast: ContrastPref,
+    /// 强制配色模式。
+    pub forced_colors: ForcedColorsPref,
+    /// 主指针精度。
+    pub pointer: PointerPref,
+    /// 任意指针精度。
+    pub any_pointer: PointerPref,
+    /// 主悬停能力。
+    pub hover: HoverPref,
+    /// 任意悬停能力。
+    pub any_hover: HoverPref,
+    /// 系统色调色板（用于系统色关键字与 `forced-colors: active`）。
+    pub system_colors: SystemColorPalette,
+    /// 根主题自定义属性表。
+    pub theme_vars: Arc<ThemeVars>,
+    /// `@supports` 求值使用的能力矩阵档位。
+    pub capability: CapabilityMatrix,
+    /// 是否将未注册、未声明且无回退的 `var(--name)` 视为显式 [`ResolveError::MissingThemeToken`]。
+    ///
+    /// 默认 `false`（遵循 CSS IACVT 回退到 `unset`）；应用严格主题校验时置 `true`。
+    pub strict_theme_tokens: bool,
+    /// 可选的已登记字体族白名单（`TextAssets`）；为 `Some` 时未登记的字体族返回
+    /// [`ResolveError::UnknownFontFamily`]，不做系统回退。
+    pub registered_fonts: Option<Arc<[String]>>,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            viewport_width: FixedPx::from_px_i32(1024),
+            viewport_height: FixedPx::from_px_i32(768),
+            initial_root_font_size: FixedPx::from_px_i32(16),
+            root_font_size: FixedPx::from_px_i32(16),
+            text_scale: FixedFactor::ONE,
+            direction: CascadeDirection::Ltr,
+            media_type: CascadeMediaType::Screen,
+            color_scheme: ColorSchemePref::Light,
+            reduced_motion: ReducedMotionPref::NoPreference,
+            contrast: ContrastPref::NoPreference,
+            forced_colors: ForcedColorsPref::None,
+            pointer: PointerPref::Fine,
+            any_pointer: PointerPref::Fine,
+            hover: HoverPref::Hover,
+            any_hover: HoverPref::Hover,
+            system_colors: SystemColorPalette::light(),
+            theme_vars: Arc::new(ThemeVars::new()),
+            capability: CapabilityMatrix::CURRENT,
+            strict_theme_tokens: false,
+            registered_fonts: None,
+        }
+    }
+}
+
+impl Environment {
+    /// 构造默认环境（1024×768、16px 根字号、浅色、LTR、精细悬停指针）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 供完整 CSS 级联与参考语料核对使用的默认环境。
+    pub fn full_cascade() -> Self {
+        Self {
+            capability: CapabilityMatrix::FULL_CASCADE,
+            ..Self::default()
+        }
+    }
+
+    /// 经过系统 `text_scale` 调整后的内容根字号（`rem` 在声明值中的实际像素值）。
+    pub fn scaled_root_font_size(&self) -> FixedPx {
+        FixedPx::from_f64_px(self.root_font_size.to_f64_px() * self.text_scale.to_f64())
+    }
+}
+
+/// resolve 阶段的显式错误通道（Tier-1 稳定类型，运行期不 panic）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResolveError {
+    /// 严格主题模式下引用了未注册、未声明且无回退的自定义属性。
+    MissingThemeToken {
+        /// 缺失的自定义属性名（含 `--`）。
+        name: String,
+    },
+    /// 声明了未在 `registered_fonts`（`TextAssets`）中登记的字体族。
+    UnknownFontFamily {
+        /// 未登记的字体族名称。
+        family: String,
+    },
+    /// `var()` 嵌套展开或值求值超过安全深度上限。
+    EvalDepthExceeded {
+        /// 触发超限的属性名。
+        property: String,
+    },
+    /// 字体族或属性驻留表容量耗尽。
+    InternCapacity(String),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingThemeToken { name } => {
+                write!(f, "missing theme token `{name}` during style resolution")
+            }
+            Self::UnknownFontFamily { family } => {
+                write!(
+                    f,
+                    "unregistered font family `{family}` (no system fallback)"
+                )
+            }
+            Self::EvalDepthExceeded { property } => {
+                write!(f, "value evaluation depth limit exceeded on `{property}`")
+            }
+            Self::InternCapacity(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}

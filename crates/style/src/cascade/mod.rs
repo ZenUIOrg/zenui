@@ -1,23 +1,23 @@
-//! 样式引擎的阶段与原点契约。
+//! 样式引擎的阶段、原点、级联与 resolve 契约。
 //!
 //! 一次样式计算切成四个阶段，阶段之间只经各自的输入与输出类型通信：
 //!
 //! | 阶段 | 输入 | 输出 | 读取的外部状态 |
 //! | --- | --- | --- | --- |
-//! | [`Parse`] | [`ParseInput`] | [`Sheet`] | [`ReadsNothing`] |
-//! | [`Compose`] | [`ComposeInput`] | [`StyleSet`] | [`ReadsNothing`] |
-//! | [`Resolve`] | [`ResolveInput`] | [`ComputedStyle`] | [`ReadsThemeAndEnvironment`] |
+//! | [`Parse`] | [`ParseInput`] | `Result<CompiledSheet, SheetParseError>` | [`ReadsNothing`] |
+//! | [`Compose`] | [`ComposeInput`] | `Result<StyleSet, StyleSetInternError>` | [`ReadsNothing`] |
+//! | [`Resolve`] | [`ResolveInput`] | `Result<ComputedStyle, ResolveError>` | [`ReadsThemeAndEnvironment`] |
 //! | [`Animate`] | [`AnimateInput`] | [`ComputedStyle`] | [`ReadsClock`] |
 //!
 //! 级联键的第一项是原点与重要性：[`Origin::precedence`] 给出全部（原点，
 //! 重要性）组合从低到高的名次。compose 不合并声明：部件配方与作用域表留在
 //! components 原点，调用方 class 留在 utilities 原点，inline 声明留在 inline
-//! 原点，胜者由 resolve 按级联键顺序遍历决定。
+//! 原点，胜者由 resolve 按完整 [`CascadeKey`] 全序决出。
 //!
-//! 本模块同时提供紧凑 `Copy + Eq` 声明表示（[`PropertyId`]、[`Value`]、[`Decl`]）
-//! 以及声明式能力矩阵（[`CapabilityMatrix`]），把「全量级联语料核对」与「当前
-//! 生产渲染器准入」清晰隔开。
+//! 本模块遵循 ADR-0073 与 Tier-1 公共面边界：不依赖 `zenui-tailwind`，也不对外
+//! 暴露任何 `zenui-css` 内部语法树类型。
 
+mod calc_eval;
 pub mod capability;
 mod capability_calc;
 mod capability_color;
@@ -26,12 +26,54 @@ mod capability_images;
 mod capability_motion;
 mod capability_paint;
 mod capability_values;
+mod color_eval;
+pub mod computed;
+pub mod facts;
+mod matcher;
 pub mod property;
+pub mod resolve;
+mod resolve_apply;
+mod resolve_apply_eval;
+mod resolve_apply_text_fx;
+mod resolve_custom;
+pub mod sheet;
+mod shorthand;
+mod shorthand_expand;
+pub mod types;
 pub mod value;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
+pub use computed::{
+    AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
+    BlendModeVal, BorderStyleVal, BoxShadowLayer, ClearVal, ComputedLineHeight, ComputedStyle,
+    CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects, FlexDirectionVal, FlexWrapVal,
+    FloatVal, FontSmoothingVal, FontStyleVal, FontVariantNumericFlags, GridAutoFlowVal, GridTracks,
+    HyphensVal, ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, ListStylePositionVal,
+    NodeProps, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal,
+    PositionVal, RegisteredProps, ResizeVal, SpacingVal, TabSizeVal, TextAlignVal,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle,
+    TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal, VisibilityVal,
+    WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
+};
+pub use facts::{
+    ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts, NodeId, PseudoStateFlags,
+    ResolveError, SystemColorPalette, ThemeVars,
+};
 pub use property::{
     CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
+};
+pub use resolve::{PropertyTrace, ResolveTrace};
+pub use sheet::{
+    CascadeKey, CascadeSpecificity, CompiledSheet, KeyframesDef, MAX_INTERNED_CLASS_SHEETS,
+    MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
+    SheetInternError, SheetParseError, SheetRef, StyleLayers,
+};
+pub use types::{
+    APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
+    CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
+    FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
+    HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
+    MAX_INTERNED_FONT_FAMILIES, PointerPref, ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
@@ -40,10 +82,37 @@ pub use value::{
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use zenui_css::parser::parse_inline_style;
 
 use crate::{Property, StyleValue};
+
+/// 全局 [`StyleSet`] 驻留表的容量上限，避免动态样式组合导致无界内存增长或 `u32` 溢出 panic。
+pub const MAX_INTERNED_STYLE_SETS: usize = 65_536;
+
+/// [`StyleSet`] 驻留失败错误（公开 API 不 panic）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StyleSetInternError {
+    /// 样式集驻留表达到容量上限。
+    Capacity {
+        /// 触发的容量上限。
+        limit: usize,
+    },
+}
+
+impl fmt::Display for StyleSetInternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity { limit } => {
+                write!(f, "style set registry reached its capacity limit ({limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StyleSetInternError {}
 
 /// 级联原点。
 ///
@@ -110,7 +179,7 @@ pub struct ReadsThemeAndEnvironment;
 pub struct ReadsClock;
 
 mod sealed {
-    /// 阶段trait 的封闭标记；阶段集合固定为四个。
+    /// 阶段 trait 的封闭标记；阶段集合固定为四个。
     pub trait Sealed {}
 }
 
@@ -129,13 +198,13 @@ pub trait Stage: sealed::Sealed {
     type Reads;
 }
 
-/// parse 阶段：把 class 字符串、`style` 文本与 `css!` 块解析成 sheet。
+/// parse 阶段：把 CSS 块或内联文本解析成已编译样式表（不读主题与环境）。
 pub struct Parse;
 
-/// compose 阶段：把部件配方、调用方 class、作用域表与 inline 声明按原点分层。
+/// compose 阶段：把部件配方、调用方 class、作用域表与 inline 声明按原点分层并驻留。
 pub struct Compose;
 
-/// resolve 阶段：读主题与环境，产出计算样式。
+/// resolve 阶段：读主题、事实、继承与环境，产出定点计算样式。
 pub struct Resolve;
 
 /// animate 阶段：按时钟在相邻两个计算样式之间插值。
@@ -148,19 +217,19 @@ impl sealed::Sealed for Animate {}
 
 impl Stage for Parse {
     type Input<'a> = ParseInput<'a>;
-    type Output = Sheet;
+    type Output = Result<CompiledSheet, SheetParseError>;
     type Reads = ReadsNothing;
 }
 
 impl Stage for Compose {
     type Input<'a> = ComposeInput;
-    type Output = StyleSet;
+    type Output = Result<StyleSet, StyleSetInternError>;
     type Reads = ReadsNothing;
 }
 
 impl Stage for Resolve {
     type Input<'a> = ResolveInput<'a>;
-    type Output = ComputedStyle;
+    type Output = Result<ComputedStyle, ResolveError>;
     type Reads = ReadsThemeAndEnvironment;
 }
 
@@ -173,7 +242,7 @@ impl Stage for Animate {
 /// parse 阶段的输入：class 字符串、`style` 文本或 `css!` 块。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseInput<'a> {
-    /// 一个 class 属性里的 token。
+    /// 一个 class 属性里的 token（由 `zenui-tailwind` 前端下沉，不在 `zenui-style` 内直接展开）。
     ClassTokens(&'a [&'a str]),
     /// `style="…"` 的 CSS 声明文本。
     StyleText(&'a str),
@@ -181,194 +250,148 @@ pub enum ParseInput<'a> {
     ScopeText(&'a str),
 }
 
-/// 一张样式表：parse 阶段的输出，compose 阶段的输入之一。
-///
-/// S01 PR 1 阶段统一解析器（`zenui-css`）与紧凑声明模型（`Decl`/`Value`）已就绪；
-/// 现有 `view!`/`css!` 宏尚未切换过来，因此 `Sheet` 仍暂存来源与 `css!` 声明的
-/// class hook，待 S01 后续 `resolve` 与宏切换 PR 将已排序的 `Rule` 列表接入此处。
-#[derive(Clone, Copy, Debug)]
-pub struct Sheet {
-    source: SheetSource,
-    hooks: &'static [&'static str],
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SheetSource {
-    /// `css!` 作用域表。
-    Scope,
-    /// 一个 class 属性里的 token。
-    ClassTokens(&'static [&'static str]),
-}
-
-impl Sheet {
-    /// 不声明任何 hook 的作用域表。
-    pub const EMPTY: Self = Self::scope(&[]);
-
-    /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
-    pub const fn scope(hooks: &'static [&'static str]) -> Self {
-        Self {
-            source: SheetSource::Scope,
-            hooks,
-        }
-    }
-
-    /// 一个 class 属性的 token 表。
+impl Parse {
+    /// 按给定 [`CapabilityMatrix`] 执行 parse 阶段，将 CSS 文本解析为 [`CompiledSheet`]。
     ///
-    /// 只给 crate 内部用：公开的入口是 [`Sheet::interned_class_tokens`]。内容相同
-    /// 的 token 表必须驻留成同一张，[`SheetRef`] 按地址比较时才会相等。
-    pub(crate) const fn class_tokens(tokens: &'static [&'static str]) -> Self {
-        Self {
-            source: SheetSource::ClassTokens(tokens),
-            hooks: &[],
-        }
-    }
-
-    /// 按内容驻留的 class token 表：token 列表相同的表得到同一张 `&'static Sheet`。
+    /// # Errors
     ///
-    /// `view!` 用它给带 class 的节点取表：同一个字面量列表在不同节点、不同组件
-    /// 实例里是同一张表，[`SheetRef`] 按地址比较时才会相等。作用域表不走这里，
-    /// 它们的身份是各自的 `static`。
-    ///
-    /// 两个当前的限制：驻留按书写顺序比较，`flex p-4` 与 `p-4 flex` 是两张不同的
-    /// 表，步骤 1 的规范化会消除这个差别；驻留表在进程内一直存活，不回收。
-    pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
-        static SHEETS: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static Sheet>>> =
-            OnceLock::new();
-        let mut sheets = SHEETS
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sheet) = sheets.get(tokens) {
-            return sheet;
-        }
-        let sheet: &'static Sheet = Box::leak(Box::new(Self::class_tokens(tokens)));
-        sheets.insert(tokens.to_vec(), sheet);
-        sheet
-    }
-
-    /// 表是否声明了这个 class hook。
-    ///
-    /// `view!` 在 const 上下文里调用它，为非工具类 token 生成展开期断言。
-    pub const fn declares_hook(&self, name: &str) -> bool {
-        let mut index = 0;
-        while index < self.hooks.len() {
-            if same_text(self.hooks[index], name) {
-                return true;
+    /// 语法非法、规则被能力矩阵拒绝或传入了应由前端处理的 `ClassTokens` 时返回 [`SheetParseError`]。
+    pub fn run(
+        input: ParseInput<'_>,
+        matrix: CapabilityMatrix,
+    ) -> Result<CompiledSheet, SheetParseError> {
+        match input {
+            ParseInput::ScopeText(css) => CompiledSheet::parse_css(css, matrix),
+            ParseInput::StyleText(inline) => {
+                let wrapped = format!(":scope {{ {inline} }}");
+                CompiledSheet::parse_css(&wrapped, matrix)
             }
-            index += 1;
-        }
-        false
-    }
-
-    /// 表声明的 class hook。
-    pub const fn hooks(&self) -> &'static [&'static str] {
-        self.hooks
-    }
-
-    /// 是否是 `css!` 作用域表。
-    pub const fn is_scope(&self) -> bool {
-        matches!(self.source, SheetSource::Scope)
-    }
-
-    /// class 属性表的 token；作用域表返回 `None`。
-    pub const fn tokens(&self) -> Option<&'static [&'static str]> {
-        match self.source {
-            SheetSource::Scope => None,
-            SheetSource::ClassTokens(tokens) => Some(tokens),
+            ParseInput::ClassTokens(_) => Err(SheetParseError::UnsupportedInput(
+                "class tokens must be lowered by zenui-tailwind before entering zenui-style",
+            )),
         }
     }
 }
 
-const fn same_text(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-/// 指向一个 `static` sheet 的句柄。
-///
-/// 句柄按被引用表的地址比较与哈希：两张 hook 列表相同的表仍是两张表，
-/// compose 不合并它们。规则解析落地后，表的身份来自解析后的内容。
-#[derive(Clone, Copy)]
-pub struct SheetRef(&'static Sheet);
-
-impl SheetRef {
-    /// 引用一张 `static` sheet。
-    pub const fn new(sheet: &'static Sheet) -> Self {
-        Self(sheet)
-    }
-
-    /// 被引用的 sheet。
-    pub const fn sheet(self) -> &'static Sheet {
-        self.0
-    }
-}
-
-impl PartialEq for SheetRef {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl Eq for SheetRef {}
-
-impl Hash for SheetRef {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.0 as *const Sheet).hash(state);
-    }
-}
-
-impl fmt::Debug for SheetRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("SheetRef")
-            .field(&(self.0 as *const Sheet))
-            .finish()
-    }
-}
-
-/// inline 原点的一条声明。
-///
-/// S01 PR 1 阶段仍保留类型化 `Property`/`StyleValue` 入口；待 S01 后续 `resolve` 与
-/// 作者面切换 PR 接入 `zenui-css::parse_inline_style` 后，`style="…"` 文本将直接产出
-/// 统一的 [`Decl`] 声明。
+/// inline 原点的一条声明：兼容旧类型化声明与统一级联 [`Decl`]（支持 `!important`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InlineDecl {
-    property: Property,
-    value: StyleValue,
+    kind: InlineDeclKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InlineDeclKind {
+    Legacy {
+        property: Property,
+        value: StyleValue,
+        important: bool,
+    },
+    Cascade(Decl),
 }
 
 impl InlineDecl {
-    /// 一条 inline 声明。
+    /// 构造一条旧类型化 inline 声明（并存迁移期接口）。
     pub const fn new(property: Property, value: StyleValue) -> Self {
-        Self { property, value }
+        Self {
+            kind: InlineDeclKind::Legacy {
+                property,
+                value,
+                important: false,
+            },
+        }
     }
 
-    /// 声明的属性。
-    pub const fn property(self) -> Property {
-        self.property
+    /// 构造一条统一级联 [`Decl`] 形态的 inline 声明（天然携带 `important` 标记）。
+    pub const fn from_decl(decl: Decl) -> Self {
+        Self {
+            kind: InlineDeclKind::Cascade(decl),
+        }
     }
 
-    /// 声明的取值。
-    pub const fn value(self) -> StyleValue {
-        self.value
+    /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
+    ///
+    /// # Errors
+    ///
+    /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
+    pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
+        let parsed =
+            parse_inline_style(input).map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        let mut out = Vec::with_capacity(parsed.len());
+        for decl in &parsed {
+            matrix.check_declaration(decl)?;
+            out.push(Self::from_decl(Decl::try_from_parsed(decl)?));
+        }
+        Ok(out)
+    }
+
+    /// 是否携带 `!important`。
+    pub const fn important(self) -> bool {
+        match self.kind {
+            InlineDeclKind::Legacy { important, .. } => important,
+            InlineDeclKind::Cascade(decl) => decl.important,
+        }
+    }
+
+    /// 返回修改 `!important` 标志后的副本。
+    #[must_use]
+    pub const fn with_important(self, important: bool) -> Self {
+        match self.kind {
+            InlineDeclKind::Legacy {
+                property, value, ..
+            } => Self {
+                kind: InlineDeclKind::Legacy {
+                    property,
+                    value,
+                    important,
+                },
+            },
+            InlineDeclKind::Cascade(mut decl) => {
+                decl.important = important;
+                Self {
+                    kind: InlineDeclKind::Cascade(decl),
+                }
+            }
+        }
+    }
+
+    /// 旧类型化声明的属性；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
+    pub const fn property(self) -> Option<Property> {
+        match self.kind {
+            InlineDeclKind::Legacy { property, .. } => Some(property),
+            InlineDeclKind::Cascade(_) => None,
+        }
+    }
+
+    /// 旧类型化声明的取值；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
+    pub const fn value(self) -> Option<StyleValue> {
+        match self.kind {
+            InlineDeclKind::Legacy { value, .. } => Some(value),
+            InlineDeclKind::Cascade(_) => None,
+        }
+    }
+
+    /// 若本条声明是统一级联 [`Decl`] 形态，返回其 [`Decl`]。
+    pub const fn as_decl(self) -> Option<Decl> {
+        match self.kind {
+            InlineDeclKind::Cascade(decl) => Some(decl),
+            InlineDeclKind::Legacy { .. } => None,
+        }
+    }
+
+    /// 供内部 resolve 消费：返回 [`Decl`]（旧类型化形态目前返回 `None`，待 PR 3 接管）。
+    pub(crate) const fn to_cascade_decl(self) -> Option<Decl> {
+        self.as_decl()
     }
 }
 
-/// compose 阶段的输入：部件配方、调用方 class、作用域表与 inline 声明。
+/// compose 阶段的输入：基底表、部件配方、调用方 class、作用域表与 inline 声明。
 ///
-/// 四类输入各归各的原点，compose 只分层，不合并。
+/// 各来源分别落入对应原点，compose 只分层与去重，不合并声明。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposeInput {
+    // 绝大多数节点不携带自定义 `base` 表，用 `Option<Box<Vec<_>>>` 保持内联尺寸紧凑且空态零分配。
+    #[allow(clippy::box_collection)]
+    base: Option<Box<Vec<SheetRef>>>,
     recipe: Vec<SheetRef>,
     scope: Vec<SheetRef>,
     caller: Vec<SheetRef>,
@@ -379,6 +402,15 @@ impl ComposeInput {
     /// 没有任何输入；等价于 [`StyleSet::EMPTY`] 的内容。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 追加一张 `base` 原点样式表（例如元素种类基底或 preflight 子集）。
+    #[must_use]
+    pub fn with_base(mut self, sheet: &'static Sheet) -> Self {
+        self.base
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(SheetRef::new(sheet));
+        self
     }
 
     /// 追加一张部件配方；它落在 components 原点。
@@ -409,8 +441,14 @@ impl ComposeInput {
         self
     }
 
-    /// 追加一张作用域表；[`crate::cascade`] 的作用域传播用它给已建好的元素
-    /// 补上外层作用域。
+    /// 批量追加 inline 声明。
+    #[must_use]
+    pub fn with_inline_decls(mut self, declarations: impl IntoIterator<Item = InlineDecl>) -> Self {
+        self.inline.extend(declarations);
+        self
+    }
+
+    /// 追加一张作用域表；作用域传播用它给已建好的元素补上外层作用域。
     pub fn push_scope(&mut self, sheet: SheetRef) {
         self.scope.push(sheet);
     }
@@ -418,6 +456,11 @@ impl ComposeInput {
     /// 追加一张调用方 class 表。
     pub fn push_caller(&mut self, sheet: SheetRef) {
         self.caller.push(sheet);
+    }
+
+    /// base 原点样式表，按追加顺序。
+    pub fn bases(&self) -> &[SheetRef] {
+        self.base.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// 部件配方，按追加顺序。
@@ -440,17 +483,18 @@ impl ComposeInput {
         &self.inline
     }
 
-    /// 按原点分层：配方与作用域表进 components，调用方 class 进 utilities，
+    /// 按原点分层：base 进 base，配方与作用域表进 components，调用方 class 进 utilities，
     /// inline 声明进 inline。
     pub fn into_parts(self) -> StyleSetParts {
         let Self {
+            base,
             recipe,
             scope,
             caller,
             inline,
         } = self;
         StyleSetParts {
-            base: Vec::new(),
+            base: base.map_or_else(Vec::new, |b| *b),
             components: recipe.into_iter().chain(scope).collect(),
             utilities: caller,
             inline,
@@ -459,9 +503,13 @@ impl ComposeInput {
 }
 
 impl Compose {
-    /// 按原点分层并驻留成 [`StyleSet`]。
-    pub fn run(input: ComposeInput) -> StyleSet {
-        StyleSet::intern(input.into_parts())
+    /// 按原点分层并在有界驻留表中驻留为 [`StyleSet`]（容量耗尽时返回错误，不 panic）。
+    ///
+    /// # Errors
+    ///
+    /// 全局 [`StyleSet`] 驻留表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError`]。
+    pub fn run(input: ComposeInput) -> Result<StyleSet, StyleSetInternError> {
+        StyleSet::try_intern(input.into_parts())
     }
 }
 
@@ -530,9 +578,9 @@ impl StyleSetParts {
 
 /// 规范化驻留的样式集句柄：呈现快照只携带它，不携带解析后的样式。
 ///
-/// 内容相同的 [`StyleSetParts`] 得到同一个句柄，`Eq` 按句柄比较。运行时合成
-/// 的句柄目前只携带按原点分层的 sheet 列表；inline 声明随快照集成一并进入
-/// 句柄。
+/// 内容相同的 [`StyleSetParts`] 得到同一个句柄，`Eq` 按句柄比较。
+/// resolve 阶段通过 [`StyleSet::with_parts`] 或 [`StyleSet::parts_arc`] 按借用访问内容，
+/// 不逐节点克隆 `Vec`。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StyleSet(u32);
 
@@ -540,34 +588,52 @@ impl StyleSet {
     /// 没有任何 sheet 与声明的样式集。
     pub const EMPTY: Self = Self(0);
 
-    /// 规范化并驻留一份内容，返回它的句柄。
+    /// 规范化并在有界表内驻留内容，返回句柄；容量耗尽时返回错误而不 panic。
     ///
-    /// 驻留表在进程内一直存活，不回收；`u32` 的 id 空间耗尽时 panic。步骤 1 把
-    /// 驻留换成有界或可失败的入口，公开 API 不再 panic。
-    pub fn intern(parts: StyleSetParts) -> Self {
+    /// # Errors
+    ///
+    /// 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]。
+    pub fn try_intern(parts: StyleSetParts) -> Result<Self, StyleSetInternError> {
         let parts = parts.normalized();
         let mut registry = registry();
-        if let Some(id) = registry.ids.get(&parts) {
-            return Self(*id);
+        if let Some(&id) = registry.ids.get(&parts) {
+            return Ok(Self(id));
         }
-        let id = u32::try_from(registry.parts.len()).expect("style set registry exhausted");
-        registry.parts.push(parts.clone());
-        registry.ids.insert(parts, id);
-        Self(id)
+        if registry.parts.len() >= MAX_INTERNED_STYLE_SETS {
+            return Err(StyleSetInternError::Capacity {
+                limit: MAX_INTERNED_STYLE_SETS,
+            });
+        }
+        let arc = Arc::new(parts);
+        let id = registry.parts.len() as u32;
+        registry.parts.push(Arc::clone(&arc));
+        registry.ids.insert(arc, id);
+        Ok(Self(id))
     }
 
-    /// 句柄的内容；驻留时已规范化。
-    pub fn parts(self) -> StyleSetParts {
-        registry()
-            .parts
+    /// 借用访问句柄指向的 [`StyleSetParts`]（零 `Vec` 克隆；释放锁后再执行闭包，避免重入死锁）。
+    pub fn with_parts<R>(self, f: impl FnOnce(&StyleSetParts) -> R) -> R {
+        let arc = self.parts_arc();
+        f(&arc)
+    }
+
+    /// 返回共享所有权的 `Arc<StyleSetParts>`（只增引用计数，不克隆底层表）。
+    pub fn parts_arc(self) -> Arc<StyleSetParts> {
+        let reg = registry();
+        reg.parts
             .get(self.0 as usize)
             .cloned()
-            .expect("style set ids are minted by the registry")
+            .unwrap_or_else(|| Arc::clone(&reg.parts[0]))
+    }
+
+    /// 克隆一份 [`StyleSetParts`] 副本（仅调试与兼容断言使用；热路径应使用 [`Self::with_parts`]）。
+    pub fn parts(self) -> StyleSetParts {
+        (*self.parts_arc()).clone()
     }
 
     /// 是否等于 [`StyleSet::EMPTY`]。
-    pub fn is_empty(self) -> bool {
-        self == Self::EMPTY
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -578,8 +644,8 @@ impl fmt::Debug for StyleSet {
 }
 
 struct Registry {
-    ids: HashMap<StyleSetParts, u32>,
-    parts: Vec<StyleSetParts>,
+    ids: HashMap<Arc<StyleSetParts>, u32>,
+    parts: Vec<Arc<StyleSetParts>>,
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -587,9 +653,10 @@ static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY
         .get_or_init(|| {
+            let empty = Arc::new(StyleSetParts::new());
             Mutex::new(Registry {
-                ids: HashMap::from([(StyleSetParts::new(), 0)]),
-                parts: vec![StyleSetParts::new()],
+                ids: HashMap::from([(Arc::clone(&empty), 0)]),
+                parts: vec![empty],
             })
         })
         .lock()
@@ -631,42 +698,19 @@ impl Clock {
     }
 }
 
-/// resolve 阶段读取的关系与状态事实；引擎核心落地前是不透明占位。
-#[derive(Debug)]
-pub struct Facts {
-    _private: (),
-}
-
-/// resolve 阶段读取的继承输入；引擎核心落地前是不透明占位。
-#[derive(Debug)]
-pub struct Inherited {
-    _private: (),
-}
-
-/// resolve 阶段读取的环境；引擎核心落地前是不透明占位。
-#[derive(Debug)]
-pub struct Environment {
-    _private: (),
-}
-
-/// 计算样式：resolve 与 animate 阶段的输出；引擎核心落地前是不透明占位。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ComputedStyle {
-    _private: (),
-}
-
-/// resolve 阶段的输入：样式集、事实、继承、环境与主题代数。
+/// resolve 阶段的输入：样式集、事实、继承、可选父计算样式、环境与主题代数。
 #[derive(Debug)]
 pub struct ResolveInput<'a> {
     style_set: StyleSet,
     facts: &'a Facts,
     inherited: &'a Inherited,
+    parent_style: Option<&'a ComputedStyle>,
     environment: &'a Environment,
     theme: ThemeGeneration,
 }
 
 impl<'a> ResolveInput<'a> {
-    /// 一次 resolve 的全部输入。
+    /// 一次 resolve 的全部核心输入。
     pub const fn new(
         style_set: StyleSet,
         facts: &'a Facts,
@@ -678,9 +722,18 @@ impl<'a> ResolveInput<'a> {
             style_set,
             facts,
             inherited,
+            parent_style: None,
             environment,
             theme,
         }
+    }
+
+    /// 附带父节点的完整 [`ComputedStyle`]，用于支持非继承属性上的显式 `inherit`（例如
+    /// `border-color: inherit`、`text-decoration: inherit`）而不扩大 [`Inherited`] 比较面。
+    #[must_use]
+    pub const fn with_parent_style(mut self, parent: &'a ComputedStyle) -> Self {
+        self.parent_style = Some(parent);
+        self
     }
 
     /// 元素的样式集。
@@ -698,6 +751,11 @@ impl<'a> ResolveInput<'a> {
         self.inherited
     }
 
+    /// 可选父节点完整计算样式。
+    pub const fn parent_style(&self) -> Option<&'a ComputedStyle> {
+        self.parent_style
+    }
+
     /// 环境。
     pub const fn environment(&self) -> &'a Environment {
         self.environment
@@ -706,6 +764,86 @@ impl<'a> ResolveInput<'a> {
     /// 主题代数。
     pub const fn theme(&self) -> ThemeGeneration {
         self.theme
+    }
+}
+
+impl Resolve {
+    /// 按 [`StyleSet`] 借用内容执行 resolve 阶段（零 `StyleSetParts` 克隆）。
+    ///
+    /// # Errors
+    ///
+    /// 严格主题模式下缺失主题 token、未登记字体族或求值超限时返回 [`ResolveError`]。
+    pub fn run(input: ResolveInput<'_>) -> Result<ComputedStyle, ResolveError> {
+        input.style_set.with_parts(|parts| {
+            let base: Vec<CompiledSheet> = parts
+                .base()
+                .iter()
+                .filter_map(|s| s.sheet().compiled())
+                .collect();
+            let components: Vec<CompiledSheet> = parts
+                .components()
+                .iter()
+                .filter_map(|s| s.sheet().compiled())
+                .collect();
+            let utilities: Vec<CompiledSheet> = parts
+                .utilities()
+                .iter()
+                .filter_map(|s| s.sheet().compiled())
+                .collect();
+            let base_refs: Vec<&CompiledSheet> = base.iter().collect();
+            let comp_refs: Vec<&CompiledSheet> = components.iter().collect();
+            let util_refs: Vec<&CompiledSheet> = utilities.iter().collect();
+            let layers = StyleLayers {
+                base: &base_refs,
+                components: &comp_refs,
+                utilities: &util_refs,
+                inline: parts.inline(),
+            };
+            resolve::resolve_layers_inner(
+                &layers,
+                input.facts,
+                input.inherited,
+                input.parent_style,
+                input.environment,
+            )
+        })
+    }
+
+    /// 直接对借用 [`StyleLayers`] 执行 resolve，无需把临时样式表写入全局驻留池。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn resolve_layers(
+        layers: &StyleLayers<'_>,
+        facts: &Facts,
+        inherited: &Inherited,
+        parent_style: Option<&ComputedStyle>,
+        environment: &Environment,
+    ) -> Result<ComputedStyle, ResolveError> {
+        resolve::resolve_layers_inner(layers, facts, inherited, parent_style, environment)
+    }
+
+    /// 直接对借用 [`StyleLayers`] 执行 resolve 并产出逐属性决胜与特异性追踪记录（供诊断与语料核对）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::run`]。
+    pub fn resolve_layers_with_trace(
+        layers: &StyleLayers<'_>,
+        facts: &Facts,
+        inherited: &Inherited,
+        parent_style: Option<&ComputedStyle>,
+        environment: &Environment,
+    ) -> Result<ResolveTrace, ResolveError> {
+        resolve::resolve_layers_with_trace_inner(
+            layers,
+            facts,
+            inherited,
+            parent_style,
+            environment,
+            true,
+        )
     }
 }
 
@@ -741,5 +879,7 @@ impl<'a> AnimateInput<'a> {
 
 #[cfg(test)]
 mod capability_tests;
+#[cfg(test)]
+mod resolve_tests;
 #[cfg(test)]
 mod tests;

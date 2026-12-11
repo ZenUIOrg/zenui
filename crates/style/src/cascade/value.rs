@@ -128,7 +128,6 @@ impl CascadeWideKeyword {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn to_css(self) -> CssWideKeyword {
         match self {
             Self::Initial => CssWideKeyword::Initial,
@@ -208,7 +207,6 @@ impl CascadeSystemColor {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn to_css(self) -> SystemColor {
         match self {
             Self::Canvas => SystemColor::Canvas,
@@ -375,7 +373,6 @@ impl CompactUnit {
         }
     }
 
-    #[cfg(test)]
     fn to_css(self) -> Unit {
         match self {
             Self::Px => Unit::Px,
@@ -479,7 +476,6 @@ impl ValuePoolId {
     }
 
     /// 取回驻留的完整 [`CssValue`]（供 crate 内部 resolve 与诊断使用）。
-    #[cfg(test)]
     pub(crate) fn to_css_value(self) -> CssValue {
         let pool = value_pool();
         pool.values
@@ -487,6 +483,32 @@ impl ValuePoolId {
             .expect("ValuePoolId is always minted by the pool")
             .css_value()
             .clone()
+    }
+
+    /// 若本槽位保存了用于 `var()` 记号级代换的规范化原始文本，取回该文本。
+    pub(crate) fn raw_var_text(self) -> Option<String> {
+        let pool = value_pool();
+        match pool
+            .values
+            .get(self.0 as usize)
+            .expect("ValuePoolId is always minted by the pool")
+        {
+            PoolEntry::Css { raw, .. } => raw.clone(),
+            PoolEntry::Custom { raw, .. } => Some(raw.clone()),
+        }
+    }
+
+    /// 若本槽位保存了自定义属性，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
+    pub(crate) fn author_custom_text(self) -> Option<String> {
+        let pool = value_pool();
+        match pool
+            .values
+            .get(self.0 as usize)
+            .expect("ValuePoolId is always minted by the pool")
+        {
+            PoolEntry::Css { .. } => None,
+            PoolEntry::Custom { author_raw, .. } => Some(author_raw.clone()),
+        }
     }
 
     /// 若本槽位驻留的是带记号保真文本的自定义属性值，取回规范化后的原始记号串。
@@ -497,7 +519,7 @@ impl ValuePoolId {
             .get(self.0 as usize)
             .expect("ValuePoolId is always minted by the pool")
         {
-            PoolEntry::Css(_) => None,
+            PoolEntry::Css { .. } => None,
             PoolEntry::Custom { raw, .. } => Some(raw.clone()),
         }
     }
@@ -539,6 +561,35 @@ pub enum Value {
 }
 
 impl Value {
+    pub(crate) fn try_from_css_with_raw(
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        let raw_opt = raw_value.filter(|_| css_value_contains_var(css));
+        match css {
+            CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css, raw_opt)?)),
+            CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css, raw_opt)?)),
+            CssValue::Color(c)
+                if raw_opt.is_some()
+                    && !matches!(
+                        c,
+                        CssColor::Hex(_)
+                            | CssColor::Named { .. }
+                            | CssColor::CurrentColor
+                            | CssColor::System(_)
+                    ) =>
+            {
+                Ok(Self::Complex(intern_css_value(css, raw_opt)?))
+            }
+            CssValue::Function { .. }
+            | CssValue::ParenBlock(_)
+            | CssValue::BracketBlock(_)
+            | CssValue::RawTokens(_)
+            | CssValue::List { .. } => Ok(Self::Complex(intern_css_value(css, raw_opt)?)),
+            _ => Self::try_from_css(css),
+        }
+    }
+
     /// 把解析器产出的 [`CssValue`] 压缩/驻留为紧凑 [`Value`]。
     ///
     /// # Errors
@@ -555,7 +606,7 @@ impl Value {
                 if let Some(bits) = F32Bits::from_f64_exact(*v) {
                     Ok(Self::Number(bits))
                 } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
+                    Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
             CssValue::Percentage(v) => {
@@ -565,7 +616,7 @@ impl Value {
                 if let Some(bits) = F32Bits::from_f64_exact(*v) {
                     Ok(Self::Percentage(bits))
                 } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
+                    Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
             CssValue::Dimension { value, unit } => {
@@ -577,7 +628,7 @@ impl Value {
                 {
                     Ok(Self::Dimension(bits, compact))
                 } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
+                    Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
             CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
@@ -585,14 +636,14 @@ impl Value {
                 if let Some(id) = NamedColorId::from_name(name) {
                     Ok(Self::Color(CompactColor::Named(id)))
                 } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
+                    Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
             CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
             CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(
                 CascadeSystemColor::from_css(*sys),
             ))),
-            CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css)?)),
+            CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css, None)?)),
             CssValue::Ratio {
                 numerator,
                 denominator,
@@ -606,12 +657,12 @@ impl Value {
                 ) {
                     Ok(Self::Ratio(n, d))
                 } else {
-                    Ok(Self::Complex(intern_css_value(css)?))
+                    Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
-            CssValue::Ident(_) => Ok(Self::Ident(intern_css_value(css)?)),
-            CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css)?)),
-            CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css)?)),
+            CssValue::Ident(_) => Ok(Self::Ident(intern_css_value(css, None)?)),
+            CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css, None)?)),
+            CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css, None)?)),
             CssValue::String(_)
             | CssValue::Function { .. }
             | CssValue::ParenBlock(_)
@@ -619,7 +670,7 @@ impl Value {
             | CssValue::RawTokens(_)
             | CssValue::List { .. }
             | CssValue::Delim(_)
-            | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css)?)),
+            | CssValue::Hash(_) => Ok(Self::Complex(intern_css_value(css, None)?)),
         }
     }
 
@@ -640,6 +691,24 @@ impl Value {
         Ok(Self::CustomRaw(intern_custom_value(css, raw_value)?))
     }
 
+    /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
+    pub(crate) fn raw_var_text(self) -> Option<String> {
+        match self {
+            Self::Var(id) | Self::Calc(id) | Self::Complex(id) | Self::CustomRaw(id) => {
+                id.raw_var_text()
+            }
+            _ => None,
+        }
+    }
+
+    /// 若本值是自定义属性值，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
+    pub(crate) fn author_custom_text(self) -> Option<String> {
+        match self {
+            Self::CustomRaw(id) => id.author_custom_text(),
+            _ => None,
+        }
+    }
+
     /// 若本值是经 [`Decl::parse_inline`] 驻留的自定义属性值，
     /// 返回其保留记号邻接与空白边界的规范化文本，供 `var()` 代换进 `calc()` 等上下文复解析。
     pub fn raw_custom_text(self) -> Option<String> {
@@ -650,7 +719,6 @@ impl Value {
     }
 
     /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
-    #[cfg(test)]
     pub(crate) fn to_css_value(self) -> CssValue {
         match self {
             Self::Empty => CssValue::Empty,
@@ -744,7 +812,7 @@ impl Decl {
         let value = if std_prop.is_none() {
             Value::try_from_custom(&decl.value, &decl.raw_value)?
         } else {
-            Value::try_from_css(&decl.value)?
+            Value::try_from_css_with_raw(&decl.value, Some(&decl.raw_value))?
         };
         let property = match std_prop {
             Some(p) => PropertyId::Standard(p),
@@ -768,20 +836,86 @@ const _: () = {
 
 /// 值池条目：保留符号级 `CssValue` 供 crate 内部级联求值还原，不向 Tier-1 公共面暴露 `zenui-css` 类型。
 enum PoolEntry {
-    Css(#[cfg_attr(not(test), allow(dead_code))] CssValue),
+    Css {
+        value: CssValue,
+        raw: Option<String>,
+    },
     Custom {
-        #[cfg_attr(not(test), allow(dead_code))]
         value: CssValue,
         raw: String,
+        author_raw: String,
     },
 }
 
 impl PoolEntry {
-    #[cfg(test)]
     fn css_value(&self) -> &CssValue {
         match self {
-            Self::Css(v) | Self::Custom { value: v, .. } => v,
+            Self::Css { value, .. } | Self::Custom { value, .. } => value,
         }
+    }
+}
+
+pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
+    match val {
+        CssValue::Var { .. } => true,
+        CssValue::Calc(expr) => calc_expr_contains_var(expr),
+        CssValue::Color(c) => match c {
+            CssColor::Rgb { r, g, b, alpha } => {
+                css_value_contains_var(r)
+                    || css_value_contains_var(g)
+                    || css_value_contains_var(b)
+                    || alpha.as_deref().is_some_and(css_value_contains_var)
+            }
+            CssColor::Hsl { h, s, l, alpha } => {
+                css_value_contains_var(h)
+                    || css_value_contains_var(s)
+                    || css_value_contains_var(l)
+                    || alpha.as_deref().is_some_and(css_value_contains_var)
+            }
+            CssColor::Oklch { l, c, h, alpha } => {
+                css_value_contains_var(l)
+                    || css_value_contains_var(c)
+                    || css_value_contains_var(h)
+                    || alpha.as_deref().is_some_and(css_value_contains_var)
+            }
+            CssColor::ColorMix { left, right, .. } => {
+                css_value_contains_var(&left.color)
+                    || left.percentage.as_ref().is_some_and(css_value_contains_var)
+                    || css_value_contains_var(&right.color)
+                    || right
+                        .percentage
+                        .as_ref()
+                        .is_some_and(css_value_contains_var)
+            }
+            _ => false,
+        },
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            args.iter().any(css_value_contains_var)
+        }
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            css_value_contains_var(inner)
+        }
+        CssValue::RawTokens(raw) => raw.to_ascii_lowercase().contains("var("),
+        _ => false,
+    }
+}
+
+fn calc_expr_contains_var(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Var { .. } => true,
+        CalcExpr::Neg(a) => calc_expr_contains_var(a),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_expr_contains_var(a) || calc_expr_contains_var(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_expr_contains_var),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_expr_contains_var(a) || calc_expr_contains_var(b) || calc_expr_contains_var(c)
+        }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|a| match a {
+            zenui_css::value::CalcMathArg::Expr(e) => calc_expr_contains_var(e),
+            zenui_css::value::CalcMathArg::Keyword(_) => false,
+        }),
+        _ => false,
     }
 }
 
@@ -804,9 +938,17 @@ fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
+fn intern_css_value(
+    value: &CssValue,
+    raw_value: Option<&str>,
+) -> Result<ValuePoolId, DeclInternError> {
     let mut key = String::new();
     encode_css_value(value, &mut key)?;
+    let canon_raw = raw_value.map(|r| canonicalize_raw_tokens(r).unwrap_or_else(|_| r.to_owned()));
+    if let Some(ref raw) = canon_raw {
+        use std::fmt::Write;
+        let _ = write!(key, "|VRAW:{}:{raw}", raw.len());
+    }
     let mut pool = value_pool();
     if let Some(&id) = pool.by_key.get(&key) {
         return Ok(ValuePoolId(id));
@@ -815,7 +957,10 @@ fn intern_css_value(value: &CssValue) -> Result<ValuePoolId, DeclInternError> {
         return Err(DeclInternError::ValueCapacity);
     }
     let id = pool.values.len() as u32;
-    pool.values.push(PoolEntry::Css(value.clone()));
+    pool.values.push(PoolEntry::Css {
+        value: value.clone(),
+        raw: canon_raw,
+    });
     pool.by_key.insert(key, id);
     Ok(ValuePoolId(id))
 }
@@ -826,8 +971,15 @@ fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId,
     let mut css_key = String::new();
     encode_css_value(value, &mut css_key)?;
     let canonical_raw = canonicalize_raw_tokens(raw_value).unwrap_or_else(|_| raw_value.to_owned());
-    let mut key = String::with_capacity(canonical_raw.len() + css_key.len() + 16);
-    let _ = write!(key, "RAW:{}:{canonical_raw}|{css_key}", canonical_raw.len());
+    let author_raw = preserve_custom_author_raw(raw_value);
+    let mut key =
+        String::with_capacity(canonical_raw.len() + author_raw.len() + css_key.len() + 24);
+    let _ = write!(
+        key,
+        "RAW:{}:{canonical_raw}|AUTH:{}:{author_raw}|{css_key}",
+        canonical_raw.len(),
+        author_raw.len()
+    );
     let mut pool = value_pool();
     if let Some(&id) = pool.by_key.get(&key) {
         return Ok(ValuePoolId(id));
@@ -839,9 +991,38 @@ fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId,
     pool.values.push(PoolEntry::Custom {
         value: value.clone(),
         raw: canonical_raw,
+        author_raw,
     });
     pool.by_key.insert(key, id);
     Ok(ValuePoolId(id))
+}
+
+fn preserve_custom_author_raw(raw_value: &str) -> String {
+    if raw_value.is_empty() {
+        return String::new();
+    }
+    let Ok(tokens) = zenui_css::lexer::tokenize(raw_value) else {
+        return raw_value.trim().to_owned();
+    };
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace));
+    let Some(first) = start else {
+        return " ".to_owned();
+    };
+    let last = tokens
+        .iter()
+        .rposition(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))
+        .unwrap_or(first);
+    let mut out = String::with_capacity(raw_value.len());
+    for tok in &tokens[first..=last] {
+        if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
+            out.push(' ');
+        } else {
+            out.push_str(&raw_value[tok.span.offset..tok.span.offset + tok.span.len]);
+        }
+    }
+    out
 }
 
 fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {

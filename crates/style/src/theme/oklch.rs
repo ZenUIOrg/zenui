@@ -51,14 +51,81 @@ impl Oklch {
     /// 二分 16 次收敛到色域内；通道裁剪到 `[0, 1]`；按 sRGB 传递函数编码；
     /// 乘以 255 后四舍五入。alpha 同样乘以 255 后四舍五入。
     pub fn to_rgba(self) -> [u8; 4] {
-        let (red, green, blue) = linear_srgb(self.lightness, self.chroma, self.hue);
-        [
-            to_byte(encode(red)),
-            to_byte(encode(green)),
-            to_byte(encode(blue)),
-            to_byte(self.alpha),
-        ]
+        oklch_to_rgba8(self.lightness, self.chroma, self.hue, self.alpha)
     }
+}
+
+/// 将 OKLCH（亮度、色度、色相度、alpha）确定性色域映射并量化为 sRGB RGBA8。
+pub(crate) fn oklch_to_rgba8(lightness: f64, chroma: f64, hue: f64, alpha: f64) -> [u8; 4] {
+    let (red, green, blue) = linear_srgb(lightness, chroma, hue);
+    [
+        to_byte(encode_srgb_channel(red)),
+        to_byte(encode_srgb_channel(green)),
+        to_byte(encode_srgb_channel(blue)),
+        to_byte(alpha),
+    ]
+}
+
+/// 将 OKLab（L, a, b, alpha）确定性色域映射并量化为 sRGB RGBA8（与 [`Oklch::to_rgba`] 共用同一矩阵与色度二分收敛）。
+pub(crate) fn oklab_to_rgba8(lightness: f64, a: f64, b: f64, alpha: f64) -> [u8; 4] {
+    let direct = oklab_to_linear(lightness, a, b);
+    let (red, green, blue) = if in_gamut(direct) {
+        clamp(direct)
+    } else {
+        let chroma = a.hypot(b);
+        let hue = b.atan2(a).to_degrees();
+        linear_srgb(lightness, chroma, hue)
+    };
+    [
+        to_byte(encode_srgb_channel(red)),
+        to_byte(encode_srgb_channel(green)),
+        to_byte(encode_srgb_channel(blue)),
+        to_byte(alpha),
+    ]
+}
+
+/// 将线性 sRGB 通道（支持超出 `[0, 1]`）按 sRGB 传递函数编码。
+pub(crate) fn encode_srgb_channel(channel: f64) -> f64 {
+    let sign = if channel < 0.0 { -1.0 } else { 1.0 };
+    let abs = channel.abs();
+    sign * if abs <= 0.0031308 {
+        12.92 * abs
+    } else {
+        1.055 * abs.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// 将 sRGB 通道解码为线性 sRGB。
+pub(crate) fn decode_srgb_channel(channel: f64) -> f64 {
+    let sign = if channel < 0.0 { -1.0 } else { 1.0 };
+    let abs = channel.abs();
+    sign * if abs <= 0.04045 {
+        abs / 12.92
+    } else {
+        ((abs + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// OKLab 到线性 sRGB（CSS Color 4 矩阵）。
+pub(crate) fn oklab_to_linear_srgb(lightness: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    oklab_to_linear(lightness, a, b)
+}
+
+/// 线性 sRGB 到 OKLab（CSS Color 4 逆矩阵）。
+pub(crate) fn linear_srgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// 将 `[0, 1]` 浮点值确定性四舍五入量化为字节。
+pub(crate) fn channel_to_byte(value: f64) -> u8 {
+    to_byte(value)
 }
 
 fn linear_srgb(lightness: f64, chroma: f64, hue: f64) -> (f64, f64, f64) {
@@ -105,14 +172,6 @@ fn clamp(channels: (f64, f64, f64)) -> (f64, f64, f64) {
         green.clamp(0.0, 1.0),
         blue.clamp(0.0, 1.0),
     )
-}
-
-fn encode(channel: f64) -> f64 {
-    if channel <= 0.0031308 {
-        12.92 * channel
-    } else {
-        1.055 * channel.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 fn to_byte(value: f64) -> u8 {

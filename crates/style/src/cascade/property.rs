@@ -257,6 +257,12 @@ define_standard_properties! {
     Width => ("width", inherited: false, shorthand: false, logical: false),
     MaxWidth => ("max-width", inherited: false, shorthand: false, logical: false),
     MinWidth => ("min-width", inherited: false, shorthand: false, logical: false),
+    InlineSize => ("inline-size", inherited: false, shorthand: false, logical: true),
+    BlockSize => ("block-size", inherited: false, shorthand: false, logical: true),
+    MinInlineSize => ("min-inline-size", inherited: false, shorthand: false, logical: true),
+    MaxInlineSize => ("max-inline-size", inherited: false, shorthand: false, logical: true),
+    MinBlockSize => ("min-block-size", inherited: false, shorthand: false, logical: true),
+    MaxBlockSize => ("max-block-size", inherited: false, shorthand: false, logical: true),
 
     // Flex 子项
     Flex => ("flex", inherited: false, shorthand: true, logical: false),
@@ -361,9 +367,13 @@ define_standard_properties! {
 
     // 溢出与滚动行为
     Overflow => ("overflow", inherited: false, shorthand: true, logical: false),
+    OverflowInline => ("overflow-inline", inherited: false, shorthand: false, logical: true),
+    OverflowBlock => ("overflow-block", inherited: false, shorthand: false, logical: true),
     OverflowX => ("overflow-x", inherited: false, shorthand: false, logical: false),
     OverflowY => ("overflow-y", inherited: false, shorthand: false, logical: false),
     OverscrollBehavior => ("overscroll-behavior", inherited: false, shorthand: true, logical: false),
+    OverscrollBehaviorInline => ("overscroll-behavior-inline", inherited: false, shorthand: false, logical: true),
+    OverscrollBehaviorBlock => ("overscroll-behavior-block", inherited: false, shorthand: false, logical: true),
     OverscrollBehaviorX => ("overscroll-behavior-x", inherited: false, shorthand: false, logical: false),
     OverscrollBehaviorY => ("overscroll-behavior-y", inherited: false, shorthand: false, logical: false),
     ScrollBehavior => ("scroll-behavior", inherited: false, shorthand: false, logical: false),

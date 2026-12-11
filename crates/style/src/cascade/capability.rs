@@ -610,6 +610,15 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
+                    PseudoClass::Vendor(name) => {
+                        return Err(CapabilityError::new(
+                            format!(":{name}"),
+                            CapabilityStatus::Unsupported {
+                                reason: "browser vendor pseudo-classes do not apply to native desktop widgets",
+                                suggestion: "use standard supported pseudo-classes or `data-*` attributes",
+                            },
+                        ));
+                    }
                     PseudoClass::Host => {
                         return Err(CapabilityError::new(
                             ":host",
@@ -738,7 +747,6 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    #[cfg(test)]
     pub(crate) fn check_and_prune_sheet(
         self,
         sheet: &mut ParsedSheet,
@@ -1063,6 +1071,18 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "extended flex/grid alignment properties land in step S02",
             suggestion: Some("use `align-items`, `align-self`, or `justify-content` in S01"),
         },
+        P::InlineSize
+        | P::BlockSize
+        | P::MinInlineSize
+        | P::MaxInlineSize
+        | P::MinBlockSize
+        | P::MaxBlockSize
+        | P::OverflowInline
+        | P::OverflowBlock => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "logical sizing and overflow properties land with the S02 box model",
+            suggestion: Some("use `width`/`height` and `overflow-x`/`overflow-y` in S01"),
+        },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
         P::BorderStartRadius
@@ -1233,6 +1253,8 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::ScrollbarColor
         | P::ScrollbarGutter
         | P::OverscrollBehavior
+        | P::OverscrollBehaviorInline
+        | P::OverscrollBehaviorBlock
         | P::OverscrollBehaviorX
         | P::OverscrollBehaviorY
         | P::ScrollBehavior => CapabilityStatus::Deferred {

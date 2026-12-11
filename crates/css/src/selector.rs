@@ -391,6 +391,8 @@ pub enum PseudoClass {
     Open,
     /// `:popover-open`（仅在 [`SelectorProfile::FullCascade`] 中接受，用于 Tailwind `open:` 语料）
     PopoverOpen,
+    /// 浏览器供应商前缀伪类（仅在 [`SelectorProfile::FullCascade`] 中接受，如 `:-moz-focusring`、`:-moz-ui-invalid`）
+    Vendor(String),
     /// `:default`
     Default,
     /// `:scope`
@@ -1005,6 +1007,12 @@ impl<'a> SelectorParser<'a> {
                 "first-of-type" => Ok(PseudoClass::FirstOfType),
                 "last-of-type" => Ok(PseudoClass::LastOfType),
                 "only-of-type" => Ok(PseudoClass::OnlyOfType),
+                other
+                    if self.profile == SelectorProfile::FullCascade
+                        && (other.starts_with("-moz-") || other.starts_with("-webkit-")) =>
+                {
+                    Ok(PseudoClass::Vendor(other.to_owned()))
+                }
                 other => Err(ParseError::new(
                     format!("unsupported pseudo-class `:{other}`"),
                     offset,

@@ -1,0 +1,1008 @@
+//! 样式表、规则、级联键与有界表驻留池。
+//!
+//! 保持 [`Sheet`] 为 `Copy` 且无 `Drop` 胶水，使 `zenui-macro` 的 `const` 作用域表与
+//! 展开期 `declares_hook` 断言零改动通过；同时提供拥有所有权的 [`CompiledSheet`] 与
+//! [`SheetBuilder`] 承载统一解析器产出的已排序规则、`@property` 登记与层次化 `@layer`
+//! 顺序表，避免测试或临时解析污染全局驻留池。
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use zenui_css::at_rule::PropertyRule;
+use zenui_css::parser::{
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_stylesheet,
+};
+use zenui_css::selector::{SelectorList, SelectorProfile, Specificity};
+
+use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+use super::property::{CustomPropId, PropertyId};
+use super::value::{Decl, DeclInternError};
+use super::{Importance, InlineDecl, Origin};
+
+/// 全局 class-token 表驻留池的容量上限。
+pub const MAX_INTERNED_CLASS_SHEETS: usize = 65_536;
+
+/// 全局已编译样式表驻留池的容量上限。
+pub const MAX_INTERNED_COMPILED_SHEETS: usize = 65_536;
+
+/// CSS 特异性 `(id, class, element)` 的 Tier-1 公开封装（不暴露 `zenui-css` 类型）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CascadeSpecificity {
+    /// ID 选择器计数（a）。
+    pub id: u16,
+    /// 类、属性与伪类选择器计数（b）。
+    pub class: u16,
+    /// 元素类型与伪元素选择器计数（c）。
+    pub element: u16,
+}
+
+impl CascadeSpecificity {
+    /// 零特异性 `(0, 0, 0)`。
+    pub const ZERO: Self = Self::new(0, 0, 0);
+
+    /// 构造特异性三元组。
+    pub const fn new(id: u16, class: u16, element: u16) -> Self {
+        Self { id, class, element }
+    }
+
+    /// 转为数组 `[a, b, c]`。
+    pub const fn as_array(self) -> [u16; 3] {
+        [self.id, self.class, self.element]
+    }
+
+    pub(crate) const fn from_css(spec: Specificity) -> Self {
+        Self {
+            id: spec.id,
+            class: spec.class,
+            element: spec.element,
+        }
+    }
+}
+
+/// 级联全序比较键：较大者胜出。
+///
+/// 排序权重依次为：
+/// 1. `origin_importance`：由 [`Origin::precedence`] 决定的 0..8 顺序（普通层序与
+///    `!important` 反转层序）；
+/// 2. `layer_rank`：同一原点内层次化 `@layer` 的名次（普通升序、重要反转；无 `@layer`
+///    时恒为 0）；
+/// 3. `specificity`：本次实际命中分支的 W3C 特异性 `(a, b, c)`（同层内 `!important`
+///    不反转特异性）；
+/// 4. `sheet_index`：同原点内表的先后顺序（子作用域在前，父作用域在后，父作用域胜平手）；
+/// 5. `rule_order`：表内预排序规则序号（Tailwind 工具类为 `RuleSortKey` 全局顺序，
+///    CSS 样式表为文档源码顺序）；
+/// 6. `decl_index`：单条规则或 inline 列表内的声明顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CascadeKey {
+    /// 原点与重要性名次（0..=7）。
+    pub origin_importance: u8,
+    /// 原点内 `@layer` 名次（重要声明已按反转后名次写入）。
+    pub layer_rank: u32,
+    /// 命中分支的特异性。
+    pub specificity: CascadeSpecificity,
+    /// 原点内样式表序号。
+    pub sheet_index: u32,
+    /// 表内规则序号。
+    pub rule_order: u32,
+    /// 规则或 inline 列表内声明序号。
+    pub decl_index: u32,
+}
+
+impl CascadeKey {
+    /// 构造一条级联键。
+    pub const fn new(
+        origin: Origin,
+        importance: Importance,
+        layer_rank: u32,
+        specificity: CascadeSpecificity,
+        sheet_index: u32,
+        rule_order: u32,
+        decl_index: u32,
+    ) -> Self {
+        Self {
+            origin_importance: origin.precedence(importance),
+            layer_rank,
+            specificity,
+            sheet_index,
+            rule_order,
+            decl_index,
+        }
+    }
+}
+
+/// 样式表解析与构建错误（Tier-1 稳定错误类型）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SheetParseError {
+    /// CSS 语法或选择器解析失败。
+    Parse(String),
+    /// 声明、选择器或规则被能力矩阵拒绝。
+    Capability(CapabilityError),
+    /// 声明属性名校验或值驻留失败。
+    Intern(DeclInternError),
+    /// 传入了当前阶段入口不支持的输入形式。
+    UnsupportedInput(&'static str),
+}
+
+impl From<CapabilityError> for SheetParseError {
+    fn from(err: CapabilityError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<DeclInternError> for SheetParseError {
+    fn from(err: DeclInternError) -> Self {
+        Self::Intern(err)
+    }
+}
+
+impl fmt::Display for SheetParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(msg) => write!(f, "{msg}"),
+            Self::Capability(err) => write!(f, "{err}"),
+            Self::Intern(err) => write!(f, "{err}"),
+            Self::UnsupportedInput(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SheetParseError {}
+
+/// 样式表驻留错误（有界池耗尽时不 panic）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SheetInternError {
+    /// 全局表驻留池已达到容量上限。
+    Capacity {
+        /// 触发的容量上限。
+        limit: usize,
+    },
+}
+
+impl fmt::Display for SheetInternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity { limit } => {
+                write!(f, "sheet interner reached its capacity limit ({limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SheetInternError {}
+
+/// CSS `@property` 语法描述符的结构化表示（CSS Properties & Values API Level 1）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PropertySyntax {
+    /// 通用语法 `*`（接受任意合法记号流）。
+    Universal,
+    /// `<length>`
+    Length,
+    /// `<percentage>`
+    Percentage,
+    /// `<length-percentage>`
+    LengthPercentage,
+    /// `<color>`
+    Color,
+    /// `<number>`
+    Number,
+    /// `<integer>`
+    Integer,
+    /// `<angle>`
+    Angle,
+    /// `<time>`
+    Time,
+    /// `<custom-ident>`
+    CustomIdent,
+    /// `<string>`
+    StringVal,
+    /// `<url>`
+    Url,
+    /// `<image>`
+    Image,
+    /// `<transform-function>`
+    TransformFunction,
+    /// `<transform-list>`
+    TransformList,
+    /// 精确关键字（如 `auto`、`solid`）。
+    Ident(String),
+    /// `|` 联合语法（如 `<length> | auto`）。
+    Union(Vec<PropertySyntax>),
+    /// `+`（空格分隔重复）或 `#`（逗号分隔重复）列表乘法器。
+    Multiplier(Box<PropertySyntax>, char),
+}
+
+impl PropertySyntax {
+    /// 解析 `@property` 的 `syntax` 描述串（不含外层引号）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Some(Self::Universal);
+        }
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if parts.len() > 1 {
+            let mut branches = Vec::with_capacity(parts.len());
+            for part in parts {
+                branches.push(Self::parse_component(part)?);
+            }
+            return Some(Self::Union(branches));
+        }
+        Self::parse_component(trimmed)
+    }
+
+    fn parse_component(part: &str) -> Option<Self> {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some(base) = part.strip_suffix('+') {
+            return Some(Self::Multiplier(
+                Box::new(Self::parse_atom(base.trim())?),
+                '+',
+            ));
+        }
+        if let Some(base) = part.strip_suffix('#') {
+            return Some(Self::Multiplier(
+                Box::new(Self::parse_atom(base.trim())?),
+                '#',
+            ));
+        }
+        Self::parse_atom(part)
+    }
+
+    fn parse_atom(atom: &str) -> Option<Self> {
+        match atom {
+            "<length>" => Some(Self::Length),
+            "<percentage>" => Some(Self::Percentage),
+            "<length-percentage>" => Some(Self::LengthPercentage),
+            "<color>" => Some(Self::Color),
+            "<number>" => Some(Self::Number),
+            "<integer>" => Some(Self::Integer),
+            "<angle>" => Some(Self::Angle),
+            "<time>" => Some(Self::Time),
+            "<custom-ident>" => Some(Self::CustomIdent),
+            "<string>" => Some(Self::StringVal),
+            "<url>" => Some(Self::Url),
+            "<image>" => Some(Self::Image),
+            "<transform-function>" => Some(Self::TransformFunction),
+            "<transform-list>" => Some(Self::TransformList),
+            other if !other.starts_with('<') && !other.contains(char::is_whitespace) => {
+                Some(Self::Ident(other.to_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 一条解析后的 `@property` 自定义属性登记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    /// 自定义属性标识（含 `--` 前缀）。
+    pub name: CustomPropId,
+    /// 声明的语法。
+    pub syntax: PropertySyntax,
+    /// 是否继承父节点值。
+    pub inherits: bool,
+    /// 可选初始值原文；`syntax: "*"` 允许缺省（表示 guaranteed-invalid）。
+    pub initial_value: Option<String>,
+}
+
+/// `@keyframes` 定义的 Tier-1 摘要表示（不暴露 `zenui-css` 类型）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyframesDef {
+    /// 关键帧动画名。
+    pub name: String,
+    /// 关键帧停靠点（百分比 0..=100 与对应声明列表）。
+    pub stops: Vec<(u16, Vec<Decl>)>,
+}
+
+/// 已解析的一条样式规则（内部保存完整选择器与条件 AST，对外仅暴露 Tier-1 视图）。
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledRule {
+    pub(crate) selector: SelectorList,
+    pub(crate) conditions: Vec<RuleCondition>,
+    pub(crate) decls: Arc<[Decl]>,
+    pub(crate) rule_order: u32,
+    pub(crate) layer: Option<String>,
+    pub(crate) label: Option<String>,
+}
+
+/// 已解析的一条条件化 `@property` 登记。
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledPropertyRule {
+    pub(crate) prop: RegisteredProperty,
+    pub(crate) conditions: Vec<RuleCondition>,
+}
+
+/// 层次化 `@layer` 名次表（按 CSS Cascade 5 嵌套子层先于父层的后序遍历计算）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LayerRankTable {
+    /// 每个已知层名对应的普通名次（0..N-1）；无层规则为 `N`。
+    normal_ranks: BTreeMap<String, u32>,
+    /// 已声明的具名/匿名层总数 `N`。
+    layer_count: u32,
+}
+
+impl LayerRankTable {
+    /// 从 `ParsedSheet::layer_order` 按未转义 `.` 切分构造层次树并做后序遍历分配名次。
+    pub(crate) fn from_layer_order(order: &[String]) -> Self {
+        #[derive(Default)]
+        struct Node {
+            full_name: String,
+            children: Vec<String>,
+        }
+        let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+        let mut roots: Vec<String> = Vec::new();
+        for full in order {
+            let segments = split_unescaped_dots(full);
+            let mut prefix = String::new();
+            let mut parent: Option<String> = None;
+            for seg in segments {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(&seg);
+                let current = prefix.clone();
+                if !nodes.contains_key(&current) {
+                    nodes.insert(
+                        current.clone(),
+                        Node {
+                            full_name: current.clone(),
+                            children: Vec::new(),
+                        },
+                    );
+                    if let Some(ref p) = parent {
+                        if let Some(parent_node) = nodes.get_mut(p) {
+                            parent_node.children.push(current.clone());
+                        }
+                    } else {
+                        roots.push(current.clone());
+                    }
+                }
+                parent = Some(current);
+            }
+        }
+        let mut normal_ranks = BTreeMap::new();
+        let mut next_rank = 0u32;
+        fn postorder(
+            key: &str,
+            nodes: &BTreeMap<String, Node>,
+            ranks: &mut BTreeMap<String, u32>,
+            next: &mut u32,
+        ) {
+            if let Some(node) = nodes.get(key) {
+                for child in &node.children {
+                    postorder(child, nodes, ranks, next);
+                }
+                ranks.insert(node.full_name.clone(), *next);
+                *next += 1;
+            }
+        }
+        for root in &roots {
+            postorder(root, &nodes, &mut normal_ranks, &mut next_rank);
+        }
+        Self {
+            normal_ranks,
+            layer_count: next_rank,
+        }
+    }
+
+    /// 计算某条声明在其原点内的层名次（普通：子层 < 父层 < 无层；重要：无层 < 反转层序）。
+    pub(crate) fn rank_for(&self, layer: Option<&str>, importance: Importance) -> u32 {
+        if self.layer_count == 0 {
+            return 0;
+        }
+        let normal = match layer {
+            Some(name) => self
+                .normal_ranks
+                .get(name)
+                .copied()
+                .unwrap_or(self.layer_count),
+            None => self.layer_count,
+        };
+        match importance {
+            Importance::Normal => normal,
+            Importance::Important => self.layer_count.saturating_sub(normal),
+        }
+    }
+}
+
+fn split_unescaped_dots(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            current.push(ch);
+            if let Some(escaped) = chars.next() {
+                current.push(escaped);
+            }
+        } else if ch == '.' {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() || parts.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+#[derive(Debug)]
+pub(crate) struct CompiledSheetData {
+    pub(crate) rules: Vec<CompiledRule>,
+    pub(crate) properties: Vec<CompiledPropertyRule>,
+    pub(crate) keyframes: Vec<KeyframesDef>,
+    pub(crate) hooks: Vec<String>,
+    pub(crate) layer_ranks: LayerRankTable,
+}
+
+/// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
+#[derive(Clone, Debug)]
+pub struct CompiledSheet {
+    pub(crate) data: Arc<CompiledSheetData>,
+}
+
+impl CompiledSheet {
+    /// 空的已编译样式表。
+    pub fn empty() -> Self {
+        Self {
+            data: Arc::new(CompiledSheetData {
+                rules: Vec::new(),
+                properties: Vec::new(),
+                keyframes: Vec::new(),
+                hooks: Vec::new(),
+                layer_ranks: LayerRankTable::default(),
+            }),
+        }
+    }
+
+    /// 解析完整 CSS 样式表文本并按能力矩阵校验。
+    ///
+    /// 在 [`CapabilityMatrix::CURRENT`] 下使用受限选择器并静态裁剪不成立的 `@supports` 分支；
+    /// 在 [`CapabilityMatrix::FULL_CASCADE`] 下启用完整选择器与 `@layer`，并按 CSS 语法恢复
+    /// 忽略未收录的浏览器供应商前缀属性（供语料与 `base.css` 原样解析）。
+    ///
+    /// # Errors
+    ///
+    /// 语法非法、规则被能力矩阵拒绝或声明驻留失败时返回 [`SheetParseError`]。
+    pub fn parse_css(css: &str, matrix: CapabilityMatrix) -> Result<Self, SheetParseError> {
+        let mut builder = SheetBuilder::new(matrix);
+        builder.push_stylesheet(css)?;
+        Ok(builder.build())
+    }
+
+    /// 将本表驻留到有界全局表池并返回一个可放进 [`super::ComposeInput`] 的 `&'static Sheet`。
+    ///
+    /// # Errors
+    ///
+    /// 全局已编译表池达到 [`MAX_INTERNED_COMPILED_SHEETS`] 上限时返回 [`SheetInternError`]。
+    pub fn try_intern(&self) -> Result<&'static Sheet, SheetInternError> {
+        Sheet::try_intern_compiled(self.clone())
+    }
+
+    /// 表内样式规则条数。
+    pub fn rule_count(&self) -> usize {
+        self.data.rules.len()
+    }
+
+    /// 表内 `@property` 登记条数。
+    pub fn property_count(&self) -> usize {
+        self.data.properties.len()
+    }
+
+    /// 表内 `@keyframes` 定义列表。
+    pub fn keyframes(&self) -> &[KeyframesDef] {
+        &self.data.keyframes
+    }
+
+    /// 表内选择器声明的 class hook（按首次出现去重）。
+    pub fn hooks(&self) -> &[String] {
+        &self.data.hooks
+    }
+
+    /// 表是否声明了指定 class hook。
+    pub fn declares_hook(&self, name: &str) -> bool {
+        self.data.hooks.iter().any(|h| h == name)
+    }
+}
+
+/// 面向 Tier-1 公共面与前端（如 `zenui-tailwind`）的样式表构造器，不暴露任何 `zenui-css` 类型。
+#[derive(Debug)]
+pub struct SheetBuilder {
+    matrix: CapabilityMatrix,
+    selector_profile: SelectorProfile,
+    ignore_unknown_standard_props: bool,
+    rules: Vec<CompiledRule>,
+    properties: Vec<CompiledPropertyRule>,
+    keyframes: Vec<KeyframesDef>,
+    hooks: Vec<String>,
+    layer_order: Vec<String>,
+    next_auto_order: u32,
+}
+
+impl SheetBuilder {
+    /// 按给定能力矩阵新建样式表构造器。
+    pub fn new(matrix: CapabilityMatrix) -> Self {
+        let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+        Self {
+            matrix,
+            selector_profile: if is_full {
+                SelectorProfile::FullCascade
+            } else {
+                SelectorProfile::Restricted
+            },
+            ignore_unknown_standard_props: is_full,
+            rules: Vec::new(),
+            properties: Vec::new(),
+            keyframes: Vec::new(),
+            hooks: Vec::new(),
+            layer_order: Vec::new(),
+            next_auto_order: 0,
+        }
+    }
+
+    /// 供已自行完成前端能力校验的编译器（如 Tailwind 下沉层）构造样式表：
+    /// 使用完整选择器解析编译器生成的 `:is(:where(.group):hover ...)` 包裹结构，同时
+    /// 不丢失精确的显式 `rule_order` 与标签。
+    pub fn for_lowered_rules() -> Self {
+        Self::new(CapabilityMatrix::FULL_CASCADE)
+    }
+
+    /// 解析一段 CSS 样式表文本并追加全部规则与 `@property`/`@keyframes`。
+    ///
+    /// # Errors
+    ///
+    /// CSS 语法错误、能力矩阵拒绝或声明驻留失败时返回 [`SheetParseError`]。
+    pub fn push_stylesheet(&mut self, css: &str) -> Result<&mut Self, SheetParseError> {
+        let mut parsed = parse_stylesheet(css, self.selector_profile)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        if self.matrix.profile() == CapabilityProfile::Current {
+            self.matrix.check_and_prune_sheet(&mut parsed)?;
+        }
+        self.ingest_parsed_sheet(parsed, None, None)?;
+        Ok(self)
+    }
+
+    /// 解析单条带显式排序号 `rule_order` 与可选诊断标签（如源类名）的 CSS 规则文本。
+    ///
+    /// 若该文本包含嵌套规则或嵌套 at-rule，展开出的多条子规则按文档先后依次获得单调递增的
+    /// 排序位，保留精确的层内交错顺序。
+    ///
+    /// # Errors
+    ///
+    /// CSS 语法错误、能力矩阵拒绝或声明驻留失败时返回 [`SheetParseError`]。
+    pub fn push_css_rule(
+        &mut self,
+        rule_order: u32,
+        css: &str,
+        label: Option<&str>,
+    ) -> Result<&mut Self, SheetParseError> {
+        let mut parsed = parse_stylesheet(css, self.selector_profile)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        if self.matrix.profile() == CapabilityProfile::Current {
+            self.matrix.check_and_prune_sheet(&mut parsed)?;
+        }
+        self.ingest_parsed_sheet(parsed, Some(rule_order), label)?;
+        Ok(self)
+    }
+
+    /// 直接追加一条 `@property` CSS 文本。
+    ///
+    /// # Errors
+    ///
+    /// 语法或能力校验失败时返回 [`SheetParseError`]。
+    pub fn push_property_css(&mut self, css: &str) -> Result<&mut Self, SheetParseError> {
+        self.push_stylesheet(css)
+    }
+
+    fn ingest_parsed_sheet(
+        &mut self,
+        parsed: ParsedSheet,
+        explicit_order: Option<u32>,
+        label: Option<&str>,
+    ) -> Result<(), SheetParseError> {
+        for layer in parsed.layer_order {
+            if !self.layer_order.contains(&layer) {
+                self.layer_order.push(layer);
+            }
+        }
+        for hook in parsed.hooks {
+            if !self.hooks.contains(&hook) {
+                self.hooks.push(hook);
+            }
+        }
+        let mut sub_index = 0u32;
+        for rule in parsed.rules {
+            match rule {
+                ParsedRule::Style {
+                    selector,
+                    declarations,
+                    conditions,
+                    layer,
+                } => {
+                    let decls = self.convert_declarations(&declarations)?;
+                    if decls.is_empty() {
+                        continue;
+                    }
+                    let order = match explicit_order {
+                        Some(base) => {
+                            let assigned = base.saturating_add(sub_index);
+                            sub_index = sub_index.saturating_add(1);
+                            self.next_auto_order =
+                                self.next_auto_order.max(assigned.saturating_add(1));
+                            assigned
+                        }
+                        None => {
+                            let assigned = self.next_auto_order;
+                            self.next_auto_order = self.next_auto_order.saturating_add(1);
+                            assigned
+                        }
+                    };
+                    self.rules.push(CompiledRule {
+                        selector,
+                        conditions,
+                        decls: Arc::from(decls),
+                        rule_order: order,
+                        layer,
+                        label: label.map(str::to_owned),
+                    });
+                }
+                ParsedRule::Property { rule, conditions } => {
+                    if let Some(prop) = convert_property_rule(&rule)? {
+                        self.properties
+                            .push(CompiledPropertyRule { prop, conditions });
+                    }
+                }
+                ParsedRule::Keyframes { rule, .. } => {
+                    let mut stops = Vec::with_capacity(rule.stops.len());
+                    for stop in &rule.stops {
+                        let parsed_decls: Vec<ParsedDeclaration> = stop
+                            .declarations
+                            .iter()
+                            .map(|(property, raw_value, value)| ParsedDeclaration {
+                                property: property.clone(),
+                                raw_value: raw_value.clone(),
+                                value: value.clone(),
+                                important: false,
+                            })
+                            .collect();
+                        let decls = self.convert_declarations(&parsed_decls)?;
+                        for &offset in &stop.offsets {
+                            let pct = offset.round().clamp(0.0, 100.0) as u16;
+                            stops.push((pct, decls.clone()));
+                        }
+                    }
+                    self.keyframes.push(KeyframesDef {
+                        name: rule.name,
+                        stops,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn convert_declarations(
+        &self,
+        parsed: &[ParsedDeclaration],
+    ) -> Result<Vec<Decl>, SheetParseError> {
+        let mut out = Vec::with_capacity(parsed.len());
+        for decl in parsed {
+            match Decl::try_from_parsed(decl) {
+                Ok(d) => out.push(d),
+                Err(DeclInternError::UnknownProperty(_)) if self.ignore_unknown_standard_props => {
+                    // FullCascade 模式下按 CSS Syntax 3 丢弃未收录的供应商前缀属性（如 `-webkit-tap-highlight-color`）。
+                }
+                Err(e) => return Err(SheetParseError::Intern(e)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// 完成构建并按 `rule_order` 稳定排序产出不可变 [`CompiledSheet`]。
+    pub fn build(mut self) -> CompiledSheet {
+        self.rules.sort_by_key(|r| r.rule_order);
+        let layer_ranks = LayerRankTable::from_layer_order(&self.layer_order);
+        CompiledSheet {
+            data: Arc::new(CompiledSheetData {
+                rules: self.rules,
+                properties: self.properties,
+                keyframes: self.keyframes,
+                hooks: self.hooks,
+                layer_ranks,
+            }),
+        }
+    }
+}
+
+fn convert_property_rule(
+    rule: &PropertyRule,
+) -> Result<Option<RegisteredProperty>, SheetParseError> {
+    if !PropertyId::is_valid_custom_name(&rule.name) {
+        return Ok(None);
+    }
+    let Some(ref raw_syntax) = rule.syntax else {
+        return Ok(None);
+    };
+    let Some(inherits) = rule.inherits else {
+        return Ok(None);
+    };
+    let Some(syntax) = PropertySyntax::parse(raw_syntax) else {
+        return Ok(None);
+    };
+    if syntax != PropertySyntax::Universal && rule.initial_value.is_none() {
+        return Ok(None);
+    }
+    let PropertyId::Custom(name) = PropertyId::try_from_css_name(&rule.name)
+        .map_err(|e| SheetParseError::Intern(DeclInternError::from(e)))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RegisteredProperty {
+        name,
+        syntax,
+        inherits,
+        initial_value: rule.initial_value.clone(),
+    }))
+}
+
+/// 已编译样式表全局驻留池的紧凑 `Copy` 句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CompiledSheetId(u32);
+
+/// 一张样式表：保持 `Copy` 与零 `Drop` 胶水，支持 `const` 作用域表与已编译样式表句柄。
+#[derive(Clone, Copy, Debug)]
+pub struct Sheet {
+    source: SheetSource,
+    hooks: &'static [&'static str],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SheetSource {
+    /// `css!` 作用域表（S00 常量占位）。
+    Scope,
+    /// 一个 class 属性里的规范化 token 列表。
+    ClassTokens(&'static [&'static str]),
+    /// 已解析并驻留在有界编译表池中的完整规则表。
+    Compiled(CompiledSheetId),
+}
+
+impl Sheet {
+    /// 不声明任何 hook 的作用域表。
+    pub const EMPTY: Self = Self::scope(&[]);
+
+    /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
+    pub const fn scope(hooks: &'static [&'static str]) -> Self {
+        Self {
+            source: SheetSource::Scope,
+            hooks,
+        }
+    }
+
+    /// 一个 class 属性的 token 表。
+    ///
+    /// 只给 crate 内部用：公开的入口是 [`Sheet::try_interned_class_tokens`] 与
+    /// [`Sheet::interned_class_tokens`]。
+    pub(crate) const fn class_tokens(tokens: &'static [&'static str]) -> Self {
+        Self {
+            source: SheetSource::ClassTokens(tokens),
+            hooks: &[],
+        }
+    }
+
+    /// 规范化（排序去重）并按内容驻留 class token 表：顺序无关且受容量上限保护。
+    ///
+    /// `["flex", "p-4"]`、`["p-4", "flex"]` 与 `["flex", "p-4", "flex"]` 得到同一张
+    /// `&'static Sheet`（指针相等）。
+    ///
+    /// # Errors
+    ///
+    /// 当表池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时返回 [`SheetInternError::Capacity`]。
+    pub fn try_interned_class_tokens(
+        tokens: &'static [&'static str],
+    ) -> Result<&'static Sheet, SheetInternError> {
+        let mut canonical: Vec<&'static str> = tokens.to_vec();
+        canonical.sort_unstable();
+        canonical.dedup();
+
+        let mut sheets = class_sheet_interner();
+        if let Some(&sheet) = sheets.get(&canonical) {
+            return Ok(sheet);
+        }
+        if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
+            return Err(SheetInternError::Capacity {
+                limit: MAX_INTERNED_CLASS_SHEETS,
+            });
+        }
+        let leaked_tokens: &'static [&'static str] =
+            Box::leak(canonical.clone().into_boxed_slice());
+        let sheet: &'static Sheet = Box::leak(Box::new(Self::class_tokens(leaked_tokens)));
+        sheets.insert(canonical, sheet);
+        Ok(sheet)
+    }
+
+    /// 供现有 `view!` 宏桥接使用的顺序无关 class token 驻留入口（公开调用应优先使用
+    /// [`Self::try_interned_class_tokens`]）。
+    ///
+    /// 若极端情况下触及容量上限，返回 [`Sheet::EMPTY`] 的静态引用而不 panic。
+    pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
+        Self::try_interned_class_tokens(tokens).unwrap_or(&Self::EMPTY)
+    }
+
+    /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
+    ///
+    /// # Errors
+    ///
+    /// 池容量达到 [`MAX_INTERNED_COMPILED_SHEETS`] 时返回 [`SheetInternError::Capacity`]。
+    pub fn try_intern_compiled(sheet: CompiledSheet) -> Result<&'static Sheet, SheetInternError> {
+        let mut pool = compiled_sheet_pool();
+        if pool.sheets.len() >= MAX_INTERNED_COMPILED_SHEETS {
+            return Err(SheetInternError::Capacity {
+                limit: MAX_INTERNED_COMPILED_SHEETS,
+            });
+        }
+        let id = CompiledSheetId(pool.sheets.len() as u32);
+        let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
+            source: SheetSource::Compiled(id),
+            hooks: &[],
+        }));
+        pool.sheets.push(sheet);
+        Ok(static_sheet)
+    }
+
+    /// 若本表承载已编译规则表，按 `Arc` 克隆引用计数返回（不复制规则数组）。
+    pub fn compiled(&self) -> Option<CompiledSheet> {
+        match self.source {
+            SheetSource::Compiled(id) => compiled_sheet_pool().sheets.get(id.0 as usize).cloned(),
+            SheetSource::Scope | SheetSource::ClassTokens(_) => None,
+        }
+    }
+
+    /// 表是否声明了这个 class hook（可在 `const` 上下文调用）。
+    pub const fn declares_hook(&self, name: &str) -> bool {
+        let mut index = 0;
+        while index < self.hooks.len() {
+            if same_text(self.hooks[index], name) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// 运行时检查表（含已编译样式表）是否声明了指定 class hook。
+    pub fn declares_hook_runtime(&self, name: &str) -> bool {
+        if self.declares_hook(name) {
+            return true;
+        }
+        self.compiled()
+            .is_some_and(|compiled| compiled.declares_hook(name))
+    }
+
+    /// 表声明的静态 class hook。
+    pub const fn hooks(&self) -> &'static [&'static str] {
+        self.hooks
+    }
+
+    /// 是否是 `css!` 作用域表。
+    pub const fn is_scope(&self) -> bool {
+        matches!(self.source, SheetSource::Scope)
+    }
+
+    /// 是否承载已编译 CSS 规则。
+    pub const fn is_compiled(&self) -> bool {
+        matches!(self.source, SheetSource::Compiled(_))
+    }
+
+    /// class 属性表的规范化 token 列表；作用域表与已编译规则表返回 `None`。
+    pub const fn tokens(&self) -> Option<&'static [&'static str]> {
+        match self.source {
+            SheetSource::ClassTokens(tokens) => Some(tokens),
+            SheetSource::Scope | SheetSource::Compiled(_) => None,
+        }
+    }
+}
+
+const fn same_text(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+static CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static Sheet>>> = OnceLock::new();
+
+fn class_sheet_interner()
+-> std::sync::MutexGuard<'static, HashMap<Vec<&'static str>, &'static Sheet>> {
+    CLASS_SHEETS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+struct CompiledSheetPool {
+    sheets: Vec<CompiledSheet>,
+}
+
+static COMPILED_SHEETS: OnceLock<Mutex<CompiledSheetPool>> = OnceLock::new();
+
+fn compiled_sheet_pool() -> std::sync::MutexGuard<'static, CompiledSheetPool> {
+    COMPILED_SHEETS
+        .get_or_init(|| Mutex::new(CompiledSheetPool { sheets: Vec::new() }))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 指向一个 `static` sheet 的句柄（`Copy + Eq + Hash`，按地址比较）。
+#[derive(Clone, Copy)]
+pub struct SheetRef(&'static Sheet);
+
+impl SheetRef {
+    /// 引用一张 `static` sheet。
+    pub const fn new(sheet: &'static Sheet) -> Self {
+        Self(sheet)
+    }
+
+    /// 被引用的 sheet。
+    pub const fn sheet(self) -> &'static Sheet {
+        self.0
+    }
+}
+
+impl PartialEq for SheetRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for SheetRef {}
+
+impl Hash for SheetRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.0 as *const Sheet).hash(state);
+    }
+}
+
+impl fmt::Debug for SheetRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("SheetRef")
+            .field(&(self.0 as *const Sheet))
+            .finish()
+    }
+}
+
+/// 零全局驻留的借用样式分层视图，供 [`super::Resolve::resolve_layers`] 直接消费。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StyleLayers<'a> {
+    /// `base` 原点样式表列表。
+    pub base: &'a [&'a CompiledSheet],
+    /// `components` 原点样式表列表（部件配方在前，子作用域次之，父作用域在后）。
+    pub components: &'a [&'a CompiledSheet],
+    /// `utilities` 原点样式表列表。
+    pub utilities: &'a [&'a CompiledSheet],
+    /// `inline` 原点声明列表。
+    pub inline: &'a [InlineDecl],
+}
+
+impl<'a> StyleLayers<'a> {
+    /// 空分层输入。
+    pub const EMPTY: Self = Self {
+        base: &[],
+        components: &[],
+        utilities: &[],
+        inline: &[],
+    };
+}

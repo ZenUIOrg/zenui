@@ -598,6 +598,9 @@ impl Runtime {
                         }
                     )
                 });
+                let style_set = zenui_style::cascade::Compose::run(plan.compose).map_err(|_| {
+                    MountError::Setup("style set registry reached its capacity limit")
+                })?;
                 let id = with_state(|state| {
                     let tree = state.building_tree_key();
                     let mut attrs: Vec<MountedAttr> = Vec::new();
@@ -780,7 +783,7 @@ impl Runtime {
                         attrs,
                         class_styles: plan.class_styles,
                         inline_styles,
-                        style_set: zenui_style::cascade::Compose::run(plan.compose),
+                        style_set,
                         events,
                         edit: local,
                         semantics,

@@ -69,6 +69,12 @@ pub struct CompiledCandidate {
     resolved_thresholds: ResolvedVariantThresholds,
 }
 
+pub(crate) struct CollectedEmissions {
+    pub(crate) ordered: Vec<OrderedEmission>,
+    pub(crate) thresholds: HashMap<String, ResolvedVariantThresholds>,
+    pub(crate) unknown: Vec<String>,
+}
+
 /// 跨候选全局排序后的一条独立规则发射（对应 Tailwind 4.3.5 `compileCandidates` 的输出项）。
 ///
 /// PR 2 级联下沉阶段直接按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
@@ -1161,6 +1167,46 @@ impl DesignSystem {
             .iter()
             .map(|&raw| (raw.to_owned(), ranks.get(raw).copied()))
             .collect()
+    }
+
+    /// 供下沉桥接模块复用：收集去重后的有序发射、对应变体阈值快照与未知类名列表。
+    pub(crate) fn collect_sorted_emissions_with_thresholds(
+        &mut self,
+        classes: &[&str],
+        matrix: Option<CapabilityMatrix>,
+    ) -> Result<CollectedEmissions, CapabilityError> {
+        let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut compiled_list = Vec::new();
+        let mut thresholds = HashMap::new();
+        let mut unknown = Vec::new();
+        for &raw in classes {
+            if !seen.insert(raw) {
+                continue;
+            }
+            let compiled = match matrix {
+                Some(m) => self.compile_checked(raw, m)?,
+                None => self.compile_candidate(raw),
+            };
+            match compiled {
+                Some(c) => {
+                    if !c.emissions.is_empty() {
+                        thresholds.insert(c.raw.clone(), c.resolved_thresholds.clone());
+                        compiled_list.push(c);
+                    }
+                }
+                None => unknown.push(raw.to_owned()),
+            }
+        }
+        let ordered = self.sort_compiled_emissions(compiled_list);
+        Ok(CollectedEmissions {
+            ordered,
+            thresholds,
+            unknown,
+        })
+    }
+
+    pub(crate) fn theme_lookup(&self) -> &ThemeLookup {
+        &self.theme
     }
 
     #[cfg(test)]
