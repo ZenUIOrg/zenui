@@ -1203,11 +1203,24 @@ functional	default	@container-size	order=0;count=1|container-type:size
 functional	default	@container-size/card	order=0;count=2|container-type:size;container-name:card
 functional	default	@container/sidebar	order=0;count=2|container-type:inline-size;container-name:sidebar
 functional	default	[ color:red]	NONE
+functional	default	[--a(b):c]	order=;count=1|--a(b):c
+functional	default	[--a(b:c):d]	NONE
+functional	default	[--a[b:c]:d]	NONE
+functional	default	[--a[b]:c]	order=;count=1|--a[b]:c
 functional	default	[--foo: 1px]	order=;count=1|--foo: 1px
+functional	default	[a():b]	order=;count=1|a():b
+functional	default	[a(b:c):d]	NONE
+functional	default	[a[b:c]:d]	NONE
 functional	default	[color :red]	order=;count=1|color :red
 functional	default	[color: red]	order=297;count=1|color: red
+functional	default	[color:"a:b"]	order=297;count=1|color:"a:b"
+functional	default	[color:a(b)]	order=297;count=1|color:a(b)
+functional	default	[color:a({b})]	order=297;count=1|color:a({b})
+functional	default	[color:a)b]	NONE
+functional	default	[color:a]b]	NONE
 functional	default	[color:red ]	order=297;count=1|color:red\s
 functional	default	[color:red]/[ 50% ]	order=297;count=1|color:color-mix(in oklab, red  50% , transparent)
+functional	default	[color:url(a:b)]	order=297;count=1|color:url(a:b)
 functional	default	accent	NONE
 functional	default	accent-0	NONE
 functional	default	accent-50%	NONE
@@ -3714,6 +3727,7 @@ order	default	not-supports-[(a:1),_(b:2)]:p-4 not-supports-[_not_(a:1),_(b:2)]:p
 order	default	not-[@media]:p-4 not-[@supports]:p-4 not-[@container]:p-4 not-[@mediax]:p-4	not-[@media]:p-4=1,not-[@supports]:p-4=2,not-[@container]:p-4=0,not-[@mediax]:p-4=null
 order	default	data-[step=1]:p-4 data-[state=hello_world]:p-4 data-[foo=123_i]:p-4 data-[foo=bar=baz]:p-4 data-[foo=]:p-4	data-[step=1]:p-4=4,data-[state=hello_world]:p-4=3,data-[foo=123_i]:p-4=1,data-[foo=bar=baz]:p-4=2,data-[foo=]:p-4=0
 order	default	aria-[valuenow=50]:p-4 aria-[label=Close_dialog]:p-4 group-data-[step=1]:p-4 not-data-[step=1]:p-4	aria-[valuenow=50]:p-4=3,aria-[label=Close_dialog]:p-4=2,group-data-[step=1]:p-4=1,not-data-[step=1]:p-4=0
+order	default	aria-checked:p-4 aria-[checked]:p-4 aria-[checked=true]:p-4	aria-checked:p-4=0,aria-[checked]:p-4=1,aria-[checked=true]:p-4=2
 compile-seq	overrides	translate-x-4 translate-x-2	translate-x-4@order=57,58,59;count=3|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:var(--translate-x-4);--tw-translate-y:var(--translate-x-4);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-2@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 2);translate:var(--tw-translate-x) var(--tw-translate-y) || translate-x-4@order=57,58;count=2|at-root(--tw-translate-x{syntax:"*";inherits:false;initial-value:0},--tw-translate-y{syntax:"*";inherits:false;initial-value:0},--tw-translate-z{syntax:"*";inherits:false;initial-value:0});--tw-translate-x:calc(var(--spacing) * 4);translate:var(--tw-translate-x) var(--tw-translate-y)
 compile-seq	overrides	divide-solid divide-red-500	divide-solid@order=138;count=3|rule(:where(& > :not(:last-child))){--tw-sort:divide-style;--tw-border-style:solid;border-style:solid} || divide-red-500@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-red-500)} || divide-solid@order=139;count=2|rule(:where(& > :not(:last-child))){--tw-sort:divide-color;border-color:var(--color-solid)}
 compile-seq	overrides	p-px p-2	p-2@order=270;count=1|padding:calc(var(--spacing) * 2) || p-px@order=270;count=1|padding:1px || p-px@order=270;count=1|padding:var(--padding-px)

@@ -1,4 +1,4 @@
-//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,724 条由钉住
+//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,738 条由钉住
 //! `tailwindcss@4.3.5` 求值生成的真值向量），覆盖：
 //! 1. 全量 890 静态工具（889 纯静态 + `container`）；
 //! 2. 全量 315 功能键（245 正根 + 70 负根）注册表完整性与多形态编译；
@@ -315,10 +315,10 @@ fn registry_covers_all_1201_tailwind_4_3_5_keys() {
     );
 }
 
-const EXPECTED_VECTOR_COUNT: usize = 3724;
+const EXPECTED_VECTOR_COUNT: usize = 3738;
 
 #[test]
-fn all_3724_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
+fn all_3738_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let vectors = utility_parity_vectors::all();
     assert_eq!(
         vectors.len(),

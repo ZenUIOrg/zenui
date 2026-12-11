@@ -345,12 +345,17 @@ fn decode_value_ast(ast: &mut FlatValueAst) {
 
 /// 解码 Tailwind 任意值/任意选择器中的下划线约定：
 ///
-/// 对所有括号平衡输入与 Tailwind 4.3.5 `decodeArbitraryValue` 完全一致：除小写 `url(...)`
-/// （及 `*_url(...)`）整段参数与小写 `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）
-/// 首个 word 子节点外，其余位置（含引号字符串内部）将未转义 `_` 还原为空格、将 `\_` 还原为 `_`，
-/// 再对数学函数执行运算符空白规范化。直接调用本函数并传入未配对的 `)` 时采用无损
+/// 对所有括号平衡输入与 Tailwind 4.3.5 `decodeArbitraryValue`（`ir(e)`）完全一致：不含 `(`
+/// 时直接走 `decode_underscores` 保留字面 `\r\n`；含 `(` 时经 `FlatValueAst` 解析（同步把
+/// `\r\n` 规范化为 `\n`），除小写 `url(...)`（及 `*_url(...)`）整段参数与小写
+/// `var(...)`/`theme(...)`（及 `*_var(...)`/`*_theme(...)`）首个 word 子节点外，其余位置
+/// （含引号字符串内部）将未转义 `_` 还原为空格、将 `\_` 还原为 `_`，再对数学函数执行
+/// 运算符空白规范化。直接调用本函数并传入未配对的 `)` 时采用无损
 /// `UnmatchedCloseParen::KeepAsWord` 保留该段文本。
 pub fn decode_arbitrary_value(raw: &str) -> String {
+    if !raw.contains('(') {
+        return decode_underscores(raw, false);
+    }
     let mut ast = FlatValueAst::parse(raw, UnmatchedCloseParen::KeepAsWord);
     decode_value_ast(&mut ast);
     let mut out = String::with_capacity(raw.len());
@@ -862,7 +867,7 @@ pub fn parse_candidate_value(raw: &str) -> Option<CandidateValue> {
     }
     if raw.starts_with('[') && raw.ends_with(']') && is_single_bracket_group(raw) {
         let inner = &raw[1..raw.len() - 1];
-        if inner.is_empty() {
+        if inner.is_empty() || !has_balanced_delimiters(inner) {
             return None;
         }
         let decoded = decode_arbitrary_value(inner);
@@ -978,6 +983,8 @@ pub(crate) fn parse_candidate_utility(base_raw: &str) -> Option<(UtilityCandidat
         if prop.is_empty()
             || !matches!(prop.as_bytes()[0], b'-' | b'a'..=b'z')
             || val.is_empty()
+            || !has_balanced_delimiters(prop)
+            || !has_balanced_delimiters(val)
             || has_top_level_braces(prop)
             || zenui_css::lexer::has_top_level_semicolon(prop)
         {
@@ -1093,7 +1100,11 @@ fn parse_candidate_modifier(mod_raw: &str) -> Option<CandidateModifier> {
         return None;
     }
     if mod_raw.starts_with('[') && mod_raw.ends_with(']') && is_single_bracket_group(mod_raw) {
-        let value = decode_arbitrary_value(&mod_raw[1..mod_raw.len() - 1]);
+        let inner = &mod_raw[1..mod_raw.len() - 1];
+        if inner.is_empty() || !has_balanced_delimiters(inner) {
+            return None;
+        }
+        let value = decode_arbitrary_value(inner);
         if trim_js(&value).is_empty()
             || has_top_level_braces(&value)
             || zenui_css::lexer::has_top_level_semicolon(&value)
@@ -1166,5 +1177,53 @@ mod tests {
                 .parse_candidate(&format!("w-[{deep_balanced}]"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn decode_arbitrary_value_preserves_crlf_without_parens_and_normalizes_with_parens() {
+        for (raw, expected) in [
+            ("10px\r\n", "10px\r\n"),
+            ("red\r\n", "red\r\n"),
+            ("50%\r\n", "50%\r\n"),
+            ("\"a\r\nb\"", "\"a\r\nb\""),
+            ("a_b\r\nc", "a b\r\nc"),
+            ("a\\_\r\nb", "a_\r\nb"),
+            ("'a_b'", "'a b'"),
+            ("a_\\\\__b", "a \\_ b"),
+            ("10px\r", "10px\r"),
+            ("calc(10px\r\n+1px)", "calc(10px\n + 1px)"),
+            ("calc(10px\r\n+_1px)", "calc(10px\n+ 1px)"),
+            ("calc(10px\r+1px)", "calc(10px\r + 1px)"),
+            ("var(--a)\r\n", "var(--a)\n"),
+            ("a\r\nb(c)", "a\nb(c)"),
+            ("url(a_b\r\nc)", "url(a_b\nc)"),
+        ] {
+            assert_eq!(decode_arbitrary_value(raw), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unbalanced_bracket_values_and_post_split_arbitrary_properties() {
+        for bad_val in ["[10px)]", "[a(b]", "[a\"b]", "[a\\]"] {
+            assert!(
+                super::parse_candidate_value(bad_val).is_none(),
+                "direct parse_candidate_value must reject unbalanced `{bad_val}`"
+            );
+        }
+        for bad_prop in [
+            "[a(b:c):d]",
+            "[a[b:c]:d]",
+            "[--a(b:c):d]",
+            "[--a[b:c]:d]",
+            "[a\"b:c\":d]",
+            "[a'b:c':d]",
+            "[a{b:c}:d]",
+            "[a\\:b:c]",
+        ] {
+            assert!(
+                super::parse_candidate_utility(bad_prop).is_none(),
+                "post-split unbalanced arbitrary property must be rejected: `{bad_prop}`"
+            );
+        }
     }
 }

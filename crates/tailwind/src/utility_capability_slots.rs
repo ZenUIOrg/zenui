@@ -7,6 +7,7 @@ use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level};
 use crate::ecma::trim_js;
 use crate::order::{AstNode, VariantValue, VariantValueKind};
+use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
 /// 检测任意声明值在顶层（非括号/方括号/大括号内部）是否携带非法 `;`，
 /// 防止尾部 `;` 在 `parse_inline_style` 拆分空切片时被静默吸收。
@@ -687,7 +688,7 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
 pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usize) -> String {
     let mut cur = params.to_owned();
     for _ in 0..not_depth {
-        let trimmed = cur.trim();
+        let trimmed = trim_js(&cur);
         if kw == "container" {
             cur = toggle_not_container_params(trimmed);
         } else {
@@ -703,29 +704,47 @@ pub(crate) fn toggle_not_at_rule_prelude(kw: &str, params: &str, not_depth: usiz
 }
 
 fn toggle_not_container_params(trimmed: &str) -> String {
-    if trimmed.starts_with('(') {
-        return format!("not {trimmed}");
-    }
-    // 拆分第一个空白前词元（容器名或 `not`）。
-    let Some(ws1) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
-        return format!("not {trimmed}");
+    let mut ast = FlatValueAst::parse(trimmed, UnmatchedCloseParen::DiscardWordAndParen);
+    let is_fn = |ast: &FlatValueAst, idx: usize| {
+        ast.roots
+            .get(idx)
+            .is_some_and(|&id| matches!(ast.nodes[id], FlatValueNode::Function { .. }))
     };
-    let first = &trimmed[..ws1];
-    let after1 = trimmed[ws1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if first == "not" && after1.starts_with('(') {
-        return after1.to_owned();
-    }
-    if first != "not" && after1.starts_with('(') {
-        return format!("{first} not {after1}");
-    }
-    if first != "not"
-        && let Some(ws2) = after1.find(|c: char| c.is_ascii_whitespace())
-        && &after1[..ws2] == "not"
-    {
-        let after2 = after1[ws2..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if after2.starts_with('(') {
-            return format!("{first} {after2}");
+    fn word_at(ast: &FlatValueAst, idx: usize) -> Option<&str> {
+        let &id = ast.roots.get(idx)?;
+        match &ast.nodes[id] {
+            FlatValueNode::Word(w) => Some(w.as_str()),
+            _ => None,
         }
+    }
+    if is_fn(&ast, 0) {
+        return format!("not {trimmed}");
+    }
+    if ast.roots.len() >= 3 && word_at(&ast, 0) == Some("not") && is_fn(&ast, 2) {
+        ast.roots.drain(0..2);
+        let mut out = String::with_capacity(trimmed.len());
+        ast.serialize_into(&mut out);
+        return out;
+    }
+    if ast.roots.len() >= 5
+        && word_at(&ast, 0).is_some()
+        && word_at(&ast, 2) == Some("not")
+        && is_fn(&ast, 4)
+    {
+        ast.roots.drain(2..4);
+        let mut out = String::with_capacity(trimmed.len());
+        ast.serialize_into(&mut out);
+        return out;
+    }
+    if ast.roots.len() >= 3 && matches!(word_at(&ast, 0), Some(w) if w != "not") && is_fn(&ast, 2) {
+        let sep_id = ast.nodes.len();
+        ast.nodes.push(FlatValueNode::Separator(" ".to_owned()));
+        let not_id = ast.nodes.len();
+        ast.nodes.push(FlatValueNode::Word("not".to_owned()));
+        ast.roots.splice(1..1, [sep_id, not_id]);
+        let mut out = String::with_capacity(trimmed.len() + 4);
+        ast.serialize_into(&mut out);
+        return out;
     }
     format!("not {trimmed}")
 }
@@ -985,7 +1004,8 @@ pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::{
-        format_data_or_aria_attr_selector, normalize_supports_condition_operators, quote_attr_value,
+        format_data_or_aria_attr_selector, normalize_supports_condition_operators,
+        quote_attr_value, toggle_not_at_rule_prelude,
     };
     use crate::order::{VariantValue, VariantValueKind};
 
@@ -1071,6 +1091,54 @@ mod tests {
         assert_eq!(
             normalize_supports_condition_operators("(--x:/*and(1)*/1)"),
             "(--x:/*and(1)*/1)"
+        );
+    }
+
+    #[test]
+    fn toggles_not_at_rule_preludes_with_js_trim_and_value_ast() {
+        assert_eq!(
+            toggle_not_at_rule_prelude("media", "\u{00A0}not (width>=1px)", 1),
+            "(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("media", "\u{FEFF}not (width>=1px)", 1),
+            "(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("media", "\u{0085}not (width>=1px)", 1),
+            "not \u{0085}not (width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("supports", "\u{FEFF}not (display:flex)", 1),
+            "(display:flex)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "\u{00A0}not (width>=1px)", 1),
+            "(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "\u{FEFF}not (width>=1px)", 1),
+            "(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "\u{0085}(width>=1px)", 1),
+            "not \u{0085}(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "card\x0C(width>=1px)", 1),
+            "not card\x0C(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "card\t(width>=1px)", 1),
+            "card not\t(width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "card not (width>=1px)", 1),
+            "card (width>=1px)"
+        );
+        assert_eq!(
+            toggle_not_at_rule_prelude("container", "card (width>=1px)", 1),
+            "card not (width>=1px)"
         );
     }
 }

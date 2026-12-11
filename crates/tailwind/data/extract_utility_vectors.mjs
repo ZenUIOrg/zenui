@@ -684,6 +684,10 @@ function buildFunctionalSamples(defaultDs) {
     'bg-[rgb(1 2 3 / 0.5)]', "content-['a b']", 'w-[length: 10px]', 'w-[ length:10px]',
     'p-(--x, 1rem)', 'p-(--x )', 'p-(length:--x, 1rem)', 'p-( --x)',
     'bg-red-500/[0.5 ]', 'bg-red-500/[ 0.5]', 'bg-red-500/(--op, 0.5)', 'bg-red-500/(--op )',
+    // 任意属性 `[prop:val]` 拆分后括号平衡与合法任意属性边界向量
+    '[a(b:c):d]', '[a[b:c]:d]', '[--a(b:c):d]', '[--a[b:c]:d]',
+    '[--a(b):c]', '[--a[b]:c]', '[a():b]',
+    '[color:a(b)]', '[color:a)b]', '[color:a]b]', '[color:"a:b"]', '[color:url(a:b)]', '[color:a({b})]',
   ]
   for (const s of extraDefault) samples.add(s)
   return [...samples].sort()
@@ -811,9 +815,10 @@ const ORDER_VECTORS = [
   ['default', 'not-group-[.x]/bad$mod:p-4 [&:is(.x)]:p-4 [.x]:p-4'],
   ['default', 'not-supports-[(a:1),_(b:2)]:p-4 not-supports-[_not_(a:1),_(b:2)]:p-4 not-@md/[a,b]:p-4'],
   ['default', 'not-[@media]:p-4 not-[@supports]:p-4 not-[@container]:p-4 not-[@mediax]:p-4'],
-  // `Qi()` 自动补引号的 `data-*` / `aria-*` 变体（含复合包装）
+  // `Qi()` 自动补引号的 `data-*` / `aria-*` 变体（含复合包装与命名/任意排序）
   ['default', 'data-[step=1]:p-4 data-[state=hello_world]:p-4 data-[foo=123_i]:p-4 data-[foo=bar=baz]:p-4 data-[foo=]:p-4'],
   ['default', 'aria-[valuenow=50]:p-4 aria-[label=Close_dialog]:p-4 group-data-[step=1]:p-4 not-data-[step=1]:p-4'],
+  ['default', 'aria-checked:p-4 aria-[checked]:p-4 aria-[checked=true]:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [

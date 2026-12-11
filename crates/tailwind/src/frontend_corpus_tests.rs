@@ -938,3 +938,151 @@ fn inner_whitespace_in_arbitrary_properties_values_shorthands_and_modifiers() {
         );
     }
 }
+
+#[test]
+fn post_split_arbitrary_property_balance_crlf_decoding_and_not_container_ast_parity() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 任意属性 `[prop:val]` 按首个 `:` 拆分后两侧均须保持括号/引号/尾随反斜杠平衡。
+    for rejected in [
+        "[a(b:c):d]",
+        "[a[b:c]:d]",
+        "[--a(b:c):d]",
+        "[--a[b:c]:d]",
+        "[a\"b:c\":d]",
+        "[a'b:c':d]",
+        "[a{b:c}:d]",
+        "[a\\:b:c]",
+    ] {
+        assert!(
+            ds.compile_candidate(rejected).is_none(),
+            "post-split unbalanced arbitrary property must return None: `{rejected}`"
+        );
+    }
+    let mut fresh = DesignSystem::new();
+    let ranks: Vec<Option<usize>> = fresh
+        .get_class_order(&["[.a]:[a(b:c):d]", "[&:is(.a)]:p-4", "[.a]:p-4"])
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(
+        ranks,
+        vec![None, Some(1), Some(0)],
+        "rejected post-split arbitrary property must preserve RTL variant caching"
+    );
+    for compile_only in ["[--a(b):c]", "[--a[b]:c]", "[a():b]"] {
+        assert!(
+            ds.compile_checked(compile_only, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "balanced arbitrary property `{compile_only}` must compile in FULL_CASCADE"
+        );
+        assert!(
+            ds.compile_checked(compile_only, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid CSS property ident `{compile_only}` must fail closed in CURRENT"
+        );
+    }
+
+    // 2. 不含 `(` 保留 `\r\n`、含 `(` 经 `FlatValueAst` 归约 `\r\n` → `\n`（对齐 Tailwind `ir()`）。
+    for (cls, expected_prop, expected_val) in [
+        ("w-[10px\r\n]", "width", "10px\r\n"),
+        ("p-[10px\r\n20px]", "padding", "10px\r\n20px"),
+        ("[color:red\r\n]", "color", "red\r\n"),
+        (
+            "bg-red-500/[50%\r\n]",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) 50%\r\n, transparent)",
+        ),
+        ("w-[calc(10px\r\n+1px)]", "width", "calc(10px\n + 1px)"),
+        ("w-[var(--a)\r\n]", "width", "var(--a)\n"),
+        (
+            "bg-red-500/(--a,\r\n0.5)",
+            "background-color",
+            "color-mix(in oklab, var(--color-red-500) var(--a,\n0.5), transparent)",
+        ),
+    ] {
+        let compiled = ds
+            .compile_candidate(cls)
+            .unwrap_or_else(|| panic!("CRLF candidate `{cls}` must compile"));
+        let has_decl = compiled.all_nodes().any(|node| {
+            matches!(
+                node,
+                AstNode::Declaration {
+                    property,
+                    value: Some(v),
+                    ..
+                } if property == expected_prop && v == expected_val
+            )
+        });
+        assert!(
+            has_decl,
+            "CRLF candidate `{cls}` expected `{expected_prop}: {expected_val:?}`, got {:?}",
+            compiled.emissions
+        );
+    }
+    // CSS 字符串字面量内的未转义换行触发 `<bad-string-token>`（可引发分号逃逸），解析期闭默认拒绝。
+    for bad_string_newline in ["content-[\"a\r\nb\"]", "content-[\"a\n;color:red\"]"] {
+        assert!(
+            ds.compile_candidate(bad_string_newline).is_none(),
+            "unescaped newline inside CSS string `{bad_string_newline:?}` must fail closed"
+        );
+    }
+    let data_crlf = ds
+        .compile_candidate("data-[foo=a\r\nb]:p-4")
+        .expect("data-[foo=a\\r\\nb]:p-4 must compile");
+    assert!(matches!(
+        data_crlf.candidate.variants.as_slice(),
+        [Variant::Functional {
+            root,
+            value: Some(VariantValue {
+                value,
+                kind: VariantValueKind::Arbitrary,
+            }),
+            ..
+        }] if root == "data" && value == "foo=a\r\nb"
+    ));
+    for crlf_ok in [
+        "w-[10px\r\n]",
+        "p-[10px\r\n20px]",
+        "[color:red\r\n]",
+        "bg-red-500/[50%\r\n]",
+        "data-[foo=a\r\n]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(crlf_ok, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("valid CRLF `{crlf_ok:?}` failed CURRENT: {e:?}"))
+                .is_some()
+        );
+    }
+    assert!(
+        ds.compile_checked("data-[foo=a\r\nb]:p-4", CapabilityMatrix::CURRENT)
+            .is_err(),
+        "raw newline inside quoted data-* attribute value must fail closed in CURRENT"
+    );
+
+    // 3. `not-[@media/@container ...]` 按 ECMA-262 `trim_js` 与 `FlatValueAst` 精确门禁。
+    for ok_not in [
+        "not-[@media_\u{00A0}not_(width>=1px)]:p-4",
+        "not-[@media_\u{FEFF}not_(width>=1px)]:p-4",
+        "not-[@container_\u{00A0}not_(width>=1px)]:p-4",
+        "not-[@container_\u{FEFF}not_(width>=1px)]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(ok_not, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("JS-trimmed `{ok_not:?}` failed CURRENT: {e:?}"))
+                .is_some()
+        );
+    }
+    for err_not in [
+        "not-[@media_\u{0085}not_(width>=1px)]:p-4",
+        "not-[@container_\u{0085}(width>=1px)]:p-4",
+        "not-[@container_card\x0C(width>=1px)]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(err_not, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "non-JS-whitespace / form-feed container prelude `{err_not:?}` must fail closed in CURRENT"
+        );
+    }
+}
