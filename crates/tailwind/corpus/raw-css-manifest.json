@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "browser": "Chrome/158.0.8127.108",
+  "node": "v26.12.1",
+  "entry_count": 29,
+  "files": {
+    "raw-css.json": {
+      "sha256": "5c8169714de15b73b3a6d8ca6f2a975dc188fa34b3fc2534d1aa705be3ff0996"
+    },
+    "raw-css-spec.mjs": {
+      "sha256": "e55ee6ff88c8fb701612be8e372e87fa3acba2182aeef11d54e384be63bf3bc6"
+    },
+    "generate-raw-css.mjs": {
+      "sha256": "be5b5650ee276fbcbc3cb9e0fece9c8130e8864331a976cecfb0d00037922d80"
+    }
+  },
+  "command": "node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus"
+}

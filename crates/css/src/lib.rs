@@ -1,13 +1,36 @@
-//! `css!` 块的词法单元与块结构扫描。
+//! CSS 语法词汇、受限选择器、符号值、七种 at-rule 与 `css!` 块扫描。
 //!
-//! 本 crate 属于词汇层，不依赖任何 workspace crate。今天它只做两件事：
-//! [`syntax::Token`] 描述 `css!` 块里的词法单元，[`syntax::scan`] 校验块的嵌套
-//! 形状并收集样式规则选择器声明的 class hook。它不解析选择器、值与 at-rule 的
-//! 语义；ADR 0073 分配给本 crate 的值语法、选择器与 at-rule 解析入口在样式引擎
-//! 的步骤 1 落地。`zenui-macro` 在展开期把 `css!` 块的 token 流换算成
-//! [`syntax::Token`] 再扫描；`zenui-style` 的阶段契约用它描述 parse 的输入。
+//! 本 crate 属于词汇层，不依赖任何 workspace crate。
+//!
+//! - [`syntax`] 保留给当前 `zenui-macro` 的展开期块结构扫描（校验块形状并收集
+//!   选择器声明的 class hook；待 S01 后续 PR 切换 `css!` 到统一解析器与能力矩阵后退役）；
+//! - [`lexer`]、[`selector`]、[`value`]、[`at_rule`] 与 [`parser`] 实现统一的 CSS
+//!   解析器：提供 `parse_inline_style`、`parse_stylesheet` 与 `parse_css_tokens`
+//!   （`MacroToken` 空白保留重建），涵盖词法、受限/全量选择器与特异性 `(a, b, c)`、
+//!   符号保留的值语法（含 `var()`、`currentColor`、`url()`、`oklch()`、`color-mix()`、
+//!   `calc()`）以及受支持 at-rule（`@media`、`@container`、`@supports`、
+//!   `@starting-style`、`@keyframes`、`@property`，以及 `FullCascade` 参考档下的 `@layer`）。parse 阶段不读取主题或环境。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod at_rule_tokens;
+mod named_colors;
+mod parser_nesting;
+mod value_calc;
+mod value_calc_type;
+mod value_color;
+
+pub mod at_rule;
+pub mod lexer;
+pub mod parser;
+pub mod selector;
 pub mod syntax;
+pub mod value;
+
+pub use lexer::{MacroToken, MacroTokenKind, ParseError, Span};
+pub use parser::{
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
+    parse_inline_style, parse_stylesheet,
+};
+pub use selector::{SelectorList, SelectorProfile, Specificity};

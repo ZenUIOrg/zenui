@@ -7,7 +7,11 @@ publish.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true
-description = "Pinned Tailwind CSS 4.3.5 reference data for the ZenUI style engine"
+description = "Pinned Tailwind CSS 4.3.5 reference data and frontend for the ZenUI style engine"
+
+[dependencies]
+zenui-css.workspace = true
+zenui-style.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

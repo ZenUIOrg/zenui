@@ -181,15 +181,15 @@ impl Scanner {
                         tokens: block,
                     }) => {
                         let path = at(base, index);
-                        match name.as_str() {
+                        match name.to_ascii_lowercase().as_str() {
                             "media" | "container" | "supports" | "starting-style" => {
                                 self.sheet(block, &path)?
                             }
                             "keyframes" => self.keyframes(block, &path)?,
                             "property" => self.declarations(block, &path)?,
-                            other => {
+                            _ => {
                                 return Err(SyntaxError::new(
-                                    format!("unsupported at-rule `@{other}`"),
+                                    format!("unsupported at-rule `@{name}`"),
                                     at(base, start),
                                 ));
                             }
@@ -633,5 +633,22 @@ mod tests {
         let error = error("@import \"tailwindcss\";");
         assert_eq!(error.message(), "`@import` must have a block");
         assert_eq!(error.path(), [3]);
+    }
+
+    #[test]
+    fn supported_at_rules_are_ascii_case_insensitive() {
+        assert_eq!(
+            hooks(
+                r#"
+                @MEDIA (min-width: 40rem) { .card { color: red; } }
+                @SUPPORTS (DISPLAY: flex) { .flex { display: flex; } }
+                @CONTAINER (width >= 30rem) { .box { padding: 1rem; } }
+                @STARTING-STYLE { .fade { opacity: 0; } }
+                @KEYFRAMES spin { from { opacity: 0; } to { opacity: 1; } }
+                @PROPERTY --x { SYNTAX: "*"; INHERITS: false; INITIAL-VALUE: 10px; }
+                "#,
+            ),
+            ["card", "flex", "box", "fade"],
+        );
     }
 }

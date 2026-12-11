@@ -10,9 +10,13 @@
 |---|---|
 | `spec.mjs` | 语料条目：id、说明、类名、夹具与状态（模式、方向、视口、媒体、伪类、伪元素） |
 | `generate.mjs` | 生成器：执行 Tailwind、驱动浏览器、归因胜者、写出三个入库文件 |
-| `corpus.json` | 全部条目 |
+| `corpus.json` | 全部 Tailwind utilities 语料条目（614 条） |
 | `base.css` | preflight 层；各条目共享 |
-| `manifest.json` | 工具链与入库文件的摘要：Tailwind 版本、commit、包的 integrity、浏览器与 Node 版本、命令模板、条目数与 sha256 |
+| `manifest.json` | 工具链与 Tailwind 语料入库文件的摘要：Tailwind 版本、commit、包的 integrity、浏览器与 Node 版本、命令模板、条目数与 sha256 |
+| `raw-css-spec.mjs` | 原始 `style="…"` 文本与 `css!` 作用域规则语料规范（四原点 `!important` 反转、父子作用域平局、组合符、`@container`/`@media`/`@supports`/`@property`、IACVT、`oklch`/`color-mix`） |
+| `generate-raw-css.mjs` | 原始 CSS 语料生成器：驱动无头 Chrome 写出 `raw-css.json` 与 `raw-css-manifest.json`，支持 `--check` 逐字节复现核对 |
+| `raw-css.json` | Chrome 实测的原始 `style` 与 `css!` 规则语料（29 条） |
+| `raw-css-manifest.json` | 原始 CSS 语料的 Chrome/Node 版本、条目数与 sha256 摘要 |
 
 每条记录带 `id`、`note`、`classes`、`fixture`、`state`（模式、方向、视口、媒体类型、媒体特性、强制伪类、伪元素）、`class_order`（`getClassOrder` 的名次，hook 为 `null`）、`specificity`（命中的规则里每个类名最高的特异性）、`preamble`、`theme`、`css`（utilities 层）、`properties`（`@property` 登记）与 `winners`；`winners` 的每个属性记录 `value`、`winner`（胜出的类）、`matched`（当前状态下规则命中的写入者）与 `affects`，胜出的声明在计算值阶段无效时还有 `invalid_at_computed_value_time`。
 
@@ -39,10 +43,19 @@ cd <tools>
 node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
      --browser <chrome.exe> --out <repo>/crates/tailwind/corpus
 node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
-     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus> --check
+     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus --check
 ```
 
 `--work` 必须在 `--tools` 之内：CLI 按输入文件位置解析 `tailwindcss`。`--check` 重新执行 Tailwind 与浏览器并逐字节比对入库文件，任何差异以非零状态退出。
+
+原始 `style="…"` 与 `css!` 语料只需本机 Chrome：
+
+```sh
+node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus
+node crates/tailwind/corpus/generate-raw-css.mjs --work <work> --browser <chrome.exe> --out crates/tailwind/corpus --check
+```
+
+`manifest.json`（614 条 Tailwind utilities 语料）与 `raw-css-manifest.json`（29 条原始 CSS 语料）各自独立钉住生成时的 Chrome 构建号与 sha256，执行 `--check` 时需匹配对应清单记录的浏览器版本。
 
 可重现性测试 `corpus_reproduces_under_the_pinned_toolchain` 默认忽略；设置 `ZENUI_TAILWIND_TOOLS`、`ZENUI_TAILWIND_WORK`、`ZENUI_TAILWIND_BROWSER` 后运行。其余测试只检查入库文件的形状、内部一致性与证伪用例（特异性反例、源码顺序键、盒模型与继承、设计示例），不需要工具目录。
 

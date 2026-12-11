@@ -20,11 +20,10 @@
 //! [`token`] 登记颜色、间距、圆角、字体、阴影、动效、z 层级、不透明度与
 //! 绘制变换 token，[`theme`] 提供 light/dark/高对比度与自定义主题契约。
 //!
-//! 本 crate 是 Tier 1 公共面，不依赖任何 workspace crate；`zenui-macro` 与
+//! 本 crate 是 Tier 1 公共面，依赖零依赖的 `zenui-css`；`zenui-macro` 与
 //! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇、
-//! token 与主题登记，以及 [`cascade`] 的阶段与原点契约（sheet、驻留句柄与
-//! 四个阶段的输入输出）；不含布局与绘制，parse 与 resolve 不在本 crate 执行
-//! （compose 只做按原点分层与驻留）。
+//! token 与主题登记，以及 [`cascade`] 的阶段、原点、紧凑声明与能力矩阵契约；
+//! 不含布局与绘制，Tailwind 前端留在 `zenui-tailwind`。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

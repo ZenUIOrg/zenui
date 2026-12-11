@@ -1,21 +1,53 @@
-//! 钉住的 Tailwind CSS 4.3.5 参考数据：级联顺序表、主题表、preflight 与语料。
+//! Tailwind CSS 4.3.5 前端与参考数据层。
 //!
-//! 本 crate 是 Tailwind 前端的数据层，属于词汇层，不依赖任何 workspace crate。
-//! 它只提供数据与读取入口，不解析候选，也不参与级联；顺序表、主题表与
-//! preflight 由 `data/extract_tables.py` 从钉住的源码提取，语料由
-//! `corpus/generate.mjs` 用 Tailwind CLI 与无头 Chrome 生成。升级 Tailwind 时
-//! 重新生成两者并跑语料。
+//! 本 crate 负责 Tailwind 语法到 CSS 声明与排序键的前端展开，依赖 `zenui-css` 与
+//! `zenui-style`（读取能力矩阵），绝不反向侵入 `zenui-style` 的级联引擎核心：
+//! - 语法展开层（`FullCascade`）完整覆盖钉住的 Tailwind CSS 4.3.5 全部 **1,201 个注册键**
+//!   （`889` 纯静态表项 + `container` + `245` 正功能根 + `70` 负功能根，含 `4` 组同名静态/功能叠加键）
+//!   以及全部 **127 个 `--tw-*` `@property` 定义**，并保留与上游同构的 1:N 发射模型
+//!   （[`utility::CompiledEmission`] / [`utility::OrderedEmission`]）；
+//! - 渲染器准入由 [`zenui_style::cascade::CapabilityMatrix::CURRENT`] 统一把关，将工具诚实分类为
+//!   `Supported` / `Deferred` / `Unsupported`，不在语法展开层静默吞掉合法 Tailwind 工具类。
 //!
-//! 数据的出处是表头里的 commit、源文件与 sha256；仓库内的测试只断言表的内部
-//! 不变量，重新提取与比对由脚本完成（参考克隆在仓库之外）。
+//! 模块划分：
+//! - [`tables`]：钉住的 Tailwind 4.3.5 静态工具表、顺序表、主题表、preflight 与参考向量；
+//! - [`order`]：八套判定表的 Rust 比较器实现（自然比较、断点比较、变体比较、
+//!   变体名次、变体位掩码、属性排序键与规则排序）；
+//! - [`candidate`]：候选类名与变体链解析器；
+//! - [`properties`]：全部 127 个 `--tw-*` `@property` 登记表；
+//! - [`utility`]：`DesignSystem`、工具展开、多候选级联发射与能力矩阵准入校验。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod candidate;
+mod compile_util;
+mod ecma;
+pub mod order;
+pub mod properties;
 pub mod tables;
+pub mod utility;
+mod utility_capability;
+mod utility_capability_slots;
+mod value_ast;
 
 #[cfg(test)]
 pub(crate) mod digest;
 
 #[cfg(test)]
 mod corpus;
+
+#[cfg(test)]
+mod frontend_regression_extra_tests;
+#[cfg(test)]
+mod frontend_regression_tests;
+
+#[cfg(test)]
+mod frontend_gate_extra_tests;
+#[cfg(test)]
+mod frontend_gate_tests;
+
+#[cfg(test)]
+mod frontend_corpus_tests;
+#[cfg(test)]
+mod frontend_tests;

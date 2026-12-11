@@ -14,8 +14,29 @@
 //! components 原点，调用方 class 留在 utilities 原点，inline 声明留在 inline
 //! 原点，胜者由 resolve 按级联键顺序遍历决定。
 //!
-//! 当前交付是契约与宏原型：sheet 携带来源与 `css!` 选择器声明的 class hook，
-//! 规则本身尚未解析；事实、继承、环境与计算样式在引擎核心落地前是不透明占位。
+//! 本模块同时提供紧凑 `Copy + Eq` 声明表示（[`PropertyId`]、[`Value`]、[`Decl`]）
+//! 以及声明式能力矩阵（[`CapabilityMatrix`]），把「全量级联语料核对」与「当前
+//! 生产渲染器准入」清晰隔开。
+
+pub mod capability;
+mod capability_calc;
+mod capability_color;
+mod capability_conditions;
+mod capability_images;
+mod capability_motion;
+mod capability_paint;
+mod capability_values;
+pub mod property;
+pub mod value;
+
+pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
+pub use property::{
+    CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
+};
+pub use value::{
+    CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
+    DeclParseError, F32Bits, NamedColorId, Value, ValuePoolId,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -162,8 +183,9 @@ pub enum ParseInput<'a> {
 
 /// 一张样式表：parse 阶段的输出，compose 阶段的输入之一。
 ///
-/// 引擎核心落地前，sheet 只携带来源与 `css!` 选择器声明的 class hook，规则
-/// 本身尚未解析。
+/// S01 PR 1 阶段统一解析器（`zenui-css`）与紧凑声明模型（`Decl`/`Value`）已就绪；
+/// 现有 `view!`/`css!` 宏尚未切换过来，因此 `Sheet` 仍暂存来源与 `css!` 声明的
+/// class hook，待 S01 后续 `resolve` 与宏切换 PR 将已排序的 `Rule` 列表接入此处。
 #[derive(Clone, Copy, Debug)]
 pub struct Sheet {
     source: SheetSource,
@@ -316,8 +338,9 @@ impl fmt::Debug for SheetRef {
 
 /// inline 原点的一条声明。
 ///
-/// 引擎核心落地前，属性与取值沿用类型化样式词表；`style="…"` 文本在解析器
-/// 落地后进入同一类型。
+/// S01 PR 1 阶段仍保留类型化 `Property`/`StyleValue` 入口；待 S01 后续 `resolve` 与
+/// 作者面切换 PR 接入 `zenui-css::parse_inline_style` 后，`style="…"` 文本将直接产出
+/// 统一的 [`Decl`] 声明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InlineDecl {
     property: Property,
@@ -716,5 +739,7 @@ impl<'a> AnimateInput<'a> {
     }
 }
 
+#[cfg(test)]
+mod capability_tests;
 #[cfg(test)]
 mod tests;
