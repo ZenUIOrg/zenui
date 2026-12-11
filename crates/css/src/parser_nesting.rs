@@ -2,24 +2,92 @@
 
 use crate::lexer::ParseError;
 use crate::selector::{
-    Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
-    SimpleSelector, selector_contains_pseudo_element,
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, RelativeSelector,
+    SelectorList, SimpleSelector, selector_contains_pseudo_element,
 };
 
+fn pseudo_element_has_nesting(pe: &PseudoElement) -> bool {
+    match pe {
+        PseudoElement::Slotted(inner) => compound_has_nesting(inner),
+        PseudoElement::Chained(first, second) => {
+            pseudo_element_has_nesting(first) || pseudo_element_has_nesting(second)
+        }
+        PseudoElement::Before
+        | PseudoElement::After
+        | PseudoElement::Placeholder
+        | PseudoElement::Selection
+        | PseudoElement::Other(_) => false,
+    }
+}
+
+fn pseudo_class_has_nesting(pc: &PseudoClass) -> bool {
+    match pc {
+        PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Not(list)
+        | PseudoClass::NthChildOf(_, list)
+        | PseudoClass::NthLastChildOf(_, list) => list.iter().any(complex_has_nesting),
+        PseudoClass::Has(rels) => rels.iter().any(|r| complex_has_nesting(&r.selector)),
+        PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+            compound_has_nesting(inner)
+        }
+        PseudoClass::Hover
+        | PseudoClass::Focus
+        | PseudoClass::FocusVisible
+        | PseudoClass::FocusWithin
+        | PseudoClass::Active
+        | PseudoClass::Disabled
+        | PseudoClass::Enabled
+        | PseudoClass::Checked
+        | PseudoClass::Indeterminate
+        | PseudoClass::PlaceholderShown
+        | PseudoClass::Autofill
+        | PseudoClass::Optional
+        | PseudoClass::Required
+        | PseudoClass::Valid
+        | PseudoClass::Invalid
+        | PseudoClass::UserValid
+        | PseudoClass::UserInvalid
+        | PseudoClass::InRange
+        | PseudoClass::OutOfRange
+        | PseudoClass::ReadOnly
+        | PseudoClass::Empty
+        | PseudoClass::Target
+        | PseudoClass::Visited
+        | PseudoClass::Inert
+        | PseudoClass::Open
+        | PseudoClass::PopoverOpen
+        | PseudoClass::Vendor(_)
+        | PseudoClass::Default
+        | PseudoClass::Scope
+        | PseudoClass::Root
+        | PseudoClass::Host
+        | PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::NthChild(_)
+        | PseudoClass::NthLastChild(_)
+        | PseudoClass::NthOfType(_)
+        | PseudoClass::NthLastOfType(_)
+        | PseudoClass::Dir(_) => false,
+    }
+}
+
 fn compound_has_nesting(comp: &CompoundSelector) -> bool {
+    if comp
+        .pseudo_element
+        .as_ref()
+        .is_some_and(pseudo_element_has_nesting)
+    {
+        return true;
+    }
     comp.simples.iter().any(|s| match s {
         SimpleSelector::Nesting => true,
-        SimpleSelector::PseudoClass(
-            PseudoClass::Is(list)
-            | PseudoClass::Where(list)
-            | PseudoClass::Not(list)
-            | PseudoClass::NthChildOf(_, list)
-            | PseudoClass::NthLastChildOf(_, list),
-        ) => list.iter().any(complex_has_nesting),
-        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
-            rels.iter().any(|r| complex_has_nesting(&r.selector))
-        }
-        _ => false,
+        SimpleSelector::PseudoClass(pc) => pseudo_class_has_nesting(pc),
+        SimpleSelector::Class(_) | SimpleSelector::Id(_) | SimpleSelector::Attribute(_) => false,
     })
 }
 
@@ -27,7 +95,7 @@ fn complex_has_nesting(sel: &ComplexSelector) -> bool {
     compound_has_nesting(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_nesting(c))
 }
 
-fn list_has_nesting(list: &SelectorList) -> bool {
+pub(crate) fn list_has_nesting(list: &SelectorList) -> bool {
     list.selectors.iter().any(complex_has_nesting)
 }
 
@@ -43,28 +111,95 @@ fn count_complex_nodes(sel: &ComplexSelector) -> usize {
     n
 }
 
+fn count_pseudo_element_nodes(pe: &PseudoElement) -> usize {
+    match pe {
+        PseudoElement::Slotted(inner) => count_compound_nodes(inner),
+        PseudoElement::Chained(first, second) => {
+            count_pseudo_element_nodes(first).saturating_add(count_pseudo_element_nodes(second))
+        }
+        PseudoElement::Before
+        | PseudoElement::After
+        | PseudoElement::Placeholder
+        | PseudoElement::Selection
+        | PseudoElement::Other(_) => 0,
+    }
+}
+
+fn count_pseudo_class_nodes(pc: &PseudoClass) -> usize {
+    match pc {
+        PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Not(list)
+        | PseudoClass::NthChildOf(_, list)
+        | PseudoClass::NthLastChildOf(_, list) => list
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(count_complex_nodes(c))),
+        PseudoClass::Has(rels) => rels.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(count_complex_nodes(&r.selector))
+        }),
+        PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+            count_compound_nodes(inner)
+        }
+        PseudoClass::Hover
+        | PseudoClass::Focus
+        | PseudoClass::FocusVisible
+        | PseudoClass::FocusWithin
+        | PseudoClass::Active
+        | PseudoClass::Disabled
+        | PseudoClass::Enabled
+        | PseudoClass::Checked
+        | PseudoClass::Indeterminate
+        | PseudoClass::PlaceholderShown
+        | PseudoClass::Autofill
+        | PseudoClass::Optional
+        | PseudoClass::Required
+        | PseudoClass::Valid
+        | PseudoClass::Invalid
+        | PseudoClass::UserValid
+        | PseudoClass::UserInvalid
+        | PseudoClass::InRange
+        | PseudoClass::OutOfRange
+        | PseudoClass::ReadOnly
+        | PseudoClass::Empty
+        | PseudoClass::Target
+        | PseudoClass::Visited
+        | PseudoClass::Inert
+        | PseudoClass::Open
+        | PseudoClass::PopoverOpen
+        | PseudoClass::Vendor(_)
+        | PseudoClass::Default
+        | PseudoClass::Scope
+        | PseudoClass::Root
+        | PseudoClass::Host
+        | PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::NthChild(_)
+        | PseudoClass::NthLastChild(_)
+        | PseudoClass::NthOfType(_)
+        | PseudoClass::NthLastOfType(_)
+        | PseudoClass::Dir(_) => 0,
+    }
+}
+
 fn count_compound_nodes(comp: &CompoundSelector) -> usize {
     let mut n = 1usize;
     for s in &comp.simples {
         match s {
-            SimpleSelector::PseudoClass(
-                PseudoClass::Is(list)
-                | PseudoClass::Where(list)
-                | PseudoClass::Not(list)
-                | PseudoClass::NthChildOf(_, list)
-                | PseudoClass::NthLastChildOf(_, list),
-            ) => {
-                for c in list {
-                    n = n.saturating_add(count_complex_nodes(c));
-                }
+            SimpleSelector::PseudoClass(pc) => {
+                n = n.saturating_add(count_pseudo_class_nodes(pc));
             }
-            SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
-                for r in rels {
-                    n = n.saturating_add(count_complex_nodes(&r.selector));
-                }
-            }
-            _ => {}
+            SimpleSelector::Nesting
+            | SimpleSelector::Class(_)
+            | SimpleSelector::Id(_)
+            | SimpleSelector::Attribute(_) => {}
         }
+    }
+    if let Some(pe) = &comp.pseudo_element {
+        n = n.saturating_add(count_pseudo_element_nodes(pe));
     }
     n
 }
@@ -411,15 +546,14 @@ fn replace_nesting_in_compound(
 }
 
 fn replace_nesting_in_pseudo_element(
-    pe: &crate::selector::PseudoElement,
+    pe: &PseudoElement,
     parent: &SelectorList,
     parent_cost: usize,
     use_where: bool,
     replaced: &mut bool,
     remaining: &mut usize,
     offset: usize,
-) -> Result<crate::selector::PseudoElement, ParseError> {
-    use crate::selector::PseudoElement;
+) -> Result<PseudoElement, ParseError> {
     match pe {
         PseudoElement::Slotted(inner) => Ok(PseudoElement::Slotted(Box::new(
             replace_nesting_in_compound(
@@ -469,7 +603,25 @@ mod tests {
             .any(|sel| selector_contains_pseudo_element(sel) || complex_has_nested_pe_in_is(sel))
     }
 
+    fn pseudo_element_has_nested_pe_in_is(pe: &crate::selector::PseudoElement) -> bool {
+        match pe {
+            crate::selector::PseudoElement::Slotted(inner) => compound_has_nested_pe_in_is(inner),
+            crate::selector::PseudoElement::Chained(first, second) => {
+                pseudo_element_has_nested_pe_in_is(first)
+                    || pseudo_element_has_nested_pe_in_is(second)
+            }
+            _ => false,
+        }
+    }
+
     fn compound_has_nested_pe_in_is(comp: &CompoundSelector) -> bool {
+        if comp
+            .pseudo_element
+            .as_ref()
+            .is_some_and(pseudo_element_has_nested_pe_in_is)
+        {
+            return true;
+        }
         comp.simples.iter().any(|s| match s {
             SimpleSelector::PseudoClass(
                 PseudoClass::Is(list)
@@ -482,6 +634,9 @@ mod tests {
                 selector_contains_pseudo_element(&r.selector)
                     || complex_has_nested_pe_in_is(&r.selector)
             }),
+            SimpleSelector::PseudoClass(
+                PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner),
+            ) => compound_has_nested_pe_in_is(inner),
             _ => false,
         })
     }
@@ -578,5 +733,40 @@ mod tests {
         let sheet = parse_stylesheet(&css, SelectorProfile::FullCascade).unwrap();
         assert_eq!(sheet.rules.len(), 1);
         assert_eq!(sheet.hooks.len(), 600);
+    }
+
+    #[test]
+    fn top_level_and_nested_scoping_selectors_desugar_and_enforce_node_budget() {
+        for css in [
+            ":host(&) { color: red; }",
+            ":host-context(&) { color: red; }",
+            "::slotted(&) { color: red; }",
+            "::slotted(&)::before { color: red; }",
+        ] {
+            let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+                .unwrap_or_else(|e| panic!("`{css}` should parse: {e}"));
+            assert_eq!(sheet.rules.len(), 1, "`{css}` should emit one rule");
+            let ParsedRule::Style { selector, .. } = &sheet.rules[0] else {
+                panic!("expected style rule for `{css}`");
+            };
+            assert!(
+                !super::list_has_nesting(selector),
+                "`{css}` must not leak unresolved `&`"
+            );
+        }
+
+        // 嵌套 `:host(&&&&)` / `:host-context(&&&&)` 及叶节点 `::slotted(&&&&)` 指数级展开受 `MAX_DESUGARED_SELECTOR_NODES` 硬预算截断，防止 OOM。
+        let host_bomb = ".a { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { color: red; } } } } } }";
+        let host_ctx_bomb = ".a { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { color: red; } } } } } }";
+        let slotted_leaf_bomb = ".a { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { ::slotted(&&&&) { color: red; } } } } } }";
+        for bomb in [host_bomb, host_ctx_bomb, slotted_leaf_bomb] {
+            let err = parse_stylesheet(bomb, SelectorProfile::FullCascade)
+                .expect_err("exponential scoping nesting must hit node budget");
+            assert!(
+                err.message().contains("maximum node budget"),
+                "unexpected error for `{bomb}`: {}",
+                err.message()
+            );
+        }
     }
 }

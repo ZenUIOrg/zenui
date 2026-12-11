@@ -953,14 +953,27 @@ pub(crate) fn eval_scale(
             _ => None,
         }
     };
-    let sx = parse_one(&items[0])?;
+    let norm = |v: f64| {
+        if v.is_nan() {
+            0.0
+        } else if v.is_infinite() {
+            if v.is_sign_positive() {
+                f64::MAX
+            } else {
+                -f64::MAX
+            }
+        } else {
+            v
+        }
+    };
+    let sx = norm(parse_one(&items[0])?);
     let sy = if let Some(s) = items.get(1) {
-        parse_one(s)?
+        norm(parse_one(s)?)
     } else {
         sx
     };
     let sz_opt = if let Some(s) = items.get(2) {
-        Some(parse_one(s)?)
+        Some(norm(parse_one(s)?))
     } else {
         None
     };
@@ -973,7 +986,7 @@ pub(crate) fn eval_scale(
             format_css_number(sy),
             format_css_number(sz)
         )
-    } else if (sx - sy).abs() < 1e-6 {
+    } else if sx == sy || (sx - sy).abs() < 1e-6 {
         format_css_number(sx)
     } else {
         format!("{} {}", format_css_number(sx), format_css_number(sy))

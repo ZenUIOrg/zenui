@@ -264,6 +264,7 @@ impl<'a> CustomResolver<'a> {
                         );
                     }
                     StepOutcome::Invalid => {
+                        self.missing_theme_causes.remove(&id);
                         self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                         self.wake_completed_pending(
                             id,
@@ -306,9 +307,7 @@ impl<'a> CustomResolver<'a> {
                 );
                 self.cycle_broken.insert(id);
                 self.winning_source_raw.remove(&id);
-                self.deferred_color_scheme.remove(&id);
-                self.deferred_font_rel.remove(&id);
-                self.deferred_lh_rel.remove(&id);
+                self.clear_deferred(id);
                 self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
                 self.wake_completed_pending(
                     id,
@@ -430,9 +429,8 @@ impl<'a> CustomResolver<'a> {
         );
 
         let mut iacvt = false;
-        self.deferred_color_scheme.remove(&id);
-        self.deferred_font_rel.remove(&id);
-        self.deferred_lh_rel.remove(&id);
+        self.missing_theme_causes.remove(&id);
+        self.clear_deferred(id);
         let state = if let Some(idx) = win_idx {
             let winner = &filtered[idx];
             self.winner_layers
@@ -571,9 +569,8 @@ impl<'a> CustomResolver<'a> {
         from_theme: bool,
     ) -> Result<(), ResolveError> {
         if let Some(kw) = parse_single_wide_keyword(next_raw) {
-            self.deferred_color_scheme.remove(&id);
-            self.deferred_font_rel.remove(&id);
-            self.deferred_lh_rel.remove(&id);
+            self.missing_theme_causes.remove(&id);
+            self.clear_deferred(id);
             match kw {
                 CssWideKeyword::Initial => {
                     self.winning_source_raw.remove(&id);
@@ -758,6 +755,12 @@ impl<'a> CustomResolver<'a> {
             .collect()
     }
 
+    pub(super) fn clear_deferred(&mut self, id: CustomPropId) {
+        self.deferred_color_scheme.remove(&id);
+        self.deferred_font_rel.remove(&id);
+        self.deferred_lh_rel.remove(&id);
+    }
+
     fn mark_pending_iacvt(
         &mut self,
         id: CustomPropId,
@@ -765,6 +768,7 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) {
+        self.clear_deferred(id);
         let def = self.prop_defs.get(&id).cloned();
         let fallback = if from_theme {
             self.resolve_initial_value(id, def.as_ref())
@@ -810,13 +814,15 @@ impl<'a> CustomResolver<'a> {
             let needs_lh = contains_lh_unit(&substituted)
                 || (self.facts.is_root() && contains_rlh_unit(&substituted));
             if let (Some(calc), Some(color)) = (override_calc, override_color) {
-                if !self.line_height_finalized && needs_lh {
-                    self.deferred_lh_rel.insert(id);
-                } else if !self.font_size_finalized && contains_font_relative_unit(&substituted) {
-                    self.deferred_font_rel.insert(id);
-                }
                 return match validate_syntax_value(&d.syntax, &substituted, calc, color) {
                     Some(typed) => {
+                        if !self.line_height_finalized && needs_lh {
+                            self.deferred_lh_rel.insert(id);
+                        } else if !self.font_size_finalized
+                            && contains_font_relative_unit(&substituted)
+                        {
+                            self.deferred_font_rel.insert(id);
+                        }
                         self.update_font_size_unscaled(
                             id,
                             &typed,
@@ -929,7 +935,9 @@ impl<'a> CustomResolver<'a> {
         let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
-        if let Some(missing) = self.missing_theme_causes.get(&cid) {
+        if self.env.strict_theme_tokens
+            && let Some(missing) = self.missing_theme_causes.get(&cid)
+        {
             return CustomLookup::Missing(missing.clone());
         }
         match self.states.get(&cid) {
@@ -1057,7 +1065,11 @@ impl<'a> CustomResolver<'a> {
     }
 
     /// `@property` `initial-value` 始终按初始配色方案（`ColorSchemePref::Light`）求值 `light-dark(...)`。
-    fn validate_typed_initial(&self, syntax: &PropertySyntax, raw: &str) -> Option<String> {
+    pub(super) fn validate_typed_initial(
+        &self,
+        syntax: &PropertySyntax,
+        raw: &str,
+    ) -> Option<String> {
         let calc = self.default_typed_calc();
         let color_ctx = ColorEvalCtx {
             current_color: EvaluatedColor::from_rgba8(self.inherited.color),
@@ -1080,7 +1092,9 @@ impl<'a> CustomResolver<'a> {
         let Ok(PropertyId::Custom(id)) = PropertyId::try_from_css_name(name) else {
             return VarLookup::Missing(name.to_owned());
         };
-        if let Some(missing) = self.missing_theme_causes.get(&id) {
+        if self.env.strict_theme_tokens
+            && let Some(missing) = self.missing_theme_causes.get(&id)
+        {
             return VarLookup::Missing(missing.clone());
         }
         match self.states.get(&id) {

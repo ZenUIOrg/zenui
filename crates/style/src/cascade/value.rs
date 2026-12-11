@@ -1027,8 +1027,8 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     let mut prev_tok: Option<&zenui_css::lexer::CssToken> = None;
     for tok in &tokens[first..=last] {
         if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
-            if !out.ends_with(' ') {
-                out.push(' ');
+            if !matches!(prev_tok, Some(zenui_css::lexer::CssToken::Whitespace)) {
+                out.push_str(&raw_value[tok.span.offset..tok.span.offset + tok.span.len]);
             }
             prev_tok = Some(&tok.token);
         } else {

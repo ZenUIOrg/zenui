@@ -6,7 +6,9 @@ use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
-use super::capability_calc::space_items;
+use super::capability_calc::{
+    is_angle_unit, is_frequency_unit, is_resolution_unit, is_time_unit, space_items,
+};
 use super::capability_images::{is_full_cascade_image_value, is_url_value};
 use super::decl_validate::{
     comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, is_lp,
@@ -117,10 +119,9 @@ pub(super) fn is_valid_filter_list(v: &CssValue) -> bool {
         })
 }
 
-/// 判断 `calc()` 表达式是否包含依赖元素/视口/容器/百分比基数的上下文相关单位。
+/// 判断 `calc()` 表达式是否包含依赖元素/视口/容器的上下文相关单位（纯百分比与绝对单位/角度/时间/分辨率/频率均可在静态上下文独立折叠）。
 fn calc_has_context_dependent_unit(expr: &CalcExpr) -> bool {
     match expr {
-        CalcExpr::Percentage(_) => true,
         CalcExpr::Dimension { unit, .. } => {
             let is_abs_len = matches!(unit, Unit::Px | Unit::Pt)
                 || matches!(
@@ -130,13 +131,16 @@ fn calc_has_context_dependent_unit(expr: &CalcExpr) -> bool {
                         "cm" | "mm" | "q" | "in" | "pc"
                     )
                 );
-            let is_angle_or_time = matches!(
-                unit,
-                Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
-            );
-            !is_abs_len && !is_angle_or_time
+            let is_abs_other = is_angle_unit(unit)
+                || is_time_unit(unit)
+                || is_resolution_unit(unit)
+                || is_frequency_unit(unit);
+            !is_abs_len && !is_abs_other
         }
-        CalcExpr::Number(_) | CalcExpr::Const(_) | CalcExpr::Var { .. } => false,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Percentage(_)
+        | CalcExpr::Var { .. } => false,
         CalcExpr::Neg(inner) => calc_has_context_dependent_unit(inner),
         CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
             calc_has_context_dependent_unit(a) || calc_has_context_dependent_unit(b)
@@ -532,21 +536,11 @@ pub(super) fn is_valid_grid_line(v: &CssValue, raw_value: Option<&str>) -> bool 
                 || ((is_grid_line_int(a, true) || is_grid_line_ident(a)) && kw(b, &["span"]))
         }
         [a, b, c] => {
-            let mut spans = 0usize;
-            let mut ints = 0usize;
-            let mut idents = 0usize;
-            for item in [a, b, c] {
-                if kw(item, &["span"]) {
-                    spans += 1;
-                } else if is_grid_line_int(item, true) {
-                    ints += 1;
-                } else if is_grid_line_ident(item) {
-                    idents += 1;
-                } else {
-                    return false;
-                }
-            }
-            spans == 1 && ints == 1 && idents == 1
+            let pair_ok = |x: &CssValue, y: &CssValue| {
+                (is_grid_line_int(x, true) && is_grid_line_ident(y))
+                    || (is_grid_line_ident(x) && is_grid_line_int(y, true))
+            };
+            (kw(a, &["span"]) && pair_ok(b, c)) || (pair_ok(a, b) && kw(c, &["span"]))
         }
         _ => false,
     }

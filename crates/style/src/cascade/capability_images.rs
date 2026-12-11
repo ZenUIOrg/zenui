@@ -5,12 +5,12 @@
 //! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变使用精确位掩码 NFA 追踪跨 `var()`
 //! 前奏相位与色标状态，并在任意嵌套深度禁止 `image-set()` 嵌套自身。
 
-use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod, Unit};
+use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod};
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, is_angle_value, is_color_value, is_finite_calc_expected,
     is_length_percentage, is_non_negative_length_percentage, is_non_negative_length_value,
-    space_items,
+    is_resolution_unit, space_items,
 };
 use super::capability_paint::is_valid_position;
 
@@ -18,14 +18,21 @@ pub(super) fn is_url_value(v: &CssValue) -> bool {
     matches!(v, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
 }
 
-fn is_resolution_value(v: &CssValue) -> bool {
-    matches!(
-        v,
-        CssValue::Dimension { value, unit: Unit::Other(u) }
-            if value.is_finite()
-                && *value >= 0.0
-                && matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
-    )
+fn is_resolution_value_with(v: &CssValue, full_cascade: bool) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            value.is_finite() && *value >= 0.0 && is_resolution_unit(unit)
+        }
+        CssValue::Calc(expr) => {
+            if full_cascade {
+                super::calc_eval::eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                    .is_some_and(|q| q.to_dppx().is_some())
+            } else {
+                is_finite_calc_expected(expr, CalcExpected::Resolution)
+            }
+        }
+        _ => false,
+    }
 }
 
 fn is_gradient_angle_with(v: &CssValue, full_cascade: bool) -> bool {
@@ -379,7 +386,7 @@ fn is_valid_image_set_option_with(
     let mut saw_res = false;
     let mut saw_type = false;
     for extra in rest {
-        if is_resolution_value(extra) && !saw_res {
+        if is_resolution_value_with(extra, full_cascade) && !saw_res {
             saw_res = true;
         } else if is_image_set_type_fn(extra, allow_deferred_src) && !saw_type {
             saw_type = true;
@@ -976,7 +983,7 @@ fn is_valid_var_image_set_option(arg: &CssValue) -> bool {
                     return false;
                 }
                 saw_src = true;
-            } else if is_resolution_value(tok) {
+            } else if is_resolution_value_with(tok, false) {
                 if saw_res || (!preceded_by_var && pos == 0) {
                     return false;
                 }

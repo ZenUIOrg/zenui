@@ -1325,28 +1325,9 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
 
     // CSS Nesting Level 1 相对嵌套选择器（`>`/`+`/`~`）与顶层 `&` 脱糖（与 Chrome 158 一致，
     // 顶层 `&` 脱糖为 `:where(:scope)` 且特异度 `(0, 0, 0)`，确保输出 `ParsedSheet` 不残留未解 `&`）。
-    fn compound_has_nesting(c: &crate::selector::CompoundSelector) -> bool {
-        c.simples.iter().any(|s| match s {
-            crate::selector::SimpleSelector::Nesting => true,
-            crate::selector::SimpleSelector::PseudoClass(
-                crate::selector::PseudoClass::Is(list)
-                | crate::selector::PseudoClass::Where(list)
-                | crate::selector::PseudoClass::Not(list),
-            ) => list.iter().any(complex_has_nesting),
-            crate::selector::SimpleSelector::PseudoClass(crate::selector::PseudoClass::Has(
-                rels,
-            )) => rels.iter().any(|r| complex_has_nesting(&r.selector)),
-            _ => false,
-        })
-    }
-    fn complex_has_nesting(sel: &crate::selector::ComplexSelector) -> bool {
-        compound_has_nesting(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_nesting(c))
-    }
     fn sheet_has_unresolved_nesting(sheet: &ParsedSheet) -> bool {
         sheet.rules.iter().any(|r| match r {
-            ParsedRule::Style { selector, .. } => {
-                selector.selectors.iter().any(complex_has_nesting)
-            }
+            ParsedRule::Style { selector, .. } => crate::parser_nesting::list_has_nesting(selector),
             _ => false,
         })
     }

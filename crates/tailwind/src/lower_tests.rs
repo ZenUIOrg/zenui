@@ -1242,4 +1242,16 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
             slots_out.conflicts
         );
     }
+
+    // 6. `details-content:not-open:p-4` 下沉为 `::details-content:not(:is([open], :popover-open, :open))`，
+    //    在样式表宽容模式下经 `:not()` 透传尾随策略正常解析并保留规则。
+    let dc_out = ds
+        .lower_candidates(&["details-content:not-open:p-4"])
+        .expect("details-content:not-open:p-4 must lower cleanly");
+    assert!(dc_out.unknown.is_empty());
+    assert_eq!(
+        dc_out.sheet.rule_count(),
+        1,
+        "lowered sheet must retain details-content:not-open:p-4 rule"
+    );
 }

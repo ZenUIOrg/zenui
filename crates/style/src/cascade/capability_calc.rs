@@ -26,6 +26,8 @@ pub(super) enum CalcExpected {
     AnglePercentage,
     /// 时间（如 `transition-duration`、`transition` 简写中的时长）。
     Time,
+    /// 分辨率（如 `@property <resolution>`、`image-set()`）。
+    Resolution,
     /// 纯百分比（如 `color-mix()` 混合比例）。
     Percentage,
 }
@@ -39,6 +41,7 @@ enum CalcType {
     Angle,
     AnglePercentage,
     Time,
+    Resolution,
     /// 含 `var(...)`，具体单位在 resolve 阶段展开后确定。
     Dynamic,
 }
@@ -86,6 +89,7 @@ fn matches_expected(ty: CalcType, expected: CalcExpected) -> bool {
             CalcType::Angle | CalcType::Percentage | CalcType::AnglePercentage | CalcType::Dynamic
         ),
         CalcExpected::Time => matches!(ty, CalcType::Time | CalcType::Dynamic),
+        CalcExpected::Resolution => matches!(ty, CalcType::Resolution | CalcType::Dynamic),
         CalcExpected::Percentage => matches!(ty, CalcType::Percentage | CalcType::Dynamic),
     }
 }
@@ -99,6 +103,7 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
         (T::Length, T::Length) => Some(T::Length),
         (T::Angle, T::Angle) => Some(T::Angle),
         (T::Time, T::Time) => Some(T::Time),
+        (T::Resolution, T::Resolution) => Some(T::Resolution),
         (T::Length, T::Percentage)
         | (T::Percentage, T::Length)
         | (T::LengthPercentage, T::Length | T::Percentage | T::LengthPercentage)
@@ -121,6 +126,8 @@ enum ConstUnit<'a> {
     AngleDeg,
     /// 时间，统一换算至 `ms`（覆盖 `ms`/`s`）。
     TimeMs,
+    /// 分辨率，统一换算至 `dppx`（覆盖 `dppx`/`x`/`dpi`/`dpcm`）。
+    ResDppx,
     /// 相对长度（`rem`/`em`/`vw` 等），仅同单位之间静态折叠。
     Relative(&'a Unit),
 }
@@ -131,7 +138,8 @@ impl PartialEq for ConstUnit<'_> {
             (Self::Percent, Self::Percent)
             | (Self::AbsLenPx, Self::AbsLenPx)
             | (Self::AngleDeg, Self::AngleDeg)
-            | (Self::TimeMs, Self::TimeMs) => true,
+            | (Self::TimeMs, Self::TimeMs)
+            | (Self::ResDppx, Self::ResDppx) => true,
             (Self::Relative(a), Self::Relative(b)) => a.as_str().eq_ignore_ascii_case(b.as_str()),
             _ => false,
         }
@@ -159,6 +167,13 @@ fn canonical_dim<'a>(value: f64, unit: &'a Unit) -> (f64, ConstUnit<'a>) {
         Unit::Grad => (value * 0.9, ConstUnit::AngleDeg),
         Unit::Ms => (value, ConstUnit::TimeMs),
         Unit::S => (value * 1000.0, ConstUnit::TimeMs),
+        Unit::Other(u) if u.eq_ignore_ascii_case("dppx") || u.eq_ignore_ascii_case("x") => {
+            (value, ConstUnit::ResDppx)
+        }
+        Unit::Other(u) if u.eq_ignore_ascii_case("dpi") => (value / 96.0, ConstUnit::ResDppx),
+        Unit::Other(u) if u.eq_ignore_ascii_case("dpcm") => {
+            (value * (2.54 / 96.0), ConstUnit::ResDppx)
+        }
         other => (value, ConstUnit::Relative(other)),
     }
 }
@@ -365,6 +380,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
                 Some(T::Angle)
             } else if is_time_unit(unit) {
                 Some(T::Time)
+            } else if is_resolution_unit(unit) {
+                Some(T::Resolution)
             } else {
                 None
             }
@@ -485,6 +502,20 @@ pub(super) fn is_angle_unit(unit: &Unit) -> bool {
 
 pub(super) fn is_time_unit(unit: &Unit) -> bool {
     matches!(unit, Unit::S | Unit::Ms)
+}
+
+pub(super) fn is_resolution_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Other(u) if matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
+    )
+}
+
+pub(super) fn is_frequency_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Other(u) if matches!(u.to_ascii_lowercase().as_str(), "hz" | "khz")
+    )
 }
 
 pub(super) fn is_angle_value(v: &CssValue) -> bool {

@@ -18,10 +18,10 @@ use super::calc_eval::{
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
-    CalcExpected, as_ident_lower, check_calc_type, is_angle_value, is_color_value,
-    is_finite_calc_expected, is_finite_number, is_length_percentage, is_length_value,
-    is_non_negative_length_value, is_number_or_percentage, top_level_numbers_are_integers,
-    value_contains_var,
+    CalcExpected, as_ident_lower, check_calc_type, is_angle_unit, is_angle_value, is_color_value,
+    is_finite_calc_expected, is_finite_number, is_frequency_unit, is_length_percentage,
+    is_length_value, is_non_negative_length_value, is_number_or_percentage, is_resolution_unit,
+    is_time_unit, top_level_numbers_are_integers, value_contains_var,
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
@@ -227,14 +227,15 @@ fn is_computationally_independent_length_unit(unit: &Unit) -> bool {
     is_absolute_length_unit(unit) || is_viewport_length_unit(unit)
 }
 
+fn is_context_free_non_length_unit(unit: &Unit) -> bool {
+    is_angle_unit(unit) || is_time_unit(unit) || is_resolution_unit(unit) || is_frequency_unit(unit)
+}
+
 fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
     match expr {
         CalcExpr::Dimension { unit, .. } => {
             !is_computationally_independent_length_unit(unit)
-                && !matches!(
-                    unit,
-                    Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
-                )
+                && !is_context_free_non_length_unit(unit)
         }
         CalcExpr::Number(_)
         | CalcExpr::Const(_)
@@ -266,17 +267,7 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
         CssValue::Wide(_) => false,
         CssValue::Dimension { unit, .. } => {
             is_computationally_independent_length_unit(unit)
-                || matches!(
-                    unit,
-                    Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn | Unit::S | Unit::Ms
-                )
-                || matches!(
-                    unit,
-                    Unit::Other(u) if matches!(
-                        u.to_ascii_lowercase().as_str(),
-                        "dpi" | "dpcm" | "dppx" | "x"
-                    )
-                )
+                || is_context_free_non_length_unit(unit)
         }
         CssValue::Calc(expr) => !calc_has_relative_length_unit(expr),
         CssValue::List { items, .. } => items.iter().all(is_computationally_independent),
@@ -672,13 +663,21 @@ fn matches_single_syntax_type(
             }
             _ => false,
         },
-        SyntaxDataType::Resolution => matches!(
-            v,
-            CssValue::Dimension { value, unit: Unit::Other(u) }
-                if value.is_finite()
-                    && *value >= 0.0
-                    && matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
-        ),
+        SyntaxDataType::Resolution => match v {
+            CssValue::Dimension { value, unit } => {
+                value.is_finite() && *value >= 0.0 && is_resolution_unit(unit)
+            }
+            CssValue::Calc(expr) => {
+                if full_cascade {
+                    (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                        && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
+                            .is_some_and(|q| q.to_dppx().is_some())
+                } else {
+                    is_finite_calc_expected(expr, CalcExpected::Resolution)
+                }
+            }
+            _ => false,
+        },
         SyntaxDataType::Color => {
             if full_cascade {
                 super::decl_validate::is_color(v)
@@ -1412,8 +1411,16 @@ fn format_validated_syntax_value(
         PropertySyntax::TransformFunction | PropertySyntax::TransformList => {
             format_transform_value_with_lengths(val, calc).or_else(|| Some(raw.trim().to_owned()))
         }
-        PropertySyntax::Resolution
-        | PropertySyntax::CustomIdent
+        PropertySyntax::Resolution => {
+            let dppx = eval_css_qty(val, calc)?.to_dppx()?;
+            let clamped = if dppx.is_nan() || dppx <= 0.0 {
+                0.0
+            } else {
+                dppx
+            };
+            Some(format!("{}dppx", format_css_number(clamped)))
+        }
+        PropertySyntax::CustomIdent
         | PropertySyntax::StringVal
         | PropertySyntax::Url
         | PropertySyntax::Image

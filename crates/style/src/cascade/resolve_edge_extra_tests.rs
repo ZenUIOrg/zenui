@@ -1193,3 +1193,241 @@ fn division_precision_grid_lines_timing_fns_clip_path_and_parity_wins() {
         Some("\"x\\\\yz\" 2")
     );
 }
+
+#[test]
+fn calc_percent_resolution_frequency_infinity_grid_line_deferred_and_strict_theme_regressions() {
+    let env = Environment::full_cascade();
+
+    // 1. 纯 `%`、`resolution` 与 `frequency` 的静态折叠在缓动函数、`steps()` 与 `<grid-line>` 生效，
+    //    `em`/`vw` 仍按上下文相关单位处理，混合 `%`+`px` 仍被拒绝。
+    for ok in [
+        "(transition-timing-function: linear(0, 0.5 calc(25% + 25%), 1))",
+        "(transition-timing-function: linear(0, 0.5 min(50%, 40%), 1))",
+        "(transition-timing-function: linear(0, 0.5 calc(50% * (2px / 4px)), 1))",
+        "(transition-timing-function: cubic-bezier(calc(50% / 100%), 0, 1, 1))",
+        "(transition-timing-function: steps(calc(200% / 100%), jump-none))",
+        "(transition-timing-function: linear(calc(96dpi / 96dpi), 1))",
+        "(transition-timing-function: linear(calc(100hz / 100hz), 1))",
+        "(transition-timing-function: cubic-bezier(calc(96dpi / 96dpi), 0, 1, 1))",
+        "(transition-timing-function: steps(calc(192dpi / 96dpi), jump-none))",
+        "(grid-column-start: calc(100% / 100%))",
+        "(grid-column-start: calc(0em / 1em))",
+        "(grid-column-start: calc(0vw / 1vw))",
+        "(background-image: image-set(url(\"a.png\") calc(96dpi / 2)))",
+        "(background-image: image-set(url(\"a.png\") calc(-1dppx)))",
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(ok)
+                .unwrap(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+    assert!(
+        CompiledSheet::parse_css(
+            "@property --r { syntax: \"<resolution>\"; inherits: false; initial-value: calc(96dpi / 2); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_ok()
+    );
+    assert!(
+        CompiledSheet::parse_css(
+            "@property --r { syntax: \"<resolution>\"; inherits: false; initial-value: calc(10px); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .is_err()
+    );
+    for bad in [
+        "(transition-timing-function: linear(0, 0.5 calc(50% * (1em / 1em)), 1))",
+        "(transition-timing-function: linear(0, 0.5 calc(50% + 10px), 1))",
+        "(transition-timing-function: cubic-bezier(calc(50% / 100% + 1), 0, 1, 1))",
+        "(transition-timing-function: steps(calc(50% / 50%), jump-none))",
+        "(transition-timing-function: steps(calc(96dpi / 96dpi), jump-none))",
+        "(grid-column-start: calc(0% / 1%))",
+        "(grid-column-start: calc(96dpi / 96dpi - 1))",
+        "(grid-column-start: calc(1khz / 500hz - 2))",
+        "(grid-column-start: foo span 2)",
+        "(grid-column-start: 2 span foo)",
+        "(background-image: image-set(url(\"a.png\") -1dppx))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+
+    // 2. `linear()` 百分比停点求值、`±infinity` 规范 `f64::MAX` 格式化、防 `NaN` 停点插值与 `flex-grow` 的 `f32::MAX` 边界。
+    let tr_ease = resolve_css_default(
+        ".box {
+           transition-timing-function: linear(0, 0.5 calc(25% + 25%), 1), linear(0, 0.5 min(50%, 40%), 1), linear(0, 0.5 calc(50% * (2px / 4px)), 1), cubic-bezier(calc(50% / 100%), 0, 1, 1), steps(calc(200% / 100%), jump-none), linear(calc(96dpi / 96dpi), 1), linear(calc(100hz / 100hz), 1);
+           animation-timing-function: linear(calc(infinity), 1), cubic-bezier(0, calc(infinity), 1, 1), linear(0, 0.5 calc(infinity * 1%), 0.8, 1), linear(0 calc(-infinity * 1%), 0.5, 1), linear(0, 0.5, 1 calc(infinity * 1%));
+           scale: calc(infinity);
+           flex-grow: calc(infinity);
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr_ease.computed_value("transition-timing-function"),
+        "linear(0 0%, 0.5 50%, 1 100%), linear(0 0%, 0.5 40%, 1 100%), linear(0 0%, 0.5 25%, 1 100%), cubic-bezier(0.5, 0, 1, 1), steps(2, jump-none), linear(1 0%, 1 100%), linear(1 0%, 1 100%)"
+    );
+    assert_eq!(
+        tr_ease.computed_value("animation-timing-function"),
+        "linear(1.79769e+308 0%, 1 100%), cubic-bezier(0, 1.79769e+308, 1, 1), linear(0 0%, 0.5 1.79769e+308%, 0.8 1.79769e+308%, 1 1.79769e+308%), linear(0 -1.79769e+308%, 0.5 -8.98847e+307%, 1 100%), linear(0 0%, 0.5 8.98847e+307%, 1 1.79769e+308%)"
+    );
+    assert_eq!(tr_ease.computed_value("scale"), "1.79769e+308");
+    assert_eq!(tr_ease.computed_value("flex-grow"), "3.40282e+38");
+
+    // 3. `@property <resolution>` 与 `<number>` 规范序列化（`dppx`、`calc()`、负数夹零与 `initial-value` 相对单位拒绝）。
+    let tr_res = resolve_css_default(
+        "@property --r-init { syntax: \"<resolution>\"; inherits: false; initial-value: calc(96dpi / 2); }
+         @property --r-sum { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-neg { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-min { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-inf { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-ninf { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-nan { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-litneg { syntax: \"<resolution>\"; inherits: false; initial-value: 2x; }
+         @property --r-rel-ok { syntax: \"<resolution>\"; inherits: false; initial-value: 1dppx; }
+         @property --r-rel-bad { syntax: \"<resolution>\"; inherits: false; initial-value: calc(1dppx * (1em / 1em)); }
+         @property --n-inf { syntax: \"<number>\"; inherits: false; initial-value: 0; }
+         @property --n-ninf { syntax: \"<number>\"; inherits: false; initial-value: 0; }
+         .box {
+           --r-sum: calc(1dppx + 96dpi);
+           --r-neg: calc(-1dppx);
+           --r-min: min(192dpi, 1.5dppx);
+           --r-inf: calc(infinity * 1dppx);
+           --r-ninf: calc(-infinity * 1dppx);
+           --r-nan: calc(NaN * 1dppx);
+           --r-litneg: -1dppx;
+           --r-rel-ok: calc(1dppx * (1em / 1em));
+           --n-inf: calc(infinity);
+           --n-ninf: calc(-infinity);
+         }",
+        &env,
+    );
+    assert_eq!(tr_res.computed_value("--r-init"), "0.5dppx");
+    assert_eq!(tr_res.computed_value("--r-sum"), "2dppx");
+    assert_eq!(tr_res.computed_value("--r-neg"), "0dppx");
+    assert_eq!(tr_res.computed_value("--r-min"), "1.5dppx");
+    assert_eq!(tr_res.computed_value("--r-inf"), "1.79769e+308dppx");
+    assert_eq!(tr_res.computed_value("--r-ninf"), "0dppx");
+    assert_eq!(tr_res.computed_value("--r-nan"), "0dppx");
+    assert_eq!(tr_res.computed_value("--r-litneg"), "2dppx");
+    assert_eq!(tr_res.computed_value("--r-rel-ok"), "1dppx");
+    assert_eq!(tr_res.computed_value("--r-rel-bad"), "");
+    assert_eq!(tr_res.computed_value("--n-inf"), "1.79769e+308");
+    assert_eq!(tr_res.computed_value("--n-ninf"), "-1.79769e+308");
+
+    // 4. `<grid-line>` 规范顺序 `[span] [<int>] [<ident>]`（`span 1 foo` 省略 `1`）与非法中置 `span` 拒绝。
+    for (input, expected) in [
+        ("2 span", "span 2"),
+        ("foo 2", "2 foo"),
+        ("foo span", "span foo"),
+        ("2 foo span", "span 2 foo"),
+        ("foo 2 span", "span 2 foo"),
+        ("span 1 foo", "span foo"),
+        ("1 foo", "1 foo"),
+        ("span 1", "span 1"),
+        ("foo span 2", "auto"),
+        ("2 span foo", "auto"),
+        ("calc(0% / 1%)", "auto"),
+        ("calc(0em / 1em)", "1"),
+    ] {
+        let tr = resolve_css_default(&format!(".box {{ grid-column-start: {input}; }}"), &env);
+        assert_eq!(
+            tr.computed_value("grid-column-start"),
+            expected,
+            "grid-column-start: {input}"
+        );
+    }
+
+    // 5. 延迟集合在重算/校验失败时彻底清理，避免伪 `line-height` / `font-size` 循环误伤回退初值。
+    let tr_defer = resolve_css_default(
+        "@property --c { syntax: \"<color>\"; inherits: false; initial-value: rgb(0, 0, 0); }
+         @property --a { syntax: \"<length>\"; inherits: false; initial-value: 20px; }
+         @property --b { syntax: \"<length>\"; inherits: false; initial-value: 24px; }
+         .box {
+           color-scheme: dark;
+           --c: light-dark(rgb(1, 2, 3), rgb(4, 5, 6));
+           --a: 2lh var(--c);
+           --b: 2em var(--c);
+           font-size: var(--b);
+           line-height: var(--a);
+         }",
+        &env,
+    );
+    assert_eq!(tr_defer.computed_value("font-size"), "24px");
+    assert_eq!(tr_defer.computed_value("line-height"), "20px");
+
+    // 6. 主题回退经 `unset`/`inherit`/`revert`/`revert-layer` 保留 `strict_theme_tokens` 病因，
+    //    同时非严格模式下不覆盖已注册 `@property` 的合法 `initial-value`，且主题内环不误取内层回退。
+    let mut theme = ThemeVars::new();
+    theme.insert("--a", "var(--ghost)").unwrap();
+    theme.insert("--reg-ref", "var(--reg-no-init)").unwrap();
+    theme.insert("--cyc", "var(--cyc, 10px)").unwrap();
+    let theme = Arc::new(theme);
+    let strict_env = Environment {
+        theme_vars: Arc::clone(&theme),
+        strict_theme_tokens: true,
+        ..Environment::full_cascade()
+    };
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    for css in [
+        ".box { --a: unset; width: var(--a); }",
+        ".box { --a: inherit; width: var(--a); }",
+        ".box { --a: revert; width: var(--a); }",
+        "@layer top { .box { --a: revert-layer; width: var(--a); } }",
+    ] {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+        let sheets = [&sheet];
+        let layers = StyleLayers {
+            components: &sheets,
+            ..StyleLayers::default()
+        };
+        let err = Resolve::resolve_layers_with_trace(
+            &layers,
+            &facts,
+            &Inherited::root(&strict_env),
+            None,
+            &strict_env,
+        )
+        .expect_err(&format!("expected MissingThemeToken for `{css}`"));
+        assert_eq!(
+            err,
+            ResolveError::MissingThemeToken {
+                name: "--ghost".to_owned()
+            }
+        );
+    }
+    let tr_reg_no_init = resolve_css_default(
+        "@property --reg-no-init { syntax: \"*\"; inherits: false; }
+         .box { --reg-ref: unset; width: var(--reg-ref); }",
+        &strict_env,
+    );
+    assert_eq!(tr_reg_no_init.computed_value("width"), "auto");
+
+    let non_strict_env = Environment {
+        theme_vars: theme,
+        strict_theme_tokens: false,
+        ..Environment::full_cascade()
+    };
+    for css in [
+        "@property --a { syntax: \"<length>\"; inherits: true; initial-value: 12px; }
+         .box { --a: unset; width: var(--a); }",
+        "@property --a { syntax: \"<length>\"; inherits: true; initial-value: 12px; }
+         .box { width: var(--a); }",
+    ] {
+        let tr = resolve_css_default(css, &non_strict_env);
+        assert_eq!(tr.computed_value("width"), "12px", "non-strict `{css}`");
+    }
+    let tr_cyc = resolve_css_default(
+        ".box { --cyc: unset; width: var(--cyc, 24px); --ws: a   b; --tab: a\t\tb; --comment-mid: 1 /*c*/ 2; }",
+        &non_strict_env,
+    );
+    assert_eq!(tr_cyc.computed_value("width"), "24px");
+    assert_eq!(tr_cyc.computed_value("--ws"), "a   b");
+    assert_eq!(tr_cyc.computed_value("--tab"), "a\t\tb");
+    assert_eq!(tr_cyc.computed_value("--comment-mid"), "1 2");
+}

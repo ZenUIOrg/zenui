@@ -15,7 +15,14 @@ use super::resolve_var::{
     TokenSafeWriter, extract_active_referenced_custom_ids, extract_referenced_custom_ids,
     find_matching_paren, has_real_var_token, split_var_args,
 };
-use super::sheet::RegisteredProperty;
+use super::sheet::{PropertySyntax, RegisteredProperty};
+
+enum ThemeExpand {
+    Ok(String),
+    MissingTheme(String),
+    Invalid,
+    Cycle(CustomPropId),
+}
 
 impl<'a> CustomResolver<'a> {
     /// 将回退命中的 `ThemeVars` 条目统一交由 `finalize_raw_value` 完成 `@property` 校验、
@@ -30,13 +37,29 @@ impl<'a> CustomResolver<'a> {
     ) -> CustomPropValue {
         let mut visited = BTreeSet::new();
         visited.insert(root_id);
-        let Some(expanded) = self.expand_theme_var_text(theme_raw, &mut visited, 0) else {
-            return if def.is_some() {
-                self.resolve_initial_value(root_id, def)
-            } else {
-                self.font_size_custom_unscaled.remove(&root_id);
-                CustomPropValue::GuaranteedInvalid
-            };
+        let expanded = match self.expand_theme_var_text(theme_raw, &mut visited, 0) {
+            ThemeExpand::Ok(text) => {
+                self.missing_theme_causes.remove(&root_id);
+                text
+            }
+            ThemeExpand::MissingTheme(missing) => {
+                self.missing_theme_causes.insert(root_id, missing);
+                return if def.is_some() {
+                    self.resolve_initial_value(root_id, def)
+                } else {
+                    self.font_size_custom_unscaled.remove(&root_id);
+                    CustomPropValue::GuaranteedInvalid
+                };
+            }
+            ThemeExpand::Invalid | ThemeExpand::Cycle(_) => {
+                self.missing_theme_causes.remove(&root_id);
+                return if def.is_some() {
+                    self.resolve_initial_value(root_id, def)
+                } else {
+                    self.font_size_custom_unscaled.remove(&root_id);
+                    CustomPropValue::GuaranteedInvalid
+                };
+            }
         };
         // 若先前的作者声明因循环断环回退至此，合法主题回退值不应被旧 `cycle_broken` 标记阻止后续延迟定稿。
         self.cycle_broken.remove(&root_id);
@@ -57,14 +80,16 @@ impl<'a> CustomResolver<'a> {
         input: &str,
         visited: &mut BTreeSet<CustomPropId>,
         depth: usize,
-    ) -> Option<String> {
+    ) -> ThemeExpand {
         if depth > MAX_VAR_DEPTH {
-            return None;
+            return ThemeExpand::Invalid;
         }
         if !has_real_var_token(input) {
-            return Some(input.to_owned());
+            return ThemeExpand::Ok(input.to_owned());
         }
-        let tokens = tokenize(input).ok()?;
+        let Ok(tokens) = tokenize(input) else {
+            return ThemeExpand::Invalid;
+        };
         let mut writer = TokenSafeWriter::with_capacity(input.len());
         let mut i = 0;
         while i < tokens.len() {
@@ -72,39 +97,77 @@ impl<'a> CustomResolver<'a> {
             if let CssToken::Function(name) = &tok.token
                 && name.eq_ignore_ascii_case("var")
             {
-                let close_idx = find_matching_paren(&tokens, i)?;
+                let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                    return ThemeExpand::Invalid;
+                };
                 let inner = &tokens[i + 1..close_idx];
-                let (var_name, fb) = split_var_args(input, inner)?;
-                let resolved = if let Ok(PropertyId::Custom(cid)) =
-                    PropertyId::try_from_css_name(&var_name)
-                    && !visited.contains(&cid)
-                {
-                    if let Some(val) = self
-                        .inherited
-                        .custom_props
-                        .as_ref()
-                        .and_then(|cp| cp.values.get(&cid))
-                        .and_then(|v| v.as_valid())
-                    {
-                        Some(val.to_owned())
-                    } else if let Some(raw_next) = self.env.theme_vars.get(cid) {
-                        visited.insert(cid);
-                        let res = self.expand_theme_var_text(raw_next, visited, depth + 1);
-                        visited.remove(&cid);
-                        res
-                    } else {
-                        None
+                let Some((var_name, fb)) = split_var_args(input, inner) else {
+                    return ThemeExpand::Invalid;
+                };
+                let resolved = match PropertyId::try_from_css_name(&var_name) {
+                    Ok(PropertyId::Custom(cid)) => {
+                        if visited.contains(&cid) {
+                            ThemeExpand::Cycle(cid)
+                        } else if let Some(val) = self
+                            .inherited
+                            .custom_props
+                            .as_ref()
+                            .and_then(|cp| cp.values.get(&cid))
+                        {
+                            match val {
+                                CustomPropValue::Valid(s) => ThemeExpand::Ok(s.clone()),
+                                CustomPropValue::GuaranteedInvalid => ThemeExpand::Invalid,
+                            }
+                        } else if let Some(raw_next) = self.env.theme_vars.get(cid) {
+                            visited.insert(cid);
+                            let res = self.expand_theme_var_text(raw_next, visited, depth + 1);
+                            visited.remove(&cid);
+                            match res {
+                                ThemeExpand::Cycle(target) if target == cid => ThemeExpand::Invalid,
+                                other => other,
+                            }
+                        } else if let Some(prop_def) = self.prop_defs.get(&cid) {
+                            match prop_def.initial_value.as_ref() {
+                                Some(init) if prop_def.syntax != PropertySyntax::Universal => {
+                                    match self.validate_typed_initial(&prop_def.syntax, init) {
+                                        Some(norm) => ThemeExpand::Ok(norm),
+                                        None => ThemeExpand::Invalid,
+                                    }
+                                }
+                                Some(init) => ThemeExpand::Ok(init.clone()),
+                                None => ThemeExpand::Invalid,
+                            }
+                        } else {
+                            ThemeExpand::MissingTheme(var_name)
+                        }
                     }
-                } else {
-                    None
+                    _ => ThemeExpand::Invalid,
                 };
                 let rep = match resolved {
-                    Some(v) => v,
-                    None => self.expand_theme_var_text(fb?, visited, depth + 1)?,
+                    ThemeExpand::Ok(v) => v,
+                    ThemeExpand::Cycle(target) => return ThemeExpand::Cycle(target),
+                    ThemeExpand::MissingTheme(missing) => match fb {
+                        Some(fb_raw) => {
+                            match self.expand_theme_var_text(fb_raw, visited, depth + 1) {
+                                ThemeExpand::Ok(v) => v,
+                                other => return other,
+                            }
+                        }
+                        None => return ThemeExpand::MissingTheme(missing),
+                    },
+                    ThemeExpand::Invalid => match fb {
+                        Some(fb_raw) => {
+                            match self.expand_theme_var_text(fb_raw, visited, depth + 1) {
+                                ThemeExpand::Ok(v) => v,
+                                other => return other,
+                            }
+                        }
+                        None => return ThemeExpand::Invalid,
+                    },
                 };
                 writer.push_substituted(&rep);
                 if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                    return None;
+                    return ThemeExpand::Invalid;
                 }
                 i = close_idx + 1;
                 continue;
@@ -115,7 +178,7 @@ impl<'a> CustomResolver<'a> {
             );
             i += 1;
         }
-        Some(writer.into_string())
+        ThemeExpand::Ok(writer.into_string())
     }
 
     /// Pass 5a 后按元素生效 `color-scheme` 最终求值含 `light-dark()` 的注册属性并重算全部下游链。
@@ -324,6 +387,7 @@ impl<'a> CustomResolver<'a> {
         for &id in &dirty {
             self.missing_theme_causes.remove(&id);
             self.font_size_custom_unscaled.remove(&id);
+            self.clear_deferred(id);
             if let Some(entry) = self.winners.get_mut(&id) {
                 entry.2 = false;
             }

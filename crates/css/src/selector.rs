@@ -676,6 +676,28 @@ impl<'a> SelectorParser<'a> {
         }
     }
 
+    fn child_parser(
+        &self,
+        tokens: &'a [SpannedToken],
+        in_has: bool,
+        inherit_trailing_policy: bool,
+    ) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            profile: self.profile,
+            in_has,
+            depth: self.depth + 1,
+            forgiving: self.forgiving,
+            strict_known_pseudos: self.strict_known_pseudos,
+            trailing_policy: if inherit_trailing_policy {
+                self.trailing_policy
+            } else {
+                None
+            },
+        }
+    }
+
     fn peek(&self) -> Option<&'a SpannedToken> {
         self.tokens.get(self.pos)
     }
@@ -1081,14 +1103,7 @@ impl<'a> SelectorParser<'a> {
                             offset,
                         ));
                     }
-                    let mut sub = SelectorParser::new_full(
-                        inner,
-                        self.profile,
-                        self.in_has,
-                        self.depth + 1,
-                        self.forgiving,
-                        self.strict_known_pseudos,
-                    );
+                    let mut sub = self.child_parser(inner, self.in_has, false);
                     sub.skip_ws();
                     let compound = sub.parse_compound()?;
                     sub.skip_ws();
@@ -1145,14 +1160,7 @@ impl<'a> SelectorParser<'a> {
                                 {
                                     continue;
                                 }
-                                let mut sub = SelectorParser::new_with_forgiving(
-                                    branch,
-                                    self.profile,
-                                    self.in_has,
-                                    self.depth + 1,
-                                    true,
-                                );
-                                sub.trailing_policy = self.trailing_policy;
+                                let mut sub = self.child_parser(branch, self.in_has, true);
                                 match sub.parse_complex() {
                                     Ok(sel) => {
                                         sub.skip_ws();
@@ -1181,14 +1189,7 @@ impl<'a> SelectorParser<'a> {
                                 PseudoClass::Where(surviving)
                             });
                         }
-                        let mut sub = SelectorParser::new_full(
-                            inner,
-                            self.profile,
-                            self.in_has,
-                            self.depth + 1,
-                            self.forgiving,
-                            self.strict_known_pseudos,
-                        );
+                        let mut sub = self.child_parser(inner, self.in_has, true);
                         let list = sub.parse_list()?;
                         sub.skip_ws();
                         if let Some(extra) = sub.peek() {
@@ -1232,14 +1233,7 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = SelectorParser::new_full(
-                            inner,
-                            self.profile,
-                            true,
-                            self.depth + 1,
-                            self.forgiving,
-                            self.strict_known_pseudos,
-                        );
+                        let mut sub = self.child_parser(inner, true, false);
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
@@ -1263,14 +1257,7 @@ impl<'a> SelectorParser<'a> {
                             let ab = parse_an_plus_b(ab_tokens, offset)?;
                             // CSS Selectors 4: `of <complex-selector-list>` 顶层非容错（`parse_list()` 严格），
                             // 同时透传 `self.forgiving` 以保留内层 `:is()` / `:where()` 在样式表中的容错语义。
-                            let mut sub = SelectorParser::new_full(
-                                sel_tokens,
-                                self.profile,
-                                self.in_has,
-                                self.depth + 1,
-                                self.forgiving,
-                                self.strict_known_pseudos,
-                            );
+                            let mut sub = self.child_parser(sel_tokens, self.in_has, false);
                             let list = sub.parse_list()?;
                             sub.skip_ws();
                             if let Some(extra) = sub.peek() {
@@ -1334,14 +1321,7 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = SelectorParser::new_full(
-                            inner,
-                            self.profile,
-                            self.in_has,
-                            self.depth + 1,
-                            self.forgiving,
-                            self.strict_known_pseudos,
-                        );
+                        let mut sub = self.child_parser(inner, self.in_has, false);
                         sub.skip_ws();
                         let compound = sub.parse_compound()?;
                         sub.skip_ws();

@@ -86,7 +86,7 @@ pub(crate) struct CollectedEmissions {
 pub struct OrderedEmission {
     /// 所属原始候选类名。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内；下沉模块按 `.iter().rev()` 自内向外包裹 AST 节点，
+    /// 变体链（按书写顺序，从外到内；下沉模块按 `variants.iter()` 顺序逐层改写/包裹 AST 节点，
     /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，按 `applyVariant -> not -> 主题展开` 顺序下沉）。
     pub variants: Vec<Variant>,
     /// 是否携带 `!important`。
@@ -419,6 +419,10 @@ fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) ->
                 compound_has_pe(&rel.selector.head)
                     || rel.selector.tail.iter().any(|(_, c)| compound_has_pe(c))
             }),
+            zenui_css::selector::SimpleSelector::PseudoClass(
+                zenui_css::selector::PseudoClass::HostSelector(inner)
+                | zenui_css::selector::PseudoClass::HostContext(inner),
+            ) => compound_has_pe(inner),
             _ => false,
         })
     }

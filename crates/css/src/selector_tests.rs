@@ -416,3 +416,67 @@ fn shadow_specificity_trailing_pseudos_chaining_vendor_and_large_an_plus_b() {
         );
     }
 }
+
+#[test]
+fn trailing_policy_in_not_and_three_level_pseudo_element_chaining() {
+    // 1. `:not(...)` 透传伪元素尾随策略，使内层容错 `:is()`/`:where()` 按相同策略裁剪非法分支，
+    //    而 `@supports selector(...)` 非容错模式保持拒绝。
+    for (sel, expected_spec) in [
+        (
+            "::details-content:not(:is(:open, :popover-open, [open]))",
+            [0, 1, 1],
+        ),
+        ("::part(a):not(:is(:hover, .bad))", [0, 1, 1]),
+        ("::part(a):is(:hover, :not(:is(:focus, .bad)))", [0, 1, 1]),
+        ("::part(a):not(:is(.bad))", [0, 0, 1]),
+    ] {
+        let parsed = parse_complex_selector(sel, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("stylesheet mode should parse `{sel}`: {e}"));
+        assert_eq!(
+            parsed.specificity().as_array(),
+            expected_spec,
+            "unexpected specificity for `{sel}`"
+        );
+        assert!(
+            parse_complex_selector_unforgiving(sel, SelectorProfile::FullCascade).is_err(),
+            "unforgiving mode must reject `{sel}`"
+        );
+    }
+
+    // 2. 三级伪元素链 `::part/::details-content/::slotted + ::before/::after + ::marker` 放行，
+    //    非法多级链及 `::slotted()` 后的非树附着伪元素（`::selection`/`::first-line`/`::first-letter`）拒绝。
+    for (ok, expected_spec) in [
+        ("::part(a)::before::marker", [0, 0, 3]),
+        ("::part(a)::after::marker", [0, 0, 3]),
+        ("::details-content::before::marker", [0, 0, 3]),
+        ("::details-content::after::marker", [0, 0, 3]),
+        ("::slotted(.a)::before::marker", [0, 1, 3]),
+        ("::slotted(.a)::after::marker", [0, 1, 3]),
+        ("::part(a)::selection", [0, 0, 2]),
+        ("::part(a)::first-line", [0, 0, 2]),
+        ("::details-content::first-letter", [0, 0, 2]),
+    ] {
+        let parsed = parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("expected `{ok}` to be accepted: {e}"));
+        assert_eq!(
+            parsed.specificity().as_array(),
+            expected_spec,
+            "unexpected specificity for `{ok}`"
+        );
+    }
+    for bad in [
+        "::part(a)::before::after",
+        "::part(a)::after::before",
+        "::part(a)::before::marker::marker",
+        "::before::marker::marker",
+        "::slotted(.a)::before::after",
+        "::slotted(.a)::selection",
+        "::slotted(.a)::first-line",
+        "::slotted(.a)::first-letter",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+}

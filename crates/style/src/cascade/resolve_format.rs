@@ -910,7 +910,17 @@ fn eval_linear_pct(v: &CssValue, ctx: &CalcContext) -> Option<f64> {
     let EvalQty::Percent(p) = eval_css_qty(v, ctx)? else {
         return None;
     };
-    Some(if p.is_nan() { 0.0 } else { p })
+    Some(if p.is_nan() {
+        0.0
+    } else if p.is_infinite() {
+        if p.is_sign_positive() {
+            f64::MAX
+        } else {
+            -f64::MAX
+        }
+    } else {
+        p
+    })
 }
 
 fn format_canonical_linear_fn(args: &[CssValue], ctx: &CalcContext) -> Option<String> {
@@ -993,8 +1003,12 @@ fn format_canonical_linear_fn(args: &[CssValue], ctx: &CalcContext) -> Option<St
             let p_end = stops[end].1?;
             let span = (end - start) as f64;
             for (offset, entry) in stops[start + 1..end].iter_mut().enumerate() {
-                let step = (offset + 1) as f64;
-                entry.1 = Some(p_start + (p_end - p_start) * (step / span));
+                let t = (offset + 1) as f64 / span;
+                entry.1 = Some(if p_start == p_end {
+                    p_start
+                } else {
+                    p_start * (1.0 - t) + p_end * t
+                });
             }
             i = end + 1;
         } else {
@@ -1058,7 +1072,7 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
     }
 }
 
-/// 格式化 `<grid-line>` 计算值（`span` 下限 1，非 `span` 运行时零值钳制为 `1` 永不产出非法 `0`）。
+/// 格式化 `<grid-line>` 计算值（规范输出顺序 `[span] [<integer>] [<custom-ident>]`，`span` 下限 1，非 `span` 运行时零值钳制为 `1`）。
 pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> String {
     let items: &[CssValue] = match value {
         CssValue::List {
@@ -1067,33 +1081,67 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
+    if let [CssValue::Ident(s)] = items
+        && s.eq_ignore_ascii_case("auto")
+    {
+        return "auto".to_owned();
+    }
     let has_span = items
         .iter()
         .any(|i| matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("span")));
-    items
-        .iter()
-        .map(|i| match i {
-            CssValue::Number(_) | CssValue::Calc(_) => match eval_integer(i, ctx) {
-                Some(n) => {
-                    let clamped = if has_span {
-                        n.max(1)
-                    } else if n == 0 {
-                        1
-                    } else {
-                        n
-                    };
-                    clamped.to_string()
+    let mut num_val: Option<i32> = None;
+    let mut num_part: Option<String> = None;
+    let mut ident_part: Option<String> = None;
+    let mut extra_parts: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            CssValue::Ident(s) if s.eq_ignore_ascii_case("span") => {}
+            CssValue::Number(_) | CssValue::Calc(_) => {
+                let (val, s) = match eval_integer(item, ctx) {
+                    Some(n) => {
+                        let clamped = if has_span {
+                            n.max(1)
+                        } else if n == 0 {
+                            1
+                        } else {
+                            n
+                        };
+                        (Some(clamped), clamped.to_string())
+                    }
+                    None => (None, format_value_with_lengths(item, ctx)),
+                };
+                if num_part.is_none() {
+                    num_val = val;
+                    num_part = Some(s);
+                } else {
+                    extra_parts.push(s);
                 }
-                None => format_value_with_lengths(i, ctx),
-            },
-            CssValue::Ident(s)
-                if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("span") =>
-            {
-                s.to_ascii_lowercase()
             }
-            CssValue::Ident(s) => s.clone(),
-            other => format_value_with_lengths(other, ctx),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            CssValue::Ident(s) if s.eq_ignore_ascii_case("auto") => {
+                extra_parts.push("auto".to_owned());
+            }
+            CssValue::Ident(s) => {
+                if ident_part.is_none() {
+                    ident_part = Some(s.clone());
+                } else {
+                    extra_parts.push(s.clone());
+                }
+            }
+            other => extra_parts.push(format_value_with_lengths(other, ctx)),
+        }
+    }
+    let mut out = Vec::with_capacity(3);
+    if has_span {
+        out.push("span".to_owned());
+    }
+    if let Some(n) = num_part
+        && !(has_span && ident_part.is_some() && num_val == Some(1))
+    {
+        out.push(n);
+    }
+    if let Some(id) = ident_part {
+        out.push(id);
+    }
+    out.extend(extra_parts);
+    out.join(" ")
 }

@@ -242,27 +242,26 @@ pub(crate) fn trailing_policy_for_pseudo_element(pe: &PseudoElement) -> Trailing
 }
 
 pub(crate) fn can_chain_pseudo_element(first: &PseudoElement, second: &PseudoElement) -> bool {
-    if matches!(first, PseudoElement::Chained(_, _)) {
-        return false;
-    }
     let is_tree_abiding_leaf = matches!(
         second,
-        PseudoElement::Before
-            | PseudoElement::After
-            | PseudoElement::Placeholder
-            | PseudoElement::Selection
+        PseudoElement::Before | PseudoElement::After | PseudoElement::Placeholder
     ) || matches!(
         second,
-        PseudoElement::Other(name)
-            if matches!(
-                name.as_str(),
-                "marker" | "file-selector-button" | "first-line" | "first-letter"
-            )
+        PseudoElement::Other(name) if matches!(name.as_str(), "marker" | "file-selector-button")
     );
+    let is_typographic_or_highlight_leaf = matches!(second, PseudoElement::Selection)
+        || matches!(
+            second,
+            PseudoElement::Other(name) if matches!(name.as_str(), "first-line" | "first-letter")
+        );
     match first {
+        PseudoElement::Chained(_, tail) => {
+            matches!(tail.as_ref(), PseudoElement::Before | PseudoElement::After)
+                && matches!(second, PseudoElement::Other(name) if name == "marker")
+        }
         PseudoElement::Slotted(_) => is_tree_abiding_leaf,
         PseudoElement::Other(name) if name.starts_with("part(") || name == "details-content" => {
-            is_tree_abiding_leaf
+            is_tree_abiding_leaf || is_typographic_or_highlight_leaf
         }
         PseudoElement::Before | PseudoElement::After => {
             matches!(second, PseudoElement::Other(name) if name == "marker")
