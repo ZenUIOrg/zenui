@@ -7,10 +7,10 @@
 //!   携带原始 [`CascadeKey`] 参与级联决胜，胜出后再在计算值阶段代换 `var()` 并展开；
 //! - `all` 简写按 CSS Cascade 5 严格排除 `direction` 与全部自定义属性。
 
-use zenui_css::parser::parse_inline_style;
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::property::StandardProperty;
+use super::resolve_custom::reparse_substituted_value;
 pub(crate) use super::shorthand_expand::serialize_css_value_raw;
 use super::shorthand_expand::{
     expand_animation_shorthand, expand_background_position, expand_background_shorthand,
@@ -36,6 +36,14 @@ pub(crate) enum ExpandedDecl {
         shorthand: StandardProperty,
         raw_text: String,
     },
+}
+
+/// 返回属性在给定方向下的逻辑-物理映射目标（非逻辑属性返回自身）。
+pub(crate) fn logical_to_physical(
+    prop: StandardProperty,
+    dir: CascadeDirection,
+) -> StandardProperty {
+    map_logical_longhand(prop, dir)
 }
 
 /// 返回属性在给定方向下的逻辑-物理映射目标（非逻辑属性返回自身）。
@@ -276,18 +284,14 @@ pub(crate) fn expand_to_physical(
 }
 
 /// 在 `var()` 代换完成后重新解析并展开待代换简写，返回全部目标物理长手的值；
-/// 若代换后语法非法则返回 `None`（触发 IACVT）。
+/// 若代换后语法非法或包含 `!important` 注入则返回 `None`（触发 IACVT）。
 pub(crate) fn expand_shorthand_after_var(
     shorthand: StandardProperty,
     substituted_text: &str,
     dir: CascadeDirection,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
-    let decl_text = format!("{}: {}", shorthand.css_name(), substituted_text);
-    let parsed = parse_inline_style(&decl_text).ok()?;
-    let [decl] = parsed.as_slice() else {
-        return None;
-    };
-    if let CssValue::Wide(kw) = decl.value {
+    let val = reparse_substituted_value(shorthand.css_name(), substituted_text)?;
+    if let CssValue::Wide(kw) = val {
         return Some(
             shorthand_targets(shorthand, dir)
                 .into_iter()
@@ -295,7 +299,7 @@ pub(crate) fn expand_shorthand_after_var(
                 .collect(),
         );
     }
-    expand_concrete_shorthand(shorthand, &decl.value, dir)
+    expand_concrete_shorthand(shorthand, &val, dir)
 }
 
 /// 返回某简写属性在给定方向下影响的全部物理长手列表。
@@ -650,7 +654,7 @@ fn expand_two_sides(
     }
 }
 
-fn expand_concrete_shorthand(
+pub(crate) fn expand_concrete_shorthand(
     prop: StandardProperty,
     value: &CssValue,
     dir: CascadeDirection,
@@ -813,13 +817,36 @@ fn expand_concrete_shorthand(
         | P::BorderBlockEnd => expand_border_shorthand(prop, &items, dir),
 
         P::BorderRadius => {
-            // 忽略 `/` 后的垂直半径或取 `/` 前的水平半径（四个角统一按 CSS 1–4 规则展开）
-            let horiz: Vec<CssValue> = items
-                .into_iter()
-                .take_while(|v| !matches!(v, CssValue::Delim('/')))
-                .collect();
+            // 校验可选单一 `/` 两侧半径分量（每侧 1..=4 个合法非负长度/百分比），拒绝多个 `/` 或空侧/非法记号。
+            let mut slash_positions = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| matches!(v, CssValue::Delim('/')).then_some(i));
+            let first_slash = slash_positions.next();
+            if slash_positions.next().is_some() {
+                return None;
+            }
+            let horiz: &[CssValue] = if let Some(si) = first_slash {
+                let left = &items[..si];
+                let right = &items[si + 1..];
+                if left.is_empty()
+                    || left.len() > 4
+                    || right.is_empty()
+                    || right.len() > 4
+                    || !left.iter().all(is_valid_radius_item)
+                    || !right.iter().all(is_valid_radius_item)
+                {
+                    return None;
+                }
+                left
+            } else {
+                if items.is_empty() || items.len() > 4 || !items.iter().all(is_valid_radius_item) {
+                    return None;
+                }
+                &items
+            };
             expand_four_sides(
-                &horiz,
+                horiz,
                 [
                     P::BorderTopLeftRadius,
                     P::BorderTopRightRadius,
@@ -834,8 +861,11 @@ fn expand_concrete_shorthand(
         | P::BorderLeftRadius
         | P::BorderStartRadius
         | P::BorderEndRadius => {
+            if items.len() != 1 || !is_valid_radius_item(&items[0]) {
+                return None;
+            }
             let targets = shorthand_targets(prop, dir);
-            let first = items.first()?.clone();
+            let first = items[0].clone();
             Some(targets.into_iter().map(|t| (t, first.clone())).collect())
         }
 
@@ -864,5 +894,22 @@ fn expand_concrete_shorthand(
         P::Container => expand_container(&items),
         P::Font => expand_font_shorthand(&items),
         _ => None,
+    }
+}
+
+fn is_valid_radius_item(v: &CssValue) -> bool {
+    match v {
+        CssValue::Dimension { value, unit } => {
+            value.is_finite()
+                && *value >= 0.0
+                && !matches!(
+                    unit,
+                    Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad | Unit::Ms | Unit::S | Unit::Fr
+                )
+        }
+        CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
+        CssValue::Number(n) => *n == 0.0,
+        CssValue::Calc(_) => true,
+        _ => false,
     }
 }

@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_stylesheet,
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style, parse_stylesheet,
 };
-use zenui_css::selector::{SelectorList, SelectorProfile, Specificity};
+use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
-use super::property::{CustomPropId, PropertyId};
+use super::decl_validate::is_valid_full_cascade_decl;
+use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
 use super::value::{Decl, DeclInternError};
 use super::{Importance, InlineDecl, Origin};
 
@@ -195,6 +197,8 @@ pub enum PropertySyntax {
     Angle,
     /// `<time>`
     Time,
+    /// `<resolution>`
+    Resolution,
     /// `<custom-ident>`
     CustomIdent,
     /// `<string>`
@@ -218,60 +222,17 @@ pub enum PropertySyntax {
 impl PropertySyntax {
     /// 解析 `@property` 的 `syntax` 描述串（不含外层引号）。
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed == "*" {
-            return Some(Self::Universal);
-        }
-        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
-        if parts.len() > 1 {
-            let mut branches = Vec::with_capacity(parts.len());
-            for part in parts {
-                branches.push(Self::parse_component(part)?);
-            }
-            return Some(Self::Union(branches));
-        }
-        Self::parse_component(trimmed)
+        parse_public_property_syntax(raw)
     }
 
-    fn parse_component(part: &str) -> Option<Self> {
-        if part.is_empty() {
-            return None;
-        }
-        if let Some(base) = part.strip_suffix('+') {
-            return Some(Self::Multiplier(
-                Box::new(Self::parse_atom(base.trim())?),
-                '+',
-            ));
-        }
-        if let Some(base) = part.strip_suffix('#') {
-            return Some(Self::Multiplier(
-                Box::new(Self::parse_atom(base.trim())?),
-                '#',
-            ));
-        }
-        Self::parse_atom(part)
-    }
-
-    fn parse_atom(atom: &str) -> Option<Self> {
-        match atom {
-            "<length>" => Some(Self::Length),
-            "<percentage>" => Some(Self::Percentage),
-            "<length-percentage>" => Some(Self::LengthPercentage),
-            "<color>" => Some(Self::Color),
-            "<number>" => Some(Self::Number),
-            "<integer>" => Some(Self::Integer),
-            "<angle>" => Some(Self::Angle),
-            "<time>" => Some(Self::Time),
-            "<custom-ident>" => Some(Self::CustomIdent),
-            "<string>" => Some(Self::StringVal),
-            "<url>" => Some(Self::Url),
-            "<image>" => Some(Self::Image),
-            "<transform-function>" => Some(Self::TransformFunction),
-            "<transform-list>" => Some(Self::TransformList),
-            other if !other.starts_with('<') && !other.contains(char::is_whitespace) => {
-                Some(Self::Ident(other.to_owned()))
-            }
-            _ => None,
+    /// 语法是否包含 `<length>` 或 `<length-percentage>`（含联合与列表乘法器），
+    /// 供 `CustomResolver` 判定是否需要延迟 `em` 绝对化。
+    pub(crate) fn contains_length_like(&self) -> bool {
+        match self {
+            Self::Length | Self::LengthPercentage => true,
+            Self::Union(branches) => branches.iter().any(Self::contains_length_like),
+            Self::Multiplier(inner, _) => inner.contains_length_like(),
+            _ => false,
         }
     }
 }
@@ -389,24 +350,122 @@ impl LayerRankTable {
         }
     }
 
-    /// 计算某条声明在其原点内的层名次（普通：子层 < 父层 < 无层；重要：无层 < 反转层序）。
-    pub(crate) fn rank_for(&self, layer: Option<&str>, importance: Importance) -> u32 {
-        if self.layer_count == 0 {
-            return 0;
-        }
-        let normal = match layer {
+    /// 计算某条声明在其原点内的普通层名次（子层 < 父层 < 无层，`0..=layer_count`）。
+    pub(crate) fn normal_rank_for(&self, layer: Option<&str>) -> u32 {
+        match layer {
             Some(name) => self
                 .normal_ranks
                 .get(name)
                 .copied()
                 .unwrap_or(self.layer_count),
             None => self.layer_count,
-        };
+        }
+    }
+
+    /// 计算某条声明在其原点内的层名次（普通：子层 < 父层 < 无层；重要：无层 < 反转层序）。
+    pub(crate) fn rank_for(&self, layer: Option<&str>, importance: Importance) -> u32 {
+        let normal = self.normal_rank_for(layer);
         match importance {
             Importance::Normal => normal,
             Importance::Important => self.layer_count.saturating_sub(normal),
         }
     }
+
+    /// 该原点内的总逻辑层数（`layer_count` 个具名/匿名层 + 1 个无层桶）。
+    pub(crate) fn total_buckets(&self) -> u32 {
+        self.layer_count.saturating_add(1)
+    }
+}
+
+/// 跨多张样式表的全原点统一 `@layer` 名次表（保证同原点内无层恒胜有层、跨表同名层合并、
+/// 跨表匿名层互不冲突，并提供全局单调 `logical_layer` 以精确驱动 `revert-layer`）。
+#[derive(Clone, Debug)]
+pub(crate) struct OriginLayerTable {
+    tables: [LayerRankTable; 3],
+    offsets: [u32; 3],
+    inline_logical_layer: u32,
+}
+
+impl OriginLayerTable {
+    pub(crate) fn build(layers: &StyleLayers<'_>) -> Self {
+        let origin_slices = [layers.base, layers.components, layers.utilities];
+        let mut tables = [
+            LayerRankTable::default(),
+            LayerRankTable::default(),
+            LayerRankTable::default(),
+        ];
+        for (origin_idx, sheets) in origin_slices.iter().enumerate() {
+            let mut merged_order = Vec::new();
+            for (sheet_idx, sheet) in sheets.iter().enumerate() {
+                for raw in &sheet.data.layer_order {
+                    let qualified = qualify_layer_for_sheet(origin_idx, sheet_idx, raw);
+                    if !merged_order.contains(&qualified) {
+                        merged_order.push(qualified);
+                    }
+                }
+            }
+            tables[origin_idx] = LayerRankTable::from_layer_order(&merged_order);
+        }
+        let base_off = 0u32;
+        let comp_off = base_off.saturating_add(tables[0].total_buckets());
+        let util_off = comp_off.saturating_add(tables[1].total_buckets());
+        let inline_logical_layer = util_off.saturating_add(tables[2].total_buckets());
+        Self {
+            tables,
+            offsets: [base_off, comp_off, util_off],
+            inline_logical_layer,
+        }
+    }
+
+    fn origin_index(origin: Origin) -> Option<usize> {
+        match origin {
+            Origin::Base => Some(0),
+            Origin::Components => Some(1),
+            Origin::Utilities => Some(2),
+            Origin::Inline => None,
+        }
+    }
+
+    /// 返回 `(cascade_layer_rank, global_logical_layer)`。
+    pub(crate) fn resolve_rank(
+        &self,
+        origin: Origin,
+        sheet_index: usize,
+        layer: Option<&str>,
+        importance: Importance,
+    ) -> (u32, u32) {
+        let Some(oi) = Self::origin_index(origin) else {
+            return (0, self.inline_logical_layer);
+        };
+        let qualified = layer.map(|raw| qualify_layer_for_sheet(oi, sheet_index, raw));
+        let normal = self.tables[oi].normal_rank_for(qualified.as_deref());
+        let cascade_rank = self.tables[oi].rank_for(qualified.as_deref(), importance);
+        let logical = self.offsets[oi].saturating_add(normal);
+        (cascade_rank, logical)
+    }
+
+    pub(crate) const fn inline_logical_layer(&self) -> u32 {
+        self.inline_logical_layer
+    }
+}
+
+/// 将匿名 `@layer` 段 `(anonymous#N)` 限定到所属 `(origin, sheet)`，确保不同样式表中的
+/// 匿名层绝不会发生名称碰撞，而具名层段保持原名以便跨表按 CSS Cascade 5 合并。
+fn qualify_layer_for_sheet(origin_idx: usize, sheet_idx: usize, raw: &str) -> String {
+    if !raw.contains("(anonymous#") {
+        return raw.to_owned();
+    }
+    split_unescaped_dots(raw)
+        .into_iter()
+        .map(|seg| {
+            if let Some(rest) = seg.strip_prefix("(anonymous#") {
+                format!("(anon#o{origin_idx}#s{sheet_idx}#{rest}")
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn split_unescaped_dots(name: &str) -> Vec<String> {
@@ -437,7 +496,7 @@ pub(crate) struct CompiledSheetData {
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
     pub(crate) hooks: Vec<String>,
-    pub(crate) layer_ranks: LayerRankTable,
+    pub(crate) layer_order: Vec<String>,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -455,7 +514,7 @@ impl CompiledSheet {
                 properties: Vec::new(),
                 keyframes: Vec::new(),
                 hooks: Vec::new(),
-                layer_ranks: LayerRankTable::default(),
+                layer_order: Vec::new(),
             }),
         }
     }
@@ -510,18 +569,70 @@ impl CompiledSheet {
     }
 }
 
+/// 直接将内联 `style` 声明列表解析为单条 `:scope` 规则的 [`CompiledSheet`]，
+/// 杜绝字符串拼接导致的 `}` 规则逃逸注入。
+pub(crate) fn parse_inline_as_scope_sheet(
+    inline: &str,
+    matrix: CapabilityMatrix,
+) -> Result<CompiledSheet, SheetParseError> {
+    let parsed = parse_inline_style(inline).map_err(|e| SheetParseError::Parse(e.to_string()))?;
+    let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+    let mut decls = Vec::with_capacity(parsed.len());
+    for decl in &parsed {
+        if is_full {
+            if let Some(std_prop) =
+                StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
+                && !is_valid_full_cascade_decl(std_prop, &decl.value)
+            {
+                continue;
+            }
+            match Decl::try_from_parsed(decl) {
+                Ok(d) => decls.push(d),
+                Err(DeclInternError::UnknownProperty(_)) => {}
+                Err(e) => return Err(SheetParseError::Intern(e)),
+            }
+        } else {
+            matrix.check_declaration(decl)?;
+            decls.push(Decl::try_from_parsed(decl)?);
+        }
+    }
+    let mut rules = Vec::new();
+    if !decls.is_empty() {
+        let selector = parse_selector_list(":scope", SelectorProfile::Restricted)
+            .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        rules.push(CompiledRule {
+            selector,
+            conditions: Vec::new(),
+            decls: Arc::from(decls),
+            rule_order: 0,
+            layer: None,
+            label: None,
+        });
+    }
+    Ok(CompiledSheet {
+        data: Arc::new(CompiledSheetData {
+            rules,
+            properties: Vec::new(),
+            keyframes: Vec::new(),
+            hooks: Vec::new(),
+            layer_order: Vec::new(),
+        }),
+    })
+}
+
 /// 面向 Tier-1 公共面与前端（如 `zenui-tailwind`）的样式表构造器，不暴露任何 `zenui-css` 类型。
 #[derive(Debug)]
 pub struct SheetBuilder {
     matrix: CapabilityMatrix,
     selector_profile: SelectorProfile,
     ignore_unknown_standard_props: bool,
-    rules: Vec<CompiledRule>,
+    pending_rules: Vec<(u32, u32, CompiledRule)>,
     properties: Vec<CompiledPropertyRule>,
     keyframes: Vec<KeyframesDef>,
     hooks: Vec<String>,
     layer_order: Vec<String>,
     next_auto_order: u32,
+    next_insertion_seq: u32,
 }
 
 impl SheetBuilder {
@@ -536,12 +647,13 @@ impl SheetBuilder {
                 SelectorProfile::Restricted
             },
             ignore_unknown_standard_props: is_full,
-            rules: Vec::new(),
+            pending_rules: Vec::new(),
             properties: Vec::new(),
             keyframes: Vec::new(),
             hooks: Vec::new(),
             layer_order: Vec::new(),
             next_auto_order: 0,
+            next_insertion_seq: 0,
         }
     }
 
@@ -615,7 +727,6 @@ impl SheetBuilder {
                 self.hooks.push(hook);
             }
         }
-        let mut sub_index = 0u32;
         for rule in parsed.rules {
             match rule {
                 ParsedRule::Style {
@@ -628,13 +739,10 @@ impl SheetBuilder {
                     if decls.is_empty() {
                         continue;
                     }
-                    let order = match explicit_order {
+                    let primary_order = match explicit_order {
                         Some(base) => {
-                            let assigned = base.saturating_add(sub_index);
-                            sub_index = sub_index.saturating_add(1);
-                            self.next_auto_order =
-                                self.next_auto_order.max(assigned.saturating_add(1));
-                            assigned
+                            self.next_auto_order = self.next_auto_order.max(base.saturating_add(1));
+                            base
                         }
                         None => {
                             let assigned = self.next_auto_order;
@@ -642,17 +750,25 @@ impl SheetBuilder {
                             assigned
                         }
                     };
-                    self.rules.push(CompiledRule {
-                        selector,
-                        conditions,
-                        decls: Arc::from(decls),
-                        rule_order: order,
-                        layer,
-                        label: label.map(str::to_owned),
-                    });
+                    let seq = self.next_insertion_seq;
+                    self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
+                    self.pending_rules.push((
+                        primary_order,
+                        seq,
+                        CompiledRule {
+                            selector,
+                            conditions,
+                            decls: Arc::from(decls),
+                            rule_order: primary_order,
+                            layer,
+                            label: label.map(str::to_owned),
+                        },
+                    ));
                 }
                 ParsedRule::Property { rule, conditions } => {
-                    if let Some(prop) = convert_property_rule(&rule)? {
+                    if let Some(prop) =
+                        convert_property_rule(&rule, self.ignore_unknown_standard_props)?
+                    {
                         self.properties
                             .push(CompiledPropertyRule { prop, conditions });
                     }
@@ -692,6 +808,16 @@ impl SheetBuilder {
     ) -> Result<Vec<Decl>, SheetParseError> {
         let mut out = Vec::with_capacity(parsed.len());
         for decl in parsed {
+            if self.ignore_unknown_standard_props {
+                let lower = decl.property.to_ascii_lowercase();
+                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                    && !is_valid_full_cascade_decl(std_prop, &decl.value)
+                {
+                    // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
+                    // 避免其遮蔽低优先级合法声明或误走 IACVT。
+                    continue;
+                }
+            }
             match Decl::try_from_parsed(decl) {
                 Ok(d) => out.push(d),
                 Err(DeclInternError::UnknownProperty(_)) if self.ignore_unknown_standard_props => {
@@ -703,17 +829,25 @@ impl SheetBuilder {
         Ok(out)
     }
 
-    /// 完成构建并按 `rule_order` 稳定排序产出不可变 [`CompiledSheet`]。
+    /// 完成构建并按 `(rule_order, insertion_seq)` 稳定分配无碰撞稠密排序位产出 [`CompiledSheet`]。
     pub fn build(mut self) -> CompiledSheet {
-        self.rules.sort_by_key(|r| r.rule_order);
-        let layer_ranks = LayerRankTable::from_layer_order(&self.layer_order);
+        self.pending_rules.sort_by_key(|(ord, seq, _)| (*ord, *seq));
+        let rules: Vec<CompiledRule> = self
+            .pending_rules
+            .into_iter()
+            .enumerate()
+            .map(|(dense_idx, (_, _, mut rule))| {
+                rule.rule_order = dense_idx as u32;
+                rule
+            })
+            .collect();
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
-                rules: self.rules,
+                rules,
                 properties: self.properties,
                 keyframes: self.keyframes,
                 hooks: self.hooks,
-                layer_ranks,
+                layer_order: self.layer_order,
             }),
         }
     }
@@ -721,7 +855,11 @@ impl SheetBuilder {
 
 fn convert_property_rule(
     rule: &PropertyRule,
+    validate_full_cascade: bool,
 ) -> Result<Option<RegisteredProperty>, SheetParseError> {
+    if validate_full_cascade && !is_valid_full_cascade_property_rule(rule) {
+        return Ok(None);
+    }
     if !PropertyId::is_valid_custom_name(&rule.name) {
         return Ok(None);
     }

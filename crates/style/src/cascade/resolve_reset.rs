@@ -1,0 +1,771 @@
+//! 标准属性的 `initial` 重置、`inherit` 复制、配色方案判定与 used-value 修正。
+//!
+//! 所有属性分支均按 [`StandardProperty`] 穷举匹配（零 `_ => {}` 通配兜底），
+//! 确保任何新增物理长手都完整支持 CSS-wide 关键字与 IACVT 回退。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use zenui_css::parser::parse_inline_style;
+
+use super::calc_eval::CalcContext;
+use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
+use super::computed::{ComputedStyle, Inherited};
+use super::facts::Environment;
+use super::property::StandardProperty;
+use super::resolve::PropertyTrace;
+use super::types::{
+    CascadeDirection, ColorSchemePref, FixedPx, ForcedColorAdjust, ForcedColorsPref,
+};
+use super::value::CascadeSystemColor;
+
+/// 按 CSS Color Adjust 1 由元素计算 `color-scheme` 与环境偏好得出 `light-dark()` 使用的配色方案。
+pub(crate) fn compute_used_color_scheme(
+    color_scheme: Option<&str>,
+    env_pref: ColorSchemePref,
+) -> ColorSchemePref {
+    let Some(raw) = color_scheme else {
+        return ColorSchemePref::Light;
+    };
+    let mut has_light = false;
+    let mut has_dark = false;
+    for tok in raw.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("light") {
+            has_light = true;
+        } else if tok.eq_ignore_ascii_case("dark") {
+            has_dark = true;
+        }
+    }
+    match (has_light, has_dark) {
+        (true, true) => env_pref,
+        (false, true) => ColorSchemePref::Dark,
+        (true, false) | (false, false) => ColorSchemePref::Light,
+    }
+}
+
+/// 从继承上下文重建父级全精度 `color`（优先保留系统色与非 sRGB 全精度文本）。
+pub(crate) fn parent_evaluated_color(
+    inherited: &Inherited,
+    env: &Environment,
+    used_color_scheme: ColorSchemePref,
+) -> EvaluatedColor {
+    if let Some(sys) = inherited.color_system {
+        return EvaluatedColor::System(sys, env.system_colors.get(sys));
+    }
+    if let Some(ref css) = inherited.color_css
+        && let Ok(parsed) = parse_inline_style(&format!("color: {css}"))
+        && let Some(decl) = parsed.first()
+    {
+        let ctx = ColorEvalCtx {
+            current_color: EvaluatedColor::from_rgba8(inherited.color),
+            system_colors: env.system_colors,
+            used_color_scheme,
+            calc: CalcContext {
+                root_font_size_px: env.scaled_root_font_size().to_f64_px(),
+                elem_font_size_px: inherited.font_size.to_f64_px(),
+                viewport_width_px: env.viewport_width.to_f64_px(),
+                viewport_height_px: env.viewport_height.to_f64_px(),
+                text_scale: env.text_scale.to_f64(),
+                scale_absolute_lengths: false,
+                percent_basis_px: None,
+            },
+        };
+        if let Some(c) = eval_css_color(&decl.value, &ctx) {
+            return c;
+        }
+    }
+    EvaluatedColor::from_rgba8(inherited.color)
+}
+
+/// 将指定物理长手重置为 CSS 规范初始值（穷举匹配，零通配兜底）。
+pub(crate) fn reset_property_to_initial(
+    prop: StandardProperty,
+    style: &mut ComputedStyle,
+    env: &Environment,
+    current_color: EvaluatedColor,
+    exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+) {
+    use StandardProperty as P;
+    let init = ComputedStyle::initial();
+    let cur = current_color.to_rgba8();
+    exact_colors.remove(&prop);
+
+    match prop {
+        // --- 方向 ---
+        P::Direction => style.props.direction = CascadeDirection::Ltr,
+
+        // --- 布局 ---
+        P::Display => style.layout.display = init.layout.display,
+        P::Position => style.layout.position = init.layout.position,
+        P::BoxSizing => style.layout.box_sizing = init.layout.box_sizing,
+        P::Visibility => style.layout.visibility = init.layout.visibility,
+        P::Isolation => style.layout.isolation = init.layout.isolation,
+        P::ZIndex => style.layout.z_index = init.layout.z_index,
+        P::Order => style.layout.order = init.layout.order,
+        P::Float => style.layout.float = init.layout.float,
+        P::Clear => style.layout.clear = init.layout.clear,
+        P::Top => style.layout.insets.top = init.layout.insets.top,
+        P::Right => style.layout.insets.right = init.layout.insets.right,
+        P::Bottom => style.layout.insets.bottom = init.layout.insets.bottom,
+        P::Left => style.layout.insets.left = init.layout.insets.left,
+        P::Width => style.layout.width = init.layout.width,
+        P::Height => style.layout.height = init.layout.height,
+        P::MinWidth => style.layout.min_width = init.layout.min_width,
+        P::MaxWidth => style.layout.max_width = init.layout.max_width,
+        P::MinHeight => style.layout.min_height = init.layout.min_height,
+        P::MaxHeight => style.layout.max_height = init.layout.max_height,
+        P::AspectRatio => style.layout.aspect_ratio = init.layout.aspect_ratio,
+        P::MarginTop => style.layout.margin.top = init.layout.margin.top,
+        P::MarginRight => style.layout.margin.right = init.layout.margin.right,
+        P::MarginBottom => style.layout.margin.bottom = init.layout.margin.bottom,
+        P::MarginLeft => style.layout.margin.left = init.layout.margin.left,
+        P::PaddingTop => style.layout.padding.top = init.layout.padding.top,
+        P::PaddingRight => style.layout.padding.right = init.layout.padding.right,
+        P::PaddingBottom => style.layout.padding.bottom = init.layout.padding.bottom,
+        P::PaddingLeft => style.layout.padding.left = init.layout.padding.left,
+        P::BorderTopWidth => style.layout.border_width.top = FixedPx::from_px_i32(3),
+        P::BorderRightWidth => style.layout.border_width.right = FixedPx::from_px_i32(3),
+        P::BorderBottomWidth => style.layout.border_width.bottom = FixedPx::from_px_i32(3),
+        P::BorderLeftWidth => style.layout.border_width.left = FixedPx::from_px_i32(3),
+        P::OverflowX => style.layout.overflow_x = init.layout.overflow_x,
+        P::OverflowY => style.layout.overflow_y = init.layout.overflow_y,
+        P::OverscrollBehaviorX => style.layout.overscroll_x = init.layout.overscroll_x,
+        P::OverscrollBehaviorY => style.layout.overscroll_y = init.layout.overscroll_y,
+        P::FlexDirection => style.layout.flex_direction = init.layout.flex_direction,
+        P::FlexWrap => style.layout.flex_wrap = init.layout.flex_wrap,
+        P::FlexGrow => style.layout.flex_grow = init.layout.flex_grow,
+        P::FlexShrink => style.layout.flex_shrink = init.layout.flex_shrink,
+        P::FlexBasis => style.layout.flex_basis = init.layout.flex_basis,
+        P::AlignContent => style.layout.align_content = init.layout.align_content,
+        P::AlignItems => style.layout.align_items = init.layout.align_items,
+        P::AlignSelf => style.layout.align_self = init.layout.align_self,
+        P::JustifyContent => style.layout.justify_content = init.layout.justify_content,
+        P::JustifyItems => style.layout.justify_items = init.layout.justify_items,
+        P::JustifySelf => style.layout.justify_self = init.layout.justify_self,
+        P::RowGap => style.layout.row_gap = init.layout.row_gap,
+        P::ColumnGap => style.layout.column_gap = init.layout.column_gap,
+        P::GridAutoFlow => style.layout.grid_auto_flow = init.layout.grid_auto_flow,
+
+        // --- 稀疏网格轨道 ---
+        P::GridTemplateColumns => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).template_columns = None;
+            }
+        }
+        P::GridTemplateRows => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).template_rows = None;
+            }
+        }
+        P::GridAutoColumns => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).auto_columns = None;
+            }
+        }
+        P::GridAutoRows => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).auto_rows = None;
+            }
+        }
+        P::GridColumnStart => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).column_start = None;
+            }
+        }
+        P::GridColumnEnd => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).column_end = None;
+            }
+        }
+        P::GridRowStart => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).row_start = None;
+            }
+        }
+        P::GridRowEnd => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).row_end = None;
+            }
+        }
+
+        // --- 文本与字体 ---
+        P::Color => {
+            style.text.color = init.text.color;
+            style.color_css = None;
+            style.color_system = None;
+            // 显式写入初始黑，确保后续 `currentColor` 读取重置后的颜色而非父色。
+            exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init.text.color));
+        }
+        P::FontFamily => style.text.font_family = init.text.font_family,
+        P::FontSize => style.text.font_size = env.scaled_root_font_size(),
+        P::FontWeight => style.text.font_weight = init.text.font_weight,
+        P::FontStyle => style.text.font_style = init.text.font_style,
+        P::FontStretch => style.text.font_stretch = init.text.font_stretch,
+        P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
+        P::LineHeight => style.text.line_height = init.text.line_height,
+        P::LetterSpacing => style.text.letter_spacing = init.text.letter_spacing,
+        P::WordSpacing => style.text.word_spacing = init.text.word_spacing,
+        P::TextAlign => style.text.text_align = init.text.text_align,
+        P::TextIndent => style.text.text_indent = init.text.text_indent,
+        P::TextTransform => style.text.text_transform = init.text.text_transform,
+        P::TextOverflow => style.text.text_overflow = init.text.text_overflow,
+        P::TextDecorationLine => style.text.text_decoration_line = init.text.text_decoration_line,
+        P::TextDecorationColor => {
+            style.text.text_decoration_color = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::TextDecorationStyle => {
+            style.text.text_decoration_style = init.text.text_decoration_style
+        }
+        P::TextDecorationThickness => {
+            style.text.text_decoration_thickness = init.text.text_decoration_thickness
+        }
+        P::TextUnderlineOffset => {
+            style.text.text_underline_offset = init.text.text_underline_offset
+        }
+        P::TextWrapMode => style.text.text_wrap_mode = init.text.text_wrap_mode,
+        P::TextWrapStyle => style.text.text_wrap_style = init.text.text_wrap_style,
+        P::WhiteSpaceCollapse => style.text.white_space_collapse = init.text.white_space_collapse,
+        P::WordBreak => style.text.word_break = init.text.word_break,
+        P::OverflowWrap => style.text.overflow_wrap = init.text.overflow_wrap,
+        P::Hyphens | P::WebkitHyphens => style.text.hyphens = init.text.hyphens,
+        P::TabSize => style.text.tab_size = init.text.tab_size,
+        P::WebkitFontSmoothing | P::MozOsxFontSmoothing => {
+            style.text.font_smoothing = init.text.font_smoothing
+        }
+        P::WebkitLineClamp => style.text.line_clamp = init.text.line_clamp,
+
+        // --- 绘制 ---
+        P::BackgroundColor => style.paint.background_color = init.paint.background_color,
+        P::BackgroundImage => style.paint.background_image = None,
+        P::BackgroundSize => style.paint.background_size = None,
+        P::BackgroundPositionX => {
+            style.paint.background_position_x = init.paint.background_position_x
+        }
+        P::BackgroundPositionY => {
+            style.paint.background_position_y = init.paint.background_position_y
+        }
+        P::BackgroundRepeat => style.paint.background_repeat = init.paint.background_repeat,
+        P::BackgroundOrigin => style.paint.background_origin = init.paint.background_origin,
+        P::BackgroundClip => style.paint.background_clip = init.paint.background_clip,
+        P::BackgroundAttachment => {
+            style.paint.background_attachment = init.paint.background_attachment
+        }
+        P::BackgroundBlendMode => {
+            style.paint.background_blend_mode = init.paint.background_blend_mode
+        }
+        P::BorderTopColor => {
+            style.paint.border_color.top = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::BorderRightColor => {
+            style.paint.border_color.right = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::BorderBottomColor => {
+            style.paint.border_color.bottom = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::BorderLeftColor => {
+            style.paint.border_color.left = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::BorderTopStyle => style.paint.border_style.top = init.paint.border_style.top,
+        P::BorderRightStyle => style.paint.border_style.right = init.paint.border_style.right,
+        P::BorderBottomStyle => style.paint.border_style.bottom = init.paint.border_style.bottom,
+        P::BorderLeftStyle => style.paint.border_style.left = init.paint.border_style.left,
+        P::BorderTopLeftRadius => {
+            style.paint.border_radius.top_left = init.paint.border_radius.top_left
+        }
+        P::BorderTopRightRadius => {
+            style.paint.border_radius.top_right = init.paint.border_radius.top_right
+        }
+        P::BorderBottomRightRadius => {
+            style.paint.border_radius.bottom_right = init.paint.border_radius.bottom_right
+        }
+        P::BorderBottomLeftRadius => {
+            style.paint.border_radius.bottom_left = init.paint.border_radius.bottom_left
+        }
+        P::OutlineColor => {
+            style.paint.outline_color_auto = false;
+            style.paint.outline_color = cur;
+            exact_colors.insert(prop, current_color);
+        }
+        P::OutlineStyle => style.paint.outline_style = init.paint.outline_style,
+        P::OutlineWidth => style.paint.outline_width = init.paint.outline_width,
+        P::OutlineOffset => style.paint.outline_offset = init.paint.outline_offset,
+        P::BoxShadow => style.paint.box_shadow = None,
+        P::TextShadow => style.paint.text_shadow = None,
+        P::Opacity => style.paint.opacity = init.paint.opacity,
+        P::AccentColor => style.paint.accent_color = init.paint.accent_color,
+        P::CaretColor => style.paint.caret_color = init.paint.caret_color,
+        P::Fill => style.paint.fill = init.paint.fill,
+        P::Stroke => style.paint.stroke = init.paint.stroke,
+        P::StrokeWidth => style.paint.stroke_width = init.paint.stroke_width,
+        P::ObjectFit => style.paint.object_fit = init.paint.object_fit,
+        P::ObjectPosition => style.paint.object_position = None,
+
+        // --- 稀疏效果 ---
+        P::Transform => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transform = None;
+            }
+        }
+        P::TransformOrigin => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transform_origin = None;
+            }
+        }
+        P::Translate => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).translate = None;
+            }
+        }
+        P::Scale => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).scale = None;
+            }
+        }
+        P::Rotate => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).rotate = None;
+            }
+        }
+        P::Filter => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).filter = None;
+            }
+        }
+        P::BackdropFilter | P::WebkitBackdropFilter => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).backdrop_filter = None;
+            }
+        }
+        P::MixBlendMode => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).mix_blend_mode = Default::default();
+            }
+        }
+        P::ClipPath => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).clip_path = None;
+            }
+        }
+        P::WillChange => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).will_change = None;
+            }
+        }
+        P::TransitionProperty => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transition_property = None;
+            }
+        }
+        P::TransitionDuration => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transition_duration = Default::default();
+            }
+        }
+        P::TransitionTimingFunction => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transition_timing_function = None;
+            }
+        }
+        P::TransitionDelay => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).transition_delay = Default::default();
+            }
+        }
+        P::AnimationName => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_name = None;
+            }
+        }
+        P::AnimationDuration => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_duration = Default::default();
+            }
+        }
+        P::AnimationTimingFunction => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_timing_function = None;
+            }
+        }
+        P::AnimationDelay => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_delay = Default::default();
+            }
+        }
+        P::AnimationIterationCount => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_iteration_count = None;
+            }
+        }
+        P::AnimationDirection => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_direction = None;
+            }
+        }
+        P::AnimationFillMode => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_fill_mode = None;
+            }
+        }
+        P::AnimationPlayState => {
+            if let Some(ref mut e) = style.effects {
+                Arc::make_mut(e).animation_play_state = None;
+            }
+        }
+
+        // --- 节点交互/滚动/容器属性 ---
+        P::Cursor => style.props.cursor = init.props.cursor,
+        P::PointerEvents => style.props.pointer_events = init.props.pointer_events,
+        P::UserSelect | P::WebkitUserSelect => style.props.user_select = init.props.user_select,
+        P::TouchAction => style.props.touch_action = None,
+        P::Resize => style.props.resize = init.props.resize,
+        P::ScrollMarginTop => style.props.scroll_margin.top = init.props.scroll_margin.top,
+        P::ScrollMarginRight => style.props.scroll_margin.right = init.props.scroll_margin.right,
+        P::ScrollMarginBottom => style.props.scroll_margin.bottom = init.props.scroll_margin.bottom,
+        P::ScrollMarginLeft => style.props.scroll_margin.left = init.props.scroll_margin.left,
+        P::ScrollPaddingTop => style.props.scroll_padding.top = init.props.scroll_padding.top,
+        P::ScrollPaddingRight => style.props.scroll_padding.right = init.props.scroll_padding.right,
+        P::ScrollPaddingBottom => {
+            style.props.scroll_padding.bottom = init.props.scroll_padding.bottom
+        }
+        P::ScrollPaddingLeft => style.props.scroll_padding.left = init.props.scroll_padding.left,
+        P::ScrollSnapType => style.props.scroll_snap_type = None,
+        P::ScrollSnapAlign => style.props.scroll_snap_align = None,
+        P::ListStyleType => style.props.list_style_type = None,
+        P::ListStylePosition => style.props.list_style_position = init.props.list_style_position,
+        P::Content => style.props.content = None,
+        P::ForcedColorAdjust => style.props.forced_color_adjust = init.props.forced_color_adjust,
+        P::ColorScheme => style.props.color_scheme = None,
+        P::ImageRendering => style.props.image_rendering = init.props.image_rendering,
+        P::ScrollbarColor => style.props.scrollbar_color = None,
+        P::ScrollbarWidth => style.props.scrollbar_width = init.props.scrollbar_width,
+        P::ContainerType => style.props.container_type = init.props.container_type,
+        P::ContainerName => style.props.container_name = None,
+        P::FontFeatureSettings => style.props.font_feature_settings = None,
+        P::FontVariationSettings => style.props.font_variation_settings = None,
+
+        // --- 尚未在 ComputedStyle 开独立强类型槽位的合法长手、简写与逻辑属性 ---
+        P::All
+        | P::Container
+        | P::Inset
+        | P::InsetInline
+        | P::InsetBlock
+        | P::InsetInlineStart
+        | P::InsetInlineEnd
+        | P::InsetBlockStart
+        | P::InsetBlockEnd
+        | P::GridColumn
+        | P::GridRow
+        | P::Margin
+        | P::MarginInline
+        | P::MarginBlock
+        | P::MarginInlineStart
+        | P::MarginInlineEnd
+        | P::MarginBlockStart
+        | P::MarginBlockEnd
+        | P::FieldSizing
+        | P::InlineSize
+        | P::BlockSize
+        | P::MinInlineSize
+        | P::MaxInlineSize
+        | P::MinBlockSize
+        | P::MaxBlockSize
+        | P::Flex
+        | P::TableLayout
+        | P::CaptionSide
+        | P::BorderCollapse
+        | P::BorderSpacing
+        | P::Zoom
+        | P::Animation
+        | P::AnimationTimeline
+        | P::AnimationRangeStart
+        | P::AnimationRangeEnd
+        | P::ScrollSnapStop
+        | P::ScrollMargin
+        | P::ScrollMarginInline
+        | P::ScrollMarginBlock
+        | P::ScrollMarginInlineStart
+        | P::ScrollMarginInlineEnd
+        | P::ScrollMarginBlockStart
+        | P::ScrollMarginBlockEnd
+        | P::ScrollPadding
+        | P::ScrollPaddingInline
+        | P::ScrollPaddingBlock
+        | P::ScrollPaddingInlineStart
+        | P::ScrollPaddingInlineEnd
+        | P::ScrollPaddingBlockStart
+        | P::ScrollPaddingBlockEnd
+        | P::ScrollbarGutter
+        | P::ListStyle
+        | P::ListStyleImage
+        | P::Appearance
+        | P::Columns
+        | P::ColumnCount
+        | P::ColumnWidth
+        | P::ColumnHeight
+        | P::ColumnWrap
+        | P::BreakBefore
+        | P::BreakInside
+        | P::BreakAfter
+        | P::PlaceContent
+        | P::PlaceItems
+        | P::Gap
+        | P::PlaceSelf
+        | P::Overflow
+        | P::OverflowInline
+        | P::OverflowBlock
+        | P::OverscrollBehavior
+        | P::OverscrollBehaviorInline
+        | P::OverscrollBehaviorBlock
+        | P::ScrollBehavior
+        | P::BorderRadius
+        | P::BorderStartRadius
+        | P::BorderEndRadius
+        | P::BorderTopRadius
+        | P::BorderRightRadius
+        | P::BorderBottomRadius
+        | P::BorderLeftRadius
+        | P::BorderStartStartRadius
+        | P::BorderStartEndRadius
+        | P::BorderEndEndRadius
+        | P::BorderEndStartRadius
+        | P::Border
+        | P::BorderInline
+        | P::BorderBlock
+        | P::BorderInlineStart
+        | P::BorderInlineEnd
+        | P::BorderBlockStart
+        | P::BorderBlockEnd
+        | P::BorderTop
+        | P::BorderRight
+        | P::BorderBottom
+        | P::BorderLeft
+        | P::BorderWidth
+        | P::BorderInlineWidth
+        | P::BorderBlockWidth
+        | P::BorderInlineStartWidth
+        | P::BorderInlineEndWidth
+        | P::BorderBlockStartWidth
+        | P::BorderBlockEndWidth
+        | P::BorderStyle
+        | P::BorderInlineStyle
+        | P::BorderBlockStyle
+        | P::BorderInlineStartStyle
+        | P::BorderInlineEndStyle
+        | P::BorderBlockStartStyle
+        | P::BorderBlockEndStyle
+        | P::BorderColor
+        | P::BorderInlineColor
+        | P::BorderBlockColor
+        | P::BorderInlineStartColor
+        | P::BorderInlineEndColor
+        | P::BorderBlockStartColor
+        | P::BorderBlockEndColor
+        | P::Background
+        | P::BoxDecorationBreak
+        | P::BackgroundPosition
+        | P::MaskImage
+        | P::MaskComposite
+        | P::MaskMode
+        | P::MaskType
+        | P::MaskSize
+        | P::MaskClip
+        | P::MaskPosition
+        | P::MaskRepeat
+        | P::MaskOrigin
+        | P::Padding
+        | P::PaddingInline
+        | P::PaddingBlock
+        | P::PaddingInlineStart
+        | P::PaddingInlineEnd
+        | P::PaddingBlockStart
+        | P::PaddingBlockEnd
+        | P::VerticalAlign
+        | P::Font
+        | P::TextWrap
+        | P::WhiteSpace
+        | P::TextDecoration
+        | P::WebkitBoxOrient
+        | P::Outline
+        | P::Transition
+        | P::TransitionBehavior
+        | P::Contain => {}
+    }
+}
+
+pub(crate) use super::resolve_inherit::copy_property_from_parent;
+
+/// CSS 盒模型 used-value 修正：任意一侧 `border-style` 为 `none` 或 `hidden` 时该侧宽度归零。
+pub(crate) fn apply_border_style_width_zeroing(
+    style: &mut ComputedStyle,
+    traces: &mut BTreeMap<String, PropertyTrace>,
+    record_trace: bool,
+) {
+    let sides = [
+        (
+            style.paint.border_style.top,
+            &mut style.layout.border_width.top,
+            "border-top-width",
+        ),
+        (
+            style.paint.border_style.right,
+            &mut style.layout.border_width.right,
+            "border-right-width",
+        ),
+        (
+            style.paint.border_style.bottom,
+            &mut style.layout.border_width.bottom,
+            "border-bottom-width",
+        ),
+        (
+            style.paint.border_style.left,
+            &mut style.layout.border_width.left,
+            "border-left-width",
+        ),
+    ];
+    for (st, width, name) in sides {
+        if st.suppresses_border_width() {
+            *width = FixedPx::ZERO;
+            if record_trace && let Some(tr) = traces.get_mut(name) {
+                tr.value = "0px".to_owned();
+            }
+        }
+    }
+}
+
+/// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
+pub(crate) fn apply_forced_colors(
+    style: &mut ComputedStyle,
+    inherited: &Inherited,
+    env: &Environment,
+    used_color_scheme: ColorSchemePref,
+    exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+    traces: &mut BTreeMap<String, PropertyTrace>,
+    record_trace: bool,
+) {
+    if env.forced_colors != ForcedColorsPref::Active
+        || style.props.forced_color_adjust == ForcedColorAdjust::None
+    {
+        return;
+    }
+    let palette = env.system_colors;
+    let color_eval = exact_colors.get(&StandardProperty::Color).copied();
+    let mut fg_sys = color_eval
+        .and_then(EvaluatedColor::system_kind)
+        .or(style.color_system)
+        .unwrap_or(CascadeSystemColor::CanvasText);
+
+    if style.props.forced_color_adjust == ForcedColorAdjust::PreserveParentColor {
+        let parent_eval = parent_evaluated_color(inherited, env, used_color_scheme);
+        style.text.color = inherited.color;
+        style.color_css = inherited.color_css.clone();
+        style.color_system = inherited.color_system;
+        fg_sys = inherited
+            .color_system
+            .unwrap_or(CascadeSystemColor::CanvasText);
+        exact_colors.insert(StandardProperty::Color, parent_eval);
+        if record_trace && let Some(tr) = traces.get_mut("color") {
+            tr.value = parent_eval.to_css_string();
+        }
+    } else if !color_eval.is_some_and(EvaluatedColor::is_system) && style.color_system.is_none() {
+        style.text.color = palette.canvas_text;
+        style.color_css = None;
+        style.color_system = Some(CascadeSystemColor::CanvasText);
+        let forced = EvaluatedColor::System(CascadeSystemColor::CanvasText, palette.canvas_text);
+        exact_colors.insert(StandardProperty::Color, forced);
+        if record_trace && let Some(tr) = traces.get_mut("color") {
+            tr.value = forced.to_css_string();
+        }
+    }
+
+    let final_fg_rgba = style.text.color;
+
+    // `background-color` 取配对反色并保留原 alpha 通道（透明底保持透明）。
+    let bg_eval = exact_colors
+        .get(&StandardProperty::BackgroundColor)
+        .copied();
+    if !bg_eval.is_some_and(EvaluatedColor::is_system) {
+        let orig_alpha = style.paint.background_color.alpha();
+        if orig_alpha > 0 {
+            let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
+            style.paint.background_color = bg_rgba;
+            let forced = EvaluatedColor::from_rgba8(bg_rgba);
+            exact_colors.insert(StandardProperty::BackgroundColor, forced);
+            if record_trace && let Some(tr) = traces.get_mut("background-color") {
+                tr.value = forced.to_css_string();
+            }
+        }
+    }
+
+    // 边框、轮廓与文字装饰色：未显式声明（沿用初始 `currentColor`）时同步到最终前景色；
+    // 显式作者非系统色覆盖为 `CanvasText`（保留透明 alpha）；系统色与 `outline-color: auto` 保留。
+    let outline_auto = style.paint.outline_color_auto;
+    let border_slots = [
+        (
+            StandardProperty::BorderTopColor,
+            &mut style.paint.border_color.top,
+        ),
+        (
+            StandardProperty::BorderRightColor,
+            &mut style.paint.border_color.right,
+        ),
+        (
+            StandardProperty::BorderBottomColor,
+            &mut style.paint.border_color.bottom,
+        ),
+        (
+            StandardProperty::BorderLeftColor,
+            &mut style.paint.border_color.left,
+        ),
+        (
+            StandardProperty::OutlineColor,
+            &mut style.paint.outline_color,
+        ),
+        (
+            StandardProperty::TextDecorationColor,
+            &mut style.text.text_decoration_color,
+        ),
+    ];
+    for (prop, field) in border_slots {
+        if prop == StandardProperty::OutlineColor && outline_auto {
+            continue;
+        }
+        match exact_colors.get(&prop).copied() {
+            None => {
+                // 未显式声明 -> 遵循 CSS 初始值 `currentColor`（跟随最终前景色，含系统色与 preserve-parent-color）。
+                *field = final_fg_rgba;
+            }
+            Some(eval) if eval.is_system() => {}
+            Some(_) => {
+                let alpha = field.alpha();
+                if alpha > 0 {
+                    let forced_rgba = palette.canvas_text.with_alpha(alpha);
+                    *field = forced_rgba;
+                    let forced = EvaluatedColor::from_rgba8(forced_rgba);
+                    exact_colors.insert(prop, forced);
+                    if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                        tr.value = forced.to_css_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 强制配色下阴影置空。
+    if style.paint.box_shadow.is_some() {
+        style.paint.box_shadow = None;
+        if record_trace && let Some(tr) = traces.get_mut("box-shadow") {
+            tr.value = "none".to_owned();
+        }
+    }
+    if style.paint.text_shadow.is_some() {
+        style.paint.text_shadow = None;
+        if record_trace && let Some(tr) = traces.get_mut("text-shadow") {
+            tr.value = "none".to_owned();
+        }
+    }
+}

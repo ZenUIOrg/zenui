@@ -2,16 +2,17 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::CssValue;
+use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_css_number, format_css_px};
-use super::color_eval::ColorEvalCtx;
+use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
     BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal, ComputedStyle,
-    CursorVal, FontSmoothingVal, FontStyleVal, HyphensVal, ImageRenderingVal, ListStylePositionVal,
-    OverflowWrapVal, PointerEventsVal, ResizeVal, SpacingVal, TabSizeVal, TextAlignVal,
-    TextDecorationStyleVal, TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal,
-    UserSelectVal, WhiteSpaceCollapseVal, WordBreakVal,
+    ContainerTypeVal, CursorVal, FontSmoothingVal, FontStyleVal, HyphensVal, ImageRenderingVal,
+    ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
+    ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
+    TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
+    WhiteSpaceCollapseVal, WordBreakVal,
 };
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
@@ -26,7 +27,7 @@ use super::resolve_apply_eval::{
     format_timing_fn, format_value_with_lengths,
 };
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedFactor, FixedPx, FontFamilyId, ForcedColorAdjust};
+use super::types::{FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_typography_and_effects(
@@ -45,17 +46,21 @@ pub(crate) fn apply_typography_and_effects(
         P::FontFamily => {
             let txt = format_font_family(value);
             if let Some(ref allowed) = env.registered_fonts {
-                let first_family = txt
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if !allowed.iter().any(|f| f.eq_ignore_ascii_case(first_family)) {
-                    return Err(ResolveError::UnknownFontFamily {
-                        family: first_family.to_owned(),
-                    });
+                let family_items = match value {
+                    CssValue::List {
+                        separator: ListSeparator::Comma,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                for item in family_items {
+                    let fam = extract_font_family_name(item);
+                    if fam.is_empty() || is_generic_font_family(&fam) {
+                        continue;
+                    }
+                    if !allowed.iter().any(|f| f.eq_ignore_ascii_case(&fam)) {
+                        return Err(ResolveError::UnknownFontFamily { family: fam });
+                    }
                 }
             }
             let id = FontFamilyId::try_intern(&txt)
@@ -102,8 +107,61 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
+        P::FontStretch => {
+            let pct = match value {
+                CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                    "ultra-condensed" => 50.0,
+                    "extra-condensed" => 62.5,
+                    "condensed" => 75.0,
+                    "semi-condensed" => 87.5,
+                    "normal" => 100.0,
+                    "semi-expanded" => 112.5,
+                    "expanded" => 125.0,
+                    "extra-expanded" => 150.0,
+                    "ultra-expanded" => 200.0,
+                    _ => return Ok(None),
+                },
+                _ => {
+                    let is_calc = matches!(value, CssValue::Calc(_));
+                    let Some(EvalQty::Percent(p)) = eval_css_qty(value, calc_ctx) else {
+                        return Ok(None);
+                    };
+                    if !p.is_finite() || (p < 0.0 && !is_calc) {
+                        return Ok(None);
+                    }
+                    p.max(0.0)
+                }
+            };
+            style.text.font_stretch = FixedPercent::from_f64_percent(pct);
+            AppliedOutcome {
+                color: None,
+                css_text: format!("{}%", format_css_number(pct)),
+            }
+        }
+        P::FontFeatureSettings => {
+            let Some(val) = eval_font_feature_settings(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.props.font_feature_settings = val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::FontVariationSettings => {
+            let Some(val) = eval_font_variation_settings(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.props.font_variation_settings = val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
         P::FontVariantNumeric => {
-            let (flags, txt) = eval_font_variant_numeric(value);
+            let Some((flags, txt)) = eval_font_variant_numeric(value) else {
+                return Ok(None);
+            };
             style.text.font_variant_numeric = flags;
             AppliedOutcome {
                 color: None,
@@ -124,7 +182,10 @@ pub(crate) fn apply_typography_and_effects(
             let (sp, txt) = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal"))
             {
                 (SpacingVal::Normal, "normal".to_owned())
-            } else if let Some(px) = eval_css_qty(value, calc_ctx).and_then(EvalQty::to_px) {
+            } else if let Some(px) = eval_css_qty(value, calc_ctx)
+                .as_ref()
+                .and_then(EvalQty::to_px)
+            {
                 (SpacingVal::Px(FixedPx::from_f64_px(px)), format_css_px(px))
             } else {
                 return Ok(None);
@@ -364,9 +425,24 @@ pub(crate) fn apply_typography_and_effects(
             };
             let lower = s.to_ascii_lowercase();
             style.text.font_smoothing = match lower.as_str() {
-                "auto" => FontSmoothingVal::Auto,
+                "auto" | "subpixel-antialiased" => FontSmoothingVal::Auto,
                 "antialiased" => FontSmoothingVal::Antialiased,
                 "none" => FontSmoothingVal::None,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::MozOsxFontSmoothing => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.font_smoothing = match lower.as_str() {
+                "auto" => FontSmoothingVal::Auto,
+                "grayscale" => FontSmoothingVal::Antialiased,
                 _ => return Ok(None),
             };
             AppliedOutcome {
@@ -381,13 +457,16 @@ pub(crate) fn apply_typography_and_effects(
                     color: None,
                     css_text: "none".to_owned(),
                 }
-            } else if let Some(n) = eval_integer(value, calc_ctx)
-                && n >= 0
-            {
-                style.text.line_clamp = n.min(i32::from(u16::MAX)) as u16;
+            } else if let Some(n) = eval_integer(value, calc_ctx) {
+                let is_calc = matches!(value, CssValue::Calc(_));
+                if n < 1 && !is_calc {
+                    return Ok(None);
+                }
+                let clamped = n.clamp(1, i32::from(u16::MAX));
+                style.text.line_clamp = clamped as u16;
                 AppliedOutcome {
                     color: None,
-                    css_text: n.to_string(),
+                    css_text: clamped.to_string(),
                 }
             } else {
                 return Ok(None);
@@ -406,7 +485,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::OutlineStyle => {
-            let Some((st, txt)) = eval_border_style(value) else {
+            let Some((st, txt)) = eval_border_style(value, true) else {
                 return Ok(None);
             };
             style.paint.outline_style = st;
@@ -416,7 +495,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::OutlineOffset => {
-            let Some(px) = eval_css_qty(value, calc_ctx).and_then(EvalQty::to_px) else {
+            let Some(px) = eval_css_qty(value, calc_ctx)
+                .as_ref()
+                .and_then(EvalQty::to_px)
+            else {
                 return Ok(None);
             };
             style.paint.outline_offset = FixedPx::from_f64_px(px);
@@ -431,10 +513,15 @@ pub(crate) fn apply_typography_and_effects(
                 Some(EvalQty::Percent(p)) => p / 100.0,
                 _ => return Ok(None),
             };
-            if !val.is_finite() {
-                return Ok(None);
-            }
-            let clamped = val.clamp(0.0, 1.0);
+            let clamped = if val.is_nan() {
+                if matches!(value, CssValue::Calc(_)) {
+                    0.0
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                val.clamp(0.0, 1.0)
+            };
             style.paint.opacity = FixedFactor::from_f64(clamped);
             AppliedOutcome {
                 color: None,
@@ -742,17 +829,41 @@ pub(crate) fn apply_typography_and_effects(
             style.props.cursor = match lower.as_str() {
                 "auto" => CursorVal::Auto,
                 "default" => CursorVal::Default,
+                "none" => CursorVal::None,
+                "context-menu" => CursorVal::ContextMenu,
+                "help" => CursorVal::Help,
                 "pointer" => CursorVal::Pointer,
-                "text" => CursorVal::Text,
-                "not-allowed" => CursorVal::NotAllowed,
+                "progress" => CursorVal::Progress,
                 "wait" => CursorVal::Wait,
+                "cell" => CursorVal::Cell,
+                "crosshair" => CursorVal::Crosshair,
+                "text" => CursorVal::Text,
+                "vertical-text" => CursorVal::VerticalText,
+                "alias" => CursorVal::Alias,
+                "copy" => CursorVal::Copy,
                 "move" => CursorVal::Move,
+                "no-drop" => CursorVal::NoDrop,
+                "not-allowed" => CursorVal::NotAllowed,
                 "grab" => CursorVal::Grab,
                 "grabbing" => CursorVal::Grabbing,
-                "crosshair" => CursorVal::Crosshair,
-                "help" => CursorVal::Help,
-                "none" => CursorVal::None,
-                _ => CursorVal::Auto,
+                "all-scroll" => CursorVal::AllScroll,
+                "col-resize" => CursorVal::ColResize,
+                "row-resize" => CursorVal::RowResize,
+                "n-resize" => CursorVal::NResize,
+                "e-resize" => CursorVal::EResize,
+                "s-resize" => CursorVal::SResize,
+                "w-resize" => CursorVal::WResize,
+                "ne-resize" => CursorVal::NeResize,
+                "nw-resize" => CursorVal::NwResize,
+                "se-resize" => CursorVal::SeResize,
+                "sw-resize" => CursorVal::SwResize,
+                "ew-resize" => CursorVal::EwResize,
+                "ns-resize" => CursorVal::NsResize,
+                "nesw-resize" => CursorVal::NeswResize,
+                "nwse-resize" => CursorVal::NwseResize,
+                "zoom-in" => CursorVal::ZoomIn,
+                "zoom-out" => CursorVal::ZoomOut,
+                _ => return Ok(None),
             };
             AppliedOutcome {
                 color: None,
@@ -809,7 +920,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
-            let Some(px) = eval_css_qty(value, calc_ctx).and_then(EvalQty::to_px) else {
+            let Some(px) = eval_css_qty(value, calc_ctx)
+                .as_ref()
+                .and_then(EvalQty::to_px)
+            else {
                 return Ok(None);
             };
             let fpx = FixedPx::from_f64_px(px);
@@ -917,6 +1031,149 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
+        P::ColorScheme => {
+            let Some(scheme_val) = eval_color_scheme(value) else {
+                return Ok(None);
+            };
+            style.props.color_scheme = scheme_val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: scheme_val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::ScrollbarColor => {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+                style.props.scrollbar_color = None;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "auto".to_owned(),
+                }
+            } else if let CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } = value
+                && items.len() == 2
+                && let (Some(thumb), Some(track)) = (
+                    eval_css_color(&items[0], color_ctx),
+                    eval_css_color(&items[1], color_ctx),
+                )
+            {
+                style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
+                AppliedOutcome {
+                    color: None,
+                    css_text: format!("{} {}", thumb.to_css_string(), track.to_css_string()),
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        P::ScrollbarWidth => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.scrollbar_width = match lower.as_str() {
+                "auto" => ScrollbarWidthVal::Auto,
+                "thin" => ScrollbarWidthVal::Thin,
+                "none" => ScrollbarWidthVal::None,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ObjectFit => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.paint.object_fit = match lower.as_str() {
+                "fill" => ObjectFitVal::Fill,
+                "contain" => ObjectFitVal::Contain,
+                "cover" => ObjectFitVal::Cover,
+                "none" => ObjectFitVal::None,
+                "scale-down" => ObjectFitVal::ScaleDown,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ObjectPosition => {
+            let Some(txt) = eval_object_position(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.paint.object_position = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ContainerType => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.container_type = match lower.as_str() {
+                "normal" => ContainerTypeVal::Normal,
+                "size" => ContainerTypeVal::Size,
+                "inline-size" => ContainerTypeVal::InlineSize,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ContainerName => {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                style.props.container_name = None;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "none".to_owned(),
+                }
+            } else {
+                let items = match value {
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if items.is_empty() {
+                    return Ok(None);
+                }
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    let CssValue::Ident(s) = item else {
+                        return Ok(None);
+                    };
+                    if matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "none"
+                            | "and"
+                            | "not"
+                            | "or"
+                            | "initial"
+                            | "inherit"
+                            | "unset"
+                            | "revert"
+                            | "revert-layer"
+                    ) {
+                        return Ok(None);
+                    }
+                    names.push(s.as_str());
+                }
+                let txt = names.join(" ");
+                style.props.container_name = Some(Arc::from(txt.as_str()));
+                AppliedOutcome {
+                    color: None,
+                    css_text: txt,
+                }
+            }
+        }
         P::ImageRendering => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
@@ -949,4 +1206,233 @@ pub(crate) fn apply_typography_and_effects(
         }
     };
     Ok(Some(out))
+}
+
+fn extract_font_family_name(item: &CssValue) -> String {
+    match item {
+        CssValue::String(s) => s.trim().to_owned(),
+        CssValue::Ident(s) => s.trim().to_owned(),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .filter_map(|v| match v {
+                CssValue::Ident(s) => Some(s.as_str()),
+                CssValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => serialize_css_value_raw(other)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_owned(),
+    }
+}
+
+fn is_generic_font_family(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+    )
+}
+
+fn is_opentype_tag(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+fn eval_font_feature_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let parts = match entry {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let CssValue::String(tag) = parts.first()? else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        match parts.len() {
+            1 => rendered.push(format!("\"{tag}\"")),
+            2 => match &parts[1] {
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => {
+                    rendered.push(format!("\"{tag}\""));
+                }
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
+                    rendered.push(format!("\"{tag}\" 0"));
+                }
+                other => {
+                    let n = eval_integer(other, calc_ctx)?;
+                    if n < 0 {
+                        return None;
+                    }
+                    if n == 1 {
+                        rendered.push(format!("\"{tag}\""));
+                    } else {
+                        rendered.push(format!("\"{tag}\" {n}"));
+                    }
+                }
+            },
+            _ => return None,
+        }
+    }
+    Some(Some(Arc::from(rendered.join(", ").as_str())))
+}
+
+fn eval_font_variation_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } = entry
+        else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let CssValue::String(tag) = &items[0] else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        let num = eval_css_qty(&items[1], calc_ctx)?.to_number()?;
+        if !num.is_finite() {
+            return None;
+        }
+        rendered.push(format!("\"{tag}\" {}", format_css_number(num)));
+    }
+    Some(Some(Arc::from(rendered.join(", ").as_str())))
+}
+
+fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut seen_only = false;
+    let mut seen_scheme = false;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "normal" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
+                return None;
+            }
+            "only" => {
+                if seen_only {
+                    return None;
+                }
+                seen_only = true;
+            }
+            _ => {
+                seen_scheme = true;
+            }
+        }
+        out.push(lower);
+    }
+    if !seen_scheme {
+        return None;
+    }
+    Some(Some(Arc::from(out.join(" ").as_str())))
+}
+
+fn eval_object_position(value: &CssValue, calc_ctx: &CalcContext) -> Option<String> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    match items {
+        [a] => {
+            if let CssValue::Ident(s) = a {
+                match s.to_ascii_lowercase().as_str() {
+                    "top" => Some("50% 0%".to_owned()),
+                    "bottom" => Some("50% 100%".to_owned()),
+                    _ => {
+                        let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
+                        Some(format!("{xt} 50%"))
+                    }
+                }
+            } else {
+                let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
+                Some(format!("{xt} 50%"))
+            }
+        }
+        [a, b] => {
+            let (_, xt) = eval_bg_position_axis(a, calc_ctx)?;
+            let (_, yt) = eval_bg_position_axis(b, calc_ctx)?;
+            Some(format!("{xt} {yt}"))
+        }
+        _ => None,
+    }
 }

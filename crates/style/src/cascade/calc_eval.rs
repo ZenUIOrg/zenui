@@ -1,11 +1,15 @@
 //! CSS Values 4 数值、单位与 `calc()` / `min()` / `max()` / `clamp()` / 数学函数求值器。
 //!
-//! 运算期使用 `f64` 保持完整 CSS 数学精度与量纲代数（支持 `px + %` 混合线性表达式
-//! 与 `±infinity` / `NaN` 退化语义），落盘到 `ComputedStyle` 时再量化为定点整数。
+//! 运算期使用 `f64` 保持完整 CSS 数学精度与量纲代数（支持 `px + %` 混合线性表达式、
+//! 混合 `%`/`px` 的 `min()`/`max()`/`clamp()` 延迟节点与 `±infinity` / `NaN` 退化语义），
+//! 落盘到 `ComputedStyle` 时再量化为定点整数。
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
-use super::types::{FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage};
+use super::types::{
+    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
+    MathLengthId,
+};
 
 /// 数值与单位换算上下文。
 #[derive(Clone, Copy, Debug)]
@@ -23,10 +27,30 @@ pub(crate) struct CalcContext {
     /// 仅在求值 `font-size` 本身时为 `true`：只缩放绝对长度（`px`/`pt` 等），
     /// 不重复缩放已经含缩放的 `rem` / `em` / `%`。
     pub(crate) scale_absolute_lengths: bool,
+    /// 若当前属性在计算值阶段百分比基数已知（如 `font-size` 对父字号、`line-height` 对本元素字号），
+    /// 则在求值期直接将 `%` 折算为绝对像素，从而支持 `calc(50% + 2px)` / `min(50%, 10px)`。
+    pub(crate) percent_basis_px: Option<f64>,
+}
+
+impl CalcContext {
+    /// 构造指定百分比像素基数的派生上下文。
+    pub(crate) const fn with_percent_basis(mut self, basis_px: f64) -> Self {
+        self.percent_basis_px = Some(basis_px);
+        self
+    }
+}
+
+/// CSS Values 4 整数舍入：中点向 `+∞` 舍入（`(n + 0.5).floor()`）。
+pub(crate) fn css_round_to_i32(n: f64) -> Option<i32> {
+    if !n.is_finite() {
+        return None;
+    }
+    let r = (n + 0.5).floor();
+    Some(r.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
 /// 量纲求值结果。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EvalQty {
     /// 无单位实数。
     Number(f64),
@@ -36,6 +60,8 @@ pub(crate) enum EvalQty {
     Percent(f64),
     /// 无法在 resolve 期消去百分比的线性组合 `pct% + px`。
     PxPercent { px: f64, pct: f64 },
+    /// 混合 `%` 与 `px` 的非线性延迟数学表达式（如 `min(100%, 600px)`、`clamp(10px, 50%, 100px)`）。
+    DeferredMath(DeferredMathNode),
     /// 角度（度）。
     Deg(f64),
     /// 时长（毫秒）。
@@ -43,60 +69,95 @@ pub(crate) enum EvalQty {
 }
 
 impl EvalQty {
-    pub(crate) fn to_length_percentage(self) -> Option<LengthPercentage> {
+    pub(crate) fn to_deferred_node(&self) -> Option<DeferredMathNode> {
         match self {
-            Self::Px(px) => Some(LengthPercentage::Px(FixedPx::from_f64_px(px))),
-            Self::Number(0.0) => Some(LengthPercentage::Px(FixedPx::ZERO)),
-            Self::Percent(pct) => Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
-                pct,
+            Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
+            Self::Percent(pct) => Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
+                *pct,
             ))),
             Self::PxPercent { px, pct } => {
                 if pct.abs() < 1e-9 {
-                    Some(LengthPercentage::Px(FixedPx::from_f64_px(px)))
+                    Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px)))
+                } else if px.abs() < 1e-9 {
+                    Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
+                        *pct,
+                    )))
+                } else {
+                    Some(DeferredMathNode::Linear {
+                        percent: FixedPercent::from_f64_percent(*pct),
+                        px: FixedPx::from_f64_px(*px),
+                    })
+                }
+            }
+            Self::DeferredMath(node) => Some(node.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_length_percentage(&self) -> Option<LengthPercentage> {
+        match self {
+            Self::Px(px) => Some(LengthPercentage::Px(FixedPx::from_f64_px(*px))),
+            Self::Number(0.0) => Some(LengthPercentage::Px(FixedPx::ZERO)),
+            Self::Percent(pct) => Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+                *pct,
+            ))),
+            Self::PxPercent { px, pct } => {
+                if pct.abs() < 1e-9 {
+                    Some(LengthPercentage::Px(FixedPx::from_f64_px(*px)))
                 } else if px.abs() < 1e-9 {
                     Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
-                        pct,
+                        *pct,
                     )))
                 } else {
                     Some(LengthPercentage::Calc {
-                        percent: FixedPercent::from_f64_percent(pct),
-                        px: FixedPx::from_f64_px(px),
+                        percent: FixedPercent::from_f64_percent(*pct),
+                        px: FixedPx::from_f64_px(*px),
                     })
                 }
+            }
+            Self::DeferredMath(node) => {
+                MathLengthId::try_intern(node.clone()).map(LengthPercentage::Math)
             }
             _ => None,
         }
     }
 
-    pub(crate) fn to_px(self) -> Option<f64> {
-        match self {
+    pub(crate) fn to_px(&self) -> Option<f64> {
+        match *self {
             Self::Px(px) => Some(px),
             Self::Number(0.0) => Some(0.0),
             _ => None,
         }
     }
 
-    pub(crate) fn to_number(self) -> Option<f64> {
-        match self {
+    pub(crate) fn to_number(&self) -> Option<f64> {
+        match *self {
             Self::Number(v) => Some(v),
             _ => None,
         }
     }
 
-    pub(crate) fn to_deg(self) -> Option<FixedDeg> {
-        match self {
+    pub(crate) fn to_deg(&self) -> Option<FixedDeg> {
+        match *self {
             Self::Deg(d) => Some(FixedDeg::from_f64_deg(d)),
             Self::Number(0.0) => Some(FixedDeg::ZERO),
             _ => None,
         }
     }
 
-    pub(crate) fn to_ms(self) -> Option<FixedMs> {
-        match self {
+    pub(crate) fn to_ms(&self) -> Option<FixedMs> {
+        match *self {
             Self::Ms(ms) => Some(FixedMs::from_f64_ms(ms)),
             Self::Number(0.0) => Some(FixedMs::ZERO),
             _ => None,
         }
+    }
+
+    fn is_length_percentage_like(&self) -> bool {
+        matches!(
+            self,
+            Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_)
+        )
     }
 }
 
@@ -104,7 +165,7 @@ impl EvalQty {
 pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQty> {
     match value {
         CssValue::Number(v) => Some(EvalQty::Number(*v)),
-        CssValue::Percentage(p) => Some(EvalQty::Percent(*p)),
+        CssValue::Percentage(p) => Some(eval_percentage(*p, ctx)),
         CssValue::Dimension { value: v, unit } => eval_dimension(*v, unit, ctx),
         CssValue::Calc(expr) => eval_calc_expr(expr, ctx),
         _ => None,
@@ -121,7 +182,7 @@ pub(crate) fn eval_calc_expr(expr: &CalcExpr, ctx: &CalcContext) -> Option<EvalQ
     match expr {
         CalcExpr::Number(v) => Some(EvalQty::Number(*v)),
         CalcExpr::Const(c) => Some(EvalQty::Number(c.value())),
-        CalcExpr::Percentage(p) => Some(EvalQty::Percent(*p)),
+        CalcExpr::Percentage(p) => Some(eval_percentage(*p, ctx)),
         CalcExpr::Dimension { value, unit } => eval_dimension(*value, unit, ctx),
         CalcExpr::Var { .. } => None,
         CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr(inner, ctx)?)),
@@ -138,6 +199,14 @@ pub(crate) fn eval_calc_expr(expr: &CalcExpr, ctx: &CalcContext) -> Option<EvalQ
             clamp_qty(min_v, pref_v, max_v)
         }
         CalcExpr::MathFn { name, args } => eval_math_fn(name, args, ctx),
+    }
+}
+
+fn eval_percentage(pct: f64, ctx: &CalcContext) -> EvalQty {
+    if let Some(basis) = ctx.percent_basis_px {
+        EvalQty::Px(basis * pct / 100.0)
+    } else {
+        EvalQty::Percent(pct)
     }
 }
 
@@ -194,6 +263,10 @@ fn neg_qty(q: EvalQty) -> EvalQty {
         EvalQty::Px(v) => EvalQty::Px(-v),
         EvalQty::Percent(v) => EvalQty::Percent(-v),
         EvalQty::PxPercent { px, pct } => EvalQty::PxPercent { px: -px, pct: -pct },
+        EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
+            Box::new(node),
+            FixedFactor::from_f64(-1.0),
+        )),
         EvalQty::Deg(v) => EvalQty::Deg(-v),
         EvalQty::Ms(v) => EvalQty::Ms(-v),
     }
@@ -221,6 +294,14 @@ fn add_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
                 pct: p1 + p2,
             })
         }
+        (lhs, rhs) if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() => {
+            let l = lhs.to_deferred_node()?;
+            let r = rhs.to_deferred_node()?;
+            Some(EvalQty::DeferredMath(DeferredMathNode::Add(
+                Box::new(l),
+                Box::new(r),
+            )))
+        }
         (EvalQty::Deg(x), EvalQty::Deg(y)) => Some(EvalQty::Deg(x + y)),
         (EvalQty::Ms(x), EvalQty::Ms(y)) => Some(EvalQty::Ms(x + y)),
         _ => None,
@@ -244,6 +325,10 @@ fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
             px: px * s,
             pct: pct * s,
         },
+        EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
+            Box::new(node),
+            FixedFactor::from_f64(s),
+        )),
         EvalQty::Deg(v) => EvalQty::Deg(v * s),
         EvalQty::Ms(v) => EvalQty::Ms(v * s),
     }
@@ -257,57 +342,140 @@ fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
 }
 
 fn eval_minmax(items: &[CalcExpr], ctx: &CalcContext, is_min: bool) -> Option<EvalQty> {
-    let mut best = eval_calc_expr(items.first()?, ctx)?;
-    for item in &items[1..] {
-        let next = eval_calc_expr(item, ctx)?;
-        best = match (best, next) {
-            (EvalQty::Number(a), EvalQty::Number(b)) => EvalQty::Number(if is_min {
-                f64_min_css(a, b)
-            } else {
-                f64_max_css(a, b)
-            }),
-            (EvalQty::Px(a), EvalQty::Px(b)) => EvalQty::Px(if is_min {
-                f64_min_css(a, b)
-            } else {
-                f64_max_css(a, b)
-            }),
-            (EvalQty::Percent(a), EvalQty::Percent(b)) => EvalQty::Percent(if is_min {
-                f64_min_css(a, b)
-            } else {
-                f64_max_css(a, b)
-            }),
-            (EvalQty::Deg(a), EvalQty::Deg(b)) => EvalQty::Deg(if is_min {
-                f64_min_css(a, b)
-            } else {
-                f64_max_css(a, b)
-            }),
-            (EvalQty::Ms(a), EvalQty::Ms(b)) => EvalQty::Ms(if is_min {
-                f64_min_css(a, b)
-            } else {
-                f64_max_css(a, b)
-            }),
-            _ => return None,
-        };
+    if items.is_empty() {
+        return None;
     }
-    Some(best)
+    let mut vals = Vec::with_capacity(items.len());
+    for item in items {
+        vals.push(eval_calc_expr(item, ctx)?);
+    }
+    // 若所有项属于同一标量维度，直接折叠求值。
+    if vals.iter().all(|v| matches!(v, EvalQty::Number(_))) {
+        let mut best = match vals[0] {
+            EvalQty::Number(n) => n,
+            _ => unreachable!(),
+        };
+        for v in &vals[1..] {
+            let EvalQty::Number(x) = *v else {
+                unreachable!();
+            };
+            best = if is_min {
+                f64_min_css(best, x)
+            } else {
+                f64_max_css(best, x)
+            };
+        }
+        return Some(EvalQty::Number(best));
+    }
+    if vals.iter().all(|v| matches!(v, EvalQty::Px(_))) {
+        let mut best = match vals[0] {
+            EvalQty::Px(px) => px,
+            _ => unreachable!(),
+        };
+        for v in &vals[1..] {
+            let EvalQty::Px(x) = *v else {
+                unreachable!();
+            };
+            best = if is_min {
+                f64_min_css(best, x)
+            } else {
+                f64_max_css(best, x)
+            };
+        }
+        return Some(EvalQty::Px(best));
+    }
+    if vals.iter().all(|v| matches!(v, EvalQty::Percent(_))) {
+        let mut best = match vals[0] {
+            EvalQty::Percent(p) => p,
+            _ => unreachable!(),
+        };
+        for v in &vals[1..] {
+            let EvalQty::Percent(x) = *v else {
+                unreachable!();
+            };
+            best = if is_min {
+                f64_min_css(best, x)
+            } else {
+                f64_max_css(best, x)
+            };
+        }
+        return Some(EvalQty::Percent(best));
+    }
+    if vals.iter().all(|v| matches!(v, EvalQty::Deg(_))) {
+        let mut best = match vals[0] {
+            EvalQty::Deg(d) => d,
+            _ => unreachable!(),
+        };
+        for v in &vals[1..] {
+            let EvalQty::Deg(x) = *v else {
+                unreachable!();
+            };
+            best = if is_min {
+                f64_min_css(best, x)
+            } else {
+                f64_max_css(best, x)
+            };
+        }
+        return Some(EvalQty::Deg(best));
+    }
+    if vals.iter().all(|v| matches!(v, EvalQty::Ms(_))) {
+        let mut best = match vals[0] {
+            EvalQty::Ms(m) => m,
+            _ => unreachable!(),
+        };
+        for v in &vals[1..] {
+            let EvalQty::Ms(x) = *v else {
+                unreachable!();
+            };
+            best = if is_min {
+                f64_min_css(best, x)
+            } else {
+                f64_max_css(best, x)
+            };
+        }
+        return Some(EvalQty::Ms(best));
+    }
+    // 混合长度/百分比：保留结构化延迟数学节点，待布局期按包含块尺寸求值。
+    if vals.iter().all(EvalQty::is_length_percentage_like) {
+        let mut nodes = Vec::with_capacity(vals.len());
+        for v in vals {
+            nodes.push(v.to_deferred_node()?);
+        }
+        return Some(EvalQty::DeferredMath(if is_min {
+            DeferredMathNode::Min(nodes)
+        } else {
+            DeferredMathNode::Max(nodes)
+        }));
+    }
+    None
 }
 
 fn clamp_qty(min_v: EvalQty, pref_v: EvalQty, max_v: EvalQty) -> Option<EvalQty> {
-    match (min_v, pref_v, max_v) {
+    match (&min_v, &pref_v, &max_v) {
         (EvalQty::Number(lo), EvalQty::Number(v), EvalQty::Number(hi)) => {
-            Some(EvalQty::Number(f64_max_css(lo, f64_min_css(v, hi))))
+            Some(EvalQty::Number(f64_max_css(*lo, f64_min_css(*v, *hi))))
         }
         (EvalQty::Px(lo), EvalQty::Px(v), EvalQty::Px(hi)) => {
-            Some(EvalQty::Px(f64_max_css(lo, f64_min_css(v, hi))))
+            Some(EvalQty::Px(f64_max_css(*lo, f64_min_css(*v, *hi))))
         }
         (EvalQty::Percent(lo), EvalQty::Percent(v), EvalQty::Percent(hi)) => {
-            Some(EvalQty::Percent(f64_max_css(lo, f64_min_css(v, hi))))
+            Some(EvalQty::Percent(f64_max_css(*lo, f64_min_css(*v, *hi))))
         }
         (EvalQty::Deg(lo), EvalQty::Deg(v), EvalQty::Deg(hi)) => {
-            Some(EvalQty::Deg(f64_max_css(lo, f64_min_css(v, hi))))
+            Some(EvalQty::Deg(f64_max_css(*lo, f64_min_css(*v, *hi))))
         }
         (EvalQty::Ms(lo), EvalQty::Ms(v), EvalQty::Ms(hi)) => {
-            Some(EvalQty::Ms(f64_max_css(lo, f64_min_css(v, hi))))
+            Some(EvalQty::Ms(f64_max_css(*lo, f64_min_css(*v, *hi))))
+        }
+        _ if min_v.is_length_percentage_like()
+            && pref_v.is_length_percentage_like()
+            && max_v.is_length_percentage_like() =>
+        {
+            Some(EvalQty::DeferredMath(DeferredMathNode::Clamp(
+                Box::new(min_v.to_deferred_node()?),
+                Box::new(pref_v.to_deferred_node()?),
+                Box::new(max_v.to_deferred_node()?),
+            )))
         }
         _ => None,
     }
@@ -340,9 +508,9 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             CalcMathArg::Keyword(_) => None,
         }
     };
-    let angle_rad = |q: EvalQty| -> Option<f64> {
+    let angle_rad = |q: &EvalQty| -> Option<f64> {
         match q {
-            EvalQty::Number(r) => Some(r),
+            EvalQty::Number(r) => Some(*r),
             EvalQty::Deg(d) => Some(d.to_radians()),
             _ => None,
         }
@@ -356,11 +524,11 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
                 EvalQty::Percent(x) => EvalQty::Percent(x.abs()),
                 EvalQty::Deg(x) => EvalQty::Deg(x.abs()),
                 EvalQty::Ms(x) => EvalQty::Ms(x.abs()),
-                EvalQty::PxPercent { .. } => return None,
+                EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => return None,
             })
         }
         "sign" => {
-            let x = qty_scalar(expr_arg(0)?)?;
+            let x = qty_scalar(&expr_arg(0)?)?;
             let s = if x.is_nan() {
                 f64::NAN
             } else if x > 0.0 {
@@ -372,14 +540,14 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             };
             Some(EvalQty::Number(s))
         }
-        "sin" => Some(EvalQty::Number(angle_rad(expr_arg(0)?)?.sin())),
-        "cos" => Some(EvalQty::Number(angle_rad(expr_arg(0)?)?.cos())),
-        "tan" => Some(EvalQty::Number(angle_rad(expr_arg(0)?)?.tan())),
+        "sin" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.sin())),
+        "cos" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.cos())),
+        "tan" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.tan())),
         "asin" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.asin().to_degrees())),
         "acos" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.acos().to_degrees())),
         "atan" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.atan().to_degrees())),
         "atan2" => {
-            let (y, x) = same_unit_pair(expr_arg(0)?, expr_arg(1)?)?;
+            let (y, x) = same_unit_pair(&expr_arg(0)?, &expr_arg(1)?)?;
             Some(EvalQty::Deg(y.atan2(x).to_degrees()))
         }
         "pow" => {
@@ -403,16 +571,16 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             let mut sum_sq = 0.0;
             for i in 0..args.len() {
                 let q = expr_arg(i)?;
-                let (_, v) = same_unit_pair(first, q)?;
+                let (_, v) = same_unit_pair(&first, &q)?;
                 sum_sq += v * v;
             }
             let h = sum_sq.sqrt();
-            Some(replace_scalar(first, h))
+            Some(replace_scalar(&first, h))
         }
         "mod" | "rem" => {
             let lhs = expr_arg(0)?;
             let rhs = expr_arg(1)?;
-            let (a, b) = same_unit_pair(lhs, rhs)?;
+            let (a, b) = same_unit_pair(&lhs, &rhs)?;
             let r = if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
                 f64::NAN
             } else if name == "rem" {
@@ -420,7 +588,7 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             } else {
                 a - b * (a / b).floor()
             };
-            Some(replace_scalar(lhs, r))
+            Some(replace_scalar(&lhs, r))
         }
         "round" => {
             let (strategy, val_idx, step_idx) = match args.first()? {
@@ -431,56 +599,53 @@ fn eval_math_fn(name: &str, args: &[CalcMathArg], ctx: &CalcContext) -> Option<E
             let rhs = if step_idx < args.len() {
                 expr_arg(step_idx)?
             } else {
-                replace_scalar(lhs, 1.0)
+                replace_scalar(&lhs, 1.0)
             };
-            let (a, b) = same_unit_pair(lhs, rhs)?;
+            let (a, b) = same_unit_pair(&lhs, &rhs)?;
             let step = b.abs();
             let q = a / step;
             let rounded = match strategy {
                 "up" => q.ceil() * step,
                 "down" => q.floor() * step,
                 "to-zero" => q.trunc() * step,
-                _ => {
-                    // CSS Values 4 `nearest`: 中点向正无穷舍入。
-                    (q + 0.5).floor() * step
-                }
+                _ => (q + 0.5).floor() * step,
             };
-            Some(replace_scalar(lhs, rounded))
+            Some(replace_scalar(&lhs, rounded))
         }
         _ => None,
     }
 }
 
-fn qty_scalar(q: EvalQty) -> Option<f64> {
+fn qty_scalar(q: &EvalQty) -> Option<f64> {
     match q {
         EvalQty::Number(v)
         | EvalQty::Px(v)
         | EvalQty::Percent(v)
         | EvalQty::Deg(v)
-        | EvalQty::Ms(v) => Some(v),
-        EvalQty::PxPercent { .. } => None,
+        | EvalQty::Ms(v) => Some(*v),
+        EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => None,
     }
 }
 
-fn same_unit_pair(a: EvalQty, b: EvalQty) -> Option<(f64, f64)> {
+fn same_unit_pair(a: &EvalQty, b: &EvalQty) -> Option<(f64, f64)> {
     match (a, b) {
         (EvalQty::Number(x), EvalQty::Number(y))
         | (EvalQty::Px(x), EvalQty::Px(y))
         | (EvalQty::Percent(x), EvalQty::Percent(y))
         | (EvalQty::Deg(x), EvalQty::Deg(y))
-        | (EvalQty::Ms(x), EvalQty::Ms(y)) => Some((x, y)),
+        | (EvalQty::Ms(x), EvalQty::Ms(y)) => Some((*x, *y)),
         _ => None,
     }
 }
 
-fn replace_scalar(template: EvalQty, val: f64) -> EvalQty {
+fn replace_scalar(template: &EvalQty, val: f64) -> EvalQty {
     match template {
         EvalQty::Number(_) => EvalQty::Number(val),
         EvalQty::Px(_) => EvalQty::Px(val),
         EvalQty::Percent(_) => EvalQty::Percent(val),
         EvalQty::Deg(_) => EvalQty::Deg(val),
         EvalQty::Ms(_) => EvalQty::Ms(val),
-        EvalQty::PxPercent { .. } => EvalQty::Px(val),
+        EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => EvalQty::Px(val),
     }
 }
 
@@ -534,5 +699,6 @@ pub(crate) fn format_length_percentage(lp: LengthPercentage) -> String {
                 format!("calc({p} + {})", format_css_px(l))
             }
         }
+        LengthPercentage::Math(id) => id.to_css_string(),
     }
 }

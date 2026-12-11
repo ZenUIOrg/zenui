@@ -467,10 +467,10 @@ impl CapabilityMatrix {
 
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
     pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
-        let sel_profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
+        if self.profile == CapabilityProfile::FullCascade {
+            return super::matcher_conditions::eval_supports_condition(cond, self);
+        }
+        let sel_profile = SelectorProfile::Restricted;
         cond.evaluate(
             &|prop, val| {
                 // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；

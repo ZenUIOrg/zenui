@@ -25,6 +25,7 @@ pub mod candidate;
 mod compile_util;
 mod ecma;
 pub mod lower;
+mod lower_conflicts;
 pub mod order;
 pub mod properties;
 pub mod tables;

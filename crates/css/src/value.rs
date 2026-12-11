@@ -9,6 +9,7 @@ use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, to
 
 pub use crate::value_color::{
     ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
+    check_relative_color_math_fn,
 };
 
 /// CSS-wide 关键字。
@@ -933,6 +934,9 @@ fn parse_function_depth(
         "rgb" | "rgba" => crate::value_color::parse_rgb_or_var(lower, inner, offset, depth),
         "hsl" | "hsla" => crate::value_color::parse_hsl_or_var(lower, inner, offset, depth),
         "oklch" => crate::value_color::parse_oklch_or_var(inner, offset, depth),
+        "hwb" | "lab" | "lch" | "oklab" | "color" => {
+            crate::value_color::parse_other_color_fn(lower, inner, offset, depth)
+        }
         "color-mix" => crate::value_color::parse_color_mix_or_var(inner, offset, depth),
         _ => parse_generic_function_args(lower, inner, offset, depth),
     }

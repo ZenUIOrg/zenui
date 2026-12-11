@@ -2,22 +2,25 @@
 //!
 //! 职责严格单向（`zenui-tailwind` → `zenui-style`）：
 //! 1. 经 [`DesignSystem`] 完成变体排位、主题函数展开与可选 [`CapabilityMatrix`] 门禁；
-//! 2. 按 Tailwind 4.3.5 `applyVariant` 语义（外层到内层）将每条 [`OrderedEmission`] 的
-//!    变体链下沉为真实 CSS 选择器与 `@media`/`@container`/`@supports`/`@starting-style`
-//!    条件包裹，剥离内部排序锚点 `--tw-sort`，仅提升本次实际发射的 `AtRoot` `@property`；
+//! 2. 按 Tailwind 4.3.5 `applyVariant` 语义，以递归嵌套 AST 从内向外（`.iter().rev()`）包裹
+//!    每条 [`OrderedEmission`] 的变体链，精确保留 `before:`/`after:` 的 `content` 归属层级、
+//!    `not-*-hover:` De Morgan 双分支、`marker:` 4 规则与相对任意选择器 `& -> *` 替换，
+//!    仅按浏览器容错丢弃单条非法展平选择器分支，剥离 `--tw-sort` 并按需提升 `AtRoot` `@property`；
 //! 3. 经 [`SheetBuilder::for_lowered_rules`] 写入单调递增的 `rule_order` 与源类名标签，
 //!    产出对 `zenui-style` 完全透明的 [`CompiledSheet`]；
-//! 4. 检测同一元素上相同规范变体集合下的同属性类冲突，产出确定性的
-//!    [`ClassConflictWarning`]（自动静默 `--tw-*` 组合模板、自回退与方向相关逻辑/物理对）。
+//! 4. 委托 `lower_conflicts` 在规范化后的真实选择器模式与排序 `@` 条件下检出确定性的
+//!    [`ClassConflictWarning`]（展开同轴简写并静默 `--tw-*` 组合模板、自回退与逻辑/物理对）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 
+use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
 };
 
 use crate::compile_util::ThemeLookup;
+use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::order::{AstNode, Variant, VariantRegistry};
 use crate::utility::{DesignSystem, OrderedEmission};
 use crate::utility_capability::{
@@ -68,7 +71,7 @@ pub struct ClassConflictWarning {
     pub winner: String,
     /// 被覆盖的较早类名。
     pub overridden: String,
-    /// 双方共同携带的规范排序变体列表（空表示无变体基态）。
+    /// 双方共同携带的规范变体列表（空表示无变体基态）。
     pub variants: Vec<String>,
     /// `overridden` 发射的全部有效声明是否均被其他类覆盖。
     pub completely_shadowed: bool,
@@ -126,13 +129,14 @@ impl DesignSystem {
         let collected = self
             .collect_sorted_emissions_with_thresholds(classes, None)
             .expect("unchecked compilation never returns CapabilityError");
-        let sheet = lower_ordered_emissions(
+        let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
+            &collected.injected_pseudo_content,
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
         )?;
-        let conflicts = detect_class_conflicts(&collected.ordered);
+        let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
         Ok(LoweredSheet {
             sheet,
             conflicts,
@@ -155,13 +159,14 @@ impl DesignSystem {
         matrix: CapabilityMatrix,
     ) -> Result<LoweredSheet, LowerError> {
         let collected = self.collect_sorted_emissions_with_thresholds(classes, Some(matrix))?;
-        let sheet = lower_ordered_emissions(
+        let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
+            &collected.injected_pseudo_content,
             &collected.thresholds,
             self.variants(),
             self.theme_lookup(),
         )?;
-        let conflicts = detect_class_conflicts(&collected.ordered);
+        let conflicts = detect_class_conflicts_from_rules(&conflict_rules);
         Ok(LoweredSheet {
             sheet,
             conflicts,
@@ -177,49 +182,88 @@ struct RuleWrapper {
 }
 
 #[derive(Clone, Debug)]
+enum LowerNode {
+    Decl {
+        property: String,
+        value: String,
+        important: bool,
+    },
+    Rule {
+        selector: String,
+        children: Vec<LowerNode>,
+    },
+    AtRule {
+        name: String,
+        params: String,
+        children: Vec<LowerNode>,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct FlattenedCssRule {
     selector: String,
+    selector_pattern: String,
     at_rules: Vec<(String, String)>,
     decls: Vec<(String, String, bool)>,
 }
 
 fn lower_ordered_emissions(
     ordered: &[OrderedEmission],
+    injected_flags: &[bool],
     thresholds: &HashMap<String, ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Result<CompiledSheet, SheetParseError> {
+) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), SheetParseError> {
     let mut builder = SheetBuilder::for_lowered_rules();
     let mut hoisted_properties: Vec<(String, String)> = Vec::new();
     let mut hoisted_positions: HashMap<String, usize> = HashMap::new();
+    let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
     let mut next_rule_order = 0u32;
 
-    for emission in ordered {
-        let base_selector = format!(".{}", css_escape_ident(&emission.raw));
+    for (emission_idx, emission) in ordered.iter().enumerate() {
+        let injected_content = injected_flags.get(emission_idx).copied().unwrap_or(false);
+        let mut strip_once = injected_content;
+        let base_nodes = convert_ast_nodes(
+            &emission.nodes,
+            &mut strip_once,
+            &mut hoisted_properties,
+            &mut hoisted_positions,
+        );
         let snap = thresholds.get(&emission.raw);
-        let wrappers =
-            apply_variant_chain(&base_selector, &emission.variants, snap, registry, theme);
-        if wrappers.is_empty() {
+        let wrapped_nodes =
+            wrap_variants_recursive(base_nodes, &emission.variants, snap, registry, theme);
+        if wrapped_nodes.is_empty() {
             continue;
         }
+
+        let base_selector = format!(".{}", css_escape_ident(&emission.raw));
         let mut flat_rules = Vec::new();
-        for wrapper in &wrappers {
-            flatten_emission_nodes(
-                &emission.nodes,
-                &wrapper.selector,
-                &wrapper.at_rules,
-                &mut flat_rules,
-                &mut hoisted_properties,
-                &mut hoisted_positions,
-            );
-        }
+        flatten_lower_nodes(&wrapped_nodes, &base_selector, "&", &[], &mut flat_rules);
+
         for rule in flat_rules {
             if rule.decls.is_empty() {
+                continue;
+            }
+            // 按浏览器 CSS Nesting 容错：若某个展平后的具体分支选择器本身非法（例如
+            // `before:hover:p-4` 的 `::before:hover` 或 `before:group-hover:` 的 `:is(...::before)`），
+            // 仅丢弃该非法分支，保留其余合法分支（如 `before:` 顶层 `content: var(--tw-content)`）。
+            if parse_selector_list(&rule.selector, SelectorProfile::FullCascade).is_err() {
                 continue;
             }
             let css_text = render_css_rule(&rule);
             builder.push_css_rule(next_rule_order, &css_text, Some(&emission.raw))?;
             next_rule_order = next_rule_order.saturating_add(1);
+
+            let mut sorted_at = rule.at_rules;
+            sorted_at.sort();
+            conflict_rules.push(NormalizedConflictRule {
+                class_raw: emission.raw.clone(),
+                emission_order: emission_idx,
+                selector_pattern: rule.selector_pattern,
+                sorted_at_rules: sorted_at,
+                decls: rule.decls,
+                skip_synthetic_tw_content: injected_content,
+            });
         }
     }
 
@@ -227,35 +271,209 @@ fn lower_ordered_emissions(
         builder.push_property_css(&prop_css)?;
     }
 
-    Ok(builder.build())
+    Ok((builder.build(), conflict_rules))
 }
 
-fn apply_variant_chain(
-    base_selector: &str,
+fn convert_ast_nodes(
+    nodes: &[AstNode],
+    strip_injected_content: &mut bool,
+    hoisted_props: &mut Vec<(String, String)>,
+    hoisted_positions: &mut HashMap<String, usize>,
+) -> Vec<LowerNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            AstNode::Declaration {
+                property,
+                value: Some(val),
+                important,
+            } => {
+                if property == "--tw-sort" {
+                    continue;
+                }
+                if *strip_injected_content
+                    && !*important
+                    && property == "content"
+                    && val == "var(--tw-content)"
+                {
+                    *strip_injected_content = false;
+                    continue;
+                }
+                out.push(LowerNode::Decl {
+                    property: property.clone(),
+                    value: val.clone(),
+                    important: *important,
+                });
+            }
+            AstNode::Declaration { value: None, .. } => {}
+            AstNode::AtRoot { nodes: root_nodes } => {
+                for rn in root_nodes {
+                    collect_hoisted_at_root(rn, hoisted_props, hoisted_positions);
+                }
+            }
+            AstNode::Rule {
+                selector,
+                nodes: nested_nodes,
+            } => {
+                let children = convert_ast_nodes(
+                    nested_nodes,
+                    strip_injected_content,
+                    hoisted_props,
+                    hoisted_positions,
+                );
+                out.push(LowerNode::Rule {
+                    selector: selector.clone(),
+                    children,
+                });
+            }
+            AstNode::AtRule {
+                name,
+                params,
+                nodes: nested_nodes,
+            } => {
+                let children = convert_ast_nodes(
+                    nested_nodes,
+                    strip_injected_content,
+                    hoisted_props,
+                    hoisted_positions,
+                );
+                out.push(LowerNode::AtRule {
+                    name: name.clone(),
+                    params: params.clone(),
+                    children,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// 按 Tailwind 4.3.5 `applyVariant` 语义，从最内层变体到最外层变体（`.iter().rev()`）递归包裹 AST。
+fn wrap_variants_recursive(
+    mut current: Vec<LowerNode>,
     variants: &[Variant],
     snap: Option<&ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-) -> Vec<RuleWrapper> {
-    // `Candidate::variants` 已按书写顺序（外层到内层）存储，与 Tailwind 4.3.5
-    // `compileAstNodes` 从最外层变体依次包裹到最内层（例如 `hover:before:` ->
-    // `@media (hover: hover) { .hover\:before\:...:hover::before }`）完全同构。
-    let mut current = vec![RuleWrapper {
-        selector: base_selector.to_owned(),
-        at_rules: Vec::new(),
-    }];
-    for variant in variants {
-        let mut next = Vec::with_capacity(current.len());
-        for wrapper in current {
-            let applied = apply_single_variant(wrapper, variant, snap, registry, theme);
-            next.extend(applied);
+) -> Vec<LowerNode> {
+    for variant in variants.iter().rev() {
+        if let Variant::Static { root } = variant
+            && (root == "before" || root == "after")
+            && registry.is_builtin_static(root)
+        {
+            let mut children = Vec::with_capacity(current.len() + 1);
+            children.push(LowerNode::Decl {
+                property: "content".to_owned(),
+                value: "var(--tw-content)".to_owned(),
+                important: false,
+            });
+            children.extend(current);
+            current = vec![LowerNode::Rule {
+                selector: if root == "before" {
+                    "&::before".to_owned()
+                } else {
+                    "&::after".to_owned()
+                },
+                children,
+            }];
+            continue;
+        }
+
+        let wrappers = apply_single_variant(
+            RuleWrapper {
+                selector: "&".to_owned(),
+                at_rules: Vec::new(),
+            },
+            variant,
+            snap,
+            registry,
+            theme,
+        );
+        if wrappers.is_empty() {
+            return Vec::new();
+        }
+        let mut next = Vec::with_capacity(wrappers.len());
+        for w in wrappers {
+            let mut branch = current.clone();
+            if w.selector != "&" {
+                branch = vec![LowerNode::Rule {
+                    selector: w.selector,
+                    children: branch,
+                }];
+            }
+            for (name, params) in w.at_rules.into_iter().rev() {
+                branch = vec![LowerNode::AtRule {
+                    name,
+                    params,
+                    children: branch,
+                }];
+            }
+            next.extend(branch);
         }
         current = next;
-        if current.is_empty() {
-            break;
-        }
     }
     current
+}
+
+fn flatten_lower_nodes(
+    nodes: &[LowerNode],
+    selector: &str,
+    selector_pattern: &str,
+    at_rules: &[(String, String)],
+    out_rules: &mut Vec<FlattenedCssRule>,
+) {
+    let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
+    let flush_pending = |pending: &mut Vec<(String, String, bool)>,
+                         out: &mut Vec<FlattenedCssRule>| {
+        if !pending.is_empty() {
+            out.push(FlattenedCssRule {
+                selector: selector.to_owned(),
+                selector_pattern: selector_pattern.to_owned(),
+                at_rules: at_rules.to_vec(),
+                decls: std::mem::take(pending),
+            });
+        }
+    };
+
+    for node in nodes {
+        match node {
+            LowerNode::Decl {
+                property,
+                value,
+                important,
+            } => {
+                pending_decls.push((property.clone(), value.clone(), *important));
+            }
+            LowerNode::Rule {
+                selector: nested_sel,
+                children,
+            } => {
+                flush_pending(&mut pending_decls, out_rules);
+                let combined_sel = if nested_sel.contains('&') {
+                    substitute_amp(nested_sel, selector)
+                } else {
+                    format!("{selector} {nested_sel}")
+                };
+                let combined_pat = if nested_sel.contains('&') {
+                    substitute_amp(nested_sel, selector_pattern)
+                } else {
+                    format!("{selector_pattern} {nested_sel}")
+                };
+                flatten_lower_nodes(children, &combined_sel, &combined_pat, at_rules, out_rules);
+            }
+            LowerNode::AtRule {
+                name,
+                params,
+                children,
+            } => {
+                flush_pending(&mut pending_decls, out_rules);
+                let mut child_at = at_rules.to_vec();
+                child_at.push((name.clone(), params.clone()));
+                flatten_lower_nodes(children, selector, selector_pattern, &child_at, out_rules);
+            }
+        }
+    }
+    flush_pending(&mut pending_decls, out_rules);
 }
 
 fn apply_single_variant(
@@ -340,18 +558,20 @@ fn apply_static_variant(
             vec![wrapper]
         }
         "marker" => {
-            let sel_desc = substitute_amp("& *::marker", &wrapper.selector);
-            let sel_self = substitute_amp("&::marker", &wrapper.selector);
-            vec![
-                RuleWrapper {
-                    selector: sel_desc,
+            // Tailwind 4.3.5 `marker:` 精确顺序发射 4 条规则（含 WebKit `<summary>` 标记伪元素）。
+            let templates = [
+                "& *::marker",
+                "&::marker",
+                "& *::-webkit-details-marker",
+                "&::-webkit-details-marker",
+            ];
+            templates
+                .iter()
+                .map(|tpl| RuleWrapper {
+                    selector: substitute_amp(tpl, &wrapper.selector),
                     at_rules: wrapper.at_rules.clone(),
-                },
-                RuleWrapper {
-                    selector: sel_self,
-                    at_rules: wrapper.at_rules,
-                },
-            ]
+                })
+                .collect()
         }
         "selection" => {
             let sel_desc = substitute_amp("& ::selection", &wrapper.selector);
@@ -464,16 +684,17 @@ fn apply_compound_variant(
     registry: &VariantRegistry,
     theme: &ThemeLookup,
 ) -> Vec<RuleWrapper> {
-    // `has-[+p]` / `in-[...]` 相对任意选择器不经 `apply_single_variant`（其会拒绝 `relative: true`），
-    // 直接按 Tailwind 4.3.5 规则嵌入 `:has( ...)` 或 `:where(...) &`。
+    // `has-[>div>&]` / `in-[>&]` 相对任意选择器中的 `&` 按 Tailwind 4.3.5 替换为 `*`，
+    // 绝不把外部候选类名替换进 `:has(...)` / `:where(...)` 内部。
     if let Variant::Arbitrary {
         selector,
         relative: true,
     } = inner
     {
+        let inner_cond = strip_amp_for_compound(selector);
         return match root {
-            "has" => with_selector(wrapper, &format!("&:has( {selector})")),
-            "in" => with_selector(wrapper, &format!(":where({selector}) &")),
+            "has" => with_selector(wrapper, &format!("&:has( {inner_cond})")),
+            "in" => with_selector(wrapper, &format!(":where({inner_cond}) &")),
             _ => Vec::new(),
         };
     }
@@ -563,22 +784,43 @@ fn apply_compound_variant(
     }
 }
 
+fn format_not_inner_cond(selector: &str) -> String {
+    let stripped = strip_amp_for_compound(selector);
+    let needs_is = !stripped.starts_with(":is(")
+        && !stripped.starts_with(":has(")
+        && stripped.contains([' ', '>', '+', '~']);
+    if needs_is {
+        format!(":is({stripped})")
+    } else {
+        stripped
+    }
+}
+
 fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> Vec<RuleWrapper> {
     let mut out = Vec::new();
     for iw in inner_wrappers {
-        // Tailwind 4.3.5 `not-hover:` 双分支规则：
-        // 1. `&:not(:hover)`（无 `@media (hover: hover)`）
+        // Tailwind 4.3.5 De Morgan 双分支下沉：凡内层含 `@media (hover: hover)` 的变体
+        // （含 `not-hover:`、`not-group-hover:`、`not-peer-hover:`、`not-in-hover:`、`not-has-hover:`），
+        // 统一产出：
+        // 1. `&:not(<inner_cond>)`（剥离 `@media (hover: hover)`）
         // 2. `@media not (hover: hover) { & }`
-        if iw.selector == "&:hover"
-            && iw.at_rules.len() == 1
-            && iw.at_rules[0].0 == "@media"
-            && iw.at_rules[0].1 == "(hover: hover)"
+        if let Some(hover_pos) = iw
+            .at_rules
+            .iter()
+            .position(|(n, p)| n == "@media" && p == "(hover: hover)")
         {
+            let mut other_at = wrapper.at_rules.clone();
+            for (idx, at) in iw.at_rules.iter().enumerate() {
+                if idx != hover_pos {
+                    other_at.push(at.clone());
+                }
+            }
+            let inner_cond = format_not_inner_cond(&iw.selector);
             out.push(RuleWrapper {
-                selector: substitute_amp("&:not(:hover)", &wrapper.selector),
-                at_rules: wrapper.at_rules.clone(),
+                selector: substitute_amp(&format!("&:not({inner_cond})"), &wrapper.selector),
+                at_rules: other_at.clone(),
             });
-            let mut neg_at = wrapper.at_rules.clone();
+            let mut neg_at = other_at;
             neg_at.push(("@media".to_owned(), "not (hover: hover)".to_owned()));
             out.push(RuleWrapper {
                 selector: wrapper.selector.clone(),
@@ -606,7 +848,7 @@ fn apply_not_compound(wrapper: RuleWrapper, inner_wrappers: &[RuleWrapper]) -> V
             }
         }
         // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`）。
-        let inner_cond = strip_amp_for_compound(&iw.selector);
+        let inner_cond = format_not_inner_cond(&iw.selector);
         let combined = substitute_amp(&format!("&:not({inner_cond})"), &wrapper.selector);
         let mut at_rules = wrapper.at_rules.clone();
         at_rules.extend(iw.at_rules.clone());
@@ -658,8 +900,8 @@ fn substitute_amp(template: &str, replacement: &str) -> String {
     out
 }
 
-/// 将用于复合变体内层的选择器（如 `&:hover`、`&:is(.foo)`、`:is(:where(.group):hover &)`）
-/// 剥去前导 `&` 或将非前导 `&` 替换为 `*`，与 Tailwind 4.3.5 `replaceAmps` 语义一致。
+/// 将用于复合变体内层的选择器（如 `&:hover`、`&:is(.foo)`、`:is(:where(.group):hover &)`、
+/// `>div>&`）剥去前导 `&` 或将独立 `&` 替换为 `*`，与 Tailwind 4.3.5 `replaceAmps` 语义一致。
 fn strip_amp_for_compound(selector: &str) -> String {
     if let Some(rest) = selector.strip_prefix('&')
         && !rest.is_empty()
@@ -715,86 +957,6 @@ fn strip_amp_for_compound(selector: &str) -> String {
         }
     }
     out
-}
-
-fn flatten_emission_nodes(
-    nodes: &[AstNode],
-    selector: &str,
-    at_rules: &[(String, String)],
-    out_rules: &mut Vec<FlattenedCssRule>,
-    hoisted_props: &mut Vec<(String, String)>,
-    hoisted_positions: &mut HashMap<String, usize>,
-) {
-    // 按文档原顺序分组收集声明，避免把前导声明与后置嵌套 `@supports` 声明错位合并。
-    let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
-    let flush_pending = |pending: &mut Vec<(String, String, bool)>,
-                         out: &mut Vec<FlattenedCssRule>| {
-        if !pending.is_empty() {
-            out.push(FlattenedCssRule {
-                selector: selector.to_owned(),
-                at_rules: at_rules.to_vec(),
-                decls: std::mem::take(pending),
-            });
-        }
-    };
-
-    for node in nodes {
-        match node {
-            AstNode::Declaration {
-                property,
-                value: Some(val),
-                important,
-            } => {
-                if property == "--tw-sort" {
-                    continue;
-                }
-                pending_decls.push((property.clone(), val.clone(), *important));
-            }
-            AstNode::Declaration { value: None, .. } => {}
-            AstNode::AtRoot { nodes: root_nodes } => {
-                for rn in root_nodes {
-                    collect_hoisted_at_root(rn, hoisted_props, hoisted_positions);
-                }
-            }
-            AstNode::Rule {
-                selector: nested_sel,
-                nodes: nested_nodes,
-            } => {
-                flush_pending(&mut pending_decls, out_rules);
-                let combined_sel = if nested_sel.contains('&') {
-                    substitute_amp(nested_sel, selector)
-                } else {
-                    format!("{selector} {nested_sel}")
-                };
-                flatten_emission_nodes(
-                    nested_nodes,
-                    &combined_sel,
-                    at_rules,
-                    out_rules,
-                    hoisted_props,
-                    hoisted_positions,
-                );
-            }
-            AstNode::AtRule {
-                name,
-                params,
-                nodes: nested_nodes,
-            } => {
-                flush_pending(&mut pending_decls, out_rules);
-                let mut child_at = at_rules.to_vec();
-                child_at.push((name.clone(), params.clone()));
-                flatten_emission_nodes(
-                    nested_nodes,
-                    selector,
-                    &child_at,
-                    out_rules,
-                    hoisted_props,
-                    hoisted_positions,
-                );
-            }
-        }
-    }
-    flush_pending(&mut pending_decls, out_rules);
 }
 
 fn collect_hoisted_at_root(
@@ -868,194 +1030,6 @@ fn render_css_rule(rule: &FlattenedCssRule) -> String {
         css.push_str(" }");
     }
     css
-}
-
-/// 冲突检测槽位条目（记录单条有效声明在有序发射中的位置与重要性）。
-#[derive(Clone, Debug)]
-struct ConflictDeclEntry {
-    class_raw: String,
-    value: String,
-    important: bool,
-    emission_order: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SlotIdentity {
-    nested_sel: String,
-    conds: Vec<(String, String)>,
-    property: String,
-}
-
-struct FlatConflictDecl {
-    slot: SlotIdentity,
-    value: String,
-    important: bool,
-}
-
-struct RawConflict {
-    variants: Vec<String>,
-    property: String,
-    winner: String,
-    overridden: String,
-}
-
-type ClassSlotSetMap = BTreeMap<(Vec<String>, String), BTreeSet<SlotIdentity>>;
-
-fn detect_class_conflicts(ordered: &[OrderedEmission]) -> Vec<ClassConflictWarning> {
-    let mut by_slot: BTreeMap<(Vec<String>, SlotIdentity), Vec<ConflictDeclEntry>> =
-        BTreeMap::new();
-    let mut class_total_slots: ClassSlotSetMap = BTreeMap::new();
-
-    for (order_idx, emission) in ordered.iter().enumerate() {
-        let mut canonical_variants = canonical_variant_labels(&emission.raw);
-        canonical_variants.sort();
-        let mut flat = Vec::new();
-        collect_conflict_decls(&emission.nodes, "", &[], &mut flat);
-        for decl in flat {
-            class_total_slots
-                .entry((canonical_variants.clone(), emission.raw.clone()))
-                .or_default()
-                .insert(decl.slot.clone());
-            by_slot
-                .entry((canonical_variants.clone(), decl.slot))
-                .or_default()
-                .push(ConflictDeclEntry {
-                    class_raw: emission.raw.clone(),
-                    value: decl.value,
-                    important: decl.important,
-                    emission_order: order_idx,
-                });
-        }
-    }
-
-    let mut raw_conflicts: Vec<RawConflict> = Vec::new();
-    let mut shadowed_slots: ClassSlotSetMap = BTreeMap::new();
-
-    for ((variants, slot), entries) in by_slot {
-        let mut per_class: Vec<ConflictDeclEntry> = Vec::new();
-        for entry in entries {
-            if let Some(existing) = per_class
-                .iter_mut()
-                .find(|e| e.class_raw == entry.class_raw)
-            {
-                if (entry.important, entry.emission_order)
-                    >= (existing.important, existing.emission_order)
-                {
-                    *existing = entry;
-                }
-            } else {
-                per_class.push(entry);
-            }
-        }
-        if per_class.len() < 2 {
-            continue;
-        }
-        per_class.sort_by_key(|e| (e.important, e.emission_order));
-        let winner = per_class.last().expect("len >= 2").clone();
-        for loser in &per_class[..per_class.len() - 1] {
-            if loser.value == winner.value {
-                continue;
-            }
-            shadowed_slots
-                .entry((variants.clone(), loser.class_raw.clone()))
-                .or_default()
-                .insert(slot.clone());
-            raw_conflicts.push(RawConflict {
-                variants: variants.clone(),
-                property: slot.property.clone(),
-                winner: winner.class_raw.clone(),
-                overridden: loser.class_raw.clone(),
-            });
-        }
-    }
-
-    let mut warnings: Vec<ClassConflictWarning> = raw_conflicts
-        .into_iter()
-        .map(|rc| {
-            let total = class_total_slots
-                .get(&(rc.variants.clone(), rc.overridden.clone()))
-                .map_or(0, BTreeSet::len);
-            let shadowed = shadowed_slots
-                .get(&(rc.variants.clone(), rc.overridden.clone()))
-                .map_or(0, BTreeSet::len);
-            ClassConflictWarning {
-                property: rc.property,
-                winner: rc.winner,
-                overridden: rc.overridden,
-                variants: rc.variants,
-                completely_shadowed: total > 0 && shadowed >= total,
-            }
-        })
-        .collect();
-    warnings.sort_by(|a, b| {
-        (&a.variants, &a.property, &a.overridden, &a.winner).cmp(&(
-            &b.variants,
-            &b.property,
-            &b.overridden,
-            &b.winner,
-        ))
-    });
-    warnings.dedup();
-    warnings
-}
-
-fn canonical_variant_labels(raw: &str) -> Vec<String> {
-    let parts = crate::candidate::split_top_level(raw, ':');
-    parts[..parts.len().saturating_sub(1)]
-        .iter()
-        .map(|&s| s.to_owned())
-        .collect()
-}
-
-fn collect_conflict_decls(
-    nodes: &[AstNode],
-    nested_sel: &str,
-    conds: &[(String, String)],
-    out: &mut Vec<FlatConflictDecl>,
-) {
-    for node in nodes {
-        match node {
-            AstNode::Declaration {
-                property,
-                value: Some(val),
-                important,
-            } => {
-                if property == "--tw-sort" {
-                    continue;
-                }
-                out.push(FlatConflictDecl {
-                    slot: SlotIdentity {
-                        nested_sel: nested_sel.to_owned(),
-                        conds: conds.to_vec(),
-                        property: property.clone(),
-                    },
-                    value: val.clone(),
-                    important: *important,
-                });
-            }
-            AstNode::Rule {
-                selector,
-                nodes: children,
-            } => {
-                let next_sel = if nested_sel.is_empty() {
-                    selector.clone()
-                } else {
-                    format!("{nested_sel} | {selector}")
-                };
-                collect_conflict_decls(children, &next_sel, conds, out);
-            }
-            AstNode::AtRule {
-                name,
-                params,
-                nodes: children,
-            } => {
-                let mut next_conds = conds.to_vec();
-                next_conds.push((name.clone(), params.clone()));
-                collect_conflict_decls(children, nested_sel, &next_conds, out);
-            }
-            AstNode::AtRoot { .. } | AstNode::Declaration { value: None, .. } => {}
-        }
-    }
 }
 
 #[cfg(test)]

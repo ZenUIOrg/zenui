@@ -23,6 +23,9 @@ pub const MAX_CSS_PX_VALUE: i32 = 33_554_432;
 /// 字体族列表驻留表的容量上限，避免动态字体族输入导致无界内存增长。
 pub const MAX_INTERNED_FONT_FAMILIES: usize = 4_096;
 
+/// 混合长度/百分比数学表达式驻留表容量上限。
+pub const MAX_INTERNED_MATH_LENGTHS: usize = 16_384;
+
 /// 定点像素长度（1/60 px 整数，饱和算术，零浮点）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FixedPx(i32);
@@ -332,7 +335,157 @@ fn font_family_table() -> std::sync::MutexGuard<'static, FontFamilyTable> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 定点长度、百分比或线性混合 `calc(p% + l px)`。
+/// 规范化后的混合长度/百分比数学表达式节点（仅含定点整数，满足确定性 `Eq + Hash`）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DeferredMathNode {
+    /// 绝对像素。
+    Px(FixedPx),
+    /// 纯百分比。
+    Percent(FixedPercent),
+    /// 线性组合 `percent + px`。
+    Linear { percent: FixedPercent, px: FixedPx },
+    /// `min(a, b, ...)`
+    Min(Vec<Self>),
+    /// `max(a, b, ...)`
+    Max(Vec<Self>),
+    /// `clamp(lo, pref, hi)`
+    Clamp(Box<Self>, Box<Self>, Box<Self>),
+    /// 加法。
+    Add(Box<Self>, Box<Self>),
+    /// 按无单位标量缩放。
+    Scale(Box<Self>, FixedFactor),
+}
+
+impl DeferredMathNode {
+    pub(crate) fn evaluate_px(&self, percent_basis_px: f64) -> f64 {
+        match self {
+            Self::Px(px) => px.to_f64_px(),
+            Self::Percent(pct) => percent_basis_px * pct.to_f64_percent() / 100.0,
+            Self::Linear { percent, px } => {
+                percent_basis_px * percent.to_f64_percent() / 100.0 + px.to_f64_px()
+            }
+            Self::Min(items) => items
+                .iter()
+                .map(|item| item.evaluate_px(percent_basis_px))
+                .fold(f64::INFINITY, f64::min),
+            Self::Max(items) => items
+                .iter()
+                .map(|item| item.evaluate_px(percent_basis_px))
+                .fold(f64::NEG_INFINITY, f64::max),
+            Self::Clamp(lo, pref, hi) => {
+                let l = lo.evaluate_px(percent_basis_px);
+                let v = pref.evaluate_px(percent_basis_px);
+                let h = hi.evaluate_px(percent_basis_px);
+                l.max(v.min(h))
+            }
+            Self::Add(a, b) => a.evaluate_px(percent_basis_px) + b.evaluate_px(percent_basis_px),
+            Self::Scale(inner, s) => inner.evaluate_px(percent_basis_px) * s.to_f64(),
+        }
+    }
+
+    pub(crate) fn to_css_string(&self) -> String {
+        match self {
+            Self::Px(px) => super::calc_eval::format_css_px(px.to_f64_px()),
+            Self::Percent(pct) => {
+                format!(
+                    "{}%",
+                    super::calc_eval::format_css_number(pct.to_f64_percent())
+                )
+            }
+            Self::Linear { percent, px } => {
+                super::calc_eval::format_length_percentage(LengthPercentage::Calc {
+                    percent: *percent,
+                    px: *px,
+                })
+            }
+            Self::Min(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_css_string).collect();
+                format!("min({})", parts.join(", "))
+            }
+            Self::Max(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_css_string).collect();
+                format!("max({})", parts.join(", "))
+            }
+            Self::Clamp(lo, pref, hi) => format!(
+                "clamp({}, {}, {})",
+                lo.to_css_string(),
+                pref.to_css_string(),
+                hi.to_css_string()
+            ),
+            Self::Add(a, b) => format!("calc({} + {})", a.to_css_string(), b.to_css_string()),
+            Self::Scale(inner, s) => format!(
+                "calc({} * {})",
+                inner.to_css_string(),
+                super::calc_eval::format_css_number(s.to_f64())
+            ),
+        }
+    }
+}
+
+/// 驻留后的混合长度/百分比数学表达式句柄（`Copy + Eq + Hash`，用于 `min()`/`max()`/`clamp()`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MathLengthId(u32);
+
+struct MathLengthTable {
+    by_node: HashMap<DeferredMathNode, u32>,
+    nodes: Vec<DeferredMathNode>,
+}
+
+static MATH_LENGTHS: OnceLock<Mutex<MathLengthTable>> = OnceLock::new();
+
+fn math_length_table() -> std::sync::MutexGuard<'static, MathLengthTable> {
+    MATH_LENGTHS
+        .get_or_init(|| {
+            Mutex::new(MathLengthTable {
+                by_node: HashMap::new(),
+                nodes: Vec::new(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+impl MathLengthId {
+    pub(crate) fn try_intern(node: DeferredMathNode) -> Option<Self> {
+        let mut table = math_length_table();
+        if let Some(&id) = table.by_node.get(&node) {
+            return Some(Self(id));
+        }
+        if table.nodes.len() >= MAX_INTERNED_MATH_LENGTHS {
+            return None;
+        }
+        let id = table.nodes.len() as u32;
+        table.nodes.push(node.clone());
+        table.by_node.insert(node, id);
+        Some(Self(id))
+    }
+
+    /// 按给定的百分比参照基数（像素）求值该数学表达式。
+    pub fn resolve_px(self, percent_basis_px: f32) -> f32 {
+        let table = math_length_table();
+        table
+            .nodes
+            .get(self.0 as usize)
+            .map_or(0.0, |n| n.evaluate_px(f64::from(percent_basis_px)) as f32)
+    }
+
+    /// 格式化为标准 CSS `min(...)` / `max(...)` / `clamp(...)` 串。
+    pub fn to_css_string(self) -> String {
+        let table = math_length_table();
+        table
+            .nodes
+            .get(self.0 as usize)
+            .map_or_else(|| "0px".to_owned(), DeferredMathNode::to_css_string)
+    }
+}
+
+impl fmt::Debug for MathLengthId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MathLengthId({:?})", self.to_css_string())
+    }
+}
+
+/// 定点长度、百分比、线性混合 `calc(p% + l px)` 或非线性混合数学表达式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LengthPercentage {
     /// 绝对定点像素长度。
@@ -346,6 +499,22 @@ pub enum LengthPercentage {
         /// 绝对像素分量。
         px: FixedPx,
     },
+    /// 混合 `%` 与 `px` 的非线性数学表达式（如 `min(100%, 600px)`、`clamp(10px, 50%, 100px)`）。
+    Math(MathLengthId),
+}
+
+impl LengthPercentage {
+    /// 按给定百分比基数（像素）求值为 `f32` 像素值。
+    pub fn resolve_px(self, percent_basis_px: f32) -> f32 {
+        match self {
+            Self::Px(px) => px.to_f32_px(),
+            Self::Percent(pct) => percent_basis_px * pct.to_f32_ratio(),
+            Self::Calc { percent, px } => {
+                percent_basis_px * percent.to_f32_ratio() + px.to_f32_px()
+            }
+            Self::Math(id) => id.resolve_px(percent_basis_px),
+        }
+    }
 }
 
 impl Default for LengthPercentage {

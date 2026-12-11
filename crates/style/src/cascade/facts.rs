@@ -583,7 +583,7 @@ impl ThemeVars {
     ///
     /// # Errors
     ///
-    /// CSS 语法错误或驻留表容量耗尽时返回 [`DeclInternError`]。
+    /// CSS 语法错误或驻留表容量耗尽时返回可读错误消息。
     pub fn parse_theme_css(css: &str) -> Result<Self, String> {
         let parsed =
             parse_stylesheet(css, SelectorProfile::FullCascade).map_err(|e| e.to_string())?;

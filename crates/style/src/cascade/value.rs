@@ -685,6 +685,12 @@ impl Value {
         css: &CssValue,
         raw_value: &str,
     ) -> Result<Self, DeclInternError> {
+        if let CssValue::Wide(kw) = css {
+            return Ok(Self::Wide(CascadeWideKeyword::from_css(*kw)));
+        }
+        if let Some(kw) = parse_custom_css_wide_keyword(raw_value) {
+            return Ok(Self::Wide(kw));
+        }
         if matches!(css, CssValue::Empty) && raw_value.is_empty() {
             return Ok(Self::Empty);
         }
@@ -1322,4 +1328,32 @@ fn encode_calc(expr: &CalcExpr, out: &mut String) -> Result<(), DeclInternError>
         }
     }
     Ok(())
+}
+
+/// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
+fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
+    use zenui_css::lexer::{CssToken, tokenize};
+    let tokens = tokenize(raw).ok()?;
+    let mut single: Option<&str> = None;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Whitespace => continue,
+            CssToken::Ident(ident) if single.is_none() => single = Some(ident.as_str()),
+            _ => return None,
+        }
+    }
+    let kw = single?;
+    if kw.eq_ignore_ascii_case("initial") {
+        Some(CascadeWideKeyword::Initial)
+    } else if kw.eq_ignore_ascii_case("inherit") {
+        Some(CascadeWideKeyword::Inherit)
+    } else if kw.eq_ignore_ascii_case("unset") {
+        Some(CascadeWideKeyword::Unset)
+    } else if kw.eq_ignore_ascii_case("revert") {
+        Some(CascadeWideKeyword::Revert)
+    } else if kw.eq_ignore_ascii_case("revert-layer") {
+        Some(CascadeWideKeyword::RevertLayer)
+    } else {
+        None
+    }
 }

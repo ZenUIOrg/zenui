@@ -27,15 +27,23 @@ mod capability_motion;
 mod capability_paint;
 mod capability_values;
 mod color_eval;
+mod color_spaces;
 pub mod computed;
+mod computed_enums;
+mod decl_validate;
 pub mod facts;
 mod matcher;
+mod matcher_conditions;
 pub mod property;
+mod property_syntax;
 pub mod resolve;
 mod resolve_apply;
 mod resolve_apply_eval;
 mod resolve_apply_text_fx;
 mod resolve_custom;
+mod resolve_format;
+mod resolve_inherit;
+mod resolve_reset;
 pub mod sheet;
 mod shorthand;
 mod shorthand_expand;
@@ -46,14 +54,15 @@ pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, Capab
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal,
     BlendModeVal, BorderStyleVal, BoxShadowLayer, ClearVal, ComputedLineHeight, ComputedStyle,
-    CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects, FlexDirectionVal, FlexWrapVal,
-    FloatVal, FontSmoothingVal, FontStyleVal, FontVariantNumericFlags, GridAutoFlowVal, GridTracks,
-    HyphensVal, ImageRenderingVal, Inherited, IsolationVal, LayoutStyle, ListStylePositionVal,
-    NodeProps, OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal,
-    PositionVal, RegisteredProps, ResizeVal, SpacingVal, TabSizeVal, TextAlignVal,
-    TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle,
-    TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal, VisibilityVal,
-    WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal,
+    ContainerTypeVal, CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects,
+    FlexDirectionVal, FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal,
+    FontVariantNumericFlags, GridAutoFlowVal, GridTracks, HyphensVal, ImageRenderingVal, Inherited,
+    IsolationVal, LayoutStyle, ListStylePositionVal, NodeProps, ObjectFitVal, OverflowVal,
+    OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RegisteredProps,
+    ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags,
+    TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal,
+    TextWrapModeVal, TextWrapStyleVal, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
+    WordBreakVal, ZIndexVal,
 };
 pub use facts::{
     ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts, NodeId, PseudoStateFlags,
@@ -73,7 +82,8 @@ pub use types::{
     CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
     FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
     HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
-    MAX_INTERNED_FONT_FAMILIES, PointerPref, ReducedMotionPref, SizeValue,
+    MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
+    ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
@@ -262,10 +272,7 @@ impl Parse {
     ) -> Result<CompiledSheet, SheetParseError> {
         match input {
             ParseInput::ScopeText(css) => CompiledSheet::parse_css(css, matrix),
-            ParseInput::StyleText(inline) => {
-                let wrapped = format!(":scope {{ {inline} }}");
-                CompiledSheet::parse_css(&wrapped, matrix)
-            }
+            ParseInput::StyleText(inline) => sheet::parse_inline_as_scope_sheet(inline, matrix),
             ParseInput::ClassTokens(_) => Err(SheetParseError::UnsupportedInput(
                 "class tokens must be lowered by zenui-tailwind before entering zenui-style",
             )),
@@ -316,10 +323,25 @@ impl InlineDecl {
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
         let parsed =
             parse_inline_style(input).map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        let is_full = matrix.profile() == CapabilityProfile::FullCascade;
         let mut out = Vec::with_capacity(parsed.len());
         for decl in &parsed {
-            matrix.check_declaration(decl)?;
-            out.push(Self::from_decl(Decl::try_from_parsed(decl)?));
+            if is_full {
+                let lower = decl.property.to_ascii_lowercase();
+                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                    && !decl_validate::is_valid_full_cascade_decl(std_prop, &decl.value)
+                {
+                    continue;
+                }
+                match Decl::try_from_parsed(decl) {
+                    Ok(d) => out.push(Self::from_decl(d)),
+                    Err(DeclInternError::UnknownProperty(_)) => {}
+                    Err(e) => return Err(SheetParseError::Intern(e)),
+                }
+            } else {
+                matrix.check_declaration(decl)?;
+                out.push(Self::from_decl(Decl::try_from_parsed(decl)?));
+            }
         }
         Ok(out)
     }
@@ -879,6 +901,8 @@ impl<'a> AnimateInput<'a> {
 
 #[cfg(test)]
 mod capability_tests;
+#[cfg(test)]
+mod resolve_edge_tests;
 #[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]

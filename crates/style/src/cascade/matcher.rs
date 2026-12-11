@@ -1,505 +1,43 @@
-//! CSS Selectors Level 4 选择器匹配与 `@media` / `@container` / `@supports` / `@starting-style` 求值。
+//! CSS Selectors Level 4 选择器匹配引擎（含独立节点/整树一致性与防 DoS 步数/记忆化上界）。
 //!
-//! `@media` 与 `@container` 均严格采用 Kleene 三值逻辑（`True` / `False` / `Unknown`），
-//! 使缺失查询容器或未知媒体特性在 `not (...)` 取反下保持 `Unknown` 并在顶层坍缩为 `false`，
-//! 与 CSS Media Queries 4 及 CSS Containment 3 规范一致。
+//! 条件规则（`@media` / `@container` / `@supports` / `@starting-style`）求值位于
+//! [`super::matcher_conditions`] 并由此模块统一重导出。
 
-use zenui_css::at_rule::{
-    ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
-    MediaQueryList, MediaType, RangeOp, SupportsCondition,
-};
-use zenui_css::parser::{RuleCondition, parse_inline_style};
+use std::collections::HashSet;
+
 use zenui_css::selector::{
     AttrCaseSensitivity, AttrMatcher, AttributeSelector, Combinator, ComplexSelector,
     CompoundSelector, ElementSelector, PseudoClass, PseudoElement, RelativeSelector, SelectorList,
     SimpleSelector, TextDirection,
 };
-use zenui_css::value::{CssColor, CssValue, Unit};
 
-use super::capability::{CapabilityMatrix, CapabilityProfile};
 use super::facts::{
-    ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId,
-    PseudoStateFlags,
+    ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
 };
-use super::property::{PropertyId, StandardProperty};
+pub(crate) use super::matcher_conditions::conditions_active;
 use super::sheet::CascadeSpecificity;
-use super::types::{
-    CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorSchemePref, ContrastPref,
-    ForcedColorsPref, HoverPref, PointerPref, ReducedMotionPref,
-};
-use super::value::css_value_contains_var;
+use super::types::{CascadeDirection, CascadePseudoElement};
 
-/// Kleene 三值逻辑：供 `@media` 与 `@container` 布尔树求值使用。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TriBool {
-    True,
-    False,
-    Unknown,
+/// 单次选择器匹配允许的最大节点访问/回溯步数，防止极端深树或病态组合符链引发 DoS。
+const MAX_MATCH_STEPS: usize = 65_536;
+
+struct MatchBudget {
+    remaining: usize,
 }
 
-impl TriBool {
-    const fn from_bool(b: bool) -> Self {
-        if b { Self::True } else { Self::False }
-    }
-
-    const fn not(self) -> Self {
-        match self {
-            Self::True => Self::False,
-            Self::False => Self::True,
-            Self::Unknown => Self::Unknown,
+impl MatchBudget {
+    const fn new() -> Self {
+        Self {
+            remaining: MAX_MATCH_STEPS,
         }
     }
 
-    const fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::False, _) | (_, Self::False) => Self::False,
-            (Self::True, Self::True) => Self::True,
-            _ => Self::Unknown,
+    fn take_step(&mut self) -> bool {
+        if self.remaining == 0 {
+            return false;
         }
-    }
-
-    const fn or(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::True, _) | (_, Self::True) => Self::True,
-            (Self::False, Self::False) => Self::False,
-            _ => Self::Unknown,
-        }
-    }
-
-    const fn is_true(self) -> bool {
-        matches!(self, Self::True)
-    }
-}
-
-/// 判断规则的全部外层条件（`@media`、`@container`、`@supports`、`@starting-style`）是否同时成立。
-pub(crate) fn conditions_active(
-    conditions: &[RuleCondition],
-    facts: &Facts,
-    env: &Environment,
-) -> bool {
-    conditions.iter().all(|cond| match cond {
-        RuleCondition::Media(list) => eval_media_query_list(list, env),
-        RuleCondition::Container(query) => eval_container_query(query, facts, env),
-        RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
-        RuleCondition::StartingStyle => facts
-            .subject()
-            .is_some_and(|n| n.states.contains(PseudoStateFlags::STARTING_STYLE)),
-    })
-}
-
-/// 在给定能力矩阵下求值 `@supports` 条件。
-///
-/// - [`CapabilityProfile::Current`] 委托给 [`CapabilityMatrix::evaluate_supports`]（严格遵循 S01 能力矩阵）；
-/// - [`CapabilityProfile::FullCascade`] 按标准 CSS 属性与语法校验（使 `display: unknown-prop`、
-///   `display: bogus`、`margin-trim: block`、`-moz-orient: inline` 正确返回 `false`，而
-///   `display: grid`、`color: color-mix(in lab, red, red)`、`color: rgb(from red r g b)` 返回 `true`）。
-pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: CapabilityMatrix) -> bool {
-    if matrix.profile() == CapabilityProfile::Current {
-        return matrix.evaluate_supports(cond);
-    }
-    cond.evaluate(&|prop, val| full_cascade_supports_decl(prop, val), &|sel| {
-        zenui_css::selector::parse_selector_list(
-            sel,
-            zenui_css::selector::SelectorProfile::FullCascade,
-        )
-        .is_ok()
-    })
-}
-
-fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
-    let prop_trimmed = property.trim();
-    let val_trimmed = value.trim();
-    if prop_trimmed.is_empty() || val_trimmed.is_empty() {
-        return false;
-    }
-    let decl_text = format!("{prop_trimmed}: {val_trimmed}");
-    let Ok(parsed) = parse_inline_style(&decl_text) else {
-        return false;
-    };
-    let [decl] = parsed.as_slice() else {
-        return false;
-    };
-    if PropertyId::is_valid_custom_name(&decl.property) {
-        return true;
-    }
-    let lower = decl.property.to_ascii_lowercase();
-    let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
-        return false;
-    };
-    if css_value_contains_var(&decl.value) {
-        return true;
-    }
-    full_cascade_supports_property_value(std_prop, &decl.value, val_trimmed)
-}
-
-fn full_cascade_supports_property_value(
-    prop: StandardProperty,
-    value: &CssValue,
-    raw_value: &str,
-) -> bool {
-    if matches!(value, CssValue::Wide(_)) {
-        return true;
-    }
-    match prop {
-        StandardProperty::Display => matches!(
-            value,
-            CssValue::Ident(s)
-                if matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "block"
-                        | "inline"
-                        | "inline-block"
-                        | "flow-root"
-                        | "flex"
-                        | "inline-flex"
-                        | "grid"
-                        | "inline-grid"
-                        | "contents"
-                        | "none"
-                        | "table"
-                        | "inline-table"
-                        | "table-row"
-                        | "table-cell"
-                        | "list-item"
-                )
-        ),
-        StandardProperty::Color
-        | StandardProperty::BackgroundColor
-        | StandardProperty::BorderColor
-        | StandardProperty::BorderTopColor
-        | StandardProperty::BorderRightColor
-        | StandardProperty::BorderBottomColor
-        | StandardProperty::BorderLeftColor
-        | StandardProperty::OutlineColor
-        | StandardProperty::TextDecorationColor
-        | StandardProperty::CaretColor => {
-            matches!(value, CssValue::Color(_))
-                || matches!(
-                    value,
-                    CssValue::Function { name, .. }
-                        if matches!(
-                            name.as_str(),
-                            "rgb"
-                                | "rgba"
-                                | "hsl"
-                                | "hsla"
-                                | "hwb"
-                                | "lab"
-                                | "lch"
-                                | "oklab"
-                                | "oklch"
-                                | "color"
-                                | "color-mix"
-                                | "light-dark"
-                        )
-                )
-        }
-        StandardProperty::BackgroundImage => {
-            matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none"))
-                || matches!(
-                    value,
-                    CssValue::Function { name, .. }
-                        if matches!(
-                            name.as_str(),
-                            "linear-gradient"
-                                | "radial-gradient"
-                                | "conic-gradient"
-                                | "repeating-linear-gradient"
-                                | "repeating-radial-gradient"
-                                | "repeating-conic-gradient"
-                                | "url"
-                        )
-                )
-        }
-        StandardProperty::WebkitHyphens => {
-            // Chrome 158（blink）支持 `-webkit-hyphens: none/auto/manual`，与语料一致。
-            matches!(
-                value,
-                CssValue::Ident(s)
-                    if matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "none" | "manual" | "auto"
-                    )
-            )
-        }
-        _ => {
-            // 对其余已知标准属性检查非空且未退化为无效未知函数。
-            !raw_value.is_empty()
-                && !matches!(value, CssValue::Color(CssColor::Named { name: "", .. }))
-        }
-    }
-}
-
-fn eval_media_query_list(list: &MediaQueryList, env: &Environment) -> bool {
-    if list.queries.is_empty() {
-        return true;
-    }
-    list.queries
-        .iter()
-        .any(|q| eval_media_query(q, env).is_true())
-}
-
-fn eval_media_query(query: &MediaQuery, env: &Environment) -> TriBool {
-    let type_match = match query.media_type {
-        None | Some(MediaType::All) => TriBool::True,
-        Some(MediaType::Screen) => TriBool::from_bool(env.media_type == CascadeMediaType::Screen),
-        Some(MediaType::Print) => TriBool::from_bool(env.media_type == CascadeMediaType::Print),
-    };
-    let cond_match = match &query.condition {
-        Some(cond) => eval_media_condition(cond, env),
-        None => TriBool::True,
-    };
-    let combined = type_match.and(cond_match);
-    if query.negated {
-        combined.not()
-    } else {
-        combined
-    }
-}
-
-fn eval_media_condition(cond: &MediaCondition, env: &Environment) -> TriBool {
-    match cond {
-        MediaCondition::Feature(feat) => eval_media_feature(feat, env),
-        MediaCondition::Not(inner) => eval_media_condition(inner, env).not(),
-        MediaCondition::And(items) => {
-            let mut acc = TriBool::True;
-            for item in items {
-                acc = acc.and(eval_media_condition(item, env));
-            }
-            acc
-        }
-        MediaCondition::Or(items) => {
-            let mut acc = TriBool::False;
-            for item in items {
-                acc = acc.or(eval_media_condition(item, env));
-            }
-            acc
-        }
-    }
-}
-
-fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
-    match feat {
-        MediaFeature::Width { op, value } => {
-            let Some(rhs) = eval_query_length_px(value, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(env.viewport_width.to_f64_px(), *op, rhs))
-        }
-        MediaFeature::Height { op, value } => {
-            let Some(rhs) = eval_query_length_px(value, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(env.viewport_height.to_f64_px(), *op, rhs))
-        }
-        MediaFeature::Orientation(val) => {
-            let is_portrait = env.viewport_height >= env.viewport_width;
-            match val.to_ascii_lowercase().as_str() {
-                "portrait" => TriBool::from_bool(is_portrait),
-                "landscape" => TriBool::from_bool(!is_portrait),
-                _ => TriBool::Unknown,
-            }
-        }
-        MediaFeature::PrefersColorScheme(val) => match val.to_ascii_lowercase().as_str() {
-            "light" => TriBool::from_bool(env.color_scheme == ColorSchemePref::Light),
-            "dark" => TriBool::from_bool(env.color_scheme == ColorSchemePref::Dark),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::PrefersReducedMotion(val) => match val.to_ascii_lowercase().as_str() {
-            "no-preference" => {
-                TriBool::from_bool(env.reduced_motion == ReducedMotionPref::NoPreference)
-            }
-            "reduce" => TriBool::from_bool(env.reduced_motion == ReducedMotionPref::Reduce),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::PrefersContrast(val) => match val.to_ascii_lowercase().as_str() {
-            "no-preference" => TriBool::from_bool(env.contrast == ContrastPref::NoPreference),
-            "more" => TriBool::from_bool(env.contrast == ContrastPref::More),
-            "less" => TriBool::from_bool(env.contrast == ContrastPref::Less),
-            "custom" => TriBool::from_bool(env.contrast == ContrastPref::Custom),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::ForcedColors(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.forced_colors == ForcedColorsPref::None),
-            "active" => TriBool::from_bool(env.forced_colors == ForcedColorsPref::Active),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Pointer(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.pointer == PointerPref::None),
-            "coarse" => TriBool::from_bool(env.pointer == PointerPref::Coarse),
-            "fine" => TriBool::from_bool(env.pointer == PointerPref::Fine),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::AnyPointer(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.any_pointer == PointerPref::None),
-            "coarse" => TriBool::from_bool(env.any_pointer == PointerPref::Coarse),
-            "fine" => TriBool::from_bool(env.any_pointer == PointerPref::Fine),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Hover(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.hover == HoverPref::None),
-            "hover" => TriBool::from_bool(env.hover == HoverPref::Hover),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::AnyHover(val) => match val.to_ascii_lowercase().as_str() {
-            "none" => TriBool::from_bool(env.any_hover == HoverPref::None),
-            "hover" => TriBool::from_bool(env.any_hover == HoverPref::Hover),
-            _ => TriBool::Unknown,
-        },
-        MediaFeature::Other { .. } => TriBool::Unknown,
-    }
-}
-
-fn eval_container_query(query: &ContainerQuery, facts: &Facts, env: &Environment) -> bool {
-    let needs_block = query
-        .features
-        .iter()
-        .any(|f| matches!(f, ContainerFeature::BlockSize { .. }));
-    let needs_inline = query
-        .features
-        .iter()
-        .any(|f| matches!(f, ContainerFeature::InlineSize { .. }));
-    let Some((width_px, height_px)) =
-        find_nearest_container(facts, query.name.as_deref(), needs_inline, needs_block)
-    else {
-        // CSS Containment 3: 没有匹配的祖先尺寸容器时整条查询为 Unknown（即使顶层带 `not` 也不命中）。
-        return false;
-    };
-    let result = match &query.condition {
-        Some(cond) => eval_container_condition(cond, width_px, height_px, env),
-        None => TriBool::True,
-    };
-    let final_tri = if query.negated { result.not() } else { result };
-    final_tri.is_true()
-}
-
-fn find_nearest_container(
-    facts: &Facts,
-    target_name: Option<&str>,
-    needs_inline: bool,
-    needs_block: bool,
-) -> Option<(f64, f64)> {
-    let FactsInner::InTree { tree, node } = &facts.inner else {
-        return None;
-    };
-    let mut cursor = tree.parent(*node);
-    while let Some(ancestor_id) = cursor {
-        let ancestor = tree.tree_node(ancestor_id)?;
-        let axis_ok = if needs_block {
-            ancestor.facts.container_type == ContainerTypeFact::Size
-        } else if needs_inline {
-            matches!(
-                ancestor.facts.container_type,
-                ContainerTypeFact::InlineSize | ContainerTypeFact::Size
-            )
-        } else {
-            ancestor.facts.container_type != ContainerTypeFact::Normal
-        };
-        let name_ok = match target_name {
-            None => true,
-            Some(name) => ancestor.facts.container_names.iter().any(|n| n == name),
-        };
-        if axis_ok && name_ok {
-            return ancestor
-                .facts
-                .container_size
-                .map(|(w, h)| (w.to_f64_px(), h.to_f64_px()));
-        }
-        cursor = ancestor.parent;
-    }
-    None
-}
-
-fn eval_container_condition(
-    cond: &ContainerCondition,
-    width_px: f64,
-    height_px: f64,
-    env: &Environment,
-) -> TriBool {
-    match cond {
-        ContainerCondition::Feature(feat) => match feat {
-            ContainerFeature::InlineSize { op, value } => {
-                let Some(rhs) = eval_query_length_px(value, env) else {
-                    return TriBool::Unknown;
-                };
-                TriBool::from_bool(compare_range(width_px, *op, rhs))
-            }
-            ContainerFeature::BlockSize { op, value } => {
-                let Some(rhs) = eval_query_length_px(value, env) else {
-                    return TriBool::Unknown;
-                };
-                TriBool::from_bool(compare_range(height_px, *op, rhs))
-            }
-            ContainerFeature::Other(_) => TriBool::Unknown,
-        },
-        ContainerCondition::Not(inner) => {
-            eval_container_condition(inner, width_px, height_px, env).not()
-        }
-        ContainerCondition::And(items) => {
-            let mut acc = TriBool::True;
-            for item in items {
-                acc = acc.and(eval_container_condition(item, width_px, height_px, env));
-            }
-            acc
-        }
-        ContainerCondition::Or(items) => {
-            let mut acc = TriBool::False;
-            for item in items {
-                acc = acc.or(eval_container_condition(item, width_px, height_px, env));
-            }
-            acc
-        }
-    }
-}
-
-/// 媒体/容器查询中的长度换算：`rem`/`em` 始终按未乘 `text_scale` 的初始根字号计算（ADR-0075）。
-fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
-    let base_rem = env.initial_root_font_size.to_f64_px();
-    match value {
-        CssValue::Number(v) if *v == 0.0 => Some(0.0),
-        CssValue::Dimension { value: v, unit } => match unit {
-            Unit::Px => Some(*v),
-            Unit::Pt => Some(*v * (96.0 / 72.0)),
-            Unit::Rem | Unit::Em => Some(*v * base_rem),
-            Unit::Vw | Unit::Dvw | Unit::Svw | Unit::Lvw => {
-                Some(*v * env.viewport_width.to_f64_px() / 100.0)
-            }
-            Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
-                Some(*v * env.viewport_height.to_f64_px() / 100.0)
-            }
-            Unit::Other(u) => match u.as_str() {
-                "in" => Some(*v * 96.0),
-                "cm" => Some(*v * (96.0 / 2.54)),
-                "mm" => Some(*v * (96.0 / 25.4)),
-                "pc" => Some(*v * 16.0),
-                "q" => Some(*v * (96.0 / 101.6)),
-                _ => None,
-            },
-            _ => None,
-        },
-        CssValue::Calc(expr) => {
-            let ctx = super::calc_eval::CalcContext {
-                root_font_size_px: base_rem,
-                elem_font_size_px: base_rem,
-                viewport_width_px: env.viewport_width.to_f64_px(),
-                viewport_height_px: env.viewport_height.to_f64_px(),
-                text_scale: 1.0,
-                scale_absolute_lengths: false,
-            };
-            super::calc_eval::eval_calc_to_px(expr, &ctx)
-        }
-        _ => None,
-    }
-}
-
-fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {
-    const EPS: f64 = 1e-6;
-    match op {
-        RangeOp::Lt => lhs < rhs - EPS,
-        RangeOp::Le => lhs <= rhs + EPS,
-        RangeOp::Gt => lhs > rhs + EPS,
-        RangeOp::Ge => lhs >= rhs - EPS,
-        RangeOp::Eq => (lhs - rhs).abs() <= EPS,
+        self.remaining -= 1;
+        true
     }
 }
 
@@ -511,7 +49,8 @@ pub(crate) fn match_selector_list(
 ) -> Option<CascadeSpecificity> {
     let mut best: Option<CascadeSpecificity> = None;
     for sel in &list.selectors {
-        if match_complex_for_subject(sel, facts, env) {
+        let mut budget = MatchBudget::new();
+        if match_complex_for_subject(sel, facts, env, &mut budget) {
             let spec = CascadeSpecificity::from_css(sel.specificity());
             best = Some(best.map_or(spec, |prev| prev.max(spec)));
         }
@@ -519,7 +58,12 @@ pub(crate) fn match_selector_list(
     best
 }
 
-fn match_complex_for_subject(sel: &ComplexSelector, facts: &Facts, env: &Environment) -> bool {
+fn match_complex_for_subject(
+    sel: &ComplexSelector,
+    facts: &Facts,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
     let subject = sel.subject();
     if !pseudo_element_matches(subject.pseudo_element.as_ref(), facts.pseudo_element) {
         return false;
@@ -531,7 +75,9 @@ fn match_complex_for_subject(sel: &ComplexSelector, facts: &Facts, env: &Environ
             }
             match_compound_standalone(&sel.head, node, env)
         }
-        FactsInner::InTree { tree, node } => match_complex_in_tree(sel, tree, *node, env, true),
+        FactsInner::InTree { tree, node } => {
+            match_complex_in_tree(sel, tree, *node, env, true, budget)
+        }
     }
 }
 
@@ -567,22 +113,27 @@ fn match_complex_in_tree(
     node: NodeId,
     env: &Environment,
     allow_subject_pseudo_element: bool,
+    budget: &mut MatchBudget,
 ) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
     if sel.tail.is_empty() {
         if !allow_subject_pseudo_element && sel.head.pseudo_element.is_some() {
             return false;
         }
-        return match_compound_in_tree(&sel.head, tree, node, env);
+        return match_compound_in_tree(&sel.head, tree, node, env, budget);
     }
     let last_idx = sel.tail.len() - 1;
     let (_, last_compound) = &sel.tail[last_idx];
     if !allow_subject_pseudo_element && last_compound.pseudo_element.is_some() {
         return false;
     }
-    if !match_compound_in_tree(last_compound, tree, node, env) {
+    if !match_compound_in_tree(last_compound, tree, node, env, budget) {
         return false;
     }
-    match_combinator_chain(sel, last_idx, tree, node, env)
+    let mut failed = HashSet::new();
+    match_combinator_chain(sel, last_idx, tree, node, env, budget, &mut failed)
 }
 
 fn match_combinator_chain(
@@ -591,7 +142,12 @@ fn match_combinator_chain(
     tree: &ElementTree,
     right_node: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
 ) -> bool {
+    if !budget.take_step() || failed.contains(&(tail_idx, right_node)) {
+        return false;
+    }
     let combinator = sel.tail[tail_idx].0;
     let left_compound = if tail_idx == 0 {
         &sel.head
@@ -601,43 +157,59 @@ fn match_combinator_chain(
     if left_compound.pseudo_element.is_some() {
         return false;
     }
-    let check_left = |candidate: NodeId| -> bool {
-        if !match_compound_in_tree(left_compound, tree, candidate, env) {
+    let mut check_left = |candidate: NodeId, budget: &mut MatchBudget| -> bool {
+        if !match_compound_in_tree(left_compound, tree, candidate, env, budget) {
             return false;
         }
         if tail_idx == 0 {
             true
         } else {
-            match_combinator_chain(sel, tail_idx - 1, tree, candidate, env)
+            match_combinator_chain(sel, tail_idx - 1, tree, candidate, env, budget, failed)
         }
     };
-    match combinator {
-        Combinator::Child => tree.parent(right_node).is_some_and(check_left),
+    let matched = match combinator {
+        Combinator::Child => tree
+            .parent(right_node)
+            .is_some_and(|p| check_left(p, budget)),
         Combinator::Descendant => {
             let mut cursor = tree.parent(right_node);
+            let mut found = false;
             while let Some(ancestor) = cursor {
-                if check_left(ancestor) {
-                    return true;
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(ancestor, budget) {
+                    found = true;
+                    break;
                 }
                 cursor = tree.parent(ancestor);
             }
-            false
+            found
         }
         Combinator::NextSibling => tree
             .tree_node(right_node)
             .and_then(|n| n.prev_sibling)
-            .is_some_and(check_left),
+            .is_some_and(|s| check_left(s, budget)),
         Combinator::SubsequentSibling => {
             let mut cursor = tree.tree_node(right_node).and_then(|n| n.prev_sibling);
+            let mut found = false;
             while let Some(sib) = cursor {
-                if check_left(sib) {
-                    return true;
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(sib, budget) {
+                    found = true;
+                    break;
                 }
                 cursor = tree.tree_node(sib).and_then(|n| n.prev_sibling);
             }
-            false
+            found
         }
+    };
+    if !matched {
+        failed.insert((tail_idx, right_node));
     }
+    matched
 }
 
 fn match_compound_standalone(
@@ -661,7 +233,10 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
         SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
-            PseudoClass::Dir(dir) => dir_matches(*dir, node.direction.unwrap_or(env.direction)),
+            PseudoClass::Dir(dir) => {
+                let resolved = resolve_single_node_direction(node).unwrap_or(env.direction);
+                dir_matches(*dir, resolved)
+            }
             PseudoClass::Not(list) => !list
                 .iter()
                 .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env)),
@@ -691,6 +266,7 @@ fn match_compound_in_tree(
     tree: &ElementTree,
     node_id: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
 ) -> bool {
     let Some(t_node) = tree.tree_node(node_id) else {
         return false;
@@ -701,7 +277,7 @@ fn match_compound_in_tree(
     compound
         .simples
         .iter()
-        .all(|s| match_simple_in_tree(s, tree, node_id, env))
+        .all(|s| match_simple_in_tree(s, tree, node_id, env, budget))
 }
 
 fn match_simple_in_tree(
@@ -709,6 +285,7 @@ fn match_simple_in_tree(
     tree: &ElementTree,
     node_id: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
 ) -> bool {
     let Some(t_node) = tree.tree_node(node_id) else {
         return false;
@@ -726,13 +303,13 @@ fn match_simple_in_tree(
             }
             PseudoClass::Not(list) => !list
                 .iter()
-                .any(|c| match_complex_in_tree(c, tree, node_id, env, false)),
+                .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list
                 .iter()
-                .any(|c| match_complex_in_tree(c, tree, node_id, env, false)),
+                .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget)),
             PseudoClass::Has(rels) => rels
                 .iter()
-                .any(|rel| match_relative_has(rel, tree, node_id, env)),
+                .any(|rel| match_relative_has(rel, tree, node_id, env, budget)),
             PseudoClass::Empty => t_node.children.is_empty() && !node.has_text_content,
             PseudoClass::FirstChild => child_index_1based(tree, node_id) == Some(1),
             PseudoClass::LastChild => {
@@ -777,36 +354,59 @@ fn match_simple_in_tree(
 }
 
 /// 锚定 `:has(rel)` 为 `[:scope] <leading_or_descendant> <rel.selector>`，
-/// 确保 `:has(div > span)` 绝不会把锚点自身当作 `div` 误匹配。
+/// 使用显式迭代栈与步数预算遍历，避免深树栈溢出与组合符回溯爆炸。
 fn match_relative_has(
     rel: &RelativeSelector,
     tree: &ElementTree,
     anchor: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
 ) -> bool {
     let leading = rel.leading.unwrap_or(Combinator::Descendant);
     let mut candidates = Vec::new();
     match leading {
         Combinator::Child => {
             for &child in tree.children(anchor) {
-                collect_chain_targets(&rel.selector, tree, child, env, &mut candidates);
+                if !budget.take_step() {
+                    break;
+                }
+                collect_chain_targets(&rel.selector, tree, child, env, budget, &mut candidates);
+                if !candidates.is_empty() {
+                    return true;
+                }
             }
         }
         Combinator::Descendant => {
-            collect_descendants(tree, anchor, &mut candidates);
+            collect_descendants_iterative(tree, anchor, budget, &mut candidates);
+            let mut failed = HashSet::new();
             return candidates.into_iter().any(|desc| {
-                match_complex_anchored_at(&rel.selector, leading, anchor, tree, desc, env)
+                match_complex_anchored_at(
+                    &rel.selector,
+                    leading,
+                    anchor,
+                    tree,
+                    desc,
+                    env,
+                    budget,
+                    &mut failed,
+                )
             });
         }
         Combinator::NextSibling => {
             if let Some(next) = tree.tree_node(anchor).and_then(|n| n.next_sibling) {
-                collect_chain_targets(&rel.selector, tree, next, env, &mut candidates);
+                collect_chain_targets(&rel.selector, tree, next, env, budget, &mut candidates);
             }
         }
         Combinator::SubsequentSibling => {
             let mut sib = tree.tree_node(anchor).and_then(|n| n.next_sibling);
             while let Some(s) = sib {
-                collect_chain_targets(&rel.selector, tree, s, env, &mut candidates);
+                if !budget.take_step() {
+                    break;
+                }
+                collect_chain_targets(&rel.selector, tree, s, env, budget, &mut candidates);
+                if !candidates.is_empty() {
+                    return true;
+                }
                 sib = tree.tree_node(s).and_then(|n| n.next_sibling);
             }
         }
@@ -814,44 +414,69 @@ fn match_relative_has(
     !candidates.is_empty()
 }
 
-fn collect_descendants(tree: &ElementTree, parent: NodeId, out: &mut Vec<NodeId>) {
-    for &child in tree.children(parent) {
-        out.push(child);
-        collect_descendants(tree, child, out);
+/// 迭代收集后代节点（显式栈 + 步数预算，彻底杜绝深树递归栈溢出）。
+fn collect_descendants_iterative(
+    tree: &ElementTree,
+    root: NodeId,
+    budget: &mut MatchBudget,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack: Vec<NodeId> = Vec::new();
+    for &child in tree.children(root).iter().rev() {
+        stack.push(child);
+    }
+    while let Some(curr) = stack.pop() {
+        if !budget.take_step() {
+            break;
+        }
+        out.push(curr);
+        for &child in tree.children(curr).iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
-/// 从左到右沿 `rel.selector` 的 `head` -> `tail` 推进，将命中的终节点加入 `out`。
 fn collect_chain_targets(
     sel: &ComplexSelector,
     tree: &ElementTree,
     head_candidate: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
     out: &mut Vec<NodeId>,
 ) {
-    if !match_compound_in_tree(&sel.head, tree, head_candidate, env) {
+    if !budget.take_step() || !match_compound_in_tree(&sel.head, tree, head_candidate, env, budget)
+    {
         return;
     }
     if sel.tail.is_empty() {
         out.push(head_candidate);
         return;
     }
-    advance_forward(sel, 0, tree, head_candidate, env, out);
+    let mut visited = HashSet::new();
+    advance_forward(sel, 0, tree, head_candidate, env, budget, &mut visited, out);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_forward(
     sel: &ComplexSelector,
     tail_idx: usize,
     tree: &ElementTree,
     current: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
+    visited: &mut HashSet<(usize, NodeId)>,
     out: &mut Vec<NodeId>,
 ) {
+    if !budget.take_step() || !visited.insert((tail_idx, current)) {
+        return;
+    }
     let (comb, compound) = &sel.tail[tail_idx];
     let mut next_nodes = Vec::new();
     match comb {
         Combinator::Child => next_nodes.extend_from_slice(tree.children(current)),
-        Combinator::Descendant => collect_descendants(tree, current, &mut next_nodes),
+        Combinator::Descendant => {
+            collect_descendants_iterative(tree, current, budget, &mut next_nodes);
+        }
         Combinator::NextSibling => {
             if let Some(n) = tree.tree_node(current).and_then(|t| t.next_sibling) {
                 next_nodes.push(n);
@@ -860,26 +485,33 @@ fn advance_forward(
         Combinator::SubsequentSibling => {
             let mut s = tree.tree_node(current).and_then(|t| t.next_sibling);
             while let Some(id) = s {
+                if !budget.take_step() {
+                    break;
+                }
                 next_nodes.push(id);
                 s = tree.tree_node(id).and_then(|t| t.next_sibling);
             }
         }
     }
     for cand in next_nodes {
-        if !match_compound_in_tree(compound, tree, cand, env) {
+        if !budget.take_step() {
+            return;
+        }
+        if !match_compound_in_tree(compound, tree, cand, env, budget) {
             continue;
         }
         if tail_idx + 1 == sel.tail.len() {
             out.push(cand);
             return;
         }
-        advance_forward(sel, tail_idx + 1, tree, cand, env, out);
+        advance_forward(sel, tail_idx + 1, tree, cand, env, budget, visited, out);
         if !out.is_empty() {
             return;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_complex_anchored_at(
     sel: &ComplexSelector,
     leading: Combinator,
@@ -887,16 +519,29 @@ fn match_complex_anchored_at(
     tree: &ElementTree,
     subject: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
 ) -> bool {
-    if !match_compound_in_tree(sel.subject(), tree, subject, env) {
+    if !budget.take_step() || !match_compound_in_tree(sel.subject(), tree, subject, env, budget) {
         return false;
     }
     if sel.tail.is_empty() {
         return is_related_to_anchor(leading, anchor, tree, subject);
     }
-    match_chain_to_anchor(sel, sel.tail.len() - 1, leading, anchor, tree, subject, env)
+    match_chain_to_anchor(
+        sel,
+        sel.tail.len() - 1,
+        leading,
+        anchor,
+        tree,
+        subject,
+        env,
+        budget,
+        failed,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_chain_to_anchor(
     sel: &ComplexSelector,
     tail_idx: usize,
@@ -905,54 +550,81 @@ fn match_chain_to_anchor(
     tree: &ElementTree,
     right_node: NodeId,
     env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
 ) -> bool {
+    if !budget.take_step() || failed.contains(&(tail_idx, right_node)) {
+        return false;
+    }
     let combinator = sel.tail[tail_idx].0;
     let left_compound = if tail_idx == 0 {
         &sel.head
     } else {
         &sel.tail[tail_idx - 1].1
     };
-    let check_left = |candidate: NodeId| -> bool {
-        if !match_compound_in_tree(left_compound, tree, candidate, env) {
+    let mut check_left = |candidate: NodeId, budget: &mut MatchBudget| -> bool {
+        if !match_compound_in_tree(left_compound, tree, candidate, env, budget) {
             return false;
         }
         if tail_idx == 0 {
             is_related_to_anchor(leading, anchor, tree, candidate)
         } else {
-            match_chain_to_anchor(sel, tail_idx - 1, leading, anchor, tree, candidate, env)
+            match_chain_to_anchor(
+                sel,
+                tail_idx - 1,
+                leading,
+                anchor,
+                tree,
+                candidate,
+                env,
+                budget,
+                failed,
+            )
         }
     };
-    match combinator {
-        Combinator::Child => tree.parent(right_node).is_some_and(check_left),
+    let matched = match combinator {
+        Combinator::Child => tree
+            .parent(right_node)
+            .is_some_and(|p| check_left(p, budget)),
         Combinator::Descendant => {
             let mut c = tree.parent(right_node);
+            let mut found = false;
             while let Some(ancestor) = c {
-                if ancestor == anchor {
-                    // 严格禁止把锚点自身当作后代选择器左侧节点。
+                if ancestor == anchor || !budget.take_step() {
                     break;
                 }
-                if check_left(ancestor) {
-                    return true;
+                if check_left(ancestor, budget) {
+                    found = true;
+                    break;
                 }
                 c = tree.parent(ancestor);
             }
-            false
+            found
         }
         Combinator::NextSibling => tree
             .tree_node(right_node)
             .and_then(|n| n.prev_sibling)
-            .is_some_and(check_left),
+            .is_some_and(|s| check_left(s, budget)),
         Combinator::SubsequentSibling => {
             let mut c = tree.tree_node(right_node).and_then(|n| n.prev_sibling);
+            let mut found = false;
             while let Some(sib) = c {
-                if check_left(sib) {
-                    return true;
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(sib, budget) {
+                    found = true;
+                    break;
                 }
                 c = tree.tree_node(sib).and_then(|n| n.prev_sibling);
             }
-            false
+            found
         }
+    };
+    if !matched {
+        failed.insert((tail_idx, right_node));
     }
+    matched
 }
 
 fn is_related_to_anchor(
@@ -1071,6 +743,20 @@ fn dir_matches(expected: TextDirection, actual: CascadeDirection) -> bool {
     )
 }
 
+fn resolve_single_node_direction(node: &NodeFacts) -> Option<CascadeDirection> {
+    if let Some(dir) = node.direction {
+        return Some(dir);
+    }
+    let attr_dir = node.attr("dir")?;
+    if attr_dir.eq_ignore_ascii_case("rtl") {
+        Some(CascadeDirection::Rtl)
+    } else if attr_dir.eq_ignore_ascii_case("ltr") {
+        Some(CascadeDirection::Ltr)
+    } else {
+        None
+    }
+}
+
 fn resolve_node_direction(
     tree: &ElementTree,
     node_id: NodeId,
@@ -1081,16 +767,8 @@ fn resolve_node_direction(
         let Some(node) = tree.tree_node(id) else {
             break;
         };
-        if let Some(dir) = node.facts.direction {
+        if let Some(dir) = resolve_single_node_direction(&node.facts) {
             return dir;
-        }
-        if let Some(attr_dir) = node.facts.attr("dir") {
-            if attr_dir.eq_ignore_ascii_case("rtl") {
-                return CascadeDirection::Rtl;
-            }
-            if attr_dir.eq_ignore_ascii_case("ltr") {
-                return CascadeDirection::Ltr;
-            }
         }
         cursor = node.parent;
     }
@@ -1156,6 +834,7 @@ fn state_flag_for_pseudo(pc: &PseudoClass) -> Option<PseudoStateFlags> {
         PseudoClass::Default => Some(PseudoStateFlags::DEFAULT_STATE),
         PseudoClass::Host => Some(PseudoStateFlags::HOST),
         PseudoClass::Scope => Some(PseudoStateFlags::SCOPE),
+        PseudoClass::Root => Some(PseudoStateFlags::ROOT),
         _ => None,
     }
 }

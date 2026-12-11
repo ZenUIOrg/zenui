@@ -59,6 +59,15 @@ pub(crate) fn apply_standard_longhand(
                 "inline-grid" => DisplayVal::InlineGrid,
                 "contents" => DisplayVal::Contents,
                 "table" => DisplayVal::Table,
+                "inline-table" => DisplayVal::InlineTable,
+                "table-row" => DisplayVal::TableRow,
+                "table-cell" => DisplayVal::TableCell,
+                "table-row-group" => DisplayVal::TableRowGroup,
+                "table-header-group" => DisplayVal::TableHeaderGroup,
+                "table-footer-group" => DisplayVal::TableFooterGroup,
+                "table-column" => DisplayVal::TableColumn,
+                "table-column-group" => DisplayVal::TableColumnGroup,
+                "table-caption" => DisplayVal::TableCaption,
                 "list-item" => DisplayVal::ListItem,
                 "none" => DisplayVal::None,
                 _ => return Ok(None),
@@ -318,7 +327,7 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
-            let Some((st, txt)) = eval_border_style(value) else {
+            let Some((st, txt)) = eval_border_style(value, false) else {
                 return Ok(None);
             };
             match prop {
@@ -395,13 +404,18 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::FlexGrow | P::FlexShrink => {
-            let Some(n) = eval_css_qty(value, calc_ctx).and_then(EvalQty::to_number) else {
+            let is_calc = matches!(value, CssValue::Calc(_));
+            let Some(n) = eval_css_qty(value, calc_ctx)
+                .as_ref()
+                .and_then(EvalQty::to_number)
+            else {
                 return Ok(None);
             };
-            if n < 0.0 || !n.is_finite() {
+            if !n.is_finite() || (n < 0.0 && !is_calc) {
                 return Ok(None);
             }
-            let f = FixedFactor::from_f64(n);
+            let clamped = n.max(0.0);
+            let f = FixedFactor::from_f64(clamped);
             if prop == P::FlexGrow {
                 style.layout.flex_grow = f;
             } else {
@@ -409,7 +423,7 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: format_css_number(n),
+                css_text: format_css_number(clamped),
             }
         }
         P::AlignContent
@@ -418,7 +432,18 @@ pub(crate) fn apply_standard_longhand(
         | P::JustifyContent
         | P::JustifyItems
         | P::JustifySelf => {
-            let Some((al, txt)) = eval_align(value) else {
+            let (allow_auto, allow_self_pos, allow_space, allow_lr) = match prop {
+                P::AlignContent => (false, false, true, false),
+                P::JustifyContent => (false, false, true, true),
+                P::AlignItems => (false, true, false, false),
+                P::JustifyItems => (false, true, false, true),
+                P::AlignSelf => (true, true, false, false),
+                P::JustifySelf => (true, true, false, true),
+                _ => (false, false, false, false),
+            };
+            let Some((al, txt)) =
+                eval_align(value, allow_auto, allow_self_pos, allow_space, allow_lr)
+            else {
                 return Ok(None);
             };
             match prop {
@@ -583,13 +608,21 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::OutlineColor => {
-            let Some(c) = eval_css_color(value, color_ctx) else {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+                style.paint.outline_color_auto = true;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "auto".to_owned(),
+                }
+            } else if let Some(c) = eval_css_color(value, color_ctx) {
+                style.paint.outline_color_auto = false;
+                style.paint.outline_color = c.to_rgba8();
+                AppliedOutcome {
+                    color: Some(c),
+                    css_text: c.to_css_string(),
+                }
+            } else {
                 return Ok(None);
-            };
-            style.paint.outline_color = c.to_rgba8();
-            AppliedOutcome {
-                color: Some(c),
-                css_text: c.to_css_string(),
             }
         }
         P::TextDecorationColor => {
@@ -663,7 +696,10 @@ pub(crate) fn apply_standard_longhand(
         }
         P::StrokeWidth => {
             let (lp, txt) = if let CssValue::Number(n) = value {
-                let px = FixedPx::from_f64_px(n.max(0.0));
+                if !n.is_finite() || *n < 0.0 {
+                    return Ok(None);
+                }
+                let px = FixedPx::from_f64_px(*n);
                 (LengthPercentage::Px(px), format_css_px(px.to_f64_px()))
             } else {
                 let Some(res) = eval_lp(value, calc_ctx, true) else {

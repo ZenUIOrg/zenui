@@ -583,15 +583,33 @@ fn approx_token_equal(a: &str, b: &str) -> bool {
     if ta.len() != tb.len() {
         return false;
     }
-    ta.iter().zip(&tb).all(|(x, y)| match (x, y) {
-        (Chunk::Text(tx), Chunk::Text(ty)) => tx == ty,
-        (Chunk::Num(nx), Chunk::Num(ny)) => {
-            let diff = (nx - ny).abs();
-            let scale = nx.abs().max(ny.abs()).max(1.0);
-            diff <= 1e-3 * scale || diff <= 0.02
-        }
-        _ => false,
-    })
+    ta.iter()
+        .enumerate()
+        .zip(&tb)
+        .all(|((idx, x), y)| match (x, y) {
+            (Chunk::Text(tx), Chunk::Text(ty)) => tx == ty,
+            (Chunk::Num(nx), Chunk::Num(ny)) => {
+                let diff = (nx - ny).abs();
+                let next_is_unit = matches!(
+                    ta.get(idx + 1),
+                    Some(Chunk::Text(t))
+                        if t.starts_with("px")
+                            || t.starts_with("deg")
+                            || t.starts_with("ms")
+                            || t.starts_with('s')
+                            || t.starts_with('%')
+                );
+                let mag = nx.abs().max(ny.abs());
+                if !next_is_unit && mag <= 1.0 {
+                    // 归一化 `[0, 1]` 色彩通道、alpha 与 `opacity` 采用 0.002 紧容差。
+                    diff <= 0.002
+                } else {
+                    let scale = mag.max(1.0);
+                    diff <= 1e-3 * scale || diff <= 0.02
+                }
+            }
+            _ => false,
+        })
 }
 
 #[derive(Debug)]
@@ -934,13 +952,11 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 ));
             }
 
-            if expected_iacvt {
-                let actual_iacvt = prop_trace.is_some_and(|pt| pt.invalid_at_computed_value_time);
-                if !actual_iacvt {
-                    failures.push(format!(
-                        "{id} [{prop}] IACVT: expected true, got false (val=`{actual_val}`)"
-                    ));
-                }
+            let actual_iacvt = prop_trace.is_some_and(|pt| pt.invalid_at_computed_value_time);
+            if actual_iacvt != expected_iacvt {
+                failures.push(format!(
+                    "{id} [{prop}] IACVT: expected {expected_iacvt}, got {actual_iacvt} (val=`{actual_val}`)"
+                ));
             }
 
             if expected_winners.len() == 1 {
@@ -1026,6 +1042,16 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 );
                 if perm_trace.style != trace.style {
                     failures.push(format!("{id}: permutation {perm:?} changed ComputedStyle"));
+                }
+                if perm_trace.properties != trace.properties {
+                    failures.push(format!(
+                        "{id}: permutation {perm:?} changed ResolveTrace.properties"
+                    ));
+                }
+                if perm_trace.matched_specificity != trace.matched_specificity {
+                    failures.push(format!(
+                        "{id}: permutation {perm:?} changed ResolveTrace.matched_specificity"
+                    ));
                 }
             }
         }

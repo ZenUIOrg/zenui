@@ -1,0 +1,788 @@
+//! 标准属性的 `inherit` 穷举复制（继承属性取自 `Inherited`，非继承属性取自 `parent_style`）。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::color_eval::EvaluatedColor;
+use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
+use super::facts::Environment;
+use super::property::StandardProperty;
+use super::resolve_reset::{parent_evaluated_color, reset_property_to_initial};
+use super::types::ColorSchemePref;
+
+/// 将指定物理长手从父级继承（继承属性来自 `inherited`，非继承属性来自 `parent_style`，
+/// 根节点无父级时回落至 CSS 初始值；穷举匹配，零通配兜底）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_property_from_parent(
+    prop: StandardProperty,
+    style: &mut ComputedStyle,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+    used_color_scheme: ColorSchemePref,
+    current_color: EvaluatedColor,
+    exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+) {
+    use StandardProperty as P;
+    exact_colors.remove(&prop);
+
+    // 继承属性直接从 `Inherited` 复制（无论 `parent_style` 是否提供）。
+    match prop {
+        P::Color => {
+            style.text.color = inherited.color;
+            style.color_css = inherited.color_css.clone();
+            style.color_system = inherited.color_system;
+            exact_colors.insert(
+                P::Color,
+                parent_evaluated_color(inherited, env, used_color_scheme),
+            );
+            return;
+        }
+        P::Direction => {
+            style.props.direction = inherited.direction;
+            return;
+        }
+        P::FontFamily => {
+            style.text.font_family = inherited.font_family;
+            return;
+        }
+        P::FontSize => {
+            style.text.font_size = inherited.font_size;
+            return;
+        }
+        P::FontWeight => {
+            style.text.font_weight = inherited.font_weight;
+            return;
+        }
+        P::FontStyle => {
+            style.text.font_style = inherited.font_style;
+            return;
+        }
+        P::FontStretch => {
+            style.text.font_stretch = inherited.font_stretch;
+            return;
+        }
+        P::FontVariantNumeric => {
+            style.text.font_variant_numeric = inherited.font_variant_numeric;
+            return;
+        }
+        P::FontFeatureSettings => {
+            style.props.font_feature_settings = inherited.font_feature_settings.clone();
+            return;
+        }
+        P::FontVariationSettings => {
+            style.props.font_variation_settings = inherited.font_variation_settings.clone();
+            return;
+        }
+        P::LineHeight => {
+            style.text.line_height = inherited.line_height;
+            return;
+        }
+        P::LetterSpacing => {
+            style.text.letter_spacing = inherited.letter_spacing;
+            return;
+        }
+        P::WordSpacing => {
+            style.text.word_spacing = inherited.word_spacing;
+            return;
+        }
+        P::TextAlign => {
+            style.text.text_align = inherited.text_align;
+            return;
+        }
+        P::TextIndent => {
+            style.text.text_indent = inherited.text_indent;
+            return;
+        }
+        P::TextTransform => {
+            style.text.text_transform = inherited.text_transform;
+            return;
+        }
+        P::TextShadow => {
+            style.paint.text_shadow = inherited.text_shadow.clone();
+            return;
+        }
+        P::TextWrapMode => {
+            style.text.text_wrap_mode = inherited.text_wrap_mode;
+            return;
+        }
+        P::TextWrapStyle => {
+            style.text.text_wrap_style = inherited.text_wrap_style;
+            return;
+        }
+        P::WhiteSpaceCollapse => {
+            style.text.white_space_collapse = inherited.white_space_collapse;
+            return;
+        }
+        P::WordBreak => {
+            style.text.word_break = inherited.word_break;
+            return;
+        }
+        P::OverflowWrap => {
+            style.text.overflow_wrap = inherited.overflow_wrap;
+            return;
+        }
+        P::Hyphens | P::WebkitHyphens => {
+            style.text.hyphens = inherited.hyphens;
+            return;
+        }
+        P::TabSize => {
+            style.text.tab_size = inherited.tab_size;
+            return;
+        }
+        P::WebkitFontSmoothing | P::MozOsxFontSmoothing => {
+            style.text.font_smoothing = inherited.font_smoothing;
+            return;
+        }
+        P::TextUnderlineOffset => {
+            style.text.text_underline_offset = inherited.text_underline_offset;
+            return;
+        }
+        P::Visibility => {
+            style.layout.visibility = inherited.visibility;
+            return;
+        }
+        P::Cursor => {
+            style.props.cursor = inherited.cursor;
+            return;
+        }
+        P::PointerEvents => {
+            style.props.pointer_events = inherited.pointer_events;
+            return;
+        }
+        P::ForcedColorAdjust => {
+            style.props.forced_color_adjust = inherited.forced_color_adjust;
+            return;
+        }
+        P::ColorScheme => {
+            style.props.color_scheme = inherited.color_scheme.clone();
+            return;
+        }
+        P::AccentColor => {
+            style.paint.accent_color = inherited.accent_color;
+            return;
+        }
+        P::CaretColor => {
+            style.paint.caret_color = inherited.caret_color;
+            return;
+        }
+        P::Fill => {
+            style.paint.fill = inherited.fill;
+            return;
+        }
+        P::Stroke => {
+            style.paint.stroke = inherited.stroke;
+            return;
+        }
+        P::StrokeWidth => {
+            style.paint.stroke_width = inherited.stroke_width;
+            return;
+        }
+        P::ImageRendering => {
+            style.props.image_rendering = inherited.image_rendering;
+            return;
+        }
+        P::ScrollbarColor => {
+            style.props.scrollbar_color = inherited.scrollbar_color;
+            return;
+        }
+        P::ListStyleType => {
+            style.props.list_style_type = inherited.list_style_type.clone();
+            return;
+        }
+        P::ListStylePosition => {
+            style.props.list_style_position = inherited.list_style_position;
+            return;
+        }
+        _ => {}
+    }
+
+    // 非继承属性：根节点（`parent_style == None`）按 CSS Cascade 5 取初始值。
+    let Some(parent) = parent_style else {
+        reset_property_to_initial(prop, style, env, current_color, exact_colors);
+        return;
+    };
+
+    match prop {
+        // --- 布局 ---
+        P::Display => style.layout.display = parent.layout.display,
+        P::Position => style.layout.position = parent.layout.position,
+        P::BoxSizing => style.layout.box_sizing = parent.layout.box_sizing,
+        P::Isolation => style.layout.isolation = parent.layout.isolation,
+        P::ZIndex => style.layout.z_index = parent.layout.z_index,
+        P::Order => style.layout.order = parent.layout.order,
+        P::Float => style.layout.float = parent.layout.float,
+        P::Clear => style.layout.clear = parent.layout.clear,
+        P::Top => style.layout.insets.top = parent.layout.insets.top,
+        P::Right => style.layout.insets.right = parent.layout.insets.right,
+        P::Bottom => style.layout.insets.bottom = parent.layout.insets.bottom,
+        P::Left => style.layout.insets.left = parent.layout.insets.left,
+        P::Width => style.layout.width = parent.layout.width,
+        P::Height => style.layout.height = parent.layout.height,
+        P::MinWidth => style.layout.min_width = parent.layout.min_width,
+        P::MaxWidth => style.layout.max_width = parent.layout.max_width,
+        P::MinHeight => style.layout.min_height = parent.layout.min_height,
+        P::MaxHeight => style.layout.max_height = parent.layout.max_height,
+        P::AspectRatio => style.layout.aspect_ratio = parent.layout.aspect_ratio,
+        P::MarginTop => style.layout.margin.top = parent.layout.margin.top,
+        P::MarginRight => style.layout.margin.right = parent.layout.margin.right,
+        P::MarginBottom => style.layout.margin.bottom = parent.layout.margin.bottom,
+        P::MarginLeft => style.layout.margin.left = parent.layout.margin.left,
+        P::PaddingTop => style.layout.padding.top = parent.layout.padding.top,
+        P::PaddingRight => style.layout.padding.right = parent.layout.padding.right,
+        P::PaddingBottom => style.layout.padding.bottom = parent.layout.padding.bottom,
+        P::PaddingLeft => style.layout.padding.left = parent.layout.padding.left,
+        P::BorderTopWidth => style.layout.border_width.top = parent.layout.border_width.top,
+        P::BorderRightWidth => style.layout.border_width.right = parent.layout.border_width.right,
+        P::BorderBottomWidth => {
+            style.layout.border_width.bottom = parent.layout.border_width.bottom
+        }
+        P::BorderLeftWidth => style.layout.border_width.left = parent.layout.border_width.left,
+        P::OverflowX => style.layout.overflow_x = parent.layout.overflow_x,
+        P::OverflowY => style.layout.overflow_y = parent.layout.overflow_y,
+        P::OverscrollBehaviorX => style.layout.overscroll_x = parent.layout.overscroll_x,
+        P::OverscrollBehaviorY => style.layout.overscroll_y = parent.layout.overscroll_y,
+        P::FlexDirection => style.layout.flex_direction = parent.layout.flex_direction,
+        P::FlexWrap => style.layout.flex_wrap = parent.layout.flex_wrap,
+        P::FlexGrow => style.layout.flex_grow = parent.layout.flex_grow,
+        P::FlexShrink => style.layout.flex_shrink = parent.layout.flex_shrink,
+        P::FlexBasis => style.layout.flex_basis = parent.layout.flex_basis,
+        P::AlignContent => style.layout.align_content = parent.layout.align_content,
+        P::AlignItems => style.layout.align_items = parent.layout.align_items,
+        P::AlignSelf => style.layout.align_self = parent.layout.align_self,
+        P::JustifyContent => style.layout.justify_content = parent.layout.justify_content,
+        P::JustifyItems => style.layout.justify_items = parent.layout.justify_items,
+        P::JustifySelf => style.layout.justify_self = parent.layout.justify_self,
+        P::RowGap => style.layout.row_gap = parent.layout.row_gap,
+        P::ColumnGap => style.layout.column_gap = parent.layout.column_gap,
+        P::GridAutoFlow => style.layout.grid_auto_flow = parent.layout.grid_auto_flow,
+
+        // --- 网格轨道 ---
+        P::GridTemplateColumns => copy_grid_field(
+            style,
+            parent,
+            |g| &g.template_columns,
+            |g, v| g.template_columns = v,
+        ),
+        P::GridTemplateRows => copy_grid_field(
+            style,
+            parent,
+            |g| &g.template_rows,
+            |g, v| g.template_rows = v,
+        ),
+        P::GridAutoColumns => copy_grid_field(
+            style,
+            parent,
+            |g| &g.auto_columns,
+            |g, v| g.auto_columns = v,
+        ),
+        P::GridAutoRows => copy_grid_field(style, parent, |g| &g.auto_rows, |g, v| g.auto_rows = v),
+        P::GridColumnStart => copy_grid_field(
+            style,
+            parent,
+            |g| &g.column_start,
+            |g, v| g.column_start = v,
+        ),
+        P::GridColumnEnd => {
+            copy_grid_field(style, parent, |g| &g.column_end, |g, v| g.column_end = v)
+        }
+        P::GridRowStart => copy_grid_field(style, parent, |g| &g.row_start, |g, v| g.row_start = v),
+        P::GridRowEnd => copy_grid_field(style, parent, |g| &g.row_end, |g, v| g.row_end = v),
+
+        // --- 非继承文本 ---
+        P::TextOverflow => style.text.text_overflow = parent.text.text_overflow,
+        P::TextDecorationLine => style.text.text_decoration_line = parent.text.text_decoration_line,
+        P::TextDecorationColor => {
+            style.text.text_decoration_color = parent.text.text_decoration_color;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.text.text_decoration_color),
+            );
+        }
+        P::TextDecorationStyle => {
+            style.text.text_decoration_style = parent.text.text_decoration_style
+        }
+        P::TextDecorationThickness => {
+            style.text.text_decoration_thickness = parent.text.text_decoration_thickness
+        }
+        P::WebkitLineClamp => style.text.line_clamp = parent.text.line_clamp,
+
+        // --- 绘制 ---
+        P::BackgroundColor => {
+            style.paint.background_color = parent.paint.background_color;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.paint.background_color),
+            );
+        }
+        P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
+        P::BackgroundSize => style.paint.background_size = parent.paint.background_size.clone(),
+        P::BackgroundPositionX => {
+            style.paint.background_position_x = parent.paint.background_position_x
+        }
+        P::BackgroundPositionY => {
+            style.paint.background_position_y = parent.paint.background_position_y
+        }
+        P::BackgroundRepeat => style.paint.background_repeat = parent.paint.background_repeat,
+        P::BackgroundOrigin => style.paint.background_origin = parent.paint.background_origin,
+        P::BackgroundClip => style.paint.background_clip = parent.paint.background_clip,
+        P::BackgroundAttachment => {
+            style.paint.background_attachment = parent.paint.background_attachment
+        }
+        P::BackgroundBlendMode => {
+            style.paint.background_blend_mode = parent.paint.background_blend_mode
+        }
+        P::BorderTopColor => {
+            style.paint.border_color.top = parent.paint.border_color.top;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.paint.border_color.top),
+            );
+        }
+        P::BorderRightColor => {
+            style.paint.border_color.right = parent.paint.border_color.right;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.paint.border_color.right),
+            );
+        }
+        P::BorderBottomColor => {
+            style.paint.border_color.bottom = parent.paint.border_color.bottom;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.paint.border_color.bottom),
+            );
+        }
+        P::BorderLeftColor => {
+            style.paint.border_color.left = parent.paint.border_color.left;
+            exact_colors.insert(
+                prop,
+                EvaluatedColor::from_rgba8(parent.paint.border_color.left),
+            );
+        }
+        P::BorderTopStyle => style.paint.border_style.top = parent.paint.border_style.top,
+        P::BorderRightStyle => style.paint.border_style.right = parent.paint.border_style.right,
+        P::BorderBottomStyle => style.paint.border_style.bottom = parent.paint.border_style.bottom,
+        P::BorderLeftStyle => style.paint.border_style.left = parent.paint.border_style.left,
+        P::BorderTopLeftRadius => {
+            style.paint.border_radius.top_left = parent.paint.border_radius.top_left
+        }
+        P::BorderTopRightRadius => {
+            style.paint.border_radius.top_right = parent.paint.border_radius.top_right
+        }
+        P::BorderBottomRightRadius => {
+            style.paint.border_radius.bottom_right = parent.paint.border_radius.bottom_right
+        }
+        P::BorderBottomLeftRadius => {
+            style.paint.border_radius.bottom_left = parent.paint.border_radius.bottom_left
+        }
+        P::OutlineColor => {
+            style.paint.outline_color = parent.paint.outline_color;
+            style.paint.outline_color_auto = parent.paint.outline_color_auto;
+            if !parent.paint.outline_color_auto {
+                exact_colors.insert(prop, EvaluatedColor::from_rgba8(parent.paint.outline_color));
+            }
+        }
+        P::OutlineStyle => style.paint.outline_style = parent.paint.outline_style,
+        P::OutlineWidth => style.paint.outline_width = parent.paint.outline_width,
+        P::OutlineOffset => style.paint.outline_offset = parent.paint.outline_offset,
+        P::BoxShadow => style.paint.box_shadow = parent.paint.box_shadow.clone(),
+        P::Opacity => style.paint.opacity = parent.paint.opacity,
+        P::ObjectFit => style.paint.object_fit = parent.paint.object_fit,
+        P::ObjectPosition => style.paint.object_position = parent.paint.object_position.clone(),
+
+        // --- 稀疏效果 ---
+        P::Transform => copy_eff_opt(
+            style,
+            parent,
+            |e| e.transform.clone(),
+            |e, v| e.transform = v,
+        ),
+        P::TransformOrigin => copy_eff_opt(
+            style,
+            parent,
+            |e| e.transform_origin,
+            |e, v| e.transform_origin = v,
+        ),
+        P::Translate => copy_eff_opt(style, parent, |e| e.translate, |e, v| e.translate = v),
+        P::Scale => copy_eff_opt(style, parent, |e| e.scale, |e, v| e.scale = v),
+        P::Rotate => copy_eff_opt(style, parent, |e| e.rotate, |e, v| e.rotate = v),
+        P::Filter => copy_eff_opt(style, parent, |e| e.filter.clone(), |e, v| e.filter = v),
+        P::BackdropFilter | P::WebkitBackdropFilter => copy_eff_opt(
+            style,
+            parent,
+            |e| e.backdrop_filter.clone(),
+            |e, v| e.backdrop_filter = v,
+        ),
+        P::MixBlendMode => {
+            let val = parent
+                .effects
+                .as_ref()
+                .map(|e| e.mix_blend_mode)
+                .unwrap_or_default();
+            if val != Default::default() || style.effects.is_some() {
+                Arc::make_mut(
+                    style
+                        .effects
+                        .get_or_insert_with(|| Arc::new(Effects::default())),
+                )
+                .mix_blend_mode = val;
+            }
+        }
+        P::ClipPath => copy_eff_opt(
+            style,
+            parent,
+            |e| e.clip_path.clone(),
+            |e, v| e.clip_path = v,
+        ),
+        P::WillChange => copy_eff_opt(
+            style,
+            parent,
+            |e| e.will_change.clone(),
+            |e, v| e.will_change = v,
+        ),
+        P::TransitionProperty => copy_eff_opt(
+            style,
+            parent,
+            |e| e.transition_property.clone(),
+            |e, v| e.transition_property = v,
+        ),
+        P::TransitionDuration => copy_eff_val(
+            style,
+            parent,
+            |e| e.transition_duration,
+            |e, v| e.transition_duration = v,
+        ),
+        P::TransitionTimingFunction => copy_eff_opt(
+            style,
+            parent,
+            |e| e.transition_timing_function.clone(),
+            |e, v| e.transition_timing_function = v,
+        ),
+        P::TransitionDelay => copy_eff_val(
+            style,
+            parent,
+            |e| e.transition_delay,
+            |e, v| e.transition_delay = v,
+        ),
+        P::AnimationName => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_name.clone(),
+            |e, v| e.animation_name = v,
+        ),
+        P::AnimationDuration => copy_eff_val(
+            style,
+            parent,
+            |e| e.animation_duration,
+            |e, v| e.animation_duration = v,
+        ),
+        P::AnimationTimingFunction => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_timing_function.clone(),
+            |e, v| e.animation_timing_function = v,
+        ),
+        P::AnimationDelay => copy_eff_val(
+            style,
+            parent,
+            |e| e.animation_delay,
+            |e, v| e.animation_delay = v,
+        ),
+        P::AnimationIterationCount => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_iteration_count.clone(),
+            |e, v| e.animation_iteration_count = v,
+        ),
+        P::AnimationDirection => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_direction.clone(),
+            |e, v| e.animation_direction = v,
+        ),
+        P::AnimationFillMode => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_fill_mode.clone(),
+            |e, v| e.animation_fill_mode = v,
+        ),
+        P::AnimationPlayState => copy_eff_opt(
+            style,
+            parent,
+            |e| e.animation_play_state.clone(),
+            |e, v| e.animation_play_state = v,
+        ),
+
+        // --- 节点属性 ---
+        P::UserSelect | P::WebkitUserSelect => style.props.user_select = parent.props.user_select,
+        P::TouchAction => style.props.touch_action = parent.props.touch_action.clone(),
+        P::Resize => style.props.resize = parent.props.resize,
+        P::ScrollMarginTop => style.props.scroll_margin.top = parent.props.scroll_margin.top,
+        P::ScrollMarginRight => style.props.scroll_margin.right = parent.props.scroll_margin.right,
+        P::ScrollMarginBottom => {
+            style.props.scroll_margin.bottom = parent.props.scroll_margin.bottom
+        }
+        P::ScrollMarginLeft => style.props.scroll_margin.left = parent.props.scroll_margin.left,
+        P::ScrollPaddingTop => style.props.scroll_padding.top = parent.props.scroll_padding.top,
+        P::ScrollPaddingRight => {
+            style.props.scroll_padding.right = parent.props.scroll_padding.right
+        }
+        P::ScrollPaddingBottom => {
+            style.props.scroll_padding.bottom = parent.props.scroll_padding.bottom
+        }
+        P::ScrollPaddingLeft => style.props.scroll_padding.left = parent.props.scroll_padding.left,
+        P::ScrollSnapType => style.props.scroll_snap_type = parent.props.scroll_snap_type.clone(),
+        P::ScrollSnapAlign => {
+            style.props.scroll_snap_align = parent.props.scroll_snap_align.clone()
+        }
+        P::Content => style.props.content = parent.props.content.clone(),
+        P::ScrollbarWidth => style.props.scrollbar_width = parent.props.scrollbar_width,
+        P::ContainerType => style.props.container_type = parent.props.container_type,
+        P::ContainerName => style.props.container_name = parent.props.container_name.clone(),
+
+        // --- 上文已返回的继承属性、简写、逻辑属性与未开独立槽位属性 ---
+        P::Color
+        | P::Direction
+        | P::FontFamily
+        | P::FontSize
+        | P::FontWeight
+        | P::FontStyle
+        | P::FontStretch
+        | P::FontVariantNumeric
+        | P::FontFeatureSettings
+        | P::FontVariationSettings
+        | P::LineHeight
+        | P::LetterSpacing
+        | P::WordSpacing
+        | P::TextAlign
+        | P::TextIndent
+        | P::TextTransform
+        | P::TextShadow
+        | P::TextWrapMode
+        | P::TextWrapStyle
+        | P::WhiteSpaceCollapse
+        | P::WordBreak
+        | P::OverflowWrap
+        | P::Hyphens
+        | P::WebkitHyphens
+        | P::TabSize
+        | P::WebkitFontSmoothing
+        | P::MozOsxFontSmoothing
+        | P::TextUnderlineOffset
+        | P::Visibility
+        | P::Cursor
+        | P::PointerEvents
+        | P::ForcedColorAdjust
+        | P::ColorScheme
+        | P::AccentColor
+        | P::CaretColor
+        | P::Fill
+        | P::Stroke
+        | P::StrokeWidth
+        | P::ImageRendering
+        | P::ScrollbarColor
+        | P::ListStyleType
+        | P::ListStylePosition
+        | P::All
+        | P::Container
+        | P::Inset
+        | P::InsetInline
+        | P::InsetBlock
+        | P::InsetInlineStart
+        | P::InsetInlineEnd
+        | P::InsetBlockStart
+        | P::InsetBlockEnd
+        | P::GridColumn
+        | P::GridRow
+        | P::Margin
+        | P::MarginInline
+        | P::MarginBlock
+        | P::MarginInlineStart
+        | P::MarginInlineEnd
+        | P::MarginBlockStart
+        | P::MarginBlockEnd
+        | P::FieldSizing
+        | P::InlineSize
+        | P::BlockSize
+        | P::MinInlineSize
+        | P::MaxInlineSize
+        | P::MinBlockSize
+        | P::MaxBlockSize
+        | P::Flex
+        | P::TableLayout
+        | P::CaptionSide
+        | P::BorderCollapse
+        | P::BorderSpacing
+        | P::Zoom
+        | P::Animation
+        | P::AnimationTimeline
+        | P::AnimationRangeStart
+        | P::AnimationRangeEnd
+        | P::ScrollSnapStop
+        | P::ScrollMargin
+        | P::ScrollMarginInline
+        | P::ScrollMarginBlock
+        | P::ScrollMarginInlineStart
+        | P::ScrollMarginInlineEnd
+        | P::ScrollMarginBlockStart
+        | P::ScrollMarginBlockEnd
+        | P::ScrollPadding
+        | P::ScrollPaddingInline
+        | P::ScrollPaddingBlock
+        | P::ScrollPaddingInlineStart
+        | P::ScrollPaddingInlineEnd
+        | P::ScrollPaddingBlockStart
+        | P::ScrollPaddingBlockEnd
+        | P::ScrollbarGutter
+        | P::ListStyle
+        | P::ListStyleImage
+        | P::Appearance
+        | P::Columns
+        | P::ColumnCount
+        | P::ColumnWidth
+        | P::ColumnHeight
+        | P::ColumnWrap
+        | P::BreakBefore
+        | P::BreakInside
+        | P::BreakAfter
+        | P::PlaceContent
+        | P::PlaceItems
+        | P::Gap
+        | P::PlaceSelf
+        | P::Overflow
+        | P::OverflowInline
+        | P::OverflowBlock
+        | P::OverscrollBehavior
+        | P::OverscrollBehaviorInline
+        | P::OverscrollBehaviorBlock
+        | P::ScrollBehavior
+        | P::BorderRadius
+        | P::BorderStartRadius
+        | P::BorderEndRadius
+        | P::BorderTopRadius
+        | P::BorderRightRadius
+        | P::BorderBottomRadius
+        | P::BorderLeftRadius
+        | P::BorderStartStartRadius
+        | P::BorderStartEndRadius
+        | P::BorderEndEndRadius
+        | P::BorderEndStartRadius
+        | P::Border
+        | P::BorderInline
+        | P::BorderBlock
+        | P::BorderInlineStart
+        | P::BorderInlineEnd
+        | P::BorderBlockStart
+        | P::BorderBlockEnd
+        | P::BorderTop
+        | P::BorderRight
+        | P::BorderBottom
+        | P::BorderLeft
+        | P::BorderWidth
+        | P::BorderInlineWidth
+        | P::BorderBlockWidth
+        | P::BorderInlineStartWidth
+        | P::BorderInlineEndWidth
+        | P::BorderBlockStartWidth
+        | P::BorderBlockEndWidth
+        | P::BorderStyle
+        | P::BorderInlineStyle
+        | P::BorderBlockStyle
+        | P::BorderInlineStartStyle
+        | P::BorderInlineEndStyle
+        | P::BorderBlockStartStyle
+        | P::BorderBlockEndStyle
+        | P::BorderColor
+        | P::BorderInlineColor
+        | P::BorderBlockColor
+        | P::BorderInlineStartColor
+        | P::BorderInlineEndColor
+        | P::BorderBlockStartColor
+        | P::BorderBlockEndColor
+        | P::Background
+        | P::BoxDecorationBreak
+        | P::BackgroundPosition
+        | P::MaskImage
+        | P::MaskComposite
+        | P::MaskMode
+        | P::MaskType
+        | P::MaskSize
+        | P::MaskClip
+        | P::MaskPosition
+        | P::MaskRepeat
+        | P::MaskOrigin
+        | P::Padding
+        | P::PaddingInline
+        | P::PaddingBlock
+        | P::PaddingInlineStart
+        | P::PaddingInlineEnd
+        | P::PaddingBlockStart
+        | P::PaddingBlockEnd
+        | P::VerticalAlign
+        | P::Font
+        | P::TextWrap
+        | P::WhiteSpace
+        | P::TextDecoration
+        | P::WebkitBoxOrient
+        | P::Outline
+        | P::Transition
+        | P::TransitionBehavior
+        | P::Contain => {}
+    }
+}
+
+fn copy_grid_field(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    get: impl Fn(&GridTracks) -> &Option<Arc<str>>,
+    set: impl Fn(&mut GridTracks, Option<Arc<str>>),
+) {
+    let val = parent.grid.as_ref().and_then(|g| get(g).clone());
+    if val.is_some() || style.grid.is_some() {
+        let g = Arc::make_mut(
+            style
+                .grid
+                .get_or_insert_with(|| Arc::new(GridTracks::default())),
+        );
+        set(g, val);
+    }
+}
+
+fn copy_eff_opt<T>(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    get: impl Fn(&Effects) -> Option<T>,
+    set: impl Fn(&mut Effects, Option<T>),
+) {
+    let val = parent.effects.as_ref().and_then(|e| get(e.as_ref()));
+    if val.is_some() || style.effects.is_some() {
+        let e = Arc::make_mut(
+            style
+                .effects
+                .get_or_insert_with(|| Arc::new(Effects::default())),
+        );
+        set(e, val);
+    }
+}
+
+fn copy_eff_val<T: Default + PartialEq + Copy>(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    get: impl Fn(&Effects) -> T,
+    set: impl Fn(&mut Effects, T),
+) {
+    let val = parent
+        .effects
+        .as_ref()
+        .map(|e| get(e.as_ref()))
+        .unwrap_or_default();
+    if val != T::default() || style.effects.is_some() {
+        let e = Arc::make_mut(
+            style
+                .effects
+                .get_or_insert_with(|| Arc::new(Effects::default())),
+        );
+        set(e, val);
+    }
+}

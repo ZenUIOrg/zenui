@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use super::computed_enums::*;
 use super::facts::Environment;
 use super::property::CustomPropId;
 use super::types::{
@@ -14,722 +15,7 @@ use super::types::{
     FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
     LengthPercentageOrAuto, SizeValue,
 };
-
-/// `display` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DisplayVal {
-    /// `block`（CSS 默认块级元素，如 `div` / `view`）。
-    #[default]
-    Block,
-    /// `inline`
-    Inline,
-    /// `inline-block`
-    InlineBlock,
-    /// `flow-root`
-    FlowRoot,
-    /// `flex`
-    Flex,
-    /// `inline-flex`
-    InlineFlex,
-    /// `grid`
-    Grid,
-    /// `inline-grid`
-    InlineGrid,
-    /// `contents`
-    Contents,
-    /// `table`
-    Table,
-    /// `list-item`
-    ListItem,
-    /// `none`
-    None,
-}
-
-/// `position` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PositionVal {
-    /// `static`
-    #[default]
-    Static,
-    /// `relative`
-    Relative,
-    /// `absolute`
-    Absolute,
-    /// `fixed`
-    Fixed,
-    /// `sticky`
-    Sticky,
-}
-
-/// `box-sizing` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BoxSizingVal {
-    /// `content-box`（CSS 规范初始值）。
-    #[default]
-    ContentBox,
-    /// `border-box`（Tailwind preflight 基底）。
-    BorderBox,
-}
-
-/// `visibility` 计算值（继承属性）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum VisibilityVal {
-    /// `visible`
-    #[default]
-    Visible,
-    /// `hidden`
-    Hidden,
-    /// `collapse`
-    Collapse,
-}
-
-/// `isolation` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IsolationVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `isolate`
-    Isolate,
-}
-
-/// `float` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FloatVal {
-    /// `none`
-    #[default]
-    None,
-    /// `left`
-    Left,
-    /// `right`
-    Right,
-    /// `inline-start`
-    InlineStart,
-    /// `inline-end`
-    InlineEnd,
-}
-
-/// `clear` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ClearVal {
-    /// `none`
-    #[default]
-    None,
-    /// `left`
-    Left,
-    /// `right`
-    Right,
-    /// `both`
-    Both,
-    /// `inline-start`
-    InlineStart,
-    /// `inline-end`
-    InlineEnd,
-}
-
-/// `overflow-x` / `overflow-y` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OverflowVal {
-    /// `visible`
-    #[default]
-    Visible,
-    /// `hidden`
-    Hidden,
-    /// `clip`
-    Clip,
-    /// `scroll`
-    Scroll,
-    /// `auto`
-    Auto,
-}
-
-/// `overscroll-behavior-x` / `overscroll-behavior-y` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OverscrollVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `contain`
-    Contain,
-    /// `none`
-    None,
-}
-
-/// `flex-direction` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FlexDirectionVal {
-    /// `row`
-    #[default]
-    Row,
-    /// `row-reverse`
-    RowReverse,
-    /// `column`
-    Column,
-    /// `column-reverse`
-    ColumnReverse,
-}
-
-/// `flex-wrap` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FlexWrapVal {
-    /// `nowrap`
-    #[default]
-    Nowrap,
-    /// `wrap`
-    Wrap,
-    /// `wrap-reverse`
-    WrapReverse,
-}
-
-/// 弹性/网格对齐取值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AlignVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// `auto`
-    Auto,
-    /// `stretch`
-    Stretch,
-    /// `center`
-    Center,
-    /// `start`
-    Start,
-    /// `end`
-    End,
-    /// `flex-start`
-    FlexStart,
-    /// `flex-end`
-    FlexEnd,
-    /// `baseline`
-    Baseline,
-    /// `space-between`
-    SpaceBetween,
-    /// `space-around`
-    SpaceAround,
-    /// `space-evenly`
-    SpaceEvenly,
-}
-
-/// `grid-auto-flow` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GridAutoFlowVal {
-    /// `row`
-    #[default]
-    Row,
-    /// `column`
-    Column,
-    /// `row dense`
-    RowDense,
-    /// `column dense`
-    ColumnDense,
-}
-
-/// `z-index` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ZIndexVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// 具体整数层级。
-    Integer(i32),
-}
-
-/// `aspect-ratio` 计算值（`numerator / denominator` 的定点比率）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AspectRatioVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// 显式宽高比（分子与分母均以 `FixedFactor` 定点表示）。
-    Ratio(FixedFactor, FixedFactor),
-}
-
-/// `border-style` / `outline-style` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BorderStyleVal {
-    /// `none`
-    #[default]
-    None,
-    /// `hidden`
-    Hidden,
-    /// `solid`
-    Solid,
-    /// `dashed`
-    Dashed,
-    /// `dotted`
-    Dotted,
-    /// `double`
-    Double,
-}
-
-impl BorderStyleVal {
-    /// 边框样式为 `none` 或 `hidden` 时，边框宽度计算/使用值归零。
-    pub const fn suppresses_border_width(self) -> bool {
-        matches!(self, Self::None | Self::Hidden)
-    }
-}
-
-/// `font-style` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FontStyleVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// `italic`
-    Italic,
-    /// `oblique`
-    Oblique,
-}
-
-/// `line-height` 计算值（无单位倍数按倍数继承，绝对长度按长度继承）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ComputedLineHeight {
-    /// `normal`
-    #[default]
-    Normal,
-    /// 无单位行高倍数（继承该倍数而非像素值）。
-    Number(FixedFactor),
-    /// 绝对定点像素行高（继承该像素值）。
-    Px(FixedPx),
-}
-
-/// `letter-spacing` / `word-spacing` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SpacingVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// 绝对定点像素间距。
-    Px(FixedPx),
-}
-
-/// `text-align` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextAlignVal {
-    /// `start`
-    #[default]
-    Start,
-    /// `end`
-    End,
-    /// `left`
-    Left,
-    /// `right`
-    Right,
-    /// `center`
-    Center,
-    /// `justify`
-    Justify,
-}
-
-/// `text-transform` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextTransformVal {
-    /// `none`
-    #[default]
-    None,
-    /// `uppercase`
-    Uppercase,
-    /// `lowercase`
-    Lowercase,
-    /// `capitalize`
-    Capitalize,
-}
-
-/// `text-overflow` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextOverflowVal {
-    /// `clip`
-    #[default]
-    Clip,
-    /// `ellipsis`
-    Ellipsis,
-}
-
-/// `text-decoration-line` 位标志。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TextDecorationLineFlags(u8);
-
-impl TextDecorationLineFlags {
-    /// `none`
-    pub const NONE: Self = Self(0);
-    /// `underline`
-    pub const UNDERLINE: Self = Self(1 << 0);
-    /// `overline`
-    pub const OVERLINE: Self = Self(1 << 1);
-    /// `line-through`
-    pub const LINE_THROUGH: Self = Self(1 << 2);
-
-    /// 按位合并。
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// 是否包含指定装饰线。
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-/// `text-decoration-style` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextDecorationStyleVal {
-    /// `solid`
-    #[default]
-    Solid,
-    /// `double`
-    Double,
-    /// `dotted`
-    Dotted,
-    /// `dashed`
-    Dashed,
-    /// `wavy`
-    Wavy,
-}
-
-/// `text-wrap-mode` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextWrapModeVal {
-    /// `wrap`
-    #[default]
-    Wrap,
-    /// `nowrap`
-    Nowrap,
-}
-
-/// `text-wrap-style` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextWrapStyleVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `balance`
-    Balance,
-    /// `pretty`
-    Pretty,
-    /// `stable`
-    Stable,
-}
-
-/// `white-space-collapse` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WhiteSpaceCollapseVal {
-    /// `collapse`
-    #[default]
-    Collapse,
-    /// `preserve`
-    Preserve,
-    /// `preserve-breaks`
-    PreserveBreaks,
-    /// `preserve-spaces`
-    PreserveSpaces,
-    /// `break-spaces`
-    BreakSpaces,
-}
-
-/// `word-break` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WordBreakVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// `break-all`
-    BreakAll,
-    /// `keep-all`
-    KeepAll,
-    /// `auto-phrase`
-    AutoPhrase,
-}
-
-/// `overflow-wrap` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OverflowWrapVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// `break-word`
-    BreakWord,
-    /// `anywhere`
-    Anywhere,
-}
-
-/// `hyphens` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HyphensVal {
-    /// `manual`
-    #[default]
-    Manual,
-    /// `none`
-    None,
-    /// `auto`
-    Auto,
-}
-
-/// `tab-size` 计算值。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TabSizeVal {
-    /// 空格倍数（CSS 初始值 8，preflight 覆盖为 4）。
-    Number(FixedFactor),
-    /// 定点像素宽度。
-    Px(FixedPx),
-}
-
-impl Default for TabSizeVal {
-    fn default() -> Self {
-        Self::Number(FixedFactor::from_f64(8.0))
-    }
-}
-
-/// `font-variant-numeric` 位标志。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct FontVariantNumericFlags(u8);
-
-impl FontVariantNumericFlags {
-    /// `normal`
-    pub const NORMAL: Self = Self(0);
-    /// `ordinal`
-    pub const ORDINAL: Self = Self(1 << 0);
-    /// `slashed-zero`
-    pub const SLASHED_ZERO: Self = Self(1 << 1);
-    /// `lining-nums`
-    pub const LINING_NUMS: Self = Self(1 << 2);
-    /// `oldstyle-nums`
-    pub const OLDSTYLE_NUMS: Self = Self(1 << 3);
-    /// `proportional-nums`
-    pub const PROPORTIONAL_NUMS: Self = Self(1 << 4);
-    /// `tabular-nums`
-    pub const TABULAR_NUMS: Self = Self(1 << 5);
-    /// `diagonal-fractions`
-    pub const DIAGONAL_FRACTIONS: Self = Self(1 << 6);
-    /// `stacked-fractions`
-    pub const STACKED_FRACTIONS: Self = Self(1 << 7);
-
-    /// 按位合并。
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// 是否包含指定标志。
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-/// `-webkit-font-smoothing` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FontSmoothingVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `antialiased`
-    Antialiased,
-    /// `none`
-    None,
-}
-
-/// `cursor` 计算值（继承属性）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CursorVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `default`
-    Default,
-    /// `pointer`
-    Pointer,
-    /// `text`
-    Text,
-    /// `not-allowed`
-    NotAllowed,
-    /// `wait`
-    Wait,
-    /// `move`
-    Move,
-    /// `grab`
-    Grab,
-    /// `grabbing`
-    Grabbing,
-    /// `crosshair`
-    Crosshair,
-    /// `help`
-    Help,
-    /// `none`
-    None,
-}
-
-/// `pointer-events` 计算值（继承属性）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PointerEventsVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `none`
-    None,
-}
-
-/// `user-select` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum UserSelectVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `none`
-    None,
-    /// `text`
-    Text,
-    /// `all`
-    All,
-}
-
-/// `resize` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ResizeVal {
-    /// `none`
-    #[default]
-    None,
-    /// `both`
-    Both,
-    /// `horizontal`
-    Horizontal,
-    /// `vertical`
-    Vertical,
-}
-
-/// `mix-blend-mode` / `background-blend-mode` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BlendModeVal {
-    /// `normal`
-    #[default]
-    Normal,
-    /// `multiply`
-    Multiply,
-    /// `screen`
-    Screen,
-    /// `overlay`
-    Overlay,
-    /// `darken`
-    Darken,
-    /// `lighten`
-    Lighten,
-}
-
-/// `background-repeat` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BackgroundRepeatVal {
-    /// `repeat`
-    #[default]
-    Repeat,
-    /// `no-repeat`
-    NoRepeat,
-    /// `repeat-x`
-    RepeatX,
-    /// `repeat-y`
-    RepeatY,
-    /// `round`
-    Round,
-    /// `space`
-    Space,
-}
-
-/// `background-origin` / `background-clip` 盒范围。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BackgroundBoxVal {
-    /// `border-box`
-    BorderBox,
-    /// `padding-box`
-    #[default]
-    PaddingBox,
-    /// `content-box`
-    ContentBox,
-    /// `text`（仅 `background-clip`）
-    Text,
-}
-
-/// `background-attachment` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BackgroundAttachmentVal {
-    /// `scroll`
-    #[default]
-    Scroll,
-    /// `fixed`
-    Fixed,
-    /// `local`
-    Local,
-}
-
-/// `list-style-position` 计算值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ListStylePositionVal {
-    /// `outside`
-    #[default]
-    Outside,
-    /// `inside`
-    Inside,
-}
-
-/// `image-rendering` 计算值（继承属性）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ImageRenderingVal {
-    /// `auto`
-    #[default]
-    Auto,
-    /// `crisp-edges`
-    CrispEdges,
-    /// `pixelated`
-    Pixelated,
-}
-
-/// 单层 `box-shadow` 计算值（全部定点与 RGBA8）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BoxShadowLayer {
-    /// 是否内阴影（`inset`）。
-    pub inset: bool,
-    /// 水平偏移。
-    pub offset_x: FixedPx,
-    /// 垂直偏移。
-    pub offset_y: FixedPx,
-    /// 模糊半径。
-    pub blur_radius: FixedPx,
-    /// 扩散半径。
-    pub spread_radius: FixedPx,
-    /// 阴影颜色（RGBA8）。
-    pub color: ColorRgba,
-}
-
-/// 单层 `text-shadow` 计算值。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TextShadowLayer {
-    /// 水平偏移。
-    pub offset_x: FixedPx,
-    /// 垂直偏移。
-    pub offset_y: FixedPx,
-    /// 模糊半径。
-    pub blur_radius: FixedPx,
-    /// 阴影颜色（RGBA8）。
-    pub color: ColorRgba,
-}
-
-/// 自定义属性在计算值阶段的状态：区分合法值（含合法空串）与 guaranteed-invalid。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CustomPropValue {
-    /// 合法自定义属性值（`""` / `" "` 为合法空值，不会触发 `var(--x, fallback)` 回退）。
-    Valid(String),
-    /// Guaranteed-invalid（未声明、循环引用、`@property` 无初始值或类型校验失败；
-    /// 触发 `var(--x, fallback)` 回退，无回退时使消费属性 IACVT）。
-    GuaranteedInvalid,
-}
-
-impl CustomPropValue {
-    /// 若为合法值则返回其字符串切片。
-    pub fn as_valid(&self) -> Option<&str> {
-        match self {
-            Self::Valid(s) => Some(s.as_str()),
-            Self::GuaranteedInvalid => None,
-        }
-    }
-}
+use super::value::CascadeSystemColor;
 
 /// 布局计算样式（全部 `Copy + Eq + Hash` 定点字段，供布局引擎按值差分）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -986,6 +272,8 @@ pub struct PaintStyle {
     pub border_radius: BorderRadii,
     /// `outline-color`（RGBA8）
     pub outline_color: ColorRgba,
+    /// `outline-color: auto` 标志（为 `true` 时遵循平台焦点环色）。
+    pub outline_color_auto: bool,
     /// `outline-style`
     pub outline_style: BorderStyleVal,
     /// `outline-width`（CSS 初始值 `medium` = 3px）
@@ -1008,6 +296,10 @@ pub struct PaintStyle {
     pub stroke: Option<ColorRgba>,
     /// `stroke-width`
     pub stroke_width: LengthPercentage,
+    /// `object-fit`
+    pub object_fit: ObjectFitVal,
+    /// `object-position`（`None` 表示默认 `50% 50%`）
+    pub object_position: Option<Arc<str>>,
 }
 
 impl Default for PaintStyle {
@@ -1027,6 +319,7 @@ impl Default for PaintStyle {
             border_style: BoxEdges::all(BorderStyleVal::None),
             border_radius: BorderRadii::default(),
             outline_color: ColorRgba::BLACK,
+            outline_color_auto: false,
             outline_style: BorderStyleVal::None,
             outline_width: FixedPx::from_px_i32(3),
             outline_offset: FixedPx::ZERO,
@@ -1038,6 +331,8 @@ impl Default for PaintStyle {
             fill: Some(ColorRgba::BLACK),
             stroke: None,
             stroke_width: LengthPercentage::Px(FixedPx::from_px_i32(1)),
+            object_fit: ObjectFitVal::Fill,
+            object_position: None,
         }
     }
 }
@@ -1163,6 +458,12 @@ pub struct NodeProps {
     pub image_rendering: ImageRenderingVal,
     /// `scrollbar-color`（继承）
     pub scrollbar_color: Option<(ColorRgba, ColorRgba)>,
+    /// `scrollbar-width`
+    pub scrollbar_width: ScrollbarWidthVal,
+    /// `container-type`
+    pub container_type: ContainerTypeVal,
+    /// `container-name`
+    pub container_name: Option<Arc<str>>,
     /// `font-feature-settings`（继承）
     pub font_feature_settings: Option<Arc<str>>,
     /// `font-variation-settings`（继承）
@@ -1189,6 +490,9 @@ impl Default for NodeProps {
             color_scheme: None,
             image_rendering: ImageRenderingVal::Auto,
             scrollbar_color: None,
+            scrollbar_width: ScrollbarWidthVal::Auto,
+            container_type: ContainerTypeVal::Normal,
+            container_name: None,
             font_feature_settings: None,
             font_variation_settings: None,
         }
@@ -1219,6 +523,8 @@ pub struct ComputedStyle {
     /// 非 sRGB `color`（如 `oklch(...)` / `oklab(...)`）的规范 CSS 文本，确保子元素继承
     /// `currentColor` 时保持 CSS Color 4 全精度（纯字符串，满足 `Eq` 且无浮点漂移）。
     pub(crate) color_css: Option<Arc<str>>,
+    /// 若 `color` 为 CSS Color 4 系统色，则保留系统色语义以在 `forced-colors` 下正确继承与配对。
+    pub(crate) color_system: Option<CascadeSystemColor>,
 }
 
 impl ComputedStyle {
@@ -1315,6 +621,8 @@ pub struct Inherited {
     pub custom_props: Option<Arc<CustomProps>>,
     /// 父级非 sRGB `color` 的规范 CSS 文本（用于子元素全精度继承 `currentColor`）。
     pub(crate) color_css: Option<Arc<str>>,
+    /// 父级 `color` 若为系统色，沿继承链保留系统色语义。
+    pub(crate) color_system: Option<CascadeSystemColor>,
 }
 
 impl Default for Inherited {
@@ -1372,6 +680,7 @@ impl Inherited {
             list_style_position: props.list_style_position,
             custom_props: None,
             color_css: None,
+            color_system: None,
         }
     }
 
@@ -1438,6 +747,7 @@ impl Inherited {
             list_style_position: parent.props.list_style_position,
             custom_props,
             color_css: parent.color_css.clone(),
+            color_system: parent.color_system,
         }
     }
 }

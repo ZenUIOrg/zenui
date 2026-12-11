@@ -5,16 +5,16 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, eval_css_qty, format_css_number, format_css_px, format_length_percentage,
+    CalcContext, EvalQty, css_round_to_i32, eval_css_qty, format_css_number, format_css_px,
+    format_length_percentage,
 };
-use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
+use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
     AlignVal, AspectRatioVal, BorderStyleVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle,
-    CursorVal, Effects, FontVariantNumericFlags, TextDecorationLineFlags, TextShadowLayer,
-    ZIndexVal,
+    Effects, FontVariantNumericFlags, TextDecorationLineFlags, TextShadowLayer,
 };
 use super::facts::Facts;
-use super::property::StandardProperty;
+use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
@@ -30,14 +30,19 @@ pub(crate) fn effects_mut(style: &mut ComputedStyle) -> &mut Effects {
 }
 
 pub(crate) fn eval_integer(value: &CssValue, ctx: &CalcContext) -> Option<i32> {
-    let n = eval_css_qty(value, ctx)?.to_number()?;
-    if !n.is_finite() {
-        return None;
+    match value {
+        CssValue::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 {
+                return None;
+            }
+            Some((*n).clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX)) as i32)
+        }
+        CssValue::Calc(_) => {
+            let n = eval_css_qty(value, ctx)?.to_number()?;
+            css_round_to_i32(n)
+        }
+        _ => None,
     }
-    Some(
-        n.round()
-            .clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX)) as i32,
-    )
 }
 
 pub(crate) fn eval_lp(
@@ -45,22 +50,28 @@ pub(crate) fn eval_lp(
     ctx: &CalcContext,
     non_negative: bool,
 ) -> Option<(LengthPercentage, String)> {
+    let is_calc = matches!(value, CssValue::Calc(_));
     let q = eval_css_qty(value, ctx)?;
     match q {
         EvalQty::Px(px) => {
+            if non_negative && px < 0.0 && !is_calc {
+                return None;
+            }
             let v = if non_negative { px.max(0.0) } else { px };
             let lp = LengthPercentage::Px(FixedPx::from_f64_px(v));
             Some((lp, format_css_px(v)))
         }
         EvalQty::Number(0.0) => Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned())),
         EvalQty::Percent(pct) => {
+            if non_negative && pct < 0.0 && !is_calc {
+                return None;
+            }
             let v = if non_negative { pct.max(0.0) } else { pct };
             let lp = LengthPercentage::Percent(FixedPercent::from_f64_percent(v));
             Some((lp, format!("{}%", format_css_number(v))))
         }
-        EvalQty::PxPercent { px, pct } => {
+        EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => {
             let lp = q.to_length_percentage()?;
-            let _ = (px, pct);
             Some((lp, format_length_percentage(lp)))
         }
         _ => None,
@@ -158,14 +169,19 @@ pub(crate) fn eval_border_width(value: &CssValue, ctx: &CalcContext) -> Option<(
         };
         return Some((FixedPx::from_f64_px(px), format_css_px(px)));
     }
+    let is_calc = matches!(value, CssValue::Calc(_));
     let px = eval_css_qty(value, ctx)?.to_px()?;
-    if px < 0.0 {
+    if px < 0.0 && !is_calc {
         return None;
     }
-    Some((FixedPx::from_f64_px(px), format_css_px(px)))
+    let clamped = px.max(0.0);
+    Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
 }
 
-pub(crate) fn eval_border_style(value: &CssValue) -> Option<(BorderStyleVal, String)> {
+pub(crate) fn eval_border_style(
+    value: &CssValue,
+    allow_auto: bool,
+) -> Option<(BorderStyleVal, String)> {
     let CssValue::Ident(s) = value else {
         return None;
     };
@@ -177,29 +193,71 @@ pub(crate) fn eval_border_style(value: &CssValue) -> Option<(BorderStyleVal, Str
         "dashed" => BorderStyleVal::Dashed,
         "dotted" => BorderStyleVal::Dotted,
         "double" => BorderStyleVal::Double,
+        "groove" => BorderStyleVal::Groove,
+        "ridge" => BorderStyleVal::Ridge,
+        "inset" => BorderStyleVal::Inset,
+        "outset" => BorderStyleVal::Outset,
+        "auto" if allow_auto => BorderStyleVal::Auto,
         _ => return None,
     };
     Some((v, lower))
 }
 
-pub(crate) fn eval_align(value: &CssValue) -> Option<(AlignVal, String)> {
+pub(crate) fn eval_align(
+    value: &CssValue,
+    allow_auto: bool,
+    allow_self_pos: bool,
+    allow_space: bool,
+    allow_lr: bool,
+) -> Option<(AlignVal, String)> {
     let raw = serialize_css_value_raw(value).to_ascii_lowercase();
-    let val = match raw.as_str() {
-        "normal" => AlignVal::Normal,
-        "auto" => AlignVal::Auto,
-        "stretch" => AlignVal::Stretch,
-        "center" => AlignVal::Center,
-        "start" | "flow-start" => AlignVal::Start,
-        "end" | "flow-end" => AlignVal::End,
-        "flex-start" => AlignVal::FlexStart,
-        "flex-end" => AlignVal::FlexEnd,
-        "baseline" | "first baseline" | "last baseline" => AlignVal::Baseline,
-        "space-between" => AlignVal::SpaceBetween,
-        "space-around" => AlignVal::SpaceAround,
-        "space-evenly" => AlignVal::SpaceEvenly,
+    let mut parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    // 处理可选溢出对齐前缀 `safe` / `unsafe` 与 `justify-items` 的 `legacy` 修饰符。
+    let mut has_overflow_mod = false;
+    if matches!(parts[0], "safe" | "unsafe") {
+        if parts.len() != 2 {
+            return None;
+        }
+        has_overflow_mod = true;
+        parts.remove(0);
+    } else if parts[0] == "legacy" && allow_lr && allow_self_pos && !allow_auto {
+        if parts.len() == 1 {
+            return Some((AlignVal::Normal, raw));
+        }
+        if parts.len() == 2 && matches!(parts[1], "left" | "right" | "center") {
+            let v = match parts[1] {
+                "left" => AlignVal::Left,
+                "right" => AlignVal::Right,
+                _ => AlignVal::Center,
+            };
+            return Some((v, raw));
+        }
+        return None;
+    }
+    let val = match parts.as_slice() {
+        ["normal"] if !has_overflow_mod => AlignVal::Normal,
+        ["auto"] if allow_auto && !has_overflow_mod => AlignVal::Auto,
+        ["stretch"] if !has_overflow_mod => AlignVal::Stretch,
+        ["center"] => AlignVal::Center,
+        ["start" | "flow-start"] => AlignVal::Start,
+        ["end" | "flow-end"] => AlignVal::End,
+        ["self-start"] if allow_self_pos => AlignVal::SelfStart,
+        ["self-end"] if allow_self_pos => AlignVal::SelfEnd,
+        ["flex-start"] => AlignVal::FlexStart,
+        ["flex-end"] => AlignVal::FlexEnd,
+        ["left"] if allow_lr => AlignVal::Left,
+        ["right"] if allow_lr => AlignVal::Right,
+        ["baseline"] if !has_overflow_mod => AlignVal::Baseline,
+        ["first", "baseline"] if !has_overflow_mod => AlignVal::FirstBaseline,
+        ["last", "baseline"] if !has_overflow_mod => AlignVal::LastBaseline,
+        ["space-between"] if allow_space && !has_overflow_mod => AlignVal::SpaceBetween,
+        ["space-around"] if allow_space && !has_overflow_mod => AlignVal::SpaceAround,
+        ["space-evenly"] if allow_space && !has_overflow_mod => AlignVal::SpaceEvenly,
         _ => return None,
     };
-    // Chrome 158 序列化 `flex-start` 在 align-content/align-self 中部分场景会输出 `flow-start`
     Some((val, raw))
 }
 
@@ -230,11 +288,21 @@ pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(Fix
         let scaled = base * ctx.text_scale;
         return Some((FixedPx::from_f64_px(scaled), format_css_px(scaled)));
     }
+    let is_calc = matches!(value, CssValue::Calc(_));
     match eval_css_qty(value, ctx)? {
-        EvalQty::Px(px) if px >= 0.0 => Some((FixedPx::from_f64_px(px), format_css_px(px))),
-        EvalQty::Percent(pct) if pct >= 0.0 => {
-            let px = ctx.elem_font_size_px * (pct / 100.0);
-            Some((FixedPx::from_f64_px(px), format_css_px(px)))
+        EvalQty::Px(px) => {
+            if px < 0.0 && !is_calc {
+                return None;
+            }
+            let clamped = px.max(0.0);
+            Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
+        }
+        EvalQty::Percent(pct) => {
+            if pct < 0.0 && !is_calc {
+                return None;
+            }
+            let clamped = (ctx.elem_font_size_px * (pct.max(0.0) / 100.0)).max(0.0);
+            Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
         }
         EvalQty::Number(0.0) => Some((FixedPx::ZERO, "0px".to_owned())),
         _ => None,
@@ -274,7 +342,9 @@ pub(crate) fn eval_font_weight(
     Some(n.round() as u16)
 }
 
-pub(crate) fn eval_font_variant_numeric(value: &CssValue) -> (FontVariantNumericFlags, String) {
+pub(crate) fn eval_font_variant_numeric(
+    value: &CssValue,
+) -> Option<(FontVariantNumericFlags, String)> {
     let mut flags = FontVariantNumericFlags::NORMAL;
     let mut parts = Vec::new();
     let items = match value {
@@ -284,35 +354,33 @@ pub(crate) fn eval_font_variant_numeric(value: &CssValue) -> (FontVariantNumeric
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
+    if items.is_empty() {
+        return None;
+    }
     for item in items {
-        if let CssValue::Ident(s) = item {
-            let lower = s.to_ascii_lowercase();
-            match lower.as_str() {
-                "ordinal" => flags = flags.union(FontVariantNumericFlags::ORDINAL),
-                "slashed-zero" => flags = flags.union(FontVariantNumericFlags::SLASHED_ZERO),
-                "lining-nums" => flags = flags.union(FontVariantNumericFlags::LINING_NUMS),
-                "oldstyle-nums" => flags = flags.union(FontVariantNumericFlags::OLDSTYLE_NUMS),
-                "proportional-nums" => {
-                    flags = flags.union(FontVariantNumericFlags::PROPORTIONAL_NUMS)
-                }
-                "tabular-nums" => flags = flags.union(FontVariantNumericFlags::TABULAR_NUMS),
-                "diagonal-fractions" => {
-                    flags = flags.union(FontVariantNumericFlags::DIAGONAL_FRACTIONS)
-                }
-                "stacked-fractions" => {
-                    flags = flags.union(FontVariantNumericFlags::STACKED_FRACTIONS)
-                }
-                "normal" => return (FontVariantNumericFlags::NORMAL, "normal".to_owned()),
-                _ => continue,
+        let CssValue::Ident(s) = item else {
+            return None;
+        };
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "ordinal" => flags = flags.union(FontVariantNumericFlags::ORDINAL),
+            "slashed-zero" => flags = flags.union(FontVariantNumericFlags::SLASHED_ZERO),
+            "lining-nums" => flags = flags.union(FontVariantNumericFlags::LINING_NUMS),
+            "oldstyle-nums" => flags = flags.union(FontVariantNumericFlags::OLDSTYLE_NUMS),
+            "proportional-nums" => flags = flags.union(FontVariantNumericFlags::PROPORTIONAL_NUMS),
+            "tabular-nums" => flags = flags.union(FontVariantNumericFlags::TABULAR_NUMS),
+            "diagonal-fractions" => {
+                flags = flags.union(FontVariantNumericFlags::DIAGONAL_FRACTIONS)
             }
-            parts.push(lower);
+            "stacked-fractions" => flags = flags.union(FontVariantNumericFlags::STACKED_FRACTIONS),
+            "normal" if items.len() == 1 => {
+                return Some((FontVariantNumericFlags::NORMAL, "normal".to_owned()));
+            }
+            _ => return None,
         }
+        parts.push(lower);
     }
-    if parts.is_empty() {
-        (FontVariantNumericFlags::NORMAL, "normal".to_owned())
-    } else {
-        (flags, parts.join(" "))
-    }
+    Some((flags, parts.join(" ")))
 }
 
 pub(crate) fn eval_line_height(
@@ -322,20 +390,34 @@ pub(crate) fn eval_line_height(
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
         return Some((ComputedLineHeight::Normal, "normal".to_owned()));
     }
+    let is_calc = matches!(value, CssValue::Calc(_));
     match eval_css_qty(value, ctx)? {
-        EvalQty::Number(n) if n >= 0.0 => {
-            let used_px = n * ctx.elem_font_size_px;
+        EvalQty::Number(n) => {
+            if n < 0.0 && !is_calc {
+                return None;
+            }
+            let clamped = n.max(0.0);
+            let used_px = clamped * ctx.elem_font_size_px;
             Some((
-                ComputedLineHeight::Number(FixedFactor::from_f64(n)),
+                ComputedLineHeight::Number(FixedFactor::from_f64(clamped)),
                 format_css_px(used_px),
             ))
         }
-        EvalQty::Px(px) if px >= 0.0 => Some((
-            ComputedLineHeight::Px(FixedPx::from_f64_px(px)),
-            format_css_px(px),
-        )),
-        EvalQty::Percent(pct) if pct >= 0.0 => {
-            let px = ctx.elem_font_size_px * (pct / 100.0);
+        EvalQty::Px(px) => {
+            if px < 0.0 && !is_calc {
+                return None;
+            }
+            let clamped = px.max(0.0);
+            Some((
+                ComputedLineHeight::Px(FixedPx::from_f64_px(clamped)),
+                format_css_px(clamped),
+            ))
+        }
+        EvalQty::Percent(pct) => {
+            if pct < 0.0 && !is_calc {
+                return None;
+            }
+            let px = (ctx.elem_font_size_px * (pct.max(0.0) / 100.0)).max(0.0);
             Some((
                 ComputedLineHeight::Px(FixedPx::from_f64_px(px)),
                 format_css_px(px),
@@ -410,7 +492,7 @@ pub(crate) fn eval_box_shadow(
                     return None;
                 }
                 inset = true;
-            } else if let Some(px) = eval_css_qty(tok, ctx).and_then(EvalQty::to_px) {
+            } else if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
                 lengths.push(px);
             } else if color.is_none()
                 && let Some(c) = eval_css_color(tok, color_ctx)
@@ -483,7 +565,7 @@ pub(crate) fn eval_text_shadow(
         let mut lengths = Vec::new();
         let mut color = None;
         for tok in tokens {
-            if let Some(px) = eval_css_qty(tok, ctx).and_then(EvalQty::to_px) {
+            if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
                 lengths.push(px);
             } else if color.is_none()
                 && let Some(c) = eval_css_color(tok, color_ctx)
@@ -573,7 +655,7 @@ pub(crate) fn eval_filter_list(
                 let mut lengths = Vec::new();
                 let mut color = None;
                 for tok in tokens {
-                    if let Some(px) = eval_css_qty(tok, ctx).and_then(EvalQty::to_px) {
+                    if let Some(px) = eval_css_qty(tok, ctx).as_ref().and_then(EvalQty::to_px) {
                         lengths.push(px);
                     } else if color.is_none()
                         && let Some(c) = eval_css_color(tok, color_ctx)
@@ -891,27 +973,44 @@ pub(crate) fn eval_time_seconds(value: &CssValue, ctx: &CalcContext) -> Option<(
     Some((ms, format!("{}s", format_css_number(secs))))
 }
 
+fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let attr_name = match &args[0] {
+        CssValue::Ident(s) => s.as_str(),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => match items.as_slice() {
+            [CssValue::Ident(name), CssValue::Ident(ty)] if ty.eq_ignore_ascii_case("string") => {
+                name.as_str()
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if let Some(val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+        return Some(val.to_owned());
+    }
+    if let Some(fb) = args.get(1) {
+        return match fb {
+            CssValue::String(s) => Some(s.clone()),
+            CssValue::Empty => Some(String::new()),
+            _ => None,
+        };
+    }
+    Some(String::new())
+}
+
 pub(crate) fn eval_content_value(value: &CssValue, facts: &Facts) -> Option<String> {
     match value {
         CssValue::Ident(s) if s.eq_ignore_ascii_case("none") => Some("none".to_owned()),
         CssValue::Ident(s) if s.eq_ignore_ascii_case("normal") => Some("normal".to_owned()),
-        CssValue::String(s) => Some(format!(
-            "\"{}\"",
-            s.replace('\\', "\\\\").replace('"', "\\\"")
-        )),
+        CssValue::String(s) => Some(escape_css_string_literal(s)),
         CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-            let attr_name = match args.first()? {
-                CssValue::Ident(s) => s.as_str(),
-                _ => return None,
-            };
-            let val = facts
-                .subject()
-                .and_then(|n| n.attr(attr_name))
-                .unwrap_or("");
-            Some(format!(
-                "\"{}\"",
-                val.replace('\\', "\\\\").replace('"', "\\\"")
-            ))
+            let val = eval_attr_fn_raw(args, facts)?;
+            Some(escape_css_string_literal(&val))
         }
         CssValue::List {
             separator: ListSeparator::Space,
@@ -922,19 +1021,13 @@ pub(crate) fn eval_content_value(value: &CssValue, facts: &Facts) -> Option<Stri
                 match item {
                     CssValue::String(s) => combined.push_str(s),
                     CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                        if let Some(CssValue::Ident(attr_name)) = args.first()
-                            && let Some(v) = facts.subject().and_then(|n| n.attr(attr_name))
-                        {
-                            combined.push_str(v);
-                        }
+                        let v = eval_attr_fn_raw(args, facts)?;
+                        combined.push_str(&v);
                     }
                     _ => return None,
                 }
             }
-            Some(format!(
-                "\"{}\"",
-                combined.replace('\\', "\\\\").replace('"', "\\\"")
-            ))
+            Some(escape_css_string_literal(&combined))
         }
         _ => None,
     }
@@ -1098,151 +1191,4 @@ pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> 
         }
         other => serialize_css_value_raw(other),
     }
-}
-
-/// 将 `ComputedStyle` 某标准属性的默认/当前值格式化为浏览器兼容的计算值串（供回退与跟踪使用）。
-pub(crate) fn format_computed_property_default(
-    prop: StandardProperty,
-    style: &ComputedStyle,
-    exact_color: Option<EvaluatedColor>,
-) -> String {
-    use StandardProperty as P;
-    match prop {
-        P::PaddingTop => format_length_percentage(style.layout.padding.top),
-        P::PaddingRight => format_length_percentage(style.layout.padding.right),
-        P::PaddingBottom => format_length_percentage(style.layout.padding.bottom),
-        P::PaddingLeft => format_length_percentage(style.layout.padding.left),
-        P::MarginTop => fmt_lp_auto(style.layout.margin.top),
-        P::MarginRight => fmt_lp_auto(style.layout.margin.right),
-        P::MarginBottom => fmt_lp_auto(style.layout.margin.bottom),
-        P::MarginLeft => fmt_lp_auto(style.layout.margin.left),
-        P::Top => fmt_lp_auto(style.layout.insets.top),
-        P::Right => fmt_lp_auto(style.layout.insets.right),
-        P::Bottom => fmt_lp_auto(style.layout.insets.bottom),
-        P::Left => fmt_lp_auto(style.layout.insets.left),
-        P::Width => fmt_size(style.layout.width),
-        P::Height => fmt_size(style.layout.height),
-        P::MinWidth => fmt_size(style.layout.min_width),
-        P::MaxWidth => fmt_size(style.layout.max_width),
-        P::MinHeight => fmt_size(style.layout.min_height),
-        P::MaxHeight => fmt_size(style.layout.max_height),
-        P::BorderTopWidth => format_css_px(style.layout.border_width.top.to_f64_px()),
-        P::BorderRightWidth => format_css_px(style.layout.border_width.right.to_f64_px()),
-        P::BorderBottomWidth => format_css_px(style.layout.border_width.bottom.to_f64_px()),
-        P::BorderLeftWidth => format_css_px(style.layout.border_width.left.to_f64_px()),
-        P::BorderTopStyle => fmt_border_style(style.paint.border_style.top),
-        P::BorderRightStyle => fmt_border_style(style.paint.border_style.right),
-        P::BorderBottomStyle => fmt_border_style(style.paint.border_style.bottom),
-        P::BorderLeftStyle => fmt_border_style(style.paint.border_style.left),
-        P::BorderTopLeftRadius => format_length_percentage(style.paint.border_radius.top_left),
-        P::BorderTopRightRadius => format_length_percentage(style.paint.border_radius.top_right),
-        P::BorderBottomRightRadius => {
-            format_length_percentage(style.paint.border_radius.bottom_right)
-        }
-        P::BorderBottomLeftRadius => {
-            format_length_percentage(style.paint.border_radius.bottom_left)
-        }
-        P::Color => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.color))
-            .to_css_string(),
-        P::BackgroundColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.background_color))
-            .to_css_string(),
-        P::BorderTopColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.border_color.top))
-            .to_css_string(),
-        P::BorderRightColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.border_color.right))
-            .to_css_string(),
-        P::BorderBottomColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.border_color.bottom))
-            .to_css_string(),
-        P::BorderLeftColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.border_color.left))
-            .to_css_string(),
-        P::OutlineColor => exact_color
-            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.outline_color))
-            .to_css_string(),
-        P::OutlineWidth => format_css_px(style.paint.outline_width.to_f64_px()),
-        P::OutlineOffset => format_css_px(style.paint.outline_offset.to_f64_px()),
-        P::OutlineStyle => fmt_border_style(style.paint.outline_style),
-        P::FontSize => format_css_px(style.text.font_size.to_f64_px()),
-        P::FontWeight => style.text.font_weight.to_string(),
-        P::FontFamily => style.text.font_family.as_str().to_owned(),
-        P::LineHeight => match style.text.line_height {
-            ComputedLineHeight::Normal => "normal".to_owned(),
-            ComputedLineHeight::Number(f) => {
-                format_css_px(f.to_f64() * style.text.font_size.to_f64_px())
-            }
-            ComputedLineHeight::Px(px) => format_css_px(px.to_f64_px()),
-        },
-        P::Opacity => format_css_number(style.paint.opacity.to_f64()),
-        P::Display => format!("{:?}", style.layout.display).to_ascii_lowercase(),
-        P::Visibility => format!("{:?}", style.layout.visibility).to_ascii_lowercase(),
-        P::PointerEvents => format!("{:?}", style.props.pointer_events).to_ascii_lowercase(),
-        P::Cursor => match style.props.cursor {
-            CursorVal::NotAllowed => "not-allowed".to_owned(),
-            other => format!("{other:?}").to_ascii_lowercase(),
-        },
-        P::BackgroundImage => style
-            .paint
-            .background_image
-            .as_deref()
-            .unwrap_or("none")
-            .to_owned(),
-        P::BoxShadow => "none".to_owned(),
-        P::Filter => style
-            .effects
-            .as_ref()
-            .and_then(|e| e.filter.as_deref())
-            .unwrap_or("none")
-            .to_owned(),
-        P::Transform => style
-            .effects
-            .as_ref()
-            .and_then(|e| e.transform.as_deref())
-            .unwrap_or("none")
-            .to_owned(),
-        P::Content => style
-            .props
-            .content
-            .as_deref()
-            .unwrap_or("normal")
-            .to_owned(),
-        P::ZIndex => match style.layout.z_index {
-            ZIndexVal::Auto => "auto".to_owned(),
-            ZIndexVal::Integer(n) => n.to_string(),
-        },
-        _ => String::new(),
-    }
-}
-
-fn fmt_lp_auto(v: LengthPercentageOrAuto) -> String {
-    match v {
-        LengthPercentageOrAuto::Auto => "auto".to_owned(),
-        LengthPercentageOrAuto::Value(lp) => format_length_percentage(lp),
-    }
-}
-
-fn fmt_size(v: SizeValue) -> String {
-    match v {
-        SizeValue::Auto => "auto".to_owned(),
-        SizeValue::None => "none".to_owned(),
-        SizeValue::MinContent => "min-content".to_owned(),
-        SizeValue::MaxContent => "max-content".to_owned(),
-        SizeValue::FitContent => "fit-content".to_owned(),
-        SizeValue::Length(lp) => format_length_percentage(lp),
-    }
-}
-
-fn fmt_border_style(s: BorderStyleVal) -> String {
-    match s {
-        BorderStyleVal::None => "none",
-        BorderStyleVal::Hidden => "hidden",
-        BorderStyleVal::Solid => "solid",
-        BorderStyleVal::Dashed => "dashed",
-        BorderStyleVal::Dotted => "dotted",
-        BorderStyleVal::Double => "double",
-    }
-    .to_owned()
 }

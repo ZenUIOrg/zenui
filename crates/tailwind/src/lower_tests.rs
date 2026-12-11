@@ -257,3 +257,229 @@ fn integrates_with_compose_style_set_and_resolve_stage() {
     );
     assert_ne!(style.paint.background_color, ColorRgba::TRANSPARENT);
 }
+
+#[test]
+fn not_compound_hover_emits_de_morgan_branches_and_matches_under_hover_none() {
+    use zenui_style::cascade::{ElementTree, HoverPref};
+
+    let mut ds = DesignSystem::new();
+    let classes = [
+        "not-group-hover:p-4",
+        "not-peer-hover:p-4",
+        "not-in-hover:p-4",
+        "not-has-hover:p-4",
+        "not-group-hover/card:p-4",
+    ];
+    let lowered = ds
+        .lower_candidates(&classes)
+        .expect("all not-*-hover variants should lower cleanly");
+    // 每个 `not-*-hover:` 均产出 De Morgan 双分支（共 10 条规则）。
+    assert_eq!(lowered.sheet.rule_count(), 10);
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let hover_none_env = Environment {
+        theme_vars: Arc::new(theme.clone()),
+        hover: HoverPref::None,
+        ..Environment::full_cascade()
+    };
+    let hover_yes_env = Environment {
+        theme_vars: Arc::new(theme),
+        hover: HoverPref::Hover,
+        ..Environment::full_cascade()
+    };
+
+    // 即使 `.group` 处于 `:hover`，在 `@media not (hover: hover)` 触屏环境下第二分支仍命中！
+    let mut tree = ElementTree::new();
+    let mut grp = NodeFacts::new("div").with_classes(["group"]);
+    grp.states = PseudoStateFlags::HOVER;
+    let g_id = tree.add_node(None, grp);
+    let c_id = tree.add_node(
+        Some(g_id),
+        NodeFacts::new("div").with_classes(["not-group-hover:p-4"]),
+    );
+    let tree = Arc::new(tree);
+    let util = [&lowered.sheet];
+    let layers = StyleLayers {
+        utilities: &util,
+        ..StyleLayers::EMPTY
+    };
+
+    let tr_none = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), c_id),
+        &Inherited::root(&hover_none_env),
+        None,
+        &hover_none_env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_none.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 而在 `(hover: hover)` 桌面环境下且 `.group:hover` 为真时，两分支均不命中。
+    let tr_yes = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), c_id),
+        &Inherited::root(&hover_yes_env),
+        None,
+        &hover_yes_env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_yes.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+}
+
+#[test]
+fn marker_emits_all_four_rules_and_relative_has_in_substitutes_universal() {
+    use zenui_style::cascade::ElementTree;
+
+    let mut ds = DesignSystem::new();
+    let marker = ds
+        .lower_candidates(&["marker:text-red-500"])
+        .expect("marker should lower");
+    assert_eq!(marker.sheet.rule_count(), 4);
+
+    // `has-[>div>&]:p-4` 将相对选择器中的 `&` 替换为 `*`，而不是候选类名自身。
+    let rel = ds
+        .lower_candidates(&["has-[>div>&]:p-4", "in-[>&]:p-4"])
+        .expect("relative arbitrary has/in should lower cleanly");
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    let mut tree = ElementTree::new();
+    let host = tree.add_node(
+        None,
+        NodeFacts::new("section").with_classes(["has-[>div>&]:p-4"]),
+    );
+    let child_div = tree.add_node(Some(host), NodeFacts::new("div"));
+    let _grandchild = tree.add_node(Some(child_div), NodeFacts::new("span"));
+    let tree = Arc::new(tree);
+    let util = [&rel.sheet];
+    let tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &util,
+            ..StyleLayers::EMPTY
+        },
+        &Facts::in_tree(tree, host),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+}
+
+#[test]
+fn pseudo_element_outer_variants_preserve_content_level_and_recover_invalid_branches() {
+    use zenui_style::cascade::CascadePseudoElement;
+
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates(&[
+            "before:md:p-4",
+            "before:hover:p-4",
+            "before:group-hover:p-4",
+            "before:not-hover:p-4",
+            "selection:hover:bg-red-500",
+            "marker:hover:text-red-500",
+        ])
+        .expect("pseudo-element-outer variant chains must not abort lower_candidates");
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    // 移动端宽度（< 48rem = 768px）：`before:md:p-4` 的 `content: var(--tw-content)` 在 `@media` 外生效，
+    // 而 `padding` 仅在 >= 768px 时生效。
+    let mobile_env = Environment {
+        viewport_width: FixedPx::from_px_i32(375),
+        theme_vars: Arc::new(theme.clone()),
+        ..Environment::full_cascade()
+    };
+    let desktop_env = Environment {
+        viewport_width: FixedPx::from_px_i32(1024),
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let util = [&lowered.sheet];
+    let layers = StyleLayers {
+        utilities: &util,
+        ..StyleLayers::EMPTY
+    };
+    let node = NodeFacts::new("div").with_classes(["before:md:p-4"]);
+    let pe_facts = Facts::standalone(node).with_pseudo_element(Some(CascadePseudoElement::Before));
+
+    let mobile_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &pe_facts,
+        &Inherited::root(&mobile_env),
+        None,
+        &mobile_env,
+    )
+    .unwrap();
+    assert_eq!(mobile_tr.computed_value("content"), "\"\"");
+    assert_eq!(
+        mobile_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+
+    let desktop_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &pe_facts,
+        &Inherited::root(&desktop_env),
+        None,
+        &desktop_env,
+    )
+    .unwrap();
+    assert_eq!(desktop_tr.computed_value("content"), "\"\"");
+    assert_eq!(
+        desktop_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+}
+
+#[test]
+fn conflict_detection_distinguishes_variant_order_and_expands_same_axis_shorthands() {
+    let mut ds = DesignSystem::new();
+
+    // 非交换变体顺序：`*:hover:p-4` 与 `hover:*:p-2` 选择器语义不同，绝不误报冲突。
+    let non_comm = ds
+        .lower_candidates(&["*:hover:p-4", "hover:*:p-2"])
+        .expect("lower");
+    assert!(non_comm.conflicts.is_empty());
+
+    // 同轴简写与长手：`p-4` 与 `pt-2` 冲突于 `padding-top`（部分覆盖）。
+    let pad_overlap = ds.lower_candidates(&["p-4", "pt-2"]).expect("lower");
+    assert_eq!(
+        pad_overlap.conflicts,
+        vec![ClassConflictWarning {
+            property: "padding-top".to_owned(),
+            winner: "pt-2".to_owned(),
+            overridden: "p-4".to_owned(),
+            variants: Vec::new(),
+            completely_shadowed: false,
+        }]
+    );
+
+    // 逻辑简写与逻辑长手：`px-4` (`padding-inline`) 与 `ps-2` (`padding-inline-start`) 冲突于 `padding-inline-start`。
+    let logical_overlap = ds.lower_candidates(&["px-4", "ps-2"]).expect("lower");
+    assert_eq!(
+        logical_overlap.conflicts,
+        vec![ClassConflictWarning {
+            property: "padding-inline-start".to_owned(),
+            winner: "ps-2".to_owned(),
+            overridden: "px-4".to_owned(),
+            variants: Vec::new(),
+            completely_shadowed: false,
+        }]
+    );
+}

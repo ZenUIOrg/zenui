@@ -20,6 +20,7 @@ mod parser_nesting;
 mod value_calc;
 mod value_calc_type;
 mod value_color;
+mod value_color_rel;
 
 pub mod at_rule;
 pub mod lexer;
