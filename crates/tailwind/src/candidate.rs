@@ -143,7 +143,8 @@ pub(crate) fn has_balanced_delimiters(input: &str) -> bool {
 }
 
 /// 检查文本中是否存在未被 `(...)`/`[...]` 包裹、未被引号或反斜杠转义的顶层 `{` 或 `}`
-/// （对应 Tailwind 4.3.5 `isValidArbitrary` 对顶层花括号的拒绝规则）。
+/// （对应 Tailwind 4.3.5 `isValidArbitrary` 对顶层花括号的拒绝规则；与 `xt()` 一致不剥离 CSS 注释，
+/// 注释内跨引号隐藏的 `}` 如 `[color:/*"*/}/*"*/]` 留待 `CapabilityMatrix::CURRENT` 词法闭默认拒绝）。
 fn has_top_level_braces(input: &str) -> bool {
     let mut bracket_depth = 0usize;
     let mut paren_depth = 0usize;

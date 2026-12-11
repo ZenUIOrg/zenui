@@ -9,6 +9,7 @@
 use crate::candidate::split_top_level;
 use crate::ecma::trim_js;
 use crate::order::AstNode;
+use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
 use super::legacy_theme::resolve_legacy_dot_path;
 use super::{ThemeLookup, with_alpha};
@@ -90,155 +91,55 @@ fn expand_theme_functions(theme: &ThemeLookup, input: &str, in_at_rule: bool) ->
     (!contains_theme_function(&current)).then_some(current)
 }
 
-/// 与 Tailwind 4.3.5 值解析器词法切分表一致的非引号词边界字符。
-///
-/// 引号字符、`\` 转义对、`+`、`;` 等均不截断当前词，确保 `\theme(spacing.4)`、
-/// `foo\ --spacing(4)`、`foo+theme(spacing.4)` 与 `""--spacing(4)` 保持字面不展开。
-fn is_value_parser_separator(ch: char) -> bool {
-    matches!(
-        ch,
-        '/' | ':' | ',' | '=' | '>' | '<' | ')' | ' ' | '\t' | '\n' | '\r'
-    )
-}
-
+/// 对应 Tailwind 4.3.5 `yi()`：经 `FlatValueAst`（`Y()`/`B()`）按前序遍历展开
+/// `--spacing()`、`--alpha()`、`--theme()` 与 `theme()` 函数节点。
 fn expand_one_pass(theme: &ThemeLookup, input: &str, in_at_rule: bool) -> Option<(String, bool)> {
-    let chars: Vec<char> = input.chars().collect();
+    let ast = FlatValueAst::parse(input, UnmatchedCloseParen::DiscardWordAndParen);
+    enum Step {
+        Node(usize),
+        CloseParen,
+    }
+    let mut work: Vec<Step> = ast.roots.iter().rev().map(|&id| Step::Node(id)).collect();
     let mut out = String::with_capacity(input.len() + 16);
-    let mut word_start = 0usize;
     let mut changed = false;
-    let mut i = 0;
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            out.push(ch);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            let q = ch;
-            out.push(ch);
-            i += 1;
-            while i < chars.len() {
-                let c = chars[i];
-                out.push(c);
-                if c == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    out.push(chars[i]);
-                } else if c == q {
-                    i += 1;
-                    break;
+    while let Some(step) = work.pop() {
+        match step {
+            Step::CloseParen => out.push(')'),
+            Step::Node(id) => match &ast.nodes[id] {
+                FlatValueNode::Word(w) | FlatValueNode::Separator(w) => out.push_str(w),
+                FlatValueNode::Function {
+                    value,
+                    children,
+                    closed,
+                } => {
+                    if matches!(
+                        value.as_str(),
+                        "--spacing" | "--alpha" | "--theme" | "theme"
+                    ) {
+                        if !*closed {
+                            return None;
+                        }
+                        let mut inner = String::new();
+                        ast.serialize_ids(children, &mut inner);
+                        let replacement = eval_theme_fn(theme, value, &inner, in_at_rule)?;
+                        out.push_str(&replacement);
+                        changed = true;
+                    } else {
+                        out.push_str(value);
+                        out.push('(');
+                        if *closed {
+                            work.push(Step::CloseParen);
+                        }
+                        for &cid in children.iter().rev() {
+                            work.push(Step::Node(cid));
+                        }
+                    }
                 }
-                i += 1;
-            }
-            continue;
+            },
         }
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
-            out.push('/');
-            out.push('*');
-            i += 2;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                    break;
-                }
-                out.push(chars[i]);
-                i += 1;
-            }
-            word_start = out.len();
-            continue;
-        }
-        if ch == '(' {
-            let fn_name = &out[word_start..];
-            if matches!(fn_name, "--spacing" | "--alpha" | "--theme" | "theme") {
-                let name = fn_name.to_owned();
-                let (inner, end_idx) = extract_paren_body(&chars, i)?;
-                let replacement = eval_theme_fn(theme, &name, &inner, in_at_rule)?;
-                out.truncate(word_start);
-                out.push_str(&replacement);
-                word_start = out.len();
-                changed = true;
-                i = end_idx + 1;
-                continue;
-            }
-            out.push('(');
-            word_start = out.len();
-            i += 1;
-            continue;
-        }
-        out.push(ch);
-        if is_value_parser_separator(ch) {
-            word_start = out.len();
-        }
-        i += 1;
     }
     Some((out, changed))
-}
-
-fn extract_paren_body(chars: &[char], open_idx: usize) -> Option<(String, usize)> {
-    let mut depth = 1usize;
-    let mut quote: Option<char> = None;
-    let mut body = String::new();
-    let mut i = open_idx + 1;
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            body.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                body.push(chars[i]);
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() {
-            body.push(ch);
-            body.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            body.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
-            body.push('/');
-            body.push('*');
-            i += 2;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    body.push('*');
-                    body.push('/');
-                    i += 2;
-                    break;
-                }
-                body.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '(' {
-            depth += 1;
-            body.push(ch);
-        } else if ch == ')' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((body, i));
-            }
-            body.push(ch);
-        } else {
-            body.push(ch);
-        }
-        i += 1;
-    }
-    None
 }
 
 fn eval_theme_fn(
@@ -365,103 +266,53 @@ fn resolve_theme_expr(theme: &ThemeLookup, expr: &str, force_inline: bool) -> Op
 
 const MAX_VAR_FALLBACK_DEPTH: usize = 64;
 
-/// 对应 Tailwind 4.3.5 `substituteFallback`：仅向配对完整的 `var()`/`theme()`/`--theme()` 调用注入回退值，
-/// 不破坏多段复合值（如 `var(--a) calc(1px + 2px)`）；超出递归深度上限返回 `None` 避免栈溢出。
+/// 对应 Tailwind 4.3.5 `Sl()`（`substituteFallback`）：经 `FlatValueAst` 迭代遍历，
+/// 仅向单子节点或末尾为 `Word("initial")` 的 `var()`/`theme()`/`--theme()` 节点注入回退值；
+/// 嵌套层数超出 `MAX_VAR_FALLBACK_DEPTH` 返回 `None` 避免栈深放大。
 pub(super) fn inject_var_fallbacks(input: &str, fallback: &str) -> Option<String> {
-    inject_var_fallbacks_depth(input, fallback, 0)
-}
+    let mut ast = FlatValueAst::parse(input, UnmatchedCloseParen::DiscardWordAndParen);
+    let mut work: Vec<(usize, usize)> = ast.roots.iter().rev().map(|&id| (id, 0)).collect();
 
-fn inject_var_fallbacks_depth(input: &str, fallback: &str, depth: usize) -> Option<String> {
-    if depth > MAX_VAR_FALLBACK_DEPTH {
-        return None;
-    }
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len() + fallback.len() + 4);
-    let mut word_start = 0usize;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            out.push(ch);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            let q = ch;
-            out.push(ch);
-            i += 1;
-            while i < chars.len() {
-                let c = chars[i];
-                out.push(c);
-                if c == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    out.push(chars[i]);
-                } else if c == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
+    while let Some((id, var_depth)) = work.pop() {
+        let (is_var_fn, children_len, last_child_id, children_copy) = match &ast.nodes[id] {
+            FlatValueNode::Function {
+                value, children, ..
+            } => (
+                matches!(value.as_str(), "var" | "theme" | "--theme"),
+                children.len(),
+                children.last().copied(),
+                children.clone(),
+            ),
+            _ => continue,
+        };
+        let next_depth = if is_var_fn {
+            let d = var_depth + 1;
+            if d > MAX_VAR_FALLBACK_DEPTH {
+                return None;
             }
-            continue;
-        }
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
-            out.push('/');
-            out.push('*');
-            i += 2;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                    break;
+            if children_len == 1 {
+                let added_id = ast.nodes.len();
+                ast.nodes.push(FlatValueNode::Word(format!(", {fallback}")));
+                if let FlatValueNode::Function { children, .. } = &mut ast.nodes[id] {
+                    children.push(added_id);
                 }
-                out.push(chars[i]);
-                i += 1;
-            }
-            word_start = out.len();
-            continue;
-        }
-        if ch == '(' {
-            let fn_name = &out[word_start..];
-            if matches!(fn_name, "var" | "theme" | "--theme")
-                && let Some((inner, end_idx)) = extract_paren_body(&chars, i)
+            } else if let Some(last_id) = last_child_id
+                && let FlatValueNode::Word(w) = &mut ast.nodes[last_id]
+                && w == "initial"
             {
-                let parts = split_top_level(&inner, ',');
-                let rewritten = if parts.len() == 1 {
-                    format!("{inner}, {fallback}")
-                } else if parts.last().map(|p| trim_js(p)) == Some("initial") {
-                    let mut head_parts = Vec::with_capacity(parts.len() - 1);
-                    for p in &parts[..parts.len() - 1] {
-                        head_parts.push(inject_var_fallbacks_depth(p, fallback, depth + 1)?);
-                    }
-                    format!("{}, {fallback}", head_parts.join(","))
-                } else {
-                    let mut all_parts = Vec::with_capacity(parts.len());
-                    for p in &parts {
-                        all_parts.push(inject_var_fallbacks_depth(p, fallback, depth + 1)?);
-                    }
-                    all_parts.join(",")
-                };
-                out.push('(');
-                out.push_str(&rewritten);
-                out.push(')');
-                word_start = out.len();
-                i = end_idx + 1;
-                continue;
+                *w = fallback.to_owned();
             }
-            out.push('(');
-            word_start = out.len();
-            i += 1;
-            continue;
+            d
+        } else {
+            var_depth
+        };
+        for &cid in children_copy.iter().rev() {
+            work.push((cid, next_depth));
         }
-        out.push(ch);
-        if is_value_parser_separator(ch) {
-            word_start = out.len();
-        }
-        i += 1;
     }
+
+    let mut out = String::with_capacity(input.len() + fallback.len() + 4);
+    ast.serialize_into(&mut out);
     Some(out)
 }
 

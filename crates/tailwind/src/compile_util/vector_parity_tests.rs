@@ -1,4 +1,4 @@
-//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,738 条由钉住
+//! 全注册表离线差分门禁测试：直接对照 `data/utility-parity-vectors.tsv`（3,740 条由钉住
 //! `tailwindcss@4.3.5` 求值生成的真值向量），覆盖：
 //! 1. 全量 890 静态工具（889 纯静态 + `container`）；
 //! 2. 全量 315 功能键（245 正根 + 70 负根）注册表完整性与多形态编译；
@@ -142,12 +142,22 @@ const INLINE_THEME: &[(&str, &str)] = &[
     ("--shadow", "0 2px 4px red"),
 ];
 
+const VAR_THEME: &[(&str, &str)] = &[
+    ("--breakpoint-foo", "var(--bar)"),
+    ("--breakpoint-empty", ""),
+    ("--container-foo", "var(--bar)"),
+    ("--container-empty", ""),
+    ("--breakpoint-1_5", "30rem"),
+    ("--container-2_5xl", "45rem"),
+];
+
 fn make_theme_ds(theme: &str) -> DesignSystem {
     match theme {
         "default" => DesignSystem::new(),
         "minimal" => DesignSystem::with_theme(MINIMAL_THEME),
         "overrides" => DesignSystem::with_theme_overrides(OVERRIDE_THEME),
         "inline-theme" => DesignSystem::with_theme_inline_overrides(INLINE_THEME),
+        "var-theme" => DesignSystem::with_theme_overrides(VAR_THEME),
         other => panic!("unknown parity test theme `{other}`"),
     }
 }
@@ -315,10 +325,10 @@ fn registry_covers_all_1201_tailwind_4_3_5_keys() {
     );
 }
 
-const EXPECTED_VECTOR_COUNT: usize = 3738;
+const EXPECTED_VECTOR_COUNT: usize = 3740;
 
 #[test]
-fn all_3738_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
+fn all_3740_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let vectors = utility_parity_vectors::all();
     assert_eq!(
         vectors.len(),
@@ -330,6 +340,7 @@ fn all_3738_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
     let mut minimal_ds = make_theme_ds("minimal");
     let mut overrides_ds = make_theme_ds("overrides");
     let mut inline_ds = make_theme_ds("inline-theme");
+    let mut var_ds = make_theme_ds("var-theme");
 
     let mut failures = Vec::new();
     for vec in vectors {
@@ -338,6 +349,7 @@ fn all_3738_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
             "minimal" => &mut minimal_ds,
             "overrides" => &mut overrides_ds,
             "inline-theme" => &mut inline_ds,
+            "var-theme" => &mut var_ds,
             other => panic!("unknown theme `{other}`"),
         };
         let actual = match vec.scope {

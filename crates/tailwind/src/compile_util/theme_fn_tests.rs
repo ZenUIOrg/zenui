@@ -953,3 +953,66 @@ fn enforces_supports_pass_order_exact_at_rule_case_var_ident_sizing_px_and_legac
             .is_none()
     );
 }
+
+#[test]
+fn theme_fn_and_var_fallbacks_match_tailwind_value_ast_on_cr_comments_and_whitespace() {
+    let mut ds = DesignSystem::new();
+
+    // 裸 `\r` 不是 `Y()` 分隔符，不触发主题函数展开。
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[10px\r--spacing(4)]", "width"),
+        "10px\r--spacing(4)"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[10px\r--theme(--missing)]", "width"),
+        "10px\r--theme(--missing)"
+    );
+    let media_cr = ds
+        .compile_candidate("[@media(width>=\r--theme(--breakpoint-md))]:p-4")
+        .expect("bare CR before --theme inside @media must stay literal");
+    assert!(matches!(
+        media_cr.candidate.variants.as_slice(),
+        [crate::order::Variant::Arbitrary { selector, .. }]
+            if selector == "@media(width>=\r--theme(--breakpoint-md))"
+    ));
+
+    // `Y()` 不剥离 CSS 注释，注释内的主题函数按 Tailwind `yi()` 照常展开或报缺。
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[/*_--spacing(4)_*/10px]", "width"),
+        "/* calc(var(--spacing) * 4) */10px"
+    );
+    assert_eq!(
+        compiled_decl(&mut ds, "w-[/*(--spacing(4))*/10px]", "width"),
+        "/*(calc(var(--spacing) * 4))*/10px"
+    );
+    assert!(
+        ds.compile_candidate("w-[/*_--theme(--missing)_*/10px]")
+            .is_none()
+    );
+    assert!(
+        ds.compile_candidate("[@supports(color:red)_/*_--theme(--missing)_*/]:p-4")
+            .is_none()
+    );
+
+    // `inject_var_fallbacks` 与 Tailwind `Sl()` 1:1 对齐。
+    assert_eq!(
+        inject_var_fallbacks("var(--y) /* var(--z) */", "10px").as_deref(),
+        Some("var(--y, 10px) /* var(--z, 10px) */")
+    );
+    assert_eq!(
+        inject_var_fallbacks("var(--a)\rvar(--b)", "10px").as_deref(),
+        Some("var(--a, 10px)\rvar(--b)")
+    );
+    assert_eq!(
+        inject_var_fallbacks("var(--x )", "10px").as_deref(),
+        Some("var(--x )")
+    );
+    assert_eq!(
+        inject_var_fallbacks("var(--x, initial )", "10px").as_deref(),
+        Some("var(--x, initial )")
+    );
+    assert_eq!(
+        inject_var_fallbacks("var(--a, var(--b, initial))", "10px").as_deref(),
+        Some("var(--a, var(--b, 10px))")
+    );
+}

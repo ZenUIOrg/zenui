@@ -18,12 +18,13 @@ use crate::order::{
     AstNode, Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
 };
 use crate::utility_capability_slots::{
-    check_single_container_name, check_tailwind_internal_prop, has_unbalanced_or_top_level_semi,
-    toggle_not_at_rule_prelude, unwrap_compound_arbitrary_selector,
+    check_single_container_name, check_tailwind_internal_prop, format_arbitrary_at_rule_qe,
+    has_unbalanced_or_top_level_semi, toggle_not_at_rule_prelude,
+    unwrap_compound_arbitrary_selector,
 };
 pub(crate) use crate::utility_capability_slots::{
     check_utility_data_type_hints, format_data_or_aria_attr_selector,
-    format_raw_supports_for_expansion,
+    format_raw_supports_for_expansion, split_at_rule_qe,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -245,13 +246,14 @@ pub(crate) fn variant_wraps_at_rule(v: &Variant, lookup: VariantThresholdLookup<
     }
 }
 
-/// 校验已按 Tailwind 4.3.5 顺序完成“原始包装/规范化 → 主题函数展开”的 `supports-*` 前奏。
+/// 校验已按 Tailwind 4.3.5 顺序完成“原始包装/规范化 → 主题函数展开 → `not` 取反”后的 `supports-*` 前奏。
 fn validate_supports_variant_prelude(
     raw_invalid: bool,
     cond_str: &str,
+    not_depth: usize,
     label: &str,
 ) -> Result<String, CapabilityError> {
-    if raw_invalid || cond_str.trim_ascii().is_empty() {
+    if raw_invalid || crate::ecma::trim_js(cond_str).is_empty() {
         return Err(CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
@@ -260,7 +262,8 @@ fn validate_supports_variant_prelude(
             },
         ));
     }
-    let cond_tokens = tokenize(cond_str).map_err(|_| {
+    let effective = toggle_not_at_rule_prelude("supports", cond_str, not_depth);
+    let cond_tokens = tokenize(&effective).map_err(|_| {
         CapabilityError::new(
             label,
             CapabilityStatus::Unsupported {
@@ -278,16 +281,24 @@ fn validate_supports_variant_prelude(
             },
         ));
     }
-    let _ = parse_supports_condition(cond_str, SelectorProfile::Restricted).map_err(|_| {
+    let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(|_| {
+        let (reason, suggestion) = if not_depth > 0 {
+            (
+                "invalid negated `@supports` condition in `not-supports-*` variant",
+                "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
+            )
+        } else {
+            (
+                "invalid `@supports` condition in `supports-*` variant",
+                "provide a valid CSS declaration or query such as `supports-[display:flex]`",
+            )
+        };
         CapabilityError::new(
             label,
-            CapabilityStatus::Unsupported {
-                reason: "invalid `@supports` condition in `supports-*` variant",
-                suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-            },
+            CapabilityStatus::Unsupported { reason, suggestion },
         )
     })?;
-    Ok(cond_str.to_owned())
+    Ok(effective)
 }
 
 /// 统一校验并静态求值变体链上的 `@supports` 条件。
@@ -326,36 +337,25 @@ fn eval_variant_supports_depth(
                 VariantValueKind::Named => format!("supports-{}", val.value),
                 VariantValueKind::Arbitrary => format!("supports-[{}]", val.value),
             };
-            let cond_str = if let Some((raw_invalid, pre)) =
+            let effective = if let Some((raw_invalid, pre)) =
                 thresholds.take_supports_prelude(supports_cursor)
             {
-                validate_supports_variant_prelude(raw_invalid, pre, &label)?
+                validate_supports_variant_prelude(raw_invalid, pre, not_depth, &label)?
             } else {
                 let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
-                validate_supports_variant_prelude(raw_invalid, &formatted, &label)?
+                validate_supports_variant_prelude(raw_invalid, &formatted, not_depth, &label)?
             };
-            let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
-            let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
-                |_| {
-                    CapabilityError::new(
-                        label,
-                        CapabilityStatus::Unsupported {
-                            reason: "invalid negated `@supports` condition in `not-supports-*` variant",
-                            suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
-                        },
-                    )
-                },
-            )?;
             Ok(Some(matrix.evaluate_supports_css(&effective)?))
         }
         Variant::Arbitrary { selector, .. } => {
-            let trimmed = selector.trim_ascii();
-            if !starts_with_at_keyword(trimmed) {
+            let qe_owned = format_arbitrary_at_rule_qe(selector);
+            let raw_prelude = qe_owned.as_deref().unwrap_or_else(|| selector.trim_ascii());
+            if !starts_with_at_keyword(raw_prelude) {
                 return Ok(None);
             }
             let label = format!("[{selector}]");
             let (kw, params) = extract_at_rule_prelude(
-                trimmed,
+                raw_prelude,
                 &label,
                 "invalid at-rule condition in arbitrary variant",
                 "provide a valid `@media`, `@container`, or `@supports` query",
@@ -1044,19 +1044,8 @@ fn check_functional_variant(
             // 主题展开后的快照完成 `supports-*` 语法校验与静态求值；此处仅对未带快照的回退路径兜底。
             if !matches!(lookup, VariantThresholdLookup::Snapshot(_)) {
                 let (raw_invalid, formatted) = format_raw_supports_for_expansion(val);
-                let cond_str = validate_supports_variant_prelude(raw_invalid, &formatted, &label)?;
-                let effective = toggle_not_at_rule_prelude("supports", &cond_str, not_depth);
-                let _ = parse_supports_condition(&effective, SelectorProfile::Restricted).map_err(
-                    |_| {
-                        CapabilityError::new(
-                            label,
-                            CapabilityStatus::Unsupported {
-                                reason: "invalid negated `@supports` condition in `not-supports-*` variant",
-                                suggestion: "wrap compound conditions in parentheses such as `not-supports-[((display:flex)_and_(color:red))]`",
-                            },
-                        )
-                    },
-                )?;
+                let _ =
+                    validate_supports_variant_prelude(raw_invalid, &formatted, not_depth, &label)?;
             }
             Ok(())
         }
@@ -1117,9 +1106,11 @@ fn check_arbitrary_variant(
             },
         ));
     }
-    if starts_with_at_keyword(trimmed) {
+    let qe_owned = format_arbitrary_at_rule_qe(selector);
+    let raw_prelude = qe_owned.as_deref().unwrap_or(trimmed);
+    if qe_owned.is_some() || starts_with_at_keyword(trimmed) {
         return check_single_at_rule_prelude(
-            trimmed,
+            raw_prelude,
             &format!("[{selector}]"),
             "arbitrary at-rule variant is not supported in ZenUI",
             "use supported `@media`, `@container`, or `@supports` queries",

@@ -440,14 +440,32 @@ impl VariantRegistry {
         self.entries.get(root)
     }
 
-    /// 查询某断点值（供测试或选择器编译读取）。
+    /// 查询某断点值（供测试或选择器编译读取；对齐 `Theme.resolveValue` 的 `.` → `_` 回退）。
     pub fn breakpoint_value(&self, key: &str) -> Option<&str> {
-        self.breakpoints.get(key).map(String::as_str)
+        if let Some(v) = self.breakpoints.get(key) {
+            return Some(v.as_str());
+        }
+        if key.contains('.') {
+            return self
+                .breakpoints
+                .get(&key.replace('.', "_"))
+                .map(String::as_str);
+        }
+        None
     }
 
-    /// 查询某容器断点值。
+    /// 查询某容器断点值（对齐 `Theme.resolveValue` 的 `.` → `_` 回退）。
     pub fn container_value(&self, key: &str) -> Option<&str> {
-        self.containers.get(key).map(String::as_str)
+        if let Some(v) = self.containers.get(key) {
+            return Some(v.as_str());
+        }
+        if key.contains('.') {
+            return self
+                .containers
+                .get(&key.replace('.', "_"))
+                .map(String::as_str);
+        }
+        None
     }
 
     /// 对应 `Variants.compare(a, z)`（全部 22 步判定表）。
@@ -731,14 +749,13 @@ impl VariantRegistry {
                 root,
                 value: Some(val),
                 modifier: None,
-            } if root == "min" || root == "max" => match val.kind {
-                VariantValueKind::Arbitrary => {
-                    (!val.value.contains("var(")).then_some(val.value.as_str())
-                }
-                VariantValueKind::Named => {
-                    self.breakpoints.get(val.value.as_str()).map(String::as_str)
-                }
-            },
+            } if root == "min" || root == "max" => {
+                let resolved = match val.kind {
+                    VariantValueKind::Arbitrary => val.value.as_str(),
+                    VariantValueKind::Named => self.breakpoint_value(&val.value)?,
+                };
+                (!resolved.is_empty() && !resolved.contains("var(")).then_some(resolved)
+            }
             _ => None,
         }
     }
@@ -750,14 +767,13 @@ impl VariantRegistry {
                 root,
                 value: Some(val),
                 ..
-            } if root == "@" || root == "@min" || root == "@max" => match val.kind {
-                VariantValueKind::Arbitrary => {
-                    (!val.value.contains("var(")).then_some(val.value.as_str())
-                }
-                VariantValueKind::Named => {
-                    self.containers.get(val.value.as_str()).map(String::as_str)
-                }
-            },
+            } if root == "@" || root == "@min" || root == "@max" => {
+                let resolved = match val.kind {
+                    VariantValueKind::Arbitrary => val.value.as_str(),
+                    VariantValueKind::Named => self.container_value(&val.value)?,
+                };
+                (!resolved.is_empty() && !resolved.contains("var(")).then_some(resolved)
+            }
             _ => None,
         }
     }

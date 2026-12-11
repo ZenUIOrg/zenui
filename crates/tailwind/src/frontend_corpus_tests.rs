@@ -514,9 +514,8 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
     for cand in [
         "sm:p-4",
         "min-sm:p-4",
+        "max-sm:p-4",
         "tablet:p-4",
-        "min-tablet:p-4",
-        "max-tablet:p-4",
         "not-tablet:p-4",
         "bad:p-4",
         "@md:p-4",
@@ -539,6 +538,17 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
                 .check_capability(CapabilityMatrix::CURRENT)
                 .is_err(),
             "standalone CompiledCandidate::check_capability must match compile_checked and reject `{cand}`"
+        );
+    }
+    // Tailwind 4.3.5 对 `min-*`/`max-*` 命名断点同样应用 `!h || h.includes("var(")` 拒绝规则。
+    for var_func in ["min-tablet:p-4", "max-tablet:p-4"] {
+        assert!(
+            bad_ds.compile_candidate(var_func).is_none(),
+            "functional breakpoint resolving to var() must return None: `{var_func}`"
+        );
+        assert_eq!(
+            bad_ds.compile_checked(var_func, CapabilityMatrix::CURRENT),
+            Ok(None)
         );
     }
 
@@ -1083,6 +1093,236 @@ fn post_split_arbitrary_property_balance_crlf_decoding_and_not_container_ast_par
             ds.compile_checked(err_not, CapabilityMatrix::CURRENT)
                 .is_err(),
             "non-JS-whitespace / form-feed container prelude `{err_not:?}` must fail closed in CURRENT"
+        );
+    }
+}
+
+#[test]
+fn arbitrary_at_rule_qe_trim_not_supports_order_supports_ast_and_named_var_thresholds() {
+    use zenui_style::cascade::CapabilityStatus;
+
+    let mut ds = DesignSystem::new();
+
+    // 1. 任意 at-rule 在 `not_depth == 0` 与关键字紧贴 ECMA-262 空白时与 Tailwind `Qe()` 保持一致。
+    for active in [
+        "[@media_\u{00A0}(width>=1px)]:p-4",
+        "[@media_\u{FEFF}(width>=1px)]:p-4",
+        "[@media_(width>=1px)\u{00A0}]:p-4",
+        "[@container_\u{00A0}(width>=1px)]:p-4",
+        "[@container_\u{FEFF}(width>=1px)]:p-4",
+        "[@supports_\u{00A0}(display:flex)]:p-4",
+        "[@supports_\u{FEFF}(display:flex)]:p-4",
+        "[@supports_(display:flex)\u{00A0}]:p-4",
+        "[@media\u{00A0}(width>=1px)]:p-4",
+        "not-[@media\u{00A0}(width>=1px)]:p-4",
+        "[@media\u{00A0}_(width>=1px)]:p-4",
+        "not-[@media\u{00A0}_(width>=1px)]:p-4",
+        "[@container\u{00A0}(width>=1px)]:p-4",
+        "not-[@container\u{00A0}(width>=1px)]:p-4",
+        "[@supports\u{00A0}(display:flex)]:p-4",
+        "[@supports/*x*/(display:flex)]:p-4",
+        r"[@sup\70_orts(display:flex)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(active, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("valid Qe() at-rule `{active:?}` failed CURRENT: {e:?}"))
+            .unwrap_or_else(|| panic!("valid Qe() at-rule `{active:?}` returned None"));
+        assert!(
+            !compiled.is_empty(),
+            "active at-rule `{active:?}` must retain emissions"
+        );
+    }
+    for pruned in [
+        "[@supports_\u{00A0}(display:table)]:p-4",
+        "not-[@supports\u{00A0}(display:flex)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(pruned, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("prunable Qe() at-rule `{pruned:?}` failed CURRENT: {e:?}"))
+            .unwrap_or_else(|| panic!("prunable Qe() at-rule `{pruned:?}` returned None"));
+        assert!(
+            compiled.is_empty(),
+            "false `@supports` branch `{pruned:?}` must prune cleanly"
+        );
+    }
+    for starting in [
+        "[@starting-style_\u{00A0}]:p-4",
+        "[@starting-style\u{00A0}]:p-4",
+    ] {
+        let err = ds
+            .compile_checked(starting, CapabilityMatrix::CURRENT)
+            .expect_err("`@starting-style` must remain deferred S06 in CURRENT");
+        assert!(
+            matches!(err.status, CapabilityStatus::Deferred { step: "S06", .. }),
+            "`{starting:?}` expected Deferred(S06), got {err:?}"
+        );
+    }
+    for rejected in [
+        "[@media\u{0085}(width>=1px)]:p-4",
+        "[@media_\u{0085}(width>=1px)]:p-4",
+        "supports-[\u{00A0}(display:flex)]:p-4",
+        "supports-[(display:flex)\u{00A0}]:p-4",
+        "min-[\u{00A0}40rem]:p-4",
+        "@[\u{00A0}30rem]:p-4",
+        "nth-[\u{00A0}2n+1]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(rejected, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "untrimmed non-Qe() / non-JS whitespace `{rejected:?}` must fail closed in CURRENT"
+        );
+    }
+
+    // 2. `not-supports-*` 在取反与 `trim_js` 之后再解析 `@supports` 条件语法。
+    for active in [
+        "not-supports-[not_(display:flex)_and_(color:red)]:p-4",
+        "not-supports-[not(display:flex)_and_(color:red)]:p-4",
+        "not-supports-[\u{00A0}(display:table)]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(active, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("valid negated `{active:?}` failed CURRENT: {e:?}"))
+            .unwrap_or_else(|| panic!("valid negated `{active:?}` returned None"));
+        assert!(!compiled.is_empty(), "`{active:?}` must stay active");
+    }
+    for pruned in [
+        "not-supports-[\u{00A0}(display:flex)]:p-4",
+        "not-supports-[\u{FEFF}(display:flex)]:p-4",
+        "not-supports-[(display:flex)\u{00A0}]:p-4",
+    ] {
+        let compiled = ds
+            .compile_checked(pruned, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|e| panic!("prunable negated `{pruned:?}` failed CURRENT: {e:?}"))
+            .unwrap_or_else(|| panic!("prunable negated `{pruned:?}` returned None"));
+        assert!(compiled.is_empty(), "`{pruned:?}` must prune cleanly");
+    }
+    for bad_supports in [
+        "not-not-supports-[not_(display:flex)_and_(color:red)]:p-4",
+        "supports-[not_(display:flex)_and_(color:red)]:p-4",
+        "supports-[(display:flex)\rand(color:red)]:p-4",
+        "supports-[(display:flex)\ror(color:red)]:p-4",
+        "supports-[(\rnot(display:flex))]:p-4",
+        "supports-[((display:flex)_/*_selector(*/and(color:red)/*)*/)]:p-4",
+    ] {
+        assert!(
+            ds.compile_checked(bad_supports, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "invalid `@supports` query `{bad_supports:?}` must fail closed in CURRENT"
+        );
+    }
+    let crlf_supports = ds
+        .compile_checked(
+            "supports-[(display:flex)\r\nand(color:red)]:p-4",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("CRLF supports query must pass CURRENT")
+        .expect("CRLF supports query must compile");
+    assert!(!crlf_supports.is_empty());
+    for semi_rejected in [
+        "not-supports-[display:flex;color:red]:p-4",
+        "not-supports-[not_(display:flex);color:red]:p-4",
+    ] {
+        assert!(ds.compile_candidate(semi_rejected).is_none());
+    }
+
+    // 3. 命名 `min-*`/`max-*`/`@*` 与 Tailwind 4.3.5 一致拒绝空值与 `var(`，同时支持 `.`→`_` 主题键回退。
+    let overrides = [
+        ("--breakpoint-foo", "var(--bar)"),
+        ("--breakpoint-empty", ""),
+        ("--container-foo", "var(--bar)"),
+        ("--container-empty", ""),
+        ("--breakpoint-1_5", "30rem"),
+        ("--container-2_5xl", "45rem"),
+    ];
+    for mut themed in [
+        DesignSystem::with_theme_overrides(&overrides),
+        DesignSystem::with_theme_inline_overrides(&overrides),
+    ] {
+        for static_ok in ["foo:p-4", "empty:p-4", "not-foo:p-4"] {
+            assert!(
+                themed.compile_candidate(static_ok).is_some(),
+                "static breakpoint `{static_ok}` must compile"
+            );
+            assert!(
+                themed
+                    .compile_checked(static_ok, CapabilityMatrix::CURRENT)
+                    .is_err(),
+                "non-static breakpoint length `{static_ok}` must fail closed in CURRENT"
+            );
+        }
+        let order = themed.get_class_order(&[
+            "foo:p-4",
+            "min-foo:p-4",
+            "max-foo:p-4",
+            "@foo:p-4",
+            "@min-foo:p-4",
+            "@max-foo:p-4",
+            "empty:p-4",
+            "min-empty:p-4",
+            "max-empty:p-4",
+            "@empty:p-4",
+            "not-min-foo:p-4",
+            "not-@foo:p-4",
+            "sm:p-4",
+            "md:p-4",
+        ]);
+        let rank_of = |name: &str| order.iter().find(|(c, _)| *c == name).unwrap().1;
+        assert!(rank_of("empty:p-4").unwrap() < rank_of("sm:p-4").unwrap());
+        assert!(rank_of("sm:p-4").unwrap() < rank_of("md:p-4").unwrap());
+        assert!(rank_of("md:p-4").unwrap() < rank_of("foo:p-4").unwrap());
+        for none_cls in [
+            "min-foo:p-4",
+            "max-foo:p-4",
+            "@foo:p-4",
+            "@min-foo:p-4",
+            "@max-foo:p-4",
+            "min-empty:p-4",
+            "max-empty:p-4",
+            "@empty:p-4",
+            "not-min-foo:p-4",
+            "not-@foo:p-4",
+            "1.5:p-4",
+        ] {
+            assert!(
+                themed.compile_candidate(none_cls).is_none(),
+                "`{none_cls}` must return None"
+            );
+            assert_eq!(
+                themed.compile_checked(none_cls, CapabilityMatrix::CURRENT),
+                Ok(None),
+                "`{none_cls}` must return Ok(None) in compile_checked"
+            );
+        }
+        for dot_ok in [
+            "min-1.5:p-4",
+            "max-1.5:p-4",
+            "@2.5xl:p-4",
+            "@min-2.5xl:p-4",
+            "@max-2.5xl:p-4",
+        ] {
+            assert!(
+                themed
+                    .compile_checked(dot_ok, CapabilityMatrix::CURRENT)
+                    .unwrap_or_else(|e| panic!("dot-fallback `{dot_ok}` failed CURRENT: {e:?}"))
+                    .is_some()
+            );
+        }
+    }
+
+    // 4. 注释内跨引号隐藏 `}` 保持与 Tailwind `xt()` 相同的解析面，并在 `CURRENT` 词法闭默认拒绝。
+    for hidden_brace in [
+        r#"[color:/*"*/}/*"*/]"#,
+        r#"[--x:/*"*/}/*"*/]"#,
+        r#"w-[/*"*/}/*"*/10px]"#,
+    ] {
+        assert!(
+            ds.compile_candidate(hidden_brace).is_some(),
+            "`{hidden_brace}` matches Tailwind xt() compile parity"
+        );
+        assert!(
+            ds.compile_checked(hidden_brace, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "`{hidden_brace}` must fail closed in CURRENT via CSS lexer"
         );
     }
 }

@@ -24,7 +24,7 @@ use crate::utility_capability::{
     ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup, check_ast_nodes_capability,
     check_utility_data_type_hints, check_variant_capability_ctx, eval_variant_supports,
     format_data_or_aria_attr_selector, format_raw_supports_for_expansion,
-    prune_inactive_supports_ast, variant_supports_active, variant_wraps_at_rule,
+    prune_inactive_supports_ast, split_at_rule_qe, variant_supports_active, variant_wraps_at_rule,
 };
 
 /// 单个 `DesignSystem` 实例内变体解析缓存的容量上限，防止动态类名导致无界增长。
@@ -378,26 +378,6 @@ fn expand_variant_theme_functions(
         }),
         _ => Some(variant.clone()),
     }
-}
-
-/// 对应 Tailwind 4.3.5 `Qe(e)`：从字节偏移 5 起扫描首个 `' '` / `'\t'` / `'('` 拆分
-/// `(name, params)` 并执行 ECMA-262 `trim`，同时返回原始拆分偏移供主题函数展开重建。
-fn split_at_rule_qe(selector: &str) -> Option<(&str, &str, usize)> {
-    if !selector.starts_with('@') {
-        return None;
-    }
-    let bytes = selector.as_bytes();
-    let split_at = if bytes.len() > 5 {
-        bytes[5..]
-            .iter()
-            .position(|&b| matches!(b, b' ' | b'\t' | b'('))
-            .map_or(bytes.len(), |rel| 5 + rel)
-    } else {
-        bytes.len()
-    };
-    let name = crate::ecma::trim_js(&selector[..split_at]);
-    let params = crate::ecma::trim_js(&selector[split_at..]);
-    Some((name, params, split_at))
 }
 
 fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) -> bool {

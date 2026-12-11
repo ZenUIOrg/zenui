@@ -240,7 +240,7 @@ impl FlatValueAst {
         out
     }
 
-    fn serialize_ids(&self, start_ids: &[usize], out: &mut String) {
+    pub(crate) fn serialize_ids(&self, start_ids: &[usize], out: &mut String) {
         enum Step {
             Node(usize),
             CloseParen,

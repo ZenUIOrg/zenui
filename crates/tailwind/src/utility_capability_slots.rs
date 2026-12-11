@@ -4,7 +4,10 @@ use zenui_css::lexer::{CssToken, SpannedToken, has_top_level_semicolon, tokenize
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
-use crate::candidate::{CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level};
+use crate::candidate::{
+    CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level,
+    trailing_arbitrary_value_group,
+};
 use crate::ecma::trim_js;
 use crate::order::{AstNode, VariantValue, VariantValueKind};
 use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
@@ -344,59 +347,6 @@ fn check_single_axis_tw_value(
     matrix.check_declaration_css(target_prop, val)
 }
 
-fn extract_trailing_arbitrary(stem: &str) -> Option<&str> {
-    let (open, close) = if stem.ends_with(']') {
-        (b'[', b']')
-    } else if stem.ends_with(')') {
-        (b'(', b')')
-    } else {
-        return None;
-    };
-    // 与 `candidate::is_single_bracket_group` 对齐的前向扫描：跟踪引号与反斜杠转义，
-    // 防止引号内或转义后的 `]`/`[` 破坏深度配对而绕过数据类型门禁。
-    let bytes = stem.as_bytes();
-    let mut in_quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    let mut group_start: Option<usize> = None;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            in_quote = Some(b);
-            continue;
-        }
-        if b == open {
-            if depth == 0 {
-                group_start = Some(idx);
-            }
-            depth += 1;
-        } else if b == close {
-            if depth == 0 {
-                return None;
-            }
-            depth -= 1;
-            if depth == 0 && idx + 1 == bytes.len() {
-                let start = group_start?;
-                return (start > 0 && bytes[start - 1] == b'-').then_some(&stem[start..]);
-            }
-        }
-    }
-    None
-}
-
 /// 校验任意值（含 `[type:val]` 与 `(type:--var)` 简写）的显式数据类型提示是否与实际承载该值的目标属性匹配。
 pub(crate) fn check_utility_data_type_hints(
     utility: &UtilityCandidate,
@@ -405,7 +355,7 @@ pub(crate) fn check_utility_data_type_hints(
     let UtilityCandidate::Utility { stem, .. } = utility else {
         return Ok(());
     };
-    let Some(arb_slice) = extract_trailing_arbitrary(stem) else {
+    let Some(arb_slice) = trailing_arbitrary_value_group(stem) else {
         return Ok(());
     };
     let Some(CandidateValue::Arbitrary {
@@ -681,6 +631,37 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
     std::borrow::Cow::Owned(out)
 }
 
+/// 对应 Tailwind 4.3.5 `Qe(e)`：从 UTF-16 码元偏移 5 起扫描首个 `' '` / `'\t'` / `'('` 拆分
+/// `(name, params)` 并对两侧执行 ECMA-262 `trim_js`，同时返回原始 UTF-8 拆分偏移供主题函数展开重建。
+pub(crate) fn split_at_rule_qe(selector: &str) -> Option<(&str, &str, usize)> {
+    if !selector.starts_with('@') {
+        return None;
+    }
+    let mut utf16_idx = 0usize;
+    let mut split_at = selector.len();
+    for (byte_idx, ch) in selector.char_indices() {
+        if utf16_idx >= 5 && matches!(ch, ' ' | '\t' | '(') {
+            split_at = byte_idx;
+            break;
+        }
+        utf16_idx += ch.len_utf16();
+    }
+    let name = trim_js(&selector[..split_at]);
+    let params = trim_js(&selector[split_at..]);
+    Some((name, params, split_at))
+}
+
+/// 将任意 `[@...]` 变体按 Tailwind 4.3.5 `Qe(selector)` 序列化格式重建为规范前奏文本，
+/// 使编译与能力门禁共用同一 ECMA-262 `trim_js` 拆分真源（同时保留 CSS 注释/转义词法识别）。
+pub(crate) fn format_arbitrary_at_rule_qe(selector: &str) -> Option<String> {
+    let (name, params, _) = split_at_rule_qe(selector)?;
+    if params.is_empty() {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{name} {params}"))
+    }
+}
+
 /// 对应 Tailwind 4.3.5 `not` 复合变体的 at-rule 前奏取反变换：
 /// 按 `not_depth` 逐层切换 `@media`/`@supports` 的前导 `not ` 或 `@container` 的 `<name>? not (...)`，
 /// 使 `not-[@media(width>=1px)_and_(height>=1px)]`、`not-supports-[(a)_and_(b)]` 与会被展开为非法
@@ -797,104 +778,35 @@ pub(crate) fn starts_with_supports_fn_or_paren(s: &str) -> bool {
     crate::ecma::trim_js_start(rest).starts_with('(')
 }
 
-/// 对应 Tailwind 4.3.5 `supports` 变体的词法运算符规范化：
-/// 仅在非引号/非注释/`selector(...)` 之外按值解析器词边界跟踪前向 `word_start`，
-/// 把紧贴 `(` 的独立逻辑运算符 `and(` / `or(` / `not(` 规范化为 ` and (` / ` or (` / ` not (`。
-///
-/// 引号字符串、非引号 `\` 转义对与 `;` 均不截断当前词，确保 `foo\(and(1)`、`foo\ and(1)`、
-/// `""and(1)` 与 `a;and(1)` 保持字面不被误拆。
+/// 对应 Tailwind 4.3.5 `supports` 变体的 `Y(m)`/`B(h)` 运算符规范化：
+/// 经 `FlatValueAst` 遍历全部函数节点，跳过 `selector(...)` 子树，把独立函数 `and(` / `or(` /
+/// `not(` 改写为 ` and (` / ` or (` / ` not (`；未改写时按上游 `f ? B(h) : m` 原样返回。
 pub(crate) fn normalize_supports_condition_operators(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut out = String::with_capacity(raw.len() + 8);
-    let mut word_start = 0usize;
-    let mut selector_skip_depth = 0usize;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            out.push(ch);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            let q = ch;
-            out.push(ch);
-            i += 1;
-            while i < chars.len() {
-                let c = chars[i];
-                out.push(c);
-                if c == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    out.push(chars[i]);
-                } else if c == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
+    let mut ast = FlatValueAst::parse(raw, UnmatchedCloseParen::DiscardWordAndParen);
+    let mut changed = false;
+    let mut work: Vec<usize> = ast.roots.iter().rev().copied().collect();
+    while let Some(id) = work.pop() {
+        if let FlatValueNode::Function {
+            value, children, ..
+        } = &mut ast.nodes[id]
+        {
+            if value == "selector" {
+                continue;
             }
-            continue;
-        }
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
-            out.push('/');
-            out.push('*');
-            i += 2;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                    break;
-                }
-                out.push(chars[i]);
-                i += 1;
+            if matches!(value.as_str(), "and" | "or" | "not") {
+                changed = true;
+                *value = format!(" {value} ");
             }
-            if selector_skip_depth == 0 {
-                word_start = out.len();
+            for &cid in children.iter().rev() {
+                work.push(cid);
             }
-            continue;
         }
-        if selector_skip_depth > 0 {
-            if ch == '(' {
-                selector_skip_depth += 1;
-            } else if ch == ')' {
-                selector_skip_depth -= 1;
-            }
-            out.push(ch);
-            if selector_skip_depth == 0 {
-                word_start = out.len();
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '(' {
-            let fn_name = &out[word_start..];
-            if fn_name == "selector" {
-                selector_skip_depth = 1;
-                out.push('(');
-            } else if matches!(fn_name, "and" | "or" | "not") {
-                let kw = fn_name.to_owned();
-                out.truncate(word_start);
-                out.push(' ');
-                out.push_str(&kw);
-                out.push_str(" (");
-            } else {
-                out.push('(');
-            }
-            word_start = out.len();
-            i += 1;
-            continue;
-        }
-        out.push(ch);
-        if matches!(
-            ch,
-            '/' | ':' | ',' | '=' | '>' | '<' | ')' | ' ' | '\t' | '\n' | '\r'
-        ) {
-            word_start = out.len();
-        }
-        i += 1;
     }
+    if !changed {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    ast.serialize_into(&mut out);
     out
 }
 
@@ -939,7 +851,7 @@ pub(crate) fn format_data_or_aria_attr_selector(root: &str, val: &VariantValue) 
 /// `/^[\w-]*\s*\(/` 包装判定与逻辑运算符规范化，返回 `(raw_invalid, formatted_prelude)`。
 pub(crate) fn format_raw_supports_for_expansion(val: &VariantValue) -> (bool, String) {
     let raw = val.value.as_str();
-    if raw.trim_ascii().is_empty() {
+    if trim_js(raw).is_empty() {
         return (true, String::new());
     }
     let raw_invalid = match tokenize(raw) {
@@ -1004,8 +916,9 @@ pub(crate) fn has_unbalanced_or_top_level_semi(tokens: &[SpannedToken]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::{
-        format_data_or_aria_attr_selector, normalize_supports_condition_operators,
-        quote_attr_value, toggle_not_at_rule_prelude,
+        format_arbitrary_at_rule_qe, format_data_or_aria_attr_selector,
+        normalize_supports_condition_operators, quote_attr_value, split_at_rule_qe,
+        toggle_not_at_rule_prelude,
     };
     use crate::order::{VariantValue, VariantValueKind};
 
@@ -1091,6 +1004,70 @@ mod tests {
         assert_eq!(
             normalize_supports_condition_operators("(--x:/*and(1)*/1)"),
             "(--x:/*and(1)*/1)"
+        );
+        // 裸 `\r` 不是 `Y()` 分隔符；`/* selector(*/...` 在 `Y()` 中形成被跳过的 `selector` 子树。
+        assert_eq!(
+            normalize_supports_condition_operators("(display:flex)\rand(color:red)"),
+            "(display:flex)\rand(color:red)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(display:flex)\ror(color:red)"),
+            "(display:flex)\ror(color:red)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(\rnot(display:flex))"),
+            "(\rnot(display:flex))"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators(
+                "((display:flex) /* selector(*/and(color:red)/*)*/)"
+            ),
+            "((display:flex) /* selector(*/and(color:red)/*)*/)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("((display:flex) /* and(color:red) */)"),
+            "((display:flex) /*  and (color:red) */)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("(display:flex)\r\nand(color:red)"),
+            "(display:flex)\n and (color:red)"
+        );
+        assert_eq!(
+            normalize_supports_condition_operators("not(not(display:flex))"),
+            " not ( not (display:flex))"
+        );
+    }
+
+    #[test]
+    fn splits_and_formats_arbitrary_at_rules_matching_tailwind_qe() {
+        assert_eq!(
+            format_arbitrary_at_rule_qe("@media\u{00A0}(width>=1px)").as_deref(),
+            Some("@media (width>=1px)")
+        );
+        assert_eq!(
+            format_arbitrary_at_rule_qe("@media \u{FEFF}(width>=1px)").as_deref(),
+            Some("@media (width>=1px)")
+        );
+        assert_eq!(
+            format_arbitrary_at_rule_qe("@media\u{0085}(width>=1px)").as_deref(),
+            Some("@media\u{0085} (width>=1px)")
+        );
+        assert_eq!(
+            format_arbitrary_at_rule_qe("@starting-style\u{00A0}").as_deref(),
+            Some("@starting-style")
+        );
+        assert_eq!(
+            format_arbitrary_at_rule_qe("@supports/*x*/(display:flex)").as_deref(),
+            Some("@supports/*x*/ (display:flex)")
+        );
+        // 非 ASCII 字符在 UTF-16 偏移 5 之前时仍按码元数推进，避免 UTF-8 字节误切。
+        assert_eq!(
+            split_at_rule_qe("@éé(x)"),
+            Some(("@éé(x)", "", "@éé(x)".len()))
+        );
+        assert_eq!(
+            split_at_rule_qe("@éééé(x)"),
+            Some(("@éééé", "(x)", "@éééé".len()))
         );
     }
 

@@ -148,6 +148,15 @@ const INLINE_THEME = [
   ['--shadow', '0 2px 4px red'],
 ]
 
+const VAR_THEME = [
+  ['--breakpoint-foo', 'var(--bar)'],
+  ['--breakpoint-empty', ''],
+  ['--container-foo', 'var(--bar)'],
+  ['--container-empty', ''],
+  ['--breakpoint-1_5', '30rem'],
+  ['--container-2_5xl', '45rem'],
+]
+
 function parseArgs(argv) {
   const args = { check: false }
   for (let index = 0; index < argv.length; index += 1) {
@@ -203,6 +212,7 @@ async function buildThemes(tailwind) {
     minimal: `@import "tailwindcss" source(none);\n@theme {\n  --*: initial;\n${MINIMAL_THEME.map(([k, v]) => `  ${k}: ${v};`).join('\n')}\n}`,
     overrides: `@import "tailwindcss" source(none);\n${formatThemeBlock(OVERRIDE_THEME)}`,
     'inline-theme': `@import "tailwindcss" source(none);\n${formatThemeBlock(INLINE_THEME, 'inline')}`,
+    'var-theme': `@import "tailwindcss" source(none);\n${formatThemeBlock(VAR_THEME)}`,
   }
   const out = {}
   for (const [name, css] of Object.entries(specs)) {
@@ -819,6 +829,9 @@ const ORDER_VECTORS = [
   ['default', 'data-[step=1]:p-4 data-[state=hello_world]:p-4 data-[foo=123_i]:p-4 data-[foo=bar=baz]:p-4 data-[foo=]:p-4'],
   ['default', 'aria-[valuenow=50]:p-4 aria-[label=Close_dialog]:p-4 group-data-[step=1]:p-4 not-data-[step=1]:p-4'],
   ['default', 'aria-checked:p-4 aria-[checked]:p-4 aria-[checked=true]:p-4'],
+  // `not-supports-*` 取反后解析、`Y()` 注释内 `selector(` 与命名 `var(`/空值/小数点回退断点排序
+  ['default', 'not-supports-[not_(display:flex)_and_(color:red)]:p-4 not-supports-[not(display:flex)_and_(color:red)]:p-4 supports-[((display:flex)_/*_selector(*/and(color:red)/*)*/)]:p-4'],
+  ['var-theme', 'foo:p-4 min-foo:p-4 max-foo:p-4 @foo:p-4 @min-foo:p-4 @max-foo:p-4 empty:p-4 min-empty:p-4 @empty:p-4 min-1.5:p-4 @2.5xl:p-4 1.5:p-4 1_5:p-4 sm:p-4'],
 ]
 
 const COMPILE_SEQ_VECTORS = [
