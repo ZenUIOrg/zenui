@@ -443,13 +443,13 @@ fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
             None
         }
         compiled
-            .emissions
+            .emissions()
             .iter()
             .find_map(|em| find_decl(&em.nodes, prop))
             .unwrap_or_else(|| {
                 panic!(
                     "candidate `{cand}` missing `{prop}`: {:?}",
-                    compiled.emissions
+                    compiled.emissions()
                 )
             })
     };
@@ -506,10 +506,12 @@ fn theme_default_border_width_and_color_namespaces_match_tailwind_v4() {
 fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths() {
     let mut bad_ds = DesignSystem::with_theme_overrides(&[
         ("--breakpoint-sm", "bogus"),
+        ("--breakpoint-xl", "var(--bp)"),
         ("--breakpoint-tablet", "var(--bp)"),
         ("--breakpoint-bad", "bogus"),
         ("--container-md", "bogus"),
         ("--container-box", "10cqw"),
+        ("--container-varc", "var(--cq)"),
     ]);
     for cand in [
         "sm:p-4",
@@ -540,11 +542,35 @@ fn custom_theme_named_breakpoint_and_container_variants_enforce_static_lengths()
             "standalone CompiledCandidate::check_capability must match compile_checked and reject `{cand}`"
         );
     }
-    // Tailwind 4.3.5 对 `min-*`/`max-*` 命名断点同样应用 `!h || h.includes("var(")` 拒绝规则。
-    for var_func in ["min-tablet:p-4", "max-tablet:p-4"] {
+    // Tailwind 4.3.5 非对称行为：静态断点允许 `var()` 编译（`FULL_CASCADE` 通过、`CURRENT` 拒），
+    // 而功能断点与 `@*` 容器断点遇 `var()` 直接返回 `None`。
+    for var_static in ["tablet:p-4", "xl:p-4"] {
+        assert!(
+            bad_ds
+                .compile_checked(var_static, CapabilityMatrix::FULL_CASCADE)
+                .unwrap()
+                .is_some(),
+            "static breakpoint resolving to var() must compile in FULL_CASCADE: `{var_static}`"
+        );
+        assert!(
+            bad_ds
+                .compile_checked(var_static, CapabilityMatrix::CURRENT)
+                .is_err(),
+            "static breakpoint resolving to var() must fail CURRENT: `{var_static}`"
+        );
+    }
+    for var_func in [
+        "min-tablet:p-4",
+        "max-tablet:p-4",
+        "min-xl:p-4",
+        "max-xl:p-4",
+        "@varc:p-4",
+        "@min-varc:p-4",
+        "@max-varc:p-4",
+    ] {
         assert!(
             bad_ds.compile_candidate(var_func).is_none(),
-            "functional breakpoint resolving to var() must return None: `{var_func}`"
+            "functional breakpoint/container resolving to var() must return None: `{var_func}`"
         );
         assert_eq!(
             bad_ds.compile_checked(var_func, CapabilityMatrix::CURRENT),
@@ -861,7 +887,7 @@ fn inner_whitespace_in_arbitrary_properties_values_shorthands_and_modifiers() {
         assert!(
             has_decl,
             "candidate `{cls}` expected `{expected_prop}: {expected_val:?}`, got {:?}",
-            compiled.emissions
+            compiled.emissions()
         );
     }
 
@@ -1028,7 +1054,7 @@ fn post_split_arbitrary_property_balance_crlf_decoding_and_not_container_ast_par
         assert!(
             has_decl,
             "CRLF candidate `{cls}` expected `{expected_prop}: {expected_val:?}`, got {:?}",
-            compiled.emissions
+            compiled.emissions()
         );
     }
     // CSS 字符串字面量内的未转义换行触发 `<bad-string-token>`（可引发分号逃逸），解析期闭默认拒绝。
@@ -1042,7 +1068,7 @@ fn post_split_arbitrary_property_balance_crlf_decoding_and_not_container_ast_par
         .compile_candidate("data-[foo=a\r\nb]:p-4")
         .expect("data-[foo=a\\r\\nb]:p-4 must compile");
     assert!(matches!(
-        data_crlf.candidate.variants.as_slice(),
+        data_crlf.candidate().variants.as_slice(),
         [Variant::Functional {
             root,
             value: Some(VariantValue {

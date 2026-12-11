@@ -254,7 +254,7 @@ fn passes_all_135_reference_vectors_across_all_8_scopes() {
                 let compiled = ds
                     .compile_candidate(row.a)
                     .unwrap_or_else(|| panic!("row {idx}: `{}` failed to compile", row.a));
-                let sort = &compiled.emissions[0].property_sort;
+                let sort = &compiled.emissions()[0].property_sort;
                 let order_str = sort
                     .order
                     .iter()
@@ -559,7 +559,7 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                     let mut actual_props = BTreeSet::new();
                     let mut actual_decls: Vec<(String, bool, zenui_css::value::CssValue)> =
                         Vec::new();
-                    for em in &compiled.emissions {
+                    for em in compiled.emissions() {
                         collect_ast_std_properties(&em.nodes, &mut actual_props);
                         collect_ast_std_decls(&em.nodes, &mut actual_decls);
                     }
@@ -609,7 +609,7 @@ fn cross_validates_all_614_corpus_entries_for_css_parsing_class_order_specificit
                             ));
                         }
                     }
-                    for em in &compiled.emissions {
+                    for em in compiled.emissions() {
                         check_ast_decls_parseable(
                             &em.nodes,
                             &format!("{id} `{cls}`"),

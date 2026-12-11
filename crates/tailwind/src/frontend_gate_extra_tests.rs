@@ -188,15 +188,13 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
     let decl_pairs = |ds: &mut DesignSystem, cls: &str| -> Vec<(String, String)> {
         ds.compile_candidate(cls)
             .unwrap_or_else(|| panic!("`{cls}` should compile"))
-            .emissions
-            .into_iter()
-            .flat_map(|em| em.nodes)
+            .all_nodes()
             .filter_map(|n| match n {
                 AstNode::Declaration {
                     property,
                     value: Some(v),
                     ..
-                } => Some((property, v)),
+                } => Some((property.clone(), v.clone())),
                 _ => None,
             })
             .collect()

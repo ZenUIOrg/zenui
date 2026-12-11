@@ -354,7 +354,7 @@ fn all_3747_tailwind_4_3_5_utility_parity_vectors_match_zero_diff() {
         };
         let actual = match vec.scope {
             "static" | "functional" | "theme" => match ds.compile_candidate(vec.input) {
-                Some(compiled) => format_emissions(&compiled.emissions),
+                Some(compiled) => format_emissions(compiled.emissions()),
                 None => "NONE".to_owned(),
             },
             "order" => {
@@ -468,23 +468,23 @@ fn variant_rtl_short_circuit_paren_shorthand_before_after_and_js_whitespace_matc
 
     // 3. `before:`/`after:` 补齐 `AtRoot(@property --tw-content)` 与非 important `content: var(--tw-content)`。
     let before_p4 = ds.compile_candidate("before:p-4").unwrap();
-    let before_p4_fmt = format_nodes(&before_p4.emissions[0].nodes);
+    let before_p4_fmt = format_nodes(&before_p4.emissions()[0].nodes);
     assert!(before_p4_fmt.contains(
         r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);"#
     ));
     let before_p4_imp = ds.compile_candidate("before:p-4!").unwrap();
-    let before_p4_imp_fmt = format_nodes(&before_p4_imp.emissions[0].nodes);
+    let before_p4_imp_fmt = format_nodes(&before_p4_imp.emissions()[0].nodes);
     assert!(before_p4_imp_fmt.contains(
         r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);padding:calc(var(--spacing) * 4) !important"#
     ));
     let before_content = ds.compile_candidate(r#"before:content-["x"]"#).unwrap();
-    let before_content_fmt = format_nodes(&before_content.emissions[0].nodes);
+    let before_content_fmt = format_nodes(&before_content.emissions()[0].nodes);
     assert_eq!(
         before_content_fmt,
         r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});--tw-content:"x";content:var(--tw-content)"#
     );
     let before_content_imp = ds.compile_candidate(r#"before:content-["x"]!"#).unwrap();
-    let before_content_imp_fmt = format_nodes(&before_content_imp.emissions[0].nodes);
+    let before_content_imp_fmt = format_nodes(&before_content_imp.emissions()[0].nodes);
     assert_eq!(
         before_content_imp_fmt,
         r#"at-root(--tw-content{syntax:"*";inherits:false;initial-value:""});content:var(--tw-content);--tw-content:"x" !important;content:var(--tw-content) !important"#
@@ -511,14 +511,14 @@ fn variant_rtl_short_circuit_paren_shorthand_before_after_and_js_whitespace_matc
         .compile_candidate("bg-red-500/[\u{00A0}0.5\u{00A0}]")
         .unwrap();
     assert_eq!(
-        format_nodes(&nbsp_bg.emissions[0].nodes),
+        format_nodes(&nbsp_bg.emissions()[0].nodes),
         "background-color:color-mix(in oklab, var(--color-red-500) 50%, transparent)"
     );
     let nbsp_alpha = ds
         .compile_candidate("bg-[--alpha(var(--c)\u{00A0}/\u{00A0}0.5)]")
         .unwrap();
     assert_eq!(
-        format_nodes(&nbsp_alpha.emissions[0].nodes),
+        format_nodes(&nbsp_alpha.emissions()[0].nodes),
         "background-color:color-mix(in oklab, var(--c) 50%, transparent)"
     );
 }

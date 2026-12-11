@@ -1399,3 +1399,102 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
             .is_none()
     );
 }
+
+#[test]
+fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_variants() {
+    use zenui_style::cascade::CapabilityStatus;
+
+    let cur = CapabilityMatrix::CURRENT;
+    let sv = |r: &str| Variant::Static { root: r.into() };
+    let cv = |r: &str, v: Variant| Variant::Compound {
+        root: r.into(),
+        variant: Arc::new(v),
+        modifier: None,
+    };
+    let mut ds = DesignSystem::new();
+    let pv = |ds: &mut DesignSystem, s: &str| ds.parse_variant(s).unwrap().clone();
+    let (starting, sup_table, sup_flex, hover, before) = (
+        pv(&mut ds, "[@starting-style]"),
+        pv(&mut ds, "supports-[display:table]"),
+        pv(&mut ds, "supports-[display:flex]"),
+        pv(&mut ds, "hover"),
+        pv(&mut ds, "before"),
+    );
+    let bad_sup = Variant::Functional {
+        root: "supports".into(),
+        value: Some(VariantValue {
+            kind: VariantValueKind::Arbitrary,
+            value: "display:flex)and(color:red".into(),
+        }),
+        modifier: None,
+    };
+
+    // 1. 替换 `md:p-4` 的 `variants[0]` 不得复用旧 `md` 下标快照。
+    let mut c = ds.compile_candidate("md:p-4").unwrap();
+    c.candidate.variants = vec![starting.clone()];
+    assert!(matches!(
+        c.check_capability(cur).unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S06", .. }
+    ));
+    c.candidate.variants = vec![sup_table];
+    assert!(!c.supports_active(cur));
+    c.candidate.variants = vec![bad_sup];
+    assert!(c.check_capability(cur).is_err());
+
+    // 2. 反向绕过：死/活动 `@supports` 替换为其他变体不得误短路或放行条件 `container-type`。
+    let mut c = ds
+        .compile_candidate("supports-[display:table]:p-4")
+        .unwrap();
+    c.candidate.variants = vec![hover.clone()];
+    assert!(c.supports_active(cur) && c.check_capability(cur).is_ok());
+    c.candidate.variants = vec![starting];
+    assert!(c.check_capability(cur).is_err());
+
+    let mut c = ds
+        .compile_candidate("supports-[display:table]:m-4")
+        .unwrap();
+    c.candidate.variants = vec![sup_flex];
+    assert!(matches!(
+        c.check_capability(cur).unwrap_err().status,
+        CapabilityStatus::Deferred { step: "S02", .. }
+    ));
+    let mut c = ds
+        .compile_candidate("supports-[display:flex]:@container")
+        .unwrap();
+    c.candidate.variants = vec![hover.clone()];
+    assert!(c.check_capability(cur).is_err());
+
+    // 3. 插入/删除/重排：`Variant` 键控快照对调序免疫，插入/暴露非法变体闭默认拒。
+    let mut c = ds.compile_candidate("md:hover:p-4").unwrap();
+    c.candidate.variants.swap(0, 1);
+    assert!(c.check_capability(cur).is_ok());
+    c.candidate.variants.insert(0, before);
+    assert!(c.check_capability(cur).is_err());
+    let mut c = ds
+        .compile_candidate("supports-[display:table]:before:p-4")
+        .unwrap();
+    c.candidate.variants.remove(0);
+    assert!(c.check_capability(cur).is_err());
+    let mut themed = DesignSystem::with_theme_overrides(&[("--sq", "(display: flex)")]);
+    let mut c = themed
+        .compile_candidate("not-supports-[--theme(--sq)]:hover:p-4")
+        .unwrap();
+    c.candidate.variants.swap(0, 1);
+    assert!(!c.supports_active(cur));
+
+    // 4. 未入快照断点、未知静态/复合变体一律闭默认拒；内置非断点静态变体保持通过。
+    let mut p4 = ds.compile_candidate("p-4").unwrap();
+    for v in [
+        sv("sm"),
+        sv("tablet"),
+        sv("bogus"),
+        cv("group", sv("md")),
+        cv("not", sv("sm")),
+        cv("bogus", hover.clone()),
+    ] {
+        p4.candidate.variants = vec![v];
+        assert!(p4.check_capability(cur).is_err());
+    }
+    p4.candidate.variants = vec![hover];
+    assert!(p4.check_capability(cur).is_ok());
+}

@@ -35,15 +35,23 @@ pub(crate) struct VariantCtx {
     pub(crate) in_selector_compound: bool,
 }
 
+fn unsupported(
+    target: impl Into<String>,
+    reason: &'static str,
+    suggestion: &'static str,
+) -> CapabilityError {
+    CapabilityError::new(target, CapabilityStatus::Unsupported { reason, suggestion })
+}
+
 /// 候选编译期从 `VariantRegistry` 与下沉管线捕获的命名断点、容器查询阈值与
-/// 逐变体下沉 at-rule 快照，使独立的 `CompiledCandidate::check_capability`
+/// 按 `Variant` 键控的下沉 at-rule 快照，使独立的 `CompiledCandidate::check_capability`
 /// 与 `DesignSystem::compile_checked` 走同一套闭默认（fail-closed）校验路径。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedVariantThresholds {
     breakpoints: Vec<(String, String)>,
     containers: Vec<(String, String)>,
-    /// 与 `CompiledCandidate.candidate.variants` 1:1 下标对齐的下沉 at-rule 快照。
-    lowered_at_rules: Vec<Option<LoweredVariantAtRule>>,
+    /// 按展示展开后的源 `Variant` 绑定的下沉 at-rule 快照，避免下标错位命中陈旧快照。
+    lowered_at_rules: Vec<(Variant, LoweredVariantAtRule)>,
 }
 
 impl ResolvedVariantThresholds {
@@ -52,8 +60,17 @@ impl ResolvedVariantThresholds {
         registry: &VariantRegistry,
         lowered_at_rules: Vec<Option<LoweredVariantAtRule>>,
     ) -> Self {
+        debug_assert_eq!(variants.len(), lowered_at_rules.len());
+        let mut bound = Vec::new();
+        for (variant, lowered) in variants.iter().zip(lowered_at_rules) {
+            if let Some(at) = lowered
+                && !bound.iter().any(|(v, _)| v == variant)
+            {
+                bound.push((variant.clone(), at));
+            }
+        }
         let mut out = Self {
-            lowered_at_rules,
+            lowered_at_rules: bound,
             ..Self::default()
         };
         for variant in variants {
@@ -62,10 +79,10 @@ impl ResolvedVariantThresholds {
         out
     }
 
-    pub(crate) fn lowered_at_rule(&self, variant_idx: usize) -> Option<&LoweredVariantAtRule> {
+    pub(crate) fn lowered_at_rule(&self, variant: &Variant) -> Option<&LoweredVariantAtRule> {
         self.lowered_at_rules
-            .get(variant_idx)
-            .and_then(Option::as_ref)
+            .iter()
+            .find_map(|(origin, at)| (origin == variant).then_some(at))
     }
 
     fn collect_variant(&mut self, variant: &Variant, registry: &VariantRegistry) {
@@ -417,9 +434,10 @@ pub(crate) fn check_lowered_at_rule_capability(
             if cq.features.len() != 1
                 || !matches!(cq.condition, Some(ContainerCondition::Feature(_)))
             {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     at.label.clone(),
-                    CapabilityStatus::Unsupported { reason, suggestion },
+                    "`@*` container variant must resolve to a single container name and single size feature (no injected compound conditions)",
+                    suggestion,
                 ));
             }
             matrix.check_container_query_css(&at.params)
@@ -436,9 +454,8 @@ pub(crate) fn eval_variant_supports(
     variant: &Variant,
     matrix: CapabilityMatrix,
     thresholds: &ResolvedVariantThresholds,
-    variant_idx: usize,
 ) -> Result<Option<bool>, CapabilityError> {
-    if let Some(lowered) = thresholds.lowered_at_rule(variant_idx) {
+    if let Some(lowered) = thresholds.lowered_at_rule(variant) {
         return eval_lowered_supports(lowered, matrix);
     }
     eval_variant_supports_fallback(variant, matrix, thresholds)
@@ -450,50 +467,75 @@ fn eval_variant_supports_fallback(
     thresholds: &ResolvedVariantThresholds,
 ) -> Result<Option<bool>, CapabilityError> {
     let mut cur = variant;
+    let mut has_not_modifier = false;
     while let Variant::Compound {
         root,
         variant: inner,
-        ..
+        modifier,
     } = cur
     {
         if root == "not" {
+            has_not_modifier |= modifier.is_some();
             cur = inner.as_ref();
             continue;
         }
         let Some(_) = eval_variant_supports_fallback(inner, matrix, thresholds)? else {
             return Ok(None);
         };
-        return Err(CapabilityError::new(
+        return Err(unsupported(
             format!("{root}-supports"),
-            CapabilityStatus::Unsupported {
-                reason: "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap `@supports` queries",
-                suggestion: "write `supports-[…]:group-hover:…` or `not-supports-[…]:…` instead",
-            },
+            "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap `@supports` queries",
+            "write `supports-[…]:group-hover:…` or `not-supports-[…]:…` instead",
         ));
     }
-    if matches!(cur, Variant::Functional { root, value: None, .. } if root == "supports") {
-        return Err(CapabilityError::new(
-            "supports:",
-            CapabilityStatus::Unsupported {
-                reason: "functional variant requires a value",
-                suggestion: "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
-            },
-        ));
+    match cur {
+        Variant::Functional {
+            root,
+            value,
+            modifier,
+        } if root == "supports" => {
+            if value.is_none() {
+                return Err(unsupported(
+                    "supports:",
+                    "functional variant requires a value",
+                    "provide a CSS declaration or `@supports` query such as `supports-[display:flex]`",
+                ));
+            }
+            if modifier.is_some() || has_not_modifier {
+                return Err(unsupported(
+                    "supports-*",
+                    "`supports-*` and `not-supports-*` do not accept a `/modifier`",
+                    "remove the `/modifier` suffix from the `supports` variant",
+                ));
+            }
+        }
+        Variant::Arbitrary { selector, relative } if selector.starts_with('@') => {
+            if *relative {
+                return Err(unsupported(
+                    format!("[{selector}]"),
+                    "relative arbitrary variants cannot contain at-rules",
+                    "use a non-relative `[@supports ...]` variant",
+                ));
+            }
+            if has_not_modifier {
+                return Err(unsupported(
+                    format!("not-[{selector}]"),
+                    "`not-*` compound variants do not accept a `/modifier`",
+                    "remove the `/modifier` suffix from `not-*`",
+                ));
+            }
+        }
+        _ => {}
     }
-    let lowered = lower_variant_at_rule(
-        variant,
-        VariantThresholdLookup::Snapshot(thresholds),
-        None,
-    )
-    .map_err(|()| {
-        CapabilityError::new(
-            "not-*",
-            CapabilityStatus::Unsupported {
-                reason: "variant cannot be wrapped by `not-*`",
-                suggestion: "place the variant at the outer level or split comma-separated queries",
-            },
-        )
-    })?;
+    let lowered =
+        lower_variant_at_rule(variant, VariantThresholdLookup::Snapshot(thresholds), None)
+            .map_err(|()| {
+                unsupported(
+                    "not-*",
+                    "variant cannot be wrapped by `not-*`",
+                    "place the variant at the outer level or split comma-separated queries",
+                )
+            })?;
     match lowered {
         Some(at) => eval_lowered_supports(&at, matrix),
         None => Ok(None),
@@ -504,10 +546,8 @@ pub(crate) fn variant_supports_active(
     variant: &Variant,
     matrix: CapabilityMatrix,
     thresholds: &ResolvedVariantThresholds,
-    variant_idx: usize,
 ) -> bool {
-    eval_variant_supports(variant, matrix, thresholds, variant_idx)
-        .is_ok_and(|opt| opt.unwrap_or(true))
+    eval_variant_supports(variant, matrix, thresholds).is_ok_and(|opt| opt.unwrap_or(true))
 }
 
 pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: CapabilityMatrix) {
@@ -556,25 +596,19 @@ pub(crate) fn check_variant_capability_ctx(
     }
     match variant {
         Variant::Static { root } => match root.as_str() {
-            "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => {
-                Err(CapabilityError::new(
-                    format!("{root}:"),
-                    CapabilityStatus::Unsupported {
-                        reason: "child/descendant `*`/`**` combinator variants cannot be wrapped inside compound variants in ZenUI",
-                        suggestion: "place `*:` / `**:` at the outer level without `group-*`/`peer-*`/`in-*`/`has-*`/`not-*`",
-                    },
-                ))
-            }
+            "*" | "**" if ctx.in_selector_compound || ctx.in_has || ctx.in_not => Err(unsupported(
+                format!("{root}:"),
+                "child/descendant `*`/`**` combinator variants cannot be wrapped inside compound variants in ZenUI",
+                "place `*:` / `**:` at the outer level without `group-*`/`peer-*`/`in-*`/`has-*`/`not-*`",
+            )),
             "before" | "after" | "placeholder" | "selection" | "first-letter" | "first-line"
             | "marker" | "file" | "backdrop" | "details-content" => {
                 check_pe(matrix, root, &format!("::{root}"))
             }
-            "visited" | "target" | "autofill" | "link" | "any-link" => Err(CapabilityError::new(
+            "visited" | "target" | "autofill" | "link" | "any-link" => Err(unsupported(
                 format!("{root}:"),
-                CapabilityStatus::Unsupported {
-                    reason: "browser navigation/autofill variants do not apply in ZenUI",
-                    suggestion: "use `data-*` attributes or supported state variants",
-                },
+                "browser navigation/autofill variants do not apply in ZenUI",
+                "use `data-*` attributes or supported state variants",
             )),
             "starting" => Err(CapabilityError::new(
                 "starting:",
@@ -584,85 +618,93 @@ pub(crate) fn check_variant_capability_ctx(
                     suggestion: None,
                 },
             )),
-            "inverted-colors" | "noscript" | "scripting" => Err(CapabilityError::new(
+            "inverted-colors" | "noscript" | "scripting" => Err(unsupported(
                 format!("{root}:"),
-                CapabilityStatus::Unsupported {
-                    reason: "unsupported `@media` feature in ZenUI",
-                    suggestion: "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
-                },
+                "unsupported `@media` feature in ZenUI",
+                "use supported media variants such as `dark:`, `motion-reduce:`, `contrast-more:`, or breakpoints",
             )),
             _ => {
-                if let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) {
-                    check_lowered_at_rule_capability(&lowered, matrix, false)?;
+                if (ctx.in_selector_compound || ctx.not_depth > 0)
+                    && lookup.breakpoint_value(root).is_some()
+                    && let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None)
+                {
+                    return check_lowered_at_rule_capability(&lowered, matrix, false);
                 }
-                Ok(())
+                if crate::tables::variant_order::get(root).is_some_and(|v| {
+                    v.kind == crate::tables::variant_order::VariantKind::Static && v.theme.is_none()
+                }) {
+                    Ok(())
+                } else {
+                    Err(unsupported(
+                        format!("{root}:"),
+                        "unknown or un-snapshotted static variant",
+                        "use a supported built-in static variant or compile theme breakpoints through `DesignSystem`",
+                    ))
+                }
             }
         },
         Variant::Compound {
             root,
-            variant,
+            variant: inner,
             modifier,
         } => {
+            if !matches!(root.as_str(), "not" | "group" | "peer" | "in" | "has") {
+                return Err(unsupported(
+                    format!("{root}-*"),
+                    "unknown compound variant root",
+                    "use `not-*`, `group-*`, `peer-*`, `in-*`, or `has-*`",
+                ));
+            }
             if let Some(m) = modifier {
                 if !matches!(root.as_str(), "group" | "peer") {
-                    return Err(CapabilityError::new(
+                    return Err(unsupported(
                         format!("{root}-*/{}", m.value),
-                        CapabilityStatus::Unsupported {
-                            reason: "only `group-*` and `peer-*` compound variants accept a `/modifier`",
-                            suggestion: "place `/modifier` on an inner `group-*`, `peer-*`, or `@*` variant instead",
-                        },
+                        "only `group-*` and `peer-*` compound variants accept a `/modifier`",
+                        "place `/modifier` on an inner `group-*`, `peer-*`, or `@*` variant instead",
                     ));
                 }
                 check_group_peer_modifier(root, &m.value)?;
             }
             if matches!(root.as_str(), "group" | "peer" | "has" | "in")
-                && variant_wraps_at_rule(variant, lookup)
+                && variant_wraps_at_rule(inner, lookup)
             {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     format!("{root}-*"),
-                    CapabilityStatus::Unsupported {
-                        reason: "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap at-rule variants (`@media`, `@container`, `@supports`, breakpoints, `dark`, etc.)",
-                        suggestion: "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*` (e.g. `md:group-hover:…`)",
-                    },
+                    "selector compound variants (`group`, `peer`, `has`, `in`) cannot wrap at-rule variants (`@media`, `@container`, `@supports`, breakpoints, `dark`, etc.)",
+                    "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*` (e.g. `md:group-hover:…`)",
                 ));
             }
             if root == "has" && ctx.in_has {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     "has-has-*",
-                    CapabilityStatus::Unsupported {
-                        reason: "nested `:has()` variants are not supported in CSS or ZenUI",
-                        suggestion: "flatten the `:has()` condition onto a single ancestor",
-                    },
+                    "nested `:has()` variants are not supported in CSS or ZenUI",
+                    "flatten the `:has()` condition onto a single ancestor",
                 ));
             }
             if matches!(root.as_str(), "group" | "peer" | "in") && (ctx.in_has || ctx.in_not) {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     format!("{root}-*"),
-                    CapabilityStatus::Unsupported {
-                        reason: "combinator variants (`group-*`/`peer-*`/`in-*`) cannot appear inside `has-*` or `not-*` in ZenUI's restricted selector profile",
-                        suggestion: "place `group-*`/`peer-*`/`in-*` outside `has-*` or `not-*`",
-                    },
+                    "combinator variants (`group-*`/`peer-*`/`in-*`) cannot appear inside `has-*` or `not-*` in ZenUI's restricted selector profile",
+                    "place `group-*`/`peer-*`/`in-*` outside `has-*` or `not-*`",
                 ));
             }
-            if crate::utility::variant_cannot_compound(variant)
-                || crate::utility::variant_has_not_over_hover(variant)
-                || crate::utility::not_rejects_comma_at_rule(root, variant)
+            if crate::utility::variant_cannot_compound(inner)
+                || crate::utility::variant_has_not_over_hover(inner)
+                || crate::utility::not_rejects_comma_at_rule(root, inner)
             {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     format!("{root}-*"),
-                    CapabilityStatus::Unsupported {
-                        reason: "variant cannot be wrapped by this compound variant",
-                        suggestion: "place the variant at the outer level or split comma-separated queries",
-                    },
+                    "variant cannot be wrapped by this compound variant",
+                    "place the variant at the outer level or split comma-separated queries",
                 ));
             }
             if root == "has"
-                && let Variant::Arbitrary { selector, .. } = variant.as_ref()
+                && let Variant::Arbitrary { selector, .. } = inner.as_ref()
             {
-                let inner = unwrap_compound_arbitrary_selector(selector);
+                let inner_sel = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
-                    &format!(":has({inner})"),
-                    &format!("has-[{inner}]"),
+                    &format!(":has({inner_sel})"),
+                    &format!("has-[{inner_sel}]"),
                     "arbitrary `:has()` variant uses an unsupported selector or combinator in ZenUI",
                     "use supported state pseudo-classes, ZenUI element names, or child/next-sibling combinators",
                     matrix,
@@ -670,12 +712,12 @@ pub(crate) fn check_variant_capability_ctx(
                 );
             }
             if root == "in"
-                && let Variant::Arbitrary { selector, .. } = variant.as_ref()
+                && let Variant::Arbitrary { selector, .. } = inner.as_ref()
             {
-                let inner = unwrap_compound_arbitrary_selector(selector);
+                let inner_sel = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
-                    &format!(":where({inner})"),
-                    &format!("in-[{inner}]"),
+                    &format!(":where({inner_sel})"),
+                    &format!("in-[{inner_sel}]"),
                     "arbitrary `in-[…]` variant uses an unsupported selector or combinator in ZenUI",
                     "use compound selectors without combinators inside `in-[…]`",
                     matrix,
@@ -683,24 +725,36 @@ pub(crate) fn check_variant_capability_ctx(
                 );
             }
             if root == "not"
-                && let Variant::Arbitrary { selector, .. } = variant.as_ref()
+                && let Variant::Arbitrary { selector, relative } = inner.as_ref()
             {
+                if *relative {
+                    return Err(unsupported(
+                        format!("not-[{selector}]"),
+                        "relative arbitrary variants are only allowed inside `has-*` or `in-*`",
+                        "use `has-[…]` or `in-[…]` for relative selectors",
+                    ));
+                }
                 if selector.starts_with('@') {
                     if ctx.in_selector_compound {
-                        return Err(CapabilityError::new(
+                        return Err(unsupported(
                             format!("not-[{selector}]"),
-                            CapabilityStatus::Unsupported {
-                                reason: "at-rule variants cannot appear inside selector compound variants (`group`, `peer`, `has`, `in`)",
-                                suggestion: "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*`",
-                            },
+                            "at-rule variants cannot appear inside selector compound variants (`group`, `peer`, `has`, `in`)",
+                            "place at-rule variants outside `group-*`/`peer-*`/`has-*`/`in-*`",
                         ));
                     }
-                    return check_arbitrary_variant(selector, matrix, ctx.in_has);
+                    let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
+                        return Err(unsupported(
+                            format!("not-[{selector}]"),
+                            "at-rule variant cannot be negated with `not-*`",
+                            "use a single `@media`, `@container`, or `@supports` query without commas",
+                        ));
+                    };
+                    return check_lowered_at_rule_capability(&lowered, matrix, false);
                 }
-                let inner = unwrap_compound_arbitrary_selector(selector);
+                let inner_sel = unwrap_compound_arbitrary_selector(selector);
                 return check_single_pseudo_selector(
-                    &format!(":not({inner})"),
-                    &format!("not-[{inner}]"),
+                    &format!(":not({inner_sel})"),
+                    &format!("not-[{inner_sel}]"),
                     "arbitrary `:not()` variant uses an unsupported selector or combinator in ZenUI",
                     "use compound selectors without combinators inside `not-[…]`",
                     matrix,
@@ -714,9 +768,16 @@ pub(crate) fn check_variant_capability_ctx(
                 in_selector_compound: ctx.in_selector_compound
                     || matches!(root.as_str(), "group" | "peer" | "has" | "in"),
             };
-            check_variant_capability_ctx(variant, matrix, next_ctx, lookup)
+            check_variant_capability_ctx(inner, matrix, next_ctx, lookup)
         }
-        Variant::Arbitrary { selector, .. } => {
+        Variant::Arbitrary { selector, relative } => {
+            if *relative {
+                return Err(unsupported(
+                    format!("[{selector}]"),
+                    "relative arbitrary variants are only allowed inside `has-*` or `in-*`",
+                    "use `has-[…]` or `in-[…]` for relative selectors",
+                ));
+            }
             check_arbitrary_variant(selector, matrix, ctx.in_has)
         }
         Variant::Functional {
@@ -939,23 +1000,19 @@ fn check_functional_variant(
     lookup: VariantThresholdLookup<'_>,
 ) -> Result<(), CapabilityError> {
     let Some(val) = value else {
-        return Err(CapabilityError::new(
+        return Err(unsupported(
             format!("{root}:"),
-            CapabilityStatus::Unsupported {
-                reason: "functional variant requires a value",
-                suggestion: "provide a valid named or arbitrary value",
-            },
+            "functional variant requires a value",
+            "provide a valid named or arbitrary value",
         ));
     };
     if let Some(m) = modifier
         && !matches!(root, "@" | "@min" | "@max")
     {
-        return Err(CapabilityError::new(
+        return Err(unsupported(
             format!("{root}-*/{}", m.value),
-            CapabilityStatus::Unsupported {
-                reason: "only `@`/`@min`/`@max` functional variants accept a `/modifier`",
-                suggestion: "remove the `/modifier` suffix from this functional variant",
-            },
+            "only `@`/`@min`/`@max` functional variants accept a `/modifier`",
+            "remove the `/modifier` suffix from this functional variant",
         ));
     }
     let label = match val.kind {
@@ -983,69 +1040,58 @@ fn check_functional_variant(
         "min" | "max" => {
             if val.kind == VariantValueKind::Named && lookup.breakpoint_value(&val.value).is_none()
             {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "unresolved theme breakpoint in `min-*`/`max-*` variant",
-                        suggestion: "define `--breakpoint-*` in theme or use an arbitrary length such as `min-[40rem]`",
-                    },
+                    "unresolved theme breakpoint in `min-*`/`max-*` variant",
+                    "define `--breakpoint-*` in theme or use an arbitrary length such as `min-[40rem]`",
                 ));
             }
             let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid breakpoint length in `min-*`/`max-*` variant",
-                        suggestion: "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
-                    },
+                    "invalid breakpoint length in `min-*`/`max-*` variant",
+                    "provide a single static CSS length such as `min-[40rem]` or `max-[640px]`",
                 ));
             };
             check_lowered_at_rule_capability(&lowered, matrix, false)
         }
         "@" | "@min" | "@max" => {
             if val.kind == VariantValueKind::Named && lookup.container_value(&val.value).is_none() {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "unresolved theme container threshold in `@*` variant",
-                        suggestion: "define `--container-*` in theme or use an arbitrary length such as `@[30rem]`",
-                    },
+                    "unresolved theme container threshold in `@*` variant",
+                    "define `--container-*` in theme or use an arbitrary length such as `@[30rem]`",
                 ));
             }
             let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid container query condition or name",
-                        suggestion: "use a single valid container name and static CSS length such as `@md/card` or `@[30rem]`",
-                    },
+                    "invalid container query condition or name",
+                    "use a single valid container name and static CSS length such as `@md/card` or `@[30rem]`",
                 ));
             };
             check_lowered_at_rule_capability(&lowered, matrix, false)
         }
         "supports" => {
             let Ok(Some(lowered)) = lower_variant_at_rule(variant, lookup, None) else {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "invalid `@supports` condition in `supports-*` variant",
-                        suggestion: "provide a valid CSS declaration or query such as `supports-[display:flex]`",
-                    },
+                    "invalid `@supports` condition in `supports-*` variant",
+                    "provide a valid CSS declaration or query such as `supports-[display:flex]`",
                 ));
             };
             check_lowered_at_rule_capability(&lowered, matrix, false)
         }
         "data" | "aria" => {
             let wrapped = format_data_or_aria_attr_selector(root, val);
-            let list = parse_selector_list(&wrapped, SelectorProfile::Restricted).map_err(|_| {
-                CapabilityError::new(
-                    label.clone(),
-                    CapabilityStatus::Unsupported {
-                        reason: "unsupported attribute selector in `data-*`/`aria-*` variant",
-                        suggestion: "use presence `[data-open]` or `=`, `~=`, `^=`, `$=`, `*=` matchers",
-                    },
-                )
-            })?;
+            let list =
+                parse_selector_list(&wrapped, SelectorProfile::Restricted).map_err(|_| {
+                    unsupported(
+                        label.clone(),
+                        "unsupported attribute selector in `data-*`/`aria-*` variant",
+                        "use presence `[data-open]` or `=`, `~=`, `^=`, `$=`, `*=` matchers",
+                    )
+                })?;
             let single_attr = list.selectors.len() == 1
                 && list.selectors[0].tail.is_empty()
                 && list.selectors[0].head.element.is_none()
@@ -1056,22 +1102,18 @@ fn check_functional_variant(
                     SimpleSelector::Attribute(_)
                 );
             if !single_attr {
-                return Err(CapabilityError::new(
+                return Err(unsupported(
                     label,
-                    CapabilityStatus::Unsupported {
-                        reason: "unsupported attribute selector in `data-*`/`aria-*` variant",
-                        suggestion: "provide a single attribute name or `name=value` condition",
-                    },
+                    "unsupported attribute selector in `data-*`/`aria-*` variant",
+                    "provide a single attribute name or `name=value` condition",
                 ));
             }
             matrix.check_selector_css(&wrapped, false)
         }
-        _ => Err(CapabilityError::new(
+        _ => Err(unsupported(
             label,
-            CapabilityStatus::Unsupported {
-                reason: "unsupported functional variant in ZenUI",
-                suggestion: "use supported state, data/aria, nth, supports, breakpoint, or container variants",
-            },
+            "unsupported functional variant in ZenUI",
+            "use supported state, data/aria, nth, supports, breakpoint, or container variants",
         )),
     }
 }

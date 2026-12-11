@@ -49,7 +49,7 @@ fn compiled_decls(ds: &mut DesignSystem, raw: &str, prop: &str) -> Vec<String> {
         .compile_candidate(raw)
         .unwrap_or_else(|| panic!("expected `{raw}` to compile"));
     let mut vals = Vec::new();
-    for em in &c.emissions {
+    for em in c.emissions() {
         collect_decls(&em.nodes, prop, &mut vals);
     }
     vals.into_iter().map(str::to_owned).collect()
@@ -59,13 +59,13 @@ fn compiled_decl(ds: &mut DesignSystem, raw: &str, prop: &str) -> String {
     let c = ds
         .compile_candidate(raw)
         .unwrap_or_else(|| panic!("expected `{raw}` to compile"));
-    c.emissions
+    c.emissions()
         .iter()
         .find_map(|em| find_decl(&em.nodes, prop))
         .unwrap_or_else(|| {
             panic!(
                 "expected `{prop}` declaration in `{raw}`: {:?}",
-                c.emissions
+                c.emissions()
             )
         })
         .to_owned()
@@ -84,7 +84,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("arbitrary @media with --theme should compile");
     assert!(matches!(
-        &media.candidate.variants[0],
+        &media.candidate().variants[0],
         Variant::Arbitrary { selector, relative: false } if selector == "@media(width>=48rem)"
     ));
 
@@ -96,7 +96,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("arbitrary @media with legacy theme() should compile");
     assert!(matches!(
-        &media_legacy.candidate.variants[0],
+        &media_legacy.candidate().variants[0],
         Variant::Arbitrary { selector, relative: false } if selector == "@media(width>=48rem)"
     ));
 
@@ -108,7 +108,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("min-[--theme(...)] should compile and pass CURRENT");
     assert!(matches!(
-        &min_v.candidate.variants[0],
+        &min_v.candidate().variants[0],
         Variant::Functional { root, value: Some(v), .. } if root == "min" && v.value == "48rem"
     ));
 
@@ -117,7 +117,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .unwrap()
         .expect("@[--theme(...)] should compile and pass CURRENT");
     assert!(matches!(
-        &container_v.candidate.variants[0],
+        &container_v.candidate().variants[0],
         Variant::Functional { root, value: Some(v), .. } if root == "@" && v.value == "24rem"
     ));
 
@@ -187,7 +187,7 @@ fn expands_theme_functions_in_variant_at_rules_and_arbitrary_opacity_modifiers()
         .compile_candidate("[&[data-x=--theme(--missing)]]:p-4")
         .expect("non-at-rule arbitrary selector must stay literal");
     assert!(matches!(
-        &non_at.candidate.variants[0],
+        &non_at.candidate().variants[0],
         Variant::Arbitrary { selector, .. } if selector == "&[data-x=--theme(--missing)]"
     ));
 
@@ -971,7 +971,7 @@ fn theme_fn_and_var_fallbacks_match_tailwind_value_ast_on_cr_comments_and_whites
         .compile_candidate("[@media(width>=\r--theme(--breakpoint-md))]:p-4")
         .expect("bare CR before --theme inside @media must stay literal");
     assert!(matches!(
-        media_cr.candidate.variants.as_slice(),
+        media_cr.candidate().variants.as_slice(),
         [crate::order::Variant::Arbitrary { selector, .. }]
             if selector == "@media(width>=\r--theme(--breakpoint-md))"
     ));

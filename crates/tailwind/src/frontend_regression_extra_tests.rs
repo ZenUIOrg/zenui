@@ -34,11 +34,11 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
             found
         }
         compiled
-            .emissions
+            .emissions()
             .iter()
             .rev()
             .find_map(|em| find_decl(&em.nodes, prop))
-            .unwrap_or_else(|| panic!("missing `{prop}` in `{cls}`: {:?}", compiled.emissions))
+            .unwrap_or_else(|| panic!("missing `{prop}` in `{cls}`: {:?}", compiled.emissions()))
     };
 
     // 1. S01 放行 `col-span-full`、`row-span-full`、`col-start-*`、颜色同名 `@container/<name>` 与新增规范 S01 工具。
@@ -361,7 +361,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
                 } if property == prop => Some(v.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.emissions))
+            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.emissions()))
     };
 
     // 1. 多字节 UTF-8 在 `shadow-[...]` 中不再于 `is_shadow_var` 触发字节切片 panic。

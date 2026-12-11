@@ -526,7 +526,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
                     if property == expected_prop && v == expected_val
             )),
             "`{cls}` should emit `{expected_prop}: {expected_val}`, got {:?}",
-            compiled.emissions
+            compiled.emissions()
         );
     }
     assert!(
@@ -586,7 +586,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
                     if property == expected_prop && v == expected_val
             )),
             "`{cls}` should emit `{expected_prop}: {expected_val}`, got {:?}",
-            compiled.emissions
+            compiled.emissions()
         );
     }
     for bad_calc_and_hint in [
@@ -725,7 +725,6 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
             &synthetic_unbalanced,
             CapabilityMatrix::CURRENT,
             &crate::utility_capability::ResolvedVariantThresholds::default(),
-            0,
         )
         .unwrap_err()
         .status,
@@ -879,4 +878,121 @@ fn non_at_byte_zero_variants_and_post_not_container_modifiers_match_tailwind() {
             .unwrap()
             .is_some()
     );
+
+    // 3. `CompiledCandidate` 只读访问器、多特性容器诊断语义与人工构造 `relative: true`/修饰符闭默认校验。
+    let ok_compiled = ds
+        .compile_checked("md:p-4", CapabilityMatrix::CURRENT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_compiled.raw(), "md:p-4");
+    assert_eq!(ok_compiled.candidate().variants.len(), 1);
+    assert_eq!(ok_compiled.emissions().len(), 1);
+
+    let multi_cq_err = ds
+        .compile_checked("@md/[card_(width>=1px)_and]:p-4", CapabilityMatrix::CURRENT)
+        .unwrap_err();
+    assert!(matches!(
+        multi_cq_err.status,
+        CapabilityStatus::Unsupported { reason, .. } if reason.contains("single size feature")
+    ));
+
+    use crate::order::{Variant, VariantModifier, VariantRegistry, VariantValue, VariantValueKind};
+    use crate::utility_capability::{
+        ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup,
+        check_variant_capability_ctx, eval_variant_supports,
+    };
+    use std::sync::Arc;
+
+    let reg = VariantRegistry::new();
+    let lookup = VariantThresholdLookup::Registry(&reg);
+    let rel_hover = Variant::Arbitrary {
+        selector: "&:hover".into(),
+        relative: true,
+    };
+    let rel_media = Variant::Arbitrary {
+        selector: "@media (width>=1px)".into(),
+        relative: true,
+    };
+    let rel_sup = Variant::Arbitrary {
+        selector: "@supports (display:table)".into(),
+        relative: true,
+    };
+    for bad_rel in [
+        rel_hover.clone(),
+        rel_media.clone(),
+        rel_sup.clone(),
+        Variant::Compound {
+            root: "not".into(),
+            variant: Arc::new(rel_hover.clone()),
+            modifier: None,
+        },
+        Variant::Compound {
+            root: "not".into(),
+            variant: Arc::new(rel_media),
+            modifier: None,
+        },
+        Variant::Compound {
+            root: "group".into(),
+            variant: Arc::new(rel_hover.clone()),
+            modifier: None,
+        },
+        Variant::Compound {
+            root: "peer".into(),
+            variant: Arc::new(rel_hover),
+            modifier: None,
+        },
+    ] {
+        assert!(
+            check_variant_capability_ctx(
+                &bad_rel,
+                CapabilityMatrix::CURRENT,
+                VariantCtx::default(),
+                lookup
+            )
+            .is_err(),
+            "synthetic relative variant `{bad_rel:?}` must fail closed outside has/in"
+        );
+    }
+    for ok_rel in ["has-[>view]:p-4", "not-has-[>view]:p-4"] {
+        assert!(
+            ds.compile_checked(ok_rel, CapabilityMatrix::CURRENT)
+                .unwrap()
+                .is_some(),
+            "`{ok_rel}` must stay accepted"
+        );
+    }
+    let empty_snap = ResolvedVariantThresholds::default();
+    let sup_with_mod = Variant::Functional {
+        root: "supports".into(),
+        value: Some(VariantValue {
+            kind: VariantValueKind::Arbitrary,
+            value: "display:table".into(),
+        }),
+        modifier: Some(VariantModifier {
+            value: "foo".into(),
+            arbitrary: false,
+        }),
+    };
+    let not_sup_with_mod = Variant::Compound {
+        root: "not".into(),
+        variant: Arc::new(Variant::Functional {
+            root: "supports".into(),
+            value: Some(VariantValue {
+                kind: VariantValueKind::Arbitrary,
+                value: "display:table".into(),
+            }),
+            modifier: None,
+        }),
+        modifier: Some(VariantModifier {
+            value: "foo".into(),
+            arbitrary: false,
+        }),
+    };
+    for bad_sup_fallback in [rel_sup, sup_with_mod, not_sup_with_mod] {
+        assert!(
+            eval_variant_supports(&bad_sup_fallback, CapabilityMatrix::CURRENT, &empty_snap)
+                .is_err(),
+            "`{bad_sup_fallback:?}` must fail closed in eval_variant_supports"
+        );
+    }
 }

@@ -355,7 +355,7 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
                 } if property == prop => Some(v.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.emissions))
+            .unwrap_or_else(|| panic!("`{cls}` missing `{prop}` in {:?}", compiled.emissions()))
     };
     assert_eq!(decl_val(&mut ds, "w-screen", "width"), "100vw");
     assert_eq!(decl_val(&mut ds, "h-screen", "height"), "100vh");

@@ -52,18 +52,20 @@ pub struct CompiledEmission {
 
 /// 单条解析并展开后的 Tailwind 候选（1:N 发射模型）。
 ///
-/// S01 PR 1 产出候选的已解析 `candidate`（含变体链与 `!important`）与全部独立规则发射
-/// `emissions`；将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports`
-/// 条件的级联装配属于 S01 后续 `resolve` 集成阶段。
+/// S01 PR 1 产出候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
+/// 字段封装为私有并经只读访问器暴露，保证公开视图与内部下沉 at-rule / 主题阈值快照始终一致。
+/// 将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配
+/// 属于 S01 后续 `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
-    pub raw: String,
+    raw: String,
     /// 解析后的候选结构（含变体链与工具主体及 `!important`）。
-    pub candidate: Candidate,
+    candidate: Candidate,
     /// 本候选展开出的全部独立发射（若 `@supports` 变体静态裁剪为死分支，则为空）。
-    pub emissions: Vec<CompiledEmission>,
-    /// 编译期从设计系统主题快照的命名断点与容器查询阈值，供 `check_capability` 闭默认校验。
+    emissions: Vec<CompiledEmission>,
+    /// 编译期从设计系统主题与下沉管线快照的命名断点、容器查询阈值与按 `Variant` 键控的 at-rule 快照，
+    /// 供 `check_capability` / `supports_active` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
 }
 
@@ -74,7 +76,8 @@ pub struct CompiledCandidate {
 pub struct OrderedEmission {
     /// 所属原始候选类名。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内；PR 2 级联下沉包裹选择器/at-rule 时须按 `.iter().rev()` 自内向外应用）。
+    /// 变体链（按书写顺序，从外到内；PR 2 级联下沉包裹选择器/at-rule 时须按 `.iter().rev()` 自内向外应用，
+    /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，须按 `applyVariant -> not -> 主题展开` 顺序下沉）。
     pub variants: Vec<Variant>,
     /// 是否携带 `!important`。
     pub important: bool,
@@ -87,6 +90,21 @@ pub struct OrderedEmission {
 }
 
 impl CompiledCandidate {
+    /// 返回原始候选类名。
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// 返回只读的已解析 [`Candidate`]（含变体链、工具主体与 `!important` 标记）。
+    pub fn candidate(&self) -> &Candidate {
+        &self.candidate
+    }
+
+    /// 返回本候选展开出的全部独立规则发射（若 `@supports` 静态裁剪为死分支，则为空切片）。
+    pub fn emissions(&self) -> &[CompiledEmission] {
+        &self.emissions
+    }
+
     /// 判断本候选展开出的发射列表是否为空（例如经 `@supports` 静态裁剪后的死分支）。
     pub fn is_empty(&self) -> bool {
         self.emissions.is_empty()
@@ -111,8 +129,7 @@ impl CompiledCandidate {
         self.candidate
             .variants
             .iter()
-            .enumerate()
-            .all(|(idx, v)| variant_supports_active(v, matrix, &self.resolved_thresholds, idx))
+            .all(|v| variant_supports_active(v, matrix, &self.resolved_thresholds))
     }
 
     /// 按给定 [`CapabilityMatrix`] 校验本候选的所有变体与各条发射声明是否允许进入生产作者面。
@@ -134,8 +151,8 @@ impl CompiledCandidate {
         }
         let mut all_supports_active = true;
         let mut has_dynamic_variant = false;
-        for (idx, variant) in self.candidate.variants.iter().enumerate() {
-            match eval_variant_supports(variant, matrix, &self.resolved_thresholds, idx)? {
+        for variant in &self.candidate.variants {
+            match eval_variant_supports(variant, matrix, &self.resolved_thresholds)? {
                 Some(active) => {
                     if !active {
                         all_supports_active = false;
@@ -150,8 +167,8 @@ impl CompiledCandidate {
             return Ok(());
         }
         let lookup = VariantThresholdLookup::Snapshot(&self.resolved_thresholds);
-        for (idx, variant) in self.candidate.variants.iter().enumerate() {
-            if let Some(lowered) = self.resolved_thresholds.lowered_at_rule(idx) {
+        for variant in &self.candidate.variants {
+            if let Some(lowered) = self.resolved_thresholds.lowered_at_rule(variant) {
                 check_lowered_at_rule_capability(lowered, matrix, true)?;
             } else {
                 check_variant_capability_ctx(variant, matrix, VariantCtx::default(), lookup)?;
@@ -298,7 +315,7 @@ fn is_valid_tailwind_attr_selector(selector: &str) -> bool {
     i == t
 }
 
-/// 为未受外层 `not-*` 包裹的条件 at-rule 变体同步刷新公开 `CompiledCandidate.candidate.variants`
+/// 为未受外层 `not-*` 包裹的条件 at-rule 变体同步刷新 [`CompiledCandidate::candidate`] 变体列表
 /// 的展示字段（不影响 `variant_cache` 排位身份；外层含 `not-*` 时原样保留已解析变体结构，
 /// 由 `ResolvedVariantThresholds::lowered_at_rule` 保存完整 post-`not` post-`Me()` 真源前奏）。
 fn apply_non_negated_display_expansion(
