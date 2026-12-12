@@ -13,8 +13,8 @@ use zenui_css::value::{
 };
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_saturate_i32, eval_angle_deg, eval_css_qty, eval_length_px,
-    eval_time_ms, format_css_number, format_css_px, format_length_percentage,
+    CalcContext, EvalQty, clamp_css_percent, css_saturate_i32, eval_css_qty, eval_length_px,
+    eval_px_percent_lp, format_css_number, format_css_px,
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
@@ -30,7 +30,7 @@ use super::property::PropertyId;
 use super::resolve_custom::reparse_substituted_value;
 use super::sheet::PropertySyntax;
 use super::shorthand::serialize_css_value_raw;
-use super::types::{ColorSchemePref, FixedPercent, FixedPx, LengthPercentage};
+use super::types::ColorSchemePref;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyntaxMultiplier {
@@ -1266,17 +1266,10 @@ fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Op
                 CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(arg, calc) {
                     Some(EvalQty::Px(px)) => format_css_px(px),
                     Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
-                    Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
-                    Some(EvalQty::PxPercent { px, pct }) => {
-                        if px.abs() < 1e-9 {
-                            format!("{}%", format_css_number(pct))
-                        } else {
-                            format_length_percentage(LengthPercentage::Calc {
-                                percent: FixedPercent::from_f64_percent(pct),
-                                px: FixedPx::from_f64_px(px),
-                            })
-                        }
+                    Some(EvalQty::Percent(p)) => {
+                        format!("{}%", format_css_number(clamp_css_percent(p, false)))
                     }
+                    Some(EvalQty::PxPercent { px, pct }) => eval_px_percent_lp(px, pct, false).1,
                     Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
                     Some(EvalQty::Number(n)) => format_css_number(n),
                     _ => serialize_css_value_raw(arg),
@@ -1339,7 +1332,10 @@ fn format_validated_syntax_value(
             Some(format_css_px(px))
         }
         PropertySyntax::Percentage => match eval_css_qty(val, calc)? {
-            EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
+            EvalQty::Percent(p) => Some(format!(
+                "{}%",
+                format_css_number(clamp_css_percent(p, false))
+            )),
             _ => None,
         },
         PropertySyntax::LengthPercentage => {
@@ -1347,17 +1343,11 @@ fn format_validated_syntax_value(
             match eval_css_qty(val, calc)? {
                 EvalQty::Px(px) => Some(format_css_px(px)),
                 EvalQty::Number(0.0) if !is_calc => Some("0px".to_owned()),
-                EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
-                EvalQty::PxPercent { px, pct } => {
-                    if px.abs() < 1e-9 {
-                        Some(format!("{}%", format_css_number(pct)))
-                    } else {
-                        Some(format_length_percentage(LengthPercentage::Calc {
-                            percent: FixedPercent::from_f64_percent(pct),
-                            px: FixedPx::from_f64_px(px),
-                        }))
-                    }
-                }
+                EvalQty::Percent(p) => Some(format!(
+                    "{}%",
+                    format_css_number(clamp_css_percent(p, false))
+                )),
+                EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp(px, pct, false).1),
                 EvalQty::DeferredMath(node) => Some(node.to_css_string()),
                 _ => None,
             }
@@ -1378,7 +1368,7 @@ fn format_validated_syntax_value(
             CssValue::Number(n)
                 if n.is_finite() && n.fract() == 0.0 && is_strict_integer_raw(raw) =>
             {
-                Some((*n as i64).to_string())
+                Some(css_saturate_i32(*n).to_string())
             }
             CssValue::Calc(_) => {
                 let n = eval_css_qty(val, calc)?.to_number()?;
@@ -1386,17 +1376,14 @@ fn format_validated_syntax_value(
             }
             _ => None,
         },
-        PropertySyntax::Angle => {
-            let d = eval_angle_deg(val, calc, false)?;
-            Some(format!("{}deg", format_css_number(d.to_f64_deg())))
-        }
-        PropertySyntax::Time => {
-            let ms = eval_time_ms(val, calc)?;
-            Some(format!(
-                "{}s",
-                format_css_number(f64::from(ms.millis()) / 1000.0)
-            ))
-        }
+        PropertySyntax::Angle => match eval_css_qty(val, calc)? {
+            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
+            _ => None,
+        },
+        PropertySyntax::Time => match eval_css_qty(val, calc)? {
+            EvalQty::Ms(ms) => Some(format!("{}s", format_css_number(ms / 1000.0))),
+            _ => None,
+        },
         PropertySyntax::Union(branches) => branches.iter().find_map(|b| {
             if matches_public_syntax_runtime(b, val, raw) {
                 format_validated_syntax_value(b, val, raw, calc, color_ctx)

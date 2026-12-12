@@ -322,7 +322,7 @@ impl EvaluatedColor {
                     None => " / none".to_owned(),
                     Some(a) => {
                         let a = a.clamp(0.0, 1.0);
-                        if (a - 1.0).abs() < 1e-4 {
+                        if (a - 1.0).abs() < 1e-12 {
                             String::new()
                         } else {
                             format!(" / {}", fmt_color_float(a))
@@ -343,7 +343,7 @@ impl EvaluatedColor {
                     None => " / none".to_owned(),
                     Some(a) => {
                         let a = a.clamp(0.0, 1.0);
-                        if (a - 1.0).abs() < 1e-4 {
+                        if (a - 1.0).abs() < 1e-12 {
                             String::new()
                         } else {
                             format!(" / {}", fmt_color_float(a))
@@ -434,7 +434,7 @@ pub(crate) const fn color_space_css_name(space: ColorSpace) -> &'static str {
         ColorSpace::A98Rgb => "a98-rgb",
         ColorSpace::ProphotoRgb => "prophoto-rgb",
         ColorSpace::Rec2020 => "rec2020",
-        ColorSpace::Xyz => "xyz",
+        ColorSpace::Xyz => "xyz-d65",
         ColorSpace::XyzD50 => "xyz-d50",
         ColorSpace::XyzD65 => "xyz-d65",
         ColorSpace::Lab => "lab",

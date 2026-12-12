@@ -287,6 +287,8 @@ pub enum AttrMatcher {
     Suffix(String),
     /// `*=` 子串匹配。
     Substring(String),
+    /// `|=` 连字符前缀匹配（精确等于或紧接 `-`）。
+    DashMatch(String),
 }
 
 /// 书写方向（供 `:dir(...)`）。
@@ -1001,10 +1003,20 @@ impl<'a> SelectorParser<'a> {
                 }
             }
             Some(CssToken::Delim('|')) => {
-                return Err(
-                    ParseError::new("attribute matcher `|=` is not supported", op_offset)
-                        .with_suggestion("use exact `=` or prefix `^=` matching"),
-                );
+                if self.profile == SelectorProfile::Restricted {
+                    return Err(ParseError::new(
+                        "attribute matcher `|=` is not supported",
+                        op_offset,
+                    )
+                    .with_suggestion("use exact `=` or prefix `^=` matching"));
+                }
+                if !matches!(self.bump().map(|t| &t.token), Some(CssToken::Delim('='))) {
+                    return Err(ParseError::new(
+                        "expected `=` after `|` in attribute selector",
+                        op_offset,
+                    ));
+                }
+                "|="
             }
             _ => {
                 return Err(ParseError::new(
@@ -1056,6 +1068,7 @@ impl<'a> SelectorParser<'a> {
             "^=" => AttrMatcher::Prefix(val),
             "$=" => AttrMatcher::Suffix(val),
             "*=" => AttrMatcher::Substring(val),
+            "|=" => AttrMatcher::DashMatch(val),
             _ => unreachable!(),
         });
         Ok(AttributeSelector {

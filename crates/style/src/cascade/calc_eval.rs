@@ -387,11 +387,6 @@ pub(crate) fn eval_angle_deg(
     eval_css_qty(value, ctx)?.to_deg()
 }
 
-/// 将 `<time>` 值求值为 [`FixedMs`]（严格拒绝裸字面量 `0` 与 `calc(0)`）。
-pub(crate) fn eval_time_ms(value: &CssValue, ctx: &CalcContext) -> Option<FixedMs> {
-    eval_css_qty(value, ctx)?.to_ms()
-}
-
 /// 将任意标量或 `calc()` [`CssValue`] 求值为 [`EvalQty`]。
 pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQty> {
     match value {
@@ -1110,6 +1105,102 @@ fn replace_scalar(template: &EvalQty, val: f64) -> EvalQty {
         EvalQty::Hz(_) => EvalQty::Hz(val),
         EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => EvalQty::Px(val),
     }
+}
+
+/// 将 CSS `<percentage>` 按 Values 4 与 Chrome 158 边界夹紧（`NaN -> 0`，有限/无穷钳制至 `±f32::MAX`）。
+pub(crate) fn clamp_css_percent(pct: f64, non_negative: bool) -> f64 {
+    let max_pct = f64::from(f32::MAX);
+    if pct.is_nan() {
+        0.0
+    } else if non_negative {
+        pct.clamp(0.0, max_pct)
+    } else {
+        pct.clamp(-max_pct, max_pct)
+    }
+}
+
+/// 将纯百分比转为保真 `LengthPercentage` 及计算值串（超出 `FixedPercent` 时使用 `PercentExact`）。
+pub(crate) fn make_percent_lp(pct: f64, non_negative: bool) -> (LengthPercentage, String) {
+    let v = clamp_css_percent(pct, non_negative);
+    let lp = if v.abs() > 214_748.0 {
+        MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(v)))
+            .map(LengthPercentage::Math)
+            .unwrap_or_else(|| LengthPercentage::Percent(FixedPercent::from_f64_percent(v)))
+    } else {
+        LengthPercentage::Percent(FixedPercent::from_f64_percent(v))
+    };
+    (lp, format!("{}%", format_css_number(v)))
+}
+
+/// 将混合 `px + pct` 转为保真 `LengthPercentage` 与规范 CSS 串：
+/// - 任一分量为 `NaN` 时归一为 `0%`（对齐 Chrome 158 `calc(10px + (0/0) * 1%)` -> `0%`）；
+/// - `px == 0` 时化简为纯百分比（并在 `non_negative` 下夹紧）；
+/// - 超大百分比经 `PercentExact` + `Add`/`Sub` 保持 `3.40282e+38%` 精度而不饱和至 `FixedPercent`。
+pub(crate) fn eval_px_percent_lp(
+    px: f64,
+    pct: f64,
+    non_negative: bool,
+) -> (LengthPercentage, String) {
+    if px.is_nan() || pct.is_nan() {
+        return (
+            LengthPercentage::Percent(FixedPercent::ZERO),
+            "0%".to_owned(),
+        );
+    }
+    if px.abs() < 1e-9 {
+        return make_percent_lp(pct, non_negative);
+    }
+    let clamped_pct = clamp_css_percent(pct, false);
+    let max_px = f64::from(super::types::MAX_CSS_PX_VALUE);
+    let clamped_px = if px.is_infinite() {
+        if px.is_sign_positive() {
+            max_px
+        } else {
+            -max_px
+        }
+    } else {
+        px.clamp(-max_px, max_px)
+    };
+    let needs_non_neg = non_negative && (clamped_px < 0.0 || clamped_pct < 0.0);
+    if clamped_pct.abs() > 214_748.0 {
+        let pct_node = DeferredMathNode::PercentExact(MathF64::from_f64(clamped_pct));
+        let linear = if clamped_px < 0.0 {
+            DeferredMathNode::Sub(
+                Box::new(pct_node),
+                Box::new(DeferredMathNode::Px(FixedPx::from_f64_px(-clamped_px))),
+            )
+        } else {
+            DeferredMathNode::Add(
+                Box::new(pct_node),
+                Box::new(DeferredMathNode::Px(FixedPx::from_f64_px(clamped_px))),
+            )
+        };
+        let node = if needs_non_neg {
+            DeferredMathNode::ClampNonNegative(Box::new(linear))
+        } else {
+            linear
+        };
+        if let Some(id) = MathLengthId::try_intern(node) {
+            let lp = LengthPercentage::Math(id);
+            return (lp, format_length_percentage(lp));
+        }
+    }
+    if needs_non_neg {
+        let linear = DeferredMathNode::Linear {
+            percent: FixedPercent::from_f64_percent(clamped_pct),
+            px: FixedPx::from_f64_px(clamped_px),
+        };
+        let clamped = DeferredMathNode::ClampNonNegative(Box::new(linear));
+        if let Some(id) = MathLengthId::try_intern(clamped) {
+            let lp = LengthPercentage::Math(id);
+            return (lp, format_length_percentage(lp));
+        }
+    }
+    let lp = LengthPercentage::Calc {
+        percent: FixedPercent::from_f64_percent(clamped_pct),
+        px: FixedPx::from_f64_px(clamped_px),
+    };
+    (lp, format_length_percentage(lp))
 }
 
 /// 将计算像素值按浏览器规范格式化（例如 `16px`、`0.4px`、`3.35544e+07px`）。

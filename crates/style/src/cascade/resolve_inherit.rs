@@ -41,11 +41,26 @@ pub(crate) fn copy_property_from_parent(
                 .and_then(|m| m.get(&prop).cloned())
         })
     };
-    let has_override = parent_override.is_some();
+    let parent_sys = if prop.is_inherited() {
+        inherited
+            .inherited_system_colors
+            .as_ref()
+            .and_then(|m| m.get(&prop).copied())
+    } else {
+        parent_style.and_then(|p| p.system_color_prop(prop))
+    };
+    let override_str = parent_override.as_deref().map(str::to_owned);
     if let Some(ov) = parent_override {
         style.set_text_override(prop, ov);
     } else {
         style.clear_text_override(prop);
+    }
+    if prop != P::Color {
+        if let Some(sys) = parent_sys {
+            style.set_system_color_prop(prop, sys);
+        } else {
+            style.clear_system_color_prop(prop);
+        }
     }
 
     // 继承属性直接从 `Inherited` 复制（无论 `parent_style` 是否提供）。
@@ -207,18 +222,74 @@ pub(crate) fn copy_property_from_parent(
         }
         P::AccentColor => {
             style.paint.accent_color = inherited.accent_color;
+            if let Some(rgba) = inherited.accent_color {
+                exact_colors.insert(
+                    prop,
+                    evaluated_color_from_parts(
+                        rgba,
+                        override_str.as_deref(),
+                        parent_sys,
+                        None,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
+            }
             return;
         }
         P::CaretColor => {
             style.paint.caret_color = inherited.caret_color;
+            if let Some(rgba) = inherited.caret_color {
+                exact_colors.insert(
+                    prop,
+                    evaluated_color_from_parts(
+                        rgba,
+                        override_str.as_deref(),
+                        parent_sys,
+                        None,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
+            }
             return;
         }
         P::Fill => {
             style.paint.fill = inherited.fill;
+            if let Some(rgba) = inherited.fill {
+                exact_colors.insert(
+                    prop,
+                    evaluated_color_from_parts(
+                        rgba,
+                        override_str.as_deref(),
+                        parent_sys,
+                        None,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
+            }
             return;
         }
         P::Stroke => {
             style.paint.stroke = inherited.stroke;
+            if let Some(rgba) = inherited.stroke {
+                exact_colors.insert(
+                    prop,
+                    evaluated_color_from_parts(
+                        rgba,
+                        override_str.as_deref(),
+                        parent_sys,
+                        None,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
+            }
             return;
         }
         P::StrokeWidth => {
@@ -239,6 +310,11 @@ pub(crate) fn copy_property_from_parent(
         }
         P::ListStylePosition => {
             style.props.list_style_position = inherited.list_style_position;
+            return;
+        }
+        // 仅依赖 `inherited_text_overrides` 携带计算值的继承长手已在入口完成复制，
+        // 严禁落入下方 `parent_style == None` 的非继承重置分支。
+        P::CaptionSide | P::BorderCollapse | P::BorderSpacing | P::ListStyleImage => {
             return;
         }
         _ => {}
@@ -348,12 +424,18 @@ pub(crate) fn copy_property_from_parent(
         P::TextDecorationLine => style.text.text_decoration_line = parent.text.text_decoration_line,
         P::TextDecorationColor => {
             style.text.text_decoration_color = parent.text.text_decoration_color;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.text.text_decoration_color),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.text.text_decoration_color,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::TextDecorationStyle => {
             style.text.text_decoration_style = parent.text.text_decoration_style
@@ -366,12 +448,18 @@ pub(crate) fn copy_property_from_parent(
         // --- 绘制 ---
         P::BackgroundColor => {
             style.paint.background_color = parent.paint.background_color;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.paint.background_color),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.background_color,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
         P::BackgroundSize => style.paint.background_size = parent.paint.background_size.clone(),
@@ -392,39 +480,63 @@ pub(crate) fn copy_property_from_parent(
         }
         P::BorderTopColor => {
             style.paint.border_color.top = parent.paint.border_color.top;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.paint.border_color.top),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.border_color.top,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::BorderRightColor => {
             style.paint.border_color.right = parent.paint.border_color.right;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.paint.border_color.right),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.border_color.right,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::BorderBottomColor => {
             style.paint.border_color.bottom = parent.paint.border_color.bottom;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.paint.border_color.bottom),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.border_color.bottom,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::BorderLeftColor => {
             style.paint.border_color.left = parent.paint.border_color.left;
-            if !has_override {
-                exact_colors.insert(
-                    prop,
-                    EvaluatedColor::from_rgba8(parent.paint.border_color.left),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.border_color.left,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::BorderTopStyle => style.paint.border_style.top = parent.paint.border_style.top,
         P::BorderRightStyle => style.paint.border_style.right = parent.paint.border_style.right,
@@ -477,8 +589,19 @@ pub(crate) fn copy_property_from_parent(
         P::OutlineColor => {
             style.paint.outline_color = parent.paint.outline_color;
             style.paint.outline_color_auto = parent.paint.outline_color_auto;
-            if !parent.paint.outline_color_auto && !has_override {
-                exact_colors.insert(prop, EvaluatedColor::from_rgba8(parent.paint.outline_color));
+            if !parent.paint.outline_color_auto {
+                exact_colors.insert(
+                    prop,
+                    evaluated_color_from_parts(
+                        parent.paint.outline_color,
+                        override_str.as_deref(),
+                        parent_sys,
+                        None,
+                        inherited,
+                        env,
+                        used_color_scheme,
+                    ),
+                );
             }
         }
         P::OutlineStyle => style.paint.outline_style = parent.paint.outline_style,

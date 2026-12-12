@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
-use zenui_css::selector::SelectorProfile;
+use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
 
 use super::capability::CapabilityMatrix;
 use super::property::{CustomPropId, PropertyId};
@@ -565,9 +565,27 @@ impl SystemColorPalette {
 }
 
 /// 根主题自定义属性表（有序 `BTreeMap`，确定性遍历）。
+///
+/// 语义等价于位于作者级联最低层的 `@layer theme { :root, :host { --a: …; } }`：
+/// - 在文档根节点（`:root`）上作为最低优先级主题声明生效，作者声明（含 `unset`/`inherit`/`revert`）覆盖之，`revert-layer` 可回退至主题层；
+/// - 在经 [`super::Inherited::from_parent`] 传入的真实后代节点上不重复注入，完全沿父级计算结果继承；
+/// - 在以 [`super::Inherited::root`] 独立解析的非根节点上代表自虚拟 `:root` 继承的可继承主题输出（`inherits: false` 仅作用于 `:root` 及同层别名，不穿透至后代）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
+}
+
+fn selector_targets_theme_root(selector: &SelectorList) -> bool {
+    selector.selectors.iter().any(|complex| {
+        complex.tail.is_empty()
+            && complex.head.element.is_none()
+            && complex.head.pseudo_element.is_none()
+            && complex.head.simples.len() == 1
+            && matches!(
+                complex.head.simples[0],
+                SimpleSelector::PseudoClass(PseudoClass::Root | PseudoClass::Host)
+            )
+    })
 }
 
 impl ThemeVars {
@@ -589,7 +607,8 @@ impl ThemeVars {
         Ok(())
     }
 
-    /// 解析 `@layer theme { :root, :host { --a: ...; } }` 文本中的所有自定义属性。
+    /// 解析无条件 `@layer theme { :root, :host { --a: ...; } }` 规则中的全部自定义属性；
+    /// 带有 `@media`/`@supports`/`@container` 条件或非 `:root`/`:host` 选择器的规则不混入静态主题表。
     ///
     /// # Errors
     ///
@@ -599,7 +618,15 @@ impl ThemeVars {
             parse_stylesheet(css, SelectorProfile::FullCascade).map_err(|e| e.to_string())?;
         let mut out = Self::new();
         for rule in parsed.rules {
-            if let ParsedRule::Style { declarations, .. } = rule {
+            if let ParsedRule::Style {
+                selector,
+                declarations,
+                conditions,
+                ..
+            } = rule
+                && conditions.is_empty()
+                && selector_targets_theme_root(&selector)
+            {
                 for decl in declarations {
                     if PropertyId::is_valid_custom_name(&decl.property) {
                         out.insert(&decl.property, decl.raw_value)

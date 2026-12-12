@@ -728,4 +728,20 @@ fn pseudo_element_grammars_chaining_trailing_policies_and_nth_child_scope_propag
             "expected `{ok}` to be accepted"
         );
     }
+
+    // 4. 空语言范围 `:lang("")` 拒绝，连字符属性选择器 `[attr|=val]` 仅在 `FullCascade` 放行。
+    for bad_lang in [":lang(\"\")", ":lang(\"\", en)", ":lang(en, \"\")"] {
+        assert!(
+            parse_complex_selector_unforgiving(bad_lang, SelectorProfile::FullCascade).is_err(),
+            "empty language range `{bad_lang}` must be rejected"
+        );
+    }
+    assert!(
+        parse_complex_selector_unforgiving("[lang|=\"en\"]", SelectorProfile::FullCascade).is_ok(),
+        "`[lang|=\"en\"]` must parse in FullCascade"
+    );
+    assert!(
+        parse_complex_selector_unforgiving("[lang|=\"en\"]", SelectorProfile::Restricted).is_err(),
+        "`[lang|=\"en\"]` must remain rejected in Restricted profile"
+    );
 }

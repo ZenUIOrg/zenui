@@ -518,7 +518,7 @@ fn lower_candidate_top_down(
 }
 
 fn combine_nested_selector(outer: &str, nested: &str) -> Result<String, SheetParseError> {
-    if nested.contains('&') {
+    if crate::candidate::has_unquoted_amp(nested) {
         substitute_amp_checked(nested, outer)
     } else if has_top_level_comma(outer) {
         let needed = outer.len() + nested.len() + 6;
@@ -658,7 +658,7 @@ fn apply_single_variant(
             if *relative || selector.starts_with('@') {
                 return Ok(Vec::new());
             }
-            wrapper.selector = substitute_amp_checked(selector, &wrapper.selector)?;
+            wrapper.selector = combine_nested_selector(&wrapper.selector, selector)?;
             Ok(vec![wrapper])
         }
         Variant::Compound {
@@ -873,7 +873,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let group_sel =
-                    substitute_amp_checked(&iw.selector, &format!(":where({group_cls})"))?;
+                    combine_nested_selector(&format!(":where({group_cls})"), &iw.selector)?;
                 let group_lhs = if has_top_level_comma(&group_sel) {
                     format!(":is({group_sel})")
                 } else {
@@ -898,7 +898,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let peer_sel =
-                    substitute_amp_checked(&iw.selector, &format!(":where({peer_cls})"))?;
+                    combine_nested_selector(&format!(":where({peer_cls})"), &iw.selector)?;
                 let peer_lhs = if has_top_level_comma(&peer_sel) {
                     format!(":is({peer_sel})")
                 } else {
@@ -953,7 +953,7 @@ fn format_not_inner_cond(selector: &str) -> String {
     let stripped = strip_amp_for_compound(selector);
     let needs_is = !stripped.starts_with(":is(")
         && !stripped.starts_with(":has(")
-        && stripped.contains([' ', '>', '+', '~']);
+        && has_top_level_combinator(&stripped);
     if needs_is {
         format!(":is({stripped})")
     } else {

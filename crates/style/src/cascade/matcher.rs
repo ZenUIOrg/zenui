@@ -957,6 +957,19 @@ fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
                 actual.contains(sub.as_str())
             }
         }
+        AttrMatcher::DashMatch(prefix) => {
+            let matches_prefix = if case_insensitive {
+                actual.len() >= prefix.len()
+                    && actual
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            } else {
+                actual.starts_with(prefix.as_str())
+            };
+            matches_prefix
+                && (actual.len() == prefix.len()
+                    || actual.as_bytes().get(prefix.len()) == Some(&b'-'))
+        }
     }
 }
 

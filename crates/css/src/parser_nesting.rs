@@ -279,10 +279,9 @@ pub(crate) fn desugar_top_level_nesting(
 }
 
 /// 按 CSS Nesting Level 1 把嵌套相对选择器列表相对父选择器展开：
-/// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中，
-///   全为伪元素父选择器时返回 `Ok(None)`，保持 [`SelectorList`] 始终非空的不变量；
-///   对于 `.a::before { .b {} }` / `&.b` / `> .b` 与 Chrome 一致不匹配，
-///   伪元素父级下的 `:not(&)` / `:is(&, .b)` 当前按死规则保守丢弃）；
+/// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中；
+///   若所有父选择器均含伪元素，则前导组合符、隐式后代与顶层裸 `&` 均永不匹配而被剪除，
+///   但仅在 `:is()` / `:where()` / `:not()` 等函数伪类内使用 `&` 的分支按 `:is()` 空列表保留）；
 /// - 若分支带前导组合符（`>` / `+` / `~`），先替换内部 `&`，再总是前置 `:is(<parent>) <comb>`；
 /// - 否则若分支含 `&`，每处 `&` 替换为 `:is(<parent>)`（保留最大特异性）；
 /// - 否则作为隐式后代选择器前置 `:is(<parent>) `。
@@ -298,9 +297,7 @@ pub(crate) fn desugar_nested_selector_list(
         .filter(|sel| !selector_contains_pseudo_element(sel))
         .cloned()
         .collect();
-    if effective_selectors.is_empty() {
-        return Ok(None);
-    }
+    let empty_parent = effective_selectors.is_empty();
     let effective_parent = SelectorList {
         selectors: effective_selectors,
     };
@@ -309,6 +306,13 @@ pub(crate) fn desugar_nested_selector_list(
     let mut remaining = start_remaining;
     let mut selectors = Vec::with_capacity(nested.len());
     for rel in nested {
+        if empty_parent
+            && (rel.leading.is_some()
+                || !complex_has_nesting(&rel.selector)
+                || complex_has_direct_top_level_nesting(&rel.selector))
+        {
+            continue;
+        }
         let mut replaced = false;
         let desugared = replace_nesting_in_complex(
             &rel.selector,
@@ -354,7 +358,23 @@ pub(crate) fn desugar_nested_selector_list(
         }
     }
     *sheet_remaining = sheet_remaining.saturating_sub(start_remaining - remaining);
-    Ok(Some(SelectorList { selectors }))
+    if selectors.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(SelectorList { selectors }))
+    }
+}
+
+fn complex_has_direct_top_level_nesting(sel: &ComplexSelector) -> bool {
+    sel.head
+        .simples
+        .iter()
+        .any(|s| matches!(s, SimpleSelector::Nesting))
+        || sel.tail.iter().any(|(_, comp)| {
+            comp.simples
+                .iter()
+                .any(|s| matches!(s, SimpleSelector::Nesting))
+        })
 }
 
 fn replace_nesting_in_complex(
@@ -844,5 +864,24 @@ mod tests {
         let flat_sheet = parse_stylesheet(&flat_css, SelectorProfile::FullCascade)
             .expect("flat top-level rules must not consume nesting budget");
         assert_eq!(flat_sheet.rules.len(), 80);
+
+        // 5. 纯伪元素父规则下的 `:is(&, .b)` 与 `:not(&)` 按 CSS Nesting 1 保留（`&` 化为空 `:is()`），
+        //    而隐式后代 `.b`、裸 `&.b` 与前导组合符 `> .b` 仍按死规则丢弃。
+        let pe_nested = parse_stylesheet(
+            ".a::before { :is(&, .b) { color: red; } :not(&) { opacity: 0.5; } .dead { z-index: 1; } &.dead2 { z-index: 2; } > .dead3 { z-index: 3; } }",
+            SelectorProfile::FullCascade,
+        )
+        .expect("parse pseudo-element parent with :is(&, .b) and :not(&)");
+        assert_eq!(
+            pe_nested.rules.len(),
+            2,
+            "only `:is(&, .b)` and `:not(&)` survive under pseudo-element-only parent"
+        );
+        for rule in &pe_nested.rules {
+            let ParsedRule::Style { selector, .. } = rule else {
+                panic!("expected style rule");
+            };
+            assert!(!super::list_has_nesting(selector));
+        }
     }
 }

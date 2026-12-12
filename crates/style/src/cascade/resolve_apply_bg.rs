@@ -206,10 +206,18 @@ pub(crate) fn eval_background_image(
 fn extract_gradient_interp_clause(
     items: &[CssValue],
 ) -> (&[CssValue], Option<(String, Option<String>)>) {
+    let normalize_interp_space = |sp: &str| {
+        let lower = sp.to_ascii_lowercase();
+        if lower == "xyz" {
+            "xyz-d65".to_owned()
+        } else {
+            lower
+        }
+    };
     let parse_interp = |slice: &[CssValue]| -> Option<(String, Option<String>)> {
         match slice {
             [CssValue::Ident(in_kw), CssValue::Ident(sp)] if in_kw.eq_ignore_ascii_case("in") => {
-                Some((sp.to_ascii_lowercase(), None))
+                Some((normalize_interp_space(sp), None))
             }
             [
                 CssValue::Ident(in_kw),
@@ -219,7 +227,7 @@ fn extract_gradient_interp_clause(
             ] if in_kw.eq_ignore_ascii_case("in") && hue_kw.eq_ignore_ascii_case("hue") => {
                 let m = method.to_ascii_lowercase();
                 let kept_m = (m != "shorter").then_some(m);
-                Some((sp.to_ascii_lowercase(), kept_m))
+                Some((normalize_interp_space(sp), kept_m))
             }
             _ => None,
         }
@@ -277,20 +285,41 @@ fn format_gradient_prelude(
             _ => false,
         };
         if !is_default_bottom {
-            for item in geom_items {
-                let formatted = match item {
-                    CssValue::Number(n) if *n == 0.0 => "0deg".to_owned(),
-                    CssValue::Dimension { .. } | CssValue::Calc(_) => {
-                        match eval_css_qty(item, ctx) {
-                            Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
-                            Some(EvalQty::Px(px)) => format_css_px(px),
-                            Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
-                            _ => serialize_css_value_raw(item).to_ascii_lowercase(),
-                        }
-                    }
-                    other => serialize_css_value_raw(other).to_ascii_lowercase(),
+            if let [
+                CssValue::Ident(to_kw),
+                CssValue::Ident(side1),
+                CssValue::Ident(side2),
+            ] = geom_items
+                && to_kw.eq_ignore_ascii_case("to")
+            {
+                let a = side1.to_ascii_lowercase();
+                let b = side2.to_ascii_lowercase();
+                let (first, second) = if matches!(a.as_str(), "top" | "bottom")
+                    && matches!(b.as_str(), "left" | "right")
+                {
+                    (b, a)
+                } else {
+                    (a, b)
                 };
-                out.push(formatted);
+                out.push("to".to_owned());
+                out.push(first);
+                out.push(second);
+            } else {
+                for item in geom_items {
+                    let formatted = match item {
+                        CssValue::Number(n) if *n == 0.0 => "0deg".to_owned(),
+                        CssValue::Dimension { .. } | CssValue::Calc(_) => {
+                            match eval_css_qty(item, ctx) {
+                                Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+                                Some(EvalQty::Px(px)) => format_css_px(px),
+                                Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
+                                _ => serialize_css_value_raw(item).to_ascii_lowercase(),
+                            }
+                        }
+                        other => serialize_css_value_raw(other).to_ascii_lowercase(),
+                    };
+                    out.push(formatted);
+                }
             }
         }
     } else if is_radial || is_conic {
@@ -325,20 +354,38 @@ fn format_gradient_prelude(
                 }
             }
         } else {
+            let mut shape: Option<String> = None;
+            let mut extent: Option<String> = None;
+            let mut radii: Vec<String> = Vec::new();
             for item in head {
-                let formatted = match item {
-                    CssValue::Number(n) if *n == 0.0 => "0px".to_owned(),
-                    CssValue::Dimension { .. } | CssValue::Calc(_) => {
-                        match eval_css_qty(item, ctx) {
-                            Some(EvalQty::Px(px)) => format_css_px(px),
-                            Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
-                            Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
-                            _ => serialize_css_value_raw(item).to_ascii_lowercase(),
+                if let CssValue::Ident(s) = item {
+                    let lower = s.to_ascii_lowercase();
+                    match lower.as_str() {
+                        "circle" | "ellipse" => shape = Some(lower),
+                        "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" => {
+                            extent = Some(lower);
                         }
+                        _ => radii.push(lower),
                     }
-                    other => serialize_css_value_raw(other).to_ascii_lowercase(),
-                };
-                out.push(formatted);
+                } else if let Some((_, txt)) = eval_lp(item, ctx, true) {
+                    radii.push(txt);
+                } else {
+                    radii.push(serialize_css_value_raw(item).to_ascii_lowercase());
+                }
+            }
+            if !radii.is_empty() {
+                out.extend(radii);
+            } else {
+                if let Some(sh) = shape
+                    && sh != "ellipse"
+                {
+                    out.push(sh);
+                }
+                if let Some(ex) = extent
+                    && ex != "farthest-corner"
+                {
+                    out.push(ex);
+                }
             }
         }
         if let Some(pos) = pos_part
@@ -988,7 +1035,8 @@ pub(crate) fn eval_border_spacing(value: &CssValue, calc_ctx: &CalcContext) -> O
     }
 }
 
-/// 求值 `zoom`（`<number>` 或 `<percentage>`；非正值与非有限值按 Chrome 158 规范化为 `1`）。
+/// 求值 `zoom`（`<number>` 或 `<percentage>`；正无穷按 Chrome 158 序列化为 `infinity`，
+/// 非正值、`NaN` 与负无穷规范化为 `1`）。
 pub(crate) fn eval_zoom(value: &CssValue, calc_ctx: &CalcContext) -> Option<String> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
         return Some("1".to_owned());
@@ -1009,9 +1057,31 @@ pub(crate) fn eval_zoom(value: &CssValue, calc_ctx: &CalcContext) -> Option<Stri
         }
         _ => return None,
     };
-    if !factor.is_finite() || factor <= 0.0 {
+    if factor.is_infinite() && factor.is_sign_positive() {
+        Some("infinity".to_owned())
+    } else if !factor.is_finite() || factor <= 0.0 {
         Some("1".to_owned())
     } else {
         Some(format_css_number(factor))
     }
+}
+
+/// 求值逗号分隔的 `mask-position` 位置列表，将关键字按 Chrome 158 规范化为 `<x> <y>`。
+pub(crate) fn eval_mask_position(value: &CssValue, calc_ctx: &CalcContext) -> Option<String> {
+    let layers: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let items = space_items(layer)?;
+        let (x_val, y_val) = normalize_position_strict(items)?;
+        let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx, true)?;
+        let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx, false)?;
+        out.push(format!("{xt} {yt}"));
+    }
+    Some(out.join(", "))
 }

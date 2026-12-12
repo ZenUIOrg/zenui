@@ -7,8 +7,8 @@ use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::{
-    CalcExpected, calc_contains_percentage, is_angle_unit, is_finite_calc_expected,
-    is_frequency_unit, is_resolution_unit, is_time_unit, space_items,
+    calc_contains_percentage, is_angle_unit, is_frequency_unit, is_resolution_unit, is_time_unit,
+    space_items,
 };
 use super::capability_images::{is_full_cascade_image_value, is_url_value};
 use super::decl_validate::{
@@ -362,8 +362,9 @@ pub(crate) fn is_valid_cursor(v: &CssValue) -> bool {
                 || matches!(
                     h,
                     CssValue::Calc(e)
-                        if is_finite_calc_expected(e, CalcExpected::Number)
-                            && !calc_contains_percentage(e)
+                        if !calc_contains_percentage(e)
+                            && eval_css_qty(h, &dummy_calc_ctx())
+                                .is_some_and(|q| q.to_number().is_some())
                 )
         };
         match parts {

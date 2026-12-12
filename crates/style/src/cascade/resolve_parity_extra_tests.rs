@@ -588,14 +588,17 @@ fn theme_var_dag_scale_property_semantics_and_ancestor_shadowing() {
         @property --cyc-b { syntax: \"<length>\"; inherits: true; initial-value: 11px; }
         .direct {
             width: var(--via-non-inherited);
+            min-width: var(--non-inherited);
             color: var(--bad-color);
             height: var(--cyc-a);
         }
         .unset {
             --via-non-inherited: unset;
+            --non-inherited: unset;
             --bad-color: unset;
             --cyc-a: unset;
             width: var(--via-non-inherited);
+            min-width: var(--non-inherited);
             color: var(--bad-color);
             height: var(--cyc-a);
         }
@@ -622,8 +625,10 @@ fn theme_var_dag_scale_property_semantics_and_ancestor_shadowing() {
         &prop_env,
     )
     .unwrap();
-    assert_eq!(d_tr.computed_value("width"), "5px");
-    assert_eq!(u_tr.computed_value("width"), "5px");
+    assert_eq!(d_tr.computed_value("width"), "20px");
+    assert_eq!(u_tr.computed_value("width"), "20px");
+    assert_eq!(d_tr.computed_value("min-width"), "5px");
+    assert_eq!(u_tr.computed_value("min-width"), "5px");
     assert_eq!(d_tr.computed_value("color"), "rgb(0, 128, 0)");
     assert_eq!(u_tr.computed_value("color"), "rgb(0, 128, 0)");
     assert_eq!(d_tr.computed_value("height"), "9px");
@@ -1114,4 +1119,138 @@ fn color_precision_gamut_gradients_negative_clamps_lang_host_and_color_scheme() 
         "0",
         "singleton subtag `x` must stop wildcard matching in `:lang(\"en-*-US\")`"
     );
+}
+
+#[test]
+fn cursor_non_finite_gradients_values4_color4_mask_pos_dash_match_and_bool_media() {
+    let env = Environment::full_cascade();
+
+    // 1. 非有限 `cursor` 热点、`radial-gradient` 负半径钳制与前缀规范序、`in xyz` -> `in xyz-d65`、
+    //    `zoom: calc(infinity)`、`border-spacing` 初始值、混合 `px + infinity/NaN * 1%`、
+    //    Color 4 alpha 省略阈值、`mask-position` 规范化与 `@property` 精度对齐 Chrome 158。
+    let tr = resolve_css_default(
+        "@property --pct { syntax: \"<percentage>\"; inherits: true; initial-value: 0%; }
+         @property --big-int { syntax: \"<integer>\"; inherits: true; initial-value: 0; }
+         @property --fine-time { syntax: \"<time>\"; inherits: true; initial-value: 0s; }
+         @property --fine-ang { syntax: \"<angle>\"; inherits: true; initial-value: 0deg; }
+         @property --mix-xyz { syntax: \"<color>\"; inherits: true; initial-value: black; }
+         .box {
+           cursor: url(\"a.png\") calc(infinity) calc(-infinity), pointer;
+           background-image:
+             radial-gradient(calc(-10px), red, blue),
+             radial-gradient(calc(-50%) calc(-20px), red, blue),
+             radial-gradient(ellipse farthest-corner at center, red, blue),
+             radial-gradient(circle 50px, red, blue),
+             radial-gradient(ellipse closest-side, red, blue),
+             linear-gradient(to top left, red, blue),
+             linear-gradient(in xyz, red, blue);
+           zoom: calc(infinity);
+           border-spacing: initial;
+           --pct: calc(infinity * 1%);
+           --big-int: 3000000000;
+           --fine-time: 1.5ms;
+           --fine-ang: 0.123456deg;
+           --mix-xyz: color-mix(in xyz, red, currentColor);
+           max-width: calc(10px + infinity * 1%);
+           min-width: calc(10px + (0 / 0) * 1%);
+           color: color(srgb 1 0 0 / 0.99995);
+           background-color: oklch(0.6 0.2 140 / 0.99995);
+           mask-position: center, top left, right bottom;
+         }
+         @supports (cursor: url(\"a.png\") calc(infinity) 0, pointer) {
+           .box { z-index: 9; }
+         }",
+        &env,
+    );
+    assert_eq!(
+        tr.computed_value("cursor"),
+        "url(\"a.png\") 2147483647 -2147483648, pointer"
+    );
+    assert_eq!(tr.computed_value("z-index"), "9");
+    assert_eq!(
+        tr.computed_value("background-image"),
+        "radial-gradient(0px, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         radial-gradient(0% 0px, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         radial-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), \
+         radial-gradient(50px, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         radial-gradient(closest-side, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         linear-gradient(to left top, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         linear-gradient(in xyz-d65, rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(tr.computed_value("zoom"), "infinity");
+    assert_eq!(tr.computed_value("border-spacing"), "0px");
+    assert_eq!(tr.computed_value("--pct"), "3.40282e+38%");
+    assert_eq!(tr.computed_value("--big-int"), "2147483647");
+    assert_eq!(tr.computed_value("--fine-time"), "0.0015s");
+    assert_eq!(tr.computed_value("--fine-ang"), "0.123456deg");
+    assert_eq!(
+        tr.computed_value("--mix-xyz"),
+        "color-mix(in xyz-d65, rgb(255, 0, 0), currentcolor)"
+    );
+    assert_eq!(tr.computed_value("max-width"), "calc(3.40282e+38% + 10px)");
+    assert_eq!(tr.computed_value("min-width"), "0%");
+    assert_eq!(tr.computed_value("color"), "color(srgb 1 0 0 / 0.99995)");
+    assert_eq!(
+        tr.computed_value("background-color"),
+        "oklch(0.6 0.2 140 / 0.99995)"
+    );
+    assert_eq!(
+        tr.computed_value("mask-position"),
+        "50% 50%, 0% 0%, 100% 100%"
+    );
+
+    let tr_nan_cursor = resolve_css_default(
+        ".box { cursor: url(\"a.png\") calc(nan) 0, pointer; zoom: calc(-infinity); }",
+        &env,
+    );
+    assert_eq!(
+        tr_nan_cursor.computed_value("cursor"),
+        "url(\"a.png\") 0 0, pointer"
+    );
+    assert_eq!(tr_nan_cursor.computed_value("zoom"), "1");
+
+    // 2. `[attr|=val]` 连字符属性匹配与 `FULL_CASCADE` 布尔媒体特性。
+    let match_sheet = CompiledSheet::parse_css(
+        "[lang|=\"en\"] { z-index: 3; }
+         @media (hover) and (not (forced-colors)) and (prefers-color-scheme) and (width) {
+           div { order: 7; }
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let m_layers = StyleLayers {
+        components: &[&match_sheet],
+        ..StyleLayers::default()
+    };
+    let root_inherited = Inherited::root(&env);
+    for (lang_val, expected_z) in [("en", "3"), ("en-US", "3"), ("english", "auto")] {
+        let tr_m = Resolve::resolve_layers_with_trace(
+            &m_layers,
+            &Facts::standalone(NodeFacts::new("div").with_attr("lang", lang_val)),
+            &root_inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            tr_m.computed_value("z-index"),
+            expected_z,
+            "lang={lang_val}"
+        );
+        assert_eq!(tr_m.computed_value("order"), "7");
+    }
+
+    // 3. `ThemeVars::parse_theme_css` 仅提取无条件 `:root`/`:host` 规则，忽略条件块与普通类选择器。
+    let parsed_theme = ThemeVars::parse_theme_css(
+        "@layer theme { :root, :host { --bg: white; } }
+         .dark { --bg: black; --only-dark: 1px; }
+         @media (prefers-color-scheme: dark) { :root { --bg: gray; } }",
+    )
+    .unwrap();
+    let bg_id = match super::property::PropertyId::try_from_css_name("--bg").unwrap() {
+        super::property::PropertyId::Custom(id) => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(parsed_theme.get(bg_id), Some("white"));
+    assert_eq!(parsed_theme.len(), 1);
 }

@@ -927,3 +927,439 @@ fn boundary_invariants_and_forced_colors_preserve_parent() {
     assert_eq!(a_res.style.paint.accent_color, None);
     assert_eq!(a_res.computed_value("accent-color"), "auto");
 }
+
+#[test]
+fn theme_vars_three_mode_deferred_aliases_non_inherited_root_and_unset_parity() {
+    // 1. 多跳 `ThemeVars` 别名保留 `light-dark()` / `em` / `text_scale` 延迟依赖与间接循环检测。
+    let mut theme = ThemeVars::new();
+    theme
+        .insert("--color-base", "light-dark(rgb(1, 2, 3), rgb(4, 5, 6))")
+        .unwrap();
+    theme.insert("--color-alias", "var(--color-base)").unwrap();
+    theme.insert("--len-em", "2em").unwrap();
+    theme.insert("--len-alias", "var(--len-em)").unwrap();
+    theme.insert("--rem-len", "calc(1rem + 2px)").unwrap();
+    theme.insert("--rem-alias", "var(--rem-len)").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme.clone()),
+        ..Environment::full_cascade()
+    };
+    let sheet = CompiledSheet::parse_css(
+        "@property --color-base { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 0, 0); }
+         @property --len-em { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         @property --rem-len { syntax: \"<length>\"; inherits: true; initial-value: 0px; }
+         .box {
+             color-scheme: dark;
+             font-size: 20px;
+             background-color: var(--color-base);
+             color: var(--color-alias);
+             height: var(--len-em);
+             width: var(--len-alias);
+         }
+         .cyc { font-size: var(--len-alias); }
+         .local-override { --len-em: 5em; width: var(--len-alias); }
+         .scale-a { font-size: var(--rem-len); }
+         .scale-b { font-size: var(--rem-alias); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        components: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let tr_box = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("box")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_box.computed_value("background-color"), "rgb(4, 5, 6)");
+    assert_eq!(tr_box.computed_value("color"), "rgb(4, 5, 6)");
+    assert_eq!(tr_box.computed_value("height"), "40px");
+    assert_eq!(tr_box.computed_value("width"), "40px");
+
+    // 间接延迟循环 `font-size: var(--len-alias)` -> `--len-em: 2em` 必须破环并回退至继承字号 16px。
+    let tr_cyc = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("cyc")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_cyc.computed_value("font-size"), "16px");
+
+    // 非根局部覆盖 `--len-em: 5em` 不得污染虚拟根主题别名 `--len-alias`。
+    let tr_local = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("local-override")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_local.computed_value("width"), "32px");
+
+    // `text_scale = 2.0` 下直接与别名 `font-size` 均保持单次缩放（32px + 4px = 36px）。
+    let scaled_env = Environment {
+        text_scale: FixedFactor::from_f64(2.0),
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let tr_sa = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("scale-a")),
+        &Inherited::root(&scaled_env),
+        None,
+        &scaled_env,
+    )
+    .unwrap();
+    let tr_sb = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("scale-b")),
+        &Inherited::root(&scaled_env),
+        None,
+        &scaled_env,
+    )
+    .unwrap();
+    assert_eq!(tr_sa.computed_value("font-size"), "36px");
+    assert_eq!(tr_sb.computed_value("font-size"), "36px");
+
+    // 2. `:root` 拥有 `@layer theme` 声明（含 `inherits: false`）；显式 `unset`/`inherit`/`revert`
+    //    在 `:root` 上清空为初始值且后代不复活，`revert-layer` 回落至主题层。
+    let mut root_theme = ThemeVars::new();
+    root_theme.insert("--ni", "20px").unwrap();
+    root_theme.insert("--via-ni", "var(--ni)").unwrap();
+    root_theme.insert("--tx", "20px").unwrap();
+    root_theme.insert("--ty", "30px").unwrap();
+    root_theme.insert("--tz", "40px").unwrap();
+    root_theme.insert("--tw", "50px").unwrap();
+    let root_env = Environment {
+        theme_vars: Arc::new(root_theme),
+        ..Environment::full_cascade()
+    };
+    let root_sheet = CompiledSheet::parse_css(
+        "@property --ni { syntax: \"<length>\"; inherits: false; initial-value: 5px; }
+         :root {
+             --tx: unset;
+             --ty: inherit;
+             --tz: revert;
+             --tw: revert-layer;
+             width: var(--tx, 10px);
+             height: var(--ty, 11px);
+             min-width: var(--tz, 12px);
+             max-width: var(--tw, 13px);
+             padding-top: var(--ni);
+             padding-bottom: var(--via-ni);
+         }
+         .child {
+             width: var(--tx, 10px);
+             padding-top: var(--ni);
+             padding-bottom: var(--via-ni);
+         }
+         .child-inherit-ni {
+             --ni: inherit;
+             padding-top: var(--ni);
+         }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let root_layers = StyleLayers {
+        components: &[&root_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let tr_root = Resolve::resolve_layers_with_trace(
+        &root_layers,
+        &Facts::standalone(NodeFacts::new("html").with_states(PseudoStateFlags::ROOT)),
+        &Inherited::root(&root_env),
+        None,
+        &root_env,
+    )
+    .unwrap();
+    assert_eq!(tr_root.computed_value("--ni"), "20px");
+    assert_eq!(tr_root.computed_value("--via-ni"), "20px");
+    assert_eq!(tr_root.computed_value("padding-top"), "20px");
+    assert_eq!(tr_root.computed_value("padding-bottom"), "20px");
+    assert_eq!(tr_root.computed_value("width"), "10px");
+    assert_eq!(tr_root.computed_value("height"), "11px");
+    assert_eq!(tr_root.computed_value("min-width"), "12px");
+    assert_eq!(tr_root.computed_value("max-width"), "50px");
+
+    let child_parent = Inherited::from_parent(&tr_root.style);
+    let tr_child = Resolve::resolve_layers_with_trace(
+        &root_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &child_parent,
+        Some(&tr_root.style),
+        &root_env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_child.computed_value("width"),
+        "10px",
+        "real descendant must not resurrect theme --tx after :root unset it"
+    );
+    assert_eq!(tr_child.computed_value("padding-top"), "5px");
+    assert_eq!(tr_child.computed_value("padding-bottom"), "20px");
+
+    let tr_child_explicit = Resolve::resolve_layers_with_trace(
+        &root_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child-inherit-ni")),
+        &child_parent,
+        Some(&tr_root.style),
+        &root_env,
+    )
+    .unwrap();
+    assert_eq!(tr_child_explicit.computed_value("padding-top"), "20px");
+}
+
+#[test]
+fn all_inherited_longhands_survive_inherit_unset_all_and_iacvt_without_parent_style() {
+    use super::property::StandardProperty;
+
+    let env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        ".parent {
+            caption-side: bottom;
+            border-collapse: collapse;
+            border-spacing: 12px 6px;
+            list-style-image: url(\"dot.png\");
+            direction: rtl;
+            visibility: hidden;
+            cursor: url(\"a.png\") 4 8, pointer;
+            font-style: oblique 20deg;
+            color: oklch(0.6 0.2 140);
+            fill: rgb(1, 2, 3);
+            stroke: rgb(4, 5, 6);
+            caret-color: rgb(7, 8, 9);
+            accent-color: rgb(10, 11, 12);
+        }
+        .c-inherit {
+            caption-side: inherit;
+            border-collapse: inherit;
+            border-spacing: inherit;
+            list-style-image: inherit;
+        }
+        .c-unset {
+            caption-side: unset;
+            border-collapse: unset;
+            border-spacing: unset;
+            list-style-image: unset;
+        }
+        .c-iacvt {
+            caption-side: var(--missing);
+            border-collapse: var(--missing);
+            border-spacing: var(--missing);
+            list-style-image: var(--missing);
+        }
+        .c-all-unset { all: unset; }
+        .c-all-inherit { all: inherit; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        components: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let parent = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let from_parent = Inherited::from_parent(&parent.style);
+
+    for cls in [
+        "c-inherit",
+        "c-unset",
+        "c-iacvt",
+        "c-all-unset",
+        "c-all-inherit",
+    ] {
+        let with_none = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &from_parent,
+            None,
+            &env,
+        )
+        .unwrap();
+        let with_some = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &from_parent,
+            Some(&parent.style),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(with_none.computed_value("caption-side"), "bottom", "{cls}");
+        assert_eq!(
+            with_none.computed_value("border-collapse"),
+            "collapse",
+            "{cls}"
+        );
+        assert_eq!(
+            with_none.computed_value("border-spacing"),
+            "12px 6px",
+            "{cls}"
+        );
+        assert_eq!(
+            with_none.computed_value("list-style-image"),
+            "url(\"dot.png\")",
+            "{cls}"
+        );
+        for prop in StandardProperty::ALL {
+            if prop.is_inherited() && !prop.is_shorthand() {
+                let name = prop.css_name();
+                assert_eq!(
+                    with_none.computed_value(name),
+                    with_some.computed_value(name),
+                    "inherited property `{name}` on `.{cls}` must not depend on parent_style"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forced_colors_preserves_inherited_system_colors_and_wide_gamut_alpha_with_trace_sync() {
+    let env = Environment {
+        forced_colors: ForcedColorsPref::Active,
+        ..Environment::full_cascade()
+    };
+    let pal = env.system_colors;
+
+    // 1. 宽色域边框继承在 `forced-colors: active` 下保留 alpha=0 透明、保留半透明 alpha，
+    //    且 `ResolveTrace::computed_value` 与 `ComputedStyle` 严格同步。
+    let wg_sheet = CompiledSheet::parse_css(
+        ".parent {
+            forced-color-adjust: none;
+            color: oklch(0.6 0.2 120);
+            border-top-color: oklch(0.6 0.2 120 / 0);
+            border-right-color: oklch(0.6 0.2 120 / 0.5);
+            border-bottom-color: oklch(0.6 0.2 120);
+        }
+        .child {
+            forced-color-adjust: auto;
+            border-top-color: inherit;
+            border-right-color: inherit;
+            border-bottom-color: inherit;
+            border-left-color: initial;
+        }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let wg_layers = StyleLayers {
+        components: &[&wg_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let wg_parent = Resolve::resolve_layers_with_trace(
+        &wg_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let wg_child = Resolve::resolve_layers_with_trace(
+        &wg_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &Inherited::from_parent(&wg_parent.style),
+        Some(&wg_parent.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(wg_child.style.paint.border_color.top.alpha(), 0);
+    assert_eq!(wg_child.style.paint.border_color.right.alpha(), 128);
+    assert_eq!(wg_child.style.paint.border_color.bottom, pal.canvas_text);
+    assert_eq!(
+        wg_child.computed_value("border-bottom-color"),
+        "rgb(0, 0, 0)"
+    );
+    assert_eq!(wg_child.computed_value("border-left-color"), "rgb(0, 0, 0)");
+
+    // 2. 系统色身份跨隐式继承（`fill`/`stroke`/`caret-color`/`accent-color`）与显式 `inherit`
+    //    （`background-color`/`border-top-color`/`outline-color`/`text-decoration-color`）保持不变；
+    //    未注册 `--u-sys: Highlight` 保留系统色，而 `@property --p-sys <color>` 对齐 Chrome 158 按计算色被强制覆盖。
+    let sys_sheet = CompiledSheet::parse_css(
+        "@property --p-sys { syntax: \"<color>\"; inherits: true; initial-value: rgb(255, 0, 0); }
+        .sys-parent {
+            forced-color-adjust: none;
+            --u-sys: Highlight;
+            --p-sys: Highlight;
+            fill: Highlight;
+            stroke: VisitedText;
+            caret-color: LinkText;
+            accent-color: Highlight;
+            background-color: ButtonFace;
+            border-top-color: Highlight;
+            outline-color: Highlight;
+            text-decoration-color: LinkText;
+        }
+        .sys-child {
+            forced-color-adjust: auto;
+            background-color: inherit;
+            border-top-color: inherit;
+            outline-color: inherit;
+            text-decoration-color: inherit;
+        }
+        .sys-unreg { forced-color-adjust: auto; fill: var(--u-sys); }
+        .sys-reg { forced-color-adjust: auto; fill: var(--p-sys); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let sys_layers = StyleLayers {
+        components: &[&sys_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let sys_parent = Resolve::resolve_layers_with_trace(
+        &sys_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("sys-parent")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let sys_inherited = Inherited::from_parent(&sys_parent.style);
+    let sys_child = Resolve::resolve_layers_with_trace(
+        &sys_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("sys-child")),
+        &sys_inherited,
+        Some(&sys_parent.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(sys_child.style.paint.fill, Some(pal.highlight));
+    assert_eq!(sys_child.style.paint.stroke, Some(pal.visited_text));
+    assert_eq!(sys_child.style.paint.caret_color, Some(pal.link_text));
+    assert_eq!(sys_child.style.paint.accent_color, Some(pal.highlight));
+    assert_eq!(sys_child.style.paint.background_color, pal.button_face);
+    assert_eq!(sys_child.style.paint.border_color.top, pal.highlight);
+    assert_eq!(sys_child.style.paint.outline_color, pal.highlight);
+    assert_eq!(sys_child.style.text.text_decoration_color, pal.link_text);
+
+    let unreg_child = Resolve::resolve_layers_with_trace(
+        &sys_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("sys-unreg")),
+        &sys_inherited,
+        Some(&sys_parent.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(unreg_child.style.paint.fill, Some(pal.highlight));
+
+    let reg_child = Resolve::resolve_layers_with_trace(
+        &sys_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("sys-reg")),
+        &sys_inherited,
+        Some(&sys_parent.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(reg_child.style.paint.fill, Some(pal.canvas_text));
+}

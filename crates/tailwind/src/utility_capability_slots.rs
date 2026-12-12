@@ -605,12 +605,36 @@ pub(crate) fn unwrap_compound_arbitrary_selector(selector: &str) -> std::borrow:
     } else {
         selector
     };
-    if !body.contains('&') {
+    if !crate::candidate::has_unquoted_amp(body) {
         return std::borrow::Cow::Borrowed(body);
     }
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
     for (i, ch) in body.char_indices() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch as u32 == u32::from(q) {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch as u8);
+            out.push(ch);
+            continue;
+        }
         if ch != '&' {
             out.push(ch);
             continue;

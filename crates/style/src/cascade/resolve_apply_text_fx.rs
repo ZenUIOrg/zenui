@@ -21,8 +21,8 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
 use super::resolve_apply_bg::{
-    eval_background_or_mask_size, eval_border_spacing, eval_cursor_value, eval_non_neg_len_or_auto,
-    eval_zoom,
+    eval_background_or_mask_size, eval_border_spacing, eval_cursor_value, eval_mask_position,
+    eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
     effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
@@ -1228,6 +1228,15 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::BorderSpacing => {
             let Some(txt) = eval_border_spacing(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskPosition => {
+            let Some(txt) = eval_mask_position(value, calc_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {

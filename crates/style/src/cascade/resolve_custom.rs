@@ -16,9 +16,7 @@ use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     validate_syntax_value,
 };
-use super::resolve::{
-    MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate, select_winner_index,
-};
+use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
 use super::resolve_custom_defer::ThemeResolved;
 use super::resolve_var::{
     TokenSafeWriter, expand_attr_in_text, extract_top_level_var_targets, find_matching_paren,
@@ -124,8 +122,10 @@ impl<'a> CustomResolver<'a> {
         if let Some(ref inherited_props) = self.inherited.custom_props {
             all_ids.extend(inherited_props.values.keys().copied());
         }
-        for (id, _) in self.env.theme_vars.iter() {
-            all_ids.insert(id);
+        if self.facts.is_root() || !self.inherited.from_parent {
+            for (id, _) in self.env.theme_vars.iter() {
+                all_ids.insert(id);
+            }
         }
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
@@ -420,16 +420,7 @@ impl<'a> CustomResolver<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let win_idx = select_winner_index(
-            &filtered,
-            |c| c.key,
-            |c| c.origin,
-            |c| c.logical_layer,
-            |c| match c.decl.value {
-                Value::Wide(kw) => Some(kw.to_css()),
-                _ => None,
-            },
-        );
+        let (win_idx, reverted_past_author) = select_custom_winner_index(&filtered);
 
         let mut iacvt = false;
         self.missing_theme_causes.remove(&id);
@@ -509,8 +500,45 @@ impl<'a> CustomResolver<'a> {
                     }
                 }
             }
+        } else if self.facts.is_root() {
+            // 文档根元素直接拥有 `@layer theme { :root, :host { … } }` 最低层声明；
+            // 仅当作者 `revert` 回退越过作者源（或无主题声明）时退回初始值，`revert-layer` 可回落至主题层。
+            if !only_base
+                && !reverted_past_author
+                && let Some(theme_raw) = self.env.theme_vars.get(id)
+            {
+                let theme_raw = theme_raw.to_owned();
+                if parse_single_wide_keyword(&theme_raw).is_some() {
+                    self.winning_source_raw.remove(&id);
+                    SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
+                } else {
+                    self.winning_source_raw
+                        .insert(id, (theme_raw.clone(), true));
+                    if has_real_var_token(&theme_raw) {
+                        SlotState::Pending {
+                            raw: theme_raw,
+                            def: def.clone(),
+                            steps: 0,
+                            from_theme: true,
+                        }
+                    } else {
+                        let (val, _failed) = self.finalize_raw_value(
+                            id,
+                            &theme_raw,
+                            def.as_ref(),
+                            override_calc,
+                            override_color,
+                            true,
+                        );
+                        SlotState::Done(val)
+                    }
+                }
+            } else {
+                self.winning_source_raw.remove(&id);
+                SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
+            }
         } else {
-            // 无作者声明时与 `unset` 走完全一致的继承/纯主题层/初始值路径，杜绝直接路径与回退路径分裂。
+            // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color);
             SlotState::Done(val)
@@ -627,7 +655,11 @@ impl<'a> CustomResolver<'a> {
                 let Some((var_name, fallback_slice)) = split_var_args(raw, inner) else {
                     return Ok(StepOutcome::Invalid);
                 };
-                let target_lookup = self.lookup_custom_state(&var_name);
+                let target_lookup = if from_theme && !self.facts.is_root() {
+                    self.lookup_isolated_theme_state(&var_name)
+                } else {
+                    self.lookup_custom_state(&var_name)
+                };
                 match target_lookup {
                     CustomLookup::Pending => {
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
@@ -921,6 +953,33 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
+    fn lookup_isolated_theme_state(&self, name: &str) -> CustomLookup {
+        let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(name) else {
+            return CustomLookup::Missing(name.to_owned());
+        };
+        // 非根虚拟主题别名不得读取本元素作者覆盖：若目标在本元素被作者覆写（`from_theme == false`），
+        // 直接取纯主题层已归约快照；否则走常规状态表以读取延迟更新后的主题根值。
+        let locally_overridden = self
+            .winning_source_raw
+            .get(&cid)
+            .is_some_and(|(_, ft)| !*ft)
+            || self.winners.contains_key(&cid);
+        if locally_overridden
+            && let Some(entry) = self.resolved_theme.as_ref().and_then(|m| m.get(&cid))
+        {
+            return match entry {
+                ThemeResolved::Valid { value, .. } => CustomLookup::Valid(value.clone()),
+                ThemeResolved::MissingTheme(m) if self.env.strict_theme_tokens => {
+                    CustomLookup::Missing(m.clone())
+                }
+                ThemeResolved::MissingTheme(_) | ThemeResolved::Invalid => {
+                    CustomLookup::GuaranteedInvalid
+                }
+            };
+        }
+        self.lookup_custom_state(name)
+    }
+
     pub(super) fn resolve_initial_value(
         &mut self,
         id: CustomPropId,
@@ -951,6 +1010,9 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) -> CustomPropValue {
+        if self.facts.is_root() {
+            return self.resolve_initial_value(id, def);
+        }
         if explicit_inherit
             && let Some(parent) = self.parent_style
             && let Some(ref slots) = parent.slots
@@ -965,7 +1027,7 @@ impl<'a> CustomResolver<'a> {
             self.sync_inherited_font_size_unscaled(id, false);
             return val.clone();
         }
-        if self.env.theme_vars.get(id).is_some() {
+        if !self.inherited.from_parent && self.env.theme_vars.get(id).is_some() {
             return self.resolve_theme_var_fallback(id, def, override_calc, override_color);
         }
         self.resolve_initial_value(id, def)
@@ -986,7 +1048,7 @@ impl<'a> CustomResolver<'a> {
         self.resolve_inherit_value(id, def, false, override_calc, override_color)
     }
 
-    fn default_typed_calc(&self) -> CalcContext {
+    pub(super) fn default_typed_calc(&self) -> CalcContext {
         let root_fs = self.env.scaled_root_font_size().to_f64_px();
         CalcContext {
             root_font_size_px: root_fs,
@@ -1008,7 +1070,7 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
-    fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
+    pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
         ColorEvalCtx {
             current_color: EvaluatedColor::from_rgba8(self.inherited.color),
             system_colors: self.env.system_colors,
@@ -1118,6 +1180,35 @@ impl<'a> CustomResolver<'a> {
                 Some(Arc::new(self.font_size_custom_unscaled.clone()));
         }
     }
+}
+
+fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
+    if items.is_empty() {
+        return (None, false);
+    }
+    let mut active: Vec<usize> = (0..items.len()).collect();
+    active.sort_by_key(|&i| items[i].key);
+    let mut reverted_past_author = false;
+    while let Some(idx) = active.pop() {
+        match items[idx].decl.value {
+            Value::Wide(kw) => match kw.to_css() {
+                CssWideKeyword::RevertLayer => {
+                    let win_ll = items[idx].logical_layer;
+                    active.retain(|&i| items[i].logical_layer < win_ll);
+                }
+                CssWideKeyword::Revert => {
+                    reverted_past_author = true;
+                    if items[idx].origin == Origin::Base {
+                        return (None, true);
+                    }
+                    active.retain(|&i| items[i].origin == Origin::Base);
+                }
+                _ => return (Some(idx), reverted_past_author),
+            },
+            _ => return (Some(idx), reverted_past_author),
+        }
+    }
+    (None, reverted_past_author)
 }
 
 enum StepOutcome {

@@ -545,6 +545,9 @@ pub struct ComputedStyle {
     /// 3D 变换、`cursor` 图像前缀、斜体角度、多图层时长、宽色域长手与折叠关键字），确保 `inherit` 与
     /// `ResolveTrace::computed_value` 零信息丢失且常规路径零分配。
     pub(crate) computed_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    /// 非 `color` 颜色属性保留的 CSS Color 4 系统色身份（稀疏表，仅出现系统色时分配，
+    /// 供 `forced-colors: active` 继承与显式 `inherit` 保持系统色语义）。
+    pub(crate) system_color_props: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -587,6 +590,35 @@ impl ComputedStyle {
                 self.computed_text_overrides = None;
             }
         }
+    }
+
+    pub(crate) fn set_system_color_prop(
+        &mut self,
+        prop: StandardProperty,
+        sys: CascadeSystemColor,
+    ) {
+        Arc::make_mut(
+            self.system_color_props
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        )
+        .insert(prop, sys);
+    }
+
+    pub(crate) fn clear_system_color_prop(&mut self, prop: StandardProperty) {
+        if let Some(ref mut map) = self.system_color_props
+            && map.contains_key(&prop)
+        {
+            Arc::make_mut(map).remove(&prop);
+            if map.is_empty() {
+                self.system_color_props = None;
+            }
+        }
+    }
+
+    pub(crate) fn system_color_prop(&self, prop: StandardProperty) -> Option<CascadeSystemColor> {
+        self.system_color_props
+            .as_ref()
+            .and_then(|m| m.get(&prop).copied())
     }
 }
 
@@ -691,6 +723,10 @@ pub struct Inherited {
     pub(crate) line_height_exact: Option<LineHeightExact>,
     /// 父级继承属性对应的稀疏规范文本覆盖（仅含 `StandardProperty::is_inherited()` 属性）。
     pub(crate) inherited_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    /// 父级可继承非 `color` 颜色属性（`fill`/`stroke`/`caret-color`/`accent-color`）保留的系统色身份。
+    pub(crate) inherited_system_colors: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
+    /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
+    pub(crate) from_parent: bool,
 }
 
 impl Default for Inherited {
@@ -700,7 +736,8 @@ impl Default for Inherited {
 }
 
 impl Inherited {
-    /// 构造根节点的初始继承输入（字号取环境缩放后的根字号，方向取环境方向）。
+    /// 构造默认根主题基线的继承输入：字号取环境缩放后的根字号、方向取环境方向，
+    /// 解析非根独立节点时代表自默认 `@layer theme { :root { … } }` 继承；解析 `:root` 自身时代表无父级。
     pub fn root(env: &Environment) -> Self {
         let text = TextStyle::default();
         let paint = PaintStyle::default();
@@ -755,6 +792,8 @@ impl Inherited {
             unforced_color: None,
             line_height_exact: None,
             inherited_text_overrides: None,
+            inherited_system_colors: None,
+            from_parent: false,
         }
     }
 
@@ -795,6 +834,14 @@ impl Inherited {
                 .iter()
                 .filter(|(prop, _)| prop.is_inherited())
                 .map(|(&prop, v)| (prop, Arc::clone(v)))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        let inherited_system_colors = parent.system_color_props.as_ref().and_then(|map| {
+            let kept: BTreeMap<StandardProperty, CascadeSystemColor> = map
+                .iter()
+                .filter(|(prop, _)| prop.is_inherited())
+                .map(|(&prop, &v)| (prop, v))
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
@@ -848,6 +895,8 @@ impl Inherited {
             unforced_color: parent.unforced_color.clone(),
             line_height_exact: parent.line_height_exact,
             inherited_text_overrides,
+            inherited_system_colors,
+            from_parent: true,
         }
     }
 }

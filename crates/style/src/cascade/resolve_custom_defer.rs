@@ -9,43 +9,77 @@ use super::color_eval::ColorEvalCtx;
 use super::computed::CustomPropValue;
 use super::facts::ResolveError;
 use super::property::{CustomPropId, PropertyId};
+use super::property_syntax::{
+    contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
+    validate_syntax_value,
+};
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver, SlotState};
 use super::resolve_var::{
     TokenSafeWriter, expand_attr_in_text, extract_active_referenced_custom_ids,
     extract_referenced_custom_ids, extract_top_level_var_targets, find_matching_paren,
     has_real_var_token, parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes,
+    unscale_px_tokens,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
 /// 纯主题层（`ThemeVars` + `@property`）一次性 O(V+E) 拓扑归约后的条目状态。
 #[derive(Clone, Debug)]
 pub(super) enum ThemeResolved {
-    /// 主题层求值有效（保留供直接使用的已校验值，以及供延迟重算/双轨字体缩放的展开无 `var()` 源文本）。
-    Valid { value: String, expanded_raw: String },
+    /// 主题层求值有效：保留供 O(1) 读取的静态值、保留延迟依赖 `var()` 边的源文本，
+    /// 以及 `text_scale != 1.0` 时的预去缩放字体轨道串。
+    Valid {
+        value: String,
+        deferred_raw: String,
+        depends_on_deferred: bool,
+        font_size_unscaled: Option<String>,
+    },
     /// 引用了未在主题与 `@property` 中定义的缺失令牌（记录根因名供 `strict_theme_tokens` 透传）。
     MissingTheme(String),
-    /// 主题层成环、超深、超长、语法非法或受 `inherits: false` 屏蔽且无合法初始值。
+    /// 主题层成环、超深、超长或语法非法且无合法初始值。
     Invalid,
 }
 
 enum ThemeSlot {
-    Pending { raw: String, steps: usize },
+    Pending {
+        raw: String,
+        deferred_raw: String,
+        fs_raw: Option<String>,
+        depends_on_deferred: bool,
+        steps: usize,
+    },
     Done(ThemeResolved),
 }
 
-fn reduce_theme_slot_once(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeSubMode {
+    Layout,
+    Deferred,
+    FontSize,
+}
+
+enum StreamOutcome {
+    Done(String, bool, bool),
+    Pending(String, usize, bool, bool),
+    Failed(ThemeResolved),
+    NoChange,
+}
+
+fn reduce_theme_stream(
     raw: &str,
     steps: usize,
+    mode: ThemeSubMode,
     slots: &BTreeMap<CustomPropId, ThemeSlot>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     resolver: &CustomResolver<'_>,
-) -> Option<ThemeSlot> {
+) -> StreamOutcome {
     let Ok(tokens) = tokenize(raw) else {
-        return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+        return StreamOutcome::Failed(ThemeResolved::Invalid);
     };
     let mut writer = TokenSafeWriter::with_capacity(raw.len());
     let mut changed = false;
+    let mut saw_deferred = false;
+    let mut saw_fs_diff = false;
     let mut max_steps = steps;
     let mut i = 0;
     while i < tokens.len() {
@@ -54,11 +88,11 @@ fn reduce_theme_slot_once(
             && name.eq_ignore_ascii_case("var")
         {
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
             };
             let inner = &tokens[i + 1..close_idx];
             let Some((var_name, fb)) = split_var_args(raw, inner) else {
-                return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
             };
             let target_id = PropertyId::try_from_css_name(&var_name)
                 .ok()
@@ -74,22 +108,49 @@ fn reduce_theme_slot_once(
                     i = close_idx + 1;
                     continue;
                 }
-                Some(ThemeSlot::Done(ThemeResolved::Valid { value, .. })) => {
+                Some(ThemeSlot::Done(ThemeResolved::Valid {
+                    value,
+                    depends_on_deferred: dep_def,
+                    font_size_unscaled,
+                    ..
+                })) => {
+                    // 非根虚拟主题消费方不继承 `inherits: false` 属性，因此仅当依赖可继承（或未注册）时才传递延迟边。
+                    let dep_propagates_deferred = *dep_def
+                        && target_id
+                            .and_then(|cid| prop_defs.get(&cid))
+                            .is_none_or(|d| d.inherits);
+                    if dep_propagates_deferred {
+                        saw_deferred = true;
+                        if mode == ThemeSubMode::Deferred {
+                            let end_off =
+                                tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                            writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                    if font_size_unscaled.is_some() {
+                        saw_fs_diff = true;
+                    }
                     let next_step = steps.saturating_add(1);
                     if next_step > MAX_VAR_DEPTH {
-                        return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                        return StreamOutcome::Failed(ThemeResolved::Invalid);
                     }
                     max_steps = max_steps.max(next_step);
-                    writer.push_substituted(value);
+                    let rep = if mode == ThemeSubMode::FontSize {
+                        font_size_unscaled.as_deref().unwrap_or(value.as_str())
+                    } else {
+                        value.as_str()
+                    };
+                    writer.push_substituted(rep);
                     if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                        return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                        return StreamOutcome::Failed(ThemeResolved::Invalid);
                     }
                     changed = true;
                     i = close_idx + 1;
                     continue;
                 }
                 _ => {
-                    // 未在 `ThemeVars` 中定义但在 `@property` 中已注册的依赖：取其校验后的初始值（不报 MissingTheme）。
                     let reg_fallback = if lookup.is_none()
                         && let Some(cid) = target_id
                         && let Some(d) = prop_defs.get(&cid)
@@ -101,12 +162,12 @@ fn reduce_theme_slot_once(
                     if let Some(ThemeResolved::Valid { value, .. }) = reg_fallback {
                         let next_step = steps.saturating_add(1);
                         if next_step > MAX_VAR_DEPTH {
-                            return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         max_steps = max_steps.max(next_step);
                         writer.push_substituted(&value);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                            return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         changed = true;
                         i = close_idx + 1;
@@ -115,24 +176,24 @@ fn reduce_theme_slot_once(
                     if let Some(fb_raw) = fb {
                         let next_step = steps.saturating_add(1);
                         if next_step > MAX_VAR_DEPTH {
-                            return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         max_steps = max_steps.max(next_step);
                         writer.push_substituted(fb_raw);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                            return Some(ThemeSlot::Done(ThemeResolved::Invalid));
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         changed = true;
                         i = close_idx + 1;
                         continue;
                     }
-                    return Some(ThemeSlot::Done(match (lookup, reg_fallback) {
+                    return StreamOutcome::Failed(match (lookup, reg_fallback) {
                         (Some(ThemeSlot::Done(ThemeResolved::MissingTheme(m))), _) => {
                             ThemeResolved::MissingTheme(m.clone())
                         }
                         (None, None) => ThemeResolved::MissingTheme(var_name),
                         _ => ThemeResolved::Invalid,
-                    }));
+                    });
                 }
             }
         }
@@ -145,24 +206,85 @@ fn reduce_theme_slot_once(
     if changed {
         let next_raw = writer.into_string();
         if !has_real_var_token(&next_raw) {
-            Some(ThemeSlot::Done(ThemeResolved::Valid {
-                value: next_raw.clone(),
-                expanded_raw: next_raw,
-            }))
+            StreamOutcome::Done(next_raw, saw_deferred, saw_fs_diff)
         } else {
-            Some(ThemeSlot::Pending {
-                raw: next_raw,
-                steps: max_steps,
-            })
+            StreamOutcome::Pending(next_raw, max_steps, saw_deferred, saw_fs_diff)
         }
     } else if !has_real_var_token(writer.as_str()) {
-        let text = writer.into_string();
+        StreamOutcome::Done(writer.into_string(), saw_deferred, saw_fs_diff)
+    } else {
+        StreamOutcome::NoChange
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce_theme_slot_once(
+    raw: &str,
+    deferred_raw: &str,
+    fs_raw: Option<&str>,
+    depends_on_deferred: bool,
+    steps: usize,
+    slots: &BTreeMap<CustomPropId, ThemeSlot>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    resolver: &CustomResolver<'_>,
+) -> Option<ThemeSlot> {
+    let layout = reduce_theme_stream(raw, steps, ThemeSubMode::Layout, slots, prop_defs, resolver);
+    let (next_raw, next_steps, done_layout, saw_def, saw_fs) = match layout {
+        StreamOutcome::Done(s, sd, sf) => (s, steps, true, sd, sf),
+        StreamOutcome::Pending(s, ns, sd, sf) => (s, ns, false, sd, sf),
+        StreamOutcome::Failed(err) => return Some(ThemeSlot::Done(err)),
+        StreamOutcome::NoChange => return None,
+    };
+    let next_dep_def = depends_on_deferred || saw_def;
+    let next_deferred_raw = if next_dep_def {
+        match reduce_theme_stream(
+            deferred_raw,
+            steps,
+            ThemeSubMode::Deferred,
+            slots,
+            prop_defs,
+            resolver,
+        ) {
+            StreamOutcome::Done(s, _, _) | StreamOutcome::Pending(s, _, _, _) => s,
+            StreamOutcome::NoChange => deferred_raw.to_owned(),
+            StreamOutcome::Failed(_) => next_raw.clone(),
+        }
+    } else {
+        next_raw.clone()
+    };
+    let next_fs_raw = fs_raw.map(|fs_src| {
+        if saw_fs || fs_src != raw {
+            match reduce_theme_stream(
+                fs_src,
+                steps,
+                ThemeSubMode::FontSize,
+                slots,
+                prop_defs,
+                resolver,
+            ) {
+                StreamOutcome::Done(s, _, _) | StreamOutcome::Pending(s, _, _, _) => s,
+                StreamOutcome::NoChange => fs_src.to_owned(),
+                StreamOutcome::Failed(_) => next_raw.clone(),
+            }
+        } else {
+            next_raw.clone()
+        }
+    });
+    if done_layout {
         Some(ThemeSlot::Done(ThemeResolved::Valid {
-            value: text.clone(),
-            expanded_raw: text,
+            value: next_raw,
+            deferred_raw: next_deferred_raw,
+            depends_on_deferred: next_dep_def,
+            font_size_unscaled: next_fs_raw,
         }))
     } else {
-        None
+        Some(ThemeSlot::Pending {
+            raw: next_raw,
+            deferred_raw: next_deferred_raw,
+            fs_raw: next_fs_raw,
+            depends_on_deferred: next_dep_def,
+            steps: next_steps,
+        })
     }
 }
 
@@ -173,20 +295,54 @@ impl<'a> CustomResolver<'a> {
                 match self.validate_typed_initial(&def.syntax, init) {
                     Some(norm) => ThemeResolved::Valid {
                         value: norm.clone(),
-                        expanded_raw: norm,
+                        deferred_raw: norm,
+                        depends_on_deferred: false,
+                        font_size_unscaled: None,
                     },
                     None => ThemeResolved::Invalid,
                 }
             }
             Some(init) => ThemeResolved::Valid {
                 value: init.clone(),
-                expanded_raw: init.clone(),
+                deferred_raw: init.clone(),
+                depends_on_deferred: false,
+                font_size_unscaled: None,
             },
             None => ThemeResolved::Invalid,
         }
     }
 
-    fn finalize_theme_slot_value(&self, id: CustomPropId, raw: String) -> ThemeResolved {
+    fn compute_theme_font_size_unscaled(
+        &self,
+        layout_val: &str,
+        fs_raw: Option<String>,
+        def: Option<&RegisteredProperty>,
+    ) -> Option<String> {
+        let fs_src = fs_raw?;
+        let fs_expanded = expand_attr_in_text(&fs_src, self.facts).unwrap_or(fs_src);
+        if let Some(d) = def
+            && d.syntax != PropertySyntax::Universal
+        {
+            let mut fs_calc = self.default_typed_calc();
+            fs_calc.scale_absolute_lengths = true;
+            fs_calc.percent_basis_px = None;
+            let mut fs_color = self.default_typed_color(fs_calc);
+            fs_color.calc = fs_calc;
+            let fs_typed = validate_syntax_value(&d.syntax, &fs_expanded, &fs_calc, &fs_color)?;
+            let unscaled = unscale_px_tokens(&fs_typed, self.env.text_scale.to_f64());
+            return (unscaled != layout_val).then_some(unscaled);
+        }
+        (fs_expanded != layout_val).then_some(fs_expanded)
+    }
+
+    fn finalize_theme_slot_value(
+        &self,
+        id: CustomPropId,
+        raw: String,
+        deferred_raw: String,
+        fs_raw: Option<String>,
+        depends_on_deferred: bool,
+    ) -> ThemeResolved {
         let def = self.prop_defs.get(&id);
         if parse_single_wide_keyword(&raw).is_some() {
             return def.map_or(ThemeResolved::Invalid, |d| {
@@ -204,17 +360,35 @@ impl<'a> CustomResolver<'a> {
         if let Some(d) = def
             && d.syntax != PropertySyntax::Universal
         {
+            let is_self_deferred = contains_light_dark_fn(&expanded)
+                || contains_font_relative_unit(&expanded)
+                || contains_lh_unit(&expanded)
+                || (self.facts.is_root() && contains_rlh_unit(&expanded));
             return match self.validate_typed_custom(&d.syntax, &expanded) {
-                Some(norm) => ThemeResolved::Valid {
-                    value: norm,
-                    expanded_raw: raw,
-                },
+                Some(norm) => {
+                    let font_size_unscaled =
+                        self.compute_theme_font_size_unscaled(&norm, fs_raw, Some(d));
+                    let next_deferred_raw = if is_self_deferred && !depends_on_deferred {
+                        raw
+                    } else {
+                        deferred_raw
+                    };
+                    ThemeResolved::Valid {
+                        value: norm,
+                        deferred_raw: next_deferred_raw,
+                        depends_on_deferred: depends_on_deferred || is_self_deferred,
+                        font_size_unscaled,
+                    }
+                }
                 None => self.resolve_theme_initial_entry(d),
             };
         }
+        let font_size_unscaled = self.compute_theme_font_size_unscaled(&expanded, fs_raw, None);
         ThemeResolved::Valid {
             value: expanded,
-            expanded_raw: raw,
+            deferred_raw,
+            depends_on_deferred,
+            font_size_unscaled,
         }
     }
 
@@ -240,15 +414,16 @@ impl<'a> CustomResolver<'a> {
         let mut slots: BTreeMap<CustomPropId, ThemeSlot> = BTreeMap::new();
         let mut pending_set: BTreeSet<CustomPropId> = BTreeSet::new();
 
+        let track_fs = self.needs_text_scale_track();
         for (id, raw) in self.env.theme_vars.iter() {
-            if let Some(d) = self.prop_defs.get(&id)
-                && !d.inherits
-            {
-                slots.insert(id, ThemeSlot::Done(self.resolve_theme_initial_entry(d)));
-                continue;
-            }
             if !has_real_var_token(raw) {
-                let done = self.finalize_theme_slot_value(id, raw.to_owned());
+                let done = self.finalize_theme_slot_value(
+                    id,
+                    raw.to_owned(),
+                    raw.to_owned(),
+                    track_fs.then(|| raw.to_owned()),
+                    false,
+                );
                 slots.insert(id, ThemeSlot::Done(done));
             } else {
                 pending_set.insert(id);
@@ -256,6 +431,9 @@ impl<'a> CustomResolver<'a> {
                     id,
                     ThemeSlot::Pending {
                         raw: raw.to_owned(),
+                        deferred_raw: raw.to_owned(),
+                        fs_raw: track_fs.then(|| raw.to_owned()),
+                        depends_on_deferred: false,
                         steps: 0,
                     },
                 );
@@ -339,25 +517,39 @@ impl<'a> CustomResolver<'a> {
             while let Some(id) = ready.pop_front() {
                 in_queue.remove(&id);
                 remaining_wait.remove(&id);
-                let Some((raw, steps)) = slots.get(&id).and_then(|s| match s {
-                    ThemeSlot::Pending { raw, steps } => Some((raw.clone(), *steps)),
-                    ThemeSlot::Done(_) => None,
-                }) else {
+                let Some((raw, deferred_raw, fs_raw, depends_on_deferred, steps)) =
+                    slots.get(&id).and_then(|s| match s {
+                        ThemeSlot::Pending {
+                            raw,
+                            deferred_raw,
+                            fs_raw,
+                            depends_on_deferred,
+                            steps,
+                        } => Some((
+                            raw.clone(),
+                            deferred_raw.clone(),
+                            fs_raw.clone(),
+                            *depends_on_deferred,
+                            *steps,
+                        )),
+                        ThemeSlot::Done(_) => None,
+                    })
+                else {
                     pending_set.remove(&id);
                     continue;
                 };
-                match reduce_theme_slot_once(&raw, steps, &slots, self.prop_defs, self) {
-                    Some(ThemeSlot::Pending {
-                        raw: next_raw,
-                        steps: next_steps,
-                    }) => {
-                        slots.insert(
-                            id,
-                            ThemeSlot::Pending {
-                                raw: next_raw,
-                                steps: next_steps,
-                            },
-                        );
+                match reduce_theme_slot_once(
+                    &raw,
+                    &deferred_raw,
+                    fs_raw.as_deref(),
+                    depends_on_deferred,
+                    steps,
+                    &slots,
+                    self.prop_defs,
+                    self,
+                ) {
+                    Some(next_pending @ ThemeSlot::Pending { .. }) => {
+                        slots.insert(id, next_pending);
                         enqueue_or_wait(
                             id,
                             &slots,
@@ -368,8 +560,19 @@ impl<'a> CustomResolver<'a> {
                             &mut in_queue,
                         );
                     }
-                    Some(ThemeSlot::Done(ThemeResolved::Valid { expanded_raw, .. })) => {
-                        let done = self.finalize_theme_slot_value(id, expanded_raw);
+                    Some(ThemeSlot::Done(ThemeResolved::Valid {
+                        value: next_raw,
+                        deferred_raw: next_def_raw,
+                        depends_on_deferred: next_dep_def,
+                        font_size_unscaled: next_fs_raw,
+                    })) => {
+                        let done = self.finalize_theme_slot_value(
+                            id,
+                            next_raw,
+                            next_def_raw,
+                            next_fs_raw,
+                            next_dep_def,
+                        );
                         slots.insert(id, ThemeSlot::Done(done));
                         wake_completed(
                             id,
@@ -479,22 +682,33 @@ impl<'a> CustomResolver<'a> {
         match entry {
             Some(ThemeResolved::Valid {
                 value,
-                expanded_raw,
+                deferred_raw,
+                depends_on_deferred,
+                font_size_unscaled,
             }) => {
                 self.missing_theme_causes.remove(&root_id);
                 self.cycle_broken.remove(&root_id);
-                if def.is_none()
-                    && !self.needs_text_scale_track()
-                    && !expanded_raw
+                if let Some(u) = font_size_unscaled {
+                    self.font_size_custom_unscaled.insert(root_id, u);
+                } else {
+                    self.font_size_custom_unscaled.remove(&root_id);
+                }
+                if !depends_on_deferred
+                    && !deferred_raw
                         .as_bytes()
                         .windows(5)
                         .any(|w| w.eq_ignore_ascii_case(b"attr("))
                 {
                     return CustomPropValue::Valid(value);
                 }
+                if has_real_var_token(&deferred_raw) {
+                    self.winning_source_raw
+                        .insert(root_id, (deferred_raw, true));
+                    return CustomPropValue::Valid(value);
+                }
                 let (val, failed) = self.finalize_raw_value(
                     root_id,
-                    &expanded_raw,
+                    &deferred_raw,
                     def,
                     override_calc,
                     override_color,
@@ -506,7 +720,7 @@ impl<'a> CustomResolver<'a> {
                         || self.deferred_lh_rel.contains(&root_id))
                 {
                     self.winning_source_raw
-                        .insert(root_id, (expanded_raw, true));
+                        .insert(root_id, (deferred_raw, true));
                 }
                 val
             }
@@ -564,8 +778,20 @@ impl<'a> CustomResolver<'a> {
             {
                 return true;
             }
-            if let Some((src, _)) = self.winning_source_raw.get(&id) {
-                queue.extend(extract_active_referenced_custom_ids(src, &is_valid));
+            if let Some((src, src_from_theme)) = self.winning_source_raw.get(&id) {
+                let nexts = extract_active_referenced_custom_ids(src, &is_valid);
+                for target in nexts {
+                    if *src_from_theme
+                        && !self.facts.is_root()
+                        && !self
+                            .winning_source_raw
+                            .get(&target)
+                            .is_some_and(|(_, ft)| *ft)
+                    {
+                        continue;
+                    }
+                    queue.push(target);
+                }
             }
         }
         false
@@ -601,8 +827,17 @@ impl<'a> CustomResolver<'a> {
             {
                 hit_targets.insert(id);
             }
-            if let Some((raw, _)) = self.winning_source_raw.get(&id) {
-                let nexts = extract_active_referenced_custom_ids(raw, &is_valid);
+            if let Some((raw, src_from_theme)) = self.winning_source_raw.get(&id) {
+                let nexts: Vec<CustomPropId> = extract_active_referenced_custom_ids(raw, &is_valid)
+                    .into_iter()
+                    .filter(|target| {
+                        !(*src_from_theme && !self.facts.is_root())
+                            || self
+                                .winning_source_raw
+                                .get(target)
+                                .is_some_and(|(_, ft)| *ft)
+                    })
+                    .collect();
                 queue.extend(nexts.iter().copied());
                 fwd_edges.insert(id, nexts);
             }
@@ -700,11 +935,20 @@ impl<'a> CustomResolver<'a> {
         }
         // 单遍扫描构建反向依赖邻接表并以 BFS 收集传递脏集（O(V + E)）；永久跳过 `cycle_broken`。
         let mut rev_deps: BTreeMap<CustomPropId, Vec<CustomPropId>> = BTreeMap::new();
-        for (&id, (raw, _)) in &self.winning_source_raw {
+        for (&id, (raw, id_from_theme)) in &self.winning_source_raw {
             if self.cycle_broken.contains(&id) || (!include_roots && roots.contains(&id)) {
                 continue;
             }
             for target in extract_referenced_custom_ids(raw) {
+                if *id_from_theme
+                    && !self.facts.is_root()
+                    && !self
+                        .winning_source_raw
+                        .get(&target)
+                        .is_some_and(|(_, ft)| *ft)
+                {
+                    continue;
+                }
                 rev_deps.entry(target).or_default().push(id);
             }
         }

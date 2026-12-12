@@ -1271,3 +1271,127 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
         .expect("1,200 valid utilities must stay well below total rule cap");
     assert_eq!(bulk_out.sheet.rule_count(), 1_200);
 }
+
+#[test]
+fn quoted_and_escaped_amp_in_arbitrary_variants_preserve_class_scope() {
+    let mut ds = DesignSystem::new();
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    let candidates = [
+        "[[data-x=\"&\"]]:p-4",
+        "[a[href*=\"a&b\"]]:p-4",
+        "[&[data-x=\"&\"]]:m-2",
+        "group-[[data-x=\"&\"]]:p-4",
+        "peer-[[data-x=\"&\"]]:p-4",
+        "has-[[data-x=\"&\"]]:p-4",
+        "in-[[data-x=\"&\"]]:p-4",
+        "not-[[data-x=\"&\"]]:p-4",
+        "not-[&[data-x=\"a_b\"]]:p-4",
+    ];
+    let lowered = ds
+        .lower_candidates(&candidates)
+        .expect("lower quoted-amp arbitrary variants");
+    assert_eq!(lowered.sheet.rule_count(), candidates.len());
+
+    // `CapabilityMatrix::CURRENT` 能力校验路径同样不得把引号内 `&` 破坏为 `*`。
+    let checked = ds
+        .lower_candidates_checked(&["has-[[data-x=\"&\"]]:p-4"], CapabilityMatrix::CURRENT)
+        .expect("checked lowering must preserve quoted & inside compound variants");
+    assert_eq!(checked.sheet.rule_count(), 1);
+
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 无工具类的元素即使带有 `data-x="&"` 或 `href="a&b"` 也绝不得被误命中（防止全局泄漏）。
+    let unrelated_div = Facts::standalone(NodeFacts::new("div").with_attr("data-x", "&"));
+    let tr_unrelated = Resolve::resolve_layers_with_trace(
+        &layers,
+        &unrelated_div,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_unrelated.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO),
+        "unrelated element with data-x=\"&\" must not receive global padding"
+    );
+
+    let unrelated_link = Facts::standalone(NodeFacts::new("a").with_attr("href", "x?a&b=1"));
+    let tr_unrelated_link = Resolve::resolve_layers_with_trace(
+        &layers,
+        &unrelated_link,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_unrelated_link.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO),
+        "unrelated <a> with href*=\"a&b\" must not receive global padding"
+    );
+
+    // 携带工具类且满足属性条件的元素必须正确命中。
+    let matched_div = Facts::standalone(
+        NodeFacts::new("div")
+            .with_classes(["[[data-x=\"&\"]]:p-4", "[&[data-x=\"&\"]]:m-2"])
+            .with_attr("data-x", "&"),
+    );
+    let tr_matched = Resolve::resolve_layers_with_trace(
+        &layers,
+        &matched_div,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_matched.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        tr_matched.style.layout.margin.top,
+        zenui_style::cascade::types::LengthPercentageOrAuto::Value(LengthPercentage::Px(
+            FixedPx::from_px_i32(8)
+        ))
+    );
+
+    // `not-[&[data-x="a_b"]]:p-4`：属性值为 `"a b"` 时不匹配，属性值不为 `"a b"` 时匹配。
+    let not_hit = Facts::standalone(
+        NodeFacts::new("div")
+            .with_classes(["not-[&[data-x=\"a_b\"]]:p-4"])
+            .with_attr("data-x", "other"),
+    );
+    let not_miss = Facts::standalone(
+        NodeFacts::new("div")
+            .with_classes(["not-[&[data-x=\"a_b\"]]:p-4"])
+            .with_attr("data-x", "a b"),
+    );
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(&layers, &not_hit, &Inherited::root(&env), None, &env)
+            .unwrap()
+            .style
+            .layout
+            .padding
+            .top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        Resolve::resolve_layers_with_trace(&layers, &not_miss, &Inherited::root(&env), None, &env)
+            .unwrap()
+            .style
+            .layout
+            .padding
+            .top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+}

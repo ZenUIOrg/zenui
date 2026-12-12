@@ -130,6 +130,7 @@ pub(crate) fn reset_property_to_initial(
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
     style.clear_text_override(prop);
+    style.clear_system_color_prop(prop);
 
     match prop {
         // --- 方向 ---
@@ -262,6 +263,9 @@ pub(crate) fn reset_property_to_initial(
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
+            }
         }
         P::TextDecorationStyle => {
             style.text.text_decoration_style = init.text.text_decoration_style
@@ -310,6 +314,9 @@ pub(crate) fn reset_property_to_initial(
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
+            }
         }
         P::BorderRightColor => {
             style.paint.border_color.right = cur;
@@ -317,6 +324,9 @@ pub(crate) fn reset_property_to_initial(
             current_color_props.insert(prop);
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
             }
         }
         P::BorderBottomColor => {
@@ -326,6 +336,9 @@ pub(crate) fn reset_property_to_initial(
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
             }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
+            }
         }
         P::BorderLeftColor => {
             style.paint.border_color.left = cur;
@@ -333,6 +346,9 @@ pub(crate) fn reset_property_to_initial(
             current_color_props.insert(prop);
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
             }
         }
         P::BorderTopStyle => style.paint.border_style.top = init.paint.border_style.top,
@@ -382,6 +398,9 @@ pub(crate) fn reset_property_to_initial(
             current_color_props.insert(prop);
             if current_color.needs_exact_css_text() {
                 style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
+            if let Some(sys) = current_color.system_kind() {
+                style.set_system_color_prop(prop, sys);
             }
         }
         P::OutlineStyle => style.paint.outline_style = init.paint.outline_style,
@@ -800,12 +819,17 @@ pub(crate) fn apply_forced_colors(
     let bg_eval = exact_colors
         .get(&StandardProperty::BackgroundColor)
         .copied();
-    if !bg_eval.is_some_and(EvaluatedColor::is_system) {
+    let bg_is_system = bg_eval.is_some_and(EvaluatedColor::is_system)
+        || style
+            .system_color_prop(StandardProperty::BackgroundColor)
+            .is_some();
+    if !bg_is_system {
         let orig_alpha = style.paint.background_color.alpha();
         if orig_alpha > 0 {
             let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
             style.paint.background_color = bg_rgba;
             style.clear_text_override(StandardProperty::BackgroundColor);
+            style.clear_system_color_prop(StandardProperty::BackgroundColor);
             let forced = EvaluatedColor::from_rgba8(bg_rgba);
             exact_colors.insert(StandardProperty::BackgroundColor, forced);
             if record_trace && let Some(tr) = traces.get_mut("background-color") {
@@ -817,6 +841,9 @@ pub(crate) fn apply_forced_colors(
     // 边框、轮廓与文字装饰色：未显式声明或显式/简写来自 `currentColor`（如 `border: 1px solid`）时
     // 同步到最终前景色（确保 `preserve-parent-color` 生效）；显式作者非系统色覆盖为 `CanvasText`。
     let outline_auto = style.paint.outline_color_auto;
+    let saved_sys_props = style.system_color_props.clone();
+    let has_saved_sys =
+        |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
     let border_slots = [
         (
             StandardProperty::BorderTopColor,
@@ -844,6 +871,7 @@ pub(crate) fn apply_forced_colors(
         ),
     ];
     let mut cleared_overrides = Vec::new();
+    let mut sys_updates: Vec<(StandardProperty, Option<CascadeSystemColor>)> = Vec::new();
     for (prop, field) in border_slots {
         if prop == StandardProperty::OutlineColor && outline_auto {
             continue;
@@ -853,22 +881,29 @@ pub(crate) fn apply_forced_colors(
             None => {
                 *field = final_fg_rgba;
                 cleared_overrides.push(prop);
-            }
-            Some(_) if is_current_color => {
-                *field = final_fg_rgba;
-                cleared_overrides.push(prop);
+                sys_updates.push((prop, Some(fg_sys)));
                 exact_colors.insert(prop, final_fg_eval);
                 if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                     tr.value = final_fg_eval.to_css_string();
                 }
             }
-            Some(eval) if eval.is_system() => {}
+            Some(_) if is_current_color => {
+                *field = final_fg_rgba;
+                cleared_overrides.push(prop);
+                sys_updates.push((prop, Some(fg_sys)));
+                exact_colors.insert(prop, final_fg_eval);
+                if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
+                    tr.value = final_fg_eval.to_css_string();
+                }
+            }
+            Some(eval) if eval.is_system() || has_saved_sys(prop) => {}
             Some(_) => {
                 let alpha = field.alpha();
                 if alpha > 0 {
                     let forced_rgba = palette.canvas_text.with_alpha(alpha);
                     *field = forced_rgba;
                     cleared_overrides.push(prop);
+                    sys_updates.push((prop, None));
                     let forced = EvaluatedColor::from_rgba8(forced_rgba);
                     exact_colors.insert(prop, forced);
                     if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
@@ -892,6 +927,7 @@ pub(crate) fn apply_forced_colors(
         if current_color_props.contains(&prop) {
             *field = final_fg_rgba;
             cleared_overrides.push(prop);
+            sys_updates.push((prop, Some(fg_sys)));
             exact_colors.insert(prop, final_fg_eval);
             if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                 tr.value = final_fg_eval.to_css_string();
@@ -902,6 +938,7 @@ pub(crate) fn apply_forced_colors(
             .get(&prop)
             .copied()
             .is_some_and(EvaluatedColor::is_system)
+            || has_saved_sys(prop)
         {
             continue;
         }
@@ -910,6 +947,7 @@ pub(crate) fn apply_forced_colors(
             let forced_rgba = palette.canvas_text.with_alpha(alpha);
             *field = forced_rgba;
             cleared_overrides.push(prop);
+            sys_updates.push((prop, None));
             let forced = EvaluatedColor::from_rgba8(forced_rgba);
             exact_colors.insert(prop, forced);
             if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
@@ -920,6 +958,13 @@ pub(crate) fn apply_forced_colors(
     for prop in cleared_overrides {
         style.clear_text_override(prop);
     }
+    for (prop, sys_opt) in sys_updates {
+        if let Some(sys) = sys_opt {
+            style.set_system_color_prop(prop, sys);
+        } else {
+            style.clear_system_color_prop(prop);
+        }
+    }
 
     // `accent-color` 在强制配色下（除非显式系统色）回退为 `auto`。
     if style.paint.accent_color.is_some()
@@ -927,9 +972,13 @@ pub(crate) fn apply_forced_colors(
             .get(&StandardProperty::AccentColor)
             .copied()
             .is_some_and(EvaluatedColor::is_system)
+        && style
+            .system_color_prop(StandardProperty::AccentColor)
+            .is_none()
     {
         style.paint.accent_color = None;
         style.clear_text_override(StandardProperty::AccentColor);
+        style.clear_system_color_prop(StandardProperty::AccentColor);
         exact_colors.remove(&StandardProperty::AccentColor);
         if record_trace && let Some(tr) = traces.get_mut("accent-color") {
             tr.value = "auto".to_owned();

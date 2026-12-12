@@ -645,6 +645,18 @@ pub(crate) fn resolve_layers_with_trace_inner(
             style.set_text_override(p, Arc::clone(&ccss));
         }
     }
+    if let Some(sys) = style.color_system {
+        for p in [
+            StandardProperty::BorderTopColor,
+            StandardProperty::BorderRightColor,
+            StandardProperty::BorderBottomColor,
+            StandardProperty::BorderLeftColor,
+            StandardProperty::OutlineColor,
+            StandardProperty::TextDecorationColor,
+        ] {
+            style.set_system_color_prop(p, sys);
+        }
+    }
 
     let color_ctx = ColorEvalCtx {
         current_color: resolved_color,
@@ -794,41 +806,6 @@ fn collect_origin_sheets(
             }
         }
     }
-}
-
-/// 按 CSS Cascade 5 全序选择胜出候选并精确展开 `revert` / `revert-layer` 回退链。
-pub(crate) fn select_winner_index<T>(
-    items: &[T],
-    key_of: impl Fn(&T) -> CascadeKey,
-    origin_of: impl Fn(&T) -> Origin,
-    logical_layer_of: impl Fn(&T) -> u32,
-    wide_of: impl Fn(&T) -> Option<CssWideKeyword>,
-) -> Option<usize> {
-    if items.is_empty() {
-        return None;
-    }
-    let mut active: Vec<usize> = (0..items.len()).collect();
-    active.sort_by_key(|&i| key_of(&items[i]));
-
-    while let Some(idx) = active.pop() {
-        match wide_of(&items[idx]) {
-            Some(CssWideKeyword::RevertLayer) => {
-                let win_ll = logical_layer_of(&items[idx]);
-                // 仅保留严格低于胜出逻辑层的候选项，统一覆盖普通、!important、有层、无层与 inline。
-                active.retain(|&i| logical_layer_of(&items[i]) < win_ll);
-            }
-            Some(CssWideKeyword::Revert) => {
-                let cur_origin = origin_of(&items[idx]);
-                if cur_origin == Origin::Base {
-                    return None;
-                }
-                // Author（Components / Utilities / Inline，含普通与 !important）一律回退到 Base。
-                active.retain(|&i| origin_of(&items[i]) == Origin::Base);
-            }
-            _ => return Some(idx),
-        }
-    }
-    None
 }
 
 /// 从 `font` 简写原始文本中按顶层 `/` 切出 `font-size` 或 `line-height` 对应片段，
@@ -1204,6 +1181,15 @@ fn eval_physical_slot(
                 }
                 if let Some(c) = outcome.color {
                     exact_colors.insert(prop, c);
+                    if prop != StandardProperty::Color {
+                        if let Some(sys) = c.system_kind() {
+                            style.set_system_color_prop(prop, sys);
+                        } else {
+                            style.clear_system_color_prop(prop);
+                        }
+                    }
+                } else if prop != StandardProperty::Color {
+                    style.clear_system_color_prop(prop);
                 }
                 if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
                     let typed_text = format_computed_property_typed(prop, style, None);
@@ -1281,6 +1267,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.color_exact = inherited.color_exact;
     style.root_line_height_px = inherited.root_line_height_px;
     style.computed_text_overrides = inherited.inherited_text_overrides.clone();
+    style.system_color_props = inherited.inherited_system_colors.clone();
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

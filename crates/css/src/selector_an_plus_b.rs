@@ -327,7 +327,7 @@ pub(crate) fn parse_lang_pseudo_args(
             .filter(|t| !matches!(t, CssToken::Whitespace))
             .collect();
         match non_ws.as_slice() {
-            [CssToken::Ident(s) | CssToken::String(s)] => out.push(s.clone()),
+            [CssToken::Ident(s) | CssToken::String(s)] if !s.is_empty() => out.push(s.clone()),
             _ => {
                 return Err(ParseError::new(
                     "invalid `:lang(...)` language tag list",

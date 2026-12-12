@@ -282,6 +282,24 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
             "hover" => TriBool::from_bool(env.any_hover == HoverPref::Hover),
             _ => TriBool::Unknown,
         },
+        MediaFeature::Other { name, value: None } => match name.as_str() {
+            "hover" => TriBool::from_bool(env.hover != HoverPref::None),
+            "any-hover" => TriBool::from_bool(env.any_hover != HoverPref::None),
+            "pointer" => TriBool::from_bool(env.pointer != PointerPref::None),
+            "any-pointer" => TriBool::from_bool(env.any_pointer != PointerPref::None),
+            "forced-colors" => TriBool::from_bool(env.forced_colors != ForcedColorsPref::None),
+            "prefers-reduced-motion" => {
+                TriBool::from_bool(env.reduced_motion != ReducedMotionPref::NoPreference)
+            }
+            "prefers-contrast" => TriBool::from_bool(env.contrast != ContrastPref::NoPreference),
+            "prefers-color-scheme" => TriBool::True,
+            "width" => TriBool::from_bool(env.viewport_width.to_f64_px() > 0.0),
+            "height" => TriBool::from_bool(env.viewport_height.to_f64_px() > 0.0),
+            "orientation" => TriBool::from_bool(
+                env.viewport_width.to_f64_px() > 0.0 && env.viewport_height.to_f64_px() > 0.0,
+            ),
+            _ => TriBool::Unknown,
+        },
         MediaFeature::Other { .. } => TriBool::Unknown,
     }
 }

@@ -6,8 +6,8 @@ use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
-    eval_angle_deg, eval_css_qty, eval_length_px, format_css_number, format_css_px,
-    format_length_percentage,
+    eval_angle_deg, eval_css_qty, eval_length_px, eval_px_percent_lp, format_css_number,
+    format_css_px, format_length_percentage, make_percent_lp,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
@@ -60,24 +60,6 @@ pub(crate) fn eval_lp(
 ) -> Option<(LengthPercentage, String)> {
     let is_calc = matches!(value, CssValue::Calc(_));
     let q = eval_css_qty(value, ctx)?;
-    let make_pct_lp = |pct: f64| -> (LengthPercentage, String) {
-        let max_pct = f64::from(f32::MAX);
-        let v = if pct.is_nan() {
-            0.0
-        } else if non_negative {
-            pct.clamp(0.0, max_pct)
-        } else {
-            pct.clamp(-max_pct, max_pct)
-        };
-        let lp = if v.abs() > 214_748.0 {
-            MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(v)))
-                .map(LengthPercentage::Math)
-                .unwrap_or_else(|| LengthPercentage::Percent(FixedPercent::from_f64_percent(v)))
-        } else {
-            LengthPercentage::Percent(FixedPercent::from_f64_percent(v))
-        };
-        (lp, format!("{}%", format_css_number(v)))
-    };
     match q {
         EvalQty::Px(px) => {
             if non_negative && px < 0.0 && !is_calc {
@@ -94,26 +76,9 @@ pub(crate) fn eval_lp(
             if non_negative && pct < 0.0 && !is_calc {
                 return None;
             }
-            Some(make_pct_lp(pct))
+            Some(make_percent_lp(pct, non_negative))
         }
-        EvalQty::PxPercent { px, pct } => {
-            if !px.is_nan() && px.abs() < 1e-9 {
-                return Some(make_pct_lp(pct));
-            }
-            if non_negative && (px < 0.0 || pct < 0.0) {
-                let linear = DeferredMathNode::Linear {
-                    percent: FixedPercent::from_f64_percent(pct),
-                    px: FixedPx::from_f64_px(px),
-                };
-                let clamped = DeferredMathNode::ClampNonNegative(Box::new(linear));
-                let lp = MathLengthId::try_intern(clamped)
-                    .map(LengthPercentage::Math)
-                    .unwrap_or_else(|| q.to_length_percentage().unwrap_or_default());
-                return Some((lp, format_length_percentage(lp)));
-            }
-            let lp = q.to_length_percentage()?;
-            Some((lp, format_length_percentage(lp)))
-        }
+        EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp(px, pct, non_negative)),
         EvalQty::DeferredMath(node) => {
             let final_node = if non_negative {
                 DeferredMathNode::ClampNonNegative(Box::new(node))

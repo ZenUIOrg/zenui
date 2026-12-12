@@ -846,7 +846,7 @@ fn custom_prop_cycle_context_revert_theme_deferral_and_viewport_initial_value() 
     );
     assert_eq!(tr_rev.style.text.color, ColorRgba::new(0, 0, 255, 255));
 
-    // 3. `ThemeVars` 经 `unset`/回退通道仍纳入 `light-dark()` / `em` 延迟求值，且成环时回退至 `initial-value`。
+    // 3. `ThemeVars` 在 `:root` 上纳入 `light-dark()` / `em` 延迟求值，显式 `:root { --*: unset; }` 覆盖并重置为 `initial-value`，成环时回退至 `initial-value`。
     let mut theme = ThemeVars::new();
     theme
         .insert("--brand", "light-dark(rgb(255,0,0), rgb(0,0,255))")
@@ -859,7 +859,7 @@ fn custom_prop_cycle_context_revert_theme_deferral_and_viewport_initial_value() 
     let sheet_theme = CompiledSheet::parse_css(
         "@property --brand { syntax: \"<color>\"; inherits: true; initial-value: rgb(0,0,0); }
          @property --size { syntax: \"<length>\"; inherits: true; initial-value: 7px; }
-         :root { color-scheme: dark; font-size: 20px; --brand: unset; --size: unset; background-color: var(--brand); width: var(--size); }
+         :root { color-scheme: dark; font-size: 20px; background-color: var(--brand); width: var(--size); }
          .cyc { font-size: var(--size); width: var(--size); }",
         CapabilityMatrix::FULL_CASCADE,
     )
