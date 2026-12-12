@@ -485,3 +485,633 @@ fn root_child_position_pseudos_and_html_case_insensitive_attributes_match_chrome
     assert_eq!(tr_attr.computed_value("z-index"), "10");
     assert_eq!(tr_attr.computed_value("order"), "40");
 }
+
+#[test]
+fn math_exact_trig_poles_log_pow_and_percent_simplification() {
+    let env = Environment::full_cascade();
+    let tr = resolve_css_default(
+        ".box {
+           opacity: calc(cos(90deg) + sin(180deg));
+           flex-grow: calc(log(1000, 10));
+           flex-shrink: calc(pow(NaN, 0));
+           tab-size: calc(pow(1, infinity));
+           column-gap: calc(tan(90deg) * 1px);
+           row-gap: calc(tan(270deg) * 1px);
+           margin-top: calc(tan(-90deg) * 1px);
+           margin-right: calc(tan(0.75turn) * 1px);
+           margin-bottom: calc(tan(300grad) * 1px);
+           letter-spacing: calc(pow(-1, infinity) * 1px);
+           text-indent: calc(pow(-1, infinity) * 1px);
+           word-spacing: calc(hypot(infinity, NaN) * 1px);
+           width: calc(-50% + 0px);
+           margin-left: calc(0% + 10px);
+           max-width: calc(infinity * 1%);
+         }",
+        &env,
+    );
+    assert_eq!(tr.computed_value("opacity"), "0");
+    assert_eq!(tr.computed_value("flex-grow"), "3");
+    assert_eq!(tr.computed_value("flex-shrink"), "0");
+    assert_eq!(tr.computed_value("tab-size"), "0");
+    assert_eq!(tr.computed_value("column-gap"), "3.35544e+07px");
+    assert_eq!(tr.computed_value("row-gap"), "0px");
+    assert_eq!(tr.computed_value("margin-top"), "-3.35544e+07px");
+    assert_eq!(tr.computed_value("margin-right"), "-3.35544e+07px");
+    assert_eq!(tr.computed_value("margin-bottom"), "-3.35544e+07px");
+    assert_eq!(tr.computed_value("letter-spacing"), "normal");
+    assert_eq!(tr.computed_value("text-indent"), "0px");
+    assert_eq!(tr.computed_value("word-spacing"), "0px");
+    assert_eq!(tr.computed_value("width"), "0%");
+    assert_eq!(tr.computed_value("margin-left"), "calc(0% + 10px)");
+    assert_eq!(tr.computed_value("max-width"), "3.40282e+38%");
+
+    // 继承超大百分比 `calc(infinity * 1%)` 经 `PercentExact` 保持无损往返。
+    let child_sheet = CompiledSheet::parse_css(
+        ".child { max-width: inherit; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let sheets = [&child_sheet];
+    let layers = StyleLayers {
+        components: &sheets,
+        ..StyleLayers::default()
+    };
+    let child_parent = Inherited::from_parent(&tr.style);
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &child_parent,
+        Some(&tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(child_tr.computed_value("max-width"), "3.40282e+38%");
+}
+
+#[test]
+fn theme_var_dag_scale_property_semantics_and_ancestor_shadowing() {
+    // 1. 3,000 节点主题链在 `--entry: unset` 与直接引用下按线性复杂度求值为 `"1px"`。
+    let mut big_theme = ThemeVars::new();
+    big_theme.insert("--v0", "1px").unwrap();
+    for i in 1..3_000 {
+        let name = format!("--v{i}");
+        let val = format!("var(--v{})", i - 1);
+        big_theme.insert(&name, &val).unwrap();
+    }
+    big_theme.insert("--entry", "var(--v2999)").unwrap();
+    let big_env = Environment {
+        theme_vars: Arc::new(big_theme),
+        ..Environment::full_cascade()
+    };
+    let tr_unset = resolve_css_default(".box { --entry: unset; width: var(--entry); }", &big_env);
+    assert_eq!(tr_unset.computed_value("width"), "1px");
+    let tr_direct = resolve_css_default(".box { width: var(--entry); }", &big_env);
+    assert_eq!(tr_direct.computed_value("width"), "1px");
+
+    // 2. `@property` `inherits: false`、非法类型与环回退 `initial-value`：直接路径与 `unset` 路径严格一致。
+    let mut prop_theme = ThemeVars::new();
+    prop_theme.insert("--non-inherited", "20px").unwrap();
+    prop_theme
+        .insert("--via-non-inherited", "var(--non-inherited)")
+        .unwrap();
+    prop_theme.insert("--bad-color", "not-a-color").unwrap();
+    prop_theme.insert("--cyc-a", "var(--cyc-b)").unwrap();
+    prop_theme.insert("--cyc-b", "var(--cyc-a)").unwrap();
+    let prop_env = Environment {
+        theme_vars: Arc::new(prop_theme),
+        ..Environment::full_cascade()
+    };
+    let prop_css = "
+        @property --non-inherited { syntax: \"<length>\"; inherits: false; initial-value: 5px; }
+        @property --bad-color { syntax: \"<color>\"; inherits: true; initial-value: rgb(0, 128, 0); }
+        @property --cyc-a { syntax: \"<length>\"; inherits: true; initial-value: 9px; }
+        @property --cyc-b { syntax: \"<length>\"; inherits: true; initial-value: 11px; }
+        .direct {
+            width: var(--via-non-inherited);
+            color: var(--bad-color);
+            height: var(--cyc-a);
+        }
+        .unset {
+            --via-non-inherited: unset;
+            --bad-color: unset;
+            --cyc-a: unset;
+            width: var(--via-non-inherited);
+            color: var(--bad-color);
+            height: var(--cyc-a);
+        }
+    ";
+    let prop_sheet = CompiledSheet::parse_css(prop_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let prop_sheets = [&prop_sheet];
+    let prop_layers = StyleLayers {
+        components: &prop_sheets,
+        ..StyleLayers::default()
+    };
+    let d_tr = Resolve::resolve_layers_with_trace(
+        &prop_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("direct")),
+        &Inherited::root(&prop_env),
+        None,
+        &prop_env,
+    )
+    .unwrap();
+    let u_tr = Resolve::resolve_layers_with_trace(
+        &prop_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("unset")),
+        &Inherited::root(&prop_env),
+        None,
+        &prop_env,
+    )
+    .unwrap();
+    assert_eq!(d_tr.computed_value("width"), "5px");
+    assert_eq!(u_tr.computed_value("width"), "5px");
+    assert_eq!(d_tr.computed_value("color"), "rgb(0, 128, 0)");
+    assert_eq!(u_tr.computed_value("color"), "rgb(0, 128, 0)");
+    assert_eq!(d_tr.computed_value("height"), "9px");
+    assert_eq!(u_tr.computed_value("height"), "9px");
+
+    // 3. 祖先覆盖 `--b: 2px` 不篡改主题层 `--a: var(--b)`；同元素覆盖 `--b: 8px` 在直接与 `unset` 路径一致。
+    let mut shadow_theme = ThemeVars::new();
+    shadow_theme.insert("--b", "1px").unwrap();
+    shadow_theme.insert("--a", "var(--b)").unwrap();
+    shadow_theme
+        .insert("--sum", "calc(var(--b) + 4px)")
+        .unwrap();
+    let shadow_env = Environment {
+        theme_vars: Arc::new(shadow_theme),
+        ..Environment::full_cascade()
+    };
+    let shadow_sheet = CompiledSheet::parse_css(
+        ".parent { --b: 2px; }
+         .child { width: var(--a); }
+         .same-direct { --b: 8px; width: var(--sum); }
+         .same-unset { --b: 8px; --sum: unset; width: var(--sum); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let shadow_sheets = [&shadow_sheet];
+    let shadow_layers = StyleLayers {
+        components: &shadow_sheets,
+        ..StyleLayers::default()
+    };
+    let parent_tr = Resolve::resolve_layers_with_trace(
+        &shadow_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &Inherited::root(&shadow_env),
+        None,
+        &shadow_env,
+    )
+    .unwrap();
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &shadow_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &Inherited::from_parent(&parent_tr.style),
+        None,
+        &shadow_env,
+    )
+    .unwrap();
+    assert_eq!(child_tr.computed_value("width"), "1px");
+
+    let same_direct = Resolve::resolve_layers_with_trace(
+        &shadow_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("same-direct")),
+        &Inherited::root(&shadow_env),
+        None,
+        &shadow_env,
+    )
+    .unwrap();
+    let same_unset = Resolve::resolve_layers_with_trace(
+        &shadow_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("same-unset")),
+        &Inherited::root(&shadow_env),
+        None,
+        &shadow_env,
+    )
+    .unwrap();
+    assert_eq!(same_direct.computed_value("width"), "5px");
+    assert_eq!(same_unset.computed_value("width"), "5px");
+}
+
+#[test]
+fn transform_line_height_unbacked_inherit_and_cursor_validation() {
+    use super::computed::ComputedStyle;
+    use super::types::FixedDeg;
+
+    let env = Environment::full_cascade();
+
+    // 1. `rotate` / `scale` / `translate`：NaN 轴归一、负 Z 轴翻号、小分量保真与 3D `inherit`。
+    let tf_sheet = CompiledSheet::parse_css(
+        ".rot-nan { rotate: calc(NaN) 0 1 45deg; }
+         .rot-negz { rotate: 0 0 -1 45deg; }
+         .rot-x { rotate: x 45deg; }
+         .scale-tiny { scale: 0.0000001 0.0000002; }
+         .tf-3d { scale: 2 3 4; translate: 10px 20px 30px; rotate: x 30deg; }
+         .child { rotate: inherit; scale: inherit; translate: inherit; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let tf_sheets = [&tf_sheet];
+    let tf_layers = StyleLayers {
+        components: &tf_sheets,
+        ..StyleLayers::default()
+    };
+    let resolve_cls = |cls: &str, parent: &Inherited, parent_style: Option<&ComputedStyle>| {
+        Resolve::resolve_layers_with_trace(
+            &tf_layers,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            parent,
+            parent_style,
+            &env,
+        )
+        .unwrap()
+    };
+    let root_inherited = Inherited::root(&env);
+    assert_eq!(
+        resolve_cls("rot-nan", &root_inherited, None).computed_value("rotate"),
+        "45deg"
+    );
+    let negz = resolve_cls("rot-negz", &root_inherited, None);
+    assert_eq!(negz.computed_value("rotate"), "-45deg");
+    assert_eq!(
+        negz.style.effects.as_ref().and_then(|e| e.rotate),
+        Some(FixedDeg::from_f64_deg(-45.0))
+    );
+    let negz_child = resolve_cls(
+        "child",
+        &Inherited::from_parent(&negz.style),
+        Some(&negz.style),
+    );
+    assert_eq!(negz_child.computed_value("rotate"), "-45deg");
+
+    let rotx = resolve_cls("rot-x", &root_inherited, None);
+    assert_eq!(rotx.computed_value("rotate"), "x 45deg");
+    let rotx_child = resolve_cls(
+        "child",
+        &Inherited::from_parent(&rotx.style),
+        Some(&rotx.style),
+    );
+    assert_eq!(rotx_child.computed_value("rotate"), "x 45deg");
+
+    assert_eq!(
+        resolve_cls("scale-tiny", &root_inherited, None).computed_value("scale"),
+        "1e-07 2e-07"
+    );
+    let tf3d = resolve_cls("tf-3d", &root_inherited, None);
+    let tf3d_child = resolve_cls(
+        "child",
+        &Inherited::from_parent(&tf3d.style),
+        Some(&tf3d.style),
+    );
+    assert_eq!(tf3d_child.computed_value("scale"), "2 3 4");
+    assert_eq!(tf3d_child.computed_value("translate"), "10px 20px 30px");
+    assert_eq!(tf3d_child.computed_value("rotate"), "x 30deg");
+
+    // 2. `line-height` 精确根行高 `rlh`、超大无单位倍数继承、与 `font-size: 0px` 百分比 `calc`。
+    let lh_sheet = CompiledSheet::parse_css(
+        ".root-inf { line-height: calc(infinity * 1%); }
+         .rlh-child { width: 0.01rlh; }
+         .big-num { font-size: 20000px; line-height: 1999; }
+         .small-child { font-size: 10px; }
+         .zero-fs-pct { font-size: 0px; line-height: calc(10% / 10%); }
+         .zero-fs-px { font-size: 0px; line-height: calc(10% / 10% * 20px); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let lh_sheets = [&lh_sheet];
+    let lh_layers = StyleLayers {
+        components: &lh_sheets,
+        ..StyleLayers::default()
+    };
+    let root_inf = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(
+            NodeFacts::new("html")
+                .with_class("root-inf")
+                .with_states(super::facts::PseudoStateFlags::ROOT),
+        ),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    let rlh_child = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("rlh-child")),
+        &Inherited::from_parent(&root_inf.style),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(rlh_child.computed_value("width"), "3.43597e+06px");
+
+    let big_num = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("big-num")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    let small_child = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("small-child")),
+        &Inherited::from_parent(&big_num.style),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(small_child.computed_value("line-height"), "19990px");
+
+    let zero_fs_pct = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("zero-fs-pct")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(zero_fs_pct.computed_value("line-height"), "0px");
+    let zero_fs_px = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("zero-fs-px")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(zero_fs_px.computed_value("line-height"), "20px");
+
+    // 3. 无结构体专用字段的属性隐式/显式继承与宽色域/斜体/多段过渡保真，以及 `cursor` 校验与继承。
+    let unbacked_sheet = CompiledSheet::parse_css(
+        ".parent {
+            list-style-image: url(\"dot.png\");
+            caption-side: bottom;
+            border-collapse: collapse;
+            border-spacing: 4px 8px;
+            mask-image: url(\"mask.svg\");
+            column-count: 3;
+            font-style: oblique 20deg;
+            transition-duration: 1s, 2s;
+            background-color: oklch(0.7 0.2 120);
+            cursor: image-set(\"a.png\" 2x) calc(2 + 2.5) calc(4 + 4.5), pointer;
+        }
+        .child {
+            mask-image: inherit;
+            column-count: inherit;
+            font-style: inherit;
+            transition-duration: inherit;
+            background-color: inherit;
+        }
+        .bad-cursor-1 { cursor: image-set(bogus), pointer; }
+        .bad-cursor-2 { cursor: image-set(linear-gradient(red, blue) 1x), pointer; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let ub_sheets = [&unbacked_sheet];
+    let ub_layers = StyleLayers {
+        components: &ub_sheets,
+        ..StyleLayers::default()
+    };
+    let ub_parent = Resolve::resolve_layers_with_trace(
+        &ub_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    let ub_child = Resolve::resolve_layers_with_trace(
+        &ub_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &Inherited::from_parent(&ub_parent.style),
+        Some(&ub_parent.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        ub_child.computed_value("list-style-image"),
+        "url(\"dot.png\")"
+    );
+    assert_eq!(ub_child.computed_value("caption-side"), "bottom");
+    assert_eq!(ub_child.computed_value("border-collapse"), "collapse");
+    assert_eq!(ub_child.computed_value("border-spacing"), "4px 8px");
+    assert_eq!(ub_child.computed_value("mask-image"), "url(\"mask.svg\")");
+    assert_eq!(ub_child.computed_value("column-count"), "3");
+    assert_eq!(ub_child.computed_value("font-style"), "oblique 20deg");
+    assert_eq!(ub_child.computed_value("transition-duration"), "1s, 2s");
+    assert_eq!(
+        ub_child.computed_value("background-color"),
+        "oklch(0.7 0.2 120)"
+    );
+    assert_eq!(
+        ub_child.computed_value("cursor"),
+        "image-set(url(\"a.png\") 2dppx) 4 8, pointer"
+    );
+    for bad_cls in ["bad-cursor-1", "bad-cursor-2"] {
+        let tr = Resolve::resolve_layers_with_trace(
+            &ub_layers,
+            &Facts::standalone(NodeFacts::new("div").with_class(bad_cls)),
+            &root_inherited,
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            tr.computed_value("cursor"),
+            "auto",
+            "invalid cursor on `.{bad_cls}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn color_precision_gamut_gradients_negative_clamps_lang_host_and_color_scheme() {
+    use super::types::ColorRgba;
+
+    let env = Environment::full_cascade();
+
+    // 1. 颜色子通道精度、无损 `ExactColor` 继承与线性 sRGB 钳制色域映射。
+    let col_sheet = CompiledSheet::parse_css(
+        ".parent { color: color(srgb 1e-8 0 0); }
+         .child { color: rgb(from currentColor calc(r * 1000000000) g b); }
+         .oklab { color: oklab(0.5 0.00000123456 0); }
+         .gamut { color: oklch(0.7 0.4 150); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let col_sheets = [&col_sheet];
+    let col_layers = StyleLayers {
+        components: &col_sheets,
+        ..StyleLayers::default()
+    };
+    let root_inherited = Inherited::root(&env);
+    let col_parent = Resolve::resolve_layers_with_trace(
+        &col_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        col_parent.computed_value("color"),
+        "color(srgb 1.00000e-8 0 0)"
+    );
+    let col_child = Resolve::resolve_layers_with_trace(
+        &col_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("child")),
+        &Inherited::from_parent(&col_parent.style),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(col_child.computed_value("color"), "color(srgb 10 0 0)");
+    assert_eq!(col_child.style.text.color, ColorRgba::new(255, 0, 0, 255));
+
+    let oklab_tr = Resolve::resolve_layers_with_trace(
+        &col_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("oklab")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        oklab_tr.computed_value("color"),
+        "oklab(0.5 0.00000123456 0)"
+    );
+    let gamut_tr = Resolve::resolve_layers_with_trace(
+        &col_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("gamut")),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(gamut_tr.style.text.color, ColorRgba::new(0, 214, 0, 255));
+
+    // 2. 渐变插值空间省略与规范序、负值钳制、`color-scheme` 大小写保留。
+    let fx_tr = resolve_css_default(
+        ".box {
+           background-image:
+             linear-gradient(in oklab, red, blue),
+             linear-gradient(in srgb, red, blue),
+             linear-gradient(in oklab, oklch(0.7 0.2 120), oklch(0.3 0.1 240)),
+             linear-gradient(in oklab to right, red, blue),
+             conic-gradient(in oklch shorter hue from 45deg at left, red, blue);
+           background-size: calc(-10px) calc(-20%);
+           mask-size: calc(-5px) auto;
+           column-width: calc(-10px);
+           border-spacing: calc(-10px) 5px;
+           zoom: calc(-1);
+           grid-template-columns: calc(-10px) calc(-50% + 0px) calc(0% + 10px) minmax(calc(-10px), calc(-5px));
+           color-scheme: only Light MyCustomScheme;
+         }",
+        &env,
+    );
+    assert_eq!(
+        fx_tr.computed_value("background-image"),
+        "linear-gradient(in oklab, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), \
+         linear-gradient(oklch(0.7 0.2 120), oklch(0.3 0.1 240)), \
+         linear-gradient(to right in oklab, rgb(255, 0, 0), rgb(0, 0, 255)), \
+         conic-gradient(from 45deg at 0% 50% in oklch, rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(fx_tr.computed_value("background-size"), "0px 0%");
+    assert_eq!(fx_tr.computed_value("mask-size"), "0px auto");
+    assert_eq!(fx_tr.computed_value("column-width"), "0px");
+    assert_eq!(fx_tr.computed_value("border-spacing"), "0px 5px");
+    assert_eq!(fx_tr.computed_value("zoom"), "1");
+    assert_eq!(
+        fx_tr.computed_value("grid-template-columns"),
+        "0px 0% calc(0% + 10px) minmax(0px, 0px)"
+    );
+    assert_eq!(
+        fx_tr.computed_value("color-scheme"),
+        "light MyCustomScheme only"
+    );
+
+    // 3. `:lang(...)` RFC 4647 扩展过滤、祖先继承与 `lang=""` 重置、singleton 阻断，以及 `:host()` / `:host-context()`。
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(
+        None,
+        NodeFacts::new("div")
+            .with_class("dark")
+            .with_attr("lang", "zh-Hans-CN"),
+    );
+    let inherited_child = tree.add_node(
+        Some(root),
+        NodeFacts::new("span")
+            .with_class("active")
+            .with_states(super::facts::PseudoStateFlags::HOST),
+    );
+    let non_host_child = tree.add_node(Some(root), NodeFacts::new("span").with_class("active"));
+    let reset_child = tree.add_node(Some(root), NodeFacts::new("span").with_attr("lang", ""));
+    let singleton_child = tree.add_node(
+        Some(root),
+        NodeFacts::new("span").with_attr("lang", "en-x-custom-US"),
+    );
+    let tree = Arc::new(tree);
+    let match_sheet = CompiledSheet::parse_css(
+        "span:lang(\"*-CN\") { z-index: 1; }
+         span:lang(zh) { order: 2; }
+         span:lang(\"en-*-US\") { flex-grow: 3; }
+         :host(.active) { flex-shrink: 4; }
+         :host-context(.dark) { tab-size: 5; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let match_sheets = [&match_sheet];
+    let match_layers = StyleLayers {
+        components: &match_sheets,
+        ..StyleLayers::default()
+    };
+
+    let tr_inherited = Resolve::resolve_layers_with_trace(
+        &match_layers,
+        &Facts::in_tree(Arc::clone(&tree), inherited_child),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_inherited.computed_value("z-index"), "1");
+    assert_eq!(tr_inherited.computed_value("order"), "2");
+    assert_eq!(tr_inherited.computed_value("flex-shrink"), "4");
+    assert_eq!(tr_inherited.computed_value("tab-size"), "5");
+
+    let tr_non_host = Resolve::resolve_layers_with_trace(
+        &match_layers,
+        &Facts::in_tree(Arc::clone(&tree), non_host_child),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_non_host.computed_value("flex-shrink"), "1");
+    assert_eq!(tr_non_host.computed_value("tab-size"), "8");
+
+    let tr_reset = Resolve::resolve_layers_with_trace(
+        &match_layers,
+        &Facts::in_tree(Arc::clone(&tree), reset_child),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_reset.computed_value("z-index"), "auto");
+    assert_eq!(tr_reset.computed_value("order"), "0");
+
+    let tr_singleton = Resolve::resolve_layers_with_trace(
+        &match_layers,
+        &Facts::in_tree(tree, singleton_child),
+        &root_inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_singleton.computed_value("flex-grow"),
+        "0",
+        "singleton subtag `x` must stop wildcard matching in `:lang(\"en-*-US\")`"
+    );
+}

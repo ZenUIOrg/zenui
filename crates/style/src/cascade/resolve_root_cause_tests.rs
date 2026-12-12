@@ -31,7 +31,7 @@ fn supports_full(condition: &str) -> bool {
 }
 
 #[test]
-fn rc1_post_var_iacvt_and_unified_grammar_validation() {
+fn post_var_iacvt_and_unified_grammar_validation() {
     let env = Environment::full_cascade();
 
     // 1. 经 `var()` 展开的字符串槽位必须经受与直接声明等价的严格文法校验，非法时触发 IACVT。
@@ -227,7 +227,7 @@ fn rc1_post_var_iacvt_and_unified_grammar_validation() {
 }
 
 #[test]
-fn rc2_two_phase_custom_props_chains_cycles_text_scale_and_light_dark() {
+fn two_phase_custom_props_chains_cycles_text_scale_and_light_dark() {
     let env = Environment::full_cascade();
 
     // 1. 多跳 font-size 依赖链 `--len-a -> --len-b` 必须在 font-size 定稿后完整重求值。
@@ -458,7 +458,7 @@ fn rc2_two_phase_custom_props_chains_cycles_text_scale_and_light_dark() {
 }
 
 #[test]
-fn rc3_var_token_boundary_serialization_and_escapes() {
+fn var_token_boundary_serialization_and_escapes() {
     let env = Environment::full_cascade();
 
     // 1. 相邻 `var(--s)var(--t)` 含 `/` 与 `*` 绝不拼接为注释起点 `/*`；
@@ -511,7 +511,7 @@ fn rc3_var_token_boundary_serialization_and_escapes() {
 }
 
 #[test]
-fn rc4_units_dimensional_division_infinity_nan_and_deferred_math() {
+fn units_dimensional_division_infinity_nan_and_deferred_math() {
     let env = Environment::full_cascade();
 
     // 1. `ch` 字体相对单位在 FULL_CASCADE 声明与 `@media` 中均可解析（CURRENT 仍拒绝 `ch`）。
@@ -586,7 +586,7 @@ fn rc4_units_dimensional_division_infinity_nan_and_deferred_math() {
 }
 
 #[test]
-fn rc6_multi_layer_shorthands_alignment_grid_and_calc_dispatch() {
+fn multi_layer_shorthands_alignment_grid_and_calc_dispatch() {
     let env = Environment::full_cascade();
 
     let tr = resolve_box(
@@ -651,7 +651,7 @@ fn rc6_multi_layer_shorthands_alignment_grid_and_calc_dispatch() {
 }
 
 #[test]
-fn rc7_color4_lch_powerless_hue_wide_gamut_hsl_hwb_and_nan_inf() {
+fn color4_lch_powerless_hue_wide_gamut_hsl_hwb_and_nan_inf() {
     let env = Environment::full_cascade();
 
     // 1. `white` 经 D65->D50 转 `lch` 时 `H` 必须判定为无力色相，混合保留目标色相 240°。
@@ -727,7 +727,7 @@ fn rc7_color4_lch_powerless_hue_wide_gamut_hsl_hwb_and_nan_inf() {
 }
 
 #[test]
-fn rc8_and_rc9_boundary_invariants_and_forced_colors_preserve_parent() {
+fn boundary_invariants_and_forced_colors_preserve_parent() {
     let env = Environment::full_cascade();
 
     // 1. `ElementTree` 祖先 `dir="rtl"` 必须同步驱动逻辑属性与 `:dir(rtl)`。

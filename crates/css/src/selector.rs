@@ -251,18 +251,6 @@ pub enum SimpleSelector {
     PseudoClass(PseudoClass),
 }
 
-impl SimpleSelector {
-    /// 简单选择器的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Nesting => Specificity::ZERO,
-            Self::Id(_) => Specificity::ID,
-            Self::Class(_) | Self::Attribute(_) => Specificity::CLASS,
-            Self::PseudoClass(pseudo) => pseudo.specificity(),
-        }
-    }
-}
-
 /// 属性值匹配的大小写敏感度标志（CSS Selectors Level 4）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AttrCaseSensitivity {
@@ -319,26 +307,6 @@ pub struct AnPlusB {
     pub a: i32,
     /// 偏移 `B`。
     pub b: i32,
-}
-
-impl AnPlusB {
-    /// 判断 1-based 序号 `index` 是否命中 `An + B`（要求 `n >= 0`）。
-    pub const fn matches(self, index: usize) -> bool {
-        if index == 0 || index > i32::MAX as usize {
-            return false;
-        }
-        let idx = index as i64;
-        let a = self.a as i64;
-        let b = self.b as i64;
-        if a == 0 {
-            return idx == b;
-        }
-        let diff = idx - b;
-        if diff % a != 0 {
-            return false;
-        }
-        diff / a >= 0
-    }
 }
 
 /// `:has(...)` 内的相对选择器。
@@ -441,6 +409,8 @@ pub enum PseudoClass {
     NthLastOfType(AnPlusB),
     /// `:dir(ltr | rtl)`
     Dir(TextDirection),
+    /// `:lang(<range>#)`（CSS Selectors 4，仅 [`SelectorProfile::FullCascade`] 允许）。
+    Lang(Vec<String>),
     /// `:not(...)`：特异性取参数中最具体者。
     Not(Vec<ComplexSelector>),
     /// `:is(...)`：特异性取参数中最具体者。
@@ -1127,6 +1097,31 @@ impl<'a> SelectorParser<'a> {
                     }
                     return Ok(PseudoElement::Slotted(Box::new(compound)));
                 }
+                if lower == "cue" {
+                    if self.depth >= MAX_SELECTOR_DEPTH {
+                        return Err(ParseError::new(
+                            "selector nesting exceeds maximum depth",
+                            offset,
+                        ));
+                    }
+                    let branches = split_top_level_commas(inner);
+                    if branches.is_empty() {
+                        return Err(ParseError::new("empty `::cue(...)` selector list", offset));
+                    }
+                    for branch in branches {
+                        let mut sub = self.child_parser(branch, true, true, false);
+                        sub.skip_ws();
+                        let compound = sub.parse_compound()?;
+                        sub.skip_ws();
+                        if compound.pseudo_element.is_some() || sub.peek().is_some() {
+                            return Err(ParseError::new(
+                                "`::cue(...)` requires compound selectors without pseudo-elements",
+                                offset,
+                            ));
+                        }
+                    }
+                    return Ok(PseudoElement::Other("cue(...)".to_owned()));
+                }
                 if is_valid_functional_pseudo_element_args(&lower, inner) {
                     return Ok(PseudoElement::Other(format!("{lower}(...)")));
                 }
@@ -1278,8 +1273,12 @@ impl<'a> SelectorParser<'a> {
                             let ab = parse_an_plus_b(ab_tokens, offset)?;
                             // CSS Selectors 4: `of <complex-selector-list>` 顶层非容错（`parse_list()` 严格），
                             // 同时透传 `self.forgiving` 以保留内层 `:is()` / `:where()` 在样式表中的容错语义。
-                            let mut sub =
-                                self.child_parser(sel_tokens, self.disallow_has, false, false);
+                            let mut sub = self.child_parser(
+                                sel_tokens,
+                                self.disallow_has,
+                                self.compound_only,
+                                false,
+                            );
                             let list = sub.parse_list()?;
                             sub.skip_ws();
                             if let Some(extra) = sub.peek() {
@@ -1328,13 +1327,16 @@ impl<'a> SelectorParser<'a> {
                         Ok(PseudoClass::Dir(dir))
                     }
                     "lang" if self.profile == SelectorProfile::FullCascade => {
-                        if !is_valid_lang_pseudo_args(inner) {
+                        Ok(PseudoClass::Lang(parse_lang_pseudo_args(inner, offset)?))
+                    }
+                    "state" if self.profile == SelectorProfile::FullCascade => {
+                        if !is_valid_state_pseudo_args(inner) {
                             return Err(ParseError::new(
-                                "invalid `:lang(...)` language tag list",
+                                "`:state(...)` requires a single custom-state identifier",
                                 offset,
                             ));
                         }
-                        Ok(PseudoClass::Vendor("lang".to_owned()))
+                        Ok(PseudoClass::Vendor("state(...)".to_owned()))
                     }
                     "host" | "host-context" if self.profile == SelectorProfile::FullCascade => {
                         if self.depth >= MAX_SELECTOR_DEPTH {
@@ -1454,9 +1456,10 @@ impl<'a> SelectorParser<'a> {
 
 use crate::selector_an_plus_b::{
     TrailingPseudoPolicy, can_chain_pseudo_element, is_complex_allowed_after_pseudo,
-    is_pseudo_allowed_after, is_valid_functional_pseudo_element_args, is_valid_lang_pseudo_args,
+    is_pseudo_allowed_after, is_valid_functional_pseudo_element_args, is_valid_state_pseudo_args,
     parse_an_plus_b, parse_dir, parse_ident_pseudo_class, parse_ident_pseudo_element,
-    split_nth_of_clause, split_top_level_commas, trailing_policy_for_pseudo_element,
+    parse_lang_pseudo_args, split_nth_of_clause, split_top_level_commas,
+    trailing_policy_for_pseudo_element,
 };
 
 pub(crate) fn selector_contains_pseudo_element(sel: &ComplexSelector) -> bool {

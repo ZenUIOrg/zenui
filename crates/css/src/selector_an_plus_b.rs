@@ -8,6 +8,38 @@ use crate::selector::{
     Specificity, TextDirection,
 };
 
+impl SimpleSelector {
+    /// 简单选择器的特异性。
+    pub fn specificity(&self) -> Specificity {
+        match self {
+            Self::Nesting => Specificity::ZERO,
+            Self::Id(_) => Specificity::ID,
+            Self::Class(_) | Self::Attribute(_) => Specificity::CLASS,
+            Self::PseudoClass(pseudo) => pseudo.specificity(),
+        }
+    }
+}
+
+impl AnPlusB {
+    /// 判断 1-based 序号 `index` 是否命中 `An + B`（要求 `n >= 0`）。
+    pub const fn matches(self, index: usize) -> bool {
+        if index == 0 || index > i32::MAX as usize {
+            return false;
+        }
+        let idx = index as i64;
+        let a = self.a as i64;
+        let b = self.b as i64;
+        if a == 0 {
+            return idx == b;
+        }
+        let diff = idx - b;
+        if diff % a != 0 {
+            return false;
+        }
+        diff / a >= 0
+    }
+}
+
 impl PseudoClass {
     /// 伪类的特异性。
     pub fn specificity(&self) -> Specificity {
@@ -119,13 +151,13 @@ pub(crate) fn is_known_full_cascade_pseudo_element(lower: &str) -> bool {
             | "backdrop"
             | "file-selector-button"
             | "cue"
-            | "cue-region"
             | "target-text"
             | "spelling-error"
             | "grammar-error"
             | "details-content"
             | "checkmark"
             | "picker-icon"
+            | "interest-button"
             | "view-transition"
             | "scroll-marker"
             | "scroll-marker-group"
@@ -178,8 +210,64 @@ pub(crate) fn is_known_vendor_pseudo_class(lower: &str) -> bool {
     )
 }
 
+/// 供 `FullCascade` 模式识别仅用于标准选择器/伪元素尾随状态校验的扩展无参伪类。
+pub(crate) fn is_known_full_cascade_ident_pseudo_class(lower: &str) -> bool {
+    matches!(
+        lower,
+        "target-current"
+            | "current"
+            | "window-inactive"
+            | "read-write"
+            | "link"
+            | "any-link"
+            | "modal"
+            | "fullscreen"
+            | "defined"
+            | "past"
+            | "future"
+            | "playing"
+            | "paused"
+    )
+}
+
+/// 校验 CSS View Transitions Level 2 `<pt-name-and-class-selector>` 参数记号流：
+/// `(* | <ident>)[.<ident>]*` 或 `[.<ident>]+`（组件之间不允许空白）。
+fn is_valid_view_transition_arg(inner: &[SpannedToken]) -> bool {
+    let start = inner
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+        .unwrap_or(inner.len());
+    let end = inner
+        .iter()
+        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
+        .map_or(start, |i| i + 1);
+    let slice = &inner[start..end];
+    if slice.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let has_name = matches!(slice[0].token, CssToken::Ident(_) | CssToken::Delim('*'));
+    if has_name {
+        i = 1;
+    }
+    let mut classes = 0usize;
+    while i < slice.len() {
+        if !matches!(slice[i].token, CssToken::Delim('.')) {
+            return false;
+        }
+        i += 1;
+        if i >= slice.len() || !matches!(slice[i].token, CssToken::Ident(_)) {
+            return false;
+        }
+        i += 1;
+        classes += 1;
+    }
+    has_name || classes > 0
+}
+
 /// 校验 CSS Selectors 4 函数式伪元素（如 `::part(a b)`、`::highlight(x)`、`::picker(select)`、
-/// `::view-transition-*(...)`）的内部参数记号流（`::slotted(...)` 由上层选择器解析器校验复合选择器）。
+/// `::scroll-button(...)`、`::view-transition-*(...)`）的内部参数记号流
+/// （`::slotted(...)` 与 `::cue(...)` 由上层选择器解析器校验复合选择器）。
 pub(crate) fn is_valid_functional_pseudo_element_args(lower: &str, inner: &[SpannedToken]) -> bool {
     let non_ws: Vec<&CssToken> = inner
         .iter()
@@ -191,30 +279,74 @@ pub(crate) fn is_valid_functional_pseudo_element_args(lower: &str, inner: &[Span
     }
     match lower {
         "part" => non_ws.iter().all(|t| matches!(t, CssToken::Ident(_))),
-        "highlight" | "picker" => non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_)),
+        "highlight" => non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_)),
+        "picker" => matches!(
+            non_ws.as_slice(),
+            [CssToken::Ident(name)] if name.eq_ignore_ascii_case("select")
+        ),
+        "scroll-button" => match non_ws.as_slice() {
+            [CssToken::Delim('*')] => true,
+            [CssToken::Ident(dir)] => matches!(
+                dir.to_ascii_lowercase().as_str(),
+                "up" | "down"
+                    | "left"
+                    | "right"
+                    | "block-start"
+                    | "block-end"
+                    | "inline-start"
+                    | "inline-end"
+            ),
+            _ => false,
+        },
         "view-transition-group"
         | "view-transition-image-pair"
         | "view-transition-old"
         | "view-transition-new"
-        | "scroll-button" => {
-            non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_) | CssToken::Delim('*'))
-        }
+        | "view-transition-group-children" => is_valid_view_transition_arg(inner),
         _ => false,
     }
 }
 
-/// 校验 CSS Selectors 4 `:lang(<ident-or-string>#)` 内部参数记号流。
-pub(crate) fn is_valid_lang_pseudo_args(inner: &[SpannedToken]) -> bool {
+/// 解析 CSS Selectors 4 `:lang(<ident-or-string>#)` 语言范围列表。
+pub(crate) fn parse_lang_pseudo_args(
+    inner: &[SpannedToken],
+    offset: usize,
+) -> Result<Vec<String>, ParseError> {
     let parts = split_top_level_commas(inner);
-    !parts.is_empty()
-        && parts.into_iter().all(|part| {
-            let non_ws: Vec<&CssToken> = part
-                .iter()
-                .map(|t| &t.token)
-                .filter(|t| !matches!(t, CssToken::Whitespace))
-                .collect();
-            non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_) | CssToken::String(_))
-        })
+    if parts.is_empty() {
+        return Err(ParseError::new(
+            "invalid `:lang(...)` language tag list",
+            offset,
+        ));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let non_ws: Vec<&CssToken> = part
+            .iter()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, CssToken::Whitespace))
+            .collect();
+        match non_ws.as_slice() {
+            [CssToken::Ident(s) | CssToken::String(s)] => out.push(s.clone()),
+            _ => {
+                return Err(ParseError::new(
+                    "invalid `:lang(...)` language tag list",
+                    offset,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 校验 `:state(<ident>)` 自定义状态伪类参数。
+pub(crate) fn is_valid_state_pseudo_args(inner: &[SpannedToken]) -> bool {
+    let non_ws: Vec<&CssToken> = inner
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, CssToken::Whitespace))
+        .collect();
+    matches!(non_ws.as_slice(), [CssToken::Ident(_)])
 }
 
 /// 伪元素后允许尾随伪类的策略分级。
@@ -222,21 +354,49 @@ pub(crate) fn is_valid_lang_pseudo_args(inner: &[SpannedToken]) -> bool {
 pub(crate) enum TrailingPseudoPolicy {
     /// 不允许任何尾随伪类（如 `::before`、`::after`、`::marker`、`::slotted(...)`）。
     None,
-    /// 仅允许用户交互伪类与仅含这些伪类的逻辑组合（`::file-selector-button`）。
+    /// 仅允许用户交互伪类与仅含这些伪类的逻辑组合（`::file-selector-button`、裸 `::cue`）。
     UserActionOnly,
-    /// 元素背书伪元素（`::part(...)`、`::details-content`）：允许元素状态伪类及仅含合法单复合状态伪类的逻辑组合，
-    /// 拒绝树结构伪类、`:inert`、`:has()`、标签/类/ID/属性与组合符。
+    /// 元素背书伪元素（`::part(...)`、`::details-content`、`::picker(select)`）：允许元素状态伪类
+    /// 及仅含合法单复合状态伪类的逻辑组合，拒绝树结构伪类、`:inert`、`:has()`、标签/类/ID/属性与组合符。
     PartLike,
+    /// `::scroll-button(...)`：允许用户交互伪类与 `:enabled` / `:disabled`。
+    ScrollButton,
+    /// `::scroll-marker`：允许用户交互伪类与 `:target-current`。
+    ScrollMarker,
+    /// `::scroll-marker-group`：仅允许 `:hover` 与 `:focus-within`。
+    ScrollMarkerGroup,
+    /// `::search-text`：仅允许 `:current`。
+    CurrentOnly,
+    /// `::selection`：仅允许 `:window-inactive`。
+    WindowInactiveOnly,
+    /// `::view-transition-*(...)`：仅允许 `:only-child`。
+    OnlyChildOnly,
 }
 
 pub(crate) fn trailing_policy_for_pseudo_element(pe: &PseudoElement) -> TrailingPseudoPolicy {
     match pe {
         PseudoElement::Chained(_, second) => trailing_policy_for_pseudo_element(second),
-        PseudoElement::Other(name) if name == "file-selector-button" => {
+        PseudoElement::Selection => TrailingPseudoPolicy::WindowInactiveOnly,
+        PseudoElement::Other(name) if name == "file-selector-button" || name == "cue" => {
             TrailingPseudoPolicy::UserActionOnly
         }
-        PseudoElement::Other(name) if name.starts_with("part(") || name == "details-content" => {
+        PseudoElement::Other(name)
+            if name.starts_with("part(")
+                || name == "details-content"
+                || name.starts_with("picker(") =>
+        {
             TrailingPseudoPolicy::PartLike
+        }
+        PseudoElement::Other(name) if name.starts_with("scroll-button(") => {
+            TrailingPseudoPolicy::ScrollButton
+        }
+        PseudoElement::Other(name) if name == "scroll-marker" => TrailingPseudoPolicy::ScrollMarker,
+        PseudoElement::Other(name) if name == "scroll-marker-group" => {
+            TrailingPseudoPolicy::ScrollMarkerGroup
+        }
+        PseudoElement::Other(name) if name == "search-text" => TrailingPseudoPolicy::CurrentOnly,
+        PseudoElement::Other(name) if name.starts_with("view-transition-") => {
+            TrailingPseudoPolicy::OnlyChildOnly
         }
         _ => TrailingPseudoPolicy::None,
     }
@@ -244,7 +404,10 @@ pub(crate) fn trailing_policy_for_pseudo_element(pe: &PseudoElement) -> Trailing
 
 fn is_scoping_pseudo_element(pe: &PseudoElement) -> bool {
     matches!(pe, PseudoElement::Slotted(_))
-        || matches!(pe, PseudoElement::Other(name) if name.starts_with("part("))
+        || matches!(
+            pe,
+            PseudoElement::Other(name) if name.starts_with("part(") || name == "cue(...)"
+        )
 }
 
 fn is_element_backed_chain_head(pe: &PseudoElement) -> bool {
@@ -273,9 +436,9 @@ fn is_slotted_chainable_target(pe: &PseudoElement) -> bool {
                     | "view-transition"
                     | "scroll-marker"
                     | "scroll-marker-group"
-                    | "column"
                     | "checkmark"
                     | "picker-icon"
+                    | "interest-button"
             ) || name.starts_with("view-transition-")
                 || name.starts_with("picker(")
                 || name.starts_with("scroll-button(")
@@ -289,6 +452,9 @@ pub(crate) fn can_chain_pseudo_element(first: &PseudoElement, second: &PseudoEle
         PseudoElement::Slotted(_) => is_slotted_chainable_target(second),
         PseudoElement::Before | PseudoElement::After => {
             matches!(second, PseudoElement::Other(name) if name == "marker")
+        }
+        PseudoElement::Other(name) if name == "column" => {
+            matches!(second, PseudoElement::Other(n) if n == "scroll-marker")
         }
         _ => false,
     }
@@ -311,20 +477,44 @@ pub(crate) fn is_complex_allowed_after_pseudo(
     })
 }
 
-pub(crate) fn is_pseudo_allowed_after(pc: &PseudoClass, policy: TrailingPseudoPolicy) -> bool {
-    match policy {
-        TrailingPseudoPolicy::None => false,
-        TrailingPseudoPolicy::UserActionOnly => match pc {
-            PseudoClass::Hover
+fn is_user_action_pseudo(pc: &PseudoClass) -> bool {
+    matches!(
+        pc,
+        PseudoClass::Hover
             | PseudoClass::Active
             | PseudoClass::Focus
             | PseudoClass::FocusVisible
-            | PseudoClass::FocusWithin => true,
-            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => list
+            | PseudoClass::FocusWithin
+    )
+}
+
+pub(crate) fn is_pseudo_allowed_after(pc: &PseudoClass, policy: TrailingPseudoPolicy) -> bool {
+    if let PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) = pc {
+        return policy != TrailingPseudoPolicy::None
+            && list
                 .iter()
-                .all(|c| is_complex_allowed_after_pseudo(c, policy)),
-            _ => false,
-        },
+                .all(|c| is_complex_allowed_after_pseudo(c, policy));
+    }
+    match policy {
+        TrailingPseudoPolicy::None => false,
+        TrailingPseudoPolicy::UserActionOnly => is_user_action_pseudo(pc),
+        TrailingPseudoPolicy::ScrollButton => {
+            is_user_action_pseudo(pc) || matches!(pc, PseudoClass::Enabled | PseudoClass::Disabled)
+        }
+        TrailingPseudoPolicy::ScrollMarker => {
+            is_user_action_pseudo(pc)
+                || matches!(pc, PseudoClass::Vendor(name) if name == "target-current")
+        }
+        TrailingPseudoPolicy::ScrollMarkerGroup => {
+            matches!(pc, PseudoClass::Hover | PseudoClass::FocusWithin)
+        }
+        TrailingPseudoPolicy::CurrentOnly => {
+            matches!(pc, PseudoClass::Vendor(name) if name == "current")
+        }
+        TrailingPseudoPolicy::WindowInactiveOnly => {
+            matches!(pc, PseudoClass::Vendor(name) if name == "window-inactive")
+        }
+        TrailingPseudoPolicy::OnlyChildOnly => matches!(pc, PseudoClass::OnlyChild),
         TrailingPseudoPolicy::PartLike => match pc {
             PseudoClass::Hover
             | PseudoClass::Active
@@ -351,11 +541,13 @@ pub(crate) fn is_pseudo_allowed_after(pc: &PseudoClass, policy: TrailingPseudoPo
             | PseudoClass::Open
             | PseudoClass::PopoverOpen
             | PseudoClass::Default
-            | PseudoClass::Dir(_) => true,
-            PseudoClass::Vendor(name) => name == "lang" || is_known_vendor_pseudo_class(name),
-            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => list
-                .iter()
-                .all(|c| is_complex_allowed_after_pseudo(c, policy)),
+            | PseudoClass::Dir(_)
+            | PseudoClass::Lang(_) => true,
+            PseudoClass::Vendor(name) => {
+                is_known_vendor_pseudo_class(name)
+                    || (name != "current" && is_known_full_cascade_ident_pseudo_class(name))
+                    || name == "state(...)"
+            }
             _ => false,
         },
     }
@@ -438,8 +630,9 @@ pub(crate) fn parse_ident_pseudo_class(
         "only-of-type" => Ok(PseudoClass::OnlyOfType),
         other
             if profile == SelectorProfile::FullCascade
-                && (other.starts_with("-moz-") || other.starts_with("-webkit-"))
-                && is_known_vendor_pseudo_class(other) =>
+                && (is_known_full_cascade_ident_pseudo_class(other)
+                    || ((other.starts_with("-moz-") || other.starts_with("-webkit-"))
+                        && is_known_vendor_pseudo_class(other))) =>
         {
             Ok(PseudoClass::Vendor(other.to_owned()))
         }

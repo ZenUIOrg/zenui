@@ -617,7 +617,7 @@ fn comma_arbitrary_variant_wraps_parent_in_is_and_before_hover_keeps_base_conten
 }
 
 #[test]
-fn rc5_css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflicts() {
+fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflicts() {
     use zenui_style::cascade::{ElementTree, SizeValue};
 
     let mut ds = DesignSystem::new();
@@ -642,7 +642,9 @@ fn rc5_css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conf
         "[&_a::before,&_b]:hover:p-4",
         "max-w-prose",
     ];
-    let lowered = ds.lower_candidates(&classes).expect("lower rc5 classes");
+    let lowered = ds
+        .lower_candidates(&classes)
+        .expect("lower nesting and conflict classes");
     let layers = StyleLayers {
         utilities: &[&lowered.sheet],
         ..StyleLayers::EMPTY
@@ -1260,4 +1262,12 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
             "lowered sheet must retain rule for `{cand}`"
         );
     }
+
+    // 7. 跨候选项总规则预算保护：大批合法工具类线性下沉，而突破 `MAX_LOWERED_RULES_TOTAL` 显式报错。
+    let bulk: Vec<String> = (0..1_200).map(|i| format!("[--k{i}:1px]")).collect();
+    let bulk_refs: Vec<&str> = bulk.iter().map(String::as_str).collect();
+    let bulk_out = ds
+        .lower_candidates(&bulk_refs)
+        .expect("1,200 valid utilities must stay well below total rule cap");
+    assert_eq!(bulk_out.sheet.rule_count(), 1_200);
 }

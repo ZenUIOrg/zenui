@@ -52,10 +52,8 @@ pub struct CompiledEmission {
 
 /// 单条解析并展开后的 Tailwind 候选（1:N 发射模型）。
 ///
-/// S01 PR 1 产出候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
+/// 提供候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
 /// 字段封装为私有并经只读访问器暴露，保证公开视图与内部下沉 at-rule / 主题阈值快照始终一致。
-/// 将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配
-/// 属于 S01 后续 `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
@@ -962,7 +960,7 @@ impl DesignSystem {
     /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：每条发射分别先按工具主体计算 `property_sort`，
     /// 再应用 `!important`（跳过 `AtRoot`）。
     ///
-    /// 对 `before:`/`after:` 变体，在 PR 1 扁平发射模型中将 `@property --tw-content` 与非
+    /// 对 `before:`/`after:` 变体，在扁平发射模型中将 `@property --tw-content` 与非
     /// `!important` 的 `content: var(--tw-content)` 提升去重（若主体已显式携带相同节点则不重复插
     /// 入，而 `before:content-["x"]!` 保留非 `!important` 的变体 `content` 与 `!important` 主体
     /// 声明两条记录）。

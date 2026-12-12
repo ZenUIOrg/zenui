@@ -1,8 +1,7 @@
 //! 统一 CSS 样式表与 inline `style` 文本解析器。
 //!
 //! `style="…"` 文本、样式表文本以及 `css!` 块（经 [`crate::lexer::tokens_to_css`] 还原）
-//! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]；
-//! S01 PR 1 引入并验证本解析器入口（`zenui-macro` 在 S01 后续 PR 随 `resolve` 引擎一同切换）。
+//! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]。
 
 use std::collections::HashSet;
 
@@ -13,7 +12,10 @@ use crate::at_rule::{
 use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
 };
-use crate::parser_nesting::{desugar_nested_selector_list, desugar_top_level_nesting};
+use crate::parser_nesting::{
+    MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
+    desugar_nested_selector_list, desugar_top_level_nesting, spend_sheet_nesting_budget,
+};
 use crate::selector::{
     SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
 };
@@ -117,11 +119,22 @@ impl ParsedSheet {
     }
 }
 
-#[derive(Default)]
 struct SheetBuilder {
     sheet: ParsedSheet,
     seen_hooks: HashSet<String>,
     seen_layers: HashSet<String>,
+    remaining_nesting_nodes: usize,
+}
+
+impl Default for SheetBuilder {
+    fn default() -> Self {
+        Self {
+            sheet: ParsedSheet::default(),
+            seen_hooks: HashSet::new(),
+            seen_layers: HashSet::new(),
+            remaining_nesting_nodes: MAX_STYLESHEET_DESUGARED_SELECTOR_NODES,
+        }
+    }
 }
 
 impl SheetBuilder {
@@ -491,7 +504,7 @@ fn parse_rule_list(
         };
         let raw_selector = parse_selector_list(selector_text.trim_ascii(), profile)?;
         let selector = if profile == SelectorProfile::FullCascade {
-            desugar_top_level_nesting(raw_selector, rule_start)?
+            desugar_top_level_nesting(raw_selector, &mut out.remaining_nesting_nodes, rule_start)?
         } else {
             raw_selector
         };
@@ -537,6 +550,7 @@ fn parse_style_block_with_nesting(
             block.first().map_or(0, |t| t.span.offset),
         ));
     }
+    let sel_cost = selector.as_ref().map_or(0, count_selector_list_nodes);
     let mut own_decl_tokens = Vec::new();
     let mut emitted_any = false;
     let flush_own_decls = |own_tokens: &mut Vec<SpannedToken>,
@@ -546,11 +560,19 @@ fn parse_style_block_with_nesting(
         if own_tokens.is_empty() {
             return Ok(());
         }
+        let decl_offset = own_tokens[0].span.offset;
         let declarations = parse_declaration_list(src, own_tokens, DeclListMode::Style)?;
         own_tokens.clear();
         if !declarations.is_empty()
             && let Some(ref sel) = selector
         {
+            if *emitted {
+                spend_sheet_nesting_budget(
+                    &mut builder.remaining_nesting_nodes,
+                    sel_cost,
+                    decl_offset,
+                )?;
+            }
             builder.sheet.rules.push(ParsedRule::Style {
                 selector: sel.clone(),
                 declarations,
@@ -618,6 +640,9 @@ fn parse_style_block_with_nesting(
             };
             let mut next = conditions.to_vec();
             next.push(cond);
+            if selector.is_some() {
+                spend_sheet_nesting_budget(&mut out.remaining_nesting_nodes, sel_cost, at_offset)?;
+            }
             let before_rules = out.sheet.rules.len();
             parse_style_block_with_nesting(
                 src,
@@ -664,9 +689,12 @@ fn parse_style_block_with_nesting(
             if let Some(nested_block) = nested_block {
                 let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
                 let composed_sel = match selector.as_ref() {
-                    Some(parent_sel) => {
-                        desugar_nested_selector_list(parent_sel, &raw_nested_sel, nested_offset)?
-                    }
+                    Some(parent_sel) => desugar_nested_selector_list(
+                        parent_sel,
+                        &raw_nested_sel,
+                        &mut out.remaining_nesting_nodes,
+                        nested_offset,
+                    )?,
                     None => None,
                 };
                 if let Some(composed_sel) = composed_sel {
@@ -686,8 +714,11 @@ fn parse_style_block_with_nesting(
                     }
                 } else {
                     // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
-                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks。
-                    let mut ignored = SheetBuilder::default();
+                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks，同时共享样式表级嵌套预算。
+                    let mut ignored = SheetBuilder {
+                        remaining_nesting_nodes: out.remaining_nesting_nodes,
+                        ..SheetBuilder::default()
+                    };
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -697,6 +728,7 @@ fn parse_style_block_with_nesting(
                         depth + 1,
                         &mut ignored,
                     )?;
+                    out.remaining_nesting_nodes = ignored.remaining_nesting_nodes;
                 }
             }
         } else {

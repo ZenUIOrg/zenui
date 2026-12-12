@@ -409,7 +409,7 @@ impl InlineDecl {
         }
     }
 
-    /// 供内部 resolve 消费：返回 [`Decl`]（旧类型化形态目前返回 `None`，待 PR 3 接管）。
+    /// 供内部 resolve 消费：返回 [`Decl`]（旧类型化形态返回 `None`）。
     pub(crate) const fn to_cascade_decl(self) -> Option<Decl> {
         self.as_decl()
     }

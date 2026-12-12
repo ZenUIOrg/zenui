@@ -265,9 +265,13 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
                         .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env))
             }
             PseudoClass::Scope => true,
-            PseudoClass::Vendor(_) | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => {
-                false
+            PseudoClass::Lang(ranges) => resolve_single_node_lang(node)
+                .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
+            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                node.states.contains(PseudoStateFlags::HOST)
+                    && match_compound_standalone(inner, node, env)
             }
+            PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
     }
@@ -380,9 +384,29 @@ fn match_simple_in_tree(
                         && (t_node.parent.is_none()
                             || node.states.contains(PseudoStateFlags::ROOT)))
             }
-            PseudoClass::Vendor(_) | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => {
+            PseudoClass::Lang(ranges) => resolve_node_lang(tree, node_id)
+                .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
+            PseudoClass::HostSelector(inner) => {
+                node.states.contains(PseudoStateFlags::HOST)
+                    && match_compound_in_tree(inner, tree, node_id, env, budget)
+            }
+            PseudoClass::HostContext(inner) => {
+                if !node.states.contains(PseudoStateFlags::HOST) {
+                    return false;
+                }
+                let mut cursor = Some(node_id);
+                while let Some(cur) = cursor {
+                    if !budget.take_step() {
+                        return false;
+                    }
+                    if match_compound_in_tree(inner, tree, cur, env, budget) {
+                        return true;
+                    }
+                    cursor = tree.parent(cur);
+                }
                 false
             }
+            PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
         },
     }
@@ -715,6 +739,64 @@ fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
         cursor = node.parent;
     }
     false
+}
+
+fn node_lang_attr(node: &NodeFacts) -> Option<&str> {
+    node.attr("lang").or_else(|| node.attr("xml:lang"))
+}
+
+fn resolve_single_node_lang(node: &NodeFacts) -> Option<&str> {
+    node_lang_attr(node).filter(|s| !s.is_empty())
+}
+
+fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&str> {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        let node = tree.tree_node(id)?;
+        if let Some(val) = node_lang_attr(&node.facts) {
+            // HTML / Selectors 4: 显式空 `lang=""` 终止祖先语言继承，声明“语言未知”。
+            return (!val.is_empty()).then_some(val);
+        }
+        cursor = node.parent;
+    }
+    None
+}
+
+/// 按 RFC 4647 扩展语言范围过滤算法匹配 `:lang(...)`（ASCII 大小写不敏感，支持 `*` 与子标签跳过，单字符子标签阻断跳过）。
+fn lang_matches_rfc4647(lang: &str, range: &str) -> bool {
+    let lang_subs: Vec<&str> = lang.split('-').collect();
+    let range_subs: Vec<&str> = range.split('-').collect();
+    if lang_subs.is_empty()
+        || range_subs.is_empty()
+        || lang_subs[0].is_empty()
+        || range_subs[0].is_empty()
+    {
+        return false;
+    }
+    if range_subs[0] != "*" && !range_subs[0].eq_ignore_ascii_case(lang_subs[0]) {
+        return false;
+    }
+    let mut li = 1usize;
+    let mut ri = 1usize;
+    while ri < range_subs.len() {
+        let r = range_subs[ri];
+        if r == "*" {
+            ri += 1;
+            continue;
+        }
+        if li >= lang_subs.len() {
+            return false;
+        }
+        if r.eq_ignore_ascii_case(lang_subs[li]) {
+            ri += 1;
+            li += 1;
+        } else if lang_subs[li].len() == 1 {
+            return false;
+        } else {
+            li += 1;
+        }
+    }
+    true
 }
 
 /// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取书写方向提示；

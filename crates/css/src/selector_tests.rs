@@ -583,3 +583,149 @@ fn trailing_policy_in_not_and_three_level_pseudo_element_chaining() {
         );
     }
 }
+
+#[test]
+fn pseudo_element_grammars_chaining_trailing_policies_and_nth_child_scope_propagation() {
+    // 1. 伪元素参数文法：`::picker(select)`、`::scroll-button(...)`、`::cue(...)`、
+    //    `::cue-region` 移除、`::interest-button` 与 `::view-transition-*` `<pt-name-and-class-selector>`。
+    for ok in [
+        "::picker(select)",
+        "::scroll-button(*)",
+        "::scroll-button(up)",
+        "::scroll-button(down)",
+        "::scroll-button(left)",
+        "::scroll-button(right)",
+        "::scroll-button(block-start)",
+        "::scroll-button(block-end)",
+        "::scroll-button(inline-start)",
+        "::scroll-button(inline-end)",
+        "::cue",
+        "::cue(b)",
+        "::cue(.a#b[c])",
+        "::cue(b, .a)",
+        "::interest-button",
+        "::view-transition-group-children(foo)",
+        "::view-transition-group-children(foo.bar)",
+        "::view-transition-old(*.cls)",
+        "::view-transition-new(.cls)",
+        "::view-transition-image-pair(*)",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade).is_ok(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+    for bad in [
+        "::picker(foo)",
+        "::picker()",
+        "::scroll-button",
+        "::scroll-button()",
+        "::scroll-button(foo)",
+        "::cue()",
+        "::cue(b > i)",
+        "::cue(b i)",
+        "::cue(:has(.a))",
+        "::cue-region",
+        "::cue-region(b)",
+        "::view-transition-old()",
+        "::view-transition-old(foo .cls)",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+
+    // 2. 链式组合与尾随伪类策略（对齐 Chrome 158）：
+    for ok in [
+        "::column::scroll-marker",
+        "::part(a)::column::scroll-marker",
+        "::part(a)::cue",
+        "::slotted(div)::interest-button",
+        "::picker(select):hover",
+        "::picker(select):focus-visible",
+        "::picker(select):disabled",
+        "::scroll-button(up):hover",
+        "::scroll-button(up):disabled",
+        "::scroll-button(up):enabled",
+        "::scroll-marker:target-current",
+        "::scroll-marker:hover",
+        "::scroll-marker-group:hover",
+        "::scroll-marker-group:focus-within",
+        "::cue:hover",
+        "::cue:focus",
+        "::search-text:current",
+        "::selection:window-inactive",
+        "::view-transition-old(root):only-child",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade).is_ok(),
+            "expected trailing/chained selector `{ok}` to be accepted"
+        );
+    }
+    for bad in [
+        "::part(a)::cue(v)",
+        "::slotted(div)::column",
+        "::picker(select):first-child",
+        "::picker(select):inert",
+        "::scroll-button(up):checked",
+        "::scroll-marker:checked",
+        "::scroll-marker-group:focus",
+        "::cue:disabled",
+        "::cue(b):hover",
+        "::search-text:hover",
+        "::selection:hover",
+        "::view-transition-old(root):hover",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "expected trailing/chained selector `{bad}` to be rejected"
+        );
+    }
+
+    // 3. `:nth-child(... of S)` 在 `:host()` / `:host-context()` / `::slotted()` / `::cue()` 内保持外层复合约束，
+    //    不让 `:is()` / `:not()` 逃逸复合选择器限制。
+    for bad in [
+        ":host(:nth-child(2n of :is(.a > .b)))",
+        ":host(:nth-child(2n of :not(.a > .b)))",
+        ":host-context(:nth-child(2n of :is(.a .b)))",
+        "::slotted(:nth-child(2n of :is(.a > .b)))",
+        "::slotted(:nth-child(2n of :not(.a > .b)))",
+        "::cue(:nth-child(2n of :is(.a > .b)))",
+        "::cue(:nth-child(2n of :not(.a > .b)))",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
+            "unforgiving mode must reject `{bad}`"
+        );
+    }
+    let pruned = parse_complex_selector(
+        ":host(:nth-child(2n of :is(.a > .b)))",
+        SelectorProfile::FullCascade,
+    )
+    .expect("stylesheet mode forgives `:is(.a > .b)` to empty inside `:host(:nth-child(...))`");
+    assert_eq!(
+        pruned.specificity().as_array(),
+        [0, 2, 0],
+        "forgiven `:is(.a > .b)` inside `:host(:nth-child(...))` must not inflate specificity"
+    );
+    assert!(
+        parse_complex_selector(
+            ":host(:nth-child(2n of :not(.a > .b)))",
+            SelectorProfile::FullCascade,
+        )
+        .is_err(),
+        "unforgiving `:not(.a > .b)` inside `:host(:nth-child(...))` must still reject"
+    );
+    for ok in [
+        ":host(:nth-child(2n of .a > .b))",
+        "::slotted(:nth-child(2n of .a > .b))",
+        "::cue(:nth-child(2n of .a > .b))",
+        ":host(:nth-child(2n of :is(.a)))",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade).is_ok(),
+            "expected `{ok}` to be accepted"
+        );
+    }
+}

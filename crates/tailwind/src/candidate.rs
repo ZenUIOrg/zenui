@@ -79,7 +79,7 @@ pub struct Candidate {
     /// 变体链（按书写顺序，从外到内；如 `md:hover:p-4` 存为 `[md, hover]`）。
     ///
     /// 注意 `DesignSystem::parse_candidate` 为对齐 Tailwind 4.3.5 `variant_cache` 插入顺序与短路语义，
-    /// 内部按右→左解析后再反转为书写顺序；PR 2 级联下沉包裹选择器与 at-rule 时须按 `.iter().rev()` 自内向外应用。
+    /// 内部按右→左解析后再反转为书写顺序；下沉阶段按 Tailwind `applyVariant` 语义自外向内顺序展开。
     pub variants: Vec<Variant>,
     /// 工具主体。
     pub utility: UtilityCandidate,

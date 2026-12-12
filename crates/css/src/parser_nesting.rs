@@ -72,7 +72,8 @@ fn pseudo_class_has_nesting(pc: &PseudoClass) -> bool {
         | PseudoClass::NthLastChild(_)
         | PseudoClass::NthOfType(_)
         | PseudoClass::NthLastOfType(_)
-        | PseudoClass::Dir(_) => false,
+        | PseudoClass::Dir(_)
+        | PseudoClass::Lang(_) => false,
     }
 }
 
@@ -99,9 +100,28 @@ pub(crate) fn list_has_nesting(list: &SelectorList) -> bool {
     list.selectors.iter().any(complex_has_nesting)
 }
 
-/// CSS 嵌套选择器展开后允许的最大选择器节点预算（含复合选择器、元素选择器、简单选择器与伪元素），
+/// 单条嵌套选择器展开后允许的最大选择器节点预算（含复合选择器、元素选择器、简单选择器与伪元素），
 /// 防止 `& &` 指数膨胀与超宽父选择器重复克隆放大。
 const MAX_DESUGARED_SELECTOR_NODES: usize = 2048;
+
+/// 单张样式表在嵌套展开、嵌套条件 at-rule 与交错声明分片上的累计选择器节点总预算，
+/// 防止超宽父选择器搭配大量兄弟嵌套规则或嵌套 `@media` 线性放大耗尽内存。
+pub(crate) const MAX_STYLESHEET_DESUGARED_SELECTOR_NODES: usize = 65_536;
+
+pub(crate) fn spend_sheet_nesting_budget(
+    remaining: &mut usize,
+    cost: usize,
+    offset: usize,
+) -> Result<(), ParseError> {
+    spend_budget(remaining, cost, offset)
+}
+
+pub(crate) fn count_selector_list_nodes(list: &SelectorList) -> usize {
+    list.selectors
+        .iter()
+        .map(count_complex_nodes)
+        .fold(0usize, usize::saturating_add)
+}
 
 fn spend_budget(remaining: &mut usize, cost: usize, offset: usize) -> Result<(), ParseError> {
     if *remaining < cost {
@@ -193,7 +213,8 @@ fn count_pseudo_class_nodes(pc: &PseudoClass) -> usize {
         | PseudoClass::NthLastChild(_)
         | PseudoClass::NthOfType(_)
         | PseudoClass::NthLastOfType(_)
-        | PseudoClass::Dir(_) => 0,
+        | PseudoClass::Dir(_)
+        | PseudoClass::Lang(_) => 0,
     }
 }
 
@@ -221,6 +242,7 @@ fn count_compound_nodes(comp: &CompoundSelector) -> usize {
 /// `(0, 0, 0)`，与 Chrome 一致），保证 `ParsedSheet` 产出的最终规则不含未解析的 `SimpleSelector::Nesting`。
 pub(crate) fn desugar_top_level_nesting(
     list: SelectorList,
+    sheet_remaining: &mut usize,
     offset: usize,
 ) -> Result<SelectorList, ParseError> {
     if !list_has_nesting(&list) {
@@ -237,7 +259,8 @@ pub(crate) fn desugar_top_level_nesting(
         }],
     };
     let scope_cost = count_complex_nodes(&scope_parent.selectors[0]);
-    let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
+    let start_remaining = MAX_DESUGARED_SELECTOR_NODES.min(*sheet_remaining);
+    let mut remaining = start_remaining;
     let mut selectors = Vec::with_capacity(list.selectors.len());
     for sel in &list.selectors {
         let mut replaced = false;
@@ -251,6 +274,7 @@ pub(crate) fn desugar_top_level_nesting(
             offset,
         )?);
     }
+    *sheet_remaining = sheet_remaining.saturating_sub(start_remaining - remaining);
     Ok(SelectorList { selectors })
 }
 
@@ -265,6 +289,7 @@ pub(crate) fn desugar_top_level_nesting(
 pub(crate) fn desugar_nested_selector_list(
     parent: &SelectorList,
     nested: &[RelativeSelector],
+    sheet_remaining: &mut usize,
     offset: usize,
 ) -> Result<Option<SelectorList>, ParseError> {
     let effective_selectors: Vec<ComplexSelector> = parent
@@ -279,12 +304,9 @@ pub(crate) fn desugar_nested_selector_list(
     let effective_parent = SelectorList {
         selectors: effective_selectors,
     };
-    let parent_cost: usize = effective_parent
-        .selectors
-        .iter()
-        .map(count_complex_nodes)
-        .fold(0usize, usize::saturating_add);
-    let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
+    let parent_cost = count_selector_list_nodes(&effective_parent);
+    let start_remaining = MAX_DESUGARED_SELECTOR_NODES.min(*sheet_remaining);
+    let mut remaining = start_remaining;
     let mut selectors = Vec::with_capacity(nested.len());
     for rel in nested {
         let mut replaced = false;
@@ -331,6 +353,7 @@ pub(crate) fn desugar_nested_selector_list(
             });
         }
     }
+    *sheet_remaining = sheet_remaining.saturating_sub(start_remaining - remaining);
     Ok(Some(SelectorList { selectors }))
 }
 
@@ -772,5 +795,54 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    #[test]
+    fn stylesheet_wide_nesting_budget_caps_sibling_conditional_and_interleaved_cloning() {
+        let wide_parent = ".a".repeat(1_000);
+
+        // 1. 同一宽父规则下的大量兄弟嵌套子规则共用整表预算，避免重复克隆放大。
+        let mut sibling_css = format!("{wide_parent} {{\n");
+        for i in 0..200 {
+            sibling_css.push_str(&format!("  .b{i} {{ color: red; }}\n"));
+        }
+        sibling_css.push('}');
+
+        // 2. 宽父规则下的大量嵌套 `@media` 条件块同样消耗整表预算。
+        let mut media_css = format!("{wide_parent} {{\n");
+        for _ in 0..200 {
+            media_css.push_str("  @media all { color: red; }\n");
+        }
+        media_css.push('}');
+
+        // 3. 宽父规则内声明与嵌套规则交替切分多次刷新父声明同样受整表预算约束。
+        let mut interleaved_css = format!("{wide_parent} {{\n");
+        for i in 0..200 {
+            interleaved_css.push_str(&format!("  color: red; .c{i} {{ opacity: 1; }}\n"));
+        }
+        interleaved_css.push('}');
+
+        for (label, css) in [
+            ("sibling nested rules", sibling_css.as_str()),
+            ("nested media rules", media_css.as_str()),
+            ("interleaved declarations", interleaved_css.as_str()),
+        ] {
+            let err = parse_stylesheet(css, SelectorProfile::FullCascade)
+                .expect_err(&format!("{label} must hit stylesheet-wide node budget"));
+            assert!(
+                err.message().contains("maximum node budget"),
+                "unexpected error for {label}: {}",
+                err.message()
+            );
+        }
+
+        // 4. 非嵌套顶层规则不消耗嵌套展开预算。
+        let mut flat_css = String::new();
+        for i in 0..80 {
+            flat_css.push_str(&format!("{wide_parent}.f{i} {{ color: red; }}\n"));
+        }
+        let flat_sheet = parse_stylesheet(&flat_css, SelectorProfile::FullCascade)
+            .expect("flat top-level rules must not consume nesting budget");
+        assert_eq!(flat_sheet.rules.len(), 80);
     }
 }

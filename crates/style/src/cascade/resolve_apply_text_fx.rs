@@ -10,16 +10,20 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    ComputedStyle, ContainerTypeVal, CursorVal, FontSmoothingVal, HyphensVal, ImageRenderingVal,
+    ComputedStyle, ContainerTypeVal, FontSmoothingVal, HyphensVal, ImageRenderingVal,
     ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
     ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
     TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
     WhiteSpaceCollapseVal, WordBreakVal,
 };
-use super::decl_validate_fn::{eval_color_scheme, is_valid_cursor, is_valid_timing_fn};
+use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply::AppliedOutcome;
+use super::resolve_apply_bg::{
+    eval_background_or_mask_size, eval_border_spacing, eval_cursor_value, eval_non_neg_len_or_auto,
+    eval_zoom,
+};
 use super::resolve_apply_eval::{
     effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
     eval_background_box_list, eval_background_image, eval_background_repeat_list,
@@ -645,7 +649,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BackgroundSize => {
-            let txt = format_value_with_lengths(value, calc_ctx);
+            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
+                return Ok(None);
+            };
             style.paint.background_size = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -821,71 +827,13 @@ pub(crate) fn apply_typography_and_effects(
 
         // --- Interaction / Scroll / Lists / Content / Forced Colors ---
         P::Cursor => {
-            if !is_valid_cursor(value) {
-                return Ok(None);
-            }
-            let (kw_item, has_prefix) = match value {
-                CssValue::List {
-                    separator: ListSeparator::Comma,
-                    items,
-                } => {
-                    let Some(last) = items.last() else {
-                        return Ok(None);
-                    };
-                    (last, items.len() > 1)
-                }
-                other => (other, false),
-            };
-            let CssValue::Ident(s) = kw_item else {
+            let Some((cursor, txt)) = eval_cursor_value(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.cursor = match lower.as_str() {
-                "auto" => CursorVal::Auto,
-                "default" => CursorVal::Default,
-                "none" => CursorVal::None,
-                "context-menu" => CursorVal::ContextMenu,
-                "help" => CursorVal::Help,
-                "pointer" => CursorVal::Pointer,
-                "progress" => CursorVal::Progress,
-                "wait" => CursorVal::Wait,
-                "cell" => CursorVal::Cell,
-                "crosshair" => CursorVal::Crosshair,
-                "text" => CursorVal::Text,
-                "vertical-text" => CursorVal::VerticalText,
-                "alias" => CursorVal::Alias,
-                "copy" => CursorVal::Copy,
-                "move" => CursorVal::Move,
-                "no-drop" => CursorVal::NoDrop,
-                "not-allowed" => CursorVal::NotAllowed,
-                "grab" => CursorVal::Grab,
-                "grabbing" => CursorVal::Grabbing,
-                "all-scroll" => CursorVal::AllScroll,
-                "col-resize" => CursorVal::ColResize,
-                "row-resize" => CursorVal::RowResize,
-                "n-resize" => CursorVal::NResize,
-                "e-resize" => CursorVal::EResize,
-                "s-resize" => CursorVal::SResize,
-                "w-resize" => CursorVal::WResize,
-                "ne-resize" => CursorVal::NeResize,
-                "nw-resize" => CursorVal::NwResize,
-                "se-resize" => CursorVal::SeResize,
-                "sw-resize" => CursorVal::SwResize,
-                "ew-resize" => CursorVal::EwResize,
-                "ns-resize" => CursorVal::NsResize,
-                "nesw-resize" => CursorVal::NeswResize,
-                "nwse-resize" => CursorVal::NwseResize,
-                "zoom-in" => CursorVal::ZoomIn,
-                "zoom-out" => CursorVal::ZoomOut,
-                _ => return Ok(None),
-            };
+            style.props.cursor = cursor;
             AppliedOutcome {
                 color: None,
-                css_text: if has_prefix {
-                    serialize_css_value_raw(value)
-                } else {
-                    lower
-                },
+                css_text: txt,
             }
         }
         P::PointerEvents => {
@@ -1253,6 +1201,42 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::MaskImage => {
             let Some((_, txt)) = eval_background_image(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskSize => {
+            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ColumnWidth | P::ColumnHeight => {
+            let Some(txt) = eval_non_neg_len_or_auto(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BorderSpacing => {
+            let Some(txt) = eval_border_spacing(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Zoom => {
+            let Some(txt) = eval_zoom(value, calc_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {

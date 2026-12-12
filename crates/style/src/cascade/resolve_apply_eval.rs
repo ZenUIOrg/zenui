@@ -60,6 +60,24 @@ pub(crate) fn eval_lp(
 ) -> Option<(LengthPercentage, String)> {
     let is_calc = matches!(value, CssValue::Calc(_));
     let q = eval_css_qty(value, ctx)?;
+    let make_pct_lp = |pct: f64| -> (LengthPercentage, String) {
+        let max_pct = f64::from(f32::MAX);
+        let v = if pct.is_nan() {
+            0.0
+        } else if non_negative {
+            pct.clamp(0.0, max_pct)
+        } else {
+            pct.clamp(-max_pct, max_pct)
+        };
+        let lp = if v.abs() > 214_748.0 {
+            MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(v)))
+                .map(LengthPercentage::Math)
+                .unwrap_or_else(|| LengthPercentage::Percent(FixedPercent::from_f64_percent(v)))
+        } else {
+            LengthPercentage::Percent(FixedPercent::from_f64_percent(v))
+        };
+        (lp, format!("{}%", format_css_number(v)))
+    };
     match q {
         EvalQty::Px(px) => {
             if non_negative && px < 0.0 && !is_calc {
@@ -76,11 +94,12 @@ pub(crate) fn eval_lp(
             if non_negative && pct < 0.0 && !is_calc {
                 return None;
             }
-            let v = if non_negative { pct.max(0.0) } else { pct };
-            let lp = LengthPercentage::Percent(FixedPercent::from_f64_percent(v));
-            Some((lp, format!("{}%", format_css_number(v))))
+            Some(make_pct_lp(pct))
         }
         EvalQty::PxPercent { px, pct } => {
+            if !px.is_nan() && px.abs() < 1e-9 {
+                return Some(make_pct_lp(pct));
+            }
             if non_negative && (px < 0.0 || pct < 0.0) {
                 let linear = DeferredMathNode::Linear {
                     percent: FixedPercent::from_f64_percent(pct),
@@ -513,7 +532,7 @@ pub(crate) fn eval_line_height(
         ..*ctx
     };
     let qty = match eval_css_qty(value, &no_pct_ctx) {
-        Some(EvalQty::Percent(pct)) => EvalQty::Percent(pct),
+        Some(q @ (EvalQty::Percent(_) | EvalQty::Number(_) | EvalQty::Px(_))) => q,
         _ => eval_css_qty(value, ctx)?,
     };
     match qty {
@@ -523,8 +542,7 @@ pub(crate) fn eval_line_height(
             }
             let clamped = css_clamp_non_neg_unbounded(n);
             let used_px = (clamped * ctx.elem_font_size_px).min(f64::from(f32::MAX));
-            let exact =
-                (clamped > 2000.0).then(|| LineHeightExact::Number(MathF64::from_f64(clamped)));
+            let exact = Some(LineHeightExact::Number(MathF64::from_f64(clamped)));
             Some((
                 ComputedLineHeight::Number(FixedFactor::from_f64(clamped)),
                 exact,
@@ -1010,7 +1028,7 @@ pub(crate) fn eval_scale(
         None
     };
     let txt = if let Some(sz) = sz_opt
-        && (sz - 1.0).abs() >= 1e-6
+        && sz != 1.0
     {
         format!(
             "{} {} {}",
@@ -1018,7 +1036,7 @@ pub(crate) fn eval_scale(
             format_css_number(sy),
             format_css_number(sz)
         )
-    } else if sx == sy || (sx - sy).abs() < 1e-6 {
+    } else if sx == sy {
         format_css_number(sx)
     } else {
         format!("{} {}", format_css_number(sx), format_css_number(sy))
@@ -1067,12 +1085,14 @@ pub(crate) fn eval_rotate(
                           z: &CssValue,
                           ang: &CssValue|
      -> Option<(Option<FixedDeg>, String)> {
-        let nx = eval_css_qty(x, ctx)?.to_number()?;
-        let ny = eval_css_qty(y, ctx)?.to_number()?;
-        let nz = eval_css_qty(z, ctx)?.to_number()?;
+        let norm_axis = |v: f64| if v.is_nan() { 0.0 } else { v };
+        let nx = norm_axis(eval_css_qty(x, ctx)?.to_number()?);
+        let ny = norm_axis(eval_css_qty(y, ctx)?.to_number()?);
+        let nz = norm_axis(eval_css_qty(z, ctx)?.to_number()?);
         let deg = eval_angle_deg(ang, ctx, false)?;
         let d = deg.to_f64_deg();
         let neg_d = if d == 0.0 { 0.0 } else { -d };
+        let mut stored_deg = deg;
         let txt = if ny == 0.0 && nz == 0.0 && nx != 0.0 {
             format!(
                 "x {}deg",
@@ -1084,7 +1104,9 @@ pub(crate) fn eval_rotate(
                 format_css_number(if ny > 0.0 { d } else { neg_d })
             )
         } else if nx == 0.0 && ny == 0.0 && nz != 0.0 {
-            format!("{}deg", format_css_number(if nz > 0.0 { d } else { neg_d }))
+            let eff_d = if nz > 0.0 { d } else { neg_d };
+            stored_deg = FixedDeg::from_f64_deg(eff_d);
+            format!("{}deg", format_css_number(eff_d))
         } else {
             format!(
                 "{} {} {} {}deg",
@@ -1094,7 +1116,7 @@ pub(crate) fn eval_rotate(
                 format_css_number(d)
             )
         };
-        Some((Some(deg), txt))
+        Some((Some(stored_deg), txt))
     };
     match items.as_slice() {
         [CssValue::Ident(axis), ang] | [ang, CssValue::Ident(axis)] => format_axis_rot(axis, ang),

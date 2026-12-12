@@ -30,7 +30,7 @@ use super::resolve_custom::{
     CustomResolver, reparse_substituted_value, resolve_direction, substitute_resolved_vars_checked,
     substitute_resolved_vars_for_font_size,
 };
-use super::resolve_format::format_computed_property_default;
+use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_reset::{
     apply_border_style_width_zeroing, apply_forced_colors, apply_overflow_normalization,
     compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
@@ -44,7 +44,7 @@ use super::shorthand::{
     ExpandedDecl, expand_shorthand_after_var, expand_to_physical, logical_to_physical,
     serialize_css_value_raw,
 };
-use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref};
+use super::types::{CascadeDirection, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_var};
 use super::{Importance, Origin};
 
@@ -79,10 +79,10 @@ pub struct ResolveTrace {
 }
 
 impl ResolveTrace {
-    /// 读取指定 CSS 属性（标准属性或 `--*` 自定义属性）的规范计算值字符串。
+    /// 读取指定 CSS 长手属性（物理长手、方向逻辑属性或 `--*` 自定义属性）的规范计算值字符串。
     ///
-    /// 若该属性本次未由任何规则写入，标准属性返回其从 [`ComputedStyle`] 派生的
-    /// 初始或继承计算值，自定义属性返回空串 `""`。
+    /// 若该属性本次未由任何规则写入，标准物理/逻辑长手返回其从 [`ComputedStyle`] 派生的
+    /// 初始或继承计算值；简写属性与未命中的自定义属性返回空串 `""`。
     pub fn computed_value(&self, property: &str) -> String {
         if let Some(entry) = self.properties.get(property) {
             return entry.value.clone();
@@ -289,7 +289,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let root_fs_px = env.scaled_root_font_size().to_f64_px();
     let initial_root_lh_px = inherited
         .root_line_height_px
-        .map_or(root_fs_px * 1.2, FixedPx::to_f64_px);
+        .map_or(root_fs_px * 1.2, MathF64::to_f64);
     let parent_lh_px = computed_line_height_px(
         inherited.line_height,
         inherited.line_height_exact,
@@ -541,11 +541,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
         style.text.font_size.to_f64_px(),
     );
     if facts.is_root() {
-        style.root_line_height_px = Some(FixedPx::from_f64_px(elem_lh_px));
+        style.root_line_height_px = Some(MathF64::from_f64(elem_lh_px));
     }
     let final_root_lh_px = style
         .root_line_height_px
-        .map_or(initial_root_lh_px, FixedPx::to_f64_px);
+        .map_or(initial_root_lh_px, MathF64::to_f64);
 
     // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
     let elem_calc_ctx = CalcContext {
@@ -571,12 +571,21 @@ pub(crate) fn resolve_layers_with_trace_inner(
     // `preserve-parent-color` 继承父级已强制色；自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
     let effective_parent_color = if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::None
-        && let Some((uc, ref ucss, usys)) = inherited.unforced_color
+        && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
     {
         style.text.color = uc;
         style.color_css = ucss.clone();
         style.color_system = usys;
-        evaluated_color_from_parts(uc, ucss.as_deref(), usys, inherited, env, used_color_scheme)
+        style.color_exact = uexact;
+        evaluated_color_from_parts(
+            uc,
+            ucss.as_deref(),
+            usys,
+            uexact,
+            inherited,
+            env,
+            used_color_scheme,
+        )
     } else {
         parent_eval_color
     };
@@ -617,12 +626,25 @@ pub(crate) fn resolve_layers_with_trace_inner(
         style.color_css = None;
     }
     style.color_system = resolved_color.system_kind();
+    style.color_exact = Some(resolved_color.to_exact());
 
     // CSS 初始值：`border-color`、`text-decoration-color` 与 `outline-color` 默认取 `currentColor`。
     let cur_rgba = resolved_color.to_rgba8();
     style.paint.border_color = super::types::BoxEdges::all(cur_rgba);
     style.text.text_decoration_color = cur_rgba;
     style.paint.outline_color = cur_rgba;
+    if let Some(ccss) = style.color_css.clone() {
+        for p in [
+            StandardProperty::BorderTopColor,
+            StandardProperty::BorderRightColor,
+            StandardProperty::BorderBottomColor,
+            StandardProperty::BorderLeftColor,
+            StandardProperty::OutlineColor,
+            StandardProperty::TextDecorationColor,
+        ] {
+            style.set_text_override(p, Arc::clone(&ccss));
+        }
+    }
 
     let color_ctx = ColorEvalCtx {
         current_color: resolved_color,
@@ -1183,6 +1205,14 @@ fn eval_physical_slot(
                 if let Some(c) = outcome.color {
                     exact_colors.insert(prop, c);
                 }
+                if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+                    let typed_text = format_computed_property_typed(prop, style, None);
+                    if outcome.css_text != typed_text {
+                        style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+                    } else {
+                        style.clear_text_override(prop);
+                    }
+                }
                 applied_text = Some(outcome.css_text);
             } else {
                 iacvt = true;
@@ -1248,7 +1278,9 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.text.color = inherited.color;
     style.color_css = inherited.color_css.clone();
     style.color_system = inherited.color_system;
+    style.color_exact = inherited.color_exact;
     style.root_line_height_px = inherited.root_line_height_px;
+    style.computed_text_overrides = inherited.inherited_text_overrides.clone();
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

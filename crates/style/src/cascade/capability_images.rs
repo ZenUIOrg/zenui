@@ -456,6 +456,39 @@ pub(crate) fn is_full_cascade_image_value(v: &CssValue) -> bool {
     is_image_value_with(v, true)
 }
 
+/// 校验 CSS UI 4 `cursor` 中允许的 `image-set(...)` 图像源（仅允许 `url()` 或 `<string>`，禁止渐变与嵌套 `image-set()`）。
+pub(crate) fn is_valid_cursor_image_set(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("image-set") || args.is_empty() {
+        return false;
+    }
+    args.iter().all(|opt| {
+        let Some(items) = space_items(opt) else {
+            return false;
+        };
+        let Some((src, rest)) = items.split_first() else {
+            return false;
+        };
+        if !(is_url_value(src) || matches!(src, CssValue::String(_))) || rest.len() > 2 {
+            return false;
+        }
+        let mut saw_res = false;
+        let mut saw_type = false;
+        for extra in rest {
+            if is_resolution_value_with(extra, true) && !saw_res {
+                saw_res = true;
+            } else if is_image_set_type_fn(extra, false) && !saw_type {
+                saw_type = true;
+            } else {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 fn has_direct_top_level_var(v: &CssValue) -> bool {
     space_items(v).is_some_and(|items| items.iter().any(|it| matches!(it, CssValue::Var { .. })))
 }

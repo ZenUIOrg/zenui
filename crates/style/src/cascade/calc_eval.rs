@@ -249,16 +249,24 @@ impl EvalQty {
             Self::Number(n) => Some(DeferredMathNode::Number(MathF64::from_f64(*n))),
             Self::DeferredNumber(node) => Some(node.clone()),
             Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
-            Self::Percent(pct) => Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
-                *pct,
-            ))),
-            Self::PxPercent { px, pct } => {
-                if pct.abs() < 1e-9 {
-                    Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px)))
-                } else if px.abs() < 1e-9 {
+            Self::Percent(pct) => {
+                if pct.abs() > 214_748.0 {
+                    Some(DeferredMathNode::PercentExact(MathF64::from_f64(*pct)))
+                } else {
                     Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
                         *pct,
                     )))
+                }
+            }
+            Self::PxPercent { px, pct } => {
+                if !px.is_nan() && px.abs() < 1e-9 {
+                    if pct.abs() > 214_748.0 {
+                        Some(DeferredMathNode::PercentExact(MathF64::from_f64(*pct)))
+                    } else {
+                        Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
+                            *pct,
+                        )))
+                    }
                 } else {
                     Some(DeferredMathNode::Linear {
                         percent: FixedPercent::from_f64_percent(*pct),
@@ -274,16 +282,30 @@ impl EvalQty {
     pub(crate) fn to_length_percentage(&self) -> Option<LengthPercentage> {
         match self {
             Self::Px(px) => Some(LengthPercentage::Px(FixedPx::from_f64_px(*px))),
-            Self::Percent(pct) => Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
-                *pct,
-            ))),
-            Self::PxPercent { px, pct } => {
-                if pct.abs() < 1e-9 {
-                    Some(LengthPercentage::Px(FixedPx::from_f64_px(*px)))
-                } else if px.abs() < 1e-9 {
+            Self::Percent(pct) => {
+                if pct.abs() > 214_748.0 {
+                    MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(
+                        *pct,
+                    )))
+                    .map(LengthPercentage::Math)
+                } else {
                     Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
                         *pct,
                     )))
+                }
+            }
+            Self::PxPercent { px, pct } => {
+                if !px.is_nan() && px.abs() < 1e-9 {
+                    if pct.abs() > 214_748.0 {
+                        MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(
+                            *pct,
+                        )))
+                        .map(LengthPercentage::Math)
+                    } else {
+                        Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+                            *pct,
+                        )))
+                    }
                 } else {
                     Some(LengthPercentage::Calc {
                         percent: FixedPercent::from_f64_percent(*pct),
@@ -810,10 +832,10 @@ fn eval_math_fn(
             CalcMathArg::Keyword(_) => None,
         }
     };
-    let angle_rad = |q: &EvalQty| -> Option<f64> {
+    let angle_deg = |q: &EvalQty| -> Option<f64> {
         match q {
-            EvalQty::Number(r) => Some(*r),
-            EvalQty::Deg(d) => Some(d.to_radians()),
+            EvalQty::Number(r) => Some(r.to_degrees()),
+            EvalQty::Deg(d) => Some(*d),
             _ => None,
         }
     };
@@ -855,9 +877,64 @@ fn eval_math_fn(
                 ))))
             }
         }
-        "sin" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.sin())),
-        "cos" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.cos())),
-        "tan" => Some(EvalQty::Number(angle_rad(&expr_arg(0)?)?.tan())),
+        "sin" => {
+            let d = angle_deg(&expr_arg(0)?)?;
+            let res = if !d.is_finite() {
+                f64::NAN
+            } else {
+                let rem = d.rem_euclid(360.0);
+                if rem == 0.0 || rem == 180.0 || rem == 360.0 {
+                    0.0
+                } else if rem == 90.0 {
+                    1.0
+                } else if rem == 270.0 {
+                    -1.0
+                } else {
+                    rem.to_radians().sin()
+                }
+            };
+            Some(EvalQty::Number(res))
+        }
+        "cos" => {
+            let d = angle_deg(&expr_arg(0)?)?;
+            let res = if !d.is_finite() {
+                f64::NAN
+            } else {
+                let rem = d.rem_euclid(360.0);
+                if rem == 0.0 || rem == 360.0 {
+                    1.0
+                } else if rem == 90.0 || rem == 270.0 {
+                    0.0
+                } else if rem == 180.0 {
+                    -1.0
+                } else {
+                    rem.to_radians().cos()
+                }
+            };
+            Some(EvalQty::Number(res))
+        }
+        "tan" => {
+            let d = angle_deg(&expr_arg(0)?)?;
+            let res = if !d.is_finite() {
+                f64::NAN
+            } else {
+                let rem = d.rem_euclid(360.0);
+                if rem == 0.0 || rem == 180.0 || rem == 360.0 {
+                    0.0
+                } else if rem == 45.0 || rem == 225.0 {
+                    1.0
+                } else if rem == 135.0 || rem == 315.0 {
+                    -1.0
+                } else if rem == 90.0 {
+                    f64::INFINITY
+                } else if rem == 270.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    rem.to_radians().tan()
+                }
+            };
+            Some(EvalQty::Number(res))
+        }
         "asin" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.asin().to_degrees())),
         "acos" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.acos().to_degrees())),
         "atan" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.atan().to_degrees())),
@@ -868,14 +945,30 @@ fn eval_math_fn(
         "pow" => {
             let a = expr_arg(0)?.to_number()?;
             let b = expr_arg(1)?.to_number()?;
-            Some(EvalQty::Number(a.powf(b)))
+            let res = if a.is_nan() || b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
+                f64::NAN
+            } else {
+                a.powf(b)
+            };
+            Some(EvalQty::Number(res))
         }
         "sqrt" => Some(EvalQty::Number(expr_arg(0)?.to_number()?.sqrt())),
         "exp" => Some(EvalQty::Number(expr_arg(0)?.to_number()?.exp())),
         "log" => {
             let a = expr_arg(0)?.to_number()?;
             let res = if let Some(b_qty) = expr_arg(1) {
-                a.log(b_qty.to_number()?)
+                let b = b_qty.to_number()?;
+                if a.is_nan() || b.is_nan() || a < 0.0 || b <= 0.0 || b == 1.0 {
+                    f64::NAN
+                } else if b == 10.0 {
+                    a.log10()
+                } else if b == 2.0 {
+                    a.log2()
+                } else {
+                    a.log(b)
+                }
+            } else if a.is_nan() || a < 0.0 {
+                f64::NAN
             } else {
                 a.ln()
             };

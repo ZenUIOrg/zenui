@@ -8,14 +8,14 @@ use zenui_css::value::{ColorSpace, HueInterpolationMethod};
 
 use crate::theme::oklch::{
     channel_to_byte, decode_srgb_channel, encode_srgb_channel, linear_srgb_to_oklab,
-    oklab_to_linear_srgb, oklab_to_rgba8, oklch_to_rgba8,
+    oklab_to_linear_srgb,
 };
 
-use super::types::ColorRgba;
+use super::types::{ColorRgba, MathF64};
 use super::value::CascadeSystemColor;
 
 /// 内部全精度颜色空间标签。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EvalColorSpace {
     /// 传统 sRGB（hex/命名色/无 `none` 的 `rgb()`/`hsl()`/`hwb()`），序列化为 `rgb(...)`/`rgba(...)`。
     LegacySrgb,
@@ -86,6 +86,39 @@ impl EvalColorSpace {
     }
 }
 
+/// 确定性全精度颜色快照（`Copy + Eq + Hash`，供 `ComputedStyle` 与 `Inherited` 无损传递 `currentColor`
+/// 及相对色基准，避免经显示字符串回解析造成微小分量丢失）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ExactColor {
+    Color {
+        space: EvalColorSpace,
+        channels: [Option<MathF64>; 3],
+        alpha: Option<MathF64>,
+    },
+    System(CascadeSystemColor, ColorRgba),
+}
+
+impl ExactColor {
+    pub(crate) fn to_evaluated(self) -> EvaluatedColor {
+        match self {
+            Self::Color {
+                space,
+                channels,
+                alpha,
+            } => EvaluatedColor::Color {
+                space,
+                channels: [
+                    channels[0].map(MathF64::to_f64),
+                    channels[1].map(MathF64::to_f64),
+                    channels[2].map(MathF64::to_f64),
+                ],
+                alpha: alpha.map(MathF64::to_f64),
+            },
+            Self::System(sys, rgba) => EvaluatedColor::System(sys, rgba),
+        }
+    }
+}
+
 /// 解析求值后的全精度颜色（保留原始空间与 `none` 缺失分量语义）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EvaluatedColor {
@@ -152,15 +185,54 @@ impl EvaluatedColor {
                             channel_to_byte(a),
                         )
                     }
-                    EvalColorSpace::Oklab => ColorRgba(oklab_to_rgba8(c0, c1, c2, a)),
-                    EvalColorSpace::Oklch => ColorRgba(oklch_to_rgba8(c0, c1, c2, a)),
                     _ => {
                         let (lr, lg, lb) = to_linear_srgb_tuple(self);
-                        let (ol, oa, ob) = linear_srgb_to_oklab(lr, lg, lb);
-                        ColorRgba(oklab_to_rgba8(ol, oa, ob, a))
+                        ColorRgba::new(
+                            channel_to_byte(encode_srgb_channel(lr.clamp(0.0, 1.0))),
+                            channel_to_byte(encode_srgb_channel(lg.clamp(0.0, 1.0))),
+                            channel_to_byte(encode_srgb_channel(lb.clamp(0.0, 1.0))),
+                            channel_to_byte(a),
+                        )
                     }
                 }
             }
+        }
+    }
+
+    /// 转为可放入 `ComputedStyle` / `Inherited` 的无损全精度快照。
+    pub(crate) fn to_exact(self) -> ExactColor {
+        match self {
+            Self::Color {
+                space,
+                channels,
+                alpha,
+            } => ExactColor::Color {
+                space,
+                channels: [
+                    channels[0].map(MathF64::from_f64),
+                    channels[1].map(MathF64::from_f64),
+                    channels[2].map(MathF64::from_f64),
+                ],
+                alpha: alpha.map(MathF64::from_f64),
+            },
+            Self::System(sys, rgba) => ExactColor::System(sys, rgba),
+        }
+    }
+
+    /// 是否按传统 sRGB 语法序列化（供 CSS Images 4 渐变默认插值空间判定：`in srgb` vs `in oklab`）。
+    pub(crate) fn is_legacy_srgb_serialization(self) -> bool {
+        match self {
+            Self::System(_, _) => true,
+            Self::Color {
+                space: EvalColorSpace::LegacySrgb,
+                ..
+            } => true,
+            Self::Color {
+                space: EvalColorSpace::Hsl | EvalColorSpace::Hwb,
+                channels,
+                alpha,
+            } => channels.iter().all(Option::is_some) && alpha.is_some(),
+            Self::Color { .. } => false,
         }
     }
 
@@ -318,7 +390,7 @@ pub(crate) fn sanitize_non_neg(v: f64) -> f64 {
 }
 
 pub(crate) fn fmt_color_float(v: f64) -> String {
-    if v.is_nan() {
+    if v.is_nan() || v == 0.0 {
         return "0".to_owned();
     }
     if v.is_infinite() {
@@ -328,13 +400,28 @@ pub(crate) fn fmt_color_float(v: f64) -> String {
             "calc(-infinity)".to_owned()
         };
     }
-    let clean = if v.abs() < 1e-7 { 0.0 } else { v };
-    let s = format!("{clean:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" || trimmed.is_empty() {
-        "0".to_owned()
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let abs = v.abs();
+    let sci = format!("{abs:.5e}");
+    let Some((mant_str, exp_str)) = sci.split_once('e') else {
+        return "0".to_owned();
+    };
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    if !(-6..6).contains(&exp) {
+        return format!("{sign}{mant_str}e{exp}");
+    }
+    let digits: String = mant_str.chars().filter(|&c| c != '.').collect();
+    let trimmed = digits.trim_end_matches('0');
+    if exp < 0 {
+        let zeros = (-exp - 1) as usize;
+        format!("{sign}0.{}{trimmed}", "0".repeat(zeros))
     } else {
-        trimmed.to_owned()
+        let int_len = (exp + 1) as usize;
+        if trimmed.len() <= int_len {
+            format!("{sign}{trimmed}{}", "0".repeat(int_len - trimmed.len()))
+        } else {
+            format!("{sign}{}.{}", &trimmed[..int_len], &trimmed[int_len..])
+        }
     }
 }
 

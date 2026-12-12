@@ -19,6 +19,7 @@ use super::property_syntax::{
 use super::resolve::{
     MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate, select_winner_index,
 };
+use super::resolve_custom_defer::ThemeResolved;
 use super::resolve_var::{
     TokenSafeWriter, expand_attr_in_text, extract_top_level_var_targets, find_matching_paren,
     has_real_var_token, parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes,
@@ -30,7 +31,7 @@ pub(crate) use super::resolve_var::{
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
-use super::types::{ColorSchemePref, FixedPx};
+use super::types::{ColorSchemePref, MathF64};
 use super::value::Value;
 
 #[derive(Clone, Debug)]
@@ -47,7 +48,7 @@ pub(super) enum SlotState {
 pub(crate) struct CustomResolver<'a> {
     pub(super) prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
     raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
-    facts: &'a Facts,
+    pub(super) facts: &'a Facts,
     pub(super) inherited: &'a Inherited,
     parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
@@ -69,6 +70,7 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) font_size_custom_unscaled: BTreeMap<CustomPropId, String>,
     pub(super) font_size_finalized: bool,
     pub(super) line_height_finalized: bool,
+    pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
 }
 
 impl<'a> CustomResolver<'a> {
@@ -104,10 +106,11 @@ impl<'a> CustomResolver<'a> {
             font_size_custom_unscaled,
             font_size_finalized: false,
             line_height_finalized: false,
+            resolved_theme: None,
         }
     }
 
-    fn needs_text_scale_track(&self) -> bool {
+    pub(super) fn needs_text_scale_track(&self) -> bool {
         let s = self.env.text_scale.to_f64();
         s.is_finite() && s > 0.0 && (s - 1.0).abs() > 1e-9
     }
@@ -507,42 +510,10 @@ impl<'a> CustomResolver<'a> {
                 }
             }
         } else {
-            // 若元素无获胜声明但从 `ThemeVars` 继承主题变量，统一纳入同一归约与 `@property` 校验流水线。
-            let inherited_overrides = self
-                .inherited
-                .custom_props
-                .as_ref()
-                .is_some_and(|p| p.values.contains_key(&id));
-            let inherits_allowed = def.as_ref().is_none_or(|d| d.inherits);
-            if !inherited_overrides
-                && inherits_allowed
-                && let Some(theme_raw) = self.env.theme_vars.get(id)
-            {
-                self.winning_source_raw
-                    .insert(id, (theme_raw.to_owned(), true));
-                if has_real_var_token(theme_raw) {
-                    SlotState::Pending {
-                        raw: theme_raw.to_owned(),
-                        def: def.clone(),
-                        steps: 0,
-                        from_theme: true,
-                    }
-                } else {
-                    let (val, _) = self.finalize_raw_value(
-                        id,
-                        theme_raw,
-                        def.as_ref(),
-                        override_calc,
-                        override_color,
-                        true,
-                    );
-                    SlotState::Done(val)
-                }
-            } else {
-                self.winning_source_raw.remove(&id);
-                let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color);
-                SlotState::Done(val)
-            }
+            // 无作者声明时与 `unset` 走完全一致的继承/纯主题层/初始值路径，杜绝直接路径与回退路径分裂。
+            self.winning_source_raw.remove(&id);
+            let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color);
+            SlotState::Done(val)
         };
 
         if let Some(list) = self.raw_custom.get(&id)
@@ -994,14 +965,8 @@ impl<'a> CustomResolver<'a> {
             self.sync_inherited_font_size_unscaled(id, false);
             return val.clone();
         }
-        if let Some(theme_raw) = self.env.theme_vars.get(id) {
-            return self.resolve_theme_var_fallback(
-                id,
-                theme_raw,
-                def,
-                override_calc,
-                override_color,
-            );
+        if self.env.theme_vars.get(id).is_some() {
+            return self.resolve_theme_var_fallback(id, def, override_calc, override_color);
         }
         self.resolve_initial_value(id, def)
     }
@@ -1029,7 +994,7 @@ impl<'a> CustomResolver<'a> {
             root_line_height_px: self
                 .inherited
                 .root_line_height_px
-                .map_or(root_fs * 1.2, FixedPx::to_f64_px),
+                .map_or(root_fs * 1.2, MathF64::to_f64),
             elem_line_height_px: computed_line_height_px(
                 self.inherited.line_height,
                 self.inherited.line_height_exact,

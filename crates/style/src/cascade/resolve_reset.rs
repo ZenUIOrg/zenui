@@ -11,12 +11,13 @@ use zenui_css::parser::parse_inline_style;
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
+use super::color_spaces::ExactColor;
 use super::computed::{ComputedStyle, Inherited, OverflowVal};
 use super::facts::Environment;
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
 use super::types::{
-    CascadeDirection, ColorSchemePref, FixedPx, ForcedColorAdjust, ForcedColorsPref,
+    CascadeDirection, ColorSchemePref, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64,
 };
 use super::value::CascadeSystemColor;
 
@@ -44,15 +45,22 @@ pub(crate) fn compute_used_color_scheme(
     }
 }
 
-/// 从指定颜色三元组重建全精度 [`EvaluatedColor`]（优先保留系统色与非 sRGB 文本）。
+/// 从指定颜色信息重建全精度 [`EvaluatedColor`]（优先使用无损 `ExactColor`，其次系统色与非 sRGB 文本）。
 pub(crate) fn evaluated_color_from_parts(
     rgba: super::types::ColorRgba,
     css: Option<&str>,
     sys: Option<CascadeSystemColor>,
+    exact: Option<ExactColor>,
     inherited: &Inherited,
     env: &Environment,
     used_color_scheme: ColorSchemePref,
 ) -> EvaluatedColor {
+    if let Some(exact) = exact {
+        return match exact {
+            ExactColor::System(s, _) => EvaluatedColor::System(s, env.system_colors.get(s)),
+            other => other.to_evaluated(),
+        };
+    }
     if let Some(sys) = sys {
         return EvaluatedColor::System(sys, env.system_colors.get(sys));
     }
@@ -69,7 +77,7 @@ pub(crate) fn evaluated_color_from_parts(
                 elem_font_size_px: inherited.font_size.to_f64_px(),
                 root_line_height_px: inherited.root_line_height_px.map_or_else(
                     || env.scaled_root_font_size().to_f64_px() * 1.2,
-                    FixedPx::to_f64_px,
+                    MathF64::to_f64,
                 ),
                 elem_line_height_px: computed_line_height_px(
                     inherited.line_height,
@@ -90,7 +98,7 @@ pub(crate) fn evaluated_color_from_parts(
     EvaluatedColor::from_rgba8(rgba)
 }
 
-/// 从继承上下文重建父级全精度 `color`（优先保留系统色与非 sRGB 全精度文本）。
+/// 从继承上下文重建父级全精度 `color`（优先保留无损 `ExactColor` 与系统色语义）。
 pub(crate) fn parent_evaluated_color(
     inherited: &Inherited,
     env: &Environment,
@@ -100,6 +108,7 @@ pub(crate) fn parent_evaluated_color(
         inherited.color,
         inherited.color_css.as_deref(),
         inherited.color_system,
+        inherited.color_exact,
         inherited,
         env,
         used_color_scheme,
@@ -120,6 +129,7 @@ pub(crate) fn reset_property_to_initial(
     let cur = current_color.to_rgba8();
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
+    style.clear_text_override(prop);
 
     match prop {
         // --- 方向 ---
@@ -224,6 +234,7 @@ pub(crate) fn reset_property_to_initial(
             style.text.color = init.text.color;
             style.color_css = None;
             style.color_system = None;
+            style.color_exact = None;
             // 显式写入初始黑，确保后续 `currentColor` 读取重置后的颜色而非父色。
             exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init.text.color));
         }
@@ -248,6 +259,9 @@ pub(crate) fn reset_property_to_initial(
             style.text.text_decoration_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::TextDecorationStyle => {
             style.text.text_decoration_style = init.text.text_decoration_style
@@ -293,21 +307,33 @@ pub(crate) fn reset_property_to_initial(
             style.paint.border_color.top = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::BorderRightColor => {
             style.paint.border_color.right = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::BorderBottomColor => {
             style.paint.border_color.bottom = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::BorderLeftColor => {
             style.paint.border_color.left = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::BorderTopStyle => style.paint.border_style.top = init.paint.border_style.top,
         P::BorderRightStyle => style.paint.border_style.right = init.paint.border_style.right,
@@ -354,6 +380,9 @@ pub(crate) fn reset_property_to_initial(
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
+            if current_color.needs_exact_css_text() {
+                style.set_text_override(prop, Arc::from(current_color.to_css_string().as_str()));
+            }
         }
         P::OutlineStyle => style.paint.outline_style = init.paint.outline_style,
         P::OutlineWidth => style.paint.outline_width = init.paint.outline_width,
@@ -671,33 +700,42 @@ pub(crate) fn apply_border_style_width_zeroing(
 ) {
     let sides = [
         (
+            StandardProperty::BorderTopWidth,
             style.paint.border_style.top,
             &mut style.layout.border_width.top,
             "border-top-width",
         ),
         (
+            StandardProperty::BorderRightWidth,
             style.paint.border_style.right,
             &mut style.layout.border_width.right,
             "border-right-width",
         ),
         (
+            StandardProperty::BorderBottomWidth,
             style.paint.border_style.bottom,
             &mut style.layout.border_width.bottom,
             "border-bottom-width",
         ),
         (
+            StandardProperty::BorderLeftWidth,
             style.paint.border_style.left,
             &mut style.layout.border_width.left,
             "border-left-width",
         ),
     ];
-    for (st, width, name) in sides {
+    let mut zeroed_props = Vec::new();
+    for (prop, st, width, name) in sides {
         if st.suppresses_border_width() {
             *width = FixedPx::ZERO;
+            zeroed_props.push(prop);
             if record_trace && let Some(tr) = traces.get_mut(name) {
                 tr.value = "0px".to_owned();
             }
         }
+    }
+    for prop in zeroed_props {
+        style.clear_text_override(prop);
     }
 }
 
@@ -735,11 +773,13 @@ pub(crate) fn apply_forced_colors(
             style.text.color,
             style.color_css.clone(),
             style.color_system,
+            style.color_exact,
         ));
         style.text.color = palette.canvas_text;
         style.color_css = None;
         style.color_system = Some(CascadeSystemColor::CanvasText);
         let forced = EvaluatedColor::System(CascadeSystemColor::CanvasText, palette.canvas_text);
+        style.color_exact = Some(forced.to_exact());
         exact_colors.insert(StandardProperty::Color, forced);
         if record_trace && let Some(tr) = traces.get_mut("color") {
             tr.value = forced.to_css_string();
@@ -765,6 +805,7 @@ pub(crate) fn apply_forced_colors(
         if orig_alpha > 0 {
             let bg_rgba = palette.paired_background(fg_sys).with_alpha(orig_alpha);
             style.paint.background_color = bg_rgba;
+            style.clear_text_override(StandardProperty::BackgroundColor);
             let forced = EvaluatedColor::from_rgba8(bg_rgba);
             exact_colors.insert(StandardProperty::BackgroundColor, forced);
             if record_trace && let Some(tr) = traces.get_mut("background-color") {
@@ -802,6 +843,7 @@ pub(crate) fn apply_forced_colors(
             &mut style.text.text_decoration_color,
         ),
     ];
+    let mut cleared_overrides = Vec::new();
     for (prop, field) in border_slots {
         if prop == StandardProperty::OutlineColor && outline_auto {
             continue;
@@ -810,9 +852,11 @@ pub(crate) fn apply_forced_colors(
         match exact_colors.get(&prop).copied() {
             None => {
                 *field = final_fg_rgba;
+                cleared_overrides.push(prop);
             }
             Some(_) if is_current_color => {
                 *field = final_fg_rgba;
+                cleared_overrides.push(prop);
                 exact_colors.insert(prop, final_fg_eval);
                 if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                     tr.value = final_fg_eval.to_css_string();
@@ -824,6 +868,7 @@ pub(crate) fn apply_forced_colors(
                 if alpha > 0 {
                     let forced_rgba = palette.canvas_text.with_alpha(alpha);
                     *field = forced_rgba;
+                    cleared_overrides.push(prop);
                     let forced = EvaluatedColor::from_rgba8(forced_rgba);
                     exact_colors.insert(prop, forced);
                     if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
@@ -846,6 +891,7 @@ pub(crate) fn apply_forced_colors(
         };
         if current_color_props.contains(&prop) {
             *field = final_fg_rgba;
+            cleared_overrides.push(prop);
             exact_colors.insert(prop, final_fg_eval);
             if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                 tr.value = final_fg_eval.to_css_string();
@@ -863,12 +909,16 @@ pub(crate) fn apply_forced_colors(
         if alpha > 0 {
             let forced_rgba = palette.canvas_text.with_alpha(alpha);
             *field = forced_rgba;
+            cleared_overrides.push(prop);
             let forced = EvaluatedColor::from_rgba8(forced_rgba);
             exact_colors.insert(prop, forced);
             if record_trace && let Some(tr) = traces.get_mut(prop.css_name()) {
                 tr.value = forced.to_css_string();
             }
         }
+    }
+    for prop in cleared_overrides {
+        style.clear_text_override(prop);
     }
 
     // `accent-color` 在强制配色下（除非显式系统色）回退为 `auto`。
@@ -879,6 +929,7 @@ pub(crate) fn apply_forced_colors(
             .is_some_and(EvaluatedColor::is_system)
     {
         style.paint.accent_color = None;
+        style.clear_text_override(StandardProperty::AccentColor);
         exact_colors.remove(&StandardProperty::AccentColor);
         if record_trace && let Some(tr) = traces.get_mut("accent-color") {
             tr.value = "auto".to_owned();
@@ -907,6 +958,7 @@ pub(crate) fn apply_forced_colors(
         });
         if !has_url {
             style.paint.background_image = None;
+            style.clear_text_override(StandardProperty::BackgroundImage);
             if record_trace && let Some(tr) = traces.get_mut("background-image") {
                 tr.value = "none".to_owned();
             }
@@ -915,11 +967,13 @@ pub(crate) fn apply_forced_colors(
 
     // `color-scheme` 在强制配色下计算为 `light dark`，`scrollbar-color` 计算为 `auto`。
     style.props.color_scheme = Some(Arc::from("light dark"));
+    style.clear_text_override(StandardProperty::ColorScheme);
     if record_trace && let Some(tr) = traces.get_mut("color-scheme") {
         tr.value = "light dark".to_owned();
     }
     if style.props.scrollbar_color.is_some() {
         style.props.scrollbar_color = None;
+        style.clear_text_override(StandardProperty::ScrollbarColor);
         if record_trace && let Some(tr) = traces.get_mut("scrollbar-color") {
             tr.value = "auto".to_owned();
         }
@@ -928,12 +982,14 @@ pub(crate) fn apply_forced_colors(
     // 强制配色下阴影置空。
     if style.paint.box_shadow.is_some() {
         style.paint.box_shadow = None;
+        style.clear_text_override(StandardProperty::BoxShadow);
         if record_trace && let Some(tr) = traces.get_mut("box-shadow") {
             tr.value = "none".to_owned();
         }
     }
     if style.paint.text_shadow.is_some() {
         style.paint.text_shadow = None;
+        style.clear_text_override(StandardProperty::TextShadow);
         if record_trace && let Some(tr) = traces.get_mut("text-shadow") {
             tr.value = "none".to_owned();
         }
@@ -958,6 +1014,7 @@ pub(crate) fn apply_overflow_normalization(
         && is_scroll_container(style.layout.overflow_y)
     {
         style.layout.overflow_x = OverflowVal::Auto;
+        style.clear_text_override(StandardProperty::OverflowX);
         if record_trace && let Some(tr) = traces.get_mut("overflow-x") {
             tr.value = "auto".to_owned();
         }
@@ -965,6 +1022,7 @@ pub(crate) fn apply_overflow_normalization(
         && is_scroll_container(style.layout.overflow_x)
     {
         style.layout.overflow_y = OverflowVal::Auto;
+        style.clear_text_override(StandardProperty::OverflowY);
         if record_trace && let Some(tr) = traces.get_mut("overflow-y") {
             tr.value = "auto".to_owned();
         }

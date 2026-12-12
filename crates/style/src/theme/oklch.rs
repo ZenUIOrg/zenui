@@ -66,24 +66,6 @@ pub(crate) fn oklch_to_rgba8(lightness: f64, chroma: f64, hue: f64, alpha: f64) 
     ]
 }
 
-/// 将 OKLab（L, a, b, alpha）确定性色域映射并量化为 sRGB RGBA8（与 [`Oklch::to_rgba`] 共用同一矩阵与色度二分收敛）。
-pub(crate) fn oklab_to_rgba8(lightness: f64, a: f64, b: f64, alpha: f64) -> [u8; 4] {
-    let direct = oklab_to_linear(lightness, a, b);
-    let (red, green, blue) = if in_gamut(direct) {
-        clamp(direct)
-    } else {
-        let chroma = a.hypot(b);
-        let hue = b.atan2(a).to_degrees();
-        linear_srgb(lightness, chroma, hue)
-    };
-    [
-        to_byte(encode_srgb_channel(red)),
-        to_byte(encode_srgb_channel(green)),
-        to_byte(encode_srgb_channel(blue)),
-        to_byte(alpha),
-    ]
-}
-
 /// 将线性 sRGB 通道（支持超出 `[0, 1]`）按 sRGB 传递函数编码。
 pub(crate) fn encode_srgb_channel(channel: f64) -> f64 {
     let sign = if channel < 0.0 { -1.0 } else { 1.0 };

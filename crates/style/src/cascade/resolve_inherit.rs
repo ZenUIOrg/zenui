@@ -29,6 +29,24 @@ pub(crate) fn copy_property_from_parent(
     use StandardProperty as P;
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
+    let parent_override = if prop.is_inherited() {
+        inherited
+            .inherited_text_overrides
+            .as_ref()
+            .and_then(|m| m.get(&prop).cloned())
+    } else {
+        parent_style.and_then(|p| {
+            p.computed_text_overrides
+                .as_ref()
+                .and_then(|m| m.get(&prop).cloned())
+        })
+    };
+    let has_override = parent_override.is_some();
+    if let Some(ov) = parent_override {
+        style.set_text_override(prop, ov);
+    } else {
+        style.clear_text_override(prop);
+    }
 
     // 继承属性直接从 `Inherited` 复制（无论 `parent_style` 是否提供）。
     match prop {
@@ -36,17 +54,19 @@ pub(crate) fn copy_property_from_parent(
             current_color_props.insert(P::Color);
             if env.forced_colors == ForcedColorsPref::Active
                 && style.props.forced_color_adjust == ForcedColorAdjust::None
-                && let Some((uc, ref ucss, usys)) = inherited.unforced_color
+                && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
             {
                 style.text.color = uc;
                 style.color_css = ucss.clone();
                 style.color_system = usys;
+                style.color_exact = uexact;
                 exact_colors.insert(
                     P::Color,
                     evaluated_color_from_parts(
                         uc,
                         ucss.as_deref(),
                         usys,
+                        uexact,
                         inherited,
                         env,
                         used_color_scheme,
@@ -57,6 +77,7 @@ pub(crate) fn copy_property_from_parent(
             style.text.color = inherited.color;
             style.color_css = inherited.color_css.clone();
             style.color_system = inherited.color_system;
+            style.color_exact = inherited.color_exact;
             exact_colors.insert(
                 P::Color,
                 parent_evaluated_color(inherited, env, used_color_scheme),
@@ -327,10 +348,12 @@ pub(crate) fn copy_property_from_parent(
         P::TextDecorationLine => style.text.text_decoration_line = parent.text.text_decoration_line,
         P::TextDecorationColor => {
             style.text.text_decoration_color = parent.text.text_decoration_color;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.text.text_decoration_color),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.text.text_decoration_color),
+                );
+            }
         }
         P::TextDecorationStyle => {
             style.text.text_decoration_style = parent.text.text_decoration_style
@@ -343,10 +366,12 @@ pub(crate) fn copy_property_from_parent(
         // --- 绘制 ---
         P::BackgroundColor => {
             style.paint.background_color = parent.paint.background_color;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.paint.background_color),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.paint.background_color),
+                );
+            }
         }
         P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
         P::BackgroundSize => style.paint.background_size = parent.paint.background_size.clone(),
@@ -367,31 +392,39 @@ pub(crate) fn copy_property_from_parent(
         }
         P::BorderTopColor => {
             style.paint.border_color.top = parent.paint.border_color.top;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.paint.border_color.top),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.paint.border_color.top),
+                );
+            }
         }
         P::BorderRightColor => {
             style.paint.border_color.right = parent.paint.border_color.right;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.paint.border_color.right),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.paint.border_color.right),
+                );
+            }
         }
         P::BorderBottomColor => {
             style.paint.border_color.bottom = parent.paint.border_color.bottom;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.paint.border_color.bottom),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.paint.border_color.bottom),
+                );
+            }
         }
         P::BorderLeftColor => {
             style.paint.border_color.left = parent.paint.border_color.left;
-            exact_colors.insert(
-                prop,
-                EvaluatedColor::from_rgba8(parent.paint.border_color.left),
-            );
+            if !has_override {
+                exact_colors.insert(
+                    prop,
+                    EvaluatedColor::from_rgba8(parent.paint.border_color.left),
+                );
+            }
         }
         P::BorderTopStyle => style.paint.border_style.top = parent.paint.border_style.top,
         P::BorderRightStyle => style.paint.border_style.right = parent.paint.border_style.right,
@@ -444,7 +477,7 @@ pub(crate) fn copy_property_from_parent(
         P::OutlineColor => {
             style.paint.outline_color = parent.paint.outline_color;
             style.paint.outline_color_auto = parent.paint.outline_color_auto;
-            if !parent.paint.outline_color_auto {
+            if !parent.paint.outline_color_auto && !has_override {
                 exact_colors.insert(prop, EvaluatedColor::from_rgba8(parent.paint.outline_color));
             }
         }

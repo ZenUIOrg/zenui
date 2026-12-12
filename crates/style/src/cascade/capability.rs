@@ -632,6 +632,15 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
+                    PseudoClass::Lang(_) => {
+                        return Err(CapabilityError::new(
+                            ":lang(...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:lang(...)` selector matching is outside ZenUI's restricted selector profile",
+                                suggestion: "use explicit `data-*` attributes or `[lang=...]`",
+                            },
+                        ));
+                    }
                     PseudoClass::Host
                     | PseudoClass::HostSelector(_)
                     | PseudoClass::HostContext(_) => {

@@ -17,12 +17,34 @@ use super::computed::{
     LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
-use super::resolve_apply_eval::{eval_integer, format_value_with_lengths};
+use super::resolve_apply_eval::{eval_integer, eval_lp, format_value_with_lengths};
 use super::shorthand::{logical_to_physical, serialize_css_value_raw};
 use super::types::{CascadeDirection, ForcedColorAdjust, LengthPercentageOrAuto, SizeValue};
 
-/// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串。
+/// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串（优先返回无损稀疏覆盖）。
 pub(crate) fn format_computed_property_default(
+    prop: StandardProperty,
+    style: &ComputedStyle,
+    exact_color: Option<EvaluatedColor>,
+) -> String {
+    let prop = if prop.is_logical() {
+        logical_to_physical(prop, style.props.direction)
+    } else {
+        prop
+    };
+    if exact_color.is_none()
+        && let Some(ov) = style
+            .computed_text_overrides
+            .as_ref()
+            .and_then(|m| m.get(&prop))
+    {
+        return ov.as_ref().to_owned();
+    }
+    format_computed_property_typed(prop, style, exact_color)
+}
+
+/// 仅从 [`ComputedStyle`] 强类型字段（及可选的 `exact_color`）派生物理长手的规范 CSS 串。
+pub(crate) fn format_computed_property_typed(
     prop: StandardProperty,
     style: &ComputedStyle,
     exact_color: Option<EvaluatedColor>,
@@ -1076,7 +1098,7 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
         CssValue::Dimension {
             value: v,
             unit: Unit::Fr,
-        } => format!("{}fr", format_css_number(*v)),
+        } => format!("{}fr", format_css_number(v.max(0.0))),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
@@ -1085,7 +1107,9 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
             .map(|i| format_grid_tracks_value(i, ctx))
             .collect::<Vec<_>>()
             .join(" "),
-        other => format_value_with_lengths(other, ctx),
+        other => eval_lp(other, ctx, true)
+            .map(|(_, txt)| txt)
+            .unwrap_or_else(|| format_value_with_lengths(other, ctx)),
     }
 }
 

@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::color_spaces::ExactColor;
 pub use super::computed_enums::*;
 use super::facts::Environment;
-use super::property::CustomPropId;
+use super::property::{CustomPropId, StandardProperty};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
     FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
@@ -528,17 +529,31 @@ pub struct ComputedStyle {
     pub(crate) color_css: Option<Arc<str>>,
     /// 若 `color` 为 CSS Color 4 系统色，则保留系统色语义以在 `forced-colors` 下正确继承与配对。
     pub(crate) color_system: Option<CascadeSystemColor>,
+    /// `color` 的无损全精度快照（供 `currentColor` 与相对色继承，避免经显示字符串回解析失真）。
+    pub(crate) color_exact: Option<ExactColor>,
     /// 当 `text_scale != 1.0` 时，为需要避免与 `font-size` 绝对单位二次缩放的自定义属性保存
     /// 预除回 `text_scale` 的精确字体轨道串，确保混合 `calc(1rem + 1px)` 及多跳链代数无损。
     pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
-    /// `:root` 元素计算得出的行高像素值（沿继承链传播供后代 `rlh` 使用）。
-    pub(crate) root_line_height_px: Option<FixedPx>,
+    /// `:root` 元素计算得出的无损行高像素值（沿继承链传播供后代 `rlh` 使用）。
+    pub(crate) root_line_height_px: Option<MathF64>,
     /// `forced-colors: active` 且 `forced-color-adjust: auto` 覆盖作者 `color` 前的未强制计算色
     ///（供 `forced-color-adjust: none` 子元素按 CSS Color Adjust 1 继承未强制计算色，区别于 `preserve-parent-color`）。
-    pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
+    pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
     /// 超出定点范围的无单位/百分比 `line-height` 精确保真值（用于 `1lh`/`1rlh`、子元素继承与规范像素格式化）。
     pub(crate) line_height_exact: Option<LineHeightExact>,
+    /// 仅在强类型字段无法无损重建规范 CSS 串时按需记录的稀疏覆盖表（涵盖 35 个无独立槽位长手、
+    /// 3D 变换、`cursor` 图像前缀、斜体角度、多图层时长、宽色域长手与折叠关键字），确保 `inherit` 与
+    /// `ResolveTrace::computed_value` 零信息丢失且常规路径零分配。
+    pub(crate) computed_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
 }
+
+/// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
+pub(crate) type UnforcedColorSnapshot = (
+    ColorRgba,
+    Option<Arc<str>>,
+    Option<CascadeSystemColor>,
+    Option<ExactColor>,
+);
 
 /// 超出定点范围时保真的 `line-height` 内部精确表示（位级 `Eq + Hash`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -553,6 +568,25 @@ impl ComputedStyle {
     /// 构造带 CSS 规范初始值的计算样式。
     pub fn initial() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_text_override(&mut self, prop: StandardProperty, text: Arc<str>) {
+        Arc::make_mut(
+            self.computed_text_overrides
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        )
+        .insert(prop, text);
+    }
+
+    pub(crate) fn clear_text_override(&mut self, prop: StandardProperty) {
+        if let Some(ref mut map) = self.computed_text_overrides
+            && map.contains_key(&prop)
+        {
+            Arc::make_mut(map).remove(&prop);
+            if map.is_empty() {
+                self.computed_text_overrides = None;
+            }
+        }
     }
 }
 
@@ -645,14 +679,18 @@ pub struct Inherited {
     pub(crate) color_css: Option<Arc<str>>,
     /// 父级 `color` 若为系统色，沿继承链保留系统色语义。
     pub(crate) color_system: Option<CascadeSystemColor>,
+    /// 父级 `color` 的无损全精度快照（供 `currentColor` 与相对色无损继承）。
+    pub(crate) color_exact: Option<ExactColor>,
     /// 沿树继承且在 `text_scale != 1.0` 下需供 `font-size` 消费的预去缩放自定义属性映射。
     pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
-    /// 从 `:root` 传播下来的根元素计算行高像素值（供后代 `rlh` 使用）。
-    pub(crate) root_line_height_px: Option<FixedPx>,
+    /// 从 `:root` 传播下来的无损根元素计算行高像素值（供后代 `rlh` 使用）。
+    pub(crate) root_line_height_px: Option<MathF64>,
     /// 父级在 `forced-colors: active` 下被覆盖前的未强制计算 `color`（供 `forced-color-adjust: none` 继承）。
-    pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
+    pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
     /// 父级超出定点范围的 `line-height` 精确值（沿继承链同步传播）。
     pub(crate) line_height_exact: Option<LineHeightExact>,
+    /// 父级继承属性对应的稀疏规范文本覆盖（仅含 `StandardProperty::is_inherited()` 属性）。
+    pub(crate) inherited_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
 }
 
 impl Default for Inherited {
@@ -711,10 +749,12 @@ impl Inherited {
             custom_props: None,
             color_css: None,
             color_system: None,
+            color_exact: None,
             font_size_custom_unscaled: None,
             root_line_height_px: None,
             unforced_color: None,
             line_height_exact: None,
+            inherited_text_overrides: None,
         }
     }
 
@@ -747,6 +787,14 @@ impl Inherited {
                         .is_some_and(|cp| cp.values.contains_key(id))
                 })
                 .map(|(&id, v)| (id, v.clone()))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        let inherited_text_overrides = parent.computed_text_overrides.as_ref().and_then(|map| {
+            let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                .iter()
+                .filter(|(prop, _)| prop.is_inherited())
+                .map(|(&prop, v)| (prop, Arc::clone(v)))
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
@@ -794,10 +842,12 @@ impl Inherited {
             custom_props,
             color_css: parent.color_css.clone(),
             color_system: parent.color_system,
+            color_exact: parent.color_exact,
             font_size_custom_unscaled,
             root_line_height_px: parent.root_line_height_px,
             unforced_color: parent.unforced_color.clone(),
             line_height_exact: parent.line_height_exact,
+            inherited_text_overrides,
         }
     }
 }

@@ -207,6 +207,9 @@ struct FlattenedCssRule {
     decls: Vec<(String, String, bool)>,
 }
 
+/// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
+const MAX_LOWERED_RULES_TOTAL: usize = 65_536;
+
 fn lower_ordered_emissions(
     ordered: &[OrderedEmission],
     injected_flags: &[bool],
@@ -253,6 +256,11 @@ fn lower_ordered_emissions(
             // 仅丢弃该非法分支，保留其余合法分支（如 `before:` 顶层 `content: var(--tw-content)`）。
             if parse_selector_list(&rule.selector, SelectorProfile::FullCascade).is_err() {
                 continue;
+            }
+            if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
+                return Err(SheetParseError::Parse(format!(
+                    "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
+                )));
             }
             let css_text = render_css_rule(&rule);
             builder.push_css_rule(next_rule_order, &css_text, Some(&emission.raw))?;

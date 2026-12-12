@@ -7,7 +7,8 @@ use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::{
-    is_angle_unit, is_frequency_unit, is_resolution_unit, is_time_unit, space_items,
+    CalcExpected, calc_contains_percentage, is_angle_unit, is_finite_calc_expected,
+    is_frequency_unit, is_resolution_unit, is_time_unit, space_items,
 };
 use super::capability_images::{is_full_cascade_image_value, is_url_value};
 use super::decl_validate::{
@@ -353,18 +354,21 @@ pub(crate) fn is_valid_cursor(v: &CssValue) -> bool {
             matches!(
                 u,
                 CssValue::Function { name, args }
-                    if (name.eq_ignore_ascii_case("url")
-                        || name.eq_ignore_ascii_case("image-set"))
-                        && !is_empty_fn_args(args)
-            )
+                    if name.eq_ignore_ascii_case("url") && !is_empty_fn_args(args)
+            ) || super::capability_images::is_valid_cursor_image_set(u)
+        };
+        let is_hotspot = |h: &CssValue| {
+            matches!(h, CssValue::Number(n) if n.is_finite())
+                || matches!(
+                    h,
+                    CssValue::Calc(e)
+                        if is_finite_calc_expected(e, CalcExpected::Number)
+                            && !calc_contains_percentage(e)
+                )
         };
         match parts {
             [u] => is_cursor_url(u),
-            [u, x, y] => {
-                is_cursor_url(u)
-                    && matches!(x, CssValue::Number(n) if n.is_finite())
-                    && matches!(y, CssValue::Number(n) if n.is_finite())
-            }
+            [u, x, y] => is_cursor_url(u) && is_hotspot(x) && is_hotspot(y),
             _ => false,
         }
     })
@@ -457,9 +461,13 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
                 }
                 seen_only = true;
             }
-            _ => {
+            "light" | "dark" => {
                 seen_scheme = true;
                 out.push(lower);
+            }
+            _ => {
+                seen_scheme = true;
+                out.push(s.clone());
             }
         }
     }

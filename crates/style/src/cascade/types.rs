@@ -371,6 +371,8 @@ pub(crate) enum DeferredMathNode {
     Px(FixedPx),
     /// 纯百分比。
     Percent(FixedPercent),
+    /// 超出 `FixedPercent` 范围的高精度纯百分比（保留如 `3.40282e+38%` 供计算值序列化与继承）。
+    PercentExact(MathF64),
     /// 线性组合 `percent + px`。
     Linear { percent: FixedPercent, px: FixedPx },
     /// `min(a, b, ...)`
@@ -411,6 +413,7 @@ impl DeferredMathNode {
             Self::Number(n) => n.to_f64(),
             Self::Px(px) => px.to_f64_px(),
             Self::Percent(pct) => percent_basis_px * pct.to_f64_percent() / 100.0,
+            Self::PercentExact(pct) => percent_basis_px * pct.to_f64() / 100.0,
             Self::Linear { percent, px } => {
                 percent_basis_px * percent.to_f64_percent() / 100.0 + px.to_f64_px()
             }
@@ -482,6 +485,9 @@ impl DeferredMathNode {
                     "{}%",
                     super::calc_eval::format_css_number(pct.to_f64_percent())
                 )
+            }
+            Self::PercentExact(pct) => {
+                format!("{}%", super::calc_eval::format_css_number(pct.to_f64()))
             }
             Self::Linear { percent, px } => {
                 super::calc_eval::format_length_percentage(LengthPercentage::Calc {
