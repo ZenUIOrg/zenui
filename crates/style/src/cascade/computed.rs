@@ -549,6 +549,69 @@ pub struct ComputedStyle {
     /// 非 `color` 颜色属性保留的 CSS Color 4 系统色身份（稀疏表，仅出现系统色时分配，
     /// 供 `forced-colors: active` 继承与显式 `inherit` 保持系统色语义）。
     pub(crate) system_color_props: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
+    /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
+    pub(crate) initial_current_color_mask: InitialCurrentColorMask,
+    /// 非 `color` 颜色属性保留的符号 `currentColor` 表达式模板（稀疏表，仅出现 `currentColor`
+    /// 依赖时分配，确保自动继承与显式 `inherit` 按子元素自身 `color` 重新求值）。
+    pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    /// 祖先容器的字体度量栈（稀疏表，仅存在容器祖先时分配，供后代 `@container` 内 `em`/`lh` 求值）。
+    pub(crate) ancestor_container_fonts: Option<Arc<[ContainerFontMetrics]>>,
+}
+
+/// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InitialCurrentColorMask(u8);
+
+impl Default for InitialCurrentColorMask {
+    fn default() -> Self {
+        Self(0b0011_1111)
+    }
+}
+
+impl InitialCurrentColorMask {
+    const fn bit(prop: StandardProperty) -> Option<u8> {
+        match prop {
+            StandardProperty::BorderTopColor => Some(1 << 0),
+            StandardProperty::BorderRightColor => Some(1 << 1),
+            StandardProperty::BorderBottomColor => Some(1 << 2),
+            StandardProperty::BorderLeftColor => Some(1 << 3),
+            StandardProperty::OutlineColor => Some(1 << 4),
+            StandardProperty::TextDecorationColor => Some(1 << 5),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn contains(self, prop: StandardProperty) -> bool {
+        match Self::bit(prop) {
+            Some(b) => (self.0 & b) != 0,
+            None => false,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, prop: StandardProperty) {
+        if let Some(b) = Self::bit(prop) {
+            self.0 |= b;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, prop: StandardProperty) {
+        if let Some(b) = Self::bit(prop) {
+            self.0 &= !b;
+        }
+    }
+}
+
+/// 沿继承链传播的容器祖先字体度量（供 `@container` 内 `em`/`ex`/`ch`/`cap`/`ic`/`lh` 求值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContainerFontMetrics {
+    /// 容器包含轴类型。
+    pub(crate) container_type: ContainerTypeVal,
+    /// 可选空格分隔的 `container-name`。
+    pub(crate) names: Option<Arc<str>>,
+    /// 容器计算字号（定点像素）。
+    pub(crate) font_size: FixedPx,
+    /// 容器无损计算行高像素值。
+    pub(crate) line_height_px: MathF64,
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -620,6 +683,55 @@ impl ComputedStyle {
         self.system_color_props
             .as_ref()
             .and_then(|m| m.get(&prop).copied())
+    }
+
+    pub(crate) fn set_current_color_expr(&mut self, prop: StandardProperty, expr: Arc<str>) {
+        if expr.as_ref() == "currentcolor" && InitialCurrentColorMask::bit(prop).is_some() {
+            self.initial_current_color_mask.insert(prop);
+            self.remove_current_color_map_entry(prop);
+            return;
+        }
+        self.initial_current_color_mask.remove(prop);
+        Arc::make_mut(
+            self.current_color_exprs
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        )
+        .insert(prop, expr);
+    }
+
+    pub(crate) fn clear_current_color_expr(&mut self, prop: StandardProperty) {
+        self.initial_current_color_mask.remove(prop);
+        self.remove_current_color_map_entry(prop);
+    }
+
+    pub(crate) fn reset_current_color_to_initial(&mut self, prop: StandardProperty) {
+        if InitialCurrentColorMask::bit(prop).is_some() {
+            self.initial_current_color_mask.insert(prop);
+            self.remove_current_color_map_entry(prop);
+        } else {
+            self.clear_current_color_expr(prop);
+        }
+    }
+
+    fn remove_current_color_map_entry(&mut self, prop: StandardProperty) {
+        if let Some(ref mut map) = self.current_color_exprs
+            && map.contains_key(&prop)
+        {
+            Arc::make_mut(map).remove(&prop);
+            if map.is_empty() {
+                self.current_color_exprs = None;
+            }
+        }
+    }
+
+    pub(crate) fn current_color_expr(&self, prop: StandardProperty) -> Option<&str> {
+        if let Some(expr) = self.current_color_exprs.as_ref().and_then(|m| m.get(&prop)) {
+            return Some(expr.as_ref());
+        }
+        if self.initial_current_color_mask.contains(prop) {
+            return Some("currentcolor");
+        }
+        None
     }
 }
 
@@ -730,6 +842,10 @@ pub struct Inherited {
     pub(crate) inherited_text_overrides: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 父级可继承非 `color` 颜色属性（`fill`/`stroke`/`caret-color`/`accent-color`）保留的系统色身份。
     pub(crate) inherited_system_colors: Option<Arc<BTreeMap<StandardProperty, CascadeSystemColor>>>,
+    /// 父级可继承属性保留的符号 `currentColor` 表达式模板（仅含 `StandardProperty::is_inherited()` 属性）。
+    pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
+    /// 祖先容器（含自身为容器的父级）的字体度量栈（供 `@container` 内 `em`/`lh` 求值）。
+    pub(crate) container_fonts: Option<Arc<[ContainerFontMetrics]>>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
     pub(crate) from_parent: bool,
 }
@@ -800,6 +916,8 @@ impl Inherited {
             line_height_exact: None,
             inherited_text_overrides: None,
             inherited_system_colors: None,
+            inherited_current_color_exprs: None,
+            container_fonts: None,
             from_parent: false,
         }
     }
@@ -852,6 +970,35 @@ impl Inherited {
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
+        let inherited_current_color_exprs = parent.current_color_exprs.as_ref().and_then(|map| {
+            let kept: BTreeMap<StandardProperty, Arc<str>> = map
+                .iter()
+                .filter(|(prop, _)| prop.is_inherited())
+                .map(|(&prop, v)| (prop, Arc::clone(v)))
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
+        let container_fonts = if parent.props.container_type != ContainerTypeVal::Normal {
+            let fs_px = parent.text.font_size.to_f64_px();
+            let lh_px = super::calc_eval::computed_line_height_px(
+                parent.text.line_height,
+                parent.line_height_exact,
+                fs_px,
+            );
+            let mut entries = parent
+                .ancestor_container_fonts
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.to_vec());
+            entries.push(ContainerFontMetrics {
+                container_type: parent.props.container_type,
+                names: parent.props.container_name.clone(),
+                font_size: parent.text.font_size,
+                line_height_px: MathF64::from_f64(lh_px),
+            });
+            Some(Arc::from(entries))
+        } else {
+            parent.ancestor_container_fonts.clone()
+        };
         Self {
             color: parent.text.color,
             direction: parent.props.direction,
@@ -905,6 +1052,8 @@ impl Inherited {
             line_height_exact: parent.line_height_exact,
             inherited_text_overrides,
             inherited_system_colors,
+            inherited_current_color_exprs,
+            container_fonts,
             from_parent: true,
         }
     }

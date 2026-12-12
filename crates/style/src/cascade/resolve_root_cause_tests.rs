@@ -101,10 +101,18 @@ fn post_var_iacvt_and_unified_grammar_validation() {
     assert!(
         CompiledSheet::parse_css(
             "@supports (color: red;) { .box { z-index: 7; } }",
-            CapabilityMatrix::FULL_CASCADE,
+            CapabilityMatrix::CURRENT,
         )
         .is_err(),
-        "@supports (color: red;) must be rejected at parse time"
+        "@supports (color: red;) must remain rejected at parse time under CURRENT"
+    );
+    assert!(
+        !supports_full("(color: red;)"),
+        "@supports (color: red;) must evaluate false as <general-enclosed> under FULL_CASCADE"
+    );
+    assert!(
+        supports_full("not (color: red;)"),
+        "@supports not (color: red;) must evaluate true under FULL_CASCADE"
     );
     assert!(
         !super::matcher_conditions::eval_supports_condition(

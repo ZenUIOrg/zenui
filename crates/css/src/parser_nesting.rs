@@ -279,9 +279,11 @@ pub(crate) fn desugar_top_level_nesting(
 }
 
 /// 按 CSS Nesting Level 1 把嵌套相对选择器列表相对父选择器展开：
-/// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中；
-///   若所有父选择器均含伪元素，则前导组合符、隐式后代与顶层裸 `&` 均永不匹配而被剪除，
-///   但仅在 `:is()` / `:where()` / `:not()` 等函数伪类内使用 `&` 的分支按 `:is()` 空列表保留）；
+/// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中）；
+/// - 即使所有父选择器均含伪元素（`effective_parent` 为空列表 `:is()`），仍保留展开后的
+///   中间选择器（如 `:is() #id1`、`:is():is(.mid)`、`:is() > .child`），使更深层的
+///   `:not(&)` / `:is(&, …)` 继承准确的中间特异性；不可匹配的顶层分支仅在规则产出与
+///   hook 收集阶段由 [`live_selector_list`] 裁剪；
 /// - 若分支带前导组合符（`>` / `+` / `~`），先替换内部 `&`，再总是前置 `:is(<parent>) <comb>`；
 /// - 否则若分支含 `&`，每处 `&` 替换为 `:is(<parent>)`（保留最大特异性）；
 /// - 否则作为隐式后代选择器前置 `:is(<parent>) `。
@@ -297,7 +299,6 @@ pub(crate) fn desugar_nested_selector_list(
         .filter(|sel| !selector_contains_pseudo_element(sel))
         .cloned()
         .collect();
-    let empty_parent = effective_selectors.is_empty();
     let effective_parent = SelectorList {
         selectors: effective_selectors,
     };
@@ -306,14 +307,6 @@ pub(crate) fn desugar_nested_selector_list(
     let mut remaining = start_remaining;
     let mut selectors = Vec::with_capacity(nested.len());
     for rel in nested {
-        if empty_parent
-            && (rel.leading.is_some()
-                || !complex_has_nesting(&rel.selector)
-                || complex_has_direct_top_level_nesting(&rel.selector))
-        {
-            spend_budget(&mut remaining, 1, offset)?;
-            continue;
-        }
         let mut replaced = false;
         let desugared = replace_nesting_in_complex(
             &rel.selector,
@@ -366,16 +359,41 @@ pub(crate) fn desugar_nested_selector_list(
     }
 }
 
-fn complex_has_direct_top_level_nesting(sel: &ComplexSelector) -> bool {
-    sel.head
-        .simples
+/// 判定单个复杂选择器是否因顶层含不可匹配的空 `:is()`/`:where()`（含嵌套空列表）而恒不匹配。
+///
+/// `:not(:is() #id1)` 等处于否定内的空列表结果恒为活分支，返回 `false`。
+pub(crate) fn is_dead_complex_selector(sel: &ComplexSelector) -> bool {
+    compound_is_dead(&sel.head) || sel.tail.iter().any(|(_, c)| compound_is_dead(c))
+}
+
+fn compound_is_dead(comp: &CompoundSelector) -> bool {
+    comp.simples.iter().any(|s| match s {
+        SimpleSelector::PseudoClass(
+            PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::NthChildOf(_, list)
+            | PseudoClass::NthLastChildOf(_, list),
+        ) => list.is_empty() || list.iter().all(is_dead_complex_selector),
+        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+            rels.is_empty() || rels.iter().all(|r| is_dead_complex_selector(&r.selector))
+        }
+        _ => false,
+    })
+}
+
+/// 过滤掉选择器列表中因空 `:is()`/`:where()` 而恒不匹配的分支；若全为空则返回 `None`。
+pub(crate) fn live_selector_list(list: &SelectorList) -> Option<SelectorList> {
+    let selectors: Vec<ComplexSelector> = list
+        .selectors
         .iter()
-        .any(|s| matches!(s, SimpleSelector::Nesting))
-        || sel.tail.iter().any(|(_, comp)| {
-            comp.simples
-                .iter()
-                .any(|s| matches!(s, SimpleSelector::Nesting))
-        })
+        .filter(|sel| !is_dead_complex_selector(sel))
+        .cloned()
+        .collect();
+    if selectors.is_empty() {
+        None
+    } else {
+        Some(SelectorList { selectors })
+    }
 }
 
 fn replace_nesting_in_complex(

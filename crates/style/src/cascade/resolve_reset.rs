@@ -133,6 +133,7 @@ pub(crate) fn reset_property_to_initial(
     current_color_props.remove(&prop);
     style.clear_text_override(prop);
     style.clear_system_color_prop(prop);
+    style.reset_current_color_to_initial(prop);
 
     match prop {
         // --- 方向 ---
@@ -979,6 +980,7 @@ pub(crate) fn apply_forced_colors(
         style.paint.accent_color = None;
         style.clear_text_override(StandardProperty::AccentColor);
         style.clear_system_color_prop(StandardProperty::AccentColor);
+        style.clear_current_color_expr(StandardProperty::AccentColor);
         exact_colors.remove(&StandardProperty::AccentColor);
         if record_trace && let Some(tr) = traces.get_mut("accent-color") {
             tr.value = "auto".to_owned();
@@ -1008,6 +1010,7 @@ pub(crate) fn apply_forced_colors(
         if !has_url {
             style.paint.background_image = None;
             style.clear_text_override(StandardProperty::BackgroundImage);
+            style.clear_current_color_expr(StandardProperty::BackgroundImage);
             if record_trace && let Some(tr) = traces.get_mut("background-image") {
                 tr.value = "none".to_owned();
             }
@@ -1023,6 +1026,7 @@ pub(crate) fn apply_forced_colors(
     if style.props.scrollbar_color.is_some() {
         style.props.scrollbar_color = None;
         style.clear_text_override(StandardProperty::ScrollbarColor);
+        style.clear_current_color_expr(StandardProperty::ScrollbarColor);
         if record_trace && let Some(tr) = traces.get_mut("scrollbar-color") {
             tr.value = "auto".to_owned();
         }
@@ -1032,6 +1036,7 @@ pub(crate) fn apply_forced_colors(
     if style.paint.box_shadow.is_some() {
         style.paint.box_shadow = None;
         style.clear_text_override(StandardProperty::BoxShadow);
+        style.clear_current_color_expr(StandardProperty::BoxShadow);
         if record_trace && let Some(tr) = traces.get_mut("box-shadow") {
             tr.value = "none".to_owned();
         }
@@ -1039,6 +1044,7 @@ pub(crate) fn apply_forced_colors(
     if style.paint.text_shadow.is_some() {
         style.paint.text_shadow = None;
         style.clear_text_override(StandardProperty::TextShadow);
+        style.clear_current_color_expr(StandardProperty::TextShadow);
         if record_trace && let Some(tr) = traces.get_mut("text-shadow") {
             tr.value = "none".to_owned();
         }

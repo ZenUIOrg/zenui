@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
@@ -22,6 +21,11 @@ use zenui_style::cascade::{
 
 use crate::compile_util::ThemeLookup;
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
+use crate::lower_selector::{
+    MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, has_top_level_combinator,
+    has_top_level_comma, has_unquoted_double_colon, prune_dead_selector_branches,
+    strip_amp_for_compound, substitute_amp_checked,
+};
 use crate::order::{AstNode, Variant, VariantRegistry};
 use crate::utility::{DesignSystem, OrderedEmission};
 use crate::utility_capability::{
@@ -127,9 +131,10 @@ impl DesignSystem {
     ///
     /// 下沉后的 CSS 规则解析或值驻留失败时返回 [`SheetParseError`]。
     pub fn lower_candidates(&mut self, classes: &[&str]) -> Result<LoweredSheet, SheetParseError> {
-        let collected = self
-            .collect_sorted_emissions_with_thresholds(classes, None)
-            .expect("unchecked compilation never returns CapabilityError");
+        let collected = match self.collect_sorted_emissions_with_thresholds(classes, None) {
+            Ok(collected) => collected,
+            Err(err) => return Err(SheetParseError::Parse(err.to_string())),
+        };
         let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
             &collected.injected_pseudo_content,
@@ -180,6 +185,21 @@ impl DesignSystem {
 struct RuleWrapper {
     selector: String,
     at_rules: Vec<(String, String)>,
+    /// 是否由选择器样式规则包装（区别于纯 `@media`/`@supports`/`@container` at-rule 变体）。
+    is_style_rule: bool,
+    /// 是否像 Tailwind 4.3.5 `not-*hover` De Morgan 双分支一样被外层 `& { ... }` 样式规则包裹。
+    wraps_in_amp_rule: bool,
+}
+
+impl RuleWrapper {
+    fn identity() -> Self {
+        Self {
+            selector: "&".to_owned(),
+            at_rules: Vec::new(),
+            is_style_rule: false,
+            wraps_in_amp_rule: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -248,16 +268,16 @@ fn lower_ordered_emissions(
             continue;
         }
 
-        for rule in flat_rules {
+        for mut rule in flat_rules {
             if rule.decls.is_empty() {
                 continue;
             }
-            // 按浏览器 CSS Nesting 容错：若某个展平后的具体分支选择器本身非法（例如
-            // `before:hover:p-4` 的 `::before:hover` 或 `before:group-hover:` 的 `:is(...::before)`），
-            // 仅丢弃该非法分支，保留其余合法分支（如 `before:` 顶层 `content: var(--tw-content)`）。
-            if parse_selector_list(&rule.selector, SelectorProfile::FullCascade).is_err() {
+            // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）及
+            // 因伪元素嵌套展开为空 `:is()` 而恒不匹配的死分支（保留 `before:` 顶层 `content` 规则）。
+            let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
                 continue;
-            }
+            };
+            rule.selector = live_selector;
             if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
                 return Err(SheetParseError::Parse(format!(
                     "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
@@ -364,9 +384,6 @@ fn convert_ast_nodes(
 /// 单个候选下沉阶段允许展开的最大存活分支规则数上限。
 const MAX_LOWERED_BRANCHES_PER_CANDIDATE: usize = 256;
 
-/// 单个下沉选择器文本允许的最大字节上限，防止重复多 `&` 任意变体（如 `[&&&&]:` 叠加）造成指数内存爆炸。
-const MAX_LOWERED_SELECTOR_BYTES: usize = 16_384;
-
 #[derive(Clone, Debug)]
 struct LoweringState {
     selector: String,
@@ -456,16 +473,8 @@ fn lower_candidate_top_down(
             continue;
         }
 
-        let wrappers = apply_single_variant(
-            RuleWrapper {
-                selector: "&".to_owned(),
-                at_rules: Vec::new(),
-            },
-            variant,
-            snap,
-            registry,
-            theme,
-        )?;
+        let wrappers =
+            apply_single_variant(RuleWrapper::identity(), variant, snap, registry, theme)?;
         if wrappers.is_empty() {
             return Ok(out_rules);
         }
@@ -473,39 +482,31 @@ fn lower_candidate_top_down(
         let mut next_states = Vec::new();
         for st in &states {
             for w in &wrappers {
-                let (next_sel, next_pat, next_nested_pe) = if w.selector == "&" {
-                    (
-                        st.selector.clone(),
-                        st.selector_pattern.clone(),
-                        st.nested_under_pseudo_element,
-                    )
-                } else if st.nested_under_pseudo_element {
-                    // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明时把后续变体嵌套在
-                    // `::before { <w.selector> { ... } }` 内，按 CSS Nesting 1 `:is()` 过滤伪元素父选择器。
-                    let probe = format!("{} {{ {} {{ color: red; }} }}", st.selector, w.selector);
-                    let live = parse_stylesheet(&probe, SelectorProfile::FullCascade).is_ok_and(
-                        |parsed| {
-                            parsed.rules.iter().any(|r| {
-                                matches!(r, ParsedRule::Style { declarations, .. } if !declarations.is_empty())
-                            })
-                        },
-                    );
-                    if !live {
-                        continue;
-                    }
-                    let desugared = substitute_amp_checked(&w.selector, ":is()")?;
-                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
-                        continue;
-                    }
-                    (desugared.clone(), desugared, false)
-                } else {
-                    let sel = combine_nested_selector(&st.selector, &w.selector)?;
-                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
-                        continue;
-                    }
-                    let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
-                    (sel, pat, false)
-                };
+                let (next_sel, next_pat, next_nested_pe) =
+                    if !w.is_style_rule && !w.wraps_in_amp_rule {
+                        (
+                            st.selector.clone(),
+                            st.selector_pattern.clone(),
+                            st.nested_under_pseudo_element,
+                        )
+                    } else if st.nested_under_pseudo_element {
+                        // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明时把后续样式规则变体
+                        // （含 `not-*hover` 的 `& { ... }` 与 `[&]`）嵌套在 `::before { ... }` 内，
+                        // 按 CSS Nesting 1 把伪元素父级折叠为空列表 `:is()`；中间选择器（如 `:is():is(.a)`）
+                        // 必须保留至更深层 `:not(&)` 展开，仅在最终发射阶段由 `prune_dead_selector_branches` 裁剪死分支。
+                        let desugared = combine_nested_selector(":is()", &w.selector)?;
+                        if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                            continue;
+                        }
+                        (desugared.clone(), desugared, false)
+                    } else {
+                        let sel = combine_nested_selector(&st.selector, &w.selector)?;
+                        if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                            continue;
+                        }
+                        let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
+                        (sel, pat, false)
+                    };
                 if next_states.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                     return Err(SheetParseError::Parse(format!(
                         "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
@@ -534,32 +535,11 @@ fn lower_candidate_top_down(
             &st.selector,
             &st.selector_pattern,
             &st.at_rules,
+            st.nested_under_pseudo_element,
             &mut out_rules,
         )?;
     }
     Ok(out_rules)
-}
-
-fn combine_nested_selector(outer: &str, nested: &str) -> Result<String, SheetParseError> {
-    if crate::candidate::has_unquoted_amp(nested) {
-        substitute_amp_checked(nested, outer)
-    } else if has_top_level_comma(outer) {
-        let needed = outer.len() + nested.len() + 6;
-        if needed > MAX_LOWERED_SELECTOR_BYTES {
-            return Err(SheetParseError::Parse(format!(
-                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-            )));
-        }
-        Ok(format!(":is({outer}) {nested}"))
-    } else {
-        let needed = outer.len() + nested.len() + 1;
-        if needed > MAX_LOWERED_SELECTOR_BYTES {
-            return Err(SheetParseError::Parse(format!(
-                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-            )));
-        }
-        Ok(format!("{outer} {nested}"))
-    }
 }
 
 fn flatten_lower_nodes(
@@ -568,6 +548,7 @@ fn flatten_lower_nodes(
     selector: &str,
     selector_pattern: &str,
     at_rules: &[(String, String)],
+    nested_under_pseudo_element: bool,
     out_rules: &mut Vec<FlattenedCssRule>,
 ) -> Result<(), SheetParseError> {
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
@@ -604,14 +585,22 @@ fn flatten_lower_nodes(
                 children,
             } => {
                 flush_pending(&mut pending_decls, out_rules)?;
-                let combined_sel = combine_nested_selector(selector, nested_sel)?;
-                let combined_pat = combine_nested_selector(selector_pattern, nested_sel)?;
+                let (combined_sel, combined_pat) = if nested_under_pseudo_element {
+                    let desugared = combine_nested_selector(":is()", nested_sel)?;
+                    (desugared.clone(), desugared)
+                } else {
+                    (
+                        combine_nested_selector(selector, nested_sel)?,
+                        combine_nested_selector(selector_pattern, nested_sel)?,
+                    )
+                };
                 flatten_lower_nodes(
                     raw_candidate,
                     children,
                     &combined_sel,
                     &combined_pat,
                     at_rules,
+                    false,
                     out_rules,
                 )?;
             }
@@ -629,6 +618,7 @@ fn flatten_lower_nodes(
                     selector,
                     selector_pattern,
                     &child_at,
+                    nested_under_pseudo_element,
                     out_rules,
                 )?;
             }
@@ -675,13 +665,21 @@ fn apply_single_variant(
                 _ => return Ok(Vec::new()),
             };
             wrapper.selector = substitute_amp_checked(&template, &wrapper.selector)?;
+            wrapper.is_style_rule = true;
             Ok(vec![wrapper])
         }
         Variant::Arbitrary { selector, relative } => {
             if *relative || selector.starts_with('@') {
                 return Ok(Vec::new());
             }
-            wrapper.selector = combine_nested_selector(&wrapper.selector, selector)?;
+            // 保留原始任意选择器文本（如 `.a,&`、`&`），由顶层 `combine_nested_selector`
+            // 与复合变体 `group`/`peer`/`not`/`has`/`in` 各自按 Tailwind 4.3.5 语义展开。
+            wrapper.selector = if wrapper.selector == "&" {
+                selector.clone()
+            } else {
+                combine_nested_selector(&wrapper.selector, selector)?
+            };
+            wrapper.is_style_rule = true;
             Ok(vec![wrapper])
         }
         Variant::Compound {
@@ -715,14 +713,8 @@ fn apply_static_variant(
         return Ok(vec![wrapper]);
     }
     match root {
-        "*" => {
-            wrapper.selector = substitute_amp_checked(":is(& > *)", &wrapper.selector)?;
-            Ok(vec![wrapper])
-        }
-        "**" => {
-            wrapper.selector = substitute_amp_checked(":is(& *)", &wrapper.selector)?;
-            Ok(vec![wrapper])
-        }
+        "*" => with_selector(wrapper, ":is(& > *)"),
+        "**" => with_selector(wrapper, ":is(& *)"),
         "marker" => {
             // Tailwind 4.3.5 `marker:` 精确顺序发射 4 条规则（含 WebKit `<summary>` 标记伪元素）。
             let templates = [
@@ -736,6 +728,8 @@ fn apply_static_variant(
                 out.push(RuleWrapper {
                     selector: substitute_amp_checked(tpl, &wrapper.selector)?,
                     at_rules: wrapper.at_rules.clone(),
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
             }
             Ok(out)
@@ -747,10 +741,14 @@ fn apply_static_variant(
                 RuleWrapper {
                     selector: sel_desc,
                     at_rules: wrapper.at_rules.clone(),
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 },
                 RuleWrapper {
                     selector: sel_self,
                     at_rules: wrapper.at_rules,
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 },
             ])
         }
@@ -759,6 +757,7 @@ fn apply_static_variant(
                 .at_rules
                 .push(("@media".to_owned(), "(hover: hover)".to_owned()));
             wrapper.selector = substitute_amp_checked("&:hover", &wrapper.selector)?;
+            wrapper.is_style_rule = true;
             Ok(vec![wrapper])
         }
         "first-letter" => with_selector(wrapper, "&::first-letter"),
@@ -839,6 +838,7 @@ fn with_selector(
     template: &str,
 ) -> Result<Vec<RuleWrapper>, SheetParseError> {
     wrapper.selector = substitute_amp_checked(template, &wrapper.selector)?;
+    wrapper.is_style_rule = true;
     Ok(vec![wrapper])
 }
 
@@ -872,22 +872,24 @@ fn apply_compound_variant(
         };
     }
 
-    let inner_wrappers = apply_single_variant(
-        RuleWrapper {
-            selector: "&".to_owned(),
-            at_rules: Vec::new(),
-        },
-        inner,
-        None,
-        registry,
-        theme,
-    )?;
+    let inner_wrappers =
+        apply_single_variant(RuleWrapper::identity(), inner, None, registry, theme)?;
     if inner_wrappers.is_empty() {
         return Ok(Vec::new());
     }
 
     match root {
         "not" => apply_not_compound(wrapper, &inner_wrappers),
+        "group" | "peer" | "in" | "has"
+            if inner_wrappers
+                .iter()
+                .any(|iw| !iw.is_style_rule || iw.wraps_in_amp_rule) =>
+        {
+            // Tailwind 4.3.5 `group`/`peer`/`in`/`has` 仅复合纯样式规则内层变体，
+            // 拒绝纯 at-rule（如 `not-dark`、`not-md`、`not-supports-[...]`）与 `&` 包装的
+            // De Morgan 多分支（如 `not-hover`、`not-group-hover`）。
+            Ok(Vec::new())
+        }
         "group" => {
             let group_cls = match modifier {
                 Some(m) => format!(".{}", css_escape_ident(&format!("group/{m}"))),
@@ -896,7 +898,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let group_sel =
-                    combine_nested_selector(&format!(":where({group_cls})"), &iw.selector)?;
+                    substitute_amp_checked(&iw.selector, &format!(":where({group_cls})"))?;
                 let group_lhs = if has_top_level_comma(&group_sel) {
                     format!(":is({group_sel})")
                 } else {
@@ -909,6 +911,8 @@ fn apply_compound_variant(
                 out.push(RuleWrapper {
                     selector: combined,
                     at_rules,
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
             }
             Ok(out)
@@ -921,7 +925,7 @@ fn apply_compound_variant(
             let mut out = Vec::new();
             for iw in inner_wrappers {
                 let peer_sel =
-                    combine_nested_selector(&format!(":where({peer_cls})"), &iw.selector)?;
+                    substitute_amp_checked(&iw.selector, &format!(":where({peer_cls})"))?;
                 let peer_lhs = if has_top_level_comma(&peer_sel) {
                     format!(":is({peer_sel})")
                 } else {
@@ -934,6 +938,8 @@ fn apply_compound_variant(
                 out.push(RuleWrapper {
                     selector: combined,
                     at_rules,
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
             }
             Ok(out)
@@ -949,6 +955,8 @@ fn apply_compound_variant(
                 out.push(RuleWrapper {
                     selector: combined,
                     at_rules,
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
             }
             Ok(out)
@@ -964,6 +972,8 @@ fn apply_compound_variant(
                 out.push(RuleWrapper {
                     selector: combined,
                     at_rules,
+                    is_style_rule: true,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
             }
             Ok(out)
@@ -1004,7 +1014,7 @@ fn apply_not_compound(
         }
         // Tailwind 4.3.5 De Morgan 双分支下沉：凡内层含 `@media (hover: hover)` 的变体
         // （含 `not-hover:`、`not-group-hover:`、`not-peer-hover:`、`not-in-hover:`、`not-has-hover:`），
-        // 统一产出：
+        // 统一包裹在 `& { ... }` 内产出：
         // 1. `&:not(<inner_cond>)`（剥离 `@media (hover: hover)`）
         // 2. `@media not (hover: hover) { & }`
         if let Some(hover_pos) = iw
@@ -1025,17 +1035,21 @@ fn apply_not_compound(
                     &wrapper.selector,
                 )?,
                 at_rules: other_at.clone(),
+                is_style_rule: true,
+                wraps_in_amp_rule: true,
             });
             let mut neg_at = other_at;
             neg_at.push(("@media".to_owned(), "not (hover: hover)".to_owned()));
             out.push(RuleWrapper {
                 selector: wrapper.selector.clone(),
                 at_rules: neg_at,
+                is_style_rule: true,
+                wraps_in_amp_rule: true,
             });
             continue;
         }
         // 纯静态 at-rule 变体（如 `not-dark:`、`not-print:`、`not-motion-reduce:`）。
-        if iw.selector == "&" && iw.at_rules.len() == 1 {
+        if !iw.is_style_rule && iw.at_rules.len() == 1 {
             let (ref name, ref params) = iw.at_rules[0];
             let kw = match name.as_str() {
                 "@media" => Some("media"),
@@ -1049,11 +1063,13 @@ fn apply_not_compound(
                 out.push(RuleWrapper {
                     selector: wrapper.selector.clone(),
                     at_rules: neg_at,
+                    is_style_rule: wrapper.is_style_rule,
+                    wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
                 });
                 continue;
             }
         }
-        // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`）。
+        // 常规选择器取反（如 `not-disabled:`、`not-[.foo]:`、`not-open:`、`not-[&]:`）。
         let inner_cond = format_not_inner_cond(&iw.selector);
         let combined = substitute_amp_checked(&format!("&:not({inner_cond})"), &wrapper.selector)?;
         let mut at_rules = wrapper.at_rules.clone();
@@ -1061,290 +1077,11 @@ fn apply_not_compound(
         out.push(RuleWrapper {
             selector: combined,
             at_rules,
+            is_style_rule: true,
+            wraps_in_amp_rule: wrapper.wraps_in_amp_rule,
         });
     }
     Ok(out)
-}
-
-/// 判定选择器串在顶层（括号、方括号与引号外）是否包含逗号分隔的多个选择器。
-fn has_top_level_comma(selector: &str) -> bool {
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in selector.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => in_quote = Some(ch),
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// 判定选择器串在引号与转义之外是否包含伪元素双冒号 `::`。
-fn has_unquoted_double_colon(selector: &str) -> bool {
-    let bytes = selector.as_bytes();
-    let mut i = 0usize;
-    let mut in_quote: Option<u8> = None;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b':' && bytes.get(i + 1) == Some(&b':') {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// 判定选择器串在顶层（括号、方括号与引号外）是否包含组合符（空白、`>`、`+`、`~`）。
-fn has_top_level_combinator(selector: &str) -> bool {
-    let trimmed = selector.trim();
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in trimmed.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => in_quote = Some(ch),
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            c if depth == 0 && (c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
-/// 按 CSS Nesting Level 1 语义：当 `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置时，
-/// 将 `replacement` 包裹为 `:is(...)` 以保持分组、绑定对象与优先级一致；
-/// 输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误以防止指数展开 OOM。
-fn substitute_amp_checked(template: &str, replacement: &str) -> Result<String, SheetParseError> {
-    if !template.contains('&') {
-        if template.len() > MAX_LOWERED_SELECTOR_BYTES {
-            return Err(SheetParseError::Parse(format!(
-                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-            )));
-        }
-        return Ok(template.to_owned());
-    }
-    if template.trim() == "&" {
-        if replacement.len() > MAX_LOWERED_SELECTOR_BYTES {
-            return Err(SheetParseError::Parse(format!(
-                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-            )));
-        }
-        return Ok(replacement.to_owned());
-    }
-    let has_comma = has_top_level_comma(replacement);
-    let has_comb = !has_comma && has_top_level_combinator(replacement);
-    let wrapped = if has_comma || has_comb {
-        Some(format!(":is({replacement})"))
-    } else {
-        None
-    };
-    let mut out = String::with_capacity(
-        (template.len() + replacement.len() + 6).min(MAX_LOWERED_SELECTOR_BYTES),
-    );
-    let mut depth = 0usize;
-    let mut at_branch_start = true;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in template.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            at_branch_start = false;
-            continue;
-        }
-        if ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            at_branch_start = false;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            out.push(ch);
-            if ch == q {
-                in_quote = None;
-            }
-            at_branch_start = false;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            in_quote = Some(ch);
-            out.push(ch);
-            at_branch_start = false;
-            continue;
-        }
-        if ch == '&' {
-            let need_wrap = has_comma || (has_comb && !(depth == 0 && at_branch_start));
-            let chunk = if need_wrap {
-                wrapped.as_deref().unwrap_or(replacement)
-            } else {
-                replacement
-            };
-            if out.len().saturating_add(chunk.len()) > MAX_LOWERED_SELECTOR_BYTES {
-                return Err(SheetParseError::Parse(format!(
-                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-                )));
-            }
-            out.push_str(chunk);
-            at_branch_start = false;
-            continue;
-        }
-        if out.len().saturating_add(ch.len_utf8()) > MAX_LOWERED_SELECTOR_BYTES {
-            return Err(SheetParseError::Parse(format!(
-                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
-            )));
-        }
-        match ch {
-            '(' | '[' => {
-                depth += 1;
-                at_branch_start = false;
-            }
-            ')' | ']' => {
-                depth = depth.saturating_sub(1);
-                at_branch_start = false;
-            }
-            ',' if depth == 0 => {
-                at_branch_start = true;
-            }
-            c if depth == 0 && c.is_ascii_whitespace() => {}
-            _ => {
-                at_branch_start = false;
-            }
-        }
-        out.push(ch);
-    }
-    Ok(out)
-}
-
-/// 将用于复合变体内层的选择器按连续 `&+` 段落剥去前导 `&+` 或替换为单个 `*`，
-/// 与 Tailwind 4.3.5 `replaceAmps` 语义一致（确保 `&&` → `*`、`&&.foo` → `.foo`、`.a&&.b` → `.a**.b`）。
-fn strip_amp_for_compound(selector: &str) -> String {
-    let bytes = selector.as_bytes();
-    let mut out = String::with_capacity(selector.len());
-    let mut in_quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = selector[i..].chars().next().expect("valid char boundary");
-        let ch_len = ch.len_utf8();
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            i += ch_len;
-            continue;
-        }
-        if ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            i += ch_len;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            out.push(ch);
-            if ch as u32 == u32::from(q) {
-                in_quote = None;
-            }
-            i += ch_len;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            in_quote = Some(ch as u8);
-            out.push(ch);
-            i += ch_len;
-            continue;
-        }
-        if ch != '&' {
-            out.push(ch);
-            i += ch_len;
-            continue;
-        }
-        let run_start = i;
-        while i < bytes.len() && bytes[i] == b'&' {
-            i += 1;
-        }
-        let run_end = i;
-        let at_compound_start = run_start == 0
-            || matches!(
-                bytes[run_start - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
-            );
-        let followed_by_compound = bytes.get(run_end).is_some_and(|&b| {
-            !matches!(
-                b,
-                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
-            )
-        });
-        if at_compound_start && followed_by_compound {
-            // `&&.foo` / `&[a]` -> 剥去前导 `&+`。
-        } else if at_compound_start {
-            // 独立 `&&` / `&` -> 单个通配符 `*`。
-            out.push('*');
-        } else {
-            // 复合选择器中段的 `&` 逐个替换为 `*`（如 `.a&&.b` -> `.a**.b`）。
-            for _ in run_start..run_end {
-                out.push('*');
-            }
-        }
-    }
-    out
 }
 
 fn collect_hoisted_at_root(
@@ -1423,3 +1160,7 @@ fn render_css_rule(rule: &FlattenedCssRule) -> String {
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lower_extra_tests.rs"]
+mod extra_tests;

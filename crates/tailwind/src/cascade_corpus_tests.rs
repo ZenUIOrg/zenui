@@ -959,7 +959,14 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 ));
             }
 
-            if expected_winners.len() == 1 {
+            if expected_winners.is_empty() {
+                let actual_winner = prop_trace.and_then(|pt| pt.winner.as_deref());
+                if actual_winner.is_some() {
+                    failures.push(format!(
+                        "{id} [{prop}] winner: expected none (val=`{expected_val}`), got `{actual_winner:?}` (val=`{actual_val}`)"
+                    ));
+                }
+            } else if expected_winners.len() == 1 {
                 let actual_winner = prop_trace.and_then(|pt| pt.winner.as_deref());
                 if actual_winner != Some(expected_winners[0].as_str()) {
                     failures.push(format!(

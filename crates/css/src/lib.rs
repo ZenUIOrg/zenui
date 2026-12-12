@@ -14,8 +14,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod at_rule_supports;
 mod at_rule_tokens;
 mod named_colors;
+#[cfg(test)]
+mod parser_extra_tests;
 mod parser_nesting;
 #[cfg(test)]
 mod parser_nesting_tests;

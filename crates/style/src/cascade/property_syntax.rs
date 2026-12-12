@@ -7,10 +7,7 @@
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{
-    CalcExpr, ColorMixStop, CssColor, CssValue, HueInterpolationMethod, ListSeparator, Unit,
-    parse_value,
-};
+use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_percent, css_saturate_i32, eval_css_qty, eval_length_px,
@@ -25,12 +22,15 @@ use super::capability_calc::{
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
-use super::color_eval::{ColorEvalCtx, color_space_css_name, eval_css_color};
+use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::property::PropertyId;
+use super::resolve_current_color::{
+    collapse_light_dark_ast, css_value_contains_current_color,
+    format_color_preserving_current_color,
+};
 use super::resolve_custom::reparse_substituted_value;
 use super::sheet::PropertySyntax;
 use super::shorthand::serialize_css_value_raw;
-use super::types::ColorSchemePref;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyntaxMultiplier {
@@ -1094,165 +1094,6 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     tokens.iter().any(
         |t| matches!(&t.token, CssToken::Function(name) if name.eq_ignore_ascii_case("light-dark")),
     )
-}
-
-/// 检查 CSS 值 AST 中是否引用了 `currentColor`（用于已注册 `<color>` 保持关键字延迟至消费处求值）。
-pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
-    match val {
-        CssValue::Color(CssColor::CurrentColor) => true,
-        CssValue::Ident(s) => s.eq_ignore_ascii_case("currentcolor"),
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            css_value_contains_current_color(r)
-                || css_value_contains_current_color(g)
-                || css_value_contains_current_color(b)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
-            css_value_contains_current_color(h)
-                || css_value_contains_current_color(s)
-                || css_value_contains_current_color(l)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            css_value_contains_current_color(l)
-                || css_value_contains_current_color(c)
-                || css_value_contains_current_color(h)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            css_value_contains_current_color(&left.color)
-                || css_value_contains_current_color(&right.color)
-        }
-        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
-            args.iter().any(css_value_contains_current_color)
-        }
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            css_value_contains_current_color(inner)
-        }
-        _ => false,
-    }
-}
-
-/// 递归折叠颜色 AST 中的全部 `light-dark(a, b)` 为生效配色方案分支（同时校验双分支合法），
-/// 使 `color-mix(in srgb, light-dark(white, black) 50%, currentColor)` 在保留 `currentcolor`
-/// 的同时于声明元素处锁定 `light-dark()` 结果。
-fn collapse_light_dark_ast(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<CssValue> {
-    match val {
-        CssValue::Function { name, args } if name.eq_ignore_ascii_case("light-dark") => {
-            let pair: Vec<&CssValue> = match args.as_slice() {
-                [
-                    CssValue::List {
-                        separator: ListSeparator::Comma,
-                        items,
-                    },
-                ] => items.iter().collect(),
-                other => other.iter().collect(),
-            };
-            if pair.len() != 2 {
-                return None;
-            }
-            eval_css_color(pair[0], color_ctx)?;
-            eval_css_color(pair[1], color_ctx)?;
-            let chosen = match color_ctx.used_color_scheme {
-                ColorSchemePref::Light => pair[0],
-                ColorSchemePref::Dark => pair[1],
-            };
-            collapse_light_dark_ast(chosen, color_ctx)
-        }
-        CssValue::Color(CssColor::ColorMix {
-            space,
-            hue_method,
-            left,
-            right,
-        }) => Some(CssValue::Color(CssColor::ColorMix {
-            space: *space,
-            hue_method: *hue_method,
-            left: Box::new(ColorMixStop {
-                color: collapse_light_dark_ast(&left.color, color_ctx)?,
-                percentage: left.percentage.clone(),
-            }),
-            right: Box::new(ColorMixStop {
-                color: collapse_light_dark_ast(&right.color, color_ctx)?,
-                percentage: right.percentage.clone(),
-            }),
-        })),
-        CssValue::Function { name, args } => {
-            let mut next = Vec::with_capacity(args.len());
-            for a in args {
-                next.push(collapse_light_dark_ast(a, color_ctx)?);
-            }
-            Some(CssValue::Function {
-                name: name.clone(),
-                args: next,
-            })
-        }
-        CssValue::List { separator, items } => {
-            let mut next = Vec::with_capacity(items.len());
-            for item in items {
-                next.push(collapse_light_dark_ast(item, color_ctx)?);
-            }
-            Some(CssValue::List {
-                separator: *separator,
-                items: next,
-            })
-        }
-        CssValue::ParenBlock(inner) => Some(CssValue::ParenBlock(Box::new(
-            collapse_light_dark_ast(inner, color_ctx)?,
-        ))),
-        CssValue::BracketBlock(inner) => Some(CssValue::BracketBlock(Box::new(
-            collapse_light_dark_ast(inner, color_ctx)?,
-        ))),
-        other => Some(other.clone()),
-    }
-}
-
-fn format_color_preserving_current_color(
-    val: &CssValue,
-    color_ctx: &ColorEvalCtx,
-) -> Option<String> {
-    if !css_value_contains_current_color(val) {
-        return Some(eval_css_color(val, color_ctx)?.to_css_string());
-    }
-    match val {
-        CssValue::Color(CssColor::CurrentColor) => Some("currentcolor".to_owned()),
-        CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor") => {
-            Some("currentcolor".to_owned())
-        }
-        CssValue::Color(CssColor::ColorMix {
-            space,
-            hue_method,
-            left,
-            right,
-        }) => {
-            let space_name = color_space_css_name(*space);
-            let hue_suffix = match hue_method {
-                None | Some(HueInterpolationMethod::Shorter) => "",
-                Some(HueInterpolationMethod::Longer) => " longer hue",
-                Some(HueInterpolationMethod::Increasing) => " increasing hue",
-                Some(HueInterpolationMethod::Decreasing) => " decreasing hue",
-            };
-            let format_stop = |stop: &ColorMixStop| -> Option<String> {
-                let c = format_color_preserving_current_color(&stop.color, color_ctx)?;
-                if let Some(ref pct) = stop.percentage {
-                    Some(format!("{c} {}", serialize_css_value_raw(pct)))
-                } else {
-                    Some(c)
-                }
-            };
-            let l_str = format_stop(left)?;
-            let r_str = format_stop(right)?;
-            Some(format!(
-                "color-mix(in {space_name}{hue_suffix}, {l_str}, {r_str})"
-            ))
-        }
-        _ => Some(serialize_css_value_raw(val)),
-    }
 }
 
 fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Option<String> {

@@ -31,6 +31,7 @@ use super::resolve_custom::{
     substitute_resolved_vars_for_font_size,
 };
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
+use super::resolve_inherit::reapply_current_color_expr;
 use super::resolve_reset::{
     apply_border_style_width_zeroing, apply_forced_colors, apply_overflow_normalization,
     compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
@@ -177,6 +178,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             sheets,
             &layer_table,
             facts,
+            inherited,
             env,
             &mut prop_defs_ranked,
             &mut raw_custom,
@@ -316,6 +318,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         used_color_scheme: inherited_scheme,
         calc: base_calc_ctx,
     };
+    let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
     if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
         eval_physical_slot(
             StandardProperty::ForcedColorAdjust,
@@ -329,6 +332,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             parent_style,
             env,
             resolved_dir,
+            &cyclic_shorthand_keys,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -348,6 +352,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             parent_style,
             env,
             resolved_dir,
+            &cyclic_shorthand_keys,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -394,20 +399,49 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
-        if let Some((raw_fs, wrappers)) = winning_candidate_var_raw(
+        if let Some((raw_fs, wrappers_fs, fs_shorthand_key)) = winning_candidate_var_raw(
             cands,
             StandardProperty::FontSize,
             &custom_state,
             resolved_dir,
             env,
-        )? && custom_state.detect_and_break_deferred_cycle(
-            &raw_fs,
-            &wrappers,
-            true,
-            &base_calc_ctx,
-            &color_ctx_scheme,
         )? {
-            font_size_cyclic = true;
+            if custom_state.detect_and_break_deferred_cycle(
+                &raw_fs,
+                &wrappers_fs,
+                true,
+                &base_calc_ctx,
+                &color_ctx_scheme,
+            )? {
+                font_size_cyclic = true;
+                if let Some(key) = fs_shorthand_key {
+                    cyclic_shorthand_keys.insert(key);
+                }
+            }
+            // CSS Variables 1 简写原子性：若同一 `font` 简写同时赢得 `font-size` 与 `line-height`，
+            // 在应用 `font-size` 前预检 `line-height` 分量的 `lh` 环（不短接，确保双环两端均断环），
+            // 防止半生效（`font-size` 生效而 `line-height`/`font-family` IACVT）。
+            if let Some(key) = fs_shorthand_key
+                && let Some(lh_cands) = physical_slots.get(&StandardProperty::LineHeight)
+                && let Some((raw_lh, wrappers_lh, lh_key)) = winning_candidate_var_raw(
+                    lh_cands,
+                    StandardProperty::LineHeight,
+                    &custom_state,
+                    resolved_dir,
+                    env,
+                )?
+                && lh_key == Some(key)
+                && custom_state.detect_and_break_deferred_cycle(
+                    &raw_lh,
+                    &wrappers_lh,
+                    false,
+                    &base_calc_ctx,
+                    &color_ctx_scheme,
+                )?
+            {
+                font_size_cyclic = true;
+                cyclic_shorthand_keys.insert(key);
+            }
         }
         if font_size_cyclic {
             style.text.font_size = inherited.font_size;
@@ -443,6 +477,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
                 parent_style,
                 env,
                 resolved_dir,
+                &cyclic_shorthand_keys,
                 &mut exact_colors,
                 &mut current_color_props,
                 &mut prop_traces,
@@ -489,20 +524,27 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
-        if let Some((raw_lh, wrappers)) = winning_candidate_var_raw(
+        if let Some((raw_lh, wrappers, lh_key)) = winning_candidate_var_raw(
             cands,
             StandardProperty::LineHeight,
             &custom_state,
             resolved_dir,
             env,
-        )? && custom_state.detect_and_break_deferred_cycle(
-            &raw_lh,
-            &wrappers,
-            false,
-            &post_fs_calc_ctx,
-            &color_ctx_post_fs,
         )? {
-            line_height_cyclic = true;
+            if lh_key.is_some_and(|k| cyclic_shorthand_keys.contains(&k)) {
+                line_height_cyclic = true;
+            } else if custom_state.detect_and_break_deferred_cycle(
+                &raw_lh,
+                &wrappers,
+                false,
+                &post_fs_calc_ctx,
+                &color_ctx_post_fs,
+            )? {
+                line_height_cyclic = true;
+                if let Some(key) = lh_key {
+                    cyclic_shorthand_keys.insert(key);
+                }
+            }
         }
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
@@ -539,6 +581,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
                 parent_style,
                 env,
                 resolved_dir,
+                &cyclic_shorthand_keys,
                 &mut exact_colors,
                 &mut current_color_props,
                 &mut prop_traces,
@@ -619,6 +662,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             parent_style,
             env,
             resolved_dir,
+            &cyclic_shorthand_keys,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -676,6 +720,26 @@ pub(crate) fn resolve_layers_with_trace_inner(
         calc: elem_calc_ctx,
     };
 
+    // 阶段 6a½：对从父级自动继承的符号 `currentColor` 属性按本元素最终 `color` 重新求值，
+    // 确保 `text-shadow`/`caret-color`/`accent-color`/`fill`/`stroke`/`scrollbar-color`/`list-style-image`
+    // 等继承属性在后代覆盖 `color` 后解析至后代自身前景色并继续向更深后代传播。
+    if let Some(ref cc_map) = inherited.inherited_current_color_exprs {
+        for (&prop, expr) in cc_map.as_ref() {
+            reapply_current_color_expr(
+                prop,
+                expr,
+                &mut style,
+                &elem_calc_ctx,
+                &color_ctx,
+                facts,
+                inherited,
+                env,
+                &mut exact_colors,
+                &mut current_color_props,
+            );
+        }
+    }
+
     // 阶段 6b：按确定性属性枚举顺序求值其余所有物理长手。
     for (&prop, cands) in &physical_slots {
         if matches!(
@@ -700,6 +764,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             parent_style,
             env,
             resolved_dir,
+            &cyclic_shorthand_keys,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -737,6 +802,7 @@ fn collect_origin_sheets(
     sheets: &[&CompiledSheet],
     layer_table: &OriginLayerTable,
     facts: &Facts,
+    inherited: &Inherited,
     env: &Environment,
     prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
     raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
@@ -763,7 +829,7 @@ fn collect_origin_sheets(
             }
         }
         for rule in &sheet.data.rules {
-            if !conditions_active(&rule.conditions, facts, env) {
+            if !conditions_active(&rule.conditions, facts, inherited, env) {
                 continue;
             }
             let Some(spec) = (if rule.match_subject_directly {
@@ -819,13 +885,15 @@ fn collect_origin_sheets(
     }
 }
 
+type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>);
+
 fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
     target_prop: StandardProperty,
     custom: &CustomResolver<'_>,
     dir: CascadeDirection,
     env: &Environment,
-) -> Result<Option<(String, Vec<CustomPropId>)>, ResolveError> {
+) -> Result<Option<WinningVarRaw>, ResolveError> {
     let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
@@ -860,7 +928,7 @@ fn winning_candidate_var_raw(
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
                 if custom.references_deferred_for(&raw, include_font_rel) {
-                    return Ok(Some((raw, Vec::new())));
+                    return Ok(Some((raw, Vec::new(), None)));
                 }
                 // 若 `var()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, false, 0)? {
@@ -880,20 +948,21 @@ fn winning_candidate_var_raw(
                         _ => {}
                     }
                 }
-                return Ok(Some((raw, Vec::new())));
+                return Ok(Some((raw, Vec::new(), None)));
             }
             ExpandedDecl::PendingShorthand {
                 shorthand,
                 raw_text,
                 ..
             } => {
+                let shorthand_key = (*shorthand == StandardProperty::Font).then_some(cand.key);
                 let (slice, wrappers) = if *shorthand == StandardProperty::Font {
                     custom.font_shorthand_cycle_slice_and_wrappers(raw_text, target_prop)
                 } else {
                     (raw_text.clone(), Vec::new())
                 };
                 if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
-                    return Ok(Some((slice, wrappers)));
+                    return Ok(Some((slice, wrappers, shorthand_key)));
                 }
                 if let Some(sub) = substitute_resolved_vars_checked(raw_text, custom, false, 0)?
                     && let Some(pairs) = expand_shorthand_after_var(*shorthand, &sub, dir)
@@ -916,7 +985,7 @@ fn winning_candidate_var_raw(
                     }
                 }
                 let _ = env;
-                return Ok((!slice.is_empty()).then_some((slice, wrappers)));
+                return Ok((!slice.is_empty()).then_some((slice, wrappers, shorthand_key)));
             }
             _ => return Ok(None),
         }
@@ -937,6 +1006,7 @@ fn eval_physical_slot(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     dir: CascadeDirection,
+    cyclic_shorthand_keys: &BTreeSet<CascadeKey>,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
@@ -1018,23 +1088,32 @@ fn eval_physical_slot(
                 raw_text,
                 ..
             } => {
-                let substituted = if prop == StandardProperty::FontSize {
-                    substitute_resolved_vars_for_font_size(
-                        raw_text,
-                        custom,
-                        env.strict_theme_tokens,
-                        0,
-                    )?
+                if cyclic_shorthand_keys.contains(&cand.key) {
+                    None
                 } else {
-                    substitute_resolved_vars_checked(raw_text, custom, env.strict_theme_tokens, 0)?
-                };
-                match substituted {
-                    Some(sub) => {
-                        expand_shorthand_after_var(*shorthand, &sub, dir).and_then(|pairs| {
-                            pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
-                        })
+                    let substituted = if prop == StandardProperty::FontSize {
+                        substitute_resolved_vars_for_font_size(
+                            raw_text,
+                            custom,
+                            env.strict_theme_tokens,
+                            0,
+                        )?
+                    } else {
+                        substitute_resolved_vars_checked(
+                            raw_text,
+                            custom,
+                            env.strict_theme_tokens,
+                            0,
+                        )?
+                    };
+                    match substituted {
+                        Some(sub) => {
+                            expand_shorthand_after_var(*shorthand, &sub, dir).and_then(|pairs| {
+                                pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
+                            })
+                        }
+                        None => None,
                     }
-                    None => None,
                 }
             }
         };
@@ -1098,9 +1177,10 @@ fn eval_physical_slot(
                 style,
                 inherited,
                 parent_style,
+                calc_ctx,
+                color_ctx,
+                facts,
                 env,
-                color_ctx.used_color_scheme,
-                color_ctx.current_color,
                 exact_colors,
                 current_color_props,
             );
@@ -1117,9 +1197,10 @@ fn eval_physical_slot(
                     style,
                     inherited,
                     parent_style,
+                    calc_ctx,
+                    color_ctx,
+                    facts,
                     env,
-                    color_ctx.used_color_scheme,
-                    color_ctx.current_color,
                     exact_colors,
                     current_color_props,
                 );
@@ -1159,14 +1240,26 @@ fn eval_physical_slot(
                     .font_weight_exact
                     .map_or(f64::from(inherited.font_weight), MathF64::to_f64),
             )? {
-                let is_direct_current_color = matches!(
-                    val,
-                    CssValue::Color(CssColor::CurrentColor)
-                ) || matches!(val, CssValue::Ident(ref s) if s.eq_ignore_ascii_case("currentcolor"));
-                if is_direct_current_color {
-                    current_color_props.insert(prop);
+                if prop == StandardProperty::Color {
+                    let is_direct_current_color = matches!(
+                        val,
+                        CssValue::Color(CssColor::CurrentColor)
+                    ) || matches!(val, CssValue::Ident(ref s) if s.eq_ignore_ascii_case("currentcolor"));
+                    if is_direct_current_color {
+                        current_color_props.insert(prop);
+                    } else {
+                        current_color_props.remove(&prop);
+                    }
+                } else if let Some(tmpl) = outcome.current_color_template {
+                    if tmpl == "currentcolor" {
+                        current_color_props.insert(prop);
+                    } else {
+                        current_color_props.remove(&prop);
+                    }
+                    style.set_current_color_expr(prop, Arc::from(tmpl.as_str()));
                 } else {
                     current_color_props.remove(&prop);
+                    style.clear_current_color_expr(prop);
                 }
                 if let Some(c) = outcome.color {
                     exact_colors.insert(prop, c);
@@ -1206,9 +1299,10 @@ fn eval_physical_slot(
                 style,
                 inherited,
                 parent_style,
+                calc_ctx,
+                color_ctx,
+                facts,
                 env,
-                color_ctx.used_color_scheme,
-                color_ctx.current_color,
                 exact_colors,
                 current_color_props,
             );
@@ -1258,6 +1352,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.root_line_height_px = inherited.root_line_height_px;
     style.computed_text_overrides = inherited.inherited_text_overrides.clone();
     style.system_color_props = inherited.inherited_system_colors.clone();
+    style.ancestor_container_fonts = inherited.container_fonts.clone();
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

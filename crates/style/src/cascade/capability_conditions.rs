@@ -185,6 +185,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                     }
+                    ContainerFeature::Boolean(name) => {
+                        return Err(CapabilityError::new(
+                            format!("@container ({name})"),
+                            CapabilityStatus::Unsupported {
+                                reason: "boolean `@container` size features require explicit range comparisons in ZenUI",
+                                suggestion: "use an explicit range such as `@container (width > 0px)` or `@container (min-width: 30rem)`",
+                            },
+                        ));
+                    }
                     ContainerFeature::Other(name) => {
                         return Err(CapabilityError::new(
                             format!("@container {name}(…)"),

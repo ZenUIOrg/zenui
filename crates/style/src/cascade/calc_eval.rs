@@ -6,7 +6,10 @@
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
-use super::calc_eval_ops::{add_qty, div_qty, mul_qty, neg_qty};
+use super::calc_eval_ops::{
+    EXP_ZERO, HINT_PX, add_qty, div_qty, linear_to_deferred, mul_qty, neg_qty, normalize_final_qty,
+    pct_unit_node, scalar_compound_to_deferred,
+};
 use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
     DeferredMathNode, FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64,
@@ -246,10 +249,11 @@ pub(crate) enum EvalQty {
     Compound { value: f64, exps: [i16; 6] },
     /// 带线性 `px + %` 组合的中间复合量纲（如 `(10px + 50%) * 2px`）。
     LinearCompound { px: f64, pct: f64, exps: [i16; 6] },
-    /// 带非线性延迟节点的中间复合量纲（如 `min(10px, 50%) * 2px`）。
+    /// 带非线性延迟节点的中间复合量纲（携带 CSS Values 4 `percent_hint`，如 `min(10px, 50%) * 50%`）。
     DeferredCompound {
         node: DeferredMathNode,
         exps: [i16; 6],
+        percent_hint: Option<u8>,
     },
 }
 
@@ -259,32 +263,27 @@ impl EvalQty {
             Self::Number(n) => Some(DeferredMathNode::Number(MathF64::from_f64(*n))),
             Self::DeferredNumber(node) => Some(node.clone()),
             Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
-            Self::Percent(pct) => {
-                if pct.abs() > 214_748.0 {
-                    Some(DeferredMathNode::PercentExact(MathF64::from_f64(*pct)))
-                } else {
-                    Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
-                        *pct,
-                    )))
-                }
-            }
-            Self::PxPercent { px, pct } => {
-                if !px.is_nan() && px.abs() < 1e-9 {
-                    if pct.abs() > 214_748.0 {
-                        Some(DeferredMathNode::PercentExact(MathF64::from_f64(*pct)))
-                    } else {
-                        Some(DeferredMathNode::Percent(FixedPercent::from_f64_percent(
-                            *pct,
-                        )))
-                    }
-                } else {
-                    Some(DeferredMathNode::Linear {
-                        percent: FixedPercent::from_f64_percent(*pct),
-                        px: FixedPx::from_f64_px(*px),
-                    })
-                }
-            }
+            Self::Percent(pct) => Some(pct_unit_node(*pct)),
+            Self::PxPercent { px, pct } => Some(linear_to_deferred(*px, *pct)),
             Self::DeferredMath(node) => Some(node.clone()),
+            Self::Compound { value, exps }
+                if exps[1..5] == [0; 4]
+                    && (exps[0].checked_add(exps[5]) == Some(1)
+                        || exps[0].checked_add(exps[5]) == Some(0)) =>
+            {
+                scalar_compound_to_deferred(*value, exps[0], exps[5])
+            }
+            Self::DeferredCompound {
+                node,
+                exps,
+                percent_hint,
+            } if exps[1..5] == [0; 4]
+                && matches!(percent_hint, None | Some(0))
+                && (exps[0].checked_add(exps[5]) == Some(1)
+                    || exps[0].checked_add(exps[5]) == Some(0)) =>
+            {
+                Some(node.clone())
+            }
             _ => None,
         }
     }
@@ -366,14 +365,37 @@ impl EvalQty {
     }
 
     pub(super) fn is_length_percentage_like(&self) -> bool {
-        matches!(
-            self,
-            Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_)
-        )
+        match self {
+            Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_) => true,
+            Self::Compound { exps, .. } => {
+                exps[1..5] == [0; 4] && exps[0].checked_add(exps[5]) == Some(1)
+            }
+            Self::DeferredCompound {
+                exps, percent_hint, ..
+            } => {
+                exps[1..5] == [0; 4]
+                    && matches!(percent_hint, None | Some(0))
+                    && exps[0].checked_add(exps[5]) == Some(1)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn is_number_like(&self) -> bool {
-        matches!(self, Self::Number(_) | Self::DeferredNumber(_))
+        match self {
+            Self::Number(_) | Self::DeferredNumber(_) => true,
+            Self::Compound { exps, .. } => {
+                exps[1..5] == [0; 4] && exps[0].checked_add(exps[5]) == Some(0)
+            }
+            Self::DeferredCompound {
+                exps, percent_hint, ..
+            } => {
+                exps[1..5] == [0; 4]
+                    && matches!(percent_hint, None | Some(0))
+                    && exps[0].checked_add(exps[5]) == Some(0)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -403,7 +425,7 @@ pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQt
         CssValue::Number(v) => Some(EvalQty::Number(*v)),
         CssValue::Percentage(p) => Some(eval_percentage(*p, ctx)),
         CssValue::Dimension { value: v, unit } => eval_dimension(*v, unit, ctx),
-        CssValue::Calc(expr) => eval_calc_expr_inner(expr, ctx, false),
+        CssValue::Calc(expr) => normalize_final_qty(eval_calc_expr_inner(expr, ctx, false)?),
         _ => None,
     }
 }
@@ -429,7 +451,7 @@ pub(crate) fn eval_angle_percentage_qty(value: &CssValue, ctx: &CalcContext) -> 
 
 /// 递归求值 CSS Values 4 数学表达式树。
 pub(crate) fn eval_calc_expr(expr: &CalcExpr, ctx: &CalcContext) -> Option<EvalQty> {
-    eval_calc_expr_inner(expr, ctx, false)
+    normalize_final_qty(eval_calc_expr_inner(expr, ctx, false)?)
 }
 
 fn eval_calc_expr_inner(
@@ -577,15 +599,25 @@ fn eval_minmax(
     }
     // 混合延迟无单位数或混合长度/百分比：保留结构化延迟数学节点，待布局期按包含块尺寸求值。
     if vals.iter().all(EvalQty::is_number_like) {
+        let has_hint = vals.iter().any(EvalQty::preserves_length_hint);
         let mut nodes = Vec::with_capacity(vals.len());
         for v in vals {
             nodes.push(v.to_deferred_node()?);
         }
-        return Some(EvalQty::DeferredNumber(if is_min {
+        let node = if is_min {
             DeferredMathNode::Min(nodes)
         } else {
             DeferredMathNode::Max(nodes)
-        }));
+        };
+        return Some(if has_hint {
+            EvalQty::DeferredCompound {
+                node,
+                exps: EXP_ZERO,
+                percent_hint: HINT_PX,
+            }
+        } else {
+            EvalQty::DeferredNumber(node)
+        });
     }
     if vals.iter().all(EvalQty::is_length_percentage_like) {
         let mut nodes = Vec::with_capacity(vals.len());
@@ -609,11 +641,23 @@ fn clamp_qty(min_v: EvalQty, pref_v: EvalQty, max_v: EvalQty) -> Option<EvalQty>
         return Some(replace_scalar(&min_v, f64_max_css(lo, f64_min_css(v, hi))));
     }
     if min_v.is_number_like() && pref_v.is_number_like() && max_v.is_number_like() {
-        return Some(EvalQty::DeferredNumber(DeferredMathNode::Clamp(
+        let has_hint = min_v.preserves_length_hint()
+            || pref_v.preserves_length_hint()
+            || max_v.preserves_length_hint();
+        let node = DeferredMathNode::Clamp(
             Box::new(min_v.to_deferred_node()?),
             Box::new(pref_v.to_deferred_node()?),
             Box::new(max_v.to_deferred_node()?),
-        )));
+        );
+        return Some(if has_hint {
+            EvalQty::DeferredCompound {
+                node,
+                exps: EXP_ZERO,
+                percent_hint: HINT_PX,
+            }
+        } else {
+            EvalQty::DeferredNumber(node)
+        });
     }
     if min_v.is_length_percentage_like()
         && pref_v.is_length_percentage_like()
@@ -696,9 +740,38 @@ fn eval_math_fn(
                 EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => {
                     EvalQty::DeferredMath(DeferredMathNode::Abs(Box::new(v.to_deferred_node()?)))
                 }
-                EvalQty::Compound { .. }
-                | EvalQty::LinearCompound { .. }
-                | EvalQty::DeferredCompound { .. } => return None,
+                EvalQty::Compound { value, exps } => {
+                    if v.is_length_percentage_like() {
+                        EvalQty::DeferredMath(DeferredMathNode::Abs(Box::new(
+                            v.to_deferred_node()?,
+                        )))
+                    } else if v.is_number_like() {
+                        EvalQty::DeferredCompound {
+                            node: DeferredMathNode::Abs(Box::new(v.to_deferred_node()?)),
+                            exps: EXP_ZERO,
+                            percent_hint: HINT_PX,
+                        }
+                    } else {
+                        EvalQty::Compound {
+                            value: value.abs(),
+                            exps,
+                        }
+                    }
+                }
+                EvalQty::LinearCompound { px, pct, exps } => EvalQty::DeferredCompound {
+                    node: DeferredMathNode::Abs(Box::new(linear_to_deferred(px, pct))),
+                    exps,
+                    percent_hint: HINT_PX,
+                },
+                EvalQty::DeferredCompound {
+                    node,
+                    exps,
+                    percent_hint,
+                } => EvalQty::DeferredCompound {
+                    node: DeferredMathNode::Abs(Box::new(node)),
+                    exps,
+                    percent_hint,
+                },
             })
         }
         "sign" => {
@@ -846,9 +919,19 @@ fn eval_math_fn(
                     vals.iter().map(EvalQty::to_deferred_node).collect();
                 Some(EvalQty::DeferredMath(DeferredMathNode::Hypot(nodes?)))
             } else if vals.iter().all(EvalQty::is_number_like) {
+                let has_hint = vals.iter().any(EvalQty::preserves_length_hint);
                 let nodes: Option<Vec<DeferredMathNode>> =
                     vals.iter().map(EvalQty::to_deferred_node).collect();
-                Some(EvalQty::DeferredNumber(DeferredMathNode::Hypot(nodes?)))
+                let node = DeferredMathNode::Hypot(nodes?);
+                Some(if has_hint {
+                    EvalQty::DeferredCompound {
+                        node,
+                        exps: EXP_ZERO,
+                        percent_hint: HINT_PX,
+                    }
+                } else {
+                    EvalQty::DeferredNumber(node)
+                })
             } else {
                 None
             }
@@ -868,13 +951,23 @@ fn eval_math_fn(
                     DeferredMathNode::Mod(l, r)
                 }))
             } else if lhs.is_number_like() && rhs.is_number_like() {
+                let has_hint = lhs.preserves_length_hint() || rhs.preserves_length_hint();
                 let l = Box::new(lhs.to_deferred_node()?);
                 let r = Box::new(rhs.to_deferred_node()?);
-                Some(EvalQty::DeferredNumber(if is_rem {
+                let node = if is_rem {
                     DeferredMathNode::Rem(l, r)
                 } else {
                     DeferredMathNode::Mod(l, r)
-                }))
+                };
+                Some(if has_hint {
+                    EvalQty::DeferredCompound {
+                        node,
+                        exps: EXP_ZERO,
+                        percent_hint: HINT_PX,
+                    }
+                } else {
+                    EvalQty::DeferredNumber(node)
+                })
             } else {
                 None
             }
@@ -911,11 +1004,21 @@ fn eval_math_fn(
                     Box::new(rhs.to_deferred_node()?),
                 )))
             } else if lhs.is_number_like() && rhs.is_number_like() {
-                Some(EvalQty::DeferredNumber(DeferredMathNode::Round(
+                let has_hint = lhs.preserves_length_hint() || rhs.preserves_length_hint();
+                let node = DeferredMathNode::Round(
                     strategy,
                     Box::new(lhs.to_deferred_node()?),
                     Box::new(rhs.to_deferred_node()?),
-                )))
+                );
+                Some(if has_hint {
+                    EvalQty::DeferredCompound {
+                        node,
+                        exps: EXP_ZERO,
+                        percent_hint: HINT_PX,
+                    }
+                } else {
+                    EvalQty::DeferredNumber(node)
+                })
             } else {
                 None
             }

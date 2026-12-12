@@ -3,14 +3,71 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::color_eval::EvaluatedColor;
+use super::calc_eval::CalcContext;
+use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited};
-use super::facts::Environment;
+use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
+use super::resolve_apply::apply_standard_longhand;
+use super::resolve_current_color::reparse_property_value;
+use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
-use super::types::{ColorSchemePref, ForcedColorAdjust, ForcedColorsPref};
+use super::types::{ForcedColorAdjust, ForcedColorsPref, MathF64};
+
+/// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板，并保持模板向后代继续传播。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reapply_current_color_expr(
+    prop: StandardProperty,
+    expr: &str,
+    style: &mut ComputedStyle,
+    calc_ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+    facts: &Facts,
+    inherited: &Inherited,
+    env: &Environment,
+    exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
+    current_color_props: &mut BTreeSet<StandardProperty>,
+) -> bool {
+    let Some(val) = reparse_property_value(prop, expr) else {
+        return false;
+    };
+    let parent_fw = inherited
+        .font_weight_exact
+        .map_or(f64::from(inherited.font_weight), MathF64::to_f64);
+    let Ok(Some(outcome)) = apply_standard_longhand(
+        prop, &val, style, calc_ctx, color_ctx, facts, env, parent_fw,
+    ) else {
+        return false;
+    };
+    if expr == "currentcolor" {
+        current_color_props.insert(prop);
+    } else {
+        current_color_props.remove(&prop);
+    }
+    style.set_current_color_expr(prop, Arc::from(expr));
+    if let Some(c) = outcome.color {
+        exact_colors.insert(prop, c);
+        if let Some(sys) = c.system_kind() {
+            style.set_system_color_prop(prop, sys);
+        } else {
+            style.clear_system_color_prop(prop);
+        }
+    } else {
+        exact_colors.remove(&prop);
+        style.clear_system_color_prop(prop);
+    }
+    if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+        let typed_text = format_computed_property_typed(prop, style, None);
+        if outcome.css_text != typed_text {
+            style.set_text_override(prop, Arc::from(outcome.css_text.as_str()));
+        } else {
+            style.clear_text_override(prop);
+        }
+    }
+    true
+}
 
 /// 将指定物理长手从父级继承（继承属性来自 `inherited`，非继承属性来自 `parent_style`，
 /// 根节点无父级时回落至 CSS 初始值；穷举匹配，零通配兜底）。
@@ -20,15 +77,45 @@ pub(crate) fn copy_property_from_parent(
     style: &mut ComputedStyle,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
+    calc_ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+    facts: &Facts,
     env: &Environment,
-    used_color_scheme: ColorSchemePref,
-    current_color: EvaluatedColor,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
 ) {
     use StandardProperty as P;
+    let used_color_scheme = color_ctx.used_color_scheme;
+    let current_color = color_ctx.current_color;
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
+    if prop != P::Color {
+        let parent_cc = if prop.is_inherited() {
+            inherited
+                .inherited_current_color_exprs
+                .as_ref()
+                .and_then(|m| m.get(&prop).map(Arc::as_ref))
+        } else {
+            parent_style.and_then(|p| p.current_color_expr(prop))
+        };
+        if let Some(expr) = parent_cc
+            && reapply_current_color_expr(
+                prop,
+                expr,
+                style,
+                calc_ctx,
+                color_ctx,
+                facts,
+                inherited,
+                env,
+                exact_colors,
+                current_color_props,
+            )
+        {
+            return;
+        }
+        style.clear_current_color_expr(prop);
+    }
     let parent_override = if prop.is_inherited() {
         inherited
             .inherited_text_overrides

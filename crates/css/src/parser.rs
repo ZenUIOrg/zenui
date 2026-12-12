@@ -14,7 +14,8 @@ use crate::lexer::{
 };
 use crate::parser_nesting::{
     MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
-    desugar_nested_selector_list, desugar_top_level_nesting, spend_sheet_nesting_budget,
+    desugar_nested_selector_list, desugar_top_level_nesting, live_selector_list,
+    spend_sheet_nesting_budget,
 };
 use crate::selector::{
     SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
@@ -537,8 +538,10 @@ fn parse_rule_list(
         } else {
             raw_selector
         };
-        out.record_hooks(&selector);
         if profile == SelectorProfile::FullCascade {
+            if let Some(live) = live_selector_list(&selector) {
+                out.record_hooks(&live);
+            }
             parse_style_block_with_nesting(
                 src,
                 block,
@@ -546,9 +549,11 @@ fn parse_rule_list(
                 conditions,
                 layer,
                 depth + 1,
+                anon_layer_seq,
                 out,
             )?;
         } else {
+            out.record_hooks(&selector);
             let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
             out.sheet.rules.push(ParsedRule::Style {
                 selector,
@@ -562,8 +567,10 @@ fn parse_rule_list(
 }
 
 /// 在 `FullCascade` 下解析可能含嵌套 at-rule / 嵌套选择器的样式规则体（按 CSS Nesting Level 1 展开）。
-/// 当 `selector` 为 `None`（父选择器全部含伪元素导致嵌套规则不匹配任何元素）时仍校验块内语法，
-/// 但不产出规则也不写入 `hooks`，保证外部可见的 [`SelectorList`] 始终非空。
+/// `selector` 始终携带完整展开后的父选择器链（即使含空 `:is()` 也保留中间选择器特异性），
+/// 供更深层 `:not(&)` / `:is(&, …)` 使用；实际产出规则与 `hooks` 仅使用经 [`live_selector_list`]
+/// 过滤后的非空活分支，保证外部可见的 [`SelectorList`] 始终非空且不泄漏死分支。
+#[allow(clippy::too_many_arguments)]
 fn parse_style_block_with_nesting(
     src: &str,
     block: &[SpannedToken],
@@ -571,6 +578,7 @@ fn parse_style_block_with_nesting(
     conditions: &[RuleCondition],
     layer: Option<&str>,
     depth: usize,
+    anon_layer_seq: &mut usize,
     out: &mut SheetBuilder,
 ) -> Result<(), ParseError> {
     if depth > MAX_BLOCK_DEPTH {
@@ -579,6 +587,7 @@ fn parse_style_block_with_nesting(
             block.first().map_or(0, |t| t.span.offset),
         ));
     }
+    let emittable = selector.as_ref().and_then(live_selector_list);
     let sel_cost = selector.as_ref().map_or(0, count_selector_list_nodes);
     let mut own_decl_tokens = Vec::new();
     let mut emitted_any = false;
@@ -593,7 +602,7 @@ fn parse_style_block_with_nesting(
         let declarations = parse_declaration_list(src, own_tokens, DeclListMode::Style)?;
         own_tokens.clear();
         if !declarations.is_empty()
-            && let Some(ref sel) = selector
+            && let Some(ref sel) = emittable
         {
             if *emitted {
                 spend_sheet_nesting_budget(
@@ -618,21 +627,68 @@ fn parse_style_block_with_nesting(
         if pos >= block.len() {
             break;
         }
-        // 嵌套条件 at-rule（如 `.bg-red-500\/50 { @supports (...) { background-color: ...; } }`）：
-        // 继承外层选择器并叠加条件；先刷出之前累积的声明以保持严格源码顺序。
+        // 嵌套分组 at-rule（`@media`/`@container`/`@supports`/`@starting-style`/`@layer`）：
+        // 继承外层选择器并叠加条件或层；先刷出之前累积的声明以保持严格源码顺序。
         if let CssToken::AtKeyword(name) = &block[pos].token {
             flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
             let (pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
+            if lower == "layer" {
+                let Some(at_block) = at_block else {
+                    // CSS Nesting 1：样式规则体内的声明式 `@layer a, b;` 语句不是嵌套分组规则，按规范忽略。
+                    continue;
+                };
+                let trimmed_prelude = trim_ws(pt);
+                let child = if trimmed_prelude.is_empty() {
+                    *anon_layer_seq += 1;
+                    format!("(anonymous#{})", *anon_layer_seq)
+                } else {
+                    let parsed = parse_layer_names(trimmed_prelude, at_offset)?;
+                    if parsed.len() != 1 {
+                        return Err(ParseError::new(
+                            "`@layer` block accepts at most one layer name",
+                            at_offset,
+                        ));
+                    }
+                    parsed.into_iter().next().expect("checked length 1")
+                };
+                let qualified = match layer {
+                    Some(parent) => format!("{parent}.{child}"),
+                    None => child,
+                };
+                out.record_layer(qualified.clone(), conditions);
+                if selector.is_some() {
+                    spend_sheet_nesting_budget(
+                        &mut out.remaining_nesting_nodes,
+                        sel_cost,
+                        at_offset,
+                    )?;
+                }
+                let before_rules = out.sheet.rules.len();
+                parse_style_block_with_nesting(
+                    src,
+                    at_block,
+                    selector.clone(),
+                    conditions,
+                    Some(qualified.as_str()),
+                    depth + 1,
+                    anon_layer_seq,
+                    out,
+                )?;
+                if out.sheet.rules.len() > before_rules {
+                    emitted_any = true;
+                }
+                continue;
+            }
             let Some(at_block) = at_block else {
                 return Err(ParseError::new(
                     format!("unsupported nested at-rule `@{lower}` without a block"),
                     at_offset,
                 )
                 .with_suggestion(
-                    "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, or `@starting-style` with a `{ … }` block",
+                    "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, `@starting-style`, or `@layer` with a `{ … }` block",
                 ));
             };
             let cond = match lower.as_str() {
@@ -663,7 +719,7 @@ fn parse_style_block_with_nesting(
                         at_offset,
                     )
                     .with_suggestion(
-                        "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, or `@starting-style`",
+                        "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, `@starting-style`, or `@layer`",
                     ));
                 }
             };
@@ -680,6 +736,7 @@ fn parse_style_block_with_nesting(
                 &next,
                 layer,
                 depth + 1,
+                anon_layer_seq,
                 out,
             )?;
             if out.sheet.rules.len() > before_rules {
@@ -729,7 +786,9 @@ fn parse_style_block_with_nesting(
                 )?;
                 let before_rules = out.sheet.rules.len();
                 if let Some(composed_sel) = composed_sel {
-                    out.record_hooks(&composed_sel);
+                    if let Some(live) = live_selector_list(&composed_sel) {
+                        out.record_hooks(&live);
+                    }
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -737,12 +796,10 @@ fn parse_style_block_with_nesting(
                         conditions,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         out,
                     )?;
                 } else {
-                    // 父选择器全为伪元素或中间层永不匹配时，本层自身声明不产出规则也不污染 hooks；
-                    // 仍直接在真实 `out` 上递归解析子块（`selector = None`），使更深层的 `:not(&)` / `:is(&, …)`
-                    // 按空父列表 `:is()` 正常产出活规则。
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -750,6 +807,7 @@ fn parse_style_block_with_nesting(
                         conditions,
                         layer,
                         depth + 1,
+                        anon_layer_seq,
                         out,
                     )?;
                 }
@@ -762,7 +820,7 @@ fn parse_style_block_with_nesting(
         }
     }
     flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
-    if !emitted_any && let Some(sel) = selector {
+    if !emitted_any && let Some(sel) = emittable {
         out.sheet.rules.push(ParsedRule::Style {
             selector: sel,
             declarations: Vec::new(),

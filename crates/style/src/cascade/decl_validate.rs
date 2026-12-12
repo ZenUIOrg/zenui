@@ -30,7 +30,7 @@ use super::resolve_apply_bg::parse_background_box_layer;
 use super::resolve_apply_eval::{
     eval_align_for_prop, eval_font_variant_numeric, eval_text_decoration_line,
 };
-use super::resolve_apply_text_fx::is_opentype_tag;
+use super::resolve_apply_fx::is_opentype_tag;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
@@ -510,7 +510,14 @@ pub(crate) fn is_valid_physical_longhand(
                         || is_valid_custom_ident_excluding(i, &[])
                 })
         }
-        P::AnimationDuration | P::TransitionDuration => {
+        P::AnimationDuration => {
+            let items = comma_items(v);
+            !items.is_empty()
+                && items
+                    .into_iter()
+                    .all(|i| kw(i, &["auto"]) || is_time(i, true))
+        }
+        P::TransitionDuration => {
             let items = comma_items(v);
             !items.is_empty() && items.into_iter().all(|i| is_time(i, true))
         }

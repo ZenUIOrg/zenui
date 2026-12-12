@@ -843,6 +843,10 @@ fn parse_single_animation(
                 name = item.clone();
             }
             CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                "auto" if time_count == 0 => {
+                    time_count = 1;
+                    dur = CssValue::Ident("auto".to_owned());
+                }
                 "infinite" if !seen_iter => {
                     seen_iter = true;
                     iter_count = item.clone();

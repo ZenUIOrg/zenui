@@ -9,10 +9,10 @@ use super::calc_eval::{
     eval_angle_deg, eval_css_qty, eval_length_px, eval_px_percent_lp, format_css_number,
     format_css_px, format_length_percentage, make_percent_lp,
 };
-use super::color_eval::{ColorEvalCtx, eval_css_color};
+use super::color_eval::ColorEvalCtx;
 use super::computed::{
-    AlignVal, AspectRatioVal, BorderStyleVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle,
-    Effects, FontVariantNumericFlags, LineHeightExact, TextDecorationLineFlags, TextShadowLayer,
+    AlignVal, AspectRatioVal, BorderStyleVal, ComputedLineHeight, ComputedStyle, Effects,
+    FontVariantNumericFlags, LineHeightExact, TextDecorationLineFlags,
 };
 use super::facts::Facts;
 use super::property::StandardProperty;
@@ -598,305 +598,6 @@ pub(crate) fn eval_text_decoration_line(
     Some((flags, parts.join(" ")))
 }
 
-pub(crate) fn eval_box_shadow(
-    value: &CssValue,
-    ctx: &CalcContext,
-    color_ctx: &ColorEvalCtx,
-) -> Option<(Option<Arc<[BoxShadowLayer]>>, String)> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some((None, "none".to_owned()));
-    }
-    let raw_layers = match value {
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut layers = Vec::with_capacity(raw_layers.len());
-    let mut texts = Vec::with_capacity(raw_layers.len());
-    for layer in raw_layers {
-        let tokens = match layer {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => items.as_slice(),
-            other => std::slice::from_ref(other),
-        };
-        let mut inset = false;
-        let mut lengths: Vec<(f64, bool)> = Vec::new();
-        let mut color = None;
-        let mut len_ended = false;
-        for tok in tokens {
-            if matches!(tok, CssValue::Ident(s) if s.eq_ignore_ascii_case("inset")) {
-                if inset {
-                    return None;
-                }
-                inset = true;
-                if !lengths.is_empty() {
-                    len_ended = true;
-                }
-            } else if let Some(px) = eval_length_px(tok, ctx) {
-                if len_ended {
-                    return None;
-                }
-                lengths.push((px, matches!(tok, CssValue::Calc(_))));
-            } else if color.is_none()
-                && let Some(c) = eval_css_color(tok, color_ctx)
-            {
-                color = Some(c);
-                if !lengths.is_empty() {
-                    len_ended = true;
-                }
-            } else {
-                return None;
-            }
-        }
-        if lengths.len() < 2 || lengths.len() > 4 {
-            return None;
-        }
-        let ox = lengths[0].0;
-        let oy = lengths[1].0;
-        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
-        let spread = lengths.get(3).map_or(0.0, |(v, _)| *v);
-        if blur_raw < 0.0 && !blur_is_calc {
-            return None;
-        }
-        let blur = blur_raw.max(0.0);
-        let resolved_color = color.unwrap_or(color_ctx.current_color);
-        layers.push(BoxShadowLayer {
-            inset,
-            offset_x: FixedPx::from_f64_px(ox),
-            offset_y: FixedPx::from_f64_px(oy),
-            blur_radius: FixedPx::from_f64_px(blur),
-            spread_radius: FixedPx::from_f64_px(spread),
-            color: resolved_color.to_rgba8(),
-        });
-        let mut s = format!(
-            "{} {} {} {} {}",
-            resolved_color.to_css_string(),
-            format_css_px(ox),
-            format_css_px(oy),
-            format_css_px(blur),
-            format_css_px(spread)
-        );
-        if inset {
-            s.push_str(" inset");
-        }
-        texts.push(s);
-    }
-    Some((Some(Arc::from(layers)), texts.join(", ")))
-}
-
-pub(crate) fn eval_text_shadow(
-    value: &CssValue,
-    ctx: &CalcContext,
-    color_ctx: &ColorEvalCtx,
-) -> Option<(Option<Arc<[TextShadowLayer]>>, String)> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some((None, "none".to_owned()));
-    }
-    let raw_layers = match value {
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut layers = Vec::with_capacity(raw_layers.len());
-    let mut texts = Vec::with_capacity(raw_layers.len());
-    for layer in raw_layers {
-        let tokens = match layer {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => items.as_slice(),
-            other => std::slice::from_ref(other),
-        };
-        let mut lengths: Vec<(f64, bool)> = Vec::new();
-        let mut color = None;
-        let mut len_ended = false;
-        for tok in tokens {
-            if let Some(px) = eval_length_px(tok, ctx) {
-                if len_ended {
-                    return None;
-                }
-                lengths.push((px, matches!(tok, CssValue::Calc(_))));
-            } else if color.is_none()
-                && let Some(c) = eval_css_color(tok, color_ctx)
-            {
-                color = Some(c);
-                if !lengths.is_empty() {
-                    len_ended = true;
-                }
-            } else {
-                return None;
-            }
-        }
-        if lengths.len() < 2 || lengths.len() > 3 {
-            return None;
-        }
-        let ox = lengths[0].0;
-        let oy = lengths[1].0;
-        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
-        if blur_raw < 0.0 && !blur_is_calc {
-            return None;
-        }
-        let blur = blur_raw.max(0.0);
-        let resolved_color = color.unwrap_or(color_ctx.current_color);
-        layers.push(TextShadowLayer {
-            offset_x: FixedPx::from_f64_px(ox),
-            offset_y: FixedPx::from_f64_px(oy),
-            blur_radius: FixedPx::from_f64_px(blur),
-            color: resolved_color.to_rgba8(),
-        });
-        texts.push(format!(
-            "{} {} {} {}",
-            resolved_color.to_css_string(),
-            format_css_px(ox),
-            format_css_px(oy),
-            format_css_px(blur)
-        ));
-    }
-    Some((Some(Arc::from(layers)), texts.join(", ")))
-}
-
-pub(crate) fn eval_filter_list(
-    value: &CssValue,
-    ctx: &CalcContext,
-    color_ctx: &ColorEvalCtx,
-) -> Option<String> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some("none".to_owned());
-    }
-    let items = match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let CssValue::Function { name, args } = item else {
-            return None;
-        };
-        let lower = name.to_ascii_lowercase();
-        let empty_args = args.is_empty() || matches!(args.as_slice(), [CssValue::Empty]);
-        let formatted = match lower.as_str() {
-            "blur" => {
-                if empty_args {
-                    "blur(0px)".to_owned()
-                } else if args.len() == 1 {
-                    let arg = &args[0];
-                    let is_calc = matches!(arg, CssValue::Calc(_));
-                    let px = eval_length_px(arg, ctx)?;
-                    if px < 0.0 && !is_calc {
-                        return None;
-                    }
-                    format!("blur({})", format_css_px(px.max(0.0)))
-                } else {
-                    return None;
-                }
-            }
-            "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate"
-            | "sepia" => {
-                if empty_args {
-                    format!("{lower}(1)")
-                } else if args.len() == 1 {
-                    let arg = &args[0];
-                    let is_calc = matches!(arg, CssValue::Calc(_));
-                    let num = match eval_css_qty(arg, ctx)? {
-                        EvalQty::Number(n) => n,
-                        EvalQty::Percent(p) => p / 100.0,
-                        _ => return None,
-                    };
-                    if num < 0.0 && !is_calc {
-                        return None;
-                    }
-                    let clamped =
-                        if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
-                            css_clamp_f64(num, 0.0, 1.0)
-                        } else if num.is_nan() || num <= 0.0 {
-                            0.0
-                        } else {
-                            num
-                        };
-                    format!("{lower}({})", format_css_number(clamped))
-                } else {
-                    return None;
-                }
-            }
-            "hue-rotate" => {
-                if empty_args {
-                    "hue-rotate(0deg)".to_owned()
-                } else if args.len() == 1 {
-                    let arg = &args[0];
-                    let deg = eval_angle_deg(arg, ctx, true)?.to_f64_deg();
-                    format!("hue-rotate({}deg)", format_css_number(deg))
-                } else {
-                    return None;
-                }
-            }
-            "drop-shadow" => {
-                if args.len() != 1 {
-                    return None;
-                }
-                let tokens = match &args[0] {
-                    CssValue::List {
-                        separator: ListSeparator::Space,
-                        items,
-                    } => items.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                let mut lengths: Vec<(f64, bool)> = Vec::new();
-                let mut color = None;
-                let mut len_ended = false;
-                for tok in tokens {
-                    if let Some(px) = eval_length_px(tok, ctx) {
-                        if len_ended {
-                            return None;
-                        }
-                        lengths.push((px, matches!(tok, CssValue::Calc(_))));
-                    } else if color.is_none()
-                        && let Some(c) = eval_css_color(tok, color_ctx)
-                    {
-                        color = Some(c);
-                        if !lengths.is_empty() {
-                            len_ended = true;
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                if lengths.len() < 2 || lengths.len() > 3 {
-                    return None;
-                }
-                let col = color.unwrap_or(color_ctx.current_color);
-                let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
-                if blur_raw < 0.0 && !blur_is_calc {
-                    return None;
-                }
-                format!(
-                    "drop-shadow({} {} {} {})",
-                    col.to_css_string(),
-                    format_css_px(lengths[0].0),
-                    format_css_px(lengths[1].0),
-                    format_css_px(blur_raw.max(0.0))
-                )
-            }
-            "url" if args.len() == 1 => serialize_css_value_raw(item),
-            _ => return None,
-        };
-        out.push(formatted);
-    }
-    if out.is_empty() {
-        Some("none".to_owned())
-    } else {
-        Some(out.join(" "))
-    }
-}
-
 pub(crate) fn eval_translate(
     value: &CssValue,
     ctx: &CalcContext,
@@ -1134,6 +835,7 @@ pub(crate) fn eval_time_seconds(
     value: &CssValue,
     ctx: &CalcContext,
     non_negative: bool,
+    allow_auto: bool,
 ) -> Option<(FixedMs, String)> {
     let layers: &[CssValue] = match value {
         CssValue::List {
@@ -1149,6 +851,13 @@ pub(crate) fn eval_time_seconds(
     let mut first_ms = None;
     let mut parts = Vec::with_capacity(layers.len());
     for layer in layers {
+        if allow_auto && matches!(layer, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+            if first_ms.is_none() {
+                first_ms = Some(FixedMs::ZERO);
+            }
+            parts.push("0s".to_owned());
+            continue;
+        }
         let is_calc = matches!(layer, CssValue::Calc(_));
         let EvalQty::Ms(raw_ms) = eval_css_qty(layer, ctx)? else {
             return None;
@@ -1208,14 +917,14 @@ pub(crate) fn eval_content_value(
     facts: &Facts,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     if let CssValue::Ident(s) = value {
         let lower = s.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "none" | "normal" | "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
         ) {
-            return Some(lower);
+            return Some((lower, None));
         }
         return None;
     }
@@ -1246,7 +955,7 @@ pub(crate) fn eval_content_value(
     } else {
         (items, None)
     };
-    let format_content_seq = |seq: &[CssValue]| -> Option<String> {
+    let format_content_seq = |seq: &[CssValue]| -> Option<(String, Option<String>)> {
         let all_string_or_attr = seq.iter().all(|item| {
             matches!(item, CssValue::String(_))
                 || matches!(item, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("attr"))
@@ -1262,42 +971,70 @@ pub(crate) fn eval_content_value(
                     _ => return None,
                 }
             }
-            return Some(escape_css_string_literal(&combined));
+            return Some((escape_css_string_literal(&combined), None));
         }
         let mut parts = Vec::with_capacity(seq.len());
+        let mut tmpl_parts = Vec::with_capacity(seq.len());
+        let mut has_cc = false;
         for item in seq {
             match item {
-                CssValue::String(s) => parts.push(escape_css_string_literal(s)),
+                CssValue::String(s) => {
+                    let lit = escape_css_string_literal(s);
+                    tmpl_parts.push(lit.clone());
+                    parts.push(lit);
+                }
                 CssValue::Ident(s)
                     if matches!(
                         s.to_ascii_lowercase().as_str(),
                         "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
                     ) =>
                 {
-                    parts.push(s.to_ascii_lowercase());
+                    let lower = s.to_ascii_lowercase();
+                    tmpl_parts.push(lower.clone());
+                    parts.push(lower);
                 }
                 CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                    parts.push(escape_css_string_literal(&eval_attr_fn_raw(args, facts)?));
+                    let lit = escape_css_string_literal(&eval_attr_fn_raw(args, facts)?);
+                    tmpl_parts.push(lit.clone());
+                    parts.push(lit);
                 }
                 CssValue::Function { name, .. }
                     if matches!(name.to_ascii_lowercase().as_str(), "counter" | "counters") =>
                 {
-                    parts.push(serialize_css_value_raw(item));
+                    let raw = serialize_css_value_raw(item);
+                    tmpl_parts.push(raw.clone());
+                    parts.push(raw);
                 }
                 CssValue::Function { .. } => {
-                    parts.push(eval_single_image_fn(item, calc_ctx, color_ctx)?);
+                    let (img, img_tmpl) = eval_single_image_fn(item, calc_ctx, color_ctx)?;
+                    if let Some(t) = img_tmpl {
+                        has_cc = true;
+                        tmpl_parts.push(t);
+                    } else {
+                        tmpl_parts.push(img.clone());
+                    }
+                    parts.push(img);
                 }
                 _ => return None,
             }
         }
-        Some(parts.join(" "))
+        Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
     };
-    let main_txt = format_content_seq(main_items)?;
+    let (main_txt, main_tmpl) = format_content_seq(main_items)?;
     if let Some(alt_seq) = alt_items {
-        let alt_txt = format_content_seq(alt_seq)?;
-        Some(format!("{main_txt} / {alt_txt}"))
+        let (alt_txt, alt_tmpl) = format_content_seq(alt_seq)?;
+        let tmpl = if main_tmpl.is_some() || alt_tmpl.is_some() {
+            Some(format!(
+                "{} / {}",
+                main_tmpl.unwrap_or_else(|| main_txt.clone()),
+                alt_tmpl.unwrap_or_else(|| alt_txt.clone())
+            ))
+        } else {
+            None
+        };
+        Some((format!("{main_txt} / {alt_txt}"), tmpl))
     } else {
-        Some(main_txt)
+        Some((main_txt, main_tmpl))
     }
 }
 

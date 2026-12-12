@@ -1,0 +1,577 @@
+//! 阴影、滤镜与字体特性长手求值辅助（带 `currentColor` 符号继承模板保留）。
+
+use std::sync::Arc;
+
+use zenui_css::value::{CssValue, ListSeparator};
+
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_f64, eval_angle_deg, eval_css_qty, eval_length_px,
+    format_css_number, format_css_px,
+};
+use super::color_eval::{ColorEvalCtx, eval_css_color};
+use super::computed::{BoxShadowLayer, TextShadowLayer};
+use super::resolve_apply_eval::eval_integer;
+use super::resolve_current_color::single_color_current_color_template;
+use super::resolve_custom::escape_css_string_literal;
+use super::shorthand::serialize_css_value_raw;
+use super::types::FixedPx;
+
+pub(crate) type EvaluatedBoxShadow = (Option<Arc<[BoxShadowLayer]>>, String, Option<String>);
+pub(crate) type EvaluatedTextShadow = (Option<Arc<[TextShadowLayer]>>, String, Option<String>);
+
+pub(crate) fn eval_box_shadow(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<EvaluatedBoxShadow> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some((None, "none".to_owned(), None));
+    }
+    let raw_layers = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut has_cc = false;
+    for layer in raw_layers {
+        let tokens = match layer {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut inset = false;
+        let mut lengths: Vec<(f64, bool)> = Vec::new();
+        let mut color = None;
+        let mut color_tok: Option<&CssValue> = None;
+        let mut len_ended = false;
+        for tok in tokens {
+            if matches!(tok, CssValue::Ident(s) if s.eq_ignore_ascii_case("inset")) {
+                if inset {
+                    return None;
+                }
+                inset = true;
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else if let Some(px) = eval_length_px(tok, ctx) {
+                if len_ended {
+                    return None;
+                }
+                lengths.push((px, matches!(tok, CssValue::Calc(_))));
+            } else if color.is_none()
+                && let Some(c) = eval_css_color(tok, color_ctx)
+            {
+                color = Some(c);
+                color_tok = Some(tok);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else {
+                return None;
+            }
+        }
+        if lengths.len() < 2 || lengths.len() > 4 {
+            return None;
+        }
+        let ox = lengths[0].0;
+        let oy = lengths[1].0;
+        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+        let spread = lengths.get(3).map_or(0.0, |(v, _)| *v);
+        if blur_raw < 0.0 && !blur_is_calc {
+            return None;
+        }
+        let blur = blur_raw.max(0.0);
+        let resolved_color = color.unwrap_or(color_ctx.current_color);
+        let color_tmpl = match color_tok {
+            None => {
+                has_cc = true;
+                Some("currentcolor".to_owned())
+            }
+            Some(tok) => {
+                let t = single_color_current_color_template(tok, color_ctx);
+                if t.is_some() {
+                    has_cc = true;
+                }
+                t
+            }
+        };
+        layers.push(BoxShadowLayer {
+            inset,
+            offset_x: FixedPx::from_f64_px(ox),
+            offset_y: FixedPx::from_f64_px(oy),
+            blur_radius: FixedPx::from_f64_px(blur),
+            spread_radius: FixedPx::from_f64_px(spread),
+            color: resolved_color.to_rgba8(),
+        });
+        let geom = format!(
+            "{} {} {} {}{}",
+            format_css_px(ox),
+            format_css_px(oy),
+            format_css_px(blur),
+            format_css_px(spread),
+            if inset { " inset" } else { "" }
+        );
+        let resolved_str = resolved_color.to_css_string();
+        texts.push(format!("{resolved_str} {geom}"));
+        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
+        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+    }
+    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
+}
+
+pub(crate) fn eval_text_shadow(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<EvaluatedTextShadow> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some((None, "none".to_owned(), None));
+    }
+    let raw_layers = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut texts = Vec::with_capacity(raw_layers.len());
+    let mut tmpl_texts = Vec::with_capacity(raw_layers.len());
+    let mut has_cc = false;
+    for layer in raw_layers {
+        let tokens = match layer {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut lengths: Vec<(f64, bool)> = Vec::new();
+        let mut color = None;
+        let mut color_tok: Option<&CssValue> = None;
+        let mut len_ended = false;
+        for tok in tokens {
+            if let Some(px) = eval_length_px(tok, ctx) {
+                if len_ended {
+                    return None;
+                }
+                lengths.push((px, matches!(tok, CssValue::Calc(_))));
+            } else if color.is_none()
+                && let Some(c) = eval_css_color(tok, color_ctx)
+            {
+                color = Some(c);
+                color_tok = Some(tok);
+                if !lengths.is_empty() {
+                    len_ended = true;
+                }
+            } else {
+                return None;
+            }
+        }
+        if lengths.len() < 2 || lengths.len() > 3 {
+            return None;
+        }
+        let ox = lengths[0].0;
+        let oy = lengths[1].0;
+        let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+        if blur_raw < 0.0 && !blur_is_calc {
+            return None;
+        }
+        let blur = blur_raw.max(0.0);
+        let resolved_color = color.unwrap_or(color_ctx.current_color);
+        let color_tmpl = match color_tok {
+            None => {
+                has_cc = true;
+                Some("currentcolor".to_owned())
+            }
+            Some(tok) => {
+                let t = single_color_current_color_template(tok, color_ctx);
+                if t.is_some() {
+                    has_cc = true;
+                }
+                t
+            }
+        };
+        layers.push(TextShadowLayer {
+            offset_x: FixedPx::from_f64_px(ox),
+            offset_y: FixedPx::from_f64_px(oy),
+            blur_radius: FixedPx::from_f64_px(blur),
+            color: resolved_color.to_rgba8(),
+        });
+        let geom = format!(
+            "{} {} {}",
+            format_css_px(ox),
+            format_css_px(oy),
+            format_css_px(blur)
+        );
+        let resolved_str = resolved_color.to_css_string();
+        texts.push(format!("{resolved_str} {geom}"));
+        let tmpl_col = color_tmpl.unwrap_or(resolved_str);
+        tmpl_texts.push(format!("{tmpl_col} {geom}"));
+    }
+    let tmpl = has_cc.then(|| tmpl_texts.join(", "));
+    Some((Some(Arc::from(layers)), texts.join(", "), tmpl))
+}
+
+pub(crate) fn eval_filter_list(
+    value: &CssValue,
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<(String, Option<String>)> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+        return Some(("none".to_owned(), None));
+    }
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut out = Vec::new();
+    let mut tmpl_out = Vec::new();
+    let mut has_cc = false;
+    for item in items {
+        let CssValue::Function { name, args } = item else {
+            return None;
+        };
+        let lower = name.to_ascii_lowercase();
+        let empty_args = args.is_empty() || matches!(args.as_slice(), [CssValue::Empty]);
+        let (formatted, tmpl_item) = match lower.as_str() {
+            "blur" => {
+                let s = if empty_args {
+                    "blur(0px)".to_owned()
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let is_calc = matches!(arg, CssValue::Calc(_));
+                    let px = eval_length_px(arg, ctx)?;
+                    if px < 0.0 && !is_calc {
+                        return None;
+                    }
+                    format!("blur({})", format_css_px(px.max(0.0)))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate"
+            | "sepia" => {
+                let s = if empty_args {
+                    format!("{lower}(1)")
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let is_calc = matches!(arg, CssValue::Calc(_));
+                    let num = match eval_css_qty(arg, ctx)? {
+                        EvalQty::Number(n) => n,
+                        EvalQty::Percent(p) => p / 100.0,
+                        _ => return None,
+                    };
+                    if num < 0.0 && !is_calc {
+                        return None;
+                    }
+                    let clamped =
+                        if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
+                            css_clamp_f64(num, 0.0, 1.0)
+                        } else if num.is_nan() || num <= 0.0 {
+                            0.0
+                        } else {
+                            num
+                        };
+                    format!("{lower}({})", format_css_number(clamped))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "hue-rotate" => {
+                let s = if empty_args {
+                    "hue-rotate(0deg)".to_owned()
+                } else if args.len() == 1 {
+                    let arg = &args[0];
+                    let deg = eval_angle_deg(arg, ctx, true)?.to_f64_deg();
+                    format!("hue-rotate({}deg)", format_css_number(deg))
+                } else {
+                    return None;
+                };
+                (s.clone(), s)
+            }
+            "drop-shadow" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let tokens = match &args[0] {
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                let mut lengths: Vec<(f64, bool)> = Vec::new();
+                let mut color = None;
+                let mut color_tok: Option<&CssValue> = None;
+                let mut len_ended = false;
+                for tok in tokens {
+                    if let Some(px) = eval_length_px(tok, ctx) {
+                        if len_ended {
+                            return None;
+                        }
+                        lengths.push((px, matches!(tok, CssValue::Calc(_))));
+                    } else if color.is_none()
+                        && let Some(c) = eval_css_color(tok, color_ctx)
+                    {
+                        color = Some(c);
+                        color_tok = Some(tok);
+                        if !lengths.is_empty() {
+                            len_ended = true;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                if lengths.len() < 2 || lengths.len() > 3 {
+                    return None;
+                }
+                let col = color.unwrap_or(color_ctx.current_color);
+                let color_tmpl = match color_tok {
+                    None => {
+                        has_cc = true;
+                        Some("currentcolor".to_owned())
+                    }
+                    Some(tok) => {
+                        let t = single_color_current_color_template(tok, color_ctx);
+                        if t.is_some() {
+                            has_cc = true;
+                        }
+                        t
+                    }
+                };
+                let (blur_raw, blur_is_calc) = lengths.get(2).copied().unwrap_or((0.0, false));
+                if blur_raw < 0.0 && !blur_is_calc {
+                    return None;
+                }
+                let geom = format!(
+                    "{} {} {}",
+                    format_css_px(lengths[0].0),
+                    format_css_px(lengths[1].0),
+                    format_css_px(blur_raw.max(0.0))
+                );
+                let resolved_col = col.to_css_string();
+                let tmpl_col = color_tmpl.unwrap_or_else(|| resolved_col.clone());
+                (
+                    format!("drop-shadow({resolved_col} {geom})"),
+                    format!("drop-shadow({tmpl_col} {geom})"),
+                )
+            }
+            "url" if args.len() == 1 => {
+                let s = serialize_css_value_raw(item);
+                (s.clone(), s)
+            }
+            _ => return None,
+        };
+        out.push(formatted);
+        tmpl_out.push(tmpl_item);
+    }
+    if out.is_empty() {
+        Some(("none".to_owned(), None))
+    } else {
+        Some((out.join(" "), has_cc.then(|| tmpl_out.join(" "))))
+    }
+}
+
+pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
+    match item {
+        CssValue::String(s) => s.trim().to_owned(),
+        CssValue::Ident(s) => s.trim().to_owned(),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .filter_map(|v| match v {
+                CssValue::Ident(s) => Some(s.as_str()),
+                CssValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => serialize_css_value_raw(other)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_owned(),
+    }
+}
+
+pub(crate) fn is_generic_font_family(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+    )
+}
+
+pub(crate) fn is_predefined_list_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none"
+            | "disc"
+            | "circle"
+            | "square"
+            | "decimal"
+            | "decimal-leading-zero"
+            | "lower-roman"
+            | "upper-roman"
+            | "lower-greek"
+            | "lower-latin"
+            | "upper-latin"
+            | "armenian"
+            | "georgian"
+            | "lower-alpha"
+            | "upper-alpha"
+            | "disclosure-open"
+            | "disclosure-closed"
+            | "cjk-decimal"
+            | "hiragana"
+            | "katakana"
+            | "hiragana-iroha"
+            | "katakana-iroha"
+            | "korean-hangul-formal"
+            | "simp-chinese-informal"
+            | "trad-chinese-informal"
+    )
+}
+
+pub(crate) fn is_opentype_tag(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+pub(crate) fn eval_font_feature_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let parts = match entry {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let CssValue::String(tag) = parts.first()? else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        let quoted = escape_css_string_literal(tag);
+        match parts.len() {
+            1 => rendered.push(quoted),
+            2 => match &parts[1] {
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => {
+                    rendered.push(quoted);
+                }
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
+                    rendered.push(format!("{quoted} 0"));
+                }
+                other => {
+                    let is_calc = matches!(other, CssValue::Calc(_));
+                    let n = eval_integer(other, calc_ctx)?;
+                    if !is_calc && n < 0 {
+                        return None;
+                    }
+                    let n = n.max(0);
+                    if n == 1 {
+                        rendered.push(quoted);
+                    } else {
+                        rendered.push(format!("{quoted} {n}"));
+                    }
+                }
+            },
+            _ => return None,
+        }
+    }
+    Some(Some(Arc::from(rendered.join(", ").as_str())))
+}
+
+pub(crate) fn eval_font_variation_settings(
+    value: &CssValue,
+    calc_ctx: &CalcContext,
+) -> Option<Option<Arc<str>>> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
+        return Some(None);
+    }
+    let entries = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } = entry
+        else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let CssValue::String(tag) = &items[0] else {
+            return None;
+        };
+        if !is_opentype_tag(tag) {
+            return None;
+        }
+        let num = eval_css_qty(&items[1], calc_ctx)?.to_number()?;
+        if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
+            return None;
+        }
+        rendered.push(format!(
+            "{} {}",
+            escape_css_string_literal(tag),
+            format_css_number(num)
+        ));
+    }
+    Some(Some(Arc::from(rendered.join(", ").as_str())))
+}

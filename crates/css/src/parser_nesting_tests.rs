@@ -59,6 +59,7 @@ fn multilevel_nesting_under_pseudo_element_preserves_live_grandchildren_and_budg
             }
             @media all { #t4:not(&) { color: red; } }
             > .b { #t5:not(&) { color: red; } }
+            > .dead-only { color: green; }
             & { #t6:not(&) { color: red; } }
             :is(&) { #t9:not(&) { color: red; } }
             #t8:not(:has(&)) { color: red; }
@@ -73,10 +74,10 @@ fn multilevel_nesting_under_pseudo_element_preserves_live_grandchildren_and_budg
         .iter()
         .filter(|r| matches!(r, ParsedRule::Style { declarations, .. } if !declarations.is_empty()))
         .collect();
-    // 死分支 `.inner { color: green; }` 不得产出规则，而全部 9 条活后代规则均完整保留。
+    // 死分支 `.inner { color: green; }` 与 `> .dead-only` 不得产出规则，而全部 9 条活后代规则均完整保留。
     assert_eq!(style_rules.len(), 9);
     assert!(sheet.hooks.contains(&"y".to_owned()));
-    assert!(!sheet.hooks.contains(&"b".to_owned()));
+    assert!(!sheet.hooks.contains(&"dead-only".to_owned()));
 
     // 死分支仍消耗整表嵌套预算，防止海量空嵌套规则绕过 DoS 上限。
     let mut flood = String::from(".dead::before { ");

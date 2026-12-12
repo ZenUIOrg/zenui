@@ -184,6 +184,11 @@ pub struct NodeFacts {
     pub container_names: Vec<String>,
     /// 容器已测量的 `(width, height)`；`None` 表示尚未测量或非容器。
     pub container_size: Option<(FixedPx, FixedPx)>,
+    /// 可选容器计算字号（用于 `@container` 中的 `em`/`ex`/`ch`/`cap`/`ic` 换算）；
+    /// `None` 时自动从继承链上的容器计算样式获取，无容器字体信息时回退环境初始根字号。
+    pub container_font_size: Option<FixedPx>,
+    /// 可选容器计算行高（用于 `@container` 中的 `lh` 换算）；`None` 时取容器字号 × `1.2`。
+    pub container_line_height: Option<FixedPx>,
     /// 是否包含非空文本子节点（供 `:empty` 区分 `<div data-probe> </div>` 与 `<div></div>`）。
     pub has_text_content: bool,
 }
@@ -248,6 +253,18 @@ impl NodeFacts {
         self.container_type = container_type;
         self.container_names = names;
         self.container_size = size;
+        self
+    }
+
+    /// 声明容器的显式计算字号与可选行高（供 `@container` 内 `em`/`lh` 等字体相对单位换算）。
+    #[must_use]
+    pub fn with_container_font_metrics(
+        mut self,
+        font_size: FixedPx,
+        line_height: Option<FixedPx>,
+    ) -> Self {
+        self.container_font_size = Some(font_size);
+        self.container_line_height = line_height;
         self
     }
 
@@ -416,8 +433,14 @@ impl Facts {
         }
     }
 
-    /// 判定当前主体节点是否为文档根元素（`:root`，用于 `rlh` 根行高传播）。
+    /// 判定当前主体节点是否为文档根元素（`:root`，用于 `rem`/`rlh` 与根自定义属性继承判定）。
+    ///
+    /// 伪元素（如 `:root::before`）不是文档根元素本身：其自定义属性自 `:root` 继承，
+    /// 且 `rem`/`rlh` 仍引用 `:root` 的计算字号/行高而非伪元素自身。
     pub(crate) fn is_root(&self) -> bool {
+        if self.pseudo_element.is_some() {
+            return false;
+        }
         match &self.inner {
             FactsInner::Standalone(n) => n.states.contains(PseudoStateFlags::ROOT),
             FactsInner::InTree { tree, node } => tree.tree_node(*node).is_some_and(|tn| {

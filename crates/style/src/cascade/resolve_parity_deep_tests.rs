@@ -529,7 +529,7 @@ fn font_shorthand_var_cycle_detection_and_deferred_theme_isolation() {
         Some(&p_tr.style),
         &env,
     );
-    assert_eq!(cyc_lh_tr.computed_value("font-size"), "30px");
+    assert_eq!(cyc_lh_tr.computed_value("font-size"), "20px");
     assert_eq!(cyc_lh_tr.computed_value("--lh"), "12px");
     assert_eq!(cyc_lh_tr.computed_value("line-height"), "25px");
 
@@ -790,4 +790,654 @@ fn ratio_shorthands_fractional_font_weight_and_outline_auto_match_chrome() {
         SizeValue::Auto,
         LengthPercentage::Px(FixedPx::ZERO),
     );
+}
+
+#[test]
+fn root_pseudo_elements_inherit_root_custom_props_and_keep_root_rem_rlh() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        :root { --rc: rgb(255, 0, 0); font-size: 20px; line-height: 30px; }
+        :root::before, :root::after, :root::selection {
+            content: "x";
+            font-size: 40px;
+            line-height: 60px;
+            color: var(--rc);
+            width: 1rem;
+            height: 1rlh;
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, NodeFacts::new("html"));
+    let tree = Arc::new(tree);
+    let root_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), root),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let from_root = Inherited::from_parent(&root_style);
+
+    for pseudo in [
+        CascadePseudoElement::Before,
+        CascadePseudoElement::After,
+        CascadePseudoElement::Selection,
+    ] {
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), root).with_pseudo_element(Some(pseudo)),
+            &from_root,
+            Some(&root_style),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value("color"), "rgb(255, 0, 0)");
+        assert_eq!(tr.computed_value("font-size"), "40px");
+        assert_eq!(tr.computed_value("line-height"), "60px");
+        assert_eq!(tr.computed_value("width"), "20px");
+        assert_eq!(tr.computed_value("height"), "30px");
+    }
+
+    // 独立 `:root` 伪元素节点同样不误判为根元素自身。
+    let standalone_before =
+        Facts::standalone(NodeFacts::new("html").with_states(super::facts::PseudoStateFlags::ROOT))
+            .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let tr_sa = Resolve::resolve_layers_with_trace(
+        &layers,
+        &standalone_before,
+        &from_root,
+        Some(&root_style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_sa.computed_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(tr_sa.computed_value("width"), "20px");
+    assert_eq!(tr_sa.computed_value("height"), "30px");
+}
+
+#[test]
+fn current_color_inherits_symbolically_across_all_color_bearing_properties() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --reg-col { syntax: "<color>"; inherits: true; initial-value: currentColor; }
+        .gp {
+            color: rgb(255, 0, 0);
+            font-size: 20px;
+            color-scheme: light;
+            --reg-col: currentColor;
+            text-shadow: 1em 2em;
+            caret-color: currentColor;
+            accent-color: currentColor;
+            fill: currentColor;
+            stroke: currentColor;
+            scrollbar-color: currentColor rgb(255, 255, 255);
+            list-style-image: linear-gradient(currentColor, rgb(255, 255, 255));
+            border-top: 2px solid;
+            background-color: color-mix(in srgb, light-dark(rgb(255, 255, 255), rgb(0, 0, 0)) 50%, currentColor);
+            outline-color: rgb(from currentColor r g b / 0.5);
+            text-decoration-color: currentColor;
+            box-shadow: 1px 2px;
+            filter: drop-shadow(1em 2em);
+            backdrop-filter: drop-shadow(1px 2px currentColor);
+            background-image: linear-gradient(currentColor, rgb(255, 255, 255));
+            mask-image: radial-gradient(currentColor, rgb(0, 0, 0));
+        }
+        .p {
+            color: rgb(0, 128, 0);
+            font-size: 10px;
+            color-scheme: dark;
+            border-top-style: solid;
+            border-top-color: inherit;
+            border-bottom-color: inherit;
+            background-color: inherit;
+            outline-color: inherit;
+            text-decoration-color: inherit;
+            box-shadow: inherit;
+            filter: inherit;
+            backdrop-filter: inherit;
+            background-image: inherit;
+            mask-image: inherit;
+        }
+        .c {
+            color: rgb(0, 0, 255);
+            border-top-style: solid;
+            border-top-color: inherit;
+            border-bottom-color: inherit;
+            background-color: inherit;
+            outline-color: inherit;
+            text-decoration-color: inherit;
+            box-shadow: inherit;
+            filter: inherit;
+            backdrop-filter: inherit;
+            background-image: inherit;
+            mask-image: inherit;
+            border-left-color: var(--reg-col);
+        }
+    "#;
+    let gp = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("gp")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    );
+    let p = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("p")),
+        &Inherited::from_parent(&gp.style),
+        Some(&gp.style),
+        &env,
+    );
+    let c = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c")),
+        &Inherited::from_parent(&p.style),
+        Some(&p.style),
+        &env,
+    );
+
+    // 长度（1em 2em -> 20px 40px）与 light-dark()（light -> white）在祖父处锁定，
+    // 而 currentColor 在父级与子级分别按各自 color（绿 / 蓝）重新求值。
+    assert_eq!(
+        p.computed_value("text-shadow"),
+        "rgb(0, 128, 0) 20px 40px 0px"
+    );
+    assert_eq!(
+        c.computed_value("text-shadow"),
+        "rgb(0, 0, 255) 20px 40px 0px"
+    );
+    assert_eq!(c.computed_value("caret-color"), "rgb(0, 0, 255)");
+    assert_eq!(c.computed_value("accent-color"), "rgb(0, 0, 255)");
+    assert_eq!(c.computed_value("fill"), "rgb(0, 0, 255)");
+    assert_eq!(c.computed_value("stroke"), "rgb(0, 0, 255)");
+    assert_eq!(
+        c.computed_value("scrollbar-color"),
+        "rgb(0, 0, 255) rgb(255, 255, 255)"
+    );
+    assert_eq!(
+        c.computed_value("list-style-image"),
+        "linear-gradient(rgb(0, 0, 255), rgb(255, 255, 255))"
+    );
+    assert_eq!(c.computed_value("border-top-color"), "rgb(0, 0, 255)");
+    // 未声明的初始值 `border-bottom-color: currentColor` 经显式 `inherit` 链仍保持 `currentColor`。
+    assert_eq!(c.computed_value("border-bottom-color"), "rgb(0, 0, 255)");
+    assert_eq!(c.computed_value("text-decoration-color"), "rgb(0, 0, 255)");
+    assert_eq!(
+        c.computed_value("background-color"),
+        "color(srgb 0.5 0.5 1)"
+    );
+    assert_eq!(c.computed_value("outline-color"), "color(srgb 0 0 1 / 0.5)");
+    assert_eq!(
+        c.computed_value("box-shadow"),
+        "rgb(0, 0, 255) 1px 2px 0px 0px"
+    );
+    assert_eq!(
+        c.computed_value("filter"),
+        "drop-shadow(rgb(0, 0, 255) 20px 40px 0px)"
+    );
+    assert_eq!(
+        c.computed_value("backdrop-filter"),
+        "drop-shadow(rgb(0, 0, 255) 1px 2px 0px)"
+    );
+    assert_eq!(
+        c.computed_value("background-image"),
+        "linear-gradient(rgb(0, 0, 255), rgb(255, 255, 255))"
+    );
+    assert_eq!(
+        c.computed_value("mask-image"),
+        "radial-gradient(rgb(0, 0, 255), rgb(0, 0, 0))"
+    );
+    assert_eq!(c.computed_value("--reg-col"), "currentcolor");
+    assert_eq!(c.computed_value("border-left-color"), "rgb(0, 0, 255)");
+
+    // `forced-colors: active` 下继承的 `fill: currentColor` 仍随前景色强制至 `CanvasText`。
+    let fc_env = Environment {
+        forced_colors: super::types::ForcedColorsPref::Active,
+        ..Environment::full_cascade()
+    };
+    let fc_parent = resolve_doc(
+        ".a { color: rgb(255, 0, 0); fill: currentColor; } .b { color: rgb(0, 0, 255); }",
+        &Facts::standalone(NodeFacts::new("div").with_class("a")),
+        &Inherited::root(&fc_env),
+        None,
+        &fc_env,
+    );
+    let fc_child = resolve_doc(
+        ".a { color: rgb(255, 0, 0); fill: currentColor; } .b { color: rgb(0, 0, 255); }",
+        &Facts::standalone(NodeFacts::new("div").with_class("b")),
+        &Inherited::from_parent(&fc_parent.style),
+        Some(&fc_parent.style),
+        &fc_env,
+    );
+    assert_eq!(
+        fc_child.style.paint.fill,
+        Some(fc_env.system_colors.canvas_text)
+    );
+}
+
+#[test]
+fn values_4_compound_percent_length_calc_matches_chrome_and_serializes_valid_css() {
+    let env = Environment::full_cascade();
+    let cases: &[(&str, f64)] = &[
+        ("calc(50% * 50% / 100px)", 100.0),
+        ("calc(10px * 10px / 50%)", 1.0),
+        ("calc((10px + 50%) * 50% / 10px)", 1100.0),
+        ("calc(((10px + 50%) * 100% + 10px * 10px) / 100px)", 221.0),
+        ("calc((((50% + 10px) * 2s) / (50% * 2s)) * 100px)", 110.0),
+        ("calc((((50% + 10px) * 20s) / (50% * 20s)) * 100px)", 110.0),
+        ("calc(10px * 10px / (10px + 50%))", 100.0 / 110.0),
+        ("calc(min(10px, 50%) * 50% / 10px)", 100.0),
+        ("calc(abs(10px - 50%) * 50% / 10px)", 900.0),
+        ("calc((50% * 50%) / (10px + 50%))", 10_000.0 / 110.0),
+        ("calc(50% * 10px / 25%)", 20.0),
+        ("calc(10px / 50% * 25%)", 5.0),
+        ("calc((10px + 20px) * (50% / 10px))", 300.0),
+    ];
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    for &(expr, expected_at_200) in cases {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(&format!("(width: {expr})")),
+            Ok(true),
+            "@supports (width: {expr}) must be true"
+        );
+        let css = format!(
+            "@property --lp {{ syntax: \"<length-percentage>\"; inherits: false; initial-value: 0px; }}\n\
+             .box {{ width: {expr}; --lp: {expr}; }}"
+        );
+        let tr = resolve_doc(&css, &facts, &Inherited::root(&env), None, &env);
+        let actual_px = match tr.style.layout.width {
+            SizeValue::Length(lp) => lp.resolve_px(200.0),
+            other => panic!("expected LengthPercentage width for `{expr}`, got `{other:?}`"),
+        };
+        assert!(
+            (f64::from(actual_px) - expected_at_200).abs() < 1e-3,
+            "`{expr}` at basis=200px: expected {expected_at_200}, got {actual_px}"
+        );
+        let serialized = tr.computed_value("width");
+        assert!(
+            CompiledSheet::parse_css(
+                &format!(".reparse {{ width: {serialized}; }}"),
+                CapabilityMatrix::FULL_CASCADE
+            )
+            .is_ok(),
+            "serialized `{serialized}` for `{expr}` must be valid re-parsable CSS"
+        );
+        let lp_val = tr.computed_value("--lp");
+        assert_ne!(
+            lp_val, "0px",
+            "@property <length-percentage> must accept `{expr}`"
+        );
+    }
+
+    // 非法 `<time-percentage>` 仍须被拒绝。
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE
+            .evaluate_supports_css("(transition-duration: calc(10s * ((10px + 50%) / 10px)))"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn pseudo_element_nesting_specificity_and_nested_layer_cascade_match_chrome() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .a::before {
+            #id1 { .t1:not(&) { color: rgb(255, 0, 0); } }
+            &:is(.mid) { .t2:not(&) { color: rgb(255, 0, 0); } }
+            .x, .y { .t3:not(&) { color: rgb(255, 0, 0); } }
+            > .child { .t4:not(&) { color: rgb(255, 0, 0); } }
+        }
+        div.t1, div.t2, div.t3, div.t4 { color: rgb(0, 0, 255); }
+    "#;
+    for cls in ["t1", "t2", "t3", "t4"] {
+        let tr = resolve_doc(
+            css,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        );
+        assert_eq!(
+            tr.computed_value("color"),
+            "rgb(255, 0, 0)",
+            "nested `:not(&)` under pseudo-element for `.{cls}` must retain intermediate specificity"
+        );
+    }
+
+    // 嵌套 `@layer` 块（具名、匿名、混排无层、嵌套子层）与被忽略的嵌套声明式 `@layer`。
+    let layer_css = r#"
+        @layer a, b;
+        .nl1 {
+            @layer b { color: rgb(4, 5, 6); }
+            @layer a { color: rgb(1, 2, 3); }
+        }
+        .nl2 {
+            @layer a { color: rgb(1, 2, 3); }
+            color: rgb(9, 9, 9);
+        }
+        .nl3 {
+            @layer { color: rgb(7, 8, 9); }
+        }
+        @layer outer {
+            .nl4 {
+                @layer inner2 { color: rgb(20, 20, 20); }
+                @layer inner1 { color: rgb(10, 10, 10); }
+            }
+        }
+    "#;
+    for (cls, expected) in [
+        ("nl1", "rgb(4, 5, 6)"),
+        ("nl2", "rgb(9, 9, 9)"),
+        ("nl3", "rgb(7, 8, 9)"),
+        ("nl4", "rgb(10, 10, 10)"),
+    ] {
+        let tr = resolve_doc(
+            layer_css,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        );
+        assert_eq!(
+            tr.computed_value("color"),
+            expected,
+            "nested @layer `.{cls}`"
+        );
+    }
+}
+
+#[test]
+fn font_shorthand_cyclic_property_is_fully_atomic_across_all_longhands() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --em { syntax: "<length>"; inherits: false; initial-value: 10px; }
+        @property --lh { syntax: "<length>"; inherits: false; initial-value: 12px; }
+        .parent { font-size: 20px; line-height: 25px; font-weight: 400; font-family: serif; }
+        .c1 { --em: 2em; font: bold var(--em)/2 sans-serif; }
+        .c2 { --lh: 2lh; font: bold 30px/var(--lh) sans-serif; }
+        .c3 { --em: 2em; --lh: 2lh; font: bold var(--em)/var(--lh) sans-serif; }
+        .c4 { font-weight: 900; --em: 2em; font: bold var(--em)/2 sans-serif; }
+        .c5 { --w: var(--w2); --w2: bold; --em: 2em; font: var(--w) var(--em)/2 sans-serif; }
+        .c6 { --lh: 2lh; font: bold 30px/var(--lh) sans-serif; font-size: 40px; }
+        .c7 { --em: 2em; font: bold var(--em) sans-serif; }
+    "#;
+    let p = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("parent")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    );
+    let from_p = Inherited::from_parent(&p.style);
+    for cls in ["c1", "c2", "c3", "c4", "c5", "c7"] {
+        let tr = resolve_doc(
+            css,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &from_p,
+            Some(&p.style),
+            &env,
+        );
+        assert_eq!(tr.computed_value("font-size"), "20px", "{cls} font-size");
+        assert_eq!(
+            tr.computed_value("line-height"),
+            "25px",
+            "{cls} line-height"
+        );
+        assert_eq!(tr.computed_value("font-weight"), "400", "{cls} font-weight");
+        assert_eq!(
+            tr.computed_value("font-family"),
+            "serif",
+            "{cls} font-family"
+        );
+    }
+    let c3 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c3")),
+        &from_p,
+        Some(&p.style),
+        &env,
+    );
+    assert_eq!(c3.computed_value("--em"), "10px");
+    assert_eq!(c3.computed_value("--lh"), "12px");
+
+    // 兄弟非循环变量 `--w` 绝不被误判为成环包装变量。
+    let c5 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c5")),
+        &from_p,
+        Some(&p.style),
+        &env,
+    );
+    assert_eq!(c5.computed_value("--w").trim(), "bold");
+
+    // 后续独立 `font-size: 40px` 胜过简写，但简写赢得的 `line-height`/`font-weight`/`font-family` 仍原子失效。
+    let c6 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c6")),
+        &from_p,
+        Some(&p.style),
+        &env,
+    );
+    assert_eq!(c6.computed_value("font-size"), "40px");
+    assert_eq!(c6.computed_value("line-height"), "25px");
+    assert_eq!(c6.computed_value("font-weight"), "400");
+    assert_eq!(c6.computed_value("font-family"), "serif");
+}
+
+#[test]
+fn container_boolean_features_container_em_lh_animation_auto_and_media_bools() {
+    // 1. `@container` 内 `em`/`lh` 使用查询容器字号/行高（含直接子节点、隔代孙节点与具名外层容器），
+    //    同时 `rem` 保持遵循 ADR-0075 初始根字号语义。
+    let env_cur = Environment {
+        capability: CapabilityMatrix::CURRENT,
+        ..Environment::default()
+    };
+    let cq_cur_css = r#"
+        .c { container-type: inline-size; font-size: 20px; line-height: 32px; }
+        .mid { font-size: 10px; line-height: 12px; }
+        @container (min-width: 10em) { .x { color: rgb(1, 2, 3); } }
+        @container (min-width: 9em) { .x { background-color: rgb(4, 5, 6); } }
+        @container (min-width: 11rem) { .x { z-index: 9; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(cq_cur_css, CapabilityMatrix::CURRENT).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let c = tree.add_node(None, NodeFacts::new("div").with_class("c"));
+    let mid = tree.add_node(Some(c), NodeFacts::new("div").with_class("mid"));
+    let x_direct = tree.add_node(Some(c), NodeFacts::new("div").with_class("x"));
+    let x_grand = tree.add_node(Some(mid), NodeFacts::new("div").with_class("x"));
+
+    let parent_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::new(tree.clone()), c),
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .unwrap();
+    tree.node_mut(c).unwrap().container_type = super::facts::ContainerTypeFact::InlineSize;
+    tree.node_mut(c).unwrap().container_size = Some((FixedPx::from_px_i32(180), FixedPx::ZERO));
+    let tree_arc = Arc::new(tree);
+
+    let direct_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), x_direct),
+        &Inherited::from_parent(&parent_style),
+        Some(&parent_style),
+        &env_cur,
+    )
+    .unwrap();
+    // 10em = 200px > 180px (false), 9em = 180px (true), 11rem = 176px (true)。
+    assert_eq!(direct_tr.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(direct_tr.computed_value("background-color"), "rgb(4, 5, 6)");
+    assert_eq!(direct_tr.computed_value("z-index"), "9");
+
+    let mid_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), mid),
+        &Inherited::from_parent(&parent_style),
+        Some(&parent_style),
+        &env_cur,
+    )
+    .unwrap();
+    let grand_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), x_grand),
+        &Inherited::from_parent(&mid_style),
+        Some(&mid_style),
+        &env_cur,
+    )
+    .unwrap();
+    assert_eq!(grand_tr.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(grand_tr.computed_value("background-color"), "rgb(4, 5, 6)");
+    assert_eq!(grand_tr.computed_value("z-index"), "9");
+
+    // `FULL_CASCADE` 下的 `lh` 容器单位同样取查询容器的行高（32px）而非中间节点（12px）或根默认。
+    let env_fc_cq = Environment::full_cascade();
+    let cq_lh_css = r#"
+        .c { container-type: inline-size; font-size: 20px; line-height: 32px; }
+        .mid { font-size: 10px; line-height: 12px; }
+        @container (min-width: 6lh) { .x { outline-color: rgb(7, 8, 9); } }
+        @container (min-width: 5lh) { .x { text-decoration-color: rgb(10, 11, 12); } }
+    "#;
+    let lh_sheet = CompiledSheet::parse_css(cq_lh_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let lh_layers = StyleLayers {
+        utilities: &[&lh_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let lh_parent = Resolve::resolve_layers(
+        &lh_layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), c),
+        &Inherited::root(&env_fc_cq),
+        None,
+        &env_fc_cq,
+    )
+    .unwrap();
+    let lh_mid = Resolve::resolve_layers(
+        &lh_layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), mid),
+        &Inherited::from_parent(&lh_parent),
+        Some(&lh_parent),
+        &env_fc_cq,
+    )
+    .unwrap();
+    let lh_grand = Resolve::resolve_layers_with_trace(
+        &lh_layers,
+        &Facts::in_tree(tree_arc, x_grand),
+        &Inherited::from_parent(&lh_mid),
+        Some(&lh_mid),
+        &env_fc_cq,
+    )
+    .unwrap();
+    assert_eq!(lh_grand.computed_value("outline-color"), "rgb(0, 0, 0)");
+    assert_eq!(
+        lh_grand.computed_value("text-decoration-color"),
+        "rgb(10, 11, 12)"
+    );
+
+    // 2. 布尔 `@container` 尺寸特性（`FullCascade` 支持，`CURRENT` 拒绝）。
+    let env_full = Environment::full_cascade();
+    let bool_cq = r#"
+        @container (width) { .t { z-index: 1; } }
+        @container not (width) { .t { z-index: 2; } }
+        @container (height) { .t { order: 1; } }
+        @container not (height) { .t { order: 2; } }
+        @container (aspect-ratio) { .t { opacity: 0.5; } }
+        @container (orientation) { .t { flex-grow: 3; } }
+    "#;
+    assert!(
+        CompiledSheet::parse_css(
+            "@container (width) { .a { color: red; } }",
+            CapabilityMatrix::CURRENT
+        )
+        .is_err()
+    );
+    let bool_sheet = CompiledSheet::parse_css(bool_cq, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let bool_layers = StyleLayers {
+        utilities: &[&bool_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let eval_box = |ct: super::facts::ContainerTypeFact, w: i32, h: i32| {
+        let mut t = ElementTree::new();
+        let p = t.add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ct,
+                vec![],
+                Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h))),
+            ),
+        );
+        let ch = t.add_node(Some(p), NodeFacts::new("div").with_class("t"));
+        Resolve::resolve_layers_with_trace(
+            &bool_layers,
+            &Facts::in_tree(Arc::new(t), ch),
+            &Inherited::root(&env_full),
+            None,
+            &env_full,
+        )
+        .unwrap()
+    };
+    // `inline-size` 容器：`(width)` = true，`(height)` 与 `not (height)` 均为 Unknown -> false。
+    let r_inline = eval_box(super::facts::ContainerTypeFact::InlineSize, 200, 100);
+    assert_eq!(r_inline.computed_value("z-index"), "1");
+    assert_eq!(r_inline.computed_value("order"), "0");
+    assert_eq!(r_inline.computed_value("opacity"), "1");
+    assert_eq!(r_inline.computed_value("flex-grow"), "0");
+    // `size` 容器 `0x100`：`not (width)` = true，`(height)` = true，`(aspect-ratio)` / `(orientation)` = true。
+    let r_size_zero_w = eval_box(super::facts::ContainerTypeFact::Size, 0, 100);
+    assert_eq!(r_size_zero_w.computed_value("z-index"), "2");
+    assert_eq!(r_size_zero_w.computed_value("order"), "1");
+    assert_eq!(r_size_zero_w.computed_value("opacity"), "0.5");
+    assert_eq!(r_size_zero_w.computed_value("flex-grow"), "3");
+
+    // 3. `animation-duration: auto`、`animation: auto <name>` 与布尔 `@media (color)`/`(monochrome)`/`(grid)`。
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(animation-duration: auto)"),
+        Ok(true)
+    );
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(animation: auto slidein)"),
+        Ok(true)
+    );
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(animation: 2s auto slidein)"),
+        Ok(false)
+    );
+    let anim_media_css = r#"
+        .a { animation: auto 1s slidein; }
+        .b { animation-duration: auto, 2s; }
+        @media (color) { .a { z-index: 3; } }
+        @media not (monochrome) { .a { order: 4; } }
+        @media (grid) { .a { opacity: 0.25; } }
+    "#;
+    let tr_a = resolve_doc(
+        anim_media_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("a")),
+        &Inherited::root(&env_full),
+        None,
+        &env_full,
+    );
+    assert_eq!(tr_a.computed_value("animation-duration"), "0s");
+    assert_eq!(tr_a.computed_value("animation-delay"), "1s");
+    assert_eq!(tr_a.computed_value("animation-name"), "slidein");
+    assert_eq!(tr_a.computed_value("z-index"), "3");
+    assert_eq!(tr_a.computed_value("order"), "4");
+    assert_eq!(tr_a.computed_value("opacity"), "1");
+    let tr_b = resolve_doc(
+        anim_media_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("b")),
+        &Inherited::root(&env_full),
+        None,
+        &env_full,
+    );
+    assert_eq!(tr_b.computed_value("animation-duration"), "0s, 2s");
 }

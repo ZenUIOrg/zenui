@@ -19,6 +19,7 @@ use super::computed::{
     FontStyleVal,
 };
 use super::resolve_apply_eval::eval_lp;
+use super::resolve_current_color::single_color_current_color_template;
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_strict;
@@ -28,13 +29,13 @@ pub(crate) fn eval_single_image_fn(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let CssValue::Function { name, args } = value else {
         return None;
     };
     let lower = name.to_ascii_lowercase();
     if lower == "url" {
-        return Some(serialize_css_value_raw(value));
+        return Some((serialize_css_value_raw(value), None));
     }
     if lower == "image-set" {
         return eval_image_set_inner(args, ctx, color_ctx, true);
@@ -67,17 +68,28 @@ pub(crate) fn eval_single_image_fn(
         return None;
     }
     let mut stop_parts = Vec::with_capacity(stop_args.len());
+    let mut tmpl_stop_parts = Vec::with_capacity(stop_args.len());
     let mut all_legacy_stops = true;
+    let mut has_cc_stop = false;
     let mut prev_was_hint = false;
     for (rel_idx, arg) in stop_args.iter().enumerate() {
         let can_be_hint = rel_idx > 0 && rel_idx + 1 < stop_args.len() && !prev_was_hint;
-        if let Some((stop_txt, is_legacy)) = format_gradient_stop(arg, ctx, color_ctx, is_conic) {
+        if let Some((stop_txt, tmpl_opt, is_legacy)) =
+            format_gradient_stop(arg, ctx, color_ctx, is_conic)
+        {
             if !is_legacy {
                 all_legacy_stops = false;
+            }
+            if let Some(t) = tmpl_opt {
+                has_cc_stop = true;
+                tmpl_stop_parts.push(t);
+            } else {
+                tmpl_stop_parts.push(stop_txt.clone());
             }
             stop_parts.push(stop_txt);
             prev_was_hint = false;
         } else if can_be_hint && let Some(hint_txt) = format_gradient_hint(arg, ctx, is_conic) {
+            tmpl_stop_parts.push(hint_txt.clone());
             stop_parts.push(hint_txt);
             prev_was_hint = true;
         } else {
@@ -99,7 +111,22 @@ pub(crate) fn eval_single_image_fn(
         }
     }
     parts.extend(stop_parts);
-    Some(format!("{lower}({})", parts.join(", ")))
+    let resolved = format!("{lower}({})", parts.join(", "));
+    let tmpl = if has_cc_stop {
+        let mut tparts = Vec::with_capacity(tmpl_stop_parts.len() + usize::from(has_prelude));
+        if has_prelude {
+            let pre_txt =
+                format_gradient_prelude(&args[0], ctx, is_linear, is_radial, is_conic, false);
+            if !pre_txt.is_empty() {
+                tparts.push(pre_txt);
+            }
+        }
+        tparts.extend(tmpl_stop_parts);
+        Some(format!("{lower}({})", tparts.join(", ")))
+    } else {
+        None
+    };
+    Some((resolved, tmpl))
 }
 
 fn eval_image_set_inner(
@@ -107,18 +134,20 @@ fn eval_image_set_inner(
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     allow_gradients: bool,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     if args.is_empty() {
         return None;
     }
     let mut rendered = Vec::with_capacity(args.len());
+    let mut tmpl_rendered = Vec::with_capacity(args.len());
+    let mut has_cc = false;
     for opt in args {
         let items = space_items(opt)?;
         let (src, rest) = items.split_first()?;
-        let src_txt = match src {
-            CssValue::String(s) => format!("url({})", escape_css_string_literal(s)),
+        let (src_txt, src_tmpl) = match src {
+            CssValue::String(s) => (format!("url({})", escape_css_string_literal(s)), None),
             CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url") => {
-                serialize_css_value_raw(src)
+                (serialize_css_value_raw(src), None)
             }
             CssValue::Function { name, .. }
                 if allow_gradients && !name.eq_ignore_ascii_case("image-set") =>
@@ -127,6 +156,9 @@ fn eval_image_set_inner(
             }
             _ => return None,
         };
+        if src_tmpl.is_some() {
+            has_cc = true;
+        }
         let mut res_txt: Option<String> = None;
         let mut type_txt: Option<String> = None;
         for extra in rest {
@@ -157,22 +189,28 @@ fn eval_image_set_inner(
             }
         }
         let res = res_txt.unwrap_or_else(|| "1dppx".to_owned());
-        if let Some(ty) = type_txt {
-            rendered.push(format!("{src_txt} {res} {ty}"));
+        let suffix = if let Some(ty) = type_txt {
+            format!("{res} {ty}")
         } else {
-            rendered.push(format!("{src_txt} {res}"));
-        }
+            res
+        };
+        rendered.push(format!("{src_txt} {suffix}"));
+        let t_src = src_tmpl.unwrap_or(src_txt);
+        tmpl_rendered.push(format!("{t_src} {suffix}"));
     }
-    Some(format!("image-set({})", rendered.join(", ")))
+    Some((
+        format!("image-set({})", rendered.join(", ")),
+        has_cc.then(|| format!("image-set({})", tmpl_rendered.join(", "))),
+    ))
 }
 
 fn eval_single_background_image(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return Some("none".to_owned());
+        return Some(("none".to_owned(), None));
     }
     eval_single_image_fn(value, ctx, color_ctx)
 }
@@ -181,7 +219,7 @@ pub(crate) fn eval_background_image(
     value: &CssValue,
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(Option<Arc<str>>, String)> {
+) -> Option<(Option<Arc<str>>, String, Option<String>)> {
     let layers: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -193,14 +231,24 @@ pub(crate) fn eval_background_image(
         return None;
     }
     let mut rendered = Vec::with_capacity(layers.len());
+    let mut tmpl_rendered = Vec::with_capacity(layers.len());
+    let mut has_cc = false;
     for layer in layers {
-        rendered.push(eval_single_background_image(layer, ctx, color_ctx)?);
+        let (r, t) = eval_single_background_image(layer, ctx, color_ctx)?;
+        if let Some(ts) = t {
+            has_cc = true;
+            tmpl_rendered.push(ts);
+        } else {
+            tmpl_rendered.push(r.clone());
+        }
+        rendered.push(r);
     }
     if rendered.len() == 1 && rendered[0] == "none" {
-        return Some((None, "none".to_owned()));
+        return Some((None, "none".to_owned(), None));
     }
     let txt = rendered.join(", ");
-    Some((Some(Arc::from(txt.as_str())), txt))
+    let tmpl = has_cc.then(|| tmpl_rendered.join(", "));
+    Some((Some(Arc::from(txt.as_str())), txt, tmpl))
 }
 
 fn extract_gradient_interp_clause(
@@ -439,7 +487,7 @@ fn format_gradient_stop(
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     is_conic: bool,
-) -> Option<(String, bool)> {
+) -> Option<(String, Option<String>, bool)> {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -450,15 +498,19 @@ fn format_gradient_stop(
     if items.len() > 3 {
         return None;
     }
-    let color = eval_css_color(items.first()?, color_ctx)?;
+    let color_val = items.first()?;
+    let color = eval_css_color(color_val, color_ctx)?;
+    let color_tmpl = single_color_current_color_template(color_val, color_ctx);
     let is_legacy = color.is_legacy_srgb_serialization();
-    let mut out = color.to_css_string();
+    let mut pos_suffix = String::new();
     for pos in &items[1..] {
         let ptxt = format_gradient_stop_pos(pos, ctx, is_conic)?;
-        out.push(' ');
-        out.push_str(&ptxt);
+        pos_suffix.push(' ');
+        pos_suffix.push_str(&ptxt);
     }
-    Some((out, is_legacy))
+    let out = format!("{}{pos_suffix}", color.to_css_string());
+    let tmpl = color_tmpl.map(|ct| format!("{ct}{pos_suffix}"));
+    Some((out, tmpl, is_legacy))
 }
 
 fn eval_single_bg_position_axis(
@@ -928,7 +980,7 @@ pub(crate) fn eval_cursor_value(
                 serialize_css_value_raw(&items[0])
             }
             CssValue::Function { name, args } if name.eq_ignore_ascii_case("image-set") => {
-                eval_image_set_inner(args, calc_ctx, color_ctx, false)?
+                eval_image_set_inner(args, calc_ctx, color_ctx, false)?.0
             }
             _ => return None,
         };

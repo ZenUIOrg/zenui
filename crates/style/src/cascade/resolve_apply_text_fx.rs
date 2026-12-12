@@ -28,14 +28,19 @@ use super::resolve_apply_eval::{
     effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
     eval_background_box_list, eval_background_image, eval_background_repeat_list,
     eval_bg_position_axis, eval_blend_mode_list, eval_border_style, eval_border_width,
-    eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size, eval_font_style,
-    eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height, eval_lp,
-    eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_single_image_fn, eval_text_decoration_line, eval_text_shadow, eval_time_seconds,
-    eval_transform_origin, eval_transform_text, eval_translate, format_comma_ident_list,
-    format_font_family, format_value_with_lengths,
+    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
+    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
+    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
+    format_value_with_lengths,
 };
-use super::resolve_custom::escape_css_string_literal;
+use super::resolve_apply_fx::{
+    eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
+    eval_text_shadow, extract_font_family_name, is_generic_font_family,
+    is_predefined_list_style_keyword,
+};
+use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
@@ -53,6 +58,7 @@ pub(crate) fn apply_typography_and_effects(
     facts: &Facts,
     env: &Environment,
     parent_font_weight: f64,
+    current_color_template: &mut Option<String>,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -556,9 +562,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BoxShadow => {
-            let Some((layers, txt)) = eval_box_shadow(value, calc_ctx, color_ctx) else {
+            let Some((layers, txt, tmpl)) = eval_box_shadow(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             style.paint.box_shadow = layers;
             AppliedOutcome {
                 color: None,
@@ -566,9 +573,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TextShadow => {
-            let Some((layers, txt)) = eval_text_shadow(value, calc_ctx, color_ctx) else {
+            let Some((layers, txt, tmpl)) = eval_text_shadow(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             style.paint.text_shadow = layers;
             AppliedOutcome {
                 color: None,
@@ -576,9 +584,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::BackgroundImage => {
-            let Some((img, txt)) = eval_background_image(value, calc_ctx, color_ctx) else {
+            let Some((img, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             style.paint.background_image = img;
             AppliedOutcome {
                 color: None,
@@ -711,9 +720,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Filter | P::BackdropFilter | P::WebkitBackdropFilter => {
-            let Some(txt) = eval_filter_list(value, calc_ctx, color_ctx) else {
+            let Some((txt, tmpl)) = eval_filter_list(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             let eff = effects_mut(style);
             let stored = (txt != "none").then(|| Arc::from(txt.as_str()));
             if prop == P::Filter {
@@ -744,7 +754,8 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::TransitionDuration | P::TransitionDelay | P::AnimationDuration | P::AnimationDelay => {
             let non_neg = matches!(prop, P::TransitionDuration | P::AnimationDuration);
-            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg) else {
+            let allow_auto = prop == P::AnimationDuration;
+            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg, allow_auto) else {
                 return Ok(None);
             };
             let eff = effects_mut(style);
@@ -983,9 +994,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Content => {
-            let Some(txt) = eval_content_value(value, facts, calc_ctx, color_ctx) else {
+            let Some((txt, tmpl)) = eval_content_value(value, facts, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             style.props.content = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -1035,6 +1047,8 @@ pub(crate) fn apply_typography_and_effects(
                     eval_css_color(&items[1], color_ctx),
                 )
             {
+                *current_color_template =
+                    scrollbar_color_template(&items[0], &items[1], thumb, track, color_ctx);
                 style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
                 AppliedOutcome {
                     color: None,
@@ -1191,9 +1205,10 @@ pub(crate) fn apply_typography_and_effects(
             let txt = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
                 "none".to_owned()
             } else {
-                let Some(img) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
+                let Some((img, tmpl)) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
                     return Ok(None);
                 };
+                *current_color_template = tmpl;
                 img
             };
             AppliedOutcome {
@@ -1202,9 +1217,10 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::MaskImage => {
-            let Some((_, txt)) = eval_background_image(value, calc_ctx, color_ctx) else {
+            let Some((_, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
+            *current_color_template = tmpl;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1264,194 +1280,4 @@ pub(crate) fn apply_typography_and_effects(
         }
     };
     Ok(Some(out))
-}
-
-fn extract_font_family_name(item: &CssValue) -> String {
-    match item {
-        CssValue::String(s) => s.trim().to_owned(),
-        CssValue::Ident(s) => s.trim().to_owned(),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items
-            .iter()
-            .filter_map(|v| match v {
-                CssValue::Ident(s) => Some(s.as_str()),
-                CssValue::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        other => serialize_css_value_raw(other)
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_owned(),
-    }
-}
-
-fn is_generic_font_family(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "serif"
-            | "sans-serif"
-            | "monospace"
-            | "cursive"
-            | "fantasy"
-            | "system-ui"
-            | "ui-serif"
-            | "ui-sans-serif"
-            | "ui-monospace"
-            | "ui-rounded"
-            | "emoji"
-            | "math"
-            | "fangsong"
-            | "-apple-system"
-            | "blinkmacsystemfont"
-    )
-}
-
-fn is_predefined_list_style_keyword(lower: &str) -> bool {
-    matches!(
-        lower,
-        "none"
-            | "disc"
-            | "circle"
-            | "square"
-            | "decimal"
-            | "decimal-leading-zero"
-            | "lower-roman"
-            | "upper-roman"
-            | "lower-greek"
-            | "lower-latin"
-            | "upper-latin"
-            | "armenian"
-            | "georgian"
-            | "lower-alpha"
-            | "upper-alpha"
-            | "disclosure-open"
-            | "disclosure-closed"
-            | "cjk-decimal"
-            | "hiragana"
-            | "katakana"
-            | "hiragana-iroha"
-            | "katakana-iroha"
-            | "korean-hangul-formal"
-            | "simp-chinese-informal"
-            | "trad-chinese-informal"
-    )
-}
-
-pub(crate) fn is_opentype_tag(s: &str) -> bool {
-    s.len() == 4 && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
-}
-
-fn eval_font_feature_settings(
-    value: &CssValue,
-    calc_ctx: &CalcContext,
-) -> Option<Option<Arc<str>>> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some(None);
-    }
-    let entries = match value {
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    if entries.is_empty() {
-        return None;
-    }
-    let mut rendered = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let parts = match entry {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => items.as_slice(),
-            other => std::slice::from_ref(other),
-        };
-        let CssValue::String(tag) = parts.first()? else {
-            return None;
-        };
-        if !is_opentype_tag(tag) {
-            return None;
-        }
-        let quoted = escape_css_string_literal(tag);
-        match parts.len() {
-            1 => rendered.push(quoted),
-            2 => match &parts[1] {
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => {
-                    rendered.push(quoted);
-                }
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
-                    rendered.push(format!("{quoted} 0"));
-                }
-                other => {
-                    let is_calc = matches!(other, CssValue::Calc(_));
-                    let n = eval_integer(other, calc_ctx)?;
-                    if !is_calc && n < 0 {
-                        return None;
-                    }
-                    let n = n.max(0);
-                    if n == 1 {
-                        rendered.push(quoted);
-                    } else {
-                        rendered.push(format!("{quoted} {n}"));
-                    }
-                }
-            },
-            _ => return None,
-        }
-    }
-    Some(Some(Arc::from(rendered.join(", ").as_str())))
-}
-
-fn eval_font_variation_settings(
-    value: &CssValue,
-    calc_ctx: &CalcContext,
-) -> Option<Option<Arc<str>>> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some(None);
-    }
-    let entries = match value {
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    if entries.is_empty() {
-        return None;
-    }
-    let mut rendered = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } = entry
-        else {
-            return None;
-        };
-        if items.len() != 2 {
-            return None;
-        }
-        let CssValue::String(tag) = &items[0] else {
-            return None;
-        };
-        if !is_opentype_tag(tag) {
-            return None;
-        }
-        let num = eval_css_qty(&items[1], calc_ctx)?.to_number()?;
-        if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
-            return None;
-        }
-        rendered.push(format!(
-            "{} {}",
-            escape_css_string_literal(tag),
-            format_css_number(num)
-        ));
-    }
-    Some(Some(Arc::from(rendered.join(", ").as_str())))
 }

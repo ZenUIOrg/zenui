@@ -844,7 +844,7 @@ impl<'a> CustomResolver<'a> {
         let mut spans: Vec<(CustomPropId, usize, usize)> = Vec::new();
         let expanded = self
             .expand_non_deferred_for_font(raw, include_font_rel, 0, false, &mut spans)
-            .unwrap_or_else(|| raw.to_owned());
+            .map_or_else(|| raw.to_owned(), |(s, _)| s);
         let Ok(tokens) = tokenize(&expanded) else {
             return (expanded, Vec::new());
         };
@@ -885,12 +885,13 @@ impl<'a> CustomResolver<'a> {
         depth: usize,
         from_theme_ctx: bool,
         spans: &mut Vec<(CustomPropId, usize, usize)>,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         if depth > MAX_VAR_DEPTH {
             return None;
         }
         let tokens = tokenize(raw).ok()?;
         let mut writer = TokenSafeWriter::with_capacity(raw.len());
+        let mut hit_deferred = false;
         let mut i = 0;
         while i < tokens.len() {
             let tok = &tokens[i];
@@ -911,6 +912,7 @@ impl<'a> CustomResolver<'a> {
                             || (include_font_rel && self.deferred_font_rel.contains(&id))
                     });
                     if is_direct_deferred {
+                        hit_deferred = true;
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
                         i = close_idx + 1;
@@ -935,19 +937,23 @@ impl<'a> CustomResolver<'a> {
                                 && has_real_var_token(src)
                             {
                                 let mut nested_spans = Vec::new();
-                                let sub = self.expand_non_deferred_for_font(
-                                    src,
-                                    include_font_rel,
-                                    depth + 1,
-                                    next_ft,
-                                    &mut nested_spans,
-                                )?;
+                                let (sub, nested_hit_deferred) = self
+                                    .expand_non_deferred_for_font(
+                                        src,
+                                        include_font_rel,
+                                        depth + 1,
+                                        next_ft,
+                                        &mut nested_spans,
+                                    )?;
                                 writer.push_substituted(&sub);
-                                let end_off = writer.len();
-                                let shift = end_off.saturating_sub(sub.len());
-                                spans.push((id, start_off, end_off));
-                                for (nid, a, b) in nested_spans {
-                                    spans.push((nid, a + shift, b + shift));
+                                if nested_hit_deferred {
+                                    hit_deferred = true;
+                                    let end_off = writer.len();
+                                    let shift = end_off.saturating_sub(sub.len());
+                                    spans.push((id, start_off, end_off));
+                                    for (nid, a, b) in nested_spans {
+                                        spans.push((nid, a + shift, b + shift));
+                                    }
                                 }
                             } else {
                                 writer.push_substituted(&val);
@@ -956,7 +962,7 @@ impl<'a> CustomResolver<'a> {
                         _ => {
                             let fb_raw = fb?;
                             let mut nested_spans = Vec::new();
-                            let sub = self.expand_non_deferred_for_font(
+                            let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
                                 fb_raw,
                                 include_font_rel,
                                 depth + 1,
@@ -964,9 +970,12 @@ impl<'a> CustomResolver<'a> {
                                 &mut nested_spans,
                             )?;
                             writer.push_substituted(&sub);
-                            let shift = writer.len().saturating_sub(sub.len());
-                            for (nid, a, b) in nested_spans {
-                                spans.push((nid, a + shift, b + shift));
+                            if nested_hit_deferred {
+                                hit_deferred = true;
+                                let shift = writer.len().saturating_sub(sub.len());
+                                for (nid, a, b) in nested_spans {
+                                    spans.push((nid, a + shift, b + shift));
+                                }
                             }
                         }
                     }
@@ -983,7 +992,7 @@ impl<'a> CustomResolver<'a> {
             );
             i += 1;
         }
-        Some(writer.into_string())
+        Some((writer.into_string(), hit_deferred))
     }
 
     /// 检测 `raw` 沿当前活跃 `var()` 边是否直接或间接依赖指定延迟集合中的任一已注册属性。
