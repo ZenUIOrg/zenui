@@ -201,7 +201,9 @@ pub(crate) fn expand_border_shorthand(
     }
     let w = width.unwrap_or_else(|| CssValue::Ident("medium".to_owned()));
     let s = style.unwrap_or_else(|| CssValue::Ident("none".to_owned()));
-    let c = color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor));
+    let c = color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor(
+        None,
+    )));
 
     let targets = shorthand_targets(prop, dir);
     let mut out = Vec::with_capacity(targets.len());
@@ -251,7 +253,9 @@ pub(crate) fn expand_outline_shorthand(
         ),
         (
             P::OutlineColor,
-            color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor)),
+            color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor(
+                None,
+            ))),
         ),
     ])
 }
@@ -391,7 +395,7 @@ pub(crate) fn expand_text_decoration(
     let mut seen_color = false;
     let mut seen_thickness = false;
     let mut style = CssValue::Ident("solid".to_owned());
-    let mut color = CssValue::Color(zenui_css::value::CssColor::CurrentColor);
+    let mut color = CssValue::Color(zenui_css::value::CssColor::CurrentColor(None));
     let mut thickness = CssValue::Ident("auto".to_owned());
 
     for item in items {
@@ -1146,10 +1150,10 @@ pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
                     format!("rgba({r}, {g}, {b}, {})", f64::from(*a) / 255.0)
                 }
             }
-            zenui_css::value::CssColor::Named { name, .. } => (*name).to_owned(),
-            zenui_css::value::CssColor::CurrentColor => "currentcolor".to_owned(),
-            zenui_css::value::CssColor::System(s) => {
-                super::value::system_color_css_lower(*s).to_owned()
+            zenui_css::value::CssColor::Named { .. }
+            | zenui_css::value::CssColor::CurrentColor(_)
+            | zenui_css::value::CssColor::System { .. } => {
+                c.ident_text().unwrap_or_default().to_owned()
             }
             zenui_css::value::CssColor::Rgb { r, g, b, alpha } => {
                 if let Some(a) = alpha {

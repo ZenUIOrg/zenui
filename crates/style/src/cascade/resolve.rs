@@ -123,7 +123,6 @@ impl ResolveTrace {
 #[derive(Clone)]
 pub(crate) struct RawCandidate {
     pub(crate) key: CascadeKey,
-    pub(crate) origin: Origin,
     pub(crate) logical_layer: u32,
     pub(crate) decl: Decl,
     pub(crate) label: Option<String>,
@@ -132,7 +131,6 @@ pub(crate) struct RawCandidate {
 #[derive(Clone)]
 struct PhysicalCandidate {
     key: CascadeKey,
-    origin: Origin,
     logical_layer: u32,
     expanded: ExpandedDecl,
     label: Option<String>,
@@ -212,7 +210,6 @@ pub(crate) fn resolve_layers_with_trace_inner(
         );
         let cand = RawCandidate {
             key,
-            origin: Origin::Inline,
             logical_layer: inline_ll,
             decl,
             label: None,
@@ -267,7 +264,6 @@ pub(crate) fn resolve_layers_with_trace_inner(
                 .or_default()
                 .push(PhysicalCandidate {
                     key: cand.key,
-                    origin: cand.origin,
                     logical_layer: cand.logical_layer,
                     expanded,
                     label: cand.label.clone(),
@@ -872,7 +868,6 @@ fn collect_origin_sheets(
                 );
                 let cand = RawCandidate {
                     key,
-                    origin,
                     logical_layer,
                     decl,
                     label: rule.label.clone(),
@@ -915,17 +910,13 @@ fn winning_candidate_var_raw(
                 value: CssValue::Wide(CssWideKeyword::Revert),
                 ..
             } => {
-                if cand.origin == Origin::Base {
-                    return Ok(None);
-                }
-                active.retain(|&i| cands[i].origin == Origin::Base);
-                continue;
+                return Ok(None);
             }
             ExpandedDecl::Direct {
                 value,
                 raw_var_text,
                 ..
-            } if css_value_contains_var(value) => {
+            } if css_value_contains_var(value) || css_value_contains_attr(value) => {
                 let raw = raw_var_text
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
@@ -942,11 +933,7 @@ fn winning_candidate_var_raw(
                             continue;
                         }
                         Some(CssValue::Wide(CssWideKeyword::Revert)) => {
-                            if cand.origin == Origin::Base {
-                                return Ok(None);
-                            }
-                            active.retain(|&i| cands[i].origin == Origin::Base);
-                            continue;
+                            return Ok(None);
                         }
                         _ => {}
                     }
@@ -980,11 +967,7 @@ fn winning_candidate_var_raw(
                             continue;
                         }
                         CssValue::Wide(CssWideKeyword::Revert) => {
-                            if cand.origin == Origin::Base {
-                                return Ok(None);
-                            }
-                            active.retain(|&i| cands[i].origin == Origin::Base);
-                            continue;
+                            return Ok(None);
                         }
                         _ => {}
                     }
@@ -1043,11 +1026,8 @@ fn eval_physical_slot(
                     continue;
                 }
                 CssWideKeyword::Revert => {
-                    if cand.origin == Origin::Base {
-                        break;
-                    }
-                    active.retain(|&i| cands[i].origin == Origin::Base);
-                    continue;
+                    // 四档 Origin 均属 Author 原点：revert 回滚整组 Author 候选至继承/初始值。
+                    break;
                 }
                 _ => {
                     chosen = Some((idx, Some(CssValue::Wide(*kw))));
@@ -1061,9 +1041,7 @@ fn eval_physical_slot(
                 raw_var_text,
                 ..
             } => {
-                if css_value_contains_var(value)
-                    || (prop == StandardProperty::Content && css_value_contains_attr(value))
-                {
+                if css_value_contains_var(value) || css_value_contains_attr(value) {
                     let raw = raw_var_text
                         .clone()
                         .unwrap_or_else(|| serialize_css_value_raw(value));
@@ -1088,6 +1066,7 @@ fn eval_physical_slot(
                         Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
                             (matches!(v, CssValue::Wide(_))
                                 || (!value_contains_var(v)
+                                    && !css_value_contains_attr(v)
                                     && is_valid_physical_longhand(prop, v, Some(&sub))))
                                 && env
                                     .capability
@@ -1143,11 +1122,7 @@ fn eval_physical_slot(
             continue;
         }
         if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {
-            if cand.origin == Origin::Base {
-                break;
-            }
-            active.retain(|&i| cands[i].origin == Origin::Base);
-            continue;
+            break;
         }
         chosen = Some((idx, resolved));
         break;
@@ -1263,7 +1238,7 @@ fn eval_physical_slot(
                 if prop == StandardProperty::Color {
                     let is_direct_current_color = matches!(
                         val,
-                        CssValue::Color(CssColor::CurrentColor)
+                        CssValue::Color(CssColor::CurrentColor(_))
                     ) || matches!(val, CssValue::Ident(ref s) if s.eq_ignore_ascii_case("currentcolor"));
                     if is_direct_current_color {
                         current_color_props.insert(prop);

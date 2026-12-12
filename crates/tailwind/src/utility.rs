@@ -448,25 +448,25 @@ pub(crate) fn compoundable_at_rule_params(selector: &str) -> Option<&str> {
     matches!(name, "@media" | "@supports" | "@container").then_some(params)
 }
 
-fn variant_contains_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
-    match v {
-        Variant::Static { root } => root == "hover" && lookup.is_builtin_static("hover"),
-        Variant::Compound { variant, .. } => variant_contains_hover(variant, lookup),
-        _ => false,
-    }
-}
-
 /// 对应 Tailwind 4.3.5 双分支 `not-hover` 限制：凡内层包含内建 `not(...hover...)` 的复合链，
 /// 不得再被任何外层复合变体（`group`/`peer`/`has`/`in`/`not`）包裹；若 `hover` 已被
 /// `--breakpoint-hover` 或自定义静态变体覆写，则不再触发此双分支限制。
-pub(crate) fn variant_has_not_over_hover(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
-    match v {
-        Variant::Compound { root, variant, .. } => {
-            (root == "not" && variant_contains_hover(variant, lookup))
-                || variant_has_not_over_hover(variant, lookup)
+pub(crate) fn variant_has_not_over_hover(
+    mut v: &Variant,
+    lookup: VariantThresholdLookup<'_>,
+) -> bool {
+    let mut saw_not = false;
+    while let Variant::Compound { root, variant, .. } = v {
+        if root == "not" {
+            saw_not = true;
         }
-        _ => false,
+        v = variant.as_ref();
     }
+    saw_not
+        && matches!(
+            v,
+            Variant::Static { root } if root == "hover" && lookup.is_builtin_static("hover")
+        )
 }
 
 /// 对应 Tailwind 4.3.5 `not` 复合变体对逗号分隔 `@media`/`@supports`/`@container` 查询的拒绝规则
@@ -502,7 +502,10 @@ pub(crate) fn not_rejects_comma_at_rule(root: &str, inner: &Variant) -> bool {
 /// 内建静态变体（如 `before`/`after`/`backdrop`）会被同名 `--breakpoint-*` 覆写为 `@media` 断点并参与复合，
 /// 断点组之后注册的 `starting` 等始终保留内建语义；遗留单冒号伪元素（`:before`/`:after`/`:first-line`/`:first-letter`）
 /// 与 Tailwind 一致留待 `CapabilityMatrix::CURRENT` 由 `zenui_css::selector` 闭默认拒绝。
-pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
+pub(crate) fn variant_cannot_compound(mut v: &Variant, lookup: VariantThresholdLookup<'_>) -> bool {
+    while let Variant::Compound { variant, .. } = v {
+        v = variant.as_ref();
+    }
     match v {
         Variant::Static { root } => {
             lookup.is_builtin_static(root)
@@ -533,23 +536,29 @@ pub(crate) fn variant_cannot_compound(v: &Variant, lookup: VariantThresholdLooku
                 )
                 .is_ok_and(|list| selector_list_has_pseudo_element(&list))
         }
-        Variant::Compound { variant, .. } => variant_cannot_compound(variant, lookup),
-        Variant::Functional { .. } => false,
+        Variant::Compound { .. } | Variant::Functional { .. } => false,
     }
 }
 
-fn variant_compound_depth(v: &Variant) -> usize {
-    match v {
-        Variant::Compound { variant, .. } => 1 + variant_compound_depth(variant),
-        _ => 0,
+fn variant_compound_depth(mut v: &Variant) -> usize {
+    let mut depth = 0usize;
+    while let Variant::Compound { variant, .. } = v {
+        depth += 1;
+        v = variant.as_ref();
     }
+    depth
 }
 
-fn variant_uses_root(v: &Variant, name: &str) -> bool {
+fn variant_uses_root(mut v: &Variant, name: &str) -> bool {
+    while let Variant::Compound { root, variant, .. } = v {
+        if root == name {
+            return true;
+        }
+        v = variant.as_ref();
+    }
     match v {
         Variant::Static { root } | Variant::Functional { root, .. } => root == name,
-        Variant::Compound { root, variant, .. } => root == name || variant_uses_root(variant, name),
-        Variant::Arbitrary { .. } => false,
+        Variant::Compound { .. } | Variant::Arbitrary { .. } => false,
     }
 }
 

@@ -37,11 +37,25 @@ fn parses_hex_system_and_current_color() {
     assert_eq!(parse_hex_color("11223380"), Some([0x11, 0x22, 0x33, 0x80]));
     assert_eq!(
         parse_value("currentColor").unwrap(),
-        CssValue::Color(CssColor::CurrentColor)
+        CssValue::Color(CssColor::CurrentColor(Some(Box::from("currentColor"))))
+    );
+    assert_eq!(
+        parse_value("currentcolor").unwrap(),
+        CssValue::Color(CssColor::CurrentColor(None))
     );
     assert_eq!(
         parse_value("CanvasText").unwrap(),
-        CssValue::Color(CssColor::System(SystemColor::CanvasText))
+        CssValue::Color(CssColor::System {
+            color: SystemColor::CanvasText,
+            raw: Some(Box::from("CanvasText")),
+        })
+    );
+    assert_eq!(
+        parse_value("canvastext").unwrap(),
+        CssValue::Color(CssColor::System {
+            color: SystemColor::CanvasText,
+            raw: None,
+        })
     );
 }
 

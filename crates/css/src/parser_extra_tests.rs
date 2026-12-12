@@ -214,3 +214,95 @@ fn container_orientation_and_aspect_ratio_parse_in_full_cascade_only() {
         );
     }
 }
+
+#[test]
+fn full_cascade_drops_malformed_subst_decls_and_preserves_color_ident_case() {
+    use crate::parser::{ParsedRule, parse_inline_style, parse_inline_style_full_cascade};
+    use crate::value::{CssColor, CssValue, parse_value, validate_declaration_value_str};
+
+    let sheet = parse_stylesheet(
+        r#"
+        .box {
+            --ok: 10px;
+            --v: var(--ok, attr());
+            width: 20px;
+            width: var(--ok, attr());
+            content: "prev";
+            content: var(--ok, attr(123));
+            margin: attr(data-m, 10px 20px);
+            padding: attr(data-ok, "a", "b");
+        }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("malformed substitution declarations must be dropped per-declaration in FullCascade");
+    let [ParsedRule::Style { declarations, .. }] = sheet.rules.as_slice() else {
+        panic!("expected single style rule");
+    };
+    let props: Vec<&str> = declarations.iter().map(|d| d.property.as_str()).collect();
+    assert_eq!(props, vec!["--ok", "width", "content", "margin", "padding"]);
+
+    // 严格模式（`parse_inline_style` / `Restricted`）继续返回 `Err`。
+    assert!(parse_inline_style("width: var(--ok, attr())").is_err());
+    assert!(parse_inline_style("--v: var(--ok, attr())").is_err());
+    assert!(parse_inline_style("--v: attr(data-x, var())").is_err());
+    let fc_inline = parse_inline_style_full_cascade("width: 20px; width: var(--ok, attr());")
+        .expect("FullCascade inline drops malformed substitution declaration");
+    assert_eq!(fc_inline.len(), 1);
+    assert_eq!(fc_inline[0].raw_value, "20px");
+
+    // 统一 `<declaration-value>` 校验器覆盖 `var()` 与 CSS Values 5 `attr()`。
+    for ok in [
+        "",
+        " ",
+        "10px !important",
+        "!important",
+        "attr(data-x)",
+        "attr(data-x, )",
+        "attr(data-x, 1, 2, 3)",
+        "attr(data-x px, 10px)",
+        "attr(data-x %, 50%)",
+        "attr(data-x type(<length> | <percentage>), 10px)",
+        "attr(data-x type(*))",
+        "attr(data-x type(foo))",
+    ] {
+        assert!(
+            validate_declaration_value_str(ok, true, true).is_ok(),
+            "expected `{ok}` to be valid declaration value"
+        );
+    }
+    for bad in [
+        "!",
+        "var()",
+        "attr()",
+        "var(--ok, attr())",
+        "attr(data-ok, var())",
+        "attr(data-x a b)",
+        "attr(data-x type(<bogus>))",
+        "attr(data-x type())",
+        "attr(data-x, 10px !important)",
+    ] {
+        assert!(
+            validate_declaration_value_str(bad, true, true).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+
+    // 颜色标识符保留原始 ASCII 大小写供非纯色属性 `<custom-ident>` 无损读取。
+    for (raw, expected) in [
+        ("Red", "Red"),
+        ("red", "red"),
+        ("Field", "Field"),
+        ("field", "field"),
+        ("CurrentColor", "CurrentColor"),
+    ] {
+        let CssValue::Color(c) = parse_value(raw).unwrap() else {
+            panic!("expected color for `{raw}`");
+        };
+        assert_eq!(c.ident_text(), Some(expected));
+        assert!(matches!(
+            c,
+            CssColor::Named { .. } | CssColor::System { .. } | CssColor::CurrentColor(_)
+        ));
+    }
+}

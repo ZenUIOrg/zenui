@@ -599,8 +599,9 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         }
         if matches!(
             item,
-            CssValue::Color(CssColor::Named { .. } | CssColor::System(_) | CssColor::CurrentColor)
-                | CssValue::String(_)
+            CssValue::Color(
+                CssColor::Named { .. } | CssColor::System { .. } | CssColor::CurrentColor(_),
+            ) | CssValue::String(_)
         ) && !saw_name
         {
             saw_name = true;

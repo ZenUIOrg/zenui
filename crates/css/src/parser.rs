@@ -21,16 +21,18 @@ use crate::selector::{
     SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
 };
 use crate::value::{
-    CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens, validate_declaration_value_tokens,
+    CssValue, ListSeparator, MAX_VALUE_DEPTH, is_recoverable_subst_error, parse_value_tokens,
+    tokens_contain_attr, validate_declaration_value_tokens,
 };
 
 /// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
 pub const MAX_BLOCK_DEPTH: usize = 32;
 
-/// 声明列表解析模式（控制 `!important` 与 `@property initial-value` 的任意记号流准入）。
+/// 声明列表解析模式（控制 `!important`、`FullCascade` 容错与 `@property initial-value` 的记号流准入）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclListMode {
     Style,
+    StyleFullCascade,
     Keyframes,
     PropertyRule,
 }
@@ -187,6 +189,18 @@ impl SheetBuilder {
 pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
     let tokens = tokenize(input)?;
     parse_declaration_list(input, &tokens, DeclListMode::Style)
+}
+
+/// 按 `FullCascade` 参考容错语义解析 inline `style="…"` 声明列表：
+/// 单条含畸形 `var()` / `attr()` 替换语法的声明按 CSS 规范丢弃而不中止整条列表，
+/// 结构性语法错误（未闭合括号、嵌套超限、顶层 `!` 等）仍显式返回错误。
+///
+/// # Errors
+///
+/// 词法非法、缺少 `:`、未闭合括号、嵌套超限或出现非法块结构时返回 [`ParseError`]。
+pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
+    let tokens = tokenize(input)?;
+    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
 }
 
 /// 解析 CSS 样式表文本。
@@ -599,7 +613,7 @@ fn parse_style_block_with_nesting(
             return Ok(());
         }
         let decl_offset = own_tokens[0].span.offset;
-        let declarations = parse_declaration_list(src, own_tokens, DeclListMode::Style)?;
+        let declarations = parse_declaration_list(src, own_tokens, DeclListMode::StyleFullCascade)?;
         own_tokens.clear();
         if !declarations.is_empty()
             && let Some(ref sel) = emittable
@@ -1152,11 +1166,12 @@ fn parse_declaration_list(
             continue;
         };
         // 保留尾部空白供自定义属性区分 `--x:;`（空）与 `--x: ;`（单空格记号）。
-        out.push(parse_single_declaration(
-            src,
-            &raw_slice[first_non_ws..],
-            mode,
-        )?);
+        match parse_single_declaration(src, &raw_slice[first_non_ws..], mode) {
+            Ok(decl) => out.push(decl),
+            Err(err)
+                if mode == DeclListMode::StyleFullCascade && is_recoverable_subst_error(&err) => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(out)
 }
@@ -1166,7 +1181,7 @@ fn parse_single_declaration(
     tokens: &[SpannedToken],
     mode: DeclListMode,
 ) -> Result<ParsedDeclaration, ParseError> {
-    let allow_important = mode == DeclListMode::Style;
+    let allow_important = matches!(mode, DeclListMode::Style | DeclListMode::StyleFullCascade);
     let Some(SpannedToken {
         token: CssToken::Ident(prop),
         span: prop_span,
@@ -1273,16 +1288,20 @@ fn parse_single_declaration(
     let is_property_initial_value =
         mode == DeclListMode::PropertyRule && property == "initial-value";
     if is_property_initial_value {
-        // CSS Properties & Values Level 1：`@property` 的 `initial-value` 必须计算独立，禁止包含 `var()`，
+        // CSS Properties & Values Level 1：`@property` 的 `initial-value` 必须计算独立，禁止包含 `var()`/`attr()`，
         // 同时允许合法任意 `<declaration-value>` 记号流。
         validate_declaration_value_tokens(value_tokens, 0, false)?;
+    } else if allow_raw_value {
+        // 自定义属性始终按 `<declaration-value>` 递归校验嵌套 `var()` 与 `attr()` 语法。
+        validate_declaration_value_tokens(value_tokens, 0, true)?;
     }
     let value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
         Err(_) if allow_raw_value => {
-            if !is_property_initial_value {
-                validate_declaration_value_tokens(value_tokens, 0, true)?;
-            }
+            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
+        }
+        Err(_) if mode == DeclListMode::StyleFullCascade && tokens_contain_attr(value_tokens) => {
+            validate_declaration_value_tokens(value_tokens, 0, true)?;
             CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
         }
         Err(err) => return Err(err),

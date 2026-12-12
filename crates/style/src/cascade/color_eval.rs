@@ -52,8 +52,8 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
     match color {
         CssColor::Hex(rgba) => Some(EvaluatedColor::from_rgba8(ColorRgba(*rgba))),
         CssColor::Named { rgba, .. } => Some(EvaluatedColor::from_rgba8(ColorRgba(*rgba))),
-        CssColor::CurrentColor => Some(ctx.current_color),
-        CssColor::System(sys) => {
+        CssColor::CurrentColor(_) => Some(ctx.current_color),
+        CssColor::System { color: sys, .. } => {
             let cs = CascadeSystemColor::from_css(*sys);
             Some(EvaluatedColor::System(cs, ctx.system_colors.get(cs)))
         }

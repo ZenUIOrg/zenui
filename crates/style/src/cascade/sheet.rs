@@ -837,13 +837,25 @@ impl SheetBuilder {
         let mut out = Vec::with_capacity(parsed.len());
         for decl in parsed {
             if self.ignore_unknown_standard_props {
-                let lower = decl.property.to_ascii_lowercase();
-                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                    && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-                {
-                    // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
-                    // 避免其遮蔽低优先级合法声明或误走 IACVT。
-                    continue;
+                if PropertyId::is_valid_custom_name(&decl.property) {
+                    if zenui_css::value::validate_declaration_value_str(
+                        &decl.raw_value,
+                        false,
+                        true,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                } else {
+                    let lower = decl.property.to_ascii_lowercase();
+                    if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                        && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
+                    {
+                        // FullCascade 模式下按 CSS Cascade 5 级联前过滤非法静态字面量声明，
+                        // 避免其遮蔽低优先级合法声明或误走 IACVT。
+                        continue;
+                    }
                 }
             }
             match Decl::try_from_parsed(decl) {

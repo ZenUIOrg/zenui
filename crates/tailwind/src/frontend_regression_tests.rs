@@ -628,3 +628,143 @@ fn regression_tests_for_ordering_parsing_utilities_and_settings_card() {
         );
     }
 }
+
+#[test]
+fn container_name_preserves_color_collision_casing_and_order_types_resist_dos() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    use zenui_style::cascade::{
+        CapabilityMatrix, ContainerTypeFact, ElementTree, Environment, Facts, FixedPx, Inherited,
+        LengthPercentage, NodeFacts, Resolve, StyleLayers, ThemeVars,
+    };
+
+    use crate::order::{AstNode, Variant, VariantMask, VariantRegistry, compute_property_sort};
+
+    // 1. Tailwind `@container/Field` 与 `@md/Field:p-4` 在大小写敏感容器匹配下端到端贯通。
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates_checked(
+            &["@container/Field", "@md/Field:p-4", "@md/field:p-8"],
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap();
+    let mut theme_vars = ThemeVars::new();
+    theme_vars.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme_vars),
+        ..Environment::new()
+    };
+    let layers = StyleLayers {
+        utilities: &[&lowered.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let host_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("@container/Field")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(host_tr.style.props.container_name.as_deref(), Some("Field"));
+
+    let mut tree = ElementTree::new();
+    let host_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::InlineSize,
+                vec![
+                    host_tr
+                        .style
+                        .props
+                        .container_name
+                        .clone()
+                        .unwrap()
+                        .to_string(),
+                ],
+                Some((FixedPx::from_px_i32(500), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .unwrap();
+    let child_id = tree
+        .add_node(
+            Some(host_id),
+            NodeFacts::new("div")
+                .with_class("@md/Field:p-4")
+                .with_class("@md/field:p-8"),
+        )
+        .unwrap();
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(tree), child_id),
+        &Inherited::from_parent(&host_tr.style),
+        Some(&host_tr.style),
+        &env,
+    )
+    .unwrap();
+    // `@md/Field:p-4` 命中（`16px`），大小写不匹配的 `@md/field:p-8`（`32px`）不命中。
+    assert_eq!(
+        child_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 2. 100,000 层程序化 `Variant::Compound` 的 `compare`、`==`、`Hash`、`Debug`、`Drop` 均 O(1) 栈安全。
+    let build_deep_variant = || {
+        let mut v = Variant::Static {
+            root: "hover".to_owned(),
+        };
+        for _ in 0..100_000 {
+            v = Variant::Compound {
+                root: "group".to_owned(),
+                variant: Arc::new(v),
+                modifier: None,
+            };
+        }
+        v
+    };
+    let va = build_deep_variant();
+    let vb = build_deep_variant();
+    let reg = VariantRegistry::new();
+    assert_eq!(reg.compare(Some(&va), Some(&va)), 0);
+    let _ = reg.compare(Some(&va), Some(&vb));
+    assert_eq!(va, vb);
+    let mut ha = DefaultHasher::new();
+    let mut hb = DefaultHasher::new();
+    va.hash(&mut ha);
+    vb.hash(&mut hb);
+    assert_eq!(ha.finish(), hb.finish());
+    assert!(!format!("{va:?}").is_empty());
+    drop(va);
+    drop(vb);
+
+    // 3. 100,000 层程序化 `AstNode` 的 `==`、`Clone`、`Debug`、`compute_property_sort`、`Drop` 均 O(1) 栈安全。
+    let mut node = AstNode::decl("color", "red");
+    for _ in 0..100_000 {
+        node = AstNode::rule("&", vec![node]);
+    }
+    let cloned = node.clone();
+    assert_eq!(node, cloned);
+    assert_eq!(compute_property_sort(std::slice::from_ref(&node)).count, 1);
+    assert!(!format!("{node:?}").is_empty());
+    drop(cloned);
+    drop(node);
+
+    // 4. `VariantMask::set_bit(usize::MAX)` 稀疏存储无 panic / OOM，保持严格 BigInt 序。
+    let empty = VariantMask::empty();
+    let mut m0 = VariantMask::empty();
+    m0.set_bit(0);
+    let mut m_prev = VariantMask::empty();
+    m_prev.set_bit(usize::MAX - 1);
+    let mut m_max = VariantMask::empty();
+    m_max.set_bit(usize::MAX);
+    let mut m_max_dup = m_max.clone();
+    m_max_dup.set_bit(usize::MAX);
+    assert_eq!(m_max, m_max_dup);
+    assert!(empty < m0);
+    assert!(m0 < m_prev);
+    assert!(m_prev < m_max);
+    assert!(!m_max.is_zero());
+}

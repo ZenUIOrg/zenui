@@ -58,9 +58,9 @@ fn dummy_color_ctx() -> ColorEvalCtx {
     }
 }
 
-/// 检查值 AST 中是否包含延迟 `var()` 代换（与 `css_value_contains_var` 严格一致）。
+/// 检查值 AST 中是否包含延迟 `var()` 或 `attr()` 代换。
 pub(crate) fn value_has_substitution(value: &CssValue) -> bool {
-    value_contains_var(value)
+    value_contains_var(value) || super::value::css_value_contains_attr(value)
 }
 
 fn contains_malformed_var_fn(value: &CssValue) -> bool {
@@ -88,7 +88,11 @@ pub(crate) fn is_valid_full_cascade_decl(
     if matches!(value, CssValue::Wide(_)) {
         return true;
     }
-    if contains_malformed_var_fn(value) {
+    if contains_malformed_var_fn(value)
+        || raw_value.is_some_and(|r| {
+            zenui_css::value::validate_declaration_value_str(r, false, true).is_err()
+        })
+    {
         return false;
     }
     if value_has_substitution(value) {
@@ -1287,51 +1291,6 @@ pub(crate) fn is_valid_physical_longhand(
     }
 }
 
-fn is_valid_content_attr_fallback(fb: &CssValue, depth: usize) -> bool {
-    match fb {
-        CssValue::String(_) | CssValue::Empty | CssValue::Wide(_) => true,
-        CssValue::Function { .. } => is_valid_content_attr_fn(fb, depth),
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => {
-            !items.is_empty()
-                && items.iter().all(|item| {
-                    matches!(item, CssValue::String(_)) || is_valid_content_attr_fn(item, depth)
-                })
-        }
-        _ => false,
-    }
-}
-
-fn is_valid_content_attr_fn(v: &CssValue, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    if !name.eq_ignore_ascii_case("attr") || args.is_empty() || args.len() > 2 {
-        return false;
-    }
-    let first_ok = match &args[0] {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => matches!(
-            items.as_slice(),
-            [name_tok, ty_tok]
-                if super::value::extract_ident_text(name_tok).is_some()
-                    && super::value::extract_ident_text(ty_tok).is_some()
-        ),
-        other => super::value::extract_ident_text(other).is_some(),
-    };
-    let second_ok = args
-        .get(1)
-        .is_none_or(|fb| is_valid_content_attr_fallback(fb, depth + 1));
-    first_ok && second_ok
-}
-
 fn is_valid_counter_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
@@ -1398,7 +1357,6 @@ fn is_valid_content(v: &CssValue) -> bool {
                     "no-close-quote",
                 ],
             )
-            || is_valid_content_attr_fn(i, 0)
             || is_valid_counter_fn(i)
             || is_full_cascade_image_value(i)
     });
@@ -1406,10 +1364,7 @@ fn is_valid_content(v: &CssValue) -> bool {
         return false;
     }
     alt_items.is_none_or(|alts| {
-        alts.iter().all(|i| {
-            matches!(i, CssValue::String(_))
-                || is_valid_content_attr_fn(i, 0)
-                || is_valid_counter_fn(i)
-        })
+        alts.iter()
+            .all(|i| matches!(i, CssValue::String(_)) || is_valid_counter_fn(i))
     })
 }

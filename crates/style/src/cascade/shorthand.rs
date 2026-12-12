@@ -266,7 +266,7 @@ pub(crate) fn expand_to_physical(
             })
             .collect();
     }
-    if css_value_contains_var(value) {
+    if css_value_contains_var(value) || super::value::css_value_contains_attr(value) {
         let raw = raw_var_text
             .map(str::to_owned)
             .unwrap_or_else(|| serialize_css_value_raw(value));
@@ -310,7 +310,7 @@ pub(crate) fn expand_shorthand_after_var(
                 .collect(),
         );
     }
-    if value_contains_var(&val) {
+    if value_contains_var(&val) || super::value::css_value_contains_attr(&val) {
         return None;
     }
     capability

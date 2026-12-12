@@ -8,9 +8,8 @@ use zenui_css::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
     MediaQueryList, MediaType, RangeOp, SupportsCondition,
 };
-use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::parser::{RuleCondition, parse_inline_style};
-use zenui_css::value::CssValue;
+use zenui_css::value::{CssValue, validate_declaration_value_str};
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::{CapabilityMatrix, CapabilityProfile};
@@ -105,78 +104,36 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
     })
 }
 
+/// 按 CSS Conditional Rules Level 3 校验引擎对单条声明的真实支持：
+/// 自定义属性按 `<declaration-value>` 递归校验平衡分隔符及 `var()`/`attr()`；
+/// 标准属性仅对本引擎 `StandardProperty` 中已实现且能被接受的声明返回 `true`，
+/// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
 fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
     let prop_trimmed = property.trim();
     if prop_trimmed.is_empty() {
         return false;
     }
     // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
-    // 只需词法合法且分隔符配对平衡、无顶层分号。
+    // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法。
     if PropertyId::is_valid_custom_name(prop_trimmed) {
-        return is_balanced_custom_value(value);
+        return validate_declaration_value_str(value, true, true).is_ok();
     }
     let val_trimmed = value.trim();
     if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
         return false;
     }
-    let decl_text = format!("{prop_trimmed}: {val_trimmed}");
-    let Ok(parsed) = parse_inline_style(&decl_text) else {
-        return false;
-    };
-    let [decl] = parsed.as_slice() else {
-        return false;
-    };
-    let lower = decl.property.to_ascii_lowercase();
+    let lower = prop_trimmed.to_ascii_lowercase();
     let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
         return false;
     };
-    is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-}
-
-fn is_balanced_custom_value(raw: &str) -> bool {
-    let Ok(tokens) = tokenize(raw) else {
-        return false;
-    };
-    let mut slice = tokens.as_slice();
-    while matches!(slice.first().map(|t| &t.token), Some(CssToken::Whitespace)) {
-        slice = &slice[1..];
-    }
-    while matches!(slice.last().map(|t| &t.token), Some(CssToken::Whitespace)) {
-        slice = &slice[..slice.len() - 1];
-    }
-    // CSS Syntax 3：允许尾部 `!important`，但禁止其它顶层 `!` 或 `;`。
-    if slice.len() >= 2
-        && matches!(&slice[slice.len() - 1].token, CssToken::Ident(kw) if kw.eq_ignore_ascii_case("important"))
+    let decl_text = format!("{prop_trimmed}: {val_trimmed}");
+    if let Ok(parsed) = parse_inline_style(&decl_text)
+        && let [decl] = parsed.as_slice()
     {
-        let mut bang_idx = slice.len() - 2;
-        while bang_idx > 0 && matches!(slice[bang_idx].token, CssToken::Whitespace) {
-            bang_idx -= 1;
-        }
-        if matches!(slice[bang_idx].token, CssToken::Delim('!')) {
-            slice = &slice[..bang_idx];
-        }
+        return is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value));
     }
-    let mut stack: Vec<u8> = Vec::new();
-    for tok in slice {
-        match tok.token {
-            CssToken::Semicolon | CssToken::Delim('!') if stack.is_empty() => return false,
-            CssToken::Function(_) | CssToken::LeftParen => stack.push(b')'),
-            CssToken::LeftBracket => stack.push(b']'),
-            CssToken::LeftBrace => stack.push(b'}'),
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                let expected = match tok.token {
-                    CssToken::RightParen => b')',
-                    CssToken::RightBracket => b']',
-                    _ => b'}',
-                };
-                if stack.pop() != Some(expected) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    stack.is_empty()
+    super::resolve_var::has_real_attr_token(val_trimmed)
+        && validate_declaration_value_str(val_trimmed, true, true).is_ok()
 }
 
 fn eval_media_query_list(list: &MediaQueryList, env: &Environment) -> bool {

@@ -560,7 +560,60 @@ pub enum Value {
     CustomRaw(ValuePoolId),
 }
 
+fn is_color_only_property(prop: StandardProperty) -> bool {
+    use StandardProperty as P;
+    matches!(
+        prop,
+        P::Color
+            | P::BackgroundColor
+            | P::BorderColor
+            | P::BorderInlineColor
+            | P::BorderBlockColor
+            | P::BorderInlineStartColor
+            | P::BorderInlineEndColor
+            | P::BorderBlockStartColor
+            | P::BorderBlockEndColor
+            | P::BorderTopColor
+            | P::BorderRightColor
+            | P::BorderBottomColor
+            | P::BorderLeftColor
+            | P::OutlineColor
+            | P::TextDecorationColor
+            | P::AccentColor
+            | P::CaretColor
+            | P::Fill
+            | P::Stroke
+            | P::ScrollbarColor
+    )
+}
+
 impl Value {
+    pub(crate) fn try_from_css_for_prop(
+        prop: StandardProperty,
+        css: &CssValue,
+        raw_value: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        if is_color_only_property(prop) {
+            match css {
+                CssValue::Color(CssColor::Named { name, .. }) => {
+                    if let Some(id) = NamedColorId::from_name(name) {
+                        return Ok(Self::Color(CompactColor::Named(id)));
+                    }
+                }
+                CssValue::Color(CssColor::CurrentColor(_)) => {
+                    return Ok(Self::Color(CompactColor::CurrentColor));
+                }
+                CssValue::Color(CssColor::System { color, .. }) => {
+                    return Ok(Self::Color(CompactColor::System(
+                        CascadeSystemColor::from_css(*color),
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Self::try_from_css_with_raw(css, raw_value)
+    }
+
     pub(crate) fn try_from_css_with_raw(
         css: &CssValue,
         raw_value: Option<&str>,
@@ -576,8 +629,8 @@ impl Value {
                         c,
                         CssColor::Hex(_)
                             | CssColor::Named { .. }
-                            | CssColor::CurrentColor
-                            | CssColor::System(_)
+                            | CssColor::CurrentColor(_)
+                            | CssColor::System { .. }
                     ) =>
             {
                 Ok(Self::Complex(intern_css_value(css, raw_opt)?))
@@ -633,17 +686,21 @@ impl Value {
                 }
             }
             CssValue::Color(CssColor::Hex(rgba)) => Ok(Self::Color(CompactColor::Srgba(*rgba))),
-            CssValue::Color(CssColor::Named { name, .. }) => {
+            CssValue::Color(CssColor::Named {
+                name, raw: None, ..
+            }) => {
                 if let Some(id) = NamedColorId::from_name(name) {
                     Ok(Self::Color(CompactColor::Named(id)))
                 } else {
                     Ok(Self::Complex(intern_css_value(css, None)?))
                 }
             }
-            CssValue::Color(CssColor::CurrentColor) => Ok(Self::Color(CompactColor::CurrentColor)),
-            CssValue::Color(CssColor::System(sys)) => Ok(Self::Color(CompactColor::System(
-                CascadeSystemColor::from_css(*sys),
-            ))),
+            CssValue::Color(CssColor::CurrentColor(None)) => {
+                Ok(Self::Color(CompactColor::CurrentColor))
+            }
+            CssValue::Color(CssColor::System { color, raw: None }) => Ok(Self::Color(
+                CompactColor::System(CascadeSystemColor::from_css(*color)),
+            )),
             CssValue::Color(_) => Ok(Self::Complex(intern_css_value(css, None)?)),
             CssValue::Ratio {
                 numerator,
@@ -740,11 +797,15 @@ impl Value {
             Self::Color(CompactColor::Named(id)) => CssValue::Color(CssColor::Named {
                 name: id.as_str(),
                 rgba: id.rgba(),
+                raw: None,
             }),
-            Self::Color(CompactColor::CurrentColor) => CssValue::Color(CssColor::CurrentColor),
-            Self::Color(CompactColor::System(sys)) => {
-                CssValue::Color(CssColor::System(sys.to_css()))
+            Self::Color(CompactColor::CurrentColor) => {
+                CssValue::Color(CssColor::CurrentColor(None))
             }
+            Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System {
+                color: sys.to_css(),
+                raw: None,
+            }),
             Self::Ratio(n, d) => CssValue::Ratio {
                 numerator: f64::from(n.to_f32()),
                 denominator: f64::from(d.to_f32()),
@@ -816,10 +877,9 @@ impl Decl {
             };
             Some(std_prop)
         };
-        let value = if std_prop.is_none() {
-            Value::try_from_custom(&decl.value, &decl.raw_value)?
-        } else {
-            Value::try_from_css_with_raw(&decl.value, Some(&decl.raw_value))?
+        let value = match std_prop {
+            None => Value::try_from_custom(&decl.value, &decl.raw_value)?,
+            Some(prop) => Value::try_from_css_for_prop(prop, &decl.value, Some(&decl.raw_value))?,
         };
         let property = match std_prop {
             Some(p) => PropertyId::Standard(p),
@@ -862,140 +922,10 @@ impl PoolEntry {
     }
 }
 
-pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
-    match val {
-        CssValue::Var { .. } => true,
-        CssValue::Calc(expr) => calc_expr_contains_var(expr),
-        CssValue::Color(c) => match c {
-            CssColor::Rgb { r, g, b, alpha } => {
-                css_value_contains_var(r)
-                    || css_value_contains_var(g)
-                    || css_value_contains_var(b)
-                    || alpha.as_deref().is_some_and(css_value_contains_var)
-            }
-            CssColor::Hsl { h, s, l, alpha } => {
-                css_value_contains_var(h)
-                    || css_value_contains_var(s)
-                    || css_value_contains_var(l)
-                    || alpha.as_deref().is_some_and(css_value_contains_var)
-            }
-            CssColor::Oklch { l, c, h, alpha } => {
-                css_value_contains_var(l)
-                    || css_value_contains_var(c)
-                    || css_value_contains_var(h)
-                    || alpha.as_deref().is_some_and(css_value_contains_var)
-            }
-            CssColor::ColorMix { left, right, .. } => {
-                css_value_contains_var(&left.color)
-                    || left.percentage.as_ref().is_some_and(css_value_contains_var)
-                    || css_value_contains_var(&right.color)
-                    || right
-                        .percentage
-                        .as_ref()
-                        .is_some_and(css_value_contains_var)
-            }
-            _ => false,
-        },
-        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
-            args.iter().any(css_value_contains_var)
-        }
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            css_value_contains_var(inner)
-        }
-        CssValue::RawTokens(raw) => raw.to_ascii_lowercase().contains("var("),
-        _ => false,
-    }
-}
-
-/// 递归检测解析后的 [`CssValue`] 是否包含 `attr(...)` 函数调用。
-pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
-    match val {
-        CssValue::Function { name, args } => {
-            name.eq_ignore_ascii_case("attr") || args.iter().any(css_value_contains_attr)
-        }
-        CssValue::List { items, .. } => items.iter().any(css_value_contains_attr),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            css_value_contains_attr(inner)
-        }
-        CssValue::RawTokens(raw) => super::resolve_var::contains_attr_call_ascii(raw),
-        _ => false,
-    }
-}
-
-/// 将 CSS Color 4 系统色枚举映射为全小写标准 CSS 关键字名。
-pub(crate) const fn system_color_css_lower(sys: zenui_css::value::SystemColor) -> &'static str {
-    use zenui_css::value::SystemColor as S;
-    match sys {
-        S::Canvas => "canvas",
-        S::CanvasText => "canvastext",
-        S::LinkText => "linktext",
-        S::VisitedText => "visitedtext",
-        S::ActiveText => "activetext",
-        S::ButtonFace => "buttonface",
-        S::ButtonText => "buttontext",
-        S::ButtonBorder => "buttonborder",
-        S::Field => "field",
-        S::FieldText => "fieldtext",
-        S::Highlight => "highlight",
-        S::HighlightText => "highlighttext",
-        S::SelectedItem => "selecteditem",
-        S::SelectedItemText => "selecteditemtext",
-        S::Mark => "mark",
-        S::MarkText => "marktext",
-        S::GrayText => "graytext",
-        S::AccentColor => "accentcolor",
-        S::AccentColorText => "accentcolortext",
-    }
-}
-
-/// 从属性无关值解析器产出的 [`CssValue`] 提取原始标识符文本（还原被提前归类为命名色、
-/// 系统色或 `currentcolor` 的合法标识符，如 `field`、`canvas`、`mark`、`red`、`transparent`）。
-pub(crate) fn extract_ident_text(v: &CssValue) -> Option<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
-    match v {
-        CssValue::Ident(s) => Some(Cow::Borrowed(s.as_str())),
-        CssValue::Color(CssColor::Named { name, .. }) => Some(Cow::Borrowed(*name)),
-        CssValue::Color(CssColor::CurrentColor) => Some(Cow::Borrowed("currentcolor")),
-        CssValue::Color(CssColor::System(sys)) => Some(Cow::Borrowed(system_color_css_lower(*sys))),
-        _ => None,
-    }
-}
-
-/// 提取合法的 CSS `<custom-ident>`（拒绝 CSS 全局关键字、`default` 及属性特定保留字）。
-pub(crate) fn extract_custom_ident_excluding<'a>(
-    v: &'a CssValue,
-    extra_forbidden: &[&str],
-) -> Option<std::borrow::Cow<'a, str>> {
-    let text = extract_ident_text(v)?;
-    let lower = text.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-    ) || extra_forbidden.contains(&lower.as_str())
-    {
-        return None;
-    }
-    Some(text)
-}
-
-fn calc_expr_contains_var(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Neg(a) => calc_expr_contains_var(a),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_expr_contains_var(a) || calc_expr_contains_var(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_expr_contains_var),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_expr_contains_var(a) || calc_expr_contains_var(b) || calc_expr_contains_var(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|a| match a {
-            zenui_css::value::CalcMathArg::Expr(e) => calc_expr_contains_var(e),
-            zenui_css::value::CalcMathArg::Keyword(_) => false,
-        }),
-        _ => false,
-    }
-}
+pub(crate) use super::value_helpers::{
+    css_value_contains_attr, css_value_contains_var, extract_custom_ident_excluding,
+    extract_ident_text,
+};
 
 struct ValuePool {
     by_key: HashMap<String, u32>,
@@ -1251,12 +1181,26 @@ fn encode_color(color: &CssColor, out: &mut String) -> Result<(), DeclInternErro
                 rgba[0], rgba[1], rgba[2], rgba[3]
             );
         }
-        CssColor::Named { name, .. } => {
-            let _ = write!(out, "KN{}:{name};", name.len());
+        CssColor::Named { name, raw, .. } => {
+            let _ = write!(out, "KN{}:{name}", name.len());
+            if let Some(r) = raw {
+                let _ = write!(out, "~{}:{r}", r.len());
+            }
+            out.push(';');
         }
-        CssColor::CurrentColor => out.push_str("KC;"),
-        CssColor::System(sys) => {
-            let _ = write!(out, "KS{sys:?};");
+        CssColor::CurrentColor(raw) => {
+            out.push_str("KC");
+            if let Some(r) = raw {
+                let _ = write!(out, "~{}:{r}", r.len());
+            }
+            out.push(';');
+        }
+        CssColor::System { color, raw } => {
+            let _ = write!(out, "KS{color:?}");
+            if let Some(r) = raw {
+                let _ = write!(out, "~{}:{r}", r.len());
+            }
+            out.push(';');
         }
         CssColor::Rgb { r, g, b, alpha } => {
             out.push_str("KR(");

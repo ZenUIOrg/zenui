@@ -1067,10 +1067,10 @@ pub(crate) fn eval_content_value(
                         parts.push(lit);
                     }
                 }
-                CssValue::Function { name, .. }
+                CssValue::Function { name, args }
                     if matches!(name.to_ascii_lowercase().as_str(), "counter" | "counters") =>
                 {
-                    let raw = serialize_css_value_raw(item);
+                    let raw = format_counter_fn(name, args);
                     tmpl_parts.push(raw.clone());
                     parts.push(raw);
                 }
@@ -1130,6 +1130,30 @@ pub(crate) fn eval_scroll_snap_type(value: &CssValue) -> String {
     parts.join(" ")
 }
 
+fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
+    let fn_lower = name.to_ascii_lowercase();
+    let style_idx = if fn_lower == "counters" { 2 } else { 1 };
+    let mut parts = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        if idx == style_idx
+            && let Some(s) = super::value::extract_ident_text(arg)
+        {
+            let lower = s.to_ascii_lowercase();
+            if lower == "decimal" {
+                continue;
+            }
+            if super::resolve_apply_fx::is_predefined_list_style_keyword(&lower) {
+                parts.push(lower);
+            } else {
+                parts.push(s.into_owned());
+            }
+            continue;
+        }
+        parts.push(serialize_css_value_raw(arg));
+    }
+    format!("{fn_lower}({})", parts.join(", "))
+}
+
 pub(crate) fn format_font_family(value: &CssValue) -> String {
     let items = match value {
         CssValue::List {
@@ -1140,23 +1164,104 @@ pub(crate) fn format_font_family(value: &CssValue) -> String {
     };
     items
         .iter()
-        .map(serialize_css_value_raw)
+        .map(|item| {
+            if let Some(s) = super::value::extract_ident_text(item) {
+                let lower = s.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "serif"
+                        | "sans-serif"
+                        | "monospace"
+                        | "cursive"
+                        | "fantasy"
+                        | "system-ui"
+                        | "ui-serif"
+                        | "ui-sans-serif"
+                        | "ui-monospace"
+                        | "ui-rounded"
+                        | "math"
+                        | "emoji"
+                        | "fangsong"
+                ) {
+                    return lower;
+                }
+            }
+            serialize_css_value_raw(item)
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-pub(crate) fn format_comma_ident_list(value: &CssValue) -> String {
-    match value {
+pub(crate) fn format_will_change(value: &CssValue) -> String {
+    let items = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
             items,
-        } => items
-            .iter()
-            .map(serialize_css_value_raw)
-            .collect::<Vec<_>>()
-            .join(", "),
-        other => serialize_css_value_raw(other),
-    }
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    items
+        .iter()
+        .map(|item| {
+            if let Some(s) = super::value::extract_ident_text(item) {
+                let lower = s.to_ascii_lowercase();
+                if matches!(lower.as_str(), "auto" | "scroll-position" | "contents") {
+                    return lower;
+                }
+                return s.into_owned();
+            }
+            serialize_css_value_raw(item)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn format_transition_property(value: &CssValue) -> String {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    items
+        .iter()
+        .map(|item| {
+            if let Some(s) = super::value::extract_ident_text(item) {
+                let lower = s.to_ascii_lowercase();
+                if matches!(lower.as_str(), "none" | "all")
+                    || super::property::StandardProperty::from_css_name(&lower).is_some()
+                {
+                    return lower;
+                }
+                return s.into_owned();
+            }
+            serialize_css_value_raw(item)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn format_animation_name(value: &CssValue) -> String {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+            other => match super::value::extract_ident_text(other) {
+                Some(s) if s.eq_ignore_ascii_case("none") => "none".to_owned(),
+                Some(s) => s.into_owned(),
+                None => serialize_css_value_raw(other),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn eval_animation_iteration_count(

@@ -21,7 +21,7 @@ use super::types::ColorSchemePref;
 /// 检查 CSS 值 AST 中是否引用了 `currentColor`。
 pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
     match val {
-        CssValue::Color(CssColor::CurrentColor) => true,
+        CssValue::Color(CssColor::CurrentColor(_)) => true,
         CssValue::Ident(s) => s.eq_ignore_ascii_case("currentcolor"),
         CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
             css_value_contains_current_color(r)
@@ -146,7 +146,7 @@ pub(crate) fn format_color_preserving_current_color(
         return Some(eval_css_color(val, color_ctx)?.to_css_string());
     }
     match val {
-        CssValue::Color(CssColor::CurrentColor) => Some("currentcolor".to_owned()),
+        CssValue::Color(CssColor::CurrentColor(_)) => Some("currentcolor".to_owned()),
         CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor") => {
             Some("currentcolor".to_owned())
         }

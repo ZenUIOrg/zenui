@@ -497,6 +497,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         CssValue::Color(CssColor::Named {
             name: "red",
             rgba: [255, 0, 0, 255],
+            raw: None,
         })
     );
     assert_eq!(

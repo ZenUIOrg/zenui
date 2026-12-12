@@ -550,6 +550,11 @@ mod tests {
             "width: calc(pow(20% / 1px, 2) * 1px)",
             "width: calc(round(20% / 1px) * 1px)",
             "content: attr(data-missing, )",
+            "content: attr(data-a, , \"fb\")",
+            "content: attr(data-a, \"a\", \"b\")",
+            "width: attr(data-w px, 30px)",
+            "width: attr(data-w type(<length>), 10px)",
+            "width: attr(data-w %, 50%)",
         ] {
             assert!(
                 parse_inline_style(ok).is_ok(),
@@ -600,7 +605,12 @@ mod tests {
             "width: calc(pow(20% / 1px, 20% / 1deg) * 1px)",
             "width: calc(abs(20% * 2px) / 1px)",
             "content: attr(, \"fb\")",
-            "content: attr(data-a, , \"fb\")",
+            "content: attr()",
+            "content: attr(123, \"fb\")",
+            "content: attr(data-a a b, \"fb\")",
+            "content: attr(data-a type(<bogus>), \"fb\")",
+            "content: attr(data-a, var())",
+            "content: attr(data-a, attr())",
         ] {
             assert!(
                 parse_inline_style(bad).is_err(),

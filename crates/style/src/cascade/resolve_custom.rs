@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::CssWideKeyword;
+use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
-use super::Origin;
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, CustomProps, Inherited, RegisteredProps};
@@ -58,7 +57,7 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) env: &'a Environment,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
-    winner_layers: BTreeMap<CustomPropId, (Origin, u32)>,
+    winner_layers: BTreeMap<CustomPropId, u32>,
     theme_revert_depth: BTreeMap<CustomPropId, usize>,
     /// 每个参与求值的自定义属性当前的原始胜出源文本 `(raw, from_theme)`（回退为空/关键字/破环时移除）。
     pub(super) winning_source_raw: BTreeMap<CustomPropId, (String, bool)>,
@@ -141,7 +140,7 @@ impl<'a> CustomResolver<'a> {
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
         for id in all_ids {
-            self.seed_one(id, None, false, None, None)?;
+            self.seed_one(id, None, None, None)?;
         }
 
         // 2. 固定点迭代：DAG 归约 + Tarjan SCC 循环消除。
@@ -409,11 +408,25 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
+    fn set_winner_trace(&mut self, id: CustomPropId, winner: Option<String>, iacvt: bool) {
+        let Some(list) = self.raw_custom.get(&id) else {
+            return;
+        };
+        if let Some(entry) = self.winners.get_mut(&id) {
+            entry.0 = winner;
+            entry.2 = iacvt;
+        } else {
+            let mut matched: Vec<String> = list.iter().filter_map(|c| c.label.clone()).collect();
+            matched.sort();
+            matched.dedup();
+            self.winners.insert(id, (winner, matched, iacvt));
+        }
+    }
+
     fn seed_one(
         &mut self,
         id: CustomPropId,
         max_ll_exclusive: Option<u32>,
-        only_base: bool,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) -> Result<(), ResolveError> {
@@ -423,10 +436,7 @@ impl<'a> CustomResolver<'a> {
             .get(&id)
             .map(|list| {
                 list.iter()
-                    .filter(|c| {
-                        max_ll_exclusive.is_none_or(|lim| c.logical_layer < lim)
-                            && (!only_base || c.origin == Origin::Base)
-                    })
+                    .filter(|c| max_ll_exclusive.is_none_or(|lim| c.logical_layer < lim))
                     .cloned()
                     .collect()
             })
@@ -438,8 +448,9 @@ impl<'a> CustomResolver<'a> {
         self.clear_deferred(id);
         let state = if let Some(idx) = win_idx {
             let winner = &filtered[idx];
-            self.winner_layers
-                .insert(id, (winner.origin, winner.logical_layer));
+            let winner_lbl = winner.label.clone();
+            self.winner_layers.insert(id, winner.logical_layer);
+            self.set_winner_trace(id, winner_lbl, false);
             match winner.decl.value {
                 Value::Wide(kw) => {
                     self.winning_source_raw.remove(&id);
@@ -489,7 +500,13 @@ impl<'a> CustomResolver<'a> {
                         .unwrap_or_else(|| {
                             serialize_css_value_raw(&winner.decl.value.to_css_value())
                         });
-                    match expand_attr_in_text_skip_var(&orig_raw, self.facts) {
+                    let expanded = if validate_declaration_value_str(&orig_raw, false, true).is_ok()
+                    {
+                        expand_attr_in_text_skip_var(&orig_raw, self.facts)
+                    } else {
+                        None
+                    };
+                    match expanded {
                         None => {
                             self.winning_source_raw.remove(&id);
                             iacvt = true;
@@ -516,7 +533,7 @@ impl<'a> CustomResolver<'a> {
                                     from_theme: false,
                                 }
                             } else {
-                                let failed = self.finish_substituted_custom(
+                                let _ = self.finish_substituted_custom(
                                     id,
                                     &raw,
                                     def.as_ref(),
@@ -524,17 +541,6 @@ impl<'a> CustomResolver<'a> {
                                     override_color,
                                     false,
                                 )?;
-                                if let Some(list) = self.raw_custom.get(&id)
-                                    && !self.winners.contains_key(&id)
-                                {
-                                    let winner_lbl =
-                                        win_idx.and_then(|i| filtered[i].label.clone());
-                                    let mut matched: Vec<String> =
-                                        list.iter().filter_map(|c| c.label.clone()).collect();
-                                    matched.sort();
-                                    matched.dedup();
-                                    self.winners.insert(id, (winner_lbl, matched, failed));
-                                }
                                 return Ok(());
                             }
                         }
@@ -542,12 +548,11 @@ impl<'a> CustomResolver<'a> {
                 }
             }
         } else if self.facts.is_root() {
+            self.winner_layers.remove(&id);
+            self.set_winner_trace(id, None, false);
             // 文档根元素直接拥有 `@layer theme { :root, :host { … } }` 最低层声明；
             // 仅当作者 `revert` 回退越过作者源（或无主题声明）时退回初始值，`revert-layer` 可回落至主题层。
-            if !only_base
-                && !reverted_past_author
-                && let Some(theme_raw) = self.env.theme_vars.get(id)
-            {
+            if !reverted_past_author && let Some(theme_raw) = self.env.theme_vars.get(id) {
                 self.seed_theme_raw(
                     id,
                     theme_raw.to_owned(),
@@ -555,35 +560,21 @@ impl<'a> CustomResolver<'a> {
                     override_calc,
                     override_color,
                 );
-                if let Some(list) = self.raw_custom.get(&id)
-                    && !self.winners.contains_key(&id)
-                {
-                    let mut matched: Vec<String> =
-                        list.iter().filter_map(|c| c.label.clone()).collect();
-                    matched.sort();
-                    matched.dedup();
-                    self.winners.insert(id, (None, matched, false));
-                }
                 return Ok(());
-            } else {
-                self.winning_source_raw.remove(&id);
-                SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
             }
+            self.winning_source_raw.remove(&id);
+            SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
         } else {
+            self.winner_layers.remove(&id);
+            self.set_winner_trace(id, None, false);
             // 非根无作者声明时与 `unset` 走同一继承/虚拟根主题/初始值路径，杜绝直接与回退路径分裂。
             self.winning_source_raw.remove(&id);
             let val = self.resolve_unset_value(id, def.as_ref(), override_calc, override_color);
             SlotState::Done(val)
         };
 
-        if let Some(list) = self.raw_custom.get(&id)
-            && !self.winners.contains_key(&id)
-        {
-            let winner_lbl = win_idx.and_then(|i| filtered[i].label.clone());
-            let mut matched: Vec<String> = list.iter().filter_map(|c| c.label.clone()).collect();
-            matched.sort();
-            matched.dedup();
-            self.winners.insert(id, (winner_lbl, matched, iacvt));
+        if iacvt && let Some(entry) = self.winners.get_mut(&id) {
+            entry.2 = true;
         }
         self.states.insert(id, state);
         Ok(())
@@ -598,8 +589,14 @@ impl<'a> CustomResolver<'a> {
         override_color: Option<&ColorEvalCtx>,
     ) {
         loop {
-            let Some(expanded) = expand_attr_in_text_skip_var(&cur_raw, self.facts) else {
+            let expanded = if validate_declaration_value_str(&cur_raw, false, true).is_ok() {
+                expand_attr_in_text_skip_var(&cur_raw, self.facts)
+            } else {
+                None
+            };
+            let Some(expanded) = expanded else {
                 self.winning_source_raw.remove(&id);
+                self.set_winner_trace(id, None, true);
                 let val = if !is_typed_registration(def.as_ref()) {
                     self.font_size_custom_unscaled.remove(&id);
                     CustomPropValue::GuaranteedInvalid
@@ -619,6 +616,7 @@ impl<'a> CustomResolver<'a> {
                     }
                 }
                 self.winning_source_raw.remove(&id);
+                self.set_winner_trace(id, None, false);
                 let val = self.resolve_initial_value(id, def.as_ref());
                 self.states.insert(id, SlotState::Done(val));
                 return;
@@ -632,7 +630,7 @@ impl<'a> CustomResolver<'a> {
                     from_theme: true,
                 }
             } else {
-                let (val, _failed) = self.finalize_raw_value(
+                let (val, failed) = self.finalize_raw_value(
                     id,
                     &expanded,
                     def.as_ref(),
@@ -640,6 +638,9 @@ impl<'a> CustomResolver<'a> {
                     override_color,
                     true,
                 );
+                if failed {
+                    self.set_winner_trace(id, None, true);
+                }
                 SlotState::Done(val)
             };
             self.states.insert(id, state);
@@ -681,8 +682,8 @@ impl<'a> CustomResolver<'a> {
                     return Ok(false);
                 }
                 CssWideKeyword::RevertLayer => {
-                    if !from_theme && let Some((_, win_ll)) = self.winner_layers.get(&id).copied() {
-                        self.seed_one(id, Some(win_ll), false, override_calc, override_color)?;
+                    if !from_theme && let Some(win_ll) = self.winner_layers.get(&id).copied() {
+                        self.seed_one(id, Some(win_ll), override_calc, override_color)?;
                         return Ok(false);
                     }
                     if from_theme {
@@ -691,6 +692,8 @@ impl<'a> CustomResolver<'a> {
                         {
                             let next_fb = next_fb.to_owned();
                             self.theme_revert_depth.insert(id, depth + 1);
+                            self.winner_layers.remove(&id);
+                            self.set_winner_trace(id, None, false);
                             self.seed_theme_raw(
                                 id,
                                 next_fb,
@@ -701,25 +704,23 @@ impl<'a> CustomResolver<'a> {
                             return Ok(false);
                         }
                     }
+                    self.winner_layers.remove(&id);
+                    self.set_winner_trace(id, None, false);
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(false);
                 }
                 CssWideKeyword::Revert => {
-                    if let Some((origin, _)) = self.winner_layers.get(&id).copied() {
-                        if origin == Origin::Base {
-                            self.winning_source_raw.remove(&id);
-                            let val =
-                                self.resolve_unset_value(id, def, override_calc, override_color);
-                            self.states.insert(id, SlotState::Done(val));
-                        } else {
-                            self.seed_one(id, None, true, override_calc, override_color)?;
-                        }
-                        return Ok(false);
-                    }
+                    // 四档 Origin 均属 Author 原点：revert 撤销全部 Author 声明，清除胜者归因。
+                    self.winner_layers.remove(&id);
+                    self.set_winner_trace(id, None, false);
                     self.winning_source_raw.remove(&id);
-                    let val = self.resolve_unset_value(id, def, override_calc, override_color);
+                    let val = if self.facts.is_root() {
+                        self.resolve_initial_value(id, def)
+                    } else {
+                        self.resolve_unset_value(id, def, override_calc, override_color)
+                    };
                     self.states.insert(id, SlotState::Done(val));
                     return Ok(false);
                 }
@@ -1304,7 +1305,6 @@ fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
     }
     let mut active: Vec<usize> = (0..items.len()).collect();
     active.sort_by_key(|&i| items[i].key);
-    let mut reverted_past_author = false;
     while let Some(idx) = active.pop() {
         match items[idx].decl.value {
             Value::Wide(kw) => match kw.to_css() {
@@ -1313,18 +1313,14 @@ fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
                     active.retain(|&i| items[i].logical_layer < win_ll);
                 }
                 CssWideKeyword::Revert => {
-                    reverted_past_author = true;
-                    if items[idx].origin == Origin::Base {
-                        return (None, true);
-                    }
-                    active.retain(|&i| items[i].origin == Origin::Base);
+                    return (None, true);
                 }
-                _ => return (Some(idx), reverted_past_author),
+                _ => return (Some(idx), false),
             },
-            _ => return (Some(idx), reverted_past_author),
+            _ => return (Some(idx), false),
         }
     }
-    (None, reverted_past_author)
+    (None, false)
 }
 
 enum StepOutcome {

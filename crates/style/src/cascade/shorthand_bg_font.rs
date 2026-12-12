@@ -322,6 +322,7 @@ fn parse_single_background_layer(
     let mut color = CssValue::Color(zenui_css::value::CssColor::Named {
         name: "transparent",
         rgba: [0, 0, 0, 0],
+        raw: None,
     });
     let mut image = CssValue::Ident("none".to_owned());
     let mut repeat = CssValue::Ident("repeat".to_owned());

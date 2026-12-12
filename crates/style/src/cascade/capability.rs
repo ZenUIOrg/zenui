@@ -245,6 +245,11 @@ impl CapabilityMatrix {
 
     /// 按当前能力矩阵解析并静态求值 `@supports` 条件文本。
     ///
+    /// 按 W3C CSS Conditional Rules Level 3 规范，`@supports (prop: val)` 仅对本引擎真实接受并实现
+    /// 的声明返回 `true`；在 `FULL_CASCADE` 档位下覆盖全部 [`StandardProperty`] 与合法自定义属性
+    /// （含 `var()`/`attr()` 替换语法校验），对未实现且在预级联阶段被丢弃的浏览器扩展属性
+    /// （如 `view-transition-name`）诚实返回 `false`。
+    ///
     /// # Errors
     ///
     /// 条件文本语法非法时返回 [`CapabilityError`]。
@@ -526,6 +531,17 @@ impl CapabilityMatrix {
         // 与单槽 `var()` 引用；跨声明 `var()` 展开后的能力重检在 resolve 阶段执行，
         // Tailwind 候选侧的 127 个 `--tw-*` 槽位门禁由 `zenui-tailwind` 前端层独立把关。
         if PropertyId::is_valid_custom_name(property) {
+            zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(
+                |_| {
+                    CapabilityError::new(
+                        property,
+                        CapabilityStatus::Unsupported {
+                            reason: "malformed `var()` or `attr()` inside custom property value",
+                            suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
+                        },
+                    )
+                },
+            )?;
             return Ok(());
         }
         let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {

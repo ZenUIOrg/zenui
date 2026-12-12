@@ -167,11 +167,18 @@ fn revert_important_rolls_back_all_author_origins_and_revert_layer_chains() {
         utilities: &util_s,
         inline: &[],
     };
-    // Author 的 `revert !important` 必须撤销全部 Author 原点（包括普通 Utilities 与 Components），落回 Base。
+    // 四档 `Origin`（Base/Components/Utilities/Inline）均属 Author 原点：
+    // `revert !important` 撤销全部 Author 层（含 Base），根元素回退至初始黑色，子元素回退至父级继承值。
     let style = Resolve::resolve_layers(&layers, &facts, &inherited, None, &env).unwrap();
-    assert_eq!(style.text.color, ColorRgba::new(1, 2, 3, 255));
+    assert_eq!(style.text.color, ColorRgba::BLACK);
 
-    // `revert-layer` 只回退当前层（Utilities 回到 Components）
+    let mut parent_inherited = Inherited::root(&env);
+    parent_inherited.color = ColorRgba::new(5, 6, 7, 255);
+    let style_child =
+        Resolve::resolve_layers(&layers, &facts, &parent_inherited, None, &env).unwrap();
+    assert_eq!(style_child.text.color, ColorRgba::new(5, 6, 7, 255));
+
+    // `revert-layer` 只回退当前层：Utilities 回到 Components，双层 `revert-layer` 落回 Base。
     let util_rl =
         CompiledSheet::parse_css(".box { color: revert-layer; }", env.capability).unwrap();
     let util_rl_s = [&util_rl];
@@ -181,6 +188,17 @@ fn revert_important_rolls_back_all_author_origins_and_revert_layer_chains() {
     };
     let style_rl = Resolve::resolve_layers(&layers_rl, &facts, &inherited, None, &env).unwrap();
     assert_eq!(style_rl.text.color, ColorRgba::new(10, 20, 30, 255));
+
+    let comp_rl =
+        CompiledSheet::parse_css(".box { color: revert-layer; }", env.capability).unwrap();
+    let comp_rl_s = [&comp_rl];
+    let layers_rl2 = StyleLayers {
+        components: &comp_rl_s,
+        utilities: &util_rl_s,
+        ..layers
+    };
+    let style_rl2 = Resolve::resolve_layers(&layers_rl2, &facts, &inherited, None, &env).unwrap();
+    assert_eq!(style_rl2.text.color, ColorRgba::new(1, 2, 3, 255));
 }
 
 #[test]
@@ -1406,6 +1424,7 @@ fn custom_ident_color_collisions_and_motion_shorthand_negative_times() {
         tr.computed_value("content"),
         "\"from-field\" \" \" counter(field)"
     );
+    assert_eq!(tr.computed_value("font-family"), "Red Hat Display");
 
     // 2. `transition` / `animation` 简写首参负 `<time>` 与 `auto` 时长对齐 Chrome 158。
     let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));

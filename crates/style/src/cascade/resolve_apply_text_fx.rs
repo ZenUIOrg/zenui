@@ -32,8 +32,8 @@ use super::resolve_apply_eval::{
     eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
     eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
     eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
-    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
-    format_value_with_lengths,
+    eval_transform_text, eval_translate, format_animation_name, format_font_family,
+    format_transition_property, format_value_with_lengths, format_will_change,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -750,7 +750,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::WillChange => {
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            let txt = format_will_change(value);
             effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -777,7 +777,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TransitionProperty => {
-            let txt = format_comma_ident_list(value);
+            let txt = format_transition_property(value);
             effects_mut(style).transition_property = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -801,7 +801,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationName => {
-            let txt = serialize_css_value_raw(value);
+            let txt = format_animation_name(value);
             effects_mut(style).animation_name = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,

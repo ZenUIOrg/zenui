@@ -4,19 +4,20 @@ use std::collections::HashSet;
 
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::parser::parse_inline_style;
-use zenui_css::value::{CssValue, CssWideKeyword};
+use zenui_css::value::{CssValue, CssWideKeyword, parse_value, validate_declaration_value_str};
 
-use super::Origin;
-use super::calc_eval::format_css_px;
+use super::calc_eval::{format_css_number, format_css_px};
 use super::computed::Inherited;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::resolve_facts_direction_hint;
 use super::property::{CustomPropId, PropertyId};
+use super::property_syntax::matches_public_syntax_runtime;
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
 use super::resolve_custom::{CustomResolver, VarLookup};
+use super::sheet::PropertySyntax;
 use super::shorthand::serialize_css_value_raw;
 use super::types::CascadeDirection;
-use super::value::{Value, css_value_contains_var};
+use super::value::{Value, css_value_contains_attr, css_value_contains_var};
 
 pub(crate) fn contains_var_call_ascii(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -402,53 +403,68 @@ pub(crate) enum ParsedAttrCall<'a> {
     Fallback(&'a str),
 }
 
-enum AttrKind {
+enum AttrKind<'a> {
     Legacy,
     RawString,
+    Unit(&'a str),
+    TypeSyntax(&'a str),
     UnknownUnit,
 }
 
-/// 递归校验 `attr(...)` 回退中嵌套的 `attr(...)` 语法合法性（即使外层属性命中未走回退，
-/// 如 `attr(data-present, attr())` 也须按 CSS Values 5 判定整体非法）。
-fn has_well_formed_nested_attrs(raw: &str, depth: usize) -> bool {
-    if depth > MAX_VAR_DEPTH {
-        return false;
-    }
-    if !raw.contains('\\') && !contains_attr_call_ascii(raw) {
-        return true;
-    }
-    let Ok(tokens) = tokenize(raw) else {
-        return false;
-    };
-    let mut i = 0;
-    while i < tokens.len() {
-        if let CssToken::Function(name) = &tokens[i].token
-            && name.eq_ignore_ascii_case("attr")
-        {
-            let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return false;
-            };
-            let inner = &tokens[i + 1..close_idx];
-            let Some((_, _, fb_raw)) = parse_attr_header(raw, inner) else {
-                return false;
-            };
-            if let Some(fb) = fb_raw
-                && !has_well_formed_nested_attrs(fb, depth + 1)
-            {
-                return false;
-            }
-            i = close_idx + 1;
-            continue;
-        }
-        i += 1;
-    }
-    true
+fn is_known_attr_unit(lower: &str) -> bool {
+    matches!(
+        lower,
+        "px" | "em"
+            | "rem"
+            | "ex"
+            | "rex"
+            | "cap"
+            | "rcap"
+            | "ch"
+            | "rch"
+            | "ic"
+            | "ric"
+            | "lh"
+            | "rlh"
+            | "vw"
+            | "vh"
+            | "vi"
+            | "vb"
+            | "vmin"
+            | "vmax"
+            | "svw"
+            | "svh"
+            | "lvw"
+            | "lvh"
+            | "dvw"
+            | "dvh"
+            | "cm"
+            | "mm"
+            | "q"
+            | "in"
+            | "pt"
+            | "pc"
+            | "deg"
+            | "rad"
+            | "grad"
+            | "turn"
+            | "s"
+            | "ms"
+            | "hz"
+            | "khz"
+            | "dpi"
+            | "dpcm"
+            | "dppx"
+            | "x"
+            | "fr"
+            | "%"
+    )
 }
 
 fn parse_attr_header<'a>(
     src: &'a str,
     inner: &'a [SpannedToken],
-) -> Option<(&'a str, AttrKind, Option<&'a str>)> {
+) -> Option<(&'a str, AttrKind<'a>, Option<&'a str>)> {
     let mut i = 0;
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
@@ -460,24 +476,42 @@ fn parse_attr_header<'a>(
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
     }
-    let kind = if let Some(SpannedToken {
-        token: CssToken::Ident(ty),
-        ..
-    }) = inner.get(i)
-    {
-        i += 1;
-        while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
+    let kind = match inner.get(i).map(|t| &t.token) {
+        Some(CssToken::Ident(ty)) => {
             i += 1;
+            while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
+                i += 1;
+            }
+            let lower = ty.to_ascii_lowercase();
+            if lower == "raw-string" {
+                AttrKind::RawString
+            } else if is_known_attr_unit(&lower) {
+                AttrKind::Unit(ty.as_str())
+            } else {
+                // CSS Values 5 将旧 `string` 改名为 `raw-string`；其余单个未知标识符（含 `string`/`foo`）
+                // 语法上合法但转换恒失败（有回退走回退，无回退为 guaranteed-invalid / IACVT）。
+                AttrKind::UnknownUnit
+            }
         }
-        if ty.eq_ignore_ascii_case("raw-string") {
-            AttrKind::RawString
-        } else {
-            // CSS Values 5 将旧 `string` 改名为 `raw-string`；其余单个未知标识符（含 `string`/`foo`）
-            // 语法上合法但转换恒失败（有回退走回退，无回退为 guaranteed-invalid / IACVT）。
-            AttrKind::UnknownUnit
+        Some(CssToken::Delim('%')) => {
+            i += 1;
+            while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
+                i += 1;
+            }
+            AttrKind::Unit("%")
         }
-    } else {
-        AttrKind::Legacy
+        Some(CssToken::Function(f)) if f.eq_ignore_ascii_case("type") => {
+            let close_idx = find_matching_paren(inner, i)?;
+            let start = inner[i].span.offset + inner[i].span.len;
+            let end = inner[close_idx].span.offset;
+            let syntax_str = src.get(start..end)?.trim();
+            i = close_idx + 1;
+            while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
+                i += 1;
+            }
+            AttrKind::TypeSyntax(syntax_str)
+        }
+        _ => AttrKind::Legacy,
     };
     let fallback_raw = if i < inner.len() {
         if !matches!(inner[i].token, CssToken::Comma) {
@@ -495,26 +529,73 @@ fn parse_attr_header<'a>(
     Some((attr_name.as_str(), kind, fallback_raw))
 }
 
+fn eval_attr_unit_value(attr_val: &str, unit: &str) -> Option<String> {
+    let tokens = tokenize(attr_val.trim()).ok()?;
+    let non_ws: Vec<&SpannedToken> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace))
+        .collect();
+    let [
+        SpannedToken {
+            token: CssToken::Number { value, .. },
+            ..
+        },
+    ] = non_ws.as_slice()
+    else {
+        return None;
+    };
+    if !value.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        format_css_number(*value),
+        unit.to_ascii_lowercase()
+    ))
+}
+
+fn eval_attr_type_syntax_value(attr_val: &str, syntax_str: &str) -> Option<String> {
+    let trimmed = attr_val.trim();
+    validate_declaration_value_str(trimmed, false, false).ok()?;
+    if syntax_str == "*" {
+        return Some(trimmed.to_owned());
+    }
+    let syntax = PropertySyntax::parse(syntax_str)?;
+    let parsed = parse_value(trimmed).ok()?;
+    if matches_public_syntax_runtime(&syntax, &parsed, trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 /// 解析 `attr(<name> [<attr-type>]? [, <fallback>]?)` 的求值形态：
-/// - 语法非法（空参、非标识符属性名、多余头记号或回退内嵌套非法 `attr()`）返回 `None`（guaranteed-invalid / IACVT）；
+/// - 语法非法（空参、非标识符属性名、多余头记号或回退内嵌套非法 `var()`/`attr()`）返回 `None`（guaranteed-invalid / IACVT）；
 /// - `Legacy`：命中返回转义双引号字面量，缺失无回退返回 `""`；
 /// - `RawString`：命中返回转义双引号字面量，缺失无回退返回 `None`（guaranteed-invalid / IACVT）；
+/// - `Unit` / `TypeSyntax`：命中且类型转换通过返回转换后的 CSS 记号串，否则走回退或返回 `None`；
 /// - `UnknownUnit`（含旧 `string` 与未知单位）：转换恒失败，有回退走回退，无回退返回 `None`。
 pub(crate) fn parse_attr_call<'a>(
     src: &'a str,
     inner: &'a [SpannedToken],
     facts: &Facts,
-    depth: usize,
+    _depth: usize,
 ) -> Option<ParsedAttrCall<'a>> {
     let (attr_name, kind, fallback_raw) = parse_attr_header(src, inner)?;
     if let Some(fb) = fallback_raw
-        && !has_well_formed_nested_attrs(fb, depth + 1)
+        && validate_declaration_value_str(fb, false, true).is_err()
     {
         return None;
     }
+    let take_fallback = |fb: Option<&'a str>| match fb {
+        Some("") => Some(ParsedAttrCall::EmptyFallback),
+        Some(f) => Some(ParsedAttrCall::Fallback(f)),
+        None => None,
+    };
+    let present = facts.subject().and_then(|n| n.attr(attr_name));
     match kind {
         AttrKind::Legacy => {
-            if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+            if let Some(attr_val) = present {
                 return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
             }
             match fallback_raw {
@@ -524,20 +605,28 @@ pub(crate) fn parse_attr_call<'a>(
             }
         }
         AttrKind::RawString => {
-            if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+            if let Some(attr_val) = present {
                 return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
             }
-            match fallback_raw {
-                Some("") => Some(ParsedAttrCall::EmptyFallback),
-                Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
-                None => None,
-            }
+            take_fallback(fallback_raw)
         }
-        AttrKind::UnknownUnit => match fallback_raw {
-            Some("") => Some(ParsedAttrCall::EmptyFallback),
-            Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
-            None => None,
-        },
+        AttrKind::Unit(unit) => {
+            if let Some(attr_val) = present
+                && let Some(converted) = eval_attr_unit_value(attr_val, unit)
+            {
+                return Some(ParsedAttrCall::Present(converted));
+            }
+            take_fallback(fallback_raw)
+        }
+        AttrKind::TypeSyntax(syntax_str) => {
+            if let Some(attr_val) = present
+                && let Some(converted) = eval_attr_type_syntax_value(attr_val, syntax_str)
+            {
+                return Some(ParsedAttrCall::Present(converted));
+            }
+            take_fallback(fallback_raw)
+        }
+        AttrKind::UnknownUnit => take_fallback(fallback_raw),
     }
 }
 
@@ -695,11 +784,8 @@ pub(crate) fn resolve_direction(
                     continue;
                 }
                 CssWideKeyword::Revert => {
-                    if cand.origin == Origin::Base {
-                        break;
-                    }
-                    active.retain(|&i| cands[i].origin == Origin::Base);
-                    continue;
+                    // 四档 Origin 均属 Author 原点：revert 回滚整组 Author 候选至继承/初始值。
+                    break;
                 }
                 other => {
                     chosen = Some((idx, CssValue::Wide(other), false));
@@ -708,7 +794,7 @@ pub(crate) fn resolve_direction(
             }
         }
         let val = cand.decl.value.to_css_value();
-        let (effective, iacvt) = if css_value_contains_var(&val) {
+        let (effective, iacvt) = if css_value_contains_var(&val) || css_value_contains_attr(&val) {
             let raw = cand
                 .decl
                 .value
@@ -723,11 +809,7 @@ pub(crate) fn resolve_direction(
                         continue;
                     }
                     Some(CssValue::Wide(CssWideKeyword::Revert)) => {
-                        if cand.origin == Origin::Base {
-                            break;
-                        }
-                        active.retain(|&i| cands[i].origin == Origin::Base);
-                        continue;
+                        break;
                     }
                     Some(parsed_val) => (parsed_val, false),
                     None => (CssValue::Wide(CssWideKeyword::Inherit), true),
@@ -810,6 +892,16 @@ fn substitute_resolved_vars_inner(
     }
     if !has_real_var_or_attr_token(input) {
         return Ok(Some(input.to_owned()));
+    }
+    if depth == 0
+        && let Err(err) = validate_declaration_value_str(input, false, true)
+    {
+        if err.message().contains("maximum depth") {
+            return Err(ResolveError::EvalDepthExceeded {
+                property: input.chars().take(64).collect(),
+            });
+        }
+        return Ok(None);
     }
     let Ok(tokens) = tokenize(input) else {
         return Ok(None);

@@ -1124,6 +1124,9 @@ impl<'a> CustomResolver<'a> {
     ) -> Option<String> {
         let mut cur = initial_raw.to_owned();
         loop {
+            if zenui_css::value::validate_declaration_value_str(&cur, false, true).is_err() {
+                return None;
+            }
             let expanded = expand_attr_in_text_skip_var(&cur, self.facts)?;
             if parse_single_wide_keyword(&expanded) == Some(CssWideKeyword::RevertLayer) {
                 let depth = theme_revert_depth.get(&id).copied().unwrap_or(0);

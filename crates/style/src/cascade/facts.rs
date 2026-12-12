@@ -740,7 +740,14 @@ impl ThemeVars {
                 && selector_targets_theme_root(&selector)
             {
                 for (decl_idx, decl) in declarations.into_iter().enumerate() {
-                    if PropertyId::is_valid_custom_name(&decl.property) {
+                    if PropertyId::is_valid_custom_name(&decl.property)
+                        && zenui_css::value::validate_declaration_value_str(
+                            &decl.raw_value,
+                            false,
+                            true,
+                        )
+                        .is_ok()
+                    {
                         let imp = if decl.important {
                             Importance::Important
                         } else {

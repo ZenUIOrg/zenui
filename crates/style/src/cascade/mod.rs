@@ -58,6 +58,7 @@ mod shorthand_bg_font;
 mod shorthand_expand;
 pub mod types;
 pub mod value;
+mod value_helpers;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use computed::{
@@ -133,10 +134,11 @@ impl fmt::Display for StyleSetInternError {
 
 impl std::error::Error for StyleSetInternError {}
 
-/// 级联原点。
+/// 级联原点（全部四档均属于 Author 级联原点内的固定层）。
 ///
 /// 原点之间没有派生的先后；级联里的次序只由 [`Origin::precedence`] 给出，
-/// 因为它随重要性变化。
+/// 因为它随重要性变化。`revert-layer` 沿 Author 层序逐层回退（含 `Base`），
+/// 而 `revert` 按 CSS Cascade 5 回滚整个 Author 原点（同时撤销 `Inline`、`Utilities`、`Components` 与 `Base`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// 元素种类基底与 preflight 子集。
@@ -330,21 +332,37 @@ impl InlineDecl {
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
-        let parsed =
-            parse_inline_style(input).map_err(|e| SheetParseError::Parse(e.to_string()))?;
         let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+        let parsed = if is_full {
+            zenui_css::parser::parse_inline_style_full_cascade(input)
+        } else {
+            parse_inline_style(input)
+        }
+        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
         let mut out = Vec::with_capacity(parsed.len());
         for decl in &parsed {
             if is_full {
-                let lower = decl.property.to_ascii_lowercase();
-                if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                    && !decl_validate::is_valid_full_cascade_decl(
-                        std_prop,
-                        &decl.value,
-                        Some(&decl.raw_value),
+                if PropertyId::is_valid_custom_name(&decl.property) {
+                    if zenui_css::value::validate_declaration_value_str(
+                        &decl.raw_value,
+                        false,
+                        true,
                     )
-                {
-                    continue;
+                    .is_err()
+                    {
+                        continue;
+                    }
+                } else {
+                    let lower = decl.property.to_ascii_lowercase();
+                    if let Some(std_prop) = StandardProperty::from_css_name(&lower)
+                        && !decl_validate::is_valid_full_cascade_decl(
+                            std_prop,
+                            &decl.value,
+                            Some(&decl.raw_value),
+                        )
+                    {
+                        continue;
+                    }
                 }
                 match Decl::try_from_parsed(decl) {
                     Ok(d) => out.push(Self::from_decl(d)),
@@ -915,6 +933,8 @@ mod capability_tests;
 mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
+#[cfg(test)]
+mod resolve_ident_attr_revert_tests;
 #[cfg(test)]
 mod resolve_invariants_extra_tests;
 #[cfg(test)]
