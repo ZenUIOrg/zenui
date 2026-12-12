@@ -355,12 +355,30 @@ pub(crate) fn escape_css_string_literal(s: &str) -> String {
     out
 }
 
-/// 解析 `attr(<name> [string]? [, <fallback>]?)` 并产出对应的 CSS 字符串文本。
-pub(crate) fn eval_attr_tokens_to_css_string(
-    src: &str,
+/// 快速检测原始文本是否包含 ASCII 大小写无关的 `attr(`（零堆分配）。
+pub(crate) fn contains_attr_call_ascii(s: &str) -> bool {
+    s.as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"attr("))
+}
+
+enum ParsedAttrCall<'a> {
+    Present(String),
+    EmptyString,
+    EmptyFallback,
+    Fallback(&'a str),
+}
+
+/// 解析 `attr(<name> [raw-string | string]? [, <fallback>]?)` 的求值形态：
+/// - 属性存在时返回带转义的双引号 CSS 字符串字面量（绝不递归二次扫描以防注入）；
+/// - 属性缺失且省略回退时按旧字符串 `attr()` 语义返回空字符串 `""`；
+/// - 属性缺失且逗号后回退为空时返回空记号流（自定义属性为空值，独立 `content` 触发 IACVT）；
+/// - 属性缺失且存在非空回退时返回回退原始文本供调用方递归展开。
+fn parse_attr_call<'a>(
+    src: &'a str,
     inner: &[SpannedToken],
     facts: &Facts,
-) -> Option<String> {
+) -> Option<ParsedAttrCall<'a>> {
     let mut i = 0;
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
@@ -376,7 +394,7 @@ pub(crate) fn eval_attr_tokens_to_css_string(
         token: CssToken::Ident(ty),
         ..
     }) = inner.get(i)
-        && ty.eq_ignore_ascii_case("string")
+        && (ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string"))
     {
         i += 1;
         while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
@@ -398,19 +416,25 @@ pub(crate) fn eval_attr_tokens_to_css_string(
     };
 
     if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
-        return Some(escape_css_string_literal(attr_val));
+        return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
     }
-    if let Some(fb) = fallback_raw {
-        if fb.is_empty() {
-            return Some("\"\"".to_owned());
-        }
-        return Some(fb.to_owned());
+    match fallback_raw {
+        Some("") => Some(ParsedAttrCall::EmptyFallback),
+        Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
+        None => Some(ParsedAttrCall::EmptyString),
     }
-    Some("\"\"".to_owned())
 }
 
-pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> {
-    if !input.contains('\\') && !input.to_ascii_lowercase().contains("attr(") {
+fn expand_attr_in_text_depth(
+    input: &str,
+    facts: &Facts,
+    skip_inside_var: bool,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_VAR_DEPTH {
+        return None;
+    }
+    if !input.contains('\\') && !contains_attr_call_ascii(input) {
         return Some(input.to_owned());
     }
     let tokens = tokenize(input).ok()?;
@@ -418,13 +442,40 @@ pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> 
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
+        if skip_inside_var
+            && let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("var")
+            && let Some(close_idx) = find_matching_paren(&tokens, i)
+        {
+            let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
+            writer.push_raw_tokens(&input[tok.span.offset..end_off]);
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return None;
+            }
+            i = close_idx + 1;
+            continue;
+        }
         if let CssToken::Function(name) = &tok.token
             && name.eq_ignore_ascii_case("attr")
         {
             let close_idx = find_matching_paren(&tokens, i)?;
             let inner = &tokens[i + 1..close_idx];
-            if let Some(rep) = eval_attr_tokens_to_css_string(input, inner, facts) {
-                writer.push_substituted(&rep);
+            if let Some(parsed) = parse_attr_call(input, inner, facts) {
+                match parsed {
+                    ParsedAttrCall::Present(rep) => writer.push_substituted(&rep),
+                    ParsedAttrCall::EmptyString => writer.push_substituted("\"\""),
+                    ParsedAttrCall::EmptyFallback => {}
+                    ParsedAttrCall::Fallback(fb_raw) => {
+                        let expanded_fb =
+                            expand_attr_in_text_depth(fb_raw, facts, skip_inside_var, depth + 1)?;
+                        if !expanded_fb.is_empty() {
+                            writer.push_substituted(&expanded_fb);
+                        }
+                    }
+                }
+                if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                    return None;
+                }
                 i = close_idx + 1;
                 continue;
             }
@@ -433,9 +484,22 @@ pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> 
             &tok.token,
             &input[tok.span.offset..tok.span.offset + tok.span.len],
         );
+        if writer.len() > MAX_VAR_EXPANDED_BYTES {
+            return None;
+        }
         i += 1;
     }
     Some(writer.into_string())
+}
+
+/// 在跳过 `var(...)` 内部的前提下递归展开顶层 `attr(...)`（供 `var()` 求值前预处理及 `var()` 回退分支调用）。
+pub(crate) fn expand_attr_in_text_skip_var(input: &str, facts: &Facts) -> Option<String> {
+    expand_attr_in_text_depth(input, facts, true, 0)
+}
+
+/// 递归展开文本中全部 `attr(...)`（含嵌套 `attr()` 回退，带深度与字节数硬上限保护）。
+pub(crate) fn expand_attr_in_text(input: &str, facts: &Facts) -> Option<String> {
+    expand_attr_in_text_depth(input, facts, false, 0)
 }
 
 pub(crate) fn find_matching_paren(tokens: &[SpannedToken], func_idx: usize) -> Option<usize> {

@@ -956,8 +956,14 @@ pub(crate) fn parse_generic_function_args(
         });
     }
     let mut args = Vec::with_capacity(parts.len());
-    for part in parts {
+    for (idx, part) in parts.iter().enumerate() {
         if trim_ws(part).is_empty() {
+            // CSS Values 5 `attr(<attr-name> <attr-type>?, <declaration-value>?)` 允许空回退实参
+            // （如 `attr(data-missing, )`），表示回退为空 token 序列。
+            if name.eq_ignore_ascii_case("attr") && parts.len() == 2 && idx == 1 {
+                args.push(CssValue::Empty);
+                continue;
+            }
             return Err(ParseError::new(
                 format!("empty comma-separated argument in `{name}()`"),
                 offset,

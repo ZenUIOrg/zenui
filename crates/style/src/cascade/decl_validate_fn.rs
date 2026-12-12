@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, ListSeparator, Unit};
+use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::{
     calc_contains_percentage, is_angle_unit, is_frequency_unit, is_resolution_unit, is_time_unit,
     space_items,
 };
-use super::capability_images::{is_full_cascade_image_value, is_url_value};
+use super::capability_images::is_url_value;
 use super::decl_validate::{
     comma_items, dummy_calc_ctx, is_angle_full, is_color, is_int, is_len, is_lp,
     is_num_or_pct_full, kw,
@@ -1245,112 +1245,6 @@ pub(super) fn is_valid_clip_path(v: &CssValue) -> bool {
         }
     }
     saw_shape || saw_box
-}
-
-fn is_valid_content_attr_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    if !name.eq_ignore_ascii_case("attr") || args.is_empty() || args.len() > 2 {
-        return false;
-    }
-    let first_ok = match &args[0] {
-        CssValue::Ident(_) => true,
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => matches!(
-            items.as_slice(),
-            [CssValue::Ident(_), CssValue::Ident(ty)] if ty.eq_ignore_ascii_case("string")
-        ),
-        _ => false,
-    };
-    let second_ok = args
-        .get(1)
-        .is_none_or(|fb| matches!(fb, CssValue::String(_) | CssValue::Empty));
-    first_ok && second_ok
-}
-
-fn is_valid_counter_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "counter" => match args.as_slice() {
-            [ident] => is_valid_custom_ident_excluding(ident, &["none"]),
-            [ident, style] => {
-                is_valid_custom_ident_excluding(ident, &["none"])
-                    && (kw(style, &["none"])
-                        || matches!(style, CssValue::String(_))
-                        || is_valid_custom_ident_excluding(style, &[]))
-            }
-            _ => false,
-        },
-        "counters" => match args.as_slice() {
-            [ident, CssValue::String(_)] => is_valid_custom_ident_excluding(ident, &["none"]),
-            [ident, CssValue::String(_), style] => {
-                is_valid_custom_ident_excluding(ident, &["none"])
-                    && (kw(style, &["none"])
-                        || matches!(style, CssValue::String(_))
-                        || is_valid_custom_ident_excluding(style, &[]))
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// CSS Content 3 `content` 严格校验：`normal | none | [<content-item>+ [/ <alt-text>]?]`。
-pub(super) fn is_valid_content(v: &CssValue) -> bool {
-    if kw(v, &["normal", "none"]) {
-        return true;
-    }
-    let Some(items) = space_items(v) else {
-        return false;
-    };
-    if items.is_empty() {
-        return false;
-    }
-    let slash_pos = items.iter().position(|i| matches!(i, CssValue::Delim('/')));
-    let (main_items, alt_items) = if let Some(pos) = slash_pos {
-        if pos == 0 || pos + 1 >= items.len() {
-            return false;
-        }
-        if items[pos + 1..]
-            .iter()
-            .any(|i| matches!(i, CssValue::Delim('/')))
-        {
-            return false;
-        }
-        (&items[..pos], Some(&items[pos + 1..]))
-    } else {
-        (items, None)
-    };
-    let main_ok = main_items.iter().all(|i| {
-        matches!(i, CssValue::String(_))
-            || kw(
-                i,
-                &[
-                    "open-quote",
-                    "close-quote",
-                    "no-open-quote",
-                    "no-close-quote",
-                ],
-            )
-            || is_valid_content_attr_fn(i)
-            || is_valid_counter_fn(i)
-            || is_full_cascade_image_value(i)
-    });
-    if !main_ok {
-        return false;
-    }
-    alt_items.is_none_or(|alts| {
-        alts.iter().all(|i| {
-            matches!(i, CssValue::String(_))
-                || is_valid_content_attr_fn(i)
-                || is_valid_counter_fn(i)
-        })
-    })
 }
 
 /// CSS Scroll-driven Animations 1 `animation-timeline`: `auto | none | <dashed-ident> | scroll(...) | view(...)`。

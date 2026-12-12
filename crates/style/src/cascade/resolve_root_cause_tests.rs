@@ -399,8 +399,12 @@ fn two_phase_custom_props_chains_cycles_text_scale_and_light_dark() {
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let p_id = tree.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
-    let c_id = tree.add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]));
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let c_id = tree
+        .add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]))
+        .unwrap();
     let tree = Arc::new(tree);
     let p_tr = Resolve::resolve_layers_with_trace(
         &layers,
@@ -745,8 +749,12 @@ fn boundary_invariants_and_forced_colors_preserve_parent() {
     )
     .unwrap();
     let mut tree = ElementTree::new();
-    let p_id = tree.add_node(None, NodeFacts::new("div").with_attr("dir", "rtl"));
-    let c_id = tree.add_node(Some(p_id), NodeFacts::new("span").with_classes(["child"]));
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_attr("dir", "rtl"))
+        .unwrap();
+    let c_id = tree
+        .add_node(Some(p_id), NodeFacts::new("span").with_classes(["child"]))
+        .unwrap();
     let tree = Arc::new(tree);
     let tr_rtl = Resolve::resolve_layers_with_trace(
         &StyleLayers {
@@ -815,11 +823,15 @@ fn boundary_invariants_and_forced_colors_preserve_parent() {
 
     // 5. `MatchBudget` 在深层 `:not(...)` 耗尽时 fail-closed，绝不翻转为假阳性命中。
     let mut deep_tree = ElementTree::new();
-    let mut cur = deep_tree.add_node(None, NodeFacts::new("div"));
+    let mut cur = deep_tree.add_node(None, NodeFacts::new("div")).unwrap();
     for _ in 0..300 {
-        let next = deep_tree.add_node(Some(cur), NodeFacts::new("div").with_classes(["d"]));
+        let next = deep_tree
+            .add_node(Some(cur), NodeFacts::new("div").with_classes(["d"]))
+            .unwrap();
         for _ in 0..20 {
-            let _ = deep_tree.add_node(Some(cur), NodeFacts::new("span"));
+            let _ = deep_tree
+                .add_node(Some(cur), NodeFacts::new("span"))
+                .unwrap();
         }
         cur = next;
     }
@@ -878,14 +890,20 @@ fn boundary_invariants_and_forced_colors_preserve_parent() {
         ..StyleLayers::EMPTY
     };
     let mut fc_tree = ElementTree::new();
-    let fp = fc_tree.add_node(
-        None,
-        NodeFacts::new("div")
-            .with_classes(["parent"])
-            .with_states(PseudoStateFlags::ROOT),
-    );
-    let fc = fc_tree.add_node(Some(fp), NodeFacts::new("div").with_classes(["child"]));
-    let fa = fc_tree.add_node(Some(fp), NodeFacts::new("div").with_classes(["auto-fc"]));
+    let fp = fc_tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_classes(["parent"])
+                .with_states(PseudoStateFlags::ROOT),
+        )
+        .unwrap();
+    let fc = fc_tree
+        .add_node(Some(fp), NodeFacts::new("div").with_classes(["child"]))
+        .unwrap();
+    let fa = fc_tree
+        .add_node(Some(fp), NodeFacts::new("div").with_classes(["auto-fc"]))
+        .unwrap();
     let fc_tree = Arc::new(fc_tree);
 
     let p_res = Resolve::resolve_layers_with_trace(

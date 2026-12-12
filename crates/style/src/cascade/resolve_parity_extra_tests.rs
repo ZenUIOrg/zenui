@@ -417,7 +417,7 @@ fn root_child_position_pseudos_and_html_case_insensitive_attributes_match_chrome
 
     // 1. 树根节点（无父元素）命中 `:first-child`/`:last-child`/`:only-child`/`:nth-child(1)` 及 `*-of-type`。
     let mut tree = ElementTree::new();
-    let root = tree.add_node(None, NodeFacts::new("html"));
+    let root = tree.add_node(None, NodeFacts::new("html")).unwrap();
     let tree = Arc::new(tree);
     let sheet = CompiledSheet::parse_css(
         "html:first-child { z-index: 1; }
@@ -1037,24 +1037,34 @@ fn color_precision_gamut_gradients_negative_clamps_lang_host_and_color_scheme() 
 
     // 3. `:lang(...)` RFC 4647 扩展过滤、祖先继承与 `lang=""` 重置、singleton 阻断，以及 `:host()` / `:host-context()`。
     let mut tree = ElementTree::new();
-    let root = tree.add_node(
-        None,
-        NodeFacts::new("div")
-            .with_class("dark")
-            .with_attr("lang", "zh-Hans-CN"),
-    );
-    let inherited_child = tree.add_node(
-        Some(root),
-        NodeFacts::new("span")
-            .with_class("active")
-            .with_states(super::facts::PseudoStateFlags::HOST),
-    );
-    let non_host_child = tree.add_node(Some(root), NodeFacts::new("span").with_class("active"));
-    let reset_child = tree.add_node(Some(root), NodeFacts::new("span").with_attr("lang", ""));
-    let singleton_child = tree.add_node(
-        Some(root),
-        NodeFacts::new("span").with_attr("lang", "en-x-custom-US"),
-    );
+    let root = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("dark")
+                .with_attr("lang", "zh-Hans-CN"),
+        )
+        .unwrap();
+    let inherited_child = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("span")
+                .with_class("active")
+                .with_states(super::facts::PseudoStateFlags::HOST),
+        )
+        .unwrap();
+    let non_host_child = tree
+        .add_node(Some(root), NodeFacts::new("span").with_class("active"))
+        .unwrap();
+    let reset_child = tree
+        .add_node(Some(root), NodeFacts::new("span").with_attr("lang", ""))
+        .unwrap();
+    let singleton_child = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("span").with_attr("lang", "en-x-custom-US"),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
     let match_sheet = CompiledSheet::parse_css(
         "span:lang(\"*-CN\") { z-index: 1; }

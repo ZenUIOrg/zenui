@@ -541,6 +541,15 @@ mod tests {
             "line-height: round((10s * 2px + 5% * 3px) / 1s / 1px)",
             "line-height: round((10s * 2% / 2%) / 1s)",
             "line-height: sin(atan2(10px * (10s / 1% + 5), 5px * (10s / 1% + 5)))",
+            // 未绑定 `percent_hint` 且携带 `%` 的唯一可归约比率与复合量纲
+            "width: calc(abs(20% / 1px) * 1px)",
+            "width: calc((abs(20% / 1px) * 1s) / 1s * 1px)",
+            "width: calc(abs(20% * 20% / 1px))",
+            "width: calc(min(20% / 1px, 50) * 1px)",
+            "width: calc(min(20% * 20% / 1px, 50%))",
+            "width: calc(pow(20% / 1px, 2) * 1px)",
+            "width: calc(round(20% / 1px) * 1px)",
+            "content: attr(data-missing, )",
         ] {
             assert!(
                 parse_inline_style(ok).is_ok(),
@@ -586,6 +595,12 @@ mod tests {
             "opacity: exp(10%)",
             "width: sqrt(10px + 20%)",
             "opacity: exp(10px + 20%)",
+            // 冲突 `percent_hint` 与非法 `attr()` 空首参
+            "width: calc(min(20% / 1px, 10deg / 20%) * 1px)",
+            "width: calc(pow(20% / 1px, 20% / 1deg) * 1px)",
+            "width: calc(abs(20% * 2px) / 1px)",
+            "content: attr(, \"fb\")",
+            "content: attr(data-a, , \"fb\")",
         ] {
             assert!(
                 parse_inline_style(bad).is_err(),

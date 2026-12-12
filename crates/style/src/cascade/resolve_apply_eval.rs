@@ -16,6 +16,7 @@ use super::computed::{
 };
 use super::facts::Facts;
 use super::property::StandardProperty;
+pub(crate) use super::resolve::MAX_VAR_DEPTH;
 pub(crate) use super::resolve_apply_bg::{
     eval_background_attachment_list, eval_background_box_list, eval_background_image,
     eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_font_style,
@@ -882,8 +883,13 @@ pub(crate) fn eval_time_seconds(
     Some((first_ms?, parts.join(", ")))
 }
 
-fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
-    if args.is_empty() || args.len() > 2 {
+enum AttrEval {
+    Text(String),
+    EmptyTokens,
+}
+
+fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts, depth: usize) -> Option<AttrEval> {
+    if depth > MAX_VAR_DEPTH || args.is_empty() || args.len() > 2 {
         return None;
     }
     let attr_name = match &args[0] {
@@ -892,7 +898,9 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
             separator: ListSeparator::Space,
             items,
         } => match items.as_slice() {
-            [CssValue::Ident(name), CssValue::Ident(ty)] if ty.eq_ignore_ascii_case("string") => {
+            [CssValue::Ident(name), CssValue::Ident(ty)]
+                if ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string") =>
+            {
                 name.as_str()
             }
             _ => return None,
@@ -900,16 +908,48 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts) -> Option<String> {
         _ => return None,
     };
     if let Some(val) = facts.subject().and_then(|n| n.attr(attr_name)) {
-        return Some(val.to_owned());
+        return Some(AttrEval::Text(val.to_owned()));
     }
     if let Some(fb) = args.get(1) {
         return match fb {
-            CssValue::String(s) => Some(s.clone()),
-            CssValue::Empty => Some(String::new()),
+            CssValue::String(s) => Some(AttrEval::Text(s.clone())),
+            CssValue::Empty => Some(AttrEval::EmptyTokens),
+            CssValue::Function { name, args: inner } if name.eq_ignore_ascii_case("attr") => {
+                eval_attr_fn_raw(inner, facts, depth + 1)
+            }
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } if !items.is_empty() => {
+                let mut combined = String::new();
+                let mut produced_any = false;
+                for item in items {
+                    match item {
+                        CssValue::String(s) => {
+                            combined.push_str(s);
+                            produced_any = true;
+                        }
+                        CssValue::Function { name, args: inner }
+                            if name.eq_ignore_ascii_case("attr") =>
+                        {
+                            if let AttrEval::Text(s) = eval_attr_fn_raw(inner, facts, depth + 1)? {
+                                combined.push_str(&s);
+                                produced_any = true;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if produced_any {
+                    Some(AttrEval::Text(combined))
+                } else {
+                    Some(AttrEval::EmptyTokens)
+                }
+            }
             _ => None,
         };
     }
-    Some(String::new())
+    Some(AttrEval::Text(String::new()))
 }
 
 pub(crate) fn eval_content_value(
@@ -962,14 +1002,24 @@ pub(crate) fn eval_content_value(
         });
         if all_string_or_attr {
             let mut combined = String::new();
+            let mut produced_any = false;
             for item in seq {
                 match item {
-                    CssValue::String(s) => combined.push_str(s),
+                    CssValue::String(s) => {
+                        combined.push_str(s);
+                        produced_any = true;
+                    }
                     CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                        combined.push_str(&eval_attr_fn_raw(args, facts)?);
+                        if let AttrEval::Text(s) = eval_attr_fn_raw(args, facts, 0)? {
+                            combined.push_str(&s);
+                            produced_any = true;
+                        }
                     }
                     _ => return None,
                 }
+            }
+            if !produced_any {
+                return None;
             }
             return Some((escape_css_string_literal(&combined), None));
         }
@@ -994,9 +1044,11 @@ pub(crate) fn eval_content_value(
                     parts.push(lower);
                 }
                 CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                    let lit = escape_css_string_literal(&eval_attr_fn_raw(args, facts)?);
-                    tmpl_parts.push(lit.clone());
-                    parts.push(lit);
+                    if let AttrEval::Text(s) = eval_attr_fn_raw(args, facts, 0)? {
+                        let lit = escape_css_string_literal(&s);
+                        tmpl_parts.push(lit.clone());
+                        parts.push(lit);
+                    }
                 }
                 CssValue::Function { name, .. }
                     if matches!(name.to_ascii_lowercase().as_str(), "counter" | "counters") =>
@@ -1017,6 +1069,9 @@ pub(crate) fn eval_content_value(
                 }
                 _ => return None,
             }
+        }
+        if parts.is_empty() {
+            return None;
         }
         Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
     };

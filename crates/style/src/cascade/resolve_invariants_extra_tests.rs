@@ -12,7 +12,8 @@ use crate::{
 
 use super::computed::{DisplayVal, FontStyleVal};
 use super::facts::{
-    ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts, ResolveError, ThemeVars,
+    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, ResolveError,
+    ThemeVars,
 };
 use super::resolve::ResolveTrace;
 use super::sheet::{CompiledSheet, StyleLayers};
@@ -765,8 +766,10 @@ fn container_orientation_and_aspect_ratio_queries_match_size_containers() {
     let mut p_node = NodeFacts::new("div");
     p_node.container_type = ContainerTypeFact::Size;
     p_node.container_size = Some((FixedPx::from_px_i32(100), FixedPx::from_px_i32(300)));
-    let parent_p = tree_p.add_node(None, p_node);
-    let child_p = tree_p.add_node(Some(parent_p), NodeFacts::new("div").with_class("x"));
+    let parent_p = tree_p.add_node(None, p_node).unwrap();
+    let child_p = tree_p
+        .add_node(Some(parent_p), NodeFacts::new("div").with_class("x"))
+        .unwrap();
     let tr_p = Resolve::resolve_layers_with_trace(
         &layers,
         &Facts::in_tree(Arc::new(tree_p), child_p),
@@ -785,8 +788,10 @@ fn container_orientation_and_aspect_ratio_queries_match_size_containers() {
     let mut l_node = NodeFacts::new("div");
     l_node.container_type = ContainerTypeFact::Size;
     l_node.container_size = Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200)));
-    let parent_l = tree_l.add_node(None, l_node);
-    let child_l = tree_l.add_node(Some(parent_l), NodeFacts::new("div").with_class("x"));
+    let parent_l = tree_l.add_node(None, l_node).unwrap();
+    let child_l = tree_l
+        .add_node(Some(parent_l), NodeFacts::new("div").with_class("x"))
+        .unwrap();
     let tr_l = Resolve::resolve_layers_with_trace(
         &layers,
         &Facts::in_tree(Arc::new(tree_l), child_l),
@@ -805,8 +810,10 @@ fn container_orientation_and_aspect_ratio_queries_match_size_containers() {
     let mut i_node = NodeFacts::new("div");
     i_node.container_type = ContainerTypeFact::InlineSize;
     i_node.container_size = Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200)));
-    let parent_i = tree_i.add_node(None, i_node);
-    let child_i = tree_i.add_node(Some(parent_i), NodeFacts::new("div").with_class("x"));
+    let parent_i = tree_i.add_node(None, i_node).unwrap();
+    let child_i = tree_i
+        .add_node(Some(parent_i), NodeFacts::new("div").with_class("x"))
+        .unwrap();
     let tr_i = Resolve::resolve_layers_with_trace(
         &layers,
         &Facts::in_tree(Arc::new(tree_i), child_i),
@@ -1284,12 +1291,87 @@ fn exact_media_range_comparison_preserves_sub_micro_inequalities() {
 }
 
 #[test]
-#[should_panic(expected = "out of bounds for ElementTree")]
-fn element_tree_add_node_panics_on_out_of_bounds_parent() {
+fn element_tree_add_node_returns_err_on_out_of_bounds_parent_and_resolve_never_panics() {
     let mut other_tree = ElementTree::new();
-    let _first = other_tree.add_node(None, NodeFacts::new("div"));
-    let second = other_tree.add_node(None, NodeFacts::new("div"));
+    let _first = other_tree.add_node(None, NodeFacts::new("div")).unwrap();
+    let second = other_tree.add_node(None, NodeFacts::new("div")).unwrap();
 
     let mut target_tree = ElementTree::new();
-    let _ = target_tree.add_node(Some(second), NodeFacts::new("span"));
+    let err = target_tree
+        .add_node(Some(second), NodeFacts::new("span"))
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ElementTreeError::ParentOutOfBounds {
+            parent: second,
+            len: 0,
+        }
+    );
+    assert!(target_tree.is_empty());
+
+    // 越界 `NodeId` 传入 `Facts::in_tree` 时，解析器必须安全返回默认样式且绝不 panic。
+    let env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        div > span:has(.a) { color: red; }
+        @container (width > 10px) { .x { padding-top: 8px; } }
+        .x { content: attr(data-v, "fb"); }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let facts = Facts::in_tree(Arc::new(target_tree), second);
+    let tr =
+        Resolve::resolve_layers_with_trace(&layers, &facts, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(tr.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(tr.computed_value("padding-top"), "0px");
+}
+
+#[test]
+fn dos_hardening_deep_layer_and_long_custom_prop_chains() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let inherited = Inherited::root(&env);
+    // 1. 50,000 层嵌套点分 `@layer` 迭代构表不发生栈溢出或二次内存膨胀。
+    let deep_layer = std::iter::repeat_n("a", 50_000)
+        .collect::<Vec<_>>()
+        .join(".");
+    let css_layer = format!("@layer {deep_layer} {{ .box {{ width: 12px; }} }}");
+    let tr_layer = resolve_doc(&css_layer, &facts, &inherited, None, &env);
+    assert_eq!(
+        tr_layer.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(12)))
+    );
+
+    // 2. 2,000 跳线性自定义属性链在 O(V + E) 工作表下线性完成（且不受深度截断误伤正常长链或下游重算）。
+    let mut decls = String::from(".box { --p2000: 16px; ");
+    for i in (0..2000).rev() {
+        decls.push_str(&format!("--p{i}: var(--p{}); ", i + 1));
+    }
+    decls.push_str("width: var(--p0); }");
+    let tr_chain = resolve_doc(&decls, &facts, &inherited, None, &env);
+    assert_eq!(
+        tr_chain.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16)))
+    );
+
+    // 3. 含延迟字体相对根的下游长链经 `re_reduce_dirty_set` 单遍反向邻接 BFS 线性收敛。
+    let mut em_css = String::from(
+        "@property --root-em { syntax: \"<length>\"; inherits: false; initial-value: 0px; }\n\
+         .box { font-size: 20px; --root-em: 2em; --d0: var(--root-em); ",
+    );
+    for i in 1..400 {
+        em_css.push_str(&format!("--d{i}: var(--d{}); ", i - 1));
+    }
+    em_css.push_str("width: var(--d399); }");
+    let tr_em_chain = resolve_doc(&em_css, &facts, &inherited, None, &env);
+    assert_eq!(
+        tr_em_chain.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(40)))
+    );
 }

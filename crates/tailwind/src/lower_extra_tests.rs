@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use zenui_style::cascade::{
-    CascadePseudoElement, ColorSchemePref, ElementTree, Environment, Facts, HoverPref, Inherited,
-    NodeFacts, PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
+    CascadePseudoElement, ColorSchemePref, ElementTree, Environment, Facts, FixedPx, HoverPref,
+    Inherited, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
 };
 
 use crate::order::AstNode;
@@ -220,13 +220,17 @@ fn comma_separated_partial_amp_variants_never_leak_global_selectors() {
 
     // 真实命中情形：作为 `[.a,&]:p-4` 后代的 `.a` 与携带该类的元素自身均命中。
     let mut tree = ElementTree::new();
-    let host = tree.add_node(
-        None,
-        NodeFacts::new("div")
-            .with_classes(["[.a,&]:p-4", "[&_p,.a]:m-2"])
-            .with_states(PseudoStateFlags::HOVER),
-    );
-    let child_a = tree.add_node(Some(host), NodeFacts::new("div").with_class("a"));
+    let host = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_classes(["[.a,&]:p-4", "[&_p,.a]:m-2"])
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
+    let child_a = tree
+        .add_node(Some(host), NodeFacts::new("div").with_class("a"))
+        .unwrap();
     let tree = Arc::new(tree);
     let tr_host = Resolve::resolve_layers_with_trace(
         &layers,
@@ -262,11 +266,15 @@ fn comma_separated_partial_amp_variants_never_leak_global_selectors() {
     // `group-[.a,&]:p-4` 保留 Tailwind 4.3.5 `:is(:is(.a, :where(.group)) &)` 语义：
     // 祖先为 `.a`（无需同时为 `.group`）时命中携带 `group-[.a,&]:p-4` 的后代。
     let mut g_tree = ElementTree::new();
-    let a_parent = g_tree.add_node(None, NodeFacts::new("div").with_class("a"));
-    let g_child = g_tree.add_node(
-        Some(a_parent),
-        NodeFacts::new("div").with_class("group-[.a,&]:p-4"),
-    );
+    let a_parent = g_tree
+        .add_node(None, NodeFacts::new("div").with_class("a"))
+        .unwrap();
+    let g_child = g_tree
+        .add_node(
+            Some(a_parent),
+            NodeFacts::new("div").with_class("group-[.a,&]:p-4"),
+        )
+        .unwrap();
     let g_tree = Arc::new(g_tree);
     let tr_g = resolve_lowered(
         &["group-[.a,&]:p-4"],
@@ -386,4 +394,104 @@ fn chained_and_nested_pseudo_element_variants_match_tailwind_and_chrome() {
             "`{dead}` must remain dead on `.b`"
         );
     }
+}
+
+#[test]
+fn before_nested_selector_variants_follow_css_nesting_parity_with_tailwind_cli() {
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates(&[
+            "before:[.group_&]:p-4",
+            "before:group-hover:p-4",
+            "[.group_&]:before:p-4",
+            "file:hover:p-4",
+        ])
+        .expect("lower pseudo-element nested selector variants");
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let util = [&lowered.sheet];
+    let layers = StyleLayers {
+        utilities: &util,
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let grp = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("group")
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
+    let item = tree
+        .add_node(
+            Some(grp),
+            NodeFacts::new("div").with_classes(["before:[.group_&]:p-4", "before:group-hover:p-4"]),
+        )
+        .unwrap();
+    let live_item = tree
+        .add_node(
+            Some(grp),
+            NodeFacts::new("div").with_classes(["[.group_&]:before:p-4"]),
+        )
+        .unwrap();
+    let file_item = tree
+        .add_node(
+            Some(grp),
+            NodeFacts::new("input")
+                .with_classes(["file:hover:p-4"])
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let dead_pe = Facts::in_tree(Arc::clone(&tree), item)
+        .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let tr_dead =
+        Resolve::resolve_layers_with_trace(&layers, &dead_pe, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(tr_dead.computed_value("content"), "\"\"");
+    assert_eq!(
+        tr_dead.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+
+    let live_pe = Facts::in_tree(Arc::clone(&tree), live_item)
+        .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let tr_live =
+        Resolve::resolve_layers_with_trace(&layers, &live_pe, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(
+        tr_live.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    assert_eq!(
+        ds.lower_candidates(&["file:hover:p-4"])
+            .expect("lower file:hover:p-4")
+            .sheet
+            .rule_count(),
+        1
+    );
+    assert_eq!(
+        ds.lower_candidates(&["before:[.group_&]:p-4"])
+            .expect("lower before:[.group_&]:p-4")
+            .sheet
+            .rule_count(),
+        1
+    );
+    assert_eq!(
+        ds.lower_candidates(&["before:[:not(&)]:p-4"])
+            .expect("lower before:[:not(&)]:p-4")
+            .sheet
+            .rule_count(),
+        2
+    );
+    let _ = (tree, file_item);
 }

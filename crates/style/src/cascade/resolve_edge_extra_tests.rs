@@ -280,8 +280,8 @@ fn style_text_scope_builder_anon_layers_dir_hint_and_supports_custom_prop() {
     );
 
     let mut tree = ElementTree::new();
-    let root = tree.add_node(None, NodeFacts::new("div"));
-    let child = tree.add_node(Some(root), NodeFacts::new("span"));
+    let root = tree.add_node(None, NodeFacts::new("div")).unwrap();
+    let child = tree.add_node(Some(root), NodeFacts::new("span")).unwrap();
     let tree = Arc::new(tree);
     let child_tr = Resolve::resolve_layers_with_trace(
         &inline_layers,
@@ -869,7 +869,7 @@ fn custom_prop_cycle_context_revert_theme_deferral_and_viewport_initial_value() 
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let root = tree.add_node(None, NodeFacts::new("html"));
+    let root = tree.add_node(None, NodeFacts::new("html")).unwrap();
     let tr_theme_root = Resolve::resolve_layers_with_trace(
         &t_layers,
         &Facts::in_tree(Arc::new(tree), root),

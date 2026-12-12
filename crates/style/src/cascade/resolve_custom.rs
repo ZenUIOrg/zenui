@@ -19,9 +19,9 @@ use super::property_syntax::{
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
 use super::resolve_custom_defer::ThemeResolved;
 use super::resolve_var::{
-    TokenSafeWriter, expand_attr_in_text, extract_top_level_var_targets, find_matching_paren,
-    has_real_var_token, parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes,
-    unscale_px_tokens,
+    TokenSafeWriter, expand_attr_in_text, expand_attr_in_text_skip_var,
+    extract_top_level_var_targets, find_matching_paren, has_real_var_token,
+    parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes, unscale_px_tokens,
 };
 pub(crate) use super::resolve_var::{
     escape_css_string_literal, reparse_substituted_value, resolve_direction,
@@ -59,6 +59,7 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
     winner_layers: BTreeMap<CustomPropId, (Origin, u32)>,
+    theme_revert_depth: BTreeMap<CustomPropId, usize>,
     /// 每个参与求值的自定义属性当前的原始胜出源文本 `(raw, from_theme)`（回退为空/关键字/破环时移除）。
     pub(super) winning_source_raw: BTreeMap<CustomPropId, (String, bool)>,
     /// 已在 Tarjan SCC 或 Pass 5 延迟循环检测中永久失效的属性集合，后续脏集重算不得复活。
@@ -103,6 +104,7 @@ impl<'a> CustomResolver<'a> {
             states: BTreeMap::new(),
             winners: BTreeMap::new(),
             winner_layers: BTreeMap::new(),
+            theme_revert_depth: BTreeMap::new(),
             winning_source_raw: BTreeMap::new(),
             cycle_broken: BTreeSet::new(),
             theme_cycle_broken: BTreeSet::new(),
@@ -479,7 +481,7 @@ impl<'a> CustomResolver<'a> {
                     }
                 }
                 _ => {
-                    let raw = winner
+                    let orig_raw = winner
                         .decl
                         .value
                         .author_custom_text()
@@ -487,25 +489,45 @@ impl<'a> CustomResolver<'a> {
                         .unwrap_or_else(|| {
                             serialize_css_value_raw(&winner.decl.value.to_css_value())
                         });
-                    self.winning_source_raw.insert(id, (raw.clone(), false));
-                    if has_real_var_token(&raw) {
-                        SlotState::Pending {
-                            raw,
-                            def: def.clone(),
-                            steps: 0,
-                            from_theme: false,
+                    match expand_attr_in_text_skip_var(&orig_raw, self.facts) {
+                        None => {
+                            self.winning_source_raw.remove(&id);
+                            iacvt = true;
+                            let val = if !is_typed_registration(def.as_ref()) {
+                                self.font_size_custom_unscaled.remove(&id);
+                                CustomPropValue::GuaranteedInvalid
+                            } else {
+                                self.resolve_unset_value(
+                                    id,
+                                    def.as_ref(),
+                                    override_calc,
+                                    override_color,
+                                )
+                            };
+                            SlotState::Done(val)
                         }
-                    } else {
-                        let (val, failed) = self.finalize_raw_value(
-                            id,
-                            &raw,
-                            def.as_ref(),
-                            override_calc,
-                            override_color,
-                            false,
-                        );
-                        iacvt = failed;
-                        SlotState::Done(val)
+                        Some(raw) => {
+                            self.winning_source_raw.insert(id, (raw.clone(), false));
+                            if has_real_var_token(&raw) {
+                                SlotState::Pending {
+                                    raw,
+                                    def: def.clone(),
+                                    steps: 0,
+                                    from_theme: false,
+                                }
+                            } else {
+                                let (val, failed) = self.finalize_raw_value(
+                                    id,
+                                    &raw,
+                                    def.as_ref(),
+                                    override_calc,
+                                    override_color,
+                                    false,
+                                );
+                                iacvt = failed;
+                                SlotState::Done(val)
+                            }
+                        }
                     }
                 }
             }
@@ -516,32 +538,23 @@ impl<'a> CustomResolver<'a> {
                 && !reverted_past_author
                 && let Some(theme_raw) = self.env.theme_vars.get(id)
             {
-                let theme_raw = theme_raw.to_owned();
-                if parse_single_wide_keyword(&theme_raw).is_some() {
-                    self.winning_source_raw.remove(&id);
-                    SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
-                } else {
-                    self.winning_source_raw
-                        .insert(id, (theme_raw.clone(), true));
-                    if has_real_var_token(&theme_raw) {
-                        SlotState::Pending {
-                            raw: theme_raw,
-                            def: def.clone(),
-                            steps: 0,
-                            from_theme: true,
-                        }
-                    } else {
-                        let (val, _failed) = self.finalize_raw_value(
-                            id,
-                            &theme_raw,
-                            def.as_ref(),
-                            override_calc,
-                            override_color,
-                            true,
-                        );
-                        SlotState::Done(val)
-                    }
+                self.seed_theme_raw(
+                    id,
+                    theme_raw.to_owned(),
+                    def.clone(),
+                    override_calc,
+                    override_color,
+                );
+                if let Some(list) = self.raw_custom.get(&id)
+                    && !self.winners.contains_key(&id)
+                {
+                    let mut matched: Vec<String> =
+                        list.iter().filter_map(|c| c.label.clone()).collect();
+                    matched.sort();
+                    matched.dedup();
+                    self.winners.insert(id, (None, matched, false));
                 }
+                return Ok(());
             } else {
                 self.winning_source_raw.remove(&id);
                 SlotState::Done(self.resolve_initial_value(id, def.as_ref()))
@@ -564,6 +577,54 @@ impl<'a> CustomResolver<'a> {
         }
         self.states.insert(id, state);
         Ok(())
+    }
+
+    fn seed_theme_raw(
+        &mut self,
+        id: CustomPropId,
+        theme_raw: String,
+        def: Option<RegisteredProperty>,
+        override_calc: Option<&CalcContext>,
+        override_color: Option<&ColorEvalCtx>,
+    ) {
+        let Some(theme_raw) = expand_attr_in_text_skip_var(&theme_raw, self.facts) else {
+            self.winning_source_raw.remove(&id);
+            let val = if !is_typed_registration(def.as_ref()) {
+                self.font_size_custom_unscaled.remove(&id);
+                CustomPropValue::GuaranteedInvalid
+            } else {
+                self.resolve_initial_value(id, def.as_ref())
+            };
+            self.states.insert(id, SlotState::Done(val));
+            return;
+        };
+        if parse_single_wide_keyword(&theme_raw).is_some() {
+            self.winning_source_raw.remove(&id);
+            let val = self.resolve_initial_value(id, def.as_ref());
+            self.states.insert(id, SlotState::Done(val));
+            return;
+        }
+        self.winning_source_raw
+            .insert(id, (theme_raw.clone(), true));
+        let state = if has_real_var_token(&theme_raw) {
+            SlotState::Pending {
+                raw: theme_raw,
+                def,
+                steps: 0,
+                from_theme: true,
+            }
+        } else {
+            let (val, _failed) = self.finalize_raw_value(
+                id,
+                &theme_raw,
+                def.as_ref(),
+                override_calc,
+                override_color,
+                true,
+            );
+            SlotState::Done(val)
+        };
+        self.states.insert(id, state);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -600,9 +661,25 @@ impl<'a> CustomResolver<'a> {
                     return Ok(());
                 }
                 CssWideKeyword::RevertLayer => {
-                    if let Some((_, win_ll)) = self.winner_layers.get(&id).copied() {
+                    if !from_theme && let Some((_, win_ll)) = self.winner_layers.get(&id).copied() {
                         self.seed_one(id, Some(win_ll), false, override_calc, override_color)?;
                         return Ok(());
+                    }
+                    if from_theme {
+                        let depth = self.theme_revert_depth.get(&id).copied().unwrap_or(0);
+                        if let Some(next_fb) = self.env.theme_vars.revert_layer_fallback(id, depth)
+                        {
+                            let next_fb = next_fb.to_owned();
+                            self.theme_revert_depth.insert(id, depth + 1);
+                            self.seed_theme_raw(
+                                id,
+                                next_fb,
+                                def.cloned(),
+                                override_calc,
+                                override_color,
+                            );
+                            return Ok(());
+                        }
                     }
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
@@ -702,8 +779,15 @@ impl<'a> CustomResolver<'a> {
                                     property: owner.as_str().to_owned(),
                                 });
                             }
+                            let Some(expanded_fb) =
+                                expand_attr_in_text_skip_var(fb_raw, self.facts)
+                            else {
+                                return Ok(StepOutcome::Invalid);
+                            };
                             max_steps = max_steps.max(next_step);
-                            writer.push_substituted(fb_raw);
+                            if !expanded_fb.is_empty() {
+                                writer.push_substituted(&expanded_fb);
+                            }
                             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                                 return Err(ResolveError::EvalDepthExceeded {
                                     property: owner.as_str().to_owned(),
@@ -773,7 +857,7 @@ impl<'a> CustomResolver<'a> {
         self.deferred_lh_rel.remove(&id);
     }
 
-    fn mark_pending_iacvt(
+    pub(super) fn mark_pending_iacvt(
         &mut self,
         id: CustomPropId,
         from_theme: bool,

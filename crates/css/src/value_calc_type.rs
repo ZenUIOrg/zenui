@@ -126,6 +126,36 @@ impl DimVec {
         }
         self
     }
+
+    /// 将未绑定 `percent_hint` 且携带 `%` 的中间复合量纲（如 `20% / 1px`、`20% * 20% / 1px`）
+    /// 归约为唯一合法最终量纲；已是合法最终量纲时原样返回（不提前为纯 `%` 绑定提示）。
+    fn resolve_to_valid_final(self) -> Option<Self> {
+        if self.is_valid_final() {
+            return self.is_valid_category().then_some(self);
+        }
+        if self.percent_hint.is_some() || self.exponents[BaseDim::Percent as usize] == 0 {
+            return None;
+        }
+        let mut unique: Option<Self> = None;
+        for dim in BaseDim::NON_PERCENT {
+            if let Some(cand) = apply_percent_hint(self, dim)
+                && cand.is_valid_final()
+                && cand.is_valid_category()
+            {
+                if unique.is_some() {
+                    return None;
+                }
+                unique = Some(cand);
+            }
+        }
+        unique
+    }
+
+    /// 归约并要求结果为无量纲 `<number>`（支持 `20% / 1px` 等唯一可抵消比率，仍拒绝纯 `%`）。
+    fn resolve_to_number(self) -> Option<Self> {
+        let resolved = self.resolve_to_valid_final()?;
+        resolved.is_number().then_some(resolved)
+    }
 }
 
 /// CSS Values 4 数学表达式的量纲类型结果。
@@ -138,10 +168,10 @@ pub(crate) enum CalcDimType {
 }
 
 impl CalcDimType {
-    fn is_valid_final(self) -> bool {
+    fn resolve_to_valid_final(self) -> Option<Self> {
         match self {
-            Self::Dynamic => true,
-            Self::Concrete(v) => v.is_valid_final(),
+            Self::Dynamic => Some(Self::Dynamic),
+            Self::Concrete(v) => v.resolve_to_valid_final().map(Self::Concrete),
         }
     }
 
@@ -295,16 +325,9 @@ fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
 }
 
 fn combine_final_args<'a>(mut iter: impl Iterator<Item = &'a CalcExpr>) -> Option<CalcDimType> {
-    let first = infer_calc_dim_type(iter.next()?)?;
-    if !first.is_valid_final() {
-        return None;
-    }
-    let mut acc = first;
+    let mut acc = infer_calc_dim_type(iter.next()?)?.resolve_to_valid_final()?;
     for item in iter {
-        let next = infer_calc_dim_type(item)?;
-        if !next.is_valid_final() {
-            return None;
-        }
+        let next = infer_calc_dim_type(item)?.resolve_to_valid_final()?;
         acc = add_types(acc, next)?;
     }
     Some(acc.clear_hint_if_number())
@@ -349,10 +372,9 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；含 `var()` 的单参可能展开为多参数或数值，保留 `Dynamic`。
             [a] => match infer_calc_dim_type(a)? {
                 CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) if v.is_number() => {
-                    Some(CalcDimType::Concrete(v.clear_hint_if_number()))
-                }
-                CalcDimType::Concrete(_) => None,
+                CalcDimType::Concrete(v) => Some(CalcDimType::Concrete(
+                    v.resolve_to_number()?.clear_hint_if_number(),
+                )),
             },
             [a, b] => combine_final_args([*a, *b].into_iter()),
             // 3 参数 `round(var(--strategy), b, c)` 首参为动态舍入策略，结果维度由 `b`/`c` 决定。
@@ -370,17 +392,14 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             let [a] = exprs.as_slice() else {
                 return None;
             };
-            let ta = infer_calc_dim_type(a)?;
-            ta.is_valid_final().then_some(ta.clear_hint_if_number())
+            let ta = infer_calc_dim_type(a)?.resolve_to_valid_final()?;
+            Some(ta.clear_hint_if_number())
         }
         "sign" => {
             let [a] = exprs.as_slice() else {
                 return None;
             };
-            let ta = infer_calc_dim_type(a)?;
-            if !ta.is_valid_final() {
-                return None;
-            }
+            let ta = infer_calc_dim_type(a)?.resolve_to_valid_final()?;
             Some(match ta {
                 CalcDimType::Dynamic => CalcDimType::Dynamic,
                 CalcDimType::Concrete(v) => CalcDimType::Concrete(DimVec {
@@ -396,16 +415,16 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             };
             match infer_calc_dim_type(a)? {
                 CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v)
-                    if v.is_number() || (v.is_angle() && v.percent_hint.is_none()) =>
-                {
-                    Some(CalcDimType::Concrete(DimVec {
-                        exponents: [0; 6],
-                        percent_hint: None,
-                        uses_percent: v.uses_percent,
-                    }))
+                CalcDimType::Concrete(v) => {
+                    let r = v.resolve_to_valid_final()?;
+                    (r.is_number() || (r.is_angle() && r.percent_hint.is_none())).then_some(
+                        CalcDimType::Concrete(DimVec {
+                            exponents: [0; 6],
+                            percent_hint: None,
+                            uses_percent: r.uses_percent,
+                        }),
+                    )
                 }
-                CalcDimType::Concrete(_) => None,
             }
         }
         "asin" | "acos" | "atan" => {
@@ -414,12 +433,14 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             };
             match infer_calc_dim_type(a)? {
                 CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) if v.is_number() => Some(CalcDimType::Concrete(DimVec {
-                    exponents: [0, 1, 0, 0, 0, 0],
-                    percent_hint: None,
-                    uses_percent: v.uses_percent,
-                })),
-                CalcDimType::Concrete(_) => None,
+                CalcDimType::Concrete(v) => {
+                    let r = v.resolve_to_number()?;
+                    Some(CalcDimType::Concrete(DimVec {
+                        exponents: [0, 1, 0, 0, 0, 0],
+                        percent_hint: None,
+                        uses_percent: r.uses_percent,
+                    }))
+                }
             }
         }
         "atan2" => {
@@ -472,19 +493,18 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                 (CalcDimType::Dynamic, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
                 (CalcDimType::Dynamic, CalcDimType::Concrete(v))
                 | (CalcDimType::Concrete(v), CalcDimType::Dynamic) => {
-                    v.is_number().then_some(CalcDimType::Dynamic)
+                    v.resolve_to_number().map(|_| CalcDimType::Dynamic)
                 }
-                (CalcDimType::Concrete(va), CalcDimType::Concrete(vb))
-                    if va.is_number() && vb.is_number() =>
-                {
-                    let (a_aligned, b_aligned) = align_percent_hints(va, vb)?;
+                (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
+                    let ra = va.resolve_to_number()?;
+                    let rb = vb.resolve_to_number()?;
+                    let (a_aligned, b_aligned) = align_percent_hints(ra, rb)?;
                     Some(CalcDimType::Concrete(DimVec {
                         exponents: [0; 6],
                         percent_hint: None,
                         uses_percent: a_aligned.uses_percent || b_aligned.uses_percent,
                     }))
                 }
-                _ => None,
             }
         }
         "log" => {
@@ -496,10 +516,9 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             for &arg in &exprs {
                 match infer_calc_dim_type(arg)? {
                     CalcDimType::Dynamic => any_dynamic = true,
-                    CalcDimType::Concrete(v) if v.is_number() => {
-                        uses_percent |= v.uses_percent;
+                    CalcDimType::Concrete(v) => {
+                        uses_percent |= v.resolve_to_number()?.uses_percent;
                     }
-                    CalcDimType::Concrete(_) => return None,
                 }
             }
             Some(if any_dynamic {
@@ -520,12 +539,14 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
             };
             match infer_calc_dim_type(a)? {
                 CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) if v.is_number() => Some(CalcDimType::Concrete(DimVec {
-                    exponents: [0; 6],
-                    percent_hint: None,
-                    uses_percent: v.uses_percent,
-                })),
-                CalcDimType::Concrete(_) => None,
+                CalcDimType::Concrete(v) => {
+                    let r = v.resolve_to_number()?;
+                    Some(CalcDimType::Concrete(DimVec {
+                        exponents: [0; 6],
+                        percent_hint: None,
+                        uses_percent: r.uses_percent,
+                    }))
+                }
             }
         }
         _ => None,

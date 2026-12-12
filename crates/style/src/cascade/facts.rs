@@ -9,10 +9,12 @@ use std::sync::Arc;
 
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
+use zenui_css::value::CssWideKeyword;
 
 use super::Importance;
 use super::capability::CapabilityMatrix;
 use super::property::{CustomPropId, PropertyId};
+use super::resolve_var::{has_real_var_token, parse_single_wide_keyword};
 use super::sheet::LayerRankTable;
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
@@ -309,6 +311,34 @@ pub struct ElementTree {
     pub(crate) nodes: Vec<TreeNode>,
 }
 
+/// [`ElementTree`] 构建错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ElementTreeError {
+    /// 指定的父节点 [`NodeId`] 不属于当前元素树（越界）。
+    ParentOutOfBounds {
+        /// 越界的父节点句柄。
+        parent: NodeId,
+        /// 当前元素树的节点总数。
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for ElementTreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParentOutOfBounds { parent, len } => {
+                write!(
+                    f,
+                    "parent {parent:?} out of bounds for ElementTree of len {len}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ElementTreeError {}
+
 impl ElementTree {
     /// 创建空元素树。
     pub fn new() -> Self {
@@ -317,15 +347,23 @@ impl ElementTree {
 
     /// 添加一个节点，可选挂接到父节点末尾并维护兄弟链表。
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// 当 `parent` 为 `Some(id)` 且 `id` 不属于当前元素树（越界）时 panic，防止写入悬空父指针。
-    pub fn add_node(&mut self, parent: Option<NodeId>, facts: NodeFacts) -> NodeId {
-        assert!(
-            parent.is_none_or(|p| p.0 < self.nodes.len()),
-            "parent {parent:?} out of bounds for ElementTree of len {}",
-            self.nodes.len()
-        );
+    /// 当 `parent` 为 `Some(id)` 且 `id` 不属于当前元素树（越界）时返回
+    /// [`ElementTreeError::ParentOutOfBounds`]，不修改树状态且绝不 panic。
+    pub fn add_node(
+        &mut self,
+        parent: Option<NodeId>,
+        facts: NodeFacts,
+    ) -> Result<NodeId, ElementTreeError> {
+        if let Some(p) = parent
+            && p.0 >= self.nodes.len()
+        {
+            return Err(ElementTreeError::ParentOutOfBounds {
+                parent: p,
+                len: self.nodes.len(),
+            });
+        }
         let id = NodeId(self.nodes.len());
         let prev_sibling = parent.and_then(|p| self.nodes.get(p.0)?.children.last().copied());
         self.nodes.push(TreeNode {
@@ -345,7 +383,7 @@ impl ElementTree {
         {
             parent_node.children.push(id);
         }
-        id
+        Ok(id)
     }
 
     /// 按 [`NodeId`] 读取节点事实。
@@ -607,6 +645,34 @@ impl SystemColorPalette {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
+    revert_fallbacks: BTreeMap<CustomPropId, Vec<String>>,
+}
+
+struct ThemeDeclCand {
+    important: bool,
+    cascade_rank: u32,
+    logical_layer: u32,
+    rule_idx: usize,
+    decl_idx: usize,
+    raw_value: String,
+}
+
+fn unwind_theme_winner(active: &mut Vec<ThemeDeclCand>) -> Option<ThemeDeclCand> {
+    while let Some(win) = active.pop() {
+        match parse_single_wide_keyword(&win.raw_value) {
+            Some(CssWideKeyword::RevertLayer) => {
+                active.retain(|c| c.logical_layer < win.logical_layer);
+            }
+            Some(
+                CssWideKeyword::Revert
+                | CssWideKeyword::Initial
+                | CssWideKeyword::Unset
+                | CssWideKeyword::Inherit,
+            ) => return None,
+            None => return Some(win),
+        }
+    }
+    None
 }
 
 fn selector_targets_theme_root(selector: &SelectorList) -> bool {
@@ -638,11 +704,16 @@ impl ThemeVars {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
         self.vars.insert(id, value.into());
+        self.revert_fallbacks.remove(&id);
         Ok(())
     }
 
     /// 解析无条件 `@layer theme { :root, :host { --a: ...; } }` 规则中的全部自定义属性；
     /// 带有 `@media`/`@supports`/`@container` 条件或非 `:root`/`:host` 选择器的规则不混入静态主题表。
+    ///
+    /// 按 CSS Cascade 5 在子层间正确展开 `revert-layer`（含 `!important` 反转级联与非反转逻辑层回退），
+    /// 对 `revert`/`initial`/`unset`/`inherit` 显式清除下层胜出值，并为含 `var()` 的胜出项保留
+    /// 下层 `revert-layer` 回退链以支持间接 `var(--missing, revert-layer)`。
     ///
     /// # Errors
     ///
@@ -657,7 +728,7 @@ impl ThemeVars {
             .map(|d| d.name.clone())
             .collect();
         let layer_table = LayerRankTable::from_layer_order(&unconditional_layers);
-        let mut entries: Vec<(bool, u32, usize, usize, String, String)> = Vec::new();
+        let mut by_prop: BTreeMap<String, Vec<ThemeDeclCand>> = BTreeMap::new();
         for (rule_idx, rule) in parsed.rules.into_iter().enumerate() {
             if let ParsedRule::Style {
                 selector,
@@ -675,24 +746,52 @@ impl ThemeVars {
                         } else {
                             Importance::Normal
                         };
-                        let rank = layer_table.rank_for(layer.as_deref(), imp);
-                        entries.push((
-                            decl.important,
-                            rank,
-                            rule_idx,
-                            decl_idx,
-                            decl.property,
-                            decl.raw_value,
-                        ));
+                        let cascade_rank = layer_table.rank_for(layer.as_deref(), imp);
+                        let logical_layer =
+                            layer_table.rank_for(layer.as_deref(), Importance::Normal);
+                        by_prop
+                            .entry(decl.property)
+                            .or_default()
+                            .push(ThemeDeclCand {
+                                important: decl.important,
+                                cascade_rank,
+                                logical_layer,
+                                rule_idx,
+                                decl_idx,
+                                raw_value: decl.raw_value,
+                            });
                     }
                 }
             }
         }
-        entries.sort_by_key(|(imp, rank, r_idx, d_idx, _, _)| (*imp, *rank, *r_idx, *d_idx));
         let mut out = Self::new();
-        for (_, _, _, _, property, raw_value) in entries {
-            out.insert(&property, raw_value)
-                .map_err(|e| e.to_string())?;
+        for (property, mut cands) in by_prop {
+            cands.sort_by_key(|c| (c.important, c.cascade_rank, c.rule_idx, c.decl_idx));
+            let Some(mut cur) = unwind_theme_winner(&mut cands) else {
+                continue;
+            };
+            let PropertyId::Custom(id) =
+                PropertyId::try_from_css_name(&property).map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let top_raw = cur.raw_value.clone();
+            out.vars.insert(id, top_raw);
+            if has_real_var_token(&cur.raw_value) {
+                let mut chain = Vec::new();
+                while has_real_var_token(&cur.raw_value) {
+                    let prev_ll = cur.logical_layer;
+                    cands.retain(|c| c.logical_layer < prev_ll);
+                    let Some(next_win) = unwind_theme_winner(&mut cands) else {
+                        break;
+                    };
+                    chain.push(next_win.raw_value.clone());
+                    cur = next_win;
+                }
+                if !chain.is_empty() {
+                    out.revert_fallbacks.insert(id, chain);
+                }
+            }
         }
         Ok(out)
     }
@@ -700,6 +799,13 @@ impl ThemeVars {
     /// 按自定义属性句柄读取原始主题值。
     pub fn get(&self, id: CustomPropId) -> Option<&str> {
         self.vars.get(&id).map(String::as_str)
+    }
+
+    pub(crate) fn revert_layer_fallback(&self, id: CustomPropId, depth: usize) -> Option<&str> {
+        self.revert_fallbacks
+            .get(&id)
+            .and_then(|chain| chain.get(depth))
+            .map(String::as_str)
     }
 
     /// 迭代全部已登记主题变量（按句柄顺序确定性遍历）。

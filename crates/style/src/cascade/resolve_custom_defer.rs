@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::value::CssWideKeyword;
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
@@ -16,10 +17,10 @@ use super::property_syntax::{
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver, SlotState, is_typed_registration};
 use super::resolve_var::{
-    TokenSafeWriter, expand_attr_in_text, extract_active_referenced_custom_ids,
-    extract_referenced_custom_ids, extract_top_level_var_targets, find_matching_paren,
-    has_real_var_token, parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes,
-    unscale_px_tokens,
+    TokenSafeWriter, contains_attr_call_ascii, expand_attr_in_text, expand_attr_in_text_skip_var,
+    extract_active_referenced_custom_ids, extract_referenced_custom_ids,
+    extract_top_level_var_targets, find_matching_paren, has_real_var_token,
+    parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes, unscale_px_tokens,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
@@ -188,8 +189,15 @@ fn reduce_theme_stream(
                         if next_step > MAX_VAR_DEPTH {
                             return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
+                        let Some(expanded_fb) =
+                            expand_attr_in_text_skip_var(fb_raw, resolver.facts)
+                        else {
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        };
                         max_steps = max_steps.max(next_step);
-                        writer.push_substituted(fb_raw);
+                        if !expanded_fb.is_empty() {
+                            writer.push_substituted(&expanded_fb);
+                        }
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
                             return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
@@ -463,12 +471,17 @@ impl<'a> CustomResolver<'a> {
                 slots.insert(id, ThemeSlot::Done(done));
                 continue;
             }
-            if !has_real_var_token(raw) {
+            let Some(pre) = expand_attr_in_text_skip_var(raw, self.facts) else {
+                let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
+                slots.insert(id, ThemeSlot::Done(done));
+                continue;
+            };
+            if !has_real_var_token(&pre) {
                 let done = self.finalize_theme_slot_value(
                     id,
-                    raw.to_owned(),
-                    raw.to_owned(),
-                    track_fs.then(|| raw.to_owned()),
+                    pre.clone(),
+                    pre.clone(),
+                    track_fs.then_some(pre),
                     0,
                     override_calc,
                     override_color,
@@ -479,9 +492,9 @@ impl<'a> CustomResolver<'a> {
                 slots.insert(
                     id,
                     ThemeSlot::Pending {
-                        raw: raw.to_owned(),
-                        deferred_raw: raw.to_owned(),
-                        fs_raw: track_fs.then(|| raw.to_owned()),
+                        raw: pre.clone(),
+                        deferred_raw: pre.clone(),
+                        fs_raw: track_fs.then_some(pre),
                         deferred_flags: 0,
                         steps: 0,
                     },
@@ -493,6 +506,7 @@ impl<'a> CustomResolver<'a> {
         let mut remaining_wait: BTreeMap<CustomPropId, usize> = BTreeMap::new();
         let mut ready: VecDeque<CustomPropId> = VecDeque::new();
         let mut in_queue: BTreeSet<CustomPropId> = BTreeSet::new();
+        let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
         let enqueue_or_wait =
             |id: CustomPropId,
@@ -615,6 +629,72 @@ impl<'a> CustomResolver<'a> {
                         deferred_flags: next_dep_flags,
                         font_size_unscaled: next_fs_raw,
                     })) => {
+                        if parse_single_wide_keyword(&next_raw) == Some(CssWideKeyword::RevertLayer)
+                        {
+                            let depth = theme_revert_depth.get(&id).copied().unwrap_or(0);
+                            if let Some(next_fb) =
+                                self.env.theme_vars.revert_layer_fallback(id, depth)
+                            {
+                                theme_revert_depth.insert(id, depth + 1);
+                                let Some(next_fb) =
+                                    expand_attr_in_text_skip_var(next_fb, self.facts)
+                                else {
+                                    let done =
+                                        self.finalize_theme_failure(id, ThemeResolved::Invalid);
+                                    slots.insert(id, ThemeSlot::Done(done));
+                                    wake_completed(
+                                        id,
+                                        &mut pending_set,
+                                        &mut waiters,
+                                        &mut remaining_wait,
+                                        &mut ready,
+                                        &mut in_queue,
+                                    );
+                                    continue;
+                                };
+                                if has_real_var_token(&next_fb) {
+                                    slots.insert(
+                                        id,
+                                        ThemeSlot::Pending {
+                                            raw: next_fb.clone(),
+                                            deferred_raw: next_fb.clone(),
+                                            fs_raw: track_fs.then_some(next_fb),
+                                            deferred_flags: 0,
+                                            steps: 0,
+                                        },
+                                    );
+                                    enqueue_or_wait(
+                                        id,
+                                        &slots,
+                                        &pending_set,
+                                        &mut waiters,
+                                        &mut remaining_wait,
+                                        &mut ready,
+                                        &mut in_queue,
+                                    );
+                                    continue;
+                                }
+                                let done = self.finalize_theme_slot_value(
+                                    id,
+                                    next_fb.clone(),
+                                    next_fb.clone(),
+                                    track_fs.then_some(next_fb),
+                                    0,
+                                    override_calc,
+                                    override_color,
+                                );
+                                slots.insert(id, ThemeSlot::Done(done));
+                                wake_completed(
+                                    id,
+                                    &mut pending_set,
+                                    &mut waiters,
+                                    &mut remaining_wait,
+                                    &mut ready,
+                                    &mut in_queue,
+                                );
+                                continue;
+                            }
+                        }
                         let done = self.finalize_theme_slot_value(
                             id,
                             next_raw,
@@ -759,10 +839,8 @@ impl<'a> CustomResolver<'a> {
                     self.font_size_custom_unscaled.remove(&root_id);
                 }
                 if deferred_flags == 0
-                    && !deferred_raw
-                        .as_bytes()
-                        .windows(5)
-                        .any(|w| w.eq_ignore_ascii_case(b"attr("))
+                    && !deferred_raw.contains('\\')
+                    && !contains_attr_call_ascii(&deferred_raw)
                 {
                     return CustomPropValue::Valid(value);
                 }
@@ -1229,6 +1307,10 @@ impl<'a> CustomResolver<'a> {
                 continue;
             };
             let def = self.prop_defs.get(&id).cloned();
+            let Some(raw) = expand_attr_in_text_skip_var(&raw, self.facts) else {
+                self.mark_pending_iacvt(id, from_theme, Some(calc), Some(color_ctx));
+                continue;
+            };
             if has_real_var_token(&raw) {
                 self.states.insert(
                     id,

@@ -74,8 +74,8 @@ pub use computed::{
     WordBreakVal, ZIndexVal,
 };
 pub use facts::{
-    ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts, NodeId, PseudoStateFlags,
-    ResolveError, SystemColorPalette, ThemeVars,
+    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, NodeId,
+    PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
 pub use property::{
     CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,

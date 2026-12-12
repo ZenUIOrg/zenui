@@ -356,8 +356,10 @@ fn parse_html_with_root(html: &str, dir: CascadeDirection) -> (ParsedFixture, No
     };
     let mut html_node = NodeFacts::new("html").with_attr("dir", dir_str);
     html_node.direction = Some(dir);
-    let html_id = tree.add_node(None, html_node);
-    let body_id = tree.add_node(Some(html_id), NodeFacts::new("body"));
+    let html_id = tree.add_node(None, html_node).unwrap();
+    let body_id = tree
+        .add_node(Some(html_id), NodeFacts::new("body"))
+        .unwrap();
 
     let bytes = html.as_bytes();
     let mut pos = 0usize;
@@ -422,7 +424,7 @@ fn parse_html_with_root(html: &str, dir: CascadeDirection) -> (ParsedFixture, No
                     }
                 }
                 apply_implicit_html_states(&mut node);
-                let node_id = tree.add_node(Some(parent_id), node);
+                let node_id = tree.add_node(Some(parent_id), node).unwrap();
                 if let Some(style_text) = style_attr {
                     inline_styles.insert(node_id, style_text);
                 }

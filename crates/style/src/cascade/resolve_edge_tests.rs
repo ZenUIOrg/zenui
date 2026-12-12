@@ -233,19 +233,27 @@ fn custom_props_css_wide_keywords_and_deterministic_cycles_with_fallbacks() {
     )
     .unwrap();
     let mut tree = ElementTree::new();
-    let p_id = tree.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
-    let c_init = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-init"]),
-    );
-    let c_inherit = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-inherit"]),
-    );
-    let c_unset = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-unset"]),
-    );
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let c_init = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-init"]),
+        )
+        .unwrap();
+    let c_inherit = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-inherit"]),
+        )
+        .unwrap();
+    let c_unset = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-unset"]),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
     let root_inherited = Inherited::root(&env);
     let p_trace = resolve_full_with_sheets(
@@ -547,19 +555,27 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
     )
     .unwrap();
     let mut tree = ElementTree::new();
-    let p_id = tree.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
-    let c1 = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-init"]),
-    );
-    let c2 = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-inherit"]),
-    );
-    let c3 = tree.add_node(
-        Some(p_id),
-        NodeFacts::new("div").with_classes(["child-all-init"]),
-    );
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let c1 = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-init"]),
+        )
+        .unwrap();
+    let c2 = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-inherit"]),
+        )
+        .unwrap();
+    let c3 = tree
+        .add_node(
+            Some(p_id),
+            NodeFacts::new("div").with_classes(["child-all-init"]),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
     let root_inherited = Inherited::root(&env);
 
@@ -676,12 +692,18 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
     )
     .unwrap();
     let mut fc_tree = ElementTree::new();
-    let b_id = fc_tree.add_node(None, NodeFacts::new("div").with_classes(["btn"]));
-    let i_id = fc_tree.add_node(Some(b_id), NodeFacts::new("div").with_classes(["inner"]));
-    let ie_id = fc_tree.add_node(
-        Some(b_id),
-        NodeFacts::new("div").with_classes(["inner-explicit"]),
-    );
+    let b_id = fc_tree
+        .add_node(None, NodeFacts::new("div").with_classes(["btn"]))
+        .unwrap();
+    let i_id = fc_tree
+        .add_node(Some(b_id), NodeFacts::new("div").with_classes(["inner"]))
+        .unwrap();
+    let ie_id = fc_tree
+        .add_node(
+            Some(b_id),
+            NodeFacts::new("div").with_classes(["inner-explicit"]),
+        )
+        .unwrap();
     let fc_tree = Arc::new(fc_tree);
     let b_tr = resolve_full_with_sheets(
         &[],
@@ -976,8 +998,12 @@ fn mixed_length_percentage_math_and_font_line_height_calc() {
     )
     .unwrap();
     let mut tree = ElementTree::new();
-    let p_id = tree.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
-    let c_id = tree.add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]));
+    let p_id = tree
+        .add_node(None, NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let c_id = tree
+        .add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]))
+        .unwrap();
     let tree = Arc::new(tree);
     let p_tr = resolve_full_with_sheets(
         &[],
@@ -1075,10 +1101,12 @@ fn standalone_root_dir_full_cascade_supports_and_selector_dos_bounds() {
 
     // E3: 20,000 层深树上的 `:has(...)` 与病态后代组合器在有限预算与记忆化下快速无栈溢出完成。
     let mut deep_tree = ElementTree::new();
-    let root_id = deep_tree.add_node(None, NodeFacts::new("div"));
+    let root_id = deep_tree.add_node(None, NodeFacts::new("div")).unwrap();
     let mut cur = root_id;
     for _ in 0..20_000 {
-        cur = deep_tree.add_node(Some(cur), NodeFacts::new("div"));
+        cur = deep_tree
+            .add_node(Some(cur), NodeFacts::new("div"))
+            .unwrap();
     }
     let deep_tree = Arc::new(deep_tree);
     let dos_sheet = CompiledSheet::parse_css(

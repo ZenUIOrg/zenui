@@ -295,8 +295,12 @@ fn container_query_uses_kleene_three_valued_logic_for_not() {
 
     // 无查询容器祖先：`not (width >= 400px)` 必须为 Unknown -> false，不可误命中！
     let mut tree_no_container = ElementTree::new();
-    let parent = tree_no_container.add_node(None, NodeFacts::new("div"));
-    let child = tree_no_container.add_node(Some(parent), NodeFacts::new("div").with_class("box"));
+    let parent = tree_no_container
+        .add_node(None, NodeFacts::new("div"))
+        .unwrap();
+    let child = tree_no_container
+        .add_node(Some(parent), NodeFacts::new("div").with_class("box"))
+        .unwrap();
     let facts_no = Facts::in_tree(Arc::new(tree_no_container), child);
     let st_no = Resolve::resolve_layers(&layers, &facts_no, &inherited, None, &env).unwrap();
     assert_eq!(
@@ -306,15 +310,19 @@ fn container_query_uses_kleene_three_valued_logic_for_not() {
 
     // 有 inline-size=300px 容器祖先：`width >= 400px` 为 False，`not False` 为 True -> 命中 20px！
     let mut tree_small = ElementTree::new();
-    let p_small = tree_small.add_node(
-        None,
-        NodeFacts::new("div").with_container(
-            ContainerTypeFact::InlineSize,
-            vec![],
-            Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
-        ),
-    );
-    let c_small = tree_small.add_node(Some(p_small), NodeFacts::new("div").with_class("box"));
+    let p_small = tree_small
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::InlineSize,
+                vec![],
+                Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200))),
+            ),
+        )
+        .unwrap();
+    let c_small = tree_small
+        .add_node(Some(p_small), NodeFacts::new("div").with_class("box"))
+        .unwrap();
     let facts_small = Facts::in_tree(Arc::new(tree_small), c_small);
     let st_small = Resolve::resolve_layers(&layers, &facts_small, &inherited, None, &env).unwrap();
     assert_eq!(
@@ -401,4 +409,596 @@ fn strict_theme_tokens_and_registered_fonts_report_resolve_errors() {
         font_err,
         ResolveError::UnknownFontFamily { ref family } if family == "MissingFont"
     ));
+}
+
+#[test]
+fn deferred_math_clears_percent_hint_and_supports_non_length_and_compound_dims() {
+    let env = Environment::full_cascade();
+    let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let basis = 200.0_f32;
+
+    let eval_width = |expr: &str| -> (f32, String) {
+        let css = format!(".box {{ width: {expr}; }}");
+        let tr = resolve_single_css(&css, "", &box_facts, &env).unwrap();
+        assert!(
+            !tr.properties["width"].invalid_at_computed_value_time,
+            "`width: {expr}` must not trigger IACVT"
+        );
+        let px = match tr.style.layout.width {
+            SizeValue::Length(lp) => lp.resolve_px(basis),
+            other => panic!("expected LengthPercentage for `{expr}`, got `{other:?}`"),
+        };
+        let css_str = tr.computed_value("width");
+        assert!(
+            CompiledSheet::parse_css(
+                &format!(".reparse {{ width: {css_str}; }}"),
+                CapabilityMatrix::FULL_CASCADE,
+            )
+            .is_ok(),
+            "serialized `{expr}` (`{css_str}`) must re-parse as valid CSS"
+        );
+        (px, css_str)
+    };
+
+    // 1. 数学函数产出无量纲 `<number>` 时清空 `percent_hint`，可后续与 `<time>`/`<angle>` 组合。
+    for (expr, expected) in [
+        ("calc((min((10px + 20%) / 1px, 40) * 1s) / 1s * 1px)", 40.0),
+        ("calc((max((10px + 20%) / 1px, 60) * 1s) / 1s * 1px)", 60.0),
+        (
+            "calc((clamp(10, (10px + 20%) / 1px, 40) * 1s) / 1s * 1px)",
+            40.0,
+        ),
+        ("calc((abs((10px - 20%) / 1px) * 1s) / 1s * 1px)", 30.0),
+        ("calc((abs(20% / 1px) * 1s) / 1s * 1px)", 40.0),
+        ("calc((hypot((10px + 20%) / 1px, 0) * 1s) / 1s * 1px)", 50.0),
+        ("calc((mod((10px + 20%) / 1px, 7) * 1s) / 1s * 1px)", 1.0),
+        ("calc((rem((10px + 20%) / 1px, 7) * 1s) / 1s * 1px)", 1.0),
+        ("calc((round((10px + 20%) / 1px, 7) * 1s) / 1s * 1px)", 49.0),
+        ("calc((round((10px + 20%) / 1px) * 1s) / 1s * 1px)", 50.0),
+        (
+            "calc(sin(min((10px + 20%) / 1px, 30) * 1deg) * 100px)",
+            50.0,
+        ),
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(&format!("(width: {expr})"))
+                .unwrap(),
+            "`(width: {expr})` must be supported"
+        );
+        let (got, _) = eval_width(expr);
+        assert!(
+            (got - expected).abs() < 0.05,
+            "`{expr}`: expected {expected}px, got {got}px"
+        );
+    }
+
+    // 2. 反向守卫：纯算术保留 `percent_hint`，不允许后续乘 `<time>` 或进入 `sin(<hinted-angle>)`。
+    for bad in [
+        "(width: calc((((10px + 20%) / 1px) * 1s) / 1s * 1px))",
+        "(width: calc((((10px + 20%) / 1px + 5) * 1s) / 1s * 1px))",
+        "(width: calc(sin(((10px + 20%) / 1px) * 1deg) * 100px))",
+        "(width: calc(sin(min(((10px + 20%) / 1px) * 1deg, 30deg)) * 100px))",
+        "(width: calc(atan2(10px + 20%, 50px) / 1deg * 1px))",
+        "(width: calc(atan2(10px, 50%) / 1deg * 1px))",
+        "(width: calc(atan2(((10px + 20%) / 1px) * 1deg, 50deg) / 1deg * 1px))",
+        "(width: calc(min(10px * 2px, 30px * 1px) / 1px))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "`{bad}` must be rejected"
+        );
+    }
+
+    // 3. 延迟 `<angle>` / `<time>` / `<frequency>` / `<resolution>` 与延迟复合 `atan2`（含可重解析序列化）。
+    for (expr, expected) in [
+        ("calc(min(asin(20% / 80px), 45deg) / 1deg * 1px)", 30.0),
+        (
+            "calc(clamp(0deg, atan2(10px + 20%, 5px + 10%), 45deg) / 1deg * 1px)",
+            45.0,
+        ),
+        (
+            "calc(round(atan2(10px + 20%, 5px + 10%), 15deg) / 1deg * 1px)",
+            60.0,
+        ),
+        (
+            "calc(mod(atan2(10px + 20%, 5px + 10%), 45deg) / 1deg * 1px)",
+            18.435,
+        ),
+        ("calc(hypot(asin(20% / 80px), 40deg) / 1deg * 1px)", 50.0),
+        ("calc(atan2(asin(20% / 80px), 30deg) / 1deg * 1px)", 45.0),
+        (
+            "calc(min(((10px + 20%) / 1px) * 1deg, 30deg) / 1deg * 1px)",
+            30.0,
+        ),
+        (
+            "calc(min((10px + 20%) * 1deg / 1px, 30deg) / 1deg * 1px)",
+            30.0,
+        ),
+        ("calc(min(10s * sign(20% - 10px), 5s) / 1s * 10px)", 50.0),
+        ("calc(hypot(3s * sign(20% - 10px), 4s) / 1s * 10px)", 50.0),
+        ("calc(min(30hz * sign(20% - 10px), 50hz) / 1hz * 1px)", 30.0),
+        (
+            "calc(hypot(30dppx * sign(20% - 10px), 40dppx) / 1dppx * 1px)",
+            50.0,
+        ),
+        (
+            "calc(atan2((10px + 20%) * 2px, 100px * 1px) / 1deg * 1px)",
+            45.0,
+        ),
+        (
+            "calc(atan2(min(10px, 20%) * 2px, 20px * 1px) / 1deg * 1px)",
+            45.0,
+        ),
+        ("calc(atan2(1 / (10px + 20%), 1 / 50px) / 1deg * 1px)", 45.0),
+        ("calc(atan2(20% * 2px, 80px * 1px) / 1deg * 1px)", 45.0),
+        (
+            "calc(atan2((10px + 20%) * 1deg, 50px * 1deg) / 1deg * 1px)",
+            45.0,
+        ),
+        ("calc(atan2(10% * 1deg, 50px * 1deg) / 1deg * 1px)", 21.801),
+        (
+            "calc(atan2(((10px + 20%) / 1px) * 1deg, ((30px + 10%) / 1px) * 1deg) / 1deg * 1px)",
+            45.0,
+        ),
+    ] {
+        assert!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(&format!("(width: {expr})"))
+                .unwrap(),
+            "`(width: {expr})` must be supported"
+        );
+        let (got, _) = eval_width(expr);
+        assert!(
+            (got - expected).abs() < 0.1,
+            "`{expr}`: expected {expected}px, got {got}px"
+        );
+    }
+
+    // 4. `font-size` 与 `line-height` 使用延迟 `<angle>` 组合同样通过验证与求值。
+    let tr_typo = resolve_single_css(
+        r#"
+        .box {
+            font-size: calc(sin(min(atan2(10px + 20%, 5px + 10%), 45deg)) * 100px);
+            line-height: calc(sin(min(atan2(10px + 20%, 5px + 10%), 45deg)) * 2);
+        }
+        "#,
+        "",
+        &box_facts,
+        &env,
+    )
+    .unwrap();
+    assert!(!tr_typo.properties["font-size"].invalid_at_computed_value_time);
+    assert!(!tr_typo.properties["line-height"].invalid_at_computed_value_time);
+    assert!((tr_typo.style.text.font_size.to_f64_px() - 70.7107).abs() < 0.1);
+}
+
+#[test]
+fn theme_vars_parse_css_unwinds_revert_layer_important_and_indirect_var() {
+    let resolve_root_var = |theme_css: &str, prop: &str| -> String {
+        let theme = ThemeVars::parse_theme_css(theme_css).expect("valid theme css");
+        let env = Environment {
+            theme_vars: Arc::new(theme),
+            ..Environment::full_cascade()
+        };
+        let mut tree = ElementTree::new();
+        let root = tree.add_node(None, NodeFacts::new("html")).unwrap();
+        let facts = Facts::in_tree(Arc::new(tree), root);
+        let tr = resolve_single_css(
+            &format!(":root {{ color: var({prop}, rgb(0, 0, 255)); }}"),
+            "",
+            &facts,
+            &env,
+        )
+        .unwrap();
+        tr.computed_value(prop)
+    };
+
+    // 1. 子层 `revert-layer`、同层覆盖后 `revert-layer`、三层链式与无层 `revert-layer`。
+    assert_eq!(
+        resolve_root_var(
+            "@layer theme { @layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: revert-layer; } } }",
+            "--x"
+        ),
+        "red"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer theme { @layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: blue; --x: revert-layer; } } }",
+            "--x"
+        ),
+        "red"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer a, b, c; @layer a { :root { --x: from-a; } } @layer b { :root { --x: revert-layer; } } @layer c { :root { --x: revert-layer; } }",
+            "--x"
+        ),
+        "from-a"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer low { :root { --x: red; } } :root { --x: revert-layer; }",
+            "--x"
+        ),
+        "red"
+    );
+
+    // 2. 底层 `revert-layer` 与 `revert`/`initial`/`unset`/`inherit` 均清除下层值，不向 `ThemeVars::get()` 泄漏关键字；空值 `--x: ;` 保留合法空串。
+    for clearing_css in [
+        "@layer theme { @layer low { :root { --x: revert-layer; } } }",
+        "@layer low { :root { --x: red; } } :root { --x: revert; }",
+        "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: initial; } }",
+        "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: unset; } }",
+        "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: inherit; } }",
+    ] {
+        let theme = ThemeVars::parse_theme_css(clearing_css).unwrap();
+        let PropertyId::Custom(id) = PropertyId::try_from_css_name("--x").unwrap() else {
+            panic!("expected custom prop");
+        };
+        assert_eq!(
+            theme.get(id),
+            None,
+            "`{clearing_css}` must not leak raw CSS-wide keyword into ThemeVars::get()"
+        );
+        assert_eq!(resolve_root_var(clearing_css, "--x"), "");
+    }
+    let ws_theme = ThemeVars::parse_theme_css(
+        "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: ; } }",
+    )
+    .unwrap();
+    let PropertyId::Custom(x_id) = PropertyId::try_from_css_name("--x").unwrap() else {
+        panic!("expected custom prop");
+    };
+    // CSS Custom Properties Level 1：`--x: ;` 包含单空白 token（合法非保证无效值），`--x:;` 为空串。
+    assert_eq!(ws_theme.get(x_id), Some(" "));
+    let empty_theme = ThemeVars::parse_theme_css(
+        "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x:; } }",
+    )
+    .unwrap();
+    assert_eq!(empty_theme.get(x_id), Some(""));
+
+    // 3. `!important` + `revert-layer` 五组边界矩阵（严格对齐 CSS Cascade 5 与 Chrome 158）。
+    assert_eq!(
+        resolve_root_var(
+            "@layer low, high; @layer low { :root { --x: revert-layer !important; } } @layer high { :root { --x: blue !important; } }",
+            "--x"
+        ),
+        ""
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer low, high; @layer low { :root { --x: red !important; } } @layer high { :root { --x: revert-layer !important; } }",
+            "--x"
+        ),
+        "red"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: revert-layer !important; } } :root { --x: green !important; }",
+            "--x"
+        ),
+        "red"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer low { :root { --x: red; } } :root { --x: revert-layer !important; }",
+            "--x"
+        ),
+        "red"
+    );
+    assert_eq!(
+        resolve_root_var(
+            "@layer low, high; @layer low { :root { --x: red; --x: revert-layer !important; } } @layer high { :root { --x: blue; } }",
+            "--x"
+        ),
+        ""
+    );
+
+    // 4. 间接 `var(--missing, revert-layer)` 在 `:root` 与非根虚拟主题继承双路径均回退至下层主题值。
+    let indirect_css = "@layer theme { @layer low, high; @layer low { :root { --x: red; } } @layer high { :root { --x: var(--missing, revert-layer); } } }";
+    assert_eq!(resolve_root_var(indirect_css, "--x"), "red");
+
+    let indirect_theme = ThemeVars::parse_theme_css(indirect_css).unwrap();
+    let env_non_root = Environment {
+        theme_vars: Arc::new(indirect_theme),
+        ..Environment::full_cascade()
+    };
+    let standalone = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let tr_non_root = resolve_single_css(
+        ".box { color: var(--x, rgb(0, 0, 255)); }",
+        "",
+        &standalone,
+        &env_non_root,
+    )
+    .unwrap();
+    assert_eq!(tr_non_root.computed_value("color"), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn media_and_container_queries_censor_nan_and_compare_aspect_ratio_edges() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("x"));
+
+    // 1. `@media` 顶层 `NaN` 审查归零，`±infinity` 与负值保持无钳制比较。
+    let tr_media = resolve_single_css(
+        r#"
+        @media not (width > calc(NaN * 1px)) { .x { color: rgb(255, 0, 0); } }
+        @media (width > calc(0px / 0)) { .x { background-color: rgb(1, 2, 3); } }
+        @media (min-width: calc(NaN * 1px)) { .x { outline-color: rgb(4, 5, 6); } }
+        @media (width < calc(infinity * 1px)) { .x { z-index: 10; } }
+        @media (width > calc(-infinity * 1px)) { .x { order: 7; } }
+        "#,
+        "",
+        &facts,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_media.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(tr_media.computed_value("background-color"), "rgb(1, 2, 3)");
+    assert_eq!(tr_media.computed_value("outline-color"), "rgb(4, 5, 6)");
+    assert_eq!(tr_media.computed_value("z-index"), "10");
+    assert_eq!(tr_media.computed_value("order"), "7");
+
+    // 2. `@container` 尺寸与 `aspect-ratio` 跨 4 种几何（200x100 / 0x0 / 200x0 / 0x100）完整对齐 Chrome 158。
+    let eval_container = |w: i32, h: i32, cond: &str| -> bool {
+        let mut tree = ElementTree::new();
+        let mut p = NodeFacts::new("div");
+        p.container_type = ContainerTypeFact::Size;
+        p.container_size = Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h)));
+        let pid = tree.add_node(None, p).unwrap();
+        let cid = tree
+            .add_node(Some(pid), NodeFacts::new("div").with_class("x"))
+            .unwrap();
+        let tr = resolve_single_css(
+            &format!("@container {cond} {{ .x {{ z-index: 42; }} }}"),
+            "",
+            &Facts::in_tree(Arc::new(tree), cid),
+            &env,
+        )
+        .unwrap();
+        tr.computed_value("z-index") == "42"
+    };
+
+    // 0x0 容器的 `NaN -> 0` 与 `-infinity` / `-10px` 精确边界。
+    assert!(eval_container(0, 0, "(width = calc(NaN * 1px))"));
+    assert!(!eval_container(0, 0, "not (width = calc(NaN * 1px))"));
+    assert!(eval_container(0, 0, "(max-width: calc(NaN * 1px))"));
+    assert!(eval_container(0, 0, "(width > calc(-infinity * 1px))"));
+    assert!(eval_container(0, 0, "(width > calc(-10px))"));
+    assert!(!eval_container(200, 100, "not (width > calc(NaN * 1px))"));
+
+    // `aspect-ratio` 4 几何真值矩阵。
+    let ar_matrix: &[(&str, [bool; 4])] = &[
+        ("(aspect-ratio > calc(NaN) / 1)", [true, false, true, false]),
+        (
+            "not (aspect-ratio > calc(NaN) / 1)",
+            [false, true, false, true],
+        ),
+        ("(aspect-ratio = calc(NaN) / 1)", [false, true, false, true]),
+        (
+            "(aspect-ratio > 1 / calc(NaN))",
+            [false, false, false, false],
+        ),
+        ("(aspect-ratio < 1 / calc(NaN))", [true, false, false, true]),
+        ("(aspect-ratio > calc(NaN))", [true, false, true, false]),
+        (
+            "(aspect-ratio < calc(infinity) / 1)",
+            [true, false, false, true],
+        ),
+        (
+            "(aspect-ratio > 1 / calc(infinity))",
+            [true, false, true, false],
+        ),
+        (
+            "(aspect-ratio > calc(0) / calc(0))",
+            [false, false, false, false],
+        ),
+        (
+            "not (aspect-ratio > calc(0) / calc(0))",
+            [true, true, true, true],
+        ),
+        (
+            "(aspect-ratio = calc(0) / calc(0))",
+            [false, true, false, false],
+        ),
+        (
+            "not (aspect-ratio > calc(infinity) / calc(infinity))",
+            [true, true, true, true],
+        ),
+        // 负值 / `-infinity` 为 Kleene `Unknown`，正反皆假。
+        (
+            "(aspect-ratio > calc(-1) / 1)",
+            [false, false, false, false],
+        ),
+        (
+            "not (aspect-ratio > calc(-1) / 1)",
+            [false, false, false, false],
+        ),
+        (
+            "(aspect-ratio > calc(-infinity) / 1)",
+            [false, false, false, false],
+        ),
+        (
+            "not (aspect-ratio > calc(-infinity) / 1)",
+            [false, false, false, false],
+        ),
+    ];
+    let geoms = [(200, 100), (0, 0), (200, 0), (0, 100)];
+    for &(cond, expected) in ar_matrix {
+        for (idx, &(w, h)) in geoms.iter().enumerate() {
+            assert_eq!(
+                eval_container(w, h, cond),
+                expected[idx],
+                "container {w}x{h} `{cond}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn recursive_attr_fallback_var_interleaving_and_direct_content_lists() {
+    let env = Environment::full_cascade();
+
+    // 1. 嵌套 `attr()` 在父级计算值阶段即完成递归展开，后代继承已求值结果而不按自身属性重求值。
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("parent")
+                .with_attr("data-other", "from-parent"),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("span")
+                .with_class("child")
+                .with_attr("data-other", "from-child"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        .parent { --x: attr(data-missing, attr(data-other)); }
+        .child  { content: var(--x); }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), parent),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("--x"), "\"from-parent\"");
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, child),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.style.props.content.as_deref(), Some("\"from-parent\""));
+
+    // 2. 三层嵌套、注入防护（含 `attr()`/`var()` 字面属性值绝不二次展开）、`raw-string` 与转义 `\61 ttr(`。
+    let rich_facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("box")
+            .with_attr("data-present", "ok")
+            .with_attr("data-other", "inner")
+            .with_attr("data-c", "hit3")
+            .with_attr("data-inj-attr", "attr(data-other)")
+            .with_attr("data-inj-var", "var(--y)"),
+    );
+    let tr = resolve_single_css(
+        r#"
+        .box {
+            --y: "from-y";
+            --nest-hit: attr(data-a, attr(data-b, attr(data-c, "fb3")));
+            --nest-fb: attr(data-a, attr(data-b, attr(data-d, "fb3")));
+            --inj-a: attr(data-inj-attr, "fb");
+            --inj-v: attr(data-inj-var, "fb");
+            --unused-miss: attr(data-present, var(--missing));
+            --unused-cyc: attr(data-present, var(--unused-cyc));
+            --unused-nest: attr(data-missing, attr(data-other, var(--missing)));
+            --var-fb-attr: var(--missing, attr(data-m2, attr(data-other)));
+            --raw-str: attr(data-present raw-string);
+            --esc: \61 ttr(data-other);
+            --a: attr(data-missing);
+            --b: attr(data-missing, );
+            content: var(--a) "|" var(--b) "|" "hi";
+        }
+        "#,
+        "",
+        &rich_facts,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr.computed_value("--nest-hit"), "\"hit3\"");
+    assert_eq!(tr.computed_value("--nest-fb"), "\"fb3\"");
+    assert_eq!(tr.computed_value("--inj-a"), "\"attr(data-other)\"");
+    assert_eq!(tr.computed_value("--inj-v"), "\"var(--y)\"");
+    assert_eq!(tr.computed_value("--unused-miss"), "\"ok\"");
+    assert_eq!(tr.computed_value("--unused-cyc"), "\"ok\"");
+    assert_eq!(tr.computed_value("--unused-nest"), "\"inner\"");
+    assert_eq!(tr.computed_value("--var-fb-attr"), "\"inner\"");
+    assert_eq!(tr.computed_value("--raw-str"), "\"ok\"");
+    assert_eq!(tr.computed_value("--esc"), "\"inner\"");
+    assert_eq!(tr.computed_value("--a"), "\"\"");
+    assert_eq!(tr.computed_value("--b"), "");
+    assert_eq!(tr.style.props.content.as_deref(), Some("\"||hi\""));
+
+    // 3. 直连 `content` 嵌套 `attr()`、混合列表回退、未使用 `var()` 与空回退 IACVT。
+    for (decl, expected) in [
+        (
+            "content: attr(data-missing, attr(data-other));",
+            Some("\"inner\""),
+        ),
+        (
+            "content: attr(data-a, attr(data-b, \"fb3\"));",
+            Some("\"fb3\""),
+        ),
+        (
+            "content: attr(data-missing, \"pre-\" attr(data-other));",
+            Some("\"pre-inner\""),
+        ),
+        ("content: attr(data-missing, \"a\" \"b\");", Some("\"ab\"")),
+        (
+            "content: attr(data-present, var(--missing));",
+            Some("\"ok\""),
+        ),
+        ("content: attr(data-present raw-string);", Some("\"ok\"")),
+        ("content: attr(data-present, );", Some("\"ok\"")),
+        ("content: \"a\" attr(data-missing, ) \"b\";", Some("\"ab\"")),
+        ("content: \"prev\"; content: attr(data-missing, );", None),
+    ] {
+        let tr_c =
+            resolve_single_css(&format!(".box {{ {decl} }}"), "", &rich_facts, &env).unwrap();
+        assert_eq!(
+            tr_c.style.props.content.as_deref(),
+            expected,
+            "direct `{decl}` mismatch"
+        );
+    }
+
+    // 4. 超过 64 层深嵌套 `attr()` 在解析层与运行时展开层均安全拦截，不发生栈溢出。
+    let mut deep = "\"leaf\"".to_owned();
+    for i in 0..70 {
+        deep = format!("attr(data-m{i}, {deep})");
+    }
+    assert!(
+        CompiledSheet::parse_css(
+            &format!(".box {{ --d: {deep}; }}"),
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .is_err(),
+        "70-level nested attr() in CSS must hit parser depth bound"
+    );
+    let mut deep_theme = ThemeVars::new();
+    deep_theme.insert("--d", deep).unwrap();
+    let deep_env = Environment {
+        theme_vars: Arc::new(deep_theme),
+        ..Environment::full_cascade()
+    };
+    let tr_deep = resolve_single_css(
+        ".box { content: var(--d, \"fallback\"); }",
+        "",
+        &rich_facts,
+        &deep_env,
+    )
+    .unwrap();
+    assert_eq!(tr_deep.computed_value("--d"), "");
+    assert_eq!(tr_deep.style.props.content.as_deref(), Some("\"fallback\""));
 }

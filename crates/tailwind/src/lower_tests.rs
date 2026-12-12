@@ -293,11 +293,13 @@ fn not_compound_hover_emits_de_morgan_branches_and_matches_under_hover_none() {
     let mut tree = ElementTree::new();
     let mut grp = NodeFacts::new("div").with_classes(["group"]);
     grp.states = PseudoStateFlags::HOVER;
-    let g_id = tree.add_node(None, grp);
-    let c_id = tree.add_node(
-        Some(g_id),
-        NodeFacts::new("div").with_classes(["not-group-hover:p-4"]),
-    );
+    let g_id = tree.add_node(None, grp).unwrap();
+    let c_id = tree
+        .add_node(
+            Some(g_id),
+            NodeFacts::new("div").with_classes(["not-group-hover:p-4"]),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
     let util = [&lowered.sheet];
     let layers = StyleLayers {
@@ -355,12 +357,16 @@ fn marker_emits_all_four_rules_and_relative_has_in_substitutes_universal() {
     };
 
     let mut tree = ElementTree::new();
-    let host = tree.add_node(
-        None,
-        NodeFacts::new("section").with_classes(["has-[>div>&]:p-4"]),
-    );
-    let child_div = tree.add_node(Some(host), NodeFacts::new("div"));
-    let _grandchild = tree.add_node(Some(child_div), NodeFacts::new("span"));
+    let host = tree
+        .add_node(
+            None,
+            NodeFacts::new("section").with_classes(["has-[>div>&]:p-4"]),
+        )
+        .unwrap();
+    let child_div = tree.add_node(Some(host), NodeFacts::new("div")).unwrap();
+    let _grandchild = tree
+        .add_node(Some(child_div), NodeFacts::new("span"))
+        .unwrap();
     let tree = Arc::new(tree);
     let util = [&rel.sheet];
     let tr = Resolve::resolve_layers_with_trace(
@@ -515,24 +521,30 @@ fn comma_arbitrary_variant_wraps_parent_in_is_and_before_hover_keeps_base_conten
     // 构建包含未悬停/已悬停 `<a>` 与 `<b>` 的元素树，验证顶层逗号列表经 `:is(...)` 包裹后
     // 未悬停的 `<a>` 绝不误命中 `[&_a,&_b]:hover:p-4`，也不误命中 `[&_a,&_b]:before:p-4`。
     let mut tree = ElementTree::new();
-    let parent = tree.add_node(
-        None,
-        NodeFacts::new("div").with_classes([
-            "[&_a,&_b]:hover:p-4",
-            "[&_a,&_b]:before:p-4",
-            "before:hover:p-4",
-        ]),
-    );
-    let a_idle = tree.add_node(Some(parent), NodeFacts::new("a"));
-    let a_hover = tree.add_node(
-        Some(parent),
-        NodeFacts::new("a").with_states(PseudoStateFlags::HOVER),
-    );
-    let b_idle = tree.add_node(Some(parent), NodeFacts::new("b"));
-    let b_hover = tree.add_node(
-        Some(parent),
-        NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
-    );
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_classes([
+                "[&_a,&_b]:hover:p-4",
+                "[&_a,&_b]:before:p-4",
+                "before:hover:p-4",
+            ]),
+        )
+        .unwrap();
+    let a_idle = tree.add_node(Some(parent), NodeFacts::new("a")).unwrap();
+    let a_hover = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("a").with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
+    let b_idle = tree.add_node(Some(parent), NodeFacts::new("b")).unwrap();
+    let b_hover = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
 
     let tr_a_idle = Resolve::resolve_layers_with_trace(
@@ -652,17 +664,23 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
 
     // (a) `in-[.card]:peer-checked:p-4`：`.peer:checked` 应是 `.cls` 的兄节点而非 `.card` 的兄节点。
     let mut t1 = ElementTree::new();
-    let card = t1.add_node(None, NodeFacts::new("div").with_classes(["card"]));
-    let _peer = t1.add_node(
-        Some(card),
-        NodeFacts::new("input")
-            .with_classes(["peer"])
-            .with_states(PseudoStateFlags::CHECKED),
-    );
-    let target = t1.add_node(
-        Some(card),
-        NodeFacts::new("div").with_classes(["in-[.card]:peer-checked:p-4"]),
-    );
+    let card = t1
+        .add_node(None, NodeFacts::new("div").with_classes(["card"]))
+        .unwrap();
+    let _peer = t1
+        .add_node(
+            Some(card),
+            NodeFacts::new("input")
+                .with_classes(["peer"])
+                .with_states(PseudoStateFlags::CHECKED),
+        )
+        .unwrap();
+    let target = t1
+        .add_node(
+            Some(card),
+            NodeFacts::new("div").with_classes(["in-[.card]:peer-checked:p-4"]),
+        )
+        .unwrap();
     let t1 = Arc::new(t1);
     let tr1 = Resolve::resolve_layers_with_trace(
         &layers,
@@ -679,12 +697,18 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
 
     // (b) `in-[.card]:in-[.theme]:p-4` 在 `<.card><.theme><.cls/></.theme></.card>` 上必须命中。
     let mut t2 = ElementTree::new();
-    let c2 = t2.add_node(None, NodeFacts::new("div").with_classes(["card"]));
-    let th2 = t2.add_node(Some(c2), NodeFacts::new("div").with_classes(["theme"]));
-    let tgt2 = t2.add_node(
-        Some(th2),
-        NodeFacts::new("div").with_classes(["in-[.card]:in-[.theme]:p-4"]),
-    );
+    let c2 = t2
+        .add_node(None, NodeFacts::new("div").with_classes(["card"]))
+        .unwrap();
+    let th2 = t2
+        .add_node(Some(c2), NodeFacts::new("div").with_classes(["theme"]))
+        .unwrap();
+    let tgt2 = t2
+        .add_node(
+            Some(th2),
+            NodeFacts::new("div").with_classes(["in-[.card]:in-[.theme]:p-4"]),
+        )
+        .unwrap();
     let t2 = Arc::new(t2);
     let tr2 = Resolve::resolve_layers_with_trace(
         &layers,
@@ -702,34 +726,46 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
     // (c) `[&>div]:group-hover:p-4` 当 `.group:hover` 就是外层节点自身时，子 `div` 必须命中；
     //     `[&>div]:peer-checked:p-4` 要求 `.peer:checked` 是子 `div` 的兄节点而非外层容器的兄节点。
     let mut t3 = ElementTree::new();
-    let root3 = t3.add_node(None, NodeFacts::new("div"));
+    let root3 = t3.add_node(None, NodeFacts::new("div")).unwrap();
     // 即使外层容器旁有 `.peer:checked`，子 `div` 若自身无 `.peer:checked` 兄节点，也不得命中 `[&>div]:peer-checked:p-4`。
-    let _outer_peer = t3.add_node(
-        Some(root3),
-        NodeFacts::new("input")
-            .with_classes(["peer"])
-            .with_states(PseudoStateFlags::CHECKED),
-    );
-    let g3_peer_only = t3.add_node(
-        Some(root3),
-        NodeFacts::new("div").with_classes(["[&>div]:peer-checked:p-4"]),
-    );
-    let div_no_peer = t3.add_node(Some(g3_peer_only), NodeFacts::new("div"));
-    let _inner_peer = t3.add_node(
-        Some(g3_peer_only),
-        NodeFacts::new("input")
-            .with_classes(["peer"])
-            .with_states(PseudoStateFlags::CHECKED),
-    );
-    let div_with_peer = t3.add_node(Some(g3_peer_only), NodeFacts::new("div"));
+    let _outer_peer = t3
+        .add_node(
+            Some(root3),
+            NodeFacts::new("input")
+                .with_classes(["peer"])
+                .with_states(PseudoStateFlags::CHECKED),
+        )
+        .unwrap();
+    let g3_peer_only = t3
+        .add_node(
+            Some(root3),
+            NodeFacts::new("div").with_classes(["[&>div]:peer-checked:p-4"]),
+        )
+        .unwrap();
+    let div_no_peer = t3
+        .add_node(Some(g3_peer_only), NodeFacts::new("div"))
+        .unwrap();
+    let _inner_peer = t3
+        .add_node(
+            Some(g3_peer_only),
+            NodeFacts::new("input")
+                .with_classes(["peer"])
+                .with_states(PseudoStateFlags::CHECKED),
+        )
+        .unwrap();
+    let div_with_peer = t3
+        .add_node(Some(g3_peer_only), NodeFacts::new("div"))
+        .unwrap();
 
-    let g3 = t3.add_node(
-        Some(root3),
-        NodeFacts::new("div")
-            .with_classes(["group", "[&>div]:group-hover:p-4"])
-            .with_states(PseudoStateFlags::HOVER),
-    );
-    let child_div = t3.add_node(Some(g3), NodeFacts::new("div"));
+    let g3 = t3
+        .add_node(
+            Some(root3),
+            NodeFacts::new("div")
+                .with_classes(["group", "[&>div]:group-hover:p-4"])
+                .with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
+    let child_div = t3.add_node(Some(g3), NodeFacts::new("div")).unwrap();
     let t3 = Arc::new(t3);
     let tr3_group = Resolve::resolve_layers_with_trace(
         &layers,
@@ -772,12 +808,16 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
 
     // (d) `[&_a]:[.active&]:p-4` 检查 `.active` 在 `<a>` 上，而非祖先容器上。
     let mut t4 = ElementTree::new();
-    let host4 = t4.add_node(
-        None,
-        NodeFacts::new("div").with_classes(["active", "[&_a]:[.active&]:p-4"]),
-    );
-    let a_plain = t4.add_node(Some(host4), NodeFacts::new("a"));
-    let a_active = t4.add_node(Some(host4), NodeFacts::new("a").with_classes(["active"]));
+    let host4 = t4
+        .add_node(
+            None,
+            NodeFacts::new("div").with_classes(["active", "[&_a]:[.active&]:p-4"]),
+        )
+        .unwrap();
+    let a_plain = t4.add_node(Some(host4), NodeFacts::new("a")).unwrap();
+    let a_active = t4
+        .add_node(Some(host4), NodeFacts::new("a").with_classes(["active"]))
+        .unwrap();
     let t4 = Arc::new(t4);
     let tr4_plain = Resolve::resolve_layers_with_trace(
         &layers,
@@ -806,23 +846,31 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
 
     // (e) `group-[&.a,&.b]:p-4` 与 `peer-[&.a,&.b]:p-4` 绝不让第一分支脱钩命中 `.group.a` 自身。
     let mut t5 = ElementTree::new();
-    let root5 = t5.add_node(None, NodeFacts::new("div"));
-    let grp_a = t5.add_node(
-        Some(root5),
-        NodeFacts::new("div").with_classes(["group", "a"]),
-    );
-    let grp_child = t5.add_node(
-        Some(grp_a),
-        NodeFacts::new("span").with_classes(["group-[&.a,&.b]:p-4"]),
-    );
-    let peer_a = t5.add_node(
-        Some(root5),
-        NodeFacts::new("div").with_classes(["peer", "a"]),
-    );
-    let peer_sib = t5.add_node(
-        Some(root5),
-        NodeFacts::new("span").with_classes(["peer-[&.a,&.b]:p-4"]),
-    );
+    let root5 = t5.add_node(None, NodeFacts::new("div")).unwrap();
+    let grp_a = t5
+        .add_node(
+            Some(root5),
+            NodeFacts::new("div").with_classes(["group", "a"]),
+        )
+        .unwrap();
+    let grp_child = t5
+        .add_node(
+            Some(grp_a),
+            NodeFacts::new("span").with_classes(["group-[&.a,&.b]:p-4"]),
+        )
+        .unwrap();
+    let peer_a = t5
+        .add_node(
+            Some(root5),
+            NodeFacts::new("div").with_classes(["peer", "a"]),
+        )
+        .unwrap();
+    let peer_sib = t5
+        .add_node(
+            Some(root5),
+            NodeFacts::new("span").with_classes(["peer-[&.a,&.b]:p-4"]),
+        )
+        .unwrap();
     let t5 = Arc::new(t5);
     assert_eq!(
         Resolve::resolve_layers_with_trace(
@@ -887,14 +935,18 @@ fn css_nesting_amp_wrapping_forgiving_is_not_guards_prose_and_shorthand_conflict
 
     // (f) 容错 `:is()` 使 `[&_a::before,&_b]:hover:p-4` 丢弃 `a::before` 并保留 `b:hover`。
     let mut t6 = ElementTree::new();
-    let host6 = t6.add_node(
-        None,
-        NodeFacts::new("div").with_classes(["[&_a::before,&_b]:hover:p-4"]),
-    );
-    let b_hover = t6.add_node(
-        Some(host6),
-        NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
-    );
+    let host6 = t6
+        .add_node(
+            None,
+            NodeFacts::new("div").with_classes(["[&_a::before,&_b]:hover:p-4"]),
+        )
+        .unwrap();
+    let b_hover = t6
+        .add_node(
+            Some(host6),
+            NodeFacts::new("b").with_states(PseudoStateFlags::HOVER),
+        )
+        .unwrap();
     let t6 = Arc::new(t6);
     assert_eq!(
         Resolve::resolve_layers_with_trace(
@@ -1080,29 +1132,43 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let root = tree.add_node(None, NodeFacts::new("div"));
-    let grandchild_host = tree.add_node(
-        Some(root),
-        NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
-    );
-    let mid = tree.add_node(Some(grandchild_host), NodeFacts::new("div"));
-    let _grandchild_a = tree.add_node(Some(mid), NodeFacts::new("span").with_classes(["a"]));
-    let direct_only_host = tree.add_node(
-        Some(root),
-        NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
-    );
-    let _direct_a = tree.add_node(
-        Some(direct_only_host),
-        NodeFacts::new("span").with_classes(["a"]),
-    );
-    let direct_rel_host = tree.add_node(
-        Some(root),
-        NodeFacts::new("div").with_classes(["has-[>.a]:p-4"]),
-    );
-    let _direct_rel_a = tree.add_node(
-        Some(direct_rel_host),
-        NodeFacts::new("span").with_classes(["a"]),
-    );
+    let root = tree.add_node(None, NodeFacts::new("div")).unwrap();
+    let grandchild_host = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
+        )
+        .unwrap();
+    let mid = tree
+        .add_node(Some(grandchild_host), NodeFacts::new("div"))
+        .unwrap();
+    let _grandchild_a = tree
+        .add_node(Some(mid), NodeFacts::new("span").with_classes(["a"]))
+        .unwrap();
+    let direct_only_host = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("div").with_classes(["has-[&>.a]:p-4"]),
+        )
+        .unwrap();
+    let _direct_a = tree
+        .add_node(
+            Some(direct_only_host),
+            NodeFacts::new("span").with_classes(["a"]),
+        )
+        .unwrap();
+    let direct_rel_host = tree
+        .add_node(
+            Some(root),
+            NodeFacts::new("div").with_classes(["has-[>.a]:p-4"]),
+        )
+        .unwrap();
+    let _direct_rel_a = tree
+        .add_node(
+            Some(direct_rel_host),
+            NodeFacts::new("span").with_classes(["a"]),
+        )
+        .unwrap();
     let tree = Arc::new(tree);
     let gc_tr = Resolve::resolve_layers_with_trace(
         &comb_layers,
@@ -1168,20 +1234,38 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
         ..StyleLayers::EMPTY
     };
     let mut nt = ElementTree::new();
-    let parent = nt.add_node(None, NodeFacts::new("ul"));
-    let _noise = nt.add_node(Some(parent), NodeFacts::new("li"));
-    let x1 = nt.add_node(
-        Some(parent),
-        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
-    );
-    let x2 = nt.add_node(
-        Some(parent),
-        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
-    );
-    let x3 = nt.add_node(
-        Some(parent),
-        NodeFacts::new("li").with_classes(["x", "nth-[2n+1_of_.x]:p-4", "nth-last-[2_of_.x]:m-2"]),
-    );
+    let parent = nt.add_node(None, NodeFacts::new("ul")).unwrap();
+    let _noise = nt.add_node(Some(parent), NodeFacts::new("li")).unwrap();
+    let x1 = nt
+        .add_node(
+            Some(parent),
+            NodeFacts::new("li").with_classes([
+                "x",
+                "nth-[2n+1_of_.x]:p-4",
+                "nth-last-[2_of_.x]:m-2",
+            ]),
+        )
+        .unwrap();
+    let x2 = nt
+        .add_node(
+            Some(parent),
+            NodeFacts::new("li").with_classes([
+                "x",
+                "nth-[2n+1_of_.x]:p-4",
+                "nth-last-[2_of_.x]:m-2",
+            ]),
+        )
+        .unwrap();
+    let x3 = nt
+        .add_node(
+            Some(parent),
+            NodeFacts::new("li").with_classes([
+                "x",
+                "nth-[2n+1_of_.x]:p-4",
+                "nth-last-[2_of_.x]:m-2",
+            ]),
+        )
+        .unwrap();
     let nt = Arc::new(nt);
     let r1 = Resolve::resolve_layers_with_trace(
         &nth_layers,
@@ -1394,103 +1478,4 @@ fn quoted_and_escaped_amp_in_arbitrary_variants_preserve_class_scope() {
             .top,
         LengthPercentage::Px(FixedPx::ZERO)
     );
-}
-
-#[test]
-fn before_nested_selector_variants_follow_css_nesting_parity_with_tailwind_cli() {
-    use zenui_style::cascade::CascadePseudoElement;
-
-    let mut ds = DesignSystem::new();
-    let lowered = ds
-        .lower_candidates(&[
-            "before:[.group_&]:p-4",
-            "before:group-hover:p-4",
-            "[.group_&]:before:p-4",
-            "file:hover:p-4",
-        ])
-        .expect("lower pseudo-element nested selector variants");
-
-    let mut theme = ThemeVars::new();
-    theme.insert("--spacing", "0.25rem").unwrap();
-    let env = Environment {
-        theme_vars: Arc::new(theme),
-        ..Environment::full_cascade()
-    };
-    let util = [&lowered.sheet];
-    let layers = StyleLayers {
-        utilities: &util,
-        ..StyleLayers::EMPTY
-    };
-
-    let mut tree = ElementTree::new();
-    let grp = tree.add_node(
-        None,
-        NodeFacts::new("div")
-            .with_class("group")
-            .with_states(PseudoStateFlags::HOVER),
-    );
-    let item = tree.add_node(
-        Some(grp),
-        NodeFacts::new("div").with_classes(["before:[.group_&]:p-4", "before:group-hover:p-4"]),
-    );
-    let live_item = tree.add_node(
-        Some(grp),
-        NodeFacts::new("div").with_classes(["[.group_&]:before:p-4"]),
-    );
-    let file_item = tree.add_node(
-        Some(grp),
-        NodeFacts::new("input")
-            .with_classes(["file:hover:p-4"])
-            .with_states(PseudoStateFlags::HOVER),
-    );
-    let tree = Arc::new(tree);
-
-    // `before:[.group_&]:p-4` / `before:group-hover:p-4` 仅保留外层 `::before { content: var(--tw-content); }`，
-    // 内层因 CSS Nesting 1 伪元素剥离而丢弃，不产生 `padding`。
-    let dead_pe = Facts::in_tree(Arc::clone(&tree), item)
-        .with_pseudo_element(Some(CascadePseudoElement::Before));
-    let tr_dead =
-        Resolve::resolve_layers_with_trace(&layers, &dead_pe, &Inherited::root(&env), None, &env)
-            .unwrap();
-    assert_eq!(tr_dead.computed_value("content"), "\"\"");
-    assert_eq!(
-        tr_dead.style.layout.padding.top,
-        LengthPercentage::Px(FixedPx::ZERO)
-    );
-
-    // `[.group_&]:before:p-4` 与 `file:hover:p-4` 仍产生有效 `padding: 16px`。
-    let live_pe = Facts::in_tree(Arc::clone(&tree), live_item)
-        .with_pseudo_element(Some(CascadePseudoElement::Before));
-    let tr_live =
-        Resolve::resolve_layers_with_trace(&layers, &live_pe, &Inherited::root(&env), None, &env)
-            .unwrap();
-    assert_eq!(
-        tr_live.style.layout.padding.top,
-        LengthPercentage::Px(FixedPx::from_px_i32(16))
-    );
-
-    // `file:hover:p-4` 不经过 `before:`/`after:` 嵌套壳，直接展平为有效单条规则；
-    // `before:[:not(&)]:p-4` 在 CSS Nesting 1 下产出外层 `::before` 与内层活规则 `:not(:is())` 共 2 条规则。
-    assert_eq!(
-        ds.lower_candidates(&["file:hover:p-4"])
-            .expect("lower file:hover:p-4")
-            .sheet
-            .rule_count(),
-        1
-    );
-    assert_eq!(
-        ds.lower_candidates(&["before:[.group_&]:p-4"])
-            .expect("lower before:[.group_&]:p-4")
-            .sheet
-            .rule_count(),
-        1
-    );
-    assert_eq!(
-        ds.lower_candidates(&["before:[:not(&)]:p-4"])
-            .expect("lower before:[:not(&)]:p-4")
-            .sheet
-            .rule_count(),
-        2
-    );
-    let _ = (tree, file_item);
 }

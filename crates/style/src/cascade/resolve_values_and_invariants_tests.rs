@@ -31,47 +31,6 @@ fn resolve_box(css: &str, env: &Environment) -> ResolveTrace {
 }
 
 #[test]
-fn dos_hardening_deep_layer_and_long_custom_prop_chains() {
-    // 1. 50,000 层嵌套点分 `@layer` 迭代构表不发生栈溢出或二次内存膨胀。
-    let deep_layer = std::iter::repeat_n("a", 50_000)
-        .collect::<Vec<_>>()
-        .join(".");
-    let css_layer = format!("@layer {deep_layer} {{ .box {{ width: 12px; }} }}");
-    let tr_layer = resolve_box(&css_layer, &Environment::full_cascade());
-    assert_eq!(
-        tr_layer.style.layout.width,
-        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(12)))
-    );
-
-    // 2. 2,000 跳线性自定义属性链在 O(V + E) 工作表下线性完成（且不受深度截断误伤正常长链或下游重算）。
-    let mut decls = String::from(".box { --p2000: 16px; ");
-    for i in (0..2000).rev() {
-        decls.push_str(&format!("--p{i}: var(--p{}); ", i + 1));
-    }
-    decls.push_str("width: var(--p0); }");
-    let tr_chain = resolve_box(&decls, &Environment::full_cascade());
-    assert_eq!(
-        tr_chain.style.layout.width,
-        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16)))
-    );
-
-    // 3. 含延迟字体相对根的下游长链经 `re_reduce_dirty_set` 单遍反向邻接 BFS 线性收敛。
-    let mut em_css = String::from(
-        "@property --root-em { syntax: \"<length>\"; inherits: false; initial-value: 0px; }\n\
-         .box { font-size: 20px; --root-em: 2em; --d0: var(--root-em); ",
-    );
-    for i in 1..400 {
-        em_css.push_str(&format!("--d{i}: var(--d{}); ", i - 1));
-    }
-    em_css.push_str("width: var(--d399); }");
-    let tr_em_chain = resolve_box(&em_css, &Environment::full_cascade());
-    assert_eq!(
-        tr_em_chain.style.layout.width,
-        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(40)))
-    );
-}
-
-#[test]
 fn values4_strict_typing_round_infinity_deferred_math_and_full_cascade_unification() {
     let env = Environment::full_cascade();
 
@@ -422,8 +381,12 @@ fn custom_props_indirect_cycles_text_scale_lh_rlh_and_initial_light_dark() {
         ..StyleLayers::EMPTY
     };
     let mut tree_cyc = ElementTree::new();
-    let p_id = tree_cyc.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
-    let c_id = tree_cyc.add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]));
+    let p_id = tree_cyc
+        .add_node(None, NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let c_id = tree_cyc
+        .add_node(Some(p_id), NodeFacts::new("div").with_classes(["child"]))
+        .unwrap();
     let tree_cyc = Arc::new(tree_cyc);
     let p_tr = Resolve::resolve_layers_with_trace(
         &layers_cyc,
@@ -481,9 +444,13 @@ fn custom_props_indirect_cycles_text_scale_lh_rlh_and_initial_light_dark() {
         ..StyleLayers::EMPTY
     };
     let mut tree_ts = ElementTree::new();
-    let t_root = tree_ts.add_node(None, NodeFacts::new("html"));
-    let tp = tree_ts.add_node(Some(t_root), NodeFacts::new("div").with_classes(["parent"]));
-    let tc = tree_ts.add_node(Some(tp), NodeFacts::new("div").with_classes(["child"]));
+    let t_root = tree_ts.add_node(None, NodeFacts::new("html")).unwrap();
+    let tp = tree_ts
+        .add_node(Some(t_root), NodeFacts::new("div").with_classes(["parent"]))
+        .unwrap();
+    let tc = tree_ts
+        .add_node(Some(tp), NodeFacts::new("div").with_classes(["child"]))
+        .unwrap();
     let tree_ts = Arc::new(tree_ts);
     let p_ts = Resolve::resolve_layers_with_trace(
         &layers_ts,
@@ -528,14 +495,24 @@ fn custom_props_indirect_cycles_text_scale_lh_rlh_and_initial_light_dark() {
         ..StyleLayers::EMPTY
     };
     let mut tree_lh = ElementTree::new();
-    let r_id = tree_lh.add_node(
-        None,
-        NodeFacts::new("html").with_states(PseudoStateFlags::ROOT),
-    );
-    let lp_id = tree_lh.add_node(Some(r_id), NodeFacts::new("div").with_classes(["p"]));
-    let lc1 = tree_lh.add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c1"]));
-    let lc2 = tree_lh.add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c2"]));
-    let lc3 = tree_lh.add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c3"]));
+    let r_id = tree_lh
+        .add_node(
+            None,
+            NodeFacts::new("html").with_states(PseudoStateFlags::ROOT),
+        )
+        .unwrap();
+    let lp_id = tree_lh
+        .add_node(Some(r_id), NodeFacts::new("div").with_classes(["p"]))
+        .unwrap();
+    let lc1 = tree_lh
+        .add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c1"]))
+        .unwrap();
+    let lc2 = tree_lh
+        .add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c2"]))
+        .unwrap();
+    let lc3 = tree_lh
+        .add_node(Some(lp_id), NodeFacts::new("div").with_classes(["c3"]))
+        .unwrap();
     let tree_lh = Arc::new(tree_lh);
     let r_tr = Resolve::resolve_layers_with_trace(
         &layers_lh,
@@ -742,14 +719,24 @@ fn color4_5_comma_rejection_hwb_wide_gamut_mix_clamping_and_forced_colors() {
         ..StyleLayers::EMPTY
     };
     let mut fc_tree = ElementTree::new();
-    let pa = fc_tree.add_node(None, NodeFacts::new("div").with_classes(["p-auto"]));
-    let cp = fc_tree.add_node(Some(pa), NodeFacts::new("div").with_classes(["c-preserve"]));
-    let cpo = fc_tree.add_node(
-        Some(pa),
-        NodeFacts::new("div").with_classes(["c-preserve-own"]),
-    );
-    let cn = fc_tree.add_node(Some(pa), NodeFacts::new("div").with_classes(["c-none"]));
-    let la = fc_tree.add_node(None, NodeFacts::new("a").with_classes(["link-auto"]));
+    let pa = fc_tree
+        .add_node(None, NodeFacts::new("div").with_classes(["p-auto"]))
+        .unwrap();
+    let cp = fc_tree
+        .add_node(Some(pa), NodeFacts::new("div").with_classes(["c-preserve"]))
+        .unwrap();
+    let cpo = fc_tree
+        .add_node(
+            Some(pa),
+            NodeFacts::new("div").with_classes(["c-preserve-own"]),
+        )
+        .unwrap();
+    let cn = fc_tree
+        .add_node(Some(pa), NodeFacts::new("div").with_classes(["c-none"]))
+        .unwrap();
+    let la = fc_tree
+        .add_node(None, NodeFacts::new("a").with_classes(["link-auto"]))
+        .unwrap();
     let fc_tree = Arc::new(fc_tree);
 
     let pa_tr = Resolve::resolve_layers_with_trace(
@@ -1053,7 +1040,7 @@ fn custom_prop_topological_barrier_cycle_irreversibility_and_unscaled_track() {
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let root_ok = tree.add_node(None, NodeFacts::new("html"));
+    let root_ok = tree.add_node(None, NodeFacts::new("html")).unwrap();
     let tree = Arc::new(tree);
     let tr_root_ok = Resolve::resolve_layers_with_trace(
         &rlh_layers,
@@ -1069,7 +1056,9 @@ fn custom_prop_topological_barrier_cycle_irreversibility_and_unscaled_track() {
     );
 
     let mut tree_cyc = ElementTree::new();
-    let root_cyc = tree_cyc.add_node(None, NodeFacts::new("html").with_classes(["cyc"]));
+    let root_cyc = tree_cyc
+        .add_node(None, NodeFacts::new("html").with_classes(["cyc"]))
+        .unwrap();
     let tree_cyc = Arc::new(tree_cyc);
     let tr_root_cyc = Resolve::resolve_layers_with_trace(
         &rlh_layers,

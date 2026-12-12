@@ -565,13 +565,12 @@ fn eval_container_condition(
                 let Some((num, den)) = eval_container_aspect_ratio(value, container, env) else {
                     return TriBool::Unknown;
                 };
-                if container.width_px == 0.0 && container.height_px == 0.0 {
-                    return TriBool::Unknown;
-                }
-                TriBool::from_bool(compare_range(
-                    container.width_px * den,
+                TriBool::from_bool(compare_aspect_ratio(
+                    container.width_px,
+                    container.height_px,
                     *op,
-                    container.height_px * num,
+                    num,
+                    den,
                 ))
             }
             ContainerFeature::Boolean(name) => match name.as_str() {
@@ -616,7 +615,7 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
         scale_absolute_lengths: false,
         percent_basis_px: None,
     };
-    super::calc_eval::eval_length_px(value, &ctx)
+    super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
 
 /// `@container` 查询中的长度换算：`rem`/`rlh` 按未乘 `text_scale` 的初始根字号计算（ADR-0075），
@@ -639,7 +638,7 @@ fn eval_container_length_px(
         scale_absolute_lengths: false,
         percent_basis_px: None,
     };
-    super::calc_eval::eval_length_px(value, &ctx)
+    super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
 
 fn eval_container_aspect_ratio(
@@ -659,15 +658,19 @@ fn eval_container_aspect_ratio(
         scale_absolute_lengths: false,
         percent_basis_px: None,
     };
+    let censor_non_neg = |raw: f64| -> Option<f64> {
+        let n = if raw.is_nan() { 0.0 } else { raw };
+        (n >= 0.0).then_some(n)
+    };
     let eval_part = |v: &CssValue| -> Option<f64> {
-        let n = super::calc_eval::eval_css_qty(v, &ctx)?.to_number()?;
-        (n.is_finite() && n >= 0.0).then_some(n)
+        let raw = super::calc_eval::eval_css_qty(v, &ctx)?.to_number()?;
+        censor_non_neg(raw)
     };
     let (num, den) = match value {
         CssValue::Ratio {
             numerator,
             denominator,
-        } => (*numerator, *denominator),
+        } => (censor_non_neg(*numerator)?, censor_non_neg(*denominator)?),
         CssValue::List {
             separator: zenui_css::value::ListSeparator::Space,
             items,
@@ -677,11 +680,23 @@ fn eval_container_aspect_ratio(
         },
         other => (eval_part(other)?, 1.0),
     };
-    if !num.is_finite() || !den.is_finite() || num < 0.0 || den < 0.0 || (num == 0.0 && den == 0.0)
-    {
-        return None;
-    }
     Some((num, den))
+}
+
+fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, num: f64, den: f64) -> bool {
+    if num.is_infinite() && den.is_infinite() {
+        return false;
+    }
+    if w == 0.0 && h == 0.0 {
+        return !num.is_infinite() && !den.is_infinite() && compare_range(0.0, op, 0.0);
+    }
+    if num == 0.0 && den == 0.0 {
+        return false;
+    }
+    if num.is_infinite() || den.is_infinite() {
+        return compare_range(w / h, op, num / den);
+    }
+    compare_range(w * den, op, h * num)
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {

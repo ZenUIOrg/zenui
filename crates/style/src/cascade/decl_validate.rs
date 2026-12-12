@@ -18,9 +18,9 @@ use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::computed::BlendModeVal;
 use super::decl_validate_fn::{
     is_full_cascade_transform_fn, is_full_number, is_valid_animation_timeline, is_valid_clip_path,
-    is_valid_color_scheme, is_valid_content, is_valid_cursor, is_valid_custom_ident_excluding,
-    is_valid_filter_list, is_valid_font_family, is_valid_grid_line, is_valid_grid_tracks,
-    is_valid_position_value, is_valid_shadow_list, is_valid_timing_fn, steps_args_have_strict_ints,
+    is_valid_color_scheme, is_valid_cursor, is_valid_custom_ident_excluding, is_valid_filter_list,
+    is_valid_font_family, is_valid_grid_line, is_valid_grid_tracks, is_valid_position_value,
+    is_valid_shadow_list, is_valid_timing_fn, steps_args_have_strict_ints,
     top_level_non_zero_numbers_are_ints,
 };
 use super::facts::SystemColorPalette;
@@ -1293,4 +1293,131 @@ pub(crate) fn is_valid_physical_longhand(
         | P::Outline
         | P::Transition => false,
     }
+}
+
+fn is_valid_content_attr_fallback(fb: &CssValue, depth: usize) -> bool {
+    match fb {
+        CssValue::String(_) | CssValue::Empty => true,
+        CssValue::Function { .. } => is_valid_content_attr_fn(fb, depth),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => {
+            !items.is_empty()
+                && items.iter().all(|item| {
+                    matches!(item, CssValue::String(_)) || is_valid_content_attr_fn(item, depth)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_content_attr_fn(v: &CssValue, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("attr") || args.is_empty() || args.len() > 2 {
+        return false;
+    }
+    let first_ok = match &args[0] {
+        CssValue::Ident(_) => true,
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => matches!(
+            items.as_slice(),
+            [CssValue::Ident(_), CssValue::Ident(ty)]
+                if ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string")
+        ),
+        _ => false,
+    };
+    let second_ok = args
+        .get(1)
+        .is_none_or(|fb| is_valid_content_attr_fallback(fb, depth + 1));
+    first_ok && second_ok
+}
+
+fn is_valid_counter_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "counter" => match args.as_slice() {
+            [ident] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident, style] => {
+                is_valid_custom_ident_excluding(ident, &["none"])
+                    && (kw(style, &["none"])
+                        || matches!(style, CssValue::String(_))
+                        || is_valid_custom_ident_excluding(style, &[]))
+            }
+            _ => false,
+        },
+        "counters" => match args.as_slice() {
+            [ident, CssValue::String(_)] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident, CssValue::String(_), style] => {
+                is_valid_custom_ident_excluding(ident, &["none"])
+                    && (kw(style, &["none"])
+                        || matches!(style, CssValue::String(_))
+                        || is_valid_custom_ident_excluding(style, &[]))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// CSS Content 3 `content` 严格校验：`normal | none | [<content-item>+ [/ <alt-text>]?]`。
+fn is_valid_content(v: &CssValue) -> bool {
+    if kw(v, &["normal", "none"]) {
+        return true;
+    }
+    let Some(items) = space_items(v) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let slash_pos = items.iter().position(|i| matches!(i, CssValue::Delim('/')));
+    let (main_items, alt_items) = if let Some(pos) = slash_pos {
+        if pos == 0 || pos + 1 >= items.len() {
+            return false;
+        }
+        if items[pos + 1..]
+            .iter()
+            .any(|i| matches!(i, CssValue::Delim('/')))
+        {
+            return false;
+        }
+        (&items[..pos], Some(&items[pos + 1..]))
+    } else {
+        (items, None)
+    };
+    let main_ok = main_items.iter().all(|i| {
+        matches!(i, CssValue::String(_))
+            || kw(
+                i,
+                &[
+                    "open-quote",
+                    "close-quote",
+                    "no-open-quote",
+                    "no-close-quote",
+                ],
+            )
+            || is_valid_content_attr_fn(i, 0)
+            || is_valid_counter_fn(i)
+            || is_full_cascade_image_value(i)
+    });
+    if !main_ok {
+        return false;
+    }
+    alt_items.is_none_or(|alts| {
+        alts.iter().all(|i| {
+            matches!(i, CssValue::String(_))
+                || is_valid_content_attr_fn(i, 0)
+                || is_valid_counter_fn(i)
+        })
+    })
 }

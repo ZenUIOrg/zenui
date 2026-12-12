@@ -37,6 +37,7 @@ use super::resolve_reset::{
     compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
     parent_evaluated_color, reset_property_to_initial,
 };
+use super::resolve_var::{contains_attr_call_ascii, expand_attr_in_text_skip_var};
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
     StyleLayers,
@@ -1059,15 +1060,27 @@ fn eval_physical_slot(
                     let raw = raw_var_text
                         .clone()
                         .unwrap_or_else(|| serialize_css_value_raw(value));
-                    let substituted = if prop == StandardProperty::FontSize {
-                        substitute_resolved_vars_for_font_size(
-                            &raw,
+                    let pre_expanded = if raw.contains('\\') || contains_attr_call_ascii(&raw) {
+                        expand_attr_in_text_skip_var(&raw, facts)
+                    } else {
+                        Some(raw)
+                    };
+                    let substituted = match pre_expanded {
+                        None => None,
+                        Some(pre) if prop == StandardProperty::FontSize => {
+                            substitute_resolved_vars_for_font_size(
+                                &pre,
+                                custom,
+                                env.strict_theme_tokens,
+                                0,
+                            )?
+                        }
+                        Some(pre) => substitute_resolved_vars_checked(
+                            &pre,
                             custom,
                             env.strict_theme_tokens,
                             0,
-                        )?
-                    } else {
-                        substitute_resolved_vars_checked(&raw, custom, env.strict_theme_tokens, 0)?
+                        )?,
                     };
                     match substituted {
                         Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {

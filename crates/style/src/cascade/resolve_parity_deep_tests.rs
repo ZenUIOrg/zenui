@@ -229,13 +229,13 @@ fn pseudo_elements_query_originating_container_and_fall_through_on_mismatch() {
     outer_node.container_type = ContainerTypeFact::Size;
     outer_node.container_names = vec!["outer".to_owned()];
     outer_node.container_size = Some((FixedPx::from_px_i32(600), FixedPx::from_px_i32(250)));
-    let outer_id = tree.add_node(None, outer_node);
+    let outer_id = tree.add_node(None, outer_node).unwrap();
 
     let mut box_node = NodeFacts::new("div").with_class("box");
     box_node.container_type = ContainerTypeFact::InlineSize;
     box_node.container_names = vec!["card".to_owned()];
     box_node.container_size = Some((FixedPx::from_px_i32(400), FixedPx::ZERO));
-    let box_id = tree.add_node(Some(outer_id), box_node.clone());
+    let box_id = tree.add_node(Some(outer_id), box_node.clone()).unwrap();
     let tree = Arc::new(tree);
 
     // 非伪元素 `.box` 查询的是外层 `outer`（600px），验证独立无祖先时 `.box` 不自匹配自身。
@@ -404,8 +404,10 @@ fn root_computed_font_size_drives_rem_root_units_and_cycle_breaking() {
         }
     "#;
     let mut tree = ElementTree::new();
-    let root_id = tree.add_node(None, NodeFacts::new("html"));
-    let child_id = tree.add_node(Some(root_id), NodeFacts::new("div").with_class("child"));
+    let root_id = tree.add_node(None, NodeFacts::new("html")).unwrap();
+    let child_id = tree
+        .add_node(Some(root_id), NodeFacts::new("div").with_class("child"))
+        .unwrap();
     let tree = Arc::new(tree);
 
     let root_tr = resolve_doc(
@@ -816,7 +818,7 @@ fn root_pseudo_elements_inherit_root_custom_props_and_keep_root_rem_rlh() {
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let root = tree.add_node(None, NodeFacts::new("html"));
+    let root = tree.add_node(None, NodeFacts::new("html")).unwrap();
     let tree = Arc::new(tree);
     let root_style = Resolve::resolve_layers(
         &layers,
@@ -1255,10 +1257,18 @@ fn container_boolean_features_container_em_lh_animation_auto_and_media_bools() {
         ..StyleLayers::EMPTY
     };
     let mut tree = ElementTree::new();
-    let c = tree.add_node(None, NodeFacts::new("div").with_class("c"));
-    let mid = tree.add_node(Some(c), NodeFacts::new("div").with_class("mid"));
-    let x_direct = tree.add_node(Some(c), NodeFacts::new("div").with_class("x"));
-    let x_grand = tree.add_node(Some(mid), NodeFacts::new("div").with_class("x"));
+    let c = tree
+        .add_node(None, NodeFacts::new("div").with_class("c"))
+        .unwrap();
+    let mid = tree
+        .add_node(Some(c), NodeFacts::new("div").with_class("mid"))
+        .unwrap();
+    let x_direct = tree
+        .add_node(Some(c), NodeFacts::new("div").with_class("x"))
+        .unwrap();
+    let x_grand = tree
+        .add_node(Some(mid), NodeFacts::new("div").with_class("x"))
+        .unwrap();
 
     let parent_style = Resolve::resolve_layers(
         &layers,
@@ -1372,15 +1382,19 @@ fn container_boolean_features_container_em_lh_animation_auto_and_media_bools() {
     };
     let eval_box = |ct: super::facts::ContainerTypeFact, w: i32, h: i32| {
         let mut t = ElementTree::new();
-        let p = t.add_node(
-            None,
-            NodeFacts::new("div").with_container(
-                ct,
-                vec![],
-                Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h))),
-            ),
-        );
-        let ch = t.add_node(Some(p), NodeFacts::new("div").with_class("t"));
+        let p = t
+            .add_node(
+                None,
+                NodeFacts::new("div").with_container(
+                    ct,
+                    vec![],
+                    Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h))),
+                ),
+            )
+            .unwrap();
+        let ch = t
+            .add_node(Some(p), NodeFacts::new("div").with_class("t"))
+            .unwrap();
         Resolve::resolve_layers_with_trace(
             &bool_layers,
             &Facts::in_tree(Arc::new(t), ch),

@@ -40,7 +40,7 @@ fn pct_promoted_matches_px(pct_exps: [i16; 6], px_exps: [i16; 6]) -> bool {
 }
 
 /// CSS Values 4 节点类别合法性：`percent_hint` 存在时不允许归约到 `<time>`/`<frequency>`/`<resolution>` 的 +1 次幂。
-fn is_valid_category(exps: [i16; 6], percent_hint: Option<u8>) -> bool {
+pub(super) fn is_valid_category(exps: [i16; 6], percent_hint: Option<u8>) -> bool {
     if percent_hint.is_none() {
         return true;
     }
@@ -351,7 +351,7 @@ impl EvalQty {
         }
     }
 
-    fn from_deferred_compound(
+    pub(super) fn from_deferred_compound(
         node: DeferredMathNode,
         exps: [i16; 6],
         percent_hint: Option<u8>,
@@ -704,4 +704,109 @@ pub(super) fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
             )
         }
     }
+}
+
+/// 将 `Compound` 含双维度 `px + %` 的指数归约到 `percent_hint = HINT_PX`，对齐 `zenui_css::value_calc_type`。
+pub(super) fn normalize_deferred_dims(
+    exps: [i16; 6],
+    hint: Option<u8>,
+) -> Option<([i16; 6], Option<u8>)> {
+    if hint.is_none() && exps[0] != 0 && exps[5] != 0 {
+        apply_percent_hint(exps, None, 0)
+    } else {
+        Some((exps, hint))
+    }
+}
+
+/// 统一归约多参数学函数（`min`/`max`/`clamp`/`hypot`/`mod`/`rem`/`round`）的延迟非长度/百分比参数列表：
+/// 要求所有参数归约到同一合法最终量纲，按 CSS Values 4 校验 `percent_hint` 类别，
+/// 并在结果为无量纲 `<number>` 时清空 `percent_hint` 为 `None`。
+pub(super) fn combine_deferred_final_args(
+    vals: &[EvalQty],
+) -> Option<(Vec<DeferredMathNode>, [i16; 6], Option<u8>)> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut nodes = Vec::with_capacity(vals.len());
+    let (n0, e0_raw, h0_raw) = vals[0].to_deferred_with_dims()?;
+    let (mut acc_exps, mut acc_hint) = normalize_deferred_dims(e0_raw, h0_raw)?;
+    if !is_valid_final_exps(acc_exps) || !is_valid_category(acc_exps, acc_hint) {
+        return None;
+    }
+    nodes.push(n0);
+
+    for v in &vals[1..] {
+        let (n, e_raw, h_raw) = v.to_deferred_with_dims()?;
+        let (e, h) = normalize_deferred_dims(e_raw, h_raw)?;
+        if !is_valid_final_exps(e) || !is_valid_category(e, h) {
+            return None;
+        }
+        let (mut ea, mut eb, mut hint) = align_percent_hints((acc_exps, acc_hint), (e, h))?;
+        if ea != eb && hint.is_none() && synthesize_percent_hint(ea, eb) == Some(0) {
+            (ea, _) = apply_percent_hint(ea, None, 0)?;
+            (eb, _) = apply_percent_hint(eb, None, 0)?;
+            hint = HINT_PX;
+        }
+        if ea != eb
+            || !matches!(hint, None | Some(0))
+            || !is_valid_final_exps(ea)
+            || !is_valid_category(ea, hint)
+        {
+            return None;
+        }
+        acc_exps = ea;
+        acc_hint = hint;
+        nodes.push(n);
+    }
+
+    if acc_exps == EXP_ZERO {
+        acc_hint = None;
+    }
+    Some((nodes, acc_exps, acc_hint))
+}
+
+/// 统一求值 `atan2(y, x)` 的延迟参数分支（覆盖延迟 `<number>`、延迟非长度最终量纲与延迟复合量纲）：
+/// - 两侧均为最终量纲时，非纯数要求精确匹配 `(exps, percent_hint)`，禁止跨参数合成提示；
+/// - 任一侧为中间复合量纲时按 CSS Values 4 加法归约对齐，并在剥离非 `px`/`%` 维度后仅剩 `px`/`%` 一次幂时
+///   同步补乘 `1px` 以保持重解析合法性（`atan2(y * 1, x * 1) == atan2(y, x)`）。
+pub(super) fn eval_atan2_deferred(lhs: EvalQty, rhs: EvalQty) -> Option<EvalQty> {
+    let (mut na, ea_raw, ha_raw) = lhs.to_deferred_with_dims()?;
+    let (mut nb, eb_raw, hb_raw) = rhs.to_deferred_with_dims()?;
+    let (ea_norm, ha_norm) = normalize_deferred_dims(ea_raw, ha_raw)?;
+    let (eb_norm, hb_norm) = normalize_deferred_dims(eb_raw, hb_raw)?;
+
+    if is_valid_final_exps(ea_norm) && is_valid_final_exps(eb_norm) {
+        if ea_norm == EXP_ZERO && eb_norm == EXP_ZERO {
+            let (_, _, hint) = align_percent_hints((ea_norm, ha_norm), (eb_norm, hb_norm))?;
+            if !matches!(hint, None | Some(0)) {
+                return None;
+            }
+        } else if ea_norm != eb_norm || ha_norm != hb_norm || !matches!(ha_norm, None | Some(0)) {
+            return None;
+        }
+    } else {
+        let (mut ea, mut eb, mut hint) =
+            align_percent_hints((ea_norm, ha_norm), (eb_norm, hb_norm))?;
+        if ea != eb && hint.is_none() && synthesize_percent_hint(ea, eb) == Some(0) {
+            (ea, _) = apply_percent_hint(ea, None, 0)?;
+            (eb, _) = apply_percent_hint(eb, None, 0)?;
+            hint = HINT_PX;
+        }
+        if ea != eb || !matches!(hint, None | Some(0)) || !is_valid_category(ea, hint) {
+            return None;
+        }
+        // `DeferredMathNode` 不显式携带 `deg`/`ms`/`hz`/`dppx` 单位；当复合维度剥离后净 `px`/`%` 次数为 1
+        // （如 `(10px + 20%) * 1deg` 与 `50px * 1deg`）时，两侧同乘正标量 `1px` 升至二次复合量纲，
+        // 既不改变 `atan2(y, x)` 数值，又保证 `to_css_string()` 重解析通过 `atan2` 复合分支。
+        if ea[1..5] != [0; 4] && ea[0].checked_add(ea[5]) == Some(1) {
+            na = DeferredMathNode::Mul(Box::new(na), Box::new(px_unit_node(1.0)));
+            nb = DeferredMathNode::Mul(Box::new(nb), Box::new(px_unit_node(1.0)));
+        }
+    }
+
+    Some(EvalQty::DeferredCompound {
+        node: DeferredMathNode::Atan2(Box::new(na), Box::new(nb)),
+        exps: EXP_DEG,
+        percent_hint: None,
+    })
 }
