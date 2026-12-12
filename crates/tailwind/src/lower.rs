@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
@@ -26,7 +28,9 @@ use crate::lower_selector::{
     has_top_level_combinator, has_top_level_comma, has_unquoted_double_colon,
     prune_dead_selector_branches, strip_amp_for_compound, substitute_amp_checked,
 };
-use crate::order::{AstNode, Variant, VariantRegistry};
+use crate::order::{
+    AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
+};
 use crate::utility::{DesignSystem, OrderedEmission};
 use crate::utility_capability::{
     ResolvedVariantThresholds, VariantThresholdLookup, format_data_or_aria_attr_selector,
@@ -133,6 +137,11 @@ impl DesignSystem {
     ///
     /// 下沉后的 CSS 规则解析或值驻留失败时返回 [`SheetParseError`]。
     pub fn lower_candidates(&mut self, classes: &[&str]) -> Result<LoweredSheet, SheetParseError> {
+        if let Some(bad) = self.find_over_budget_candidate(classes) {
+            return Err(SheetParseError::Parse(format!(
+                "custom utility `{bad}` exceeds AST depth ({MAX_CUSTOM_UTILITY_AST_DEPTH}) or node ({MAX_CUSTOM_UTILITY_AST_NODES}) budget"
+            )));
+        }
         let collected = match self.collect_sorted_emissions_with_thresholds(classes, None) {
             Ok(collected) => collected,
             Err(err) => return Err(SheetParseError::Parse(err.to_string())),
@@ -166,6 +175,12 @@ impl DesignSystem {
         classes: &[&str],
         matrix: CapabilityMatrix,
     ) -> Result<LoweredSheet, LowerError> {
+        if let Some(bad) = self.find_over_budget_candidate(classes) {
+            return Err(SheetParseError::Parse(format!(
+                "custom utility `{bad}` exceeds AST depth ({MAX_CUSTOM_UTILITY_AST_DEPTH}) or node ({MAX_CUSTOM_UTILITY_AST_NODES}) budget"
+            ))
+            .into());
+        }
         let collected = self.collect_sorted_emissions_with_thresholds(classes, Some(matrix))?;
         let (sheet, conflict_rules) = lower_ordered_emissions(
             &collected.ordered,
@@ -222,6 +237,29 @@ enum LowerNode {
     },
 }
 
+impl Drop for LowerNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Self::Rule { children, .. } | Self::AtRule { children, .. } => {
+                stack.append(children);
+            }
+            Self::Decl { .. } => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::Rule { children, .. } | Self::AtRule { children, .. } => {
+                    stack.append(children);
+                }
+                Self::Decl { .. } => {}
+            }
+        }
+    }
+}
+
+/// 单次下沉允许处理的最大 AST 嵌套深度（纵深防御）。
+const MAX_LOWER_AST_DEPTH: usize = 64;
+
 #[derive(Clone, Debug)]
 struct FlattenedCssRule {
     selector: String,
@@ -254,7 +292,8 @@ fn lower_ordered_emissions(
             &mut strip_once,
             &mut hoisted_properties,
             &mut hoisted_positions,
-        );
+            0,
+        )?;
         let snap = thresholds.get(&emission.raw);
         let base_selector = format!(".{}", css_escape_ident(&emission.raw));
         let flat_rules = lower_candidate_top_down(
@@ -274,12 +313,17 @@ fn lower_ordered_emissions(
             if rule.decls.is_empty() {
                 continue;
             }
-            // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）及
-            // 因伪元素嵌套展开为空 `:is()` 而恒不匹配的死分支（保留 `before:` 顶层 `content` 规则）。
+            // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）、
+            // 空 `:is()` 死分支以及无效/未知 at-rule（如 `not-[@media_only_screen]:` 退化为 `not all`），
+            // 防止单条非法任意变体中断整批候选下沉，同时保持预算与能力门禁为硬错误。
             let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
                 continue;
             };
             rule.selector = live_selector;
+            let Some(live_at_rules) = normalize_or_prune_at_rules(rule.at_rules) else {
+                continue;
+            };
+            rule.at_rules = live_at_rules;
             if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
                 return Err(SheetParseError::Parse(format!(
                     "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
@@ -314,7 +358,13 @@ fn convert_ast_nodes(
     strip_injected_content: &mut bool,
     hoisted_props: &mut Vec<(String, String)>,
     hoisted_positions: &mut HashMap<String, usize>,
-) -> Vec<LowerNode> {
+    depth: usize,
+) -> Result<Vec<LowerNode>, SheetParseError> {
+    if depth > MAX_LOWER_AST_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "lowered AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
+        )));
+    }
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
         match node {
@@ -343,7 +393,7 @@ fn convert_ast_nodes(
             AstNode::Declaration { value: None, .. } => {}
             AstNode::AtRoot { nodes: root_nodes } => {
                 for rn in root_nodes {
-                    collect_hoisted_at_root(rn, hoisted_props, hoisted_positions);
+                    collect_hoisted_at_root(rn, hoisted_props, hoisted_positions, depth + 1)?;
                 }
             }
             AstNode::Rule {
@@ -355,7 +405,8 @@ fn convert_ast_nodes(
                     strip_injected_content,
                     hoisted_props,
                     hoisted_positions,
-                );
+                    depth + 1,
+                )?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
                     children,
@@ -371,7 +422,8 @@ fn convert_ast_nodes(
                     strip_injected_content,
                     hoisted_props,
                     hoisted_positions,
-                );
+                    depth + 1,
+                )?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),
                     params: params.clone(),
@@ -380,7 +432,7 @@ fn convert_ast_nodes(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// 单个候选下沉阶段允许展开的最大存活分支规则数上限。
@@ -548,12 +600,14 @@ fn lower_candidate_top_down(
             &st.selector_pattern,
             &st.at_rules,
             st.in_css_nesting,
+            0,
             &mut out_rules,
         )?;
     }
     Ok(out_rules)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_lower_nodes(
     raw_candidate: &str,
     nodes: &[LowerNode],
@@ -561,8 +615,14 @@ fn flatten_lower_nodes(
     selector_pattern: &str,
     at_rules: &[(String, String)],
     in_css_nesting: bool,
+    depth: usize,
     out_rules: &mut Vec<FlattenedCssRule>,
 ) -> Result<(), SheetParseError> {
+    if depth > MAX_LOWER_AST_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "candidate `{raw_candidate}` exceeds maximum AST nesting depth ({MAX_LOWER_AST_DEPTH})"
+        )));
+    }
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
     let flush_pending = |pending: &mut Vec<(String, String, bool)>,
                          out: &mut Vec<FlattenedCssRule>|
@@ -617,6 +677,7 @@ fn flatten_lower_nodes(
                     &combined_pat,
                     at_rules,
                     in_css_nesting,
+                    depth + 1,
                     out_rules,
                 )?;
             }
@@ -635,6 +696,7 @@ fn flatten_lower_nodes(
                     selector_pattern,
                     &child_at,
                     in_css_nesting,
+                    depth + 1,
                     out_rules,
                 )?;
             }
@@ -1104,7 +1166,13 @@ fn collect_hoisted_at_root(
     node: &AstNode,
     hoisted_props: &mut Vec<(String, String)>,
     hoisted_positions: &mut HashMap<String, usize>,
-) {
+    depth: usize,
+) -> Result<(), SheetParseError> {
+    if depth > MAX_LOWER_AST_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "hoisted `@property` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
+        )));
+    }
     match node {
         AstNode::AtRule {
             name,
@@ -1138,11 +1206,194 @@ fn collect_hoisted_at_root(
         }
         AstNode::AtRoot { nodes } => {
             for child in nodes {
-                collect_hoisted_at_root(child, hoisted_props, hoisted_positions);
+                collect_hoisted_at_root(child, hoisted_props, hoisted_positions, depth + 1)?;
             }
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn is_valid_single_layer_name(tokens: &[zenui_css::lexer::SpannedToken]) -> bool {
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t.token, CssToken::Whitespace))
+        .unwrap_or(tokens.len());
+    let end = tokens
+        .iter()
+        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
+        .map_or(start, |i| i + 1);
+    let trimmed = &tokens[start..end];
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut expect_ident = true;
+    for tok in trimmed {
+        match &tok.token {
+            CssToken::Ident(_) if expect_ident => expect_ident = false,
+            CssToken::Delim('.') if !expect_ident => expect_ident = true,
+            _ => return false,
+        }
+    }
+    !expect_ident
+}
+
+fn prelude_tokens_safe_and_balanced(tokens: &[zenui_css::lexer::SpannedToken]) -> bool {
+    let mut stack: Vec<u8> = Vec::new();
+    for tok in tokens {
+        if stack.is_empty()
+            && matches!(
+                tok.token,
+                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
+            )
+        {
+            return false;
+        }
+        match &tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(b')'),
+            CssToken::LeftBracket => stack.push(b']'),
+            CssToken::LeftBrace => stack.push(b'}'),
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                let expected = match &tok.token {
+                    CssToken::RightParen => b')',
+                    CssToken::RightBracket => b']',
+                    CssToken::RightBrace => b'}',
+                    _ => unreachable!(),
+                };
+                if stack.pop() != Some(expected) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
+}
+
+fn split_media_prelude_top_level<'a>(
+    trimmed: &'a str,
+    tokens: &[zenui_css::lexer::SpannedToken],
+) -> Option<Vec<&'a str>> {
+    let mut stack: Vec<u8> = Vec::new();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for tok in tokens {
+        if stack.is_empty()
+            && matches!(
+                tok.token,
+                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
+            )
+        {
+            return None;
+        }
+        match &tok.token {
+            CssToken::Comma if stack.is_empty() => {
+                parts.push(&trimmed[start..tok.span.offset]);
+                start = tok.span.offset + tok.span.len;
+            }
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(b')'),
+            CssToken::LeftBracket => stack.push(b']'),
+            CssToken::LeftBrace => stack.push(b'}'),
+            CssToken::RightParen if stack.last() == Some(&b')') => {
+                stack.pop();
+            }
+            CssToken::RightBracket if stack.last() == Some(&b']') => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&b'}') => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&trimmed[start..]);
+    Some(parts)
+}
+
+/// 校验并规范化下沉规则的 at-rule 包装栈：
+/// 匹配 Chrome 158 容错语义，将非法/未知 at-rule（如 `not-[@media_only_screen]:`、`[@unknown_foo]:`）
+/// 裁剪为死分支，省略空 `@media` 无条件包装，并对逗号分隔 `@media` 列表保留合法分支。
+fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(at_rules.len());
+    for (raw_name, raw_params) in at_rules {
+        let tokens = tokenize(raw_name.trim()).ok()?;
+        let mut non_ws = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, CssToken::Whitespace));
+        let CssToken::AtKeyword(kw) = &non_ws.next()?.token else {
+            return None;
+        };
+        if non_ws.next().is_some() {
+            return None;
+        }
+        let lower = kw.to_ascii_lowercase();
+        let trimmed = raw_params.trim();
+        let param_tokens = tokenize(trimmed).ok()?;
+        let has_non_ws_params = param_tokens
+            .iter()
+            .any(|t| !matches!(t.token, CssToken::Whitespace));
+        match lower.as_str() {
+            "media" => {
+                if !has_non_ws_params {
+                    continue;
+                }
+                let segments = split_media_prelude_top_level(trimmed, &param_tokens)?;
+                let mut valid_queries = Vec::new();
+                for seg in segments {
+                    let q = seg.trim();
+                    if q.is_empty() {
+                        continue;
+                    }
+                    let Ok(q_tokens) = tokenize(q) else {
+                        continue;
+                    };
+                    if prelude_tokens_safe_and_balanced(&q_tokens)
+                        && parse_media_query_list(q, SelectorProfile::FullCascade).is_ok()
+                    {
+                        valid_queries.push(q);
+                    }
+                }
+                if valid_queries.is_empty() {
+                    return None;
+                }
+                out.push(("@media".to_owned(), valid_queries.join(", ")));
+            }
+            "supports" => {
+                if !has_non_ws_params
+                    || !prelude_tokens_safe_and_balanced(&param_tokens)
+                    || parse_supports_condition(trimmed, SelectorProfile::FullCascade).is_err()
+                {
+                    return None;
+                }
+                out.push(("@supports".to_owned(), trimmed.to_owned()));
+            }
+            "container" => {
+                if !has_non_ws_params
+                    || !prelude_tokens_safe_and_balanced(&param_tokens)
+                    || parse_container_query(trimmed, SelectorProfile::FullCascade).is_err()
+                {
+                    return None;
+                }
+                out.push(("@container".to_owned(), trimmed.to_owned()));
+            }
+            "starting-style" => {
+                if has_non_ws_params {
+                    return None;
+                }
+                out.push(("@starting-style".to_owned(), String::new()));
+            }
+            "layer" => {
+                if !prelude_tokens_safe_and_balanced(&param_tokens)
+                    || (has_non_ws_params && !is_valid_single_layer_name(&param_tokens))
+                {
+                    return None;
+                }
+                out.push(("@layer".to_owned(), trimmed.to_owned()));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn render_css_rule(rule: &FlattenedCssRule) -> String {

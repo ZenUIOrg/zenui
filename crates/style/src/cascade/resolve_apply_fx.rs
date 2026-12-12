@@ -389,24 +389,28 @@ pub(crate) fn eval_filter_list(
 pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
     match item {
         CssValue::String(s) => s.trim().to_owned(),
-        CssValue::Ident(s) => s.trim().to_owned(),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => items
             .iter()
             .filter_map(|v| match v {
-                CssValue::Ident(s) => Some(s.as_str()),
-                CssValue::String(s) => Some(s.as_str()),
-                _ => None,
+                CssValue::String(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+                other => super::value::extract_ident_text(other),
             })
             .collect::<Vec<_>>()
             .join(" "),
-        other => serialize_css_value_raw(other)
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_owned(),
+        other => {
+            if let Some(s) = super::value::extract_ident_text(other) {
+                s.trim().to_owned()
+            } else {
+                serialize_css_value_raw(other)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_owned()
+            }
+        }
     }
 }
 

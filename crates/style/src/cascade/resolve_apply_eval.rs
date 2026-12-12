@@ -892,22 +892,36 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts, depth: usize) -> Option<At
     if depth > MAX_VAR_DEPTH || args.is_empty() || args.len() > 2 {
         return None;
     }
-    let attr_name = match &args[0] {
-        CssValue::Ident(s) => s.as_str(),
+    enum DirectAttrKind {
+        Legacy,
+        RawString,
+        UnknownUnit,
+    }
+    let (attr_name, kind) = match &args[0] {
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => match items.as_slice() {
-            [CssValue::Ident(name), CssValue::Ident(ty)]
-                if ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string") =>
-            {
-                name.as_str()
+            [name_tok, ty_tok] => {
+                let name = super::value::extract_ident_text(name_tok)?;
+                let ty = super::value::extract_ident_text(ty_tok)?;
+                let kind = if ty.eq_ignore_ascii_case("raw-string") {
+                    DirectAttrKind::RawString
+                } else {
+                    DirectAttrKind::UnknownUnit
+                };
+                (name, kind)
             }
             _ => return None,
         },
-        _ => return None,
+        other => (
+            super::value::extract_ident_text(other)?,
+            DirectAttrKind::Legacy,
+        ),
     };
-    if let Some(val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+    if !matches!(kind, DirectAttrKind::UnknownUnit)
+        && let Some(val) = facts.subject().and_then(|n| n.attr(&attr_name))
+    {
         return Some(AttrEval::Text(val.to_owned()));
     }
     if let Some(fb) = args.get(1) {
@@ -949,7 +963,10 @@ fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts, depth: usize) -> Option<At
             _ => None,
         };
     }
-    Some(AttrEval::Text(String::new()))
+    match kind {
+        DirectAttrKind::Legacy => Some(AttrEval::Text(String::new())),
+        DirectAttrKind::RawString | DirectAttrKind::UnknownUnit => None,
+    }
 }
 
 pub(crate) fn eval_content_value(

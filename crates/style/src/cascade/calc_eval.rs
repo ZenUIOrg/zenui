@@ -681,24 +681,13 @@ fn eval_minmax(
         }
         return Some(replace_scalar(first, best));
     }
-    // 混合延迟无单位数或混合长度/百分比：数学函数返回无量纲 `<number>` 时清空 `percent_hint`。
+    // 混合延迟无单位数：数学函数返回无量纲 `<number>` 时清空 `percent_hint`。
     if vals.iter().all(EvalQty::is_number_like) {
         let mut nodes = Vec::with_capacity(vals.len());
         for v in vals {
             nodes.push(v.to_deferred_node()?);
         }
         return Some(EvalQty::DeferredNumber(if is_min {
-            DeferredMathNode::Min(nodes)
-        } else {
-            DeferredMathNode::Max(nodes)
-        }));
-    }
-    if vals.iter().all(EvalQty::is_length_percentage_like) {
-        let mut nodes = Vec::with_capacity(vals.len());
-        for v in vals {
-            nodes.push(v.to_deferred_node()?);
-        }
-        return Some(EvalQty::DeferredMath(if is_min {
             DeferredMathNode::Min(nodes)
         } else {
             DeferredMathNode::Max(nodes)
@@ -722,16 +711,6 @@ fn clamp_qty(min_v: EvalQty, pref_v: EvalQty, max_v: EvalQty) -> Option<EvalQty>
     }
     if min_v.is_number_like() && pref_v.is_number_like() && max_v.is_number_like() {
         return Some(EvalQty::DeferredNumber(DeferredMathNode::Clamp(
-            Box::new(min_v.to_deferred_node()?),
-            Box::new(pref_v.to_deferred_node()?),
-            Box::new(max_v.to_deferred_node()?),
-        )));
-    }
-    if min_v.is_length_percentage_like()
-        && pref_v.is_length_percentage_like()
-        && max_v.is_length_percentage_like()
-    {
-        return Some(EvalQty::DeferredMath(DeferredMathNode::Clamp(
             Box::new(min_v.to_deferred_node()?),
             Box::new(pref_v.to_deferred_node()?),
             Box::new(max_v.to_deferred_node()?),
@@ -1047,10 +1026,6 @@ fn eval_math_fn(
                     scalars.push(v);
                 }
                 Some(replace_scalar(first, css_hypot(scalars)))
-            } else if vals.iter().all(EvalQty::is_length_percentage_like) {
-                let nodes: Option<Vec<DeferredMathNode>> =
-                    vals.iter().map(EvalQty::to_deferred_node).collect();
-                Some(EvalQty::DeferredMath(DeferredMathNode::Hypot(nodes?)))
             } else if vals.iter().all(EvalQty::is_number_like) {
                 let nodes: Option<Vec<DeferredMathNode>> =
                     vals.iter().map(EvalQty::to_deferred_node).collect();
@@ -1073,11 +1048,6 @@ fn eval_math_fn(
             };
             if let Some((a, b)) = same_unit_pair(&lhs, &rhs) {
                 Some(replace_scalar(&lhs, css_mod_rem(is_rem, a, b)))
-            } else if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() {
-                Some(EvalQty::DeferredMath(make_node(
-                    lhs.to_deferred_node()?,
-                    rhs.to_deferred_node()?,
-                )))
             } else if lhs.is_number_like() && rhs.is_number_like() {
                 Some(EvalQty::DeferredNumber(make_node(
                     lhs.to_deferred_node()?,
@@ -1114,12 +1084,6 @@ fn eval_math_fn(
             };
             if let Some((a, b)) = same_unit_pair(&lhs, &rhs) {
                 Some(replace_scalar(&lhs, css_round(strategy, a, b)))
-            } else if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() {
-                Some(EvalQty::DeferredMath(DeferredMathNode::Round(
-                    strategy,
-                    Box::new(lhs.to_deferred_node()?),
-                    Box::new(rhs.to_deferred_node()?),
-                )))
             } else if lhs.is_number_like() && rhs.is_number_like() {
                 Some(EvalQty::DeferredNumber(DeferredMathNode::Round(
                     strategy,

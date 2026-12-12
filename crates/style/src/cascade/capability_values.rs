@@ -4,7 +4,7 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CssColor, CssValue, CssWideKeyword, ListSeparator};
+use zenui_css::value::{CssValue, CssWideKeyword, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
@@ -588,13 +588,7 @@ fn check_s01_container_type(
 /// 提取合法的 `<custom-ident>`（包含被属性无关值解析器归类为命名色/系统色/currentColor 的标识符，
 /// 如 `field`、`canvas`、`mark`、`red`），同时排除 CSS 全局关键字。
 pub(super) fn as_custom_ident_lower(v: &CssValue) -> Option<String> {
-    match v {
-        CssValue::Ident(s) => Some(s.to_ascii_lowercase()),
-        CssValue::Color(CssColor::Named { name, .. }) => Some(name.to_ascii_lowercase()),
-        CssValue::Color(CssColor::System(sys)) => Some(format!("{sys:?}").to_ascii_lowercase()),
-        CssValue::Color(CssColor::CurrentColor) => Some("currentcolor".to_owned()),
-        _ => None,
-    }
+    super::value::extract_ident_text(v).map(|s| s.to_ascii_lowercase())
 }
 
 fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {

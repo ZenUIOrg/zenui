@@ -63,6 +63,13 @@ pub enum MediaFeature {
         /// 长度值。
         value: CssValue,
     },
+    /// `aspect-ratio` 比较（`min-aspect-ratio` / `max-aspect-ratio` / `aspect-ratio > 1`，仅 `FullCascade` 接受）。
+    AspectRatio {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 比例或数值。
+        value: CssValue,
+    },
     /// `orientation: portrait | landscape`。
     Orientation(String),
     /// `prefers-color-scheme: light | dark`。
@@ -824,6 +831,24 @@ fn parse_media_paren_depth(
                 op: RangeOp::Eq,
                 value: val,
             },
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::AspectRatio {
+                    op: RangeOp::Eq,
+                    value: val,
+                }
+            }
+            "min-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::AspectRatio {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::AspectRatio {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
             "orientation" => MediaFeature::Orientation(expect_ident_value(&val, span.offset)?),
             "prefers-color-scheme" => {
                 MediaFeature::PrefersColorScheme(expect_ident_value(&val, span.offset)?)
@@ -882,6 +907,9 @@ fn parse_media_paren_depth(
         let feat = match axis {
             "width" => MediaFeature::Width { op, value },
             "height" => MediaFeature::Height { op, value },
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                MediaFeature::AspectRatio { op, value }
+            }
             other => {
                 return Err(ParseError::new(
                     format!("unsupported `@media` range feature `{other}`"),

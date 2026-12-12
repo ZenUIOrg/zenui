@@ -123,6 +123,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                                 },
                             ));
                         }
+                        MediaFeature::AspectRatio { .. } => {
+                            return Err(CapabilityError::new(
+                                "@media (aspect-ratio)",
+                                CapabilityStatus::Unsupported {
+                                    reason: "`@media (aspect-ratio ...)` is not enabled in S01 CURRENT profile",
+                                    suggestion: "use supported width/height, orientation, color-scheme, or pointer queries",
+                                },
+                            ));
+                        }
                         MediaFeature::Other { name, .. } => {
                             return Err(CapabilityError::new(
                                 format!("@media ({name})"),

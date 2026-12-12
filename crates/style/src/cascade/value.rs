@@ -565,7 +565,8 @@ impl Value {
         css: &CssValue,
         raw_value: Option<&str>,
     ) -> Result<Self, DeclInternError> {
-        let raw_opt = raw_value.filter(|_| css_value_contains_var(css));
+        let raw_opt =
+            raw_value.filter(|_| css_value_contains_var(css) || css_value_contains_attr(css));
         match css {
             CssValue::Var { .. } => Ok(Self::Var(intern_css_value(css, raw_opt)?)),
             CssValue::Calc(_) => Ok(Self::Calc(intern_css_value(css, raw_opt)?)),
@@ -904,6 +905,77 @@ pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
         CssValue::RawTokens(raw) => raw.to_ascii_lowercase().contains("var("),
         _ => false,
     }
+}
+
+/// 递归检测解析后的 [`CssValue`] 是否包含 `attr(...)` 函数调用。
+pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
+    match val {
+        CssValue::Function { name, args } => {
+            name.eq_ignore_ascii_case("attr") || args.iter().any(css_value_contains_attr)
+        }
+        CssValue::List { items, .. } => items.iter().any(css_value_contains_attr),
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            css_value_contains_attr(inner)
+        }
+        CssValue::RawTokens(raw) => super::resolve_var::contains_attr_call_ascii(raw),
+        _ => false,
+    }
+}
+
+/// 将 CSS Color 4 系统色枚举映射为全小写标准 CSS 关键字名。
+pub(crate) const fn system_color_css_lower(sys: zenui_css::value::SystemColor) -> &'static str {
+    use zenui_css::value::SystemColor as S;
+    match sys {
+        S::Canvas => "canvas",
+        S::CanvasText => "canvastext",
+        S::LinkText => "linktext",
+        S::VisitedText => "visitedtext",
+        S::ActiveText => "activetext",
+        S::ButtonFace => "buttonface",
+        S::ButtonText => "buttontext",
+        S::ButtonBorder => "buttonborder",
+        S::Field => "field",
+        S::FieldText => "fieldtext",
+        S::Highlight => "highlight",
+        S::HighlightText => "highlighttext",
+        S::SelectedItem => "selecteditem",
+        S::SelectedItemText => "selecteditemtext",
+        S::Mark => "mark",
+        S::MarkText => "marktext",
+        S::GrayText => "graytext",
+        S::AccentColor => "accentcolor",
+        S::AccentColorText => "accentcolortext",
+    }
+}
+
+/// 从属性无关值解析器产出的 [`CssValue`] 提取原始标识符文本（还原被提前归类为命名色、
+/// 系统色或 `currentcolor` 的合法标识符，如 `field`、`canvas`、`mark`、`red`、`transparent`）。
+pub(crate) fn extract_ident_text(v: &CssValue) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match v {
+        CssValue::Ident(s) => Some(Cow::Borrowed(s.as_str())),
+        CssValue::Color(CssColor::Named { name, .. }) => Some(Cow::Borrowed(*name)),
+        CssValue::Color(CssColor::CurrentColor) => Some(Cow::Borrowed("currentcolor")),
+        CssValue::Color(CssColor::System(sys)) => Some(Cow::Borrowed(system_color_css_lower(*sys))),
+        _ => None,
+    }
+}
+
+/// 提取合法的 CSS `<custom-ident>`（拒绝 CSS 全局关键字、`default` 及属性特定保留字）。
+pub(crate) fn extract_custom_ident_excluding<'a>(
+    v: &'a CssValue,
+    extra_forbidden: &[&str],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let text = extract_ident_text(v)?;
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+    ) || extra_forbidden.contains(&lower.as_str())
+    {
+        return None;
+    }
+    Some(text)
 }
 
 fn calc_expr_contains_var(expr: &CalcExpr) -> bool {

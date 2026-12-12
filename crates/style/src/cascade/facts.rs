@@ -14,7 +14,7 @@ use zenui_css::value::CssWideKeyword;
 use super::Importance;
 use super::capability::CapabilityMatrix;
 use super::property::{CustomPropId, PropertyId};
-use super::resolve_var::{has_real_var_token, parse_single_wide_keyword};
+use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
 use super::sheet::LayerRankTable;
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
@@ -777,9 +777,9 @@ impl ThemeVars {
             };
             let top_raw = cur.raw_value.clone();
             out.vars.insert(id, top_raw);
-            if has_real_var_token(&cur.raw_value) {
+            if has_real_var_or_attr_token(&cur.raw_value) {
                 let mut chain = Vec::new();
-                while has_real_var_token(&cur.raw_value) {
+                while has_real_var_or_attr_token(&cur.raw_value) {
                     let prev_ll = cur.logical_layer;
                     cands.retain(|c| c.logical_layer < prev_ll);
                     let Some(next_win) = unwind_theme_winner(&mut cands) else {

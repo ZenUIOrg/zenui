@@ -140,11 +140,9 @@ pub(super) fn pct_unit_node(v: f64) -> DeferredMathNode {
     }
 }
 
-/// 将线性 `px + pct` 无损转换为 `DeferredMathNode`（超出定点范围时退化为高精度 `Add`，避免静默截断）。
+/// 将线性 `px + pct` 无损转换为 `DeferredMathNode`（始终保留 `+ 0px` 以维持 `percent_hint = Length`，
+/// 超出定点范围时退化为高精度 `Add`，避免静默截断或破坏 `atan2(...)` 重解析）。
 pub(super) fn linear_to_deferred(px: f64, pct: f64) -> DeferredMathNode {
-    if px == 0.0 {
-        return pct_unit_node(pct);
-    }
     if px.is_finite()
         && pct.is_finite()
         && px.abs() <= 1_000_000.0
@@ -258,7 +256,8 @@ pub(super) fn scalar_compound_to_deferred(
 }
 
 /// 顶层 `calc()` 归约：将净维度为 `<length-percentage>` 的标量复合量纲（如 `50%*50%/100px`、`10px*10px/50%`）
-/// 转为 `EvalQty::DeferredMath`，统一支撑 `@supports`、`<length-percentage>` 校验与布局期求值。
+/// 以及纯延迟 `<length>`/`<percentage>` 节点（如 `50% * sign(10% - 5px)`）转为 `EvalQty::DeferredMath`，
+/// 统一支撑 `@supports`、`<length-percentage>` 校验与布局期求值。
 pub(super) fn normalize_final_qty(qty: EvalQty) -> Option<EvalQty> {
     match qty {
         EvalQty::Compound { value, exps }
@@ -270,6 +269,16 @@ pub(super) fn normalize_final_qty(qty: EvalQty) -> Option<EvalQty> {
             Some(EvalQty::DeferredMath(scalar_compound_to_deferred(
                 value, exps[0], exps[5],
             )?))
+        }
+        EvalQty::DeferredCompound {
+            node,
+            exps,
+            percent_hint,
+        } if exps[1..5] == [0; 4]
+            && exps[0].checked_add(exps[5]) == Some(1)
+            && matches!(percent_hint, None | Some(0)) =>
+        {
+            Some(EvalQty::DeferredMath(node))
         }
         other => Some(other),
     }
@@ -364,7 +373,7 @@ impl EvalQty {
         }
         if exps[1..5] == [0; 4]
             && exps[0].checked_add(exps[5]) == Some(1)
-            && matches!(percent_hint, None | Some(0))
+            && (percent_hint == HINT_PX || (exps[0] != 0 && exps[5] != 0))
         {
             return Some(Self::DeferredMath(node));
         }
@@ -457,14 +466,6 @@ pub(super) fn add_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
                 px: px1 + px2,
                 pct: p1 + p2,
             })
-        }
-        (lhs, rhs) if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() => {
-            let l = lhs.to_deferred_node()?;
-            let r = rhs.to_deferred_node()?;
-            Some(EvalQty::DeferredMath(DeferredMathNode::Add(
-                Box::new(l),
-                Box::new(r),
-            )))
         }
         (EvalQty::Deg(x), EvalQty::Deg(y)) => Some(EvalQty::Deg(x + y)),
         (EvalQty::Ms(x), EvalQty::Ms(y)) => Some(EvalQty::Ms(x + y)),

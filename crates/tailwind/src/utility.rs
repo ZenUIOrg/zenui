@@ -4,7 +4,7 @@
 //! 前端入口，与 `zenui-style::cascade` 严格解耦：它只产出 CSS AST、排序键与
 //! 能力校验结果，不侵入引擎的级联或求值阶段。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityProfile};
@@ -18,8 +18,9 @@ use crate::compile_util::{
     expand_theme_functions_in_at_rule,
 };
 use crate::order::{
-    AstNode, PropertySort, RuleSortKey, Variant, VariantMask, VariantModifier, VariantRegistry,
-    VariantValue, VariantValueKind, compare_rule_sort, compute_property_sort,
+    AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, PropertySort, RuleSortKey,
+    Variant, VariantMask, VariantModifier, VariantRegistry, VariantValue, VariantValueKind,
+    compare_rule_sort, compute_property_sort,
 };
 use crate::utility_capability::{
     LoweredVariantAtRule, ResolvedVariantThresholds, VariantCtx, VariantThresholdLookup,
@@ -669,6 +670,7 @@ pub struct DesignSystem {
     variants: VariantRegistry,
     theme: ThemeLookup,
     custom_utilities: HashMap<String, Vec<AstNode>>,
+    over_budget_utilities: HashSet<String>,
     variant_cache: VariantCache,
     cached_variant_order: Option<CachedVariantOrder>,
     next_cache_generation: u64,
@@ -688,64 +690,39 @@ impl Default for DesignSystem {
 }
 
 impl DesignSystem {
-    /// 使用钉住的 Tailwind 4.3.5 默认主题与完整变体注册表构造。
-    pub fn new() -> Self {
+    fn from_theme(theme: ThemeLookup) -> Self {
+        let mut variants = VariantRegistry::new();
+        variants.set_breakpoints(theme.breakpoints());
+        variants.set_containers(theme.containers());
         Self {
-            variants: VariantRegistry::new(),
-            theme: ThemeLookup::from_default_theme(),
+            variants,
+            theme,
             custom_utilities: HashMap::new(),
+            over_budget_utilities: HashSet::new(),
             variant_cache: VariantCache::new(),
             cached_variant_order: None,
             next_cache_generation: 1,
         }
+    }
+
+    /// 使用钉住的 Tailwind 4.3.5 默认主题与完整变体注册表构造。
+    pub fn new() -> Self {
+        Self::from_theme(ThemeLookup::from_default_theme())
     }
 
     /// 使用自定义主题变量表构造（完全替换默认主题，例如 `sort.test.ts` 的精简主题）。
     pub fn with_theme(pairs: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_pairs(pairs);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_pairs(pairs))
     }
 
     /// 在默认 Tailwind 4.3.5 主题之上叠加常规 `@theme` 变量覆盖（引用方式为 `var(--...)`）。
     pub fn with_theme_overrides(overrides: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_default_with_overrides(overrides);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_default_with_overrides(overrides))
     }
 
     /// 在默认 Tailwind 4.3.5 主题之上叠加 `@theme inline` 内联变量覆盖（引用时直接展开字面值）。
     pub fn with_theme_inline_overrides(overrides: &[(&str, &str)]) -> Self {
-        let theme = ThemeLookup::from_default_with_inline_overrides(overrides);
-        let mut variants = VariantRegistry::new();
-        variants.set_breakpoints(theme.breakpoints());
-        variants.set_containers(theme.containers());
-        Self {
-            variants,
-            theme,
-            custom_utilities: HashMap::new(),
-            variant_cache: VariantCache::new(),
-            cached_variant_order: None,
-            next_cache_generation: 1,
-        }
+        Self::from_theme(ThemeLookup::from_default_with_inline_overrides(overrides))
     }
 
     /// 只读访问变体注册表。
@@ -765,8 +742,42 @@ impl DesignSystem {
     }
 
     /// 注册自定义静态工具类（供参考向量测试注册 `probe-*` 工具）。
+    ///
+    /// 若传入的 AST 嵌套超过 64 层或总节点数超过 4,096，则拒绝入库并标记为超预算，
+    /// 随后调用 `lower_candidates` / `lower_candidates_checked` 引用该类名时返回结构化错误。
     pub fn register_static_utility(&mut self, name: impl Into<String>, nodes: Vec<AstNode>) {
-        self.custom_utilities.insert(name.into(), nodes);
+        let name = name.into();
+        if !AstNode::within_bounds(
+            &nodes,
+            MAX_CUSTOM_UTILITY_AST_DEPTH,
+            MAX_CUSTOM_UTILITY_AST_NODES,
+        ) {
+            self.custom_utilities.remove(&name);
+            self.over_budget_utilities.insert(name);
+            return;
+        }
+        self.over_budget_utilities.remove(&name);
+        self.custom_utilities.insert(name, nodes);
+    }
+
+    pub(crate) fn find_over_budget_candidate<'a>(&self, classes: &[&'a str]) -> Option<&'a str> {
+        if self.over_budget_utilities.is_empty() {
+            return None;
+        }
+        for &raw in classes {
+            let parts = split_top_level(raw, ':');
+            let Some(&base_raw) = parts.last() else {
+                continue;
+            };
+            let trimmed = base_raw
+                .strip_prefix('!')
+                .or_else(|| base_raw.strip_suffix('!'))
+                .unwrap_or(base_raw);
+            if self.over_budget_utilities.contains(trimmed) {
+                return Some(raw);
+            }
+        }
+        None
     }
 
     /// 解析并缓存变体（相同输入返回同一指针，满足 `Variants.compare` 的身份比较语义）。

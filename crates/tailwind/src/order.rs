@@ -243,6 +243,31 @@ pub enum Variant {
     },
 }
 
+impl Drop for Variant {
+    fn drop(&mut self) {
+        let mut cur = match self {
+            Self::Compound { variant, .. } => std::mem::replace(
+                variant,
+                Arc::new(Self::Static {
+                    root: String::new(),
+                }),
+            ),
+            _ => return,
+        };
+        while let Ok(mut inner) = Arc::try_unwrap(cur) {
+            cur = match &mut inner {
+                Self::Compound { variant, .. } => std::mem::replace(
+                    variant,
+                    Arc::new(Self::Static {
+                        root: String::new(),
+                    }),
+                ),
+                _ => break,
+            };
+        }
+    }
+}
+
 impl Variant {
     /// 变体根名；任意变体没有根名。
     pub fn root(&self) -> Option<&str> {
@@ -1040,7 +1065,60 @@ pub enum AstNode {
     },
 }
 
+/// 自定义工具 AST 允许的最大嵌套层数（防止外部构造超深 AST 触发栈溢出）。
+pub(crate) const MAX_CUSTOM_UTILITY_AST_DEPTH: usize = 64;
+
+/// 自定义工具 AST 允许的最大节点总数（防止外部构造超大 AST 放大编译内存）。
+pub(crate) const MAX_CUSTOM_UTILITY_AST_NODES: usize = 4_096;
+
+impl Drop for AstNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Self::Rule { nodes, .. } | Self::AtRule { nodes, .. } | Self::AtRoot { nodes } => {
+                stack.append(nodes);
+            }
+            Self::Declaration { .. } => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::Rule { nodes, .. } | Self::AtRule { nodes, .. } | Self::AtRoot { nodes } => {
+                    stack.append(nodes);
+                }
+                Self::Declaration { .. } => {}
+            }
+        }
+    }
+}
+
 impl AstNode {
+    /// 迭代校验 AST 列表的嵌套深度与总节点数是否在安全预算内（O(1) 调用栈）。
+    pub(crate) fn within_bounds(nodes: &[Self], max_depth: usize, max_nodes: usize) -> bool {
+        let mut stack: Vec<(&Self, usize)> = Vec::with_capacity(nodes.len().min(64));
+        for node in nodes {
+            stack.push((node, 1));
+        }
+        let mut visited = 0usize;
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_depth {
+                return false;
+            }
+            visited += 1;
+            if visited > max_nodes {
+                return false;
+            }
+            match node {
+                Self::Declaration { .. } => {}
+                Self::Rule { nodes, .. } | Self::AtRule { nodes, .. } | Self::AtRoot { nodes } => {
+                    for child in nodes {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// 构造普通声明节点。
     pub fn decl(property: impl Into<String>, value: impl Into<String>) -> Self {
         Self::Declaration {

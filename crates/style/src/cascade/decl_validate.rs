@@ -316,19 +316,11 @@ pub(crate) fn is_valid_physical_longhand(
             space_items(v).is_some_and(|items| {
                 !items.is_empty()
                     && items.iter().all(|item| {
-                        matches!(item, CssValue::Ident(s) if !matches!(
-                            s.to_ascii_lowercase().as_str(),
-                            "none"
-                                | "and"
-                                | "or"
-                                | "not"
-                                | "default"
-                                | "initial"
-                                | "inherit"
-                                | "unset"
-                                | "revert"
-                                | "revert-layer"
-                        ))
+                        super::value::extract_custom_ident_excluding(
+                            item,
+                            &["none", "and", "or", "not"],
+                        )
+                        .is_some()
                     })
             })
         }
@@ -1297,7 +1289,7 @@ pub(crate) fn is_valid_physical_longhand(
 
 fn is_valid_content_attr_fallback(fb: &CssValue, depth: usize) -> bool {
     match fb {
-        CssValue::String(_) | CssValue::Empty => true,
+        CssValue::String(_) | CssValue::Empty | CssValue::Wide(_) => true,
         CssValue::Function { .. } => is_valid_content_attr_fn(fb, depth),
         CssValue::List {
             separator: ListSeparator::Space,
@@ -1323,16 +1315,16 @@ fn is_valid_content_attr_fn(v: &CssValue, depth: usize) -> bool {
         return false;
     }
     let first_ok = match &args[0] {
-        CssValue::Ident(_) => true,
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => matches!(
             items.as_slice(),
-            [CssValue::Ident(_), CssValue::Ident(ty)]
-                if ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string")
+            [name_tok, ty_tok]
+                if super::value::extract_ident_text(name_tok).is_some()
+                    && super::value::extract_ident_text(ty_tok).is_some()
         ),
-        _ => false,
+        other => super::value::extract_ident_text(other).is_some(),
     };
     let second_ok = args
         .get(1)

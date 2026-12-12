@@ -549,6 +549,10 @@ fn is_valid_deferred_animation_layer(layer: &CssValue) -> bool {
         }
         if let CssValue::Ident(kw) = item {
             let lower = kw.to_ascii_lowercase();
+            if lower == "auto" && !has_duration {
+                has_duration = true;
+                continue;
+            }
             if matches!(
                 lower.as_str(),
                 "linear"

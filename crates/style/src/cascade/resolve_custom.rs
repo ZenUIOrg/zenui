@@ -516,16 +516,26 @@ impl<'a> CustomResolver<'a> {
                                     from_theme: false,
                                 }
                             } else {
-                                let (val, failed) = self.finalize_raw_value(
+                                let failed = self.finish_substituted_custom(
                                     id,
                                     &raw,
                                     def.as_ref(),
                                     override_calc,
                                     override_color,
                                     false,
-                                );
-                                iacvt = failed;
-                                SlotState::Done(val)
+                                )?;
+                                if let Some(list) = self.raw_custom.get(&id)
+                                    && !self.winners.contains_key(&id)
+                                {
+                                    let winner_lbl =
+                                        win_idx.and_then(|i| filtered[i].label.clone());
+                                    let mut matched: Vec<String> =
+                                        list.iter().filter_map(|c| c.label.clone()).collect();
+                                    matched.sort();
+                                    matched.dedup();
+                                    self.winners.insert(id, (winner_lbl, matched, failed));
+                                }
+                                return Ok(());
                             }
                         }
                     }
@@ -582,53 +592,63 @@ impl<'a> CustomResolver<'a> {
     fn seed_theme_raw(
         &mut self,
         id: CustomPropId,
-        theme_raw: String,
+        mut cur_raw: String,
         def: Option<RegisteredProperty>,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) {
-        let Some(theme_raw) = expand_attr_in_text_skip_var(&theme_raw, self.facts) else {
-            self.winning_source_raw.remove(&id);
-            let val = if !is_typed_registration(def.as_ref()) {
-                self.font_size_custom_unscaled.remove(&id);
-                CustomPropValue::GuaranteedInvalid
-            } else {
-                self.resolve_initial_value(id, def.as_ref())
+        loop {
+            let Some(expanded) = expand_attr_in_text_skip_var(&cur_raw, self.facts) else {
+                self.winning_source_raw.remove(&id);
+                let val = if !is_typed_registration(def.as_ref()) {
+                    self.font_size_custom_unscaled.remove(&id);
+                    CustomPropValue::GuaranteedInvalid
+                } else {
+                    self.resolve_initial_value(id, def.as_ref())
+                };
+                self.states.insert(id, SlotState::Done(val));
+                return;
             };
-            self.states.insert(id, SlotState::Done(val));
-            return;
-        };
-        if parse_single_wide_keyword(&theme_raw).is_some() {
-            self.winning_source_raw.remove(&id);
-            let val = self.resolve_initial_value(id, def.as_ref());
-            self.states.insert(id, SlotState::Done(val));
+            if let Some(kw) = parse_single_wide_keyword(&expanded) {
+                if kw == CssWideKeyword::RevertLayer {
+                    let depth = self.theme_revert_depth.get(&id).copied().unwrap_or(0);
+                    if let Some(next_fb) = self.env.theme_vars.revert_layer_fallback(id, depth) {
+                        cur_raw = next_fb.to_owned();
+                        self.theme_revert_depth.insert(id, depth + 1);
+                        continue;
+                    }
+                }
+                self.winning_source_raw.remove(&id);
+                let val = self.resolve_initial_value(id, def.as_ref());
+                self.states.insert(id, SlotState::Done(val));
+                return;
+            }
+            self.winning_source_raw.insert(id, (expanded.clone(), true));
+            let state = if has_real_var_token(&expanded) {
+                SlotState::Pending {
+                    raw: expanded,
+                    def,
+                    steps: 0,
+                    from_theme: true,
+                }
+            } else {
+                let (val, _failed) = self.finalize_raw_value(
+                    id,
+                    &expanded,
+                    def.as_ref(),
+                    override_calc,
+                    override_color,
+                    true,
+                );
+                SlotState::Done(val)
+            };
+            self.states.insert(id, state);
             return;
         }
-        self.winning_source_raw
-            .insert(id, (theme_raw.clone(), true));
-        let state = if has_real_var_token(&theme_raw) {
-            SlotState::Pending {
-                raw: theme_raw,
-                def,
-                steps: 0,
-                from_theme: true,
-            }
-        } else {
-            let (val, _failed) = self.finalize_raw_value(
-                id,
-                &theme_raw,
-                def.as_ref(),
-                override_calc,
-                override_color,
-                true,
-            );
-            SlotState::Done(val)
-        };
-        self.states.insert(id, state);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_substituted_custom(
+    pub(super) fn finish_substituted_custom(
         &mut self,
         id: CustomPropId,
         next_raw: &str,
@@ -636,7 +656,7 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
         from_theme: bool,
-    ) -> Result<(), ResolveError> {
+    ) -> Result<bool, ResolveError> {
         if let Some(kw) = parse_single_wide_keyword(next_raw) {
             self.missing_theme_causes.remove(&id);
             self.clear_deferred(id);
@@ -645,25 +665,25 @@ impl<'a> CustomResolver<'a> {
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_initial_value(id, def);
                     self.states.insert(id, SlotState::Done(val));
-                    return Ok(());
+                    return Ok(false);
                 }
                 CssWideKeyword::Inherit => {
                     self.winning_source_raw.remove(&id);
                     let val =
                         self.resolve_inherit_value(id, def, true, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
-                    return Ok(());
+                    return Ok(false);
                 }
                 CssWideKeyword::Unset => {
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
-                    return Ok(());
+                    return Ok(false);
                 }
                 CssWideKeyword::RevertLayer => {
                     if !from_theme && let Some((_, win_ll)) = self.winner_layers.get(&id).copied() {
                         self.seed_one(id, Some(win_ll), false, override_calc, override_color)?;
-                        return Ok(());
+                        return Ok(false);
                     }
                     if from_theme {
                         let depth = self.theme_revert_depth.get(&id).copied().unwrap_or(0);
@@ -678,13 +698,13 @@ impl<'a> CustomResolver<'a> {
                                 override_calc,
                                 override_color,
                             );
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
-                    return Ok(());
+                    return Ok(false);
                 }
                 CssWideKeyword::Revert => {
                     if let Some((origin, _)) = self.winner_layers.get(&id).copied() {
@@ -696,12 +716,12 @@ impl<'a> CustomResolver<'a> {
                         } else {
                             self.seed_one(id, None, true, override_calc, override_color)?;
                         }
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
                     self.states.insert(id, SlotState::Done(val));
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -711,7 +731,7 @@ impl<'a> CustomResolver<'a> {
             entry.2 = true;
         }
         self.states.insert(id, SlotState::Done(val));
-        Ok(())
+        Ok(failed)
     }
 
     fn reduce_one_step(
@@ -968,11 +988,11 @@ impl<'a> CustomResolver<'a> {
             .get(&id)
             .map_or(fallback_raw, |(r, _)| r.as_str())
             .to_owned();
-        let fs_sub = substitute_resolved_vars_for_font_size(&src_raw, self, false, 0)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| fallback_raw.to_owned());
-        let fs_expanded = expand_attr_in_text(&fs_sub, self.facts).unwrap_or(fs_sub);
+        let fs_expanded =
+            substitute_resolved_vars_for_font_size(&src_raw, self, self.facts, false, 0)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| fallback_raw.to_owned());
         if let Some(d) = def
             && d.syntax != PropertySyntax::Universal
         {

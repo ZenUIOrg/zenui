@@ -448,9 +448,7 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
     let mut seen_scheme = false;
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let CssValue::Ident(s) = item else {
-            return None;
-        };
+        let s = super::value::extract_ident_text(item)?;
         let lower = s.to_ascii_lowercase();
         match lower.as_str() {
             "normal" | "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
@@ -468,7 +466,7 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
             }
             _ => {
                 seen_scheme = true;
-                out.push(s.clone());
+                out.push(s.into_owned());
             }
         }
     }
@@ -487,14 +485,7 @@ pub(super) fn is_valid_color_scheme(v: &CssValue) -> bool {
 
 /// 校验 `<custom-ident>`（拒绝 CSS 全局关键字、`default` 及属性特定保留字）。
 pub(super) fn is_valid_custom_ident_excluding(v: &CssValue, extra_forbidden: &[&str]) -> bool {
-    let CssValue::Ident(s) = v else {
-        return false;
-    };
-    let lower = s.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-    ) && !extra_forbidden.contains(&lower.as_str())
+    super::value::extract_custom_ident_excluding(v, extra_forbidden).is_some()
 }
 
 fn is_grid_line_int(v: &CssValue, require_positive: bool) -> bool {

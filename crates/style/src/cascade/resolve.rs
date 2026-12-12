@@ -37,7 +37,6 @@ use super::resolve_reset::{
     compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
     parent_evaluated_color, reset_property_to_initial,
 };
-use super::resolve_var::{contains_attr_call_ascii, expand_attr_in_text_skip_var};
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
     StyleLayers,
@@ -47,7 +46,7 @@ use super::shorthand::{
     serialize_css_value_raw,
 };
 use super::types::{CascadeDirection, ForcedColorAdjust, ForcedColorsPref, MathF64};
-use super::value::{Decl, css_value_contains_var};
+use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
 use super::{Importance, Origin};
 
 /// `var()` 嵌套展开最大深度（防止指数级展开 DoS）。
@@ -402,6 +401,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             cands,
             StandardProperty::FontSize,
             &custom_state,
+            facts,
             resolved_dir,
             env,
         )? {
@@ -426,6 +426,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
                     lh_cands,
                     StandardProperty::LineHeight,
                     &custom_state,
+                    facts,
                     resolved_dir,
                     env,
                 )?
@@ -527,6 +528,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             cands,
             StandardProperty::LineHeight,
             &custom_state,
+            facts,
             resolved_dir,
             env,
         )? {
@@ -890,6 +892,7 @@ fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
     target_prop: StandardProperty,
     custom: &CustomResolver<'_>,
+    facts: &Facts,
     dir: CascadeDirection,
     env: &Environment,
 ) -> Result<Option<WinningVarRaw>, ResolveError> {
@@ -929,8 +932,9 @@ fn winning_candidate_var_raw(
                 if custom.references_deferred_for(&raw, include_font_rel) {
                     return Ok(Some((raw, Vec::new(), None)));
                 }
-                // 若 `var()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
-                if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, false, 0)? {
+                // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
+                if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
+                {
                     match reparse_substituted_value(target_prop.css_name(), &sub) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
                             let win_ll = cand.logical_layer;
@@ -963,7 +967,8 @@ fn winning_candidate_var_raw(
                 if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
                     return Ok(Some((slice, wrappers, shorthand_key)));
                 }
-                if let Some(sub) = substitute_resolved_vars_checked(raw_text, custom, false, 0)?
+                if let Some(sub) =
+                    substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
                     && let Some(pairs) =
                         expand_shorthand_after_var(*shorthand, &sub, dir, env.capability)
                     && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
@@ -1056,31 +1061,28 @@ fn eval_physical_slot(
                 raw_var_text,
                 ..
             } => {
-                if css_value_contains_var(value) {
+                if css_value_contains_var(value)
+                    || (prop == StandardProperty::Content && css_value_contains_attr(value))
+                {
                     let raw = raw_var_text
                         .clone()
                         .unwrap_or_else(|| serialize_css_value_raw(value));
-                    let pre_expanded = if raw.contains('\\') || contains_attr_call_ascii(&raw) {
-                        expand_attr_in_text_skip_var(&raw, facts)
-                    } else {
-                        Some(raw)
-                    };
-                    let substituted = match pre_expanded {
-                        None => None,
-                        Some(pre) if prop == StandardProperty::FontSize => {
-                            substitute_resolved_vars_for_font_size(
-                                &pre,
-                                custom,
-                                env.strict_theme_tokens,
-                                0,
-                            )?
-                        }
-                        Some(pre) => substitute_resolved_vars_checked(
-                            &pre,
+                    let substituted = if prop == StandardProperty::FontSize {
+                        substitute_resolved_vars_for_font_size(
+                            &raw,
                             custom,
+                            facts,
                             env.strict_theme_tokens,
                             0,
-                        )?,
+                        )?
+                    } else {
+                        substitute_resolved_vars_checked(
+                            &raw,
+                            custom,
+                            facts,
+                            env.strict_theme_tokens,
+                            0,
+                        )?
                     };
                     match substituted {
                         Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
@@ -1110,6 +1112,7 @@ fn eval_physical_slot(
                         substitute_resolved_vars_for_font_size(
                             raw_text,
                             custom,
+                            facts,
                             env.strict_theme_tokens,
                             0,
                         )?
@@ -1117,6 +1120,7 @@ fn eval_physical_slot(
                         substitute_resolved_vars_checked(
                             raw_text,
                             custom,
+                            facts,
                             env.strict_theme_tokens,
                             0,
                         )?

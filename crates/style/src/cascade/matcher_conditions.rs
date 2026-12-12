@@ -242,6 +242,20 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
             };
             TriBool::from_bool(compare_range(env.viewport_height.to_f64_px(), *op, rhs))
         }
+        MediaFeature::AspectRatio { op, value } => {
+            let base_rem = env.initial_root_font_size.to_f64_px();
+            let Some((num, den)) = eval_aspect_ratio_value(value, base_rem, base_rem * 1.2, env)
+            else {
+                return TriBool::Unknown;
+            };
+            TriBool::from_bool(compare_aspect_ratio(
+                env.viewport_width.to_f64_px(),
+                env.viewport_height.to_f64_px(),
+                *op,
+                num,
+                den,
+            ))
+        }
         MediaFeature::Orientation(val) => {
             let is_portrait = env.viewport_height >= env.viewport_width;
             match val.to_ascii_lowercase().as_str() {
@@ -309,9 +323,7 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
             "prefers-color-scheme" => TriBool::True,
             "width" => TriBool::from_bool(env.viewport_width.to_f64_px() > 0.0),
             "height" => TriBool::from_bool(env.viewport_height.to_f64_px() > 0.0),
-            "orientation" | "aspect-ratio" => TriBool::from_bool(
-                env.viewport_width.to_f64_px() > 0.0 && env.viewport_height.to_f64_px() > 0.0,
-            ),
+            "orientation" | "aspect-ratio" => TriBool::True,
             "color" | "resolution" => TriBool::True,
             "monochrome" | "grid" | "color-index" => TriBool::False,
             "update" => TriBool::from_bool(env.media_type != CascadeMediaType::Print),
@@ -562,7 +574,12 @@ fn eval_container_condition(
                 }
             }
             ContainerFeature::AspectRatio { op, value } => {
-                let Some((num, den)) = eval_container_aspect_ratio(value, container, env) else {
+                let Some((num, den)) = eval_aspect_ratio_value(
+                    value,
+                    container.font_size_px,
+                    container.line_height_px,
+                    env,
+                ) else {
                     return TriBool::Unknown;
                 };
                 TriBool::from_bool(compare_aspect_ratio(
@@ -641,17 +658,18 @@ fn eval_container_length_px(
     super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
 
-fn eval_container_aspect_ratio(
+fn eval_aspect_ratio_value(
     value: &CssValue,
-    container: ResolvedContainer,
+    elem_font_size_px: f64,
+    elem_line_height_px: f64,
     env: &Environment,
 ) -> Option<(f64, f64)> {
     let base_rem = env.initial_root_font_size.to_f64_px();
     let ctx = super::calc_eval::CalcContext {
         root_font_size_px: base_rem,
-        elem_font_size_px: container.font_size_px,
+        elem_font_size_px,
         root_line_height_px: base_rem * 1.2,
-        elem_line_height_px: container.line_height_px,
+        elem_line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         text_scale: 1.0,
@@ -683,18 +701,14 @@ fn eval_container_aspect_ratio(
     Some((num, den))
 }
 
-fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, num: f64, den: f64) -> bool {
+fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> bool {
     if num.is_infinite() && den.is_infinite() {
         return false;
     }
-    if w == 0.0 && h == 0.0 {
-        return !num.is_infinite() && !den.is_infinite() && compare_range(0.0, op, 0.0);
-    }
+    // 退化比例 `0/0` 按 CSS Media Queries / Containment 规范归约为 `1/0`（正无穷），
+    // 再经 IEEE 754 交叉相乘 `w * den` vs `h * num` 精确覆盖 `0x0`、`200x0`、`0x100` 与 `infinity`。
     if num == 0.0 && den == 0.0 {
-        return false;
-    }
-    if num.is_infinite() || den.is_infinite() {
-        return compare_range(w / h, op, num / den);
+        num = 1.0;
     }
     compare_range(w * den, op, h * num)
 }

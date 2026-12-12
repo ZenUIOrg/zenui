@@ -46,6 +46,24 @@ pub(crate) fn has_real_var_token(s: &str) -> bool {
         .any(|t| matches!(&t.token, CssToken::Function(n) if n.eq_ignore_ascii_case("var")))
 }
 
+/// 词法级判定字符串中是否真正包含 `attr(...)` 函数记号（含转义如 `\61 ttr(...)`）。
+pub(crate) fn has_real_attr_token(s: &str) -> bool {
+    if !s.contains('\\') && !contains_attr_call_ascii(s) {
+        return false;
+    }
+    let Ok(tokens) = tokenize(s) else {
+        return false;
+    };
+    tokens
+        .iter()
+        .any(|t| matches!(&t.token, CssToken::Function(n) if n.eq_ignore_ascii_case("attr")))
+}
+
+/// 判定字符串中是否包含任意 `var(...)` 或 `attr(...)` 替换函数记号。
+pub(crate) fn has_real_var_or_attr_token(s: &str) -> bool {
+    has_real_var_token(s) || has_real_attr_token(s)
+}
+
 pub(crate) fn parse_single_wide_keyword(raw: &str) -> Option<CssWideKeyword> {
     let tokens = tokenize(raw).ok()?;
     let mut non_ws = tokens
@@ -96,20 +114,22 @@ pub(crate) fn extract_referenced_custom_ids(raw: &str) -> Vec<CustomPropId> {
     out
 }
 
-/// 仅沿当前处于活跃求值路径的 `var()` 边收集自定义属性依赖：
-/// 若 `var(--x, <fb>)` 中的 `--x` 已是合法值，则跳过未激活回退 `<fb>`，避免误报 `font-size` 循环。
+/// 仅沿当前处于活跃求值路径的 `var()` / `attr()` 边收集自定义属性依赖：
+/// 若 `var(--x, <fb>)` 中的 `--x` 已是合法值，或 `attr(data-x, <fb>)` 未激活回退，则跳过 `<fb>`，避免误报 `font-size` 循环。
 pub(crate) fn extract_active_referenced_custom_ids(
     raw: &str,
+    facts: &Facts,
     is_valid_now: &impl Fn(&str) -> bool,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
-    collect_active_var_ids(raw, is_valid_now, &mut out, &mut seen, 0);
+    collect_active_var_ids(raw, facts, is_valid_now, &mut out, &mut seen, 0);
     out
 }
 
 fn collect_active_var_ids(
     raw: &str,
+    facts: &Facts,
     is_valid_now: &impl Fn(&str) -> bool,
     out: &mut Vec<CustomPropId>,
     seen: &mut HashSet<CustomPropId>,
@@ -137,8 +157,21 @@ fn collect_active_var_ids(
                 if !is_valid_now(&var_name)
                     && let Some(fb_raw) = fb
                 {
-                    collect_active_var_ids(fb_raw, is_valid_now, out, seen, depth + 1);
+                    collect_active_var_ids(fb_raw, facts, is_valid_now, out, seen, depth + 1);
                 }
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("attr")
+            && let Some(close_idx) = find_matching_paren(&tokens, i)
+        {
+            let inner = &tokens[i + 1..close_idx];
+            if let Some(ParsedAttrCall::Fallback(fb_raw)) =
+                parse_attr_call(raw, inner, facts, depth)
+            {
+                collect_active_var_ids(fb_raw, facts, is_valid_now, out, seen, depth + 1);
             }
             i = close_idx + 1;
             continue;
@@ -362,23 +395,60 @@ pub(crate) fn contains_attr_call_ascii(s: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"attr("))
 }
 
-enum ParsedAttrCall<'a> {
+pub(crate) enum ParsedAttrCall<'a> {
     Present(String),
     EmptyString,
     EmptyFallback,
     Fallback(&'a str),
 }
 
-/// 解析 `attr(<name> [raw-string | string]? [, <fallback>]?)` 的求值形态：
-/// - 属性存在时返回带转义的双引号 CSS 字符串字面量（绝不递归二次扫描以防注入）；
-/// - 属性缺失且省略回退时按旧字符串 `attr()` 语义返回空字符串 `""`；
-/// - 属性缺失且逗号后回退为空时返回空记号流（自定义属性为空值，独立 `content` 触发 IACVT）；
-/// - 属性缺失且存在非空回退时返回回退原始文本供调用方递归展开。
-fn parse_attr_call<'a>(
+enum AttrKind {
+    Legacy,
+    RawString,
+    UnknownUnit,
+}
+
+/// 递归校验 `attr(...)` 回退中嵌套的 `attr(...)` 语法合法性（即使外层属性命中未走回退，
+/// 如 `attr(data-present, attr())` 也须按 CSS Values 5 判定整体非法）。
+fn has_well_formed_nested_attrs(raw: &str, depth: usize) -> bool {
+    if depth > MAX_VAR_DEPTH {
+        return false;
+    }
+    if !raw.contains('\\') && !contains_attr_call_ascii(raw) {
+        return true;
+    }
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("attr")
+        {
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return false;
+            };
+            let inner = &tokens[i + 1..close_idx];
+            let Some((_, _, fb_raw)) = parse_attr_header(raw, inner) else {
+                return false;
+            };
+            if let Some(fb) = fb_raw
+                && !has_well_formed_nested_attrs(fb, depth + 1)
+            {
+                return false;
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_attr_header<'a>(
     src: &'a str,
-    inner: &[SpannedToken],
-    facts: &Facts,
-) -> Option<ParsedAttrCall<'a>> {
+    inner: &'a [SpannedToken],
+) -> Option<(&'a str, AttrKind, Option<&'a str>)> {
     let mut i = 0;
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
@@ -390,17 +460,25 @@ fn parse_attr_call<'a>(
     while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
         i += 1;
     }
-    if let Some(SpannedToken {
+    let kind = if let Some(SpannedToken {
         token: CssToken::Ident(ty),
         ..
     }) = inner.get(i)
-        && (ty.eq_ignore_ascii_case("string") || ty.eq_ignore_ascii_case("raw-string"))
     {
         i += 1;
         while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
             i += 1;
         }
-    }
+        if ty.eq_ignore_ascii_case("raw-string") {
+            AttrKind::RawString
+        } else {
+            // CSS Values 5 将旧 `string` 改名为 `raw-string`；其余单个未知标识符（含 `string`/`foo`）
+            // 语法上合法但转换恒失败（有回退走回退，无回退为 guaranteed-invalid / IACVT）。
+            AttrKind::UnknownUnit
+        }
+    } else {
+        AttrKind::Legacy
+    };
     let fallback_raw = if i < inner.len() {
         if !matches!(inner[i].token, CssToken::Comma) {
             return None;
@@ -414,14 +492,52 @@ fn parse_attr_call<'a>(
     } else {
         None
     };
+    Some((attr_name.as_str(), kind, fallback_raw))
+}
 
-    if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
-        return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
+/// 解析 `attr(<name> [<attr-type>]? [, <fallback>]?)` 的求值形态：
+/// - 语法非法（空参、非标识符属性名、多余头记号或回退内嵌套非法 `attr()`）返回 `None`（guaranteed-invalid / IACVT）；
+/// - `Legacy`：命中返回转义双引号字面量，缺失无回退返回 `""`；
+/// - `RawString`：命中返回转义双引号字面量，缺失无回退返回 `None`（guaranteed-invalid / IACVT）；
+/// - `UnknownUnit`（含旧 `string` 与未知单位）：转换恒失败，有回退走回退，无回退返回 `None`。
+pub(crate) fn parse_attr_call<'a>(
+    src: &'a str,
+    inner: &'a [SpannedToken],
+    facts: &Facts,
+    depth: usize,
+) -> Option<ParsedAttrCall<'a>> {
+    let (attr_name, kind, fallback_raw) = parse_attr_header(src, inner)?;
+    if let Some(fb) = fallback_raw
+        && !has_well_formed_nested_attrs(fb, depth + 1)
+    {
+        return None;
     }
-    match fallback_raw {
-        Some("") => Some(ParsedAttrCall::EmptyFallback),
-        Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
-        None => Some(ParsedAttrCall::EmptyString),
+    match kind {
+        AttrKind::Legacy => {
+            if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+                return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
+            }
+            match fallback_raw {
+                Some("") => Some(ParsedAttrCall::EmptyFallback),
+                Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
+                None => Some(ParsedAttrCall::EmptyString),
+            }
+        }
+        AttrKind::RawString => {
+            if let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name)) {
+                return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
+            }
+            match fallback_raw {
+                Some("") => Some(ParsedAttrCall::EmptyFallback),
+                Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
+                None => None,
+            }
+        }
+        AttrKind::UnknownUnit => match fallback_raw {
+            Some("") => Some(ParsedAttrCall::EmptyFallback),
+            Some(fb) => Some(ParsedAttrCall::Fallback(fb)),
+            None => None,
+        },
     }
 }
 
@@ -460,25 +576,24 @@ fn expand_attr_in_text_depth(
         {
             let close_idx = find_matching_paren(&tokens, i)?;
             let inner = &tokens[i + 1..close_idx];
-            if let Some(parsed) = parse_attr_call(input, inner, facts) {
-                match parsed {
-                    ParsedAttrCall::Present(rep) => writer.push_substituted(&rep),
-                    ParsedAttrCall::EmptyString => writer.push_substituted("\"\""),
-                    ParsedAttrCall::EmptyFallback => {}
-                    ParsedAttrCall::Fallback(fb_raw) => {
-                        let expanded_fb =
-                            expand_attr_in_text_depth(fb_raw, facts, skip_inside_var, depth + 1)?;
-                        if !expanded_fb.is_empty() {
-                            writer.push_substituted(&expanded_fb);
-                        }
+            let parsed = parse_attr_call(input, inner, facts, depth)?;
+            match parsed {
+                ParsedAttrCall::Present(rep) => writer.push_substituted(&rep),
+                ParsedAttrCall::EmptyString => writer.push_substituted("\"\""),
+                ParsedAttrCall::EmptyFallback => {}
+                ParsedAttrCall::Fallback(fb_raw) => {
+                    let expanded_fb =
+                        expand_attr_in_text_depth(fb_raw, facts, skip_inside_var, depth + 1)?;
+                    if !expanded_fb.is_empty() {
+                        writer.push_substituted(&expanded_fb);
                     }
                 }
-                if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                    return None;
-                }
-                i = close_idx + 1;
-                continue;
             }
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return None;
+            }
+            i = close_idx + 1;
+            continue;
         }
         writer.push_literal(
             &tok.token,
@@ -599,7 +714,8 @@ pub(crate) fn resolve_direction(
                 .value
                 .raw_var_text()
                 .unwrap_or_else(|| serialize_css_value_raw(&val));
-            match substitute_resolved_vars_checked(&raw, custom, env.strict_theme_tokens, 0)? {
+            match substitute_resolved_vars_checked(&raw, custom, facts, env.strict_theme_tokens, 0)?
+            {
                 Some(sub) => match reparse_substituted_value("direction", &sub) {
                     Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
                         let win_ll = cand.logical_layer;
@@ -656,30 +772,33 @@ pub(crate) fn resolve_direction(
     Ok((dir, trace))
 }
 
-/// 在标准属性或简写中执行记号级 `var()` 代换（含记号邻接安全与 `strict_theme_tokens` 严格检查）。
+/// 在标准属性或简写中执行记号级 `var()` / `attr()` 互递归代换（含记号邻接安全与 `strict_theme_tokens` 严格检查）。
 pub(crate) fn substitute_resolved_vars_checked(
     input: &str,
     custom: &CustomResolver<'_>,
+    facts: &Facts,
     strict_missing: bool,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
-    substitute_resolved_vars_inner(input, custom, strict_missing, false, depth)
+    substitute_resolved_vars_inner(input, custom, facts, strict_missing, false, depth)
 }
 
-/// 供 `font-size` 专用的 `var()` 代换入口：优先读取自定义属性的精确去缩放字体轨道串，
+/// 供 `font-size` 专用的 `var()` / `attr()` 代换入口：优先读取自定义属性的精确去缩放字体轨道串，
 /// 确保混合 `calc(1rem + 1px)` 及多跳 `@property` / 未注册链在 `text_scale != 1.0` 下代数精确。
 pub(crate) fn substitute_resolved_vars_for_font_size(
     input: &str,
     custom: &CustomResolver<'_>,
+    facts: &Facts,
     strict_missing: bool,
     depth: usize,
 ) -> Result<Option<String>, ResolveError> {
-    substitute_resolved_vars_inner(input, custom, strict_missing, true, depth)
+    substitute_resolved_vars_inner(input, custom, facts, strict_missing, true, depth)
 }
 
 fn substitute_resolved_vars_inner(
     input: &str,
     custom: &CustomResolver<'_>,
+    facts: &Facts,
     strict_missing: bool,
     for_font_size: bool,
     depth: usize,
@@ -689,7 +808,7 @@ fn substitute_resolved_vars_inner(
             property: input.chars().take(64).collect(),
         });
     }
-    if !has_real_var_token(input) {
+    if !has_real_var_or_attr_token(input) {
         return Ok(Some(input.to_owned()));
     }
     let Ok(tokens) = tokenize(input) else {
@@ -724,6 +843,7 @@ fn substitute_resolved_vars_inner(
                         match substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
+                            facts,
                             strict_missing,
                             for_font_size,
                             depth + 1,
@@ -740,6 +860,7 @@ fn substitute_resolved_vars_inner(
                         match substitute_resolved_vars_inner(
                             fb_raw,
                             custom,
+                            facts,
                             strict_missing,
                             for_font_size,
                             depth + 1,
@@ -762,10 +883,54 @@ fn substitute_resolved_vars_inner(
             i = close_idx + 1;
             continue;
         }
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("attr")
+        {
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return Ok(None);
+            };
+            let inner = &tokens[i + 1..close_idx];
+            let Some(parsed) = parse_attr_call(input, inner, facts, depth) else {
+                return Ok(None);
+            };
+            match parsed {
+                ParsedAttrCall::Present(rep) => writer.push_substituted(&rep),
+                ParsedAttrCall::EmptyString => writer.push_substituted("\"\""),
+                ParsedAttrCall::EmptyFallback => {}
+                ParsedAttrCall::Fallback(fb_raw) => {
+                    let Some(sub_fb) = substitute_resolved_vars_inner(
+                        fb_raw,
+                        custom,
+                        facts,
+                        strict_missing,
+                        for_font_size,
+                        depth + 1,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if !sub_fb.is_empty() {
+                        writer.push_substituted(&sub_fb);
+                    }
+                }
+            }
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return Err(ResolveError::EvalDepthExceeded {
+                    property: "attr()".to_owned(),
+                });
+            }
+            i = close_idx + 1;
+            continue;
+        }
         writer.push_literal(
             &tok.token,
             &input[tok.span.offset..tok.span.offset + tok.span.len],
         );
+        if writer.len() > MAX_VAR_EXPANDED_BYTES {
+            return Err(ResolveError::EvalDepthExceeded {
+                property: input.chars().take(64).collect(),
+            });
+        }
         i += 1;
     }
     Ok(Some(writer.into_string()))

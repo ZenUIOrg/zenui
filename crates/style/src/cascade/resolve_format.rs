@@ -1170,14 +1170,17 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
             CssValue::Ident(s) if s.eq_ignore_ascii_case("auto") => {
                 extra_parts.push("auto".to_owned());
             }
-            CssValue::Ident(s) => {
-                if ident_part.is_none() {
-                    ident_part = Some(s.clone());
+            other => {
+                if let Some(s) = super::value::extract_ident_text(other) {
+                    if ident_part.is_none() {
+                        ident_part = Some(s.into_owned());
+                    } else {
+                        extra_parts.push(s.into_owned());
+                    }
                 } else {
-                    extra_parts.push(s.clone());
+                    extra_parts.push(format_value_with_lengths(other, ctx));
                 }
             }
-            other => extra_parts.push(format_value_with_lengths(other, ctx)),
         }
     }
     let mut out = Vec::with_capacity(3);

@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use zenui_style::cascade::{
-    CascadePseudoElement, ColorSchemePref, ElementTree, Environment, Facts, FixedPx, HoverPref,
-    Inherited, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
+    CapabilityMatrix, CascadePseudoElement, ColorSchemePref, ContainerTypeFact, ElementTree,
+    Environment, Facts, FixedPx, HoverPref, Inherited, LengthPercentage, NodeFacts,
+    PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
 };
 
-use crate::order::AstNode;
+use crate::order::{AstNode, Variant};
 use crate::utility::DesignSystem;
 
 fn tailwind_theme_env(env: Environment) -> Environment {
@@ -494,4 +495,243 @@ fn before_nested_selector_variants_follow_css_nesting_parity_with_tailwind_cli()
         2
     );
     let _ = (tree, file_item);
+}
+
+#[test]
+fn programmatic_custom_utility_ast_dos_bounds_and_iterative_drop() {
+    // 1. 构造 20,000 层深嵌套 `AstNode` 与 20,000 节点宽数组：注册安全拒绝并迭代释放，无栈溢出。
+    let mut deep_nodes = vec![AstNode::decl("color", "red")];
+    for _ in 0..20_000 {
+        deep_nodes = vec![AstNode::rule("&", deep_nodes)];
+    }
+    let mut ds = DesignSystem::new();
+    ds.register_static_utility("probe-deep", deep_nodes);
+    assert!(ds.compile_candidate("probe-deep").is_none());
+    assert!(ds.lower_candidates(&["probe-deep"]).is_err());
+    assert!(ds.lower_candidates(&["hover:probe-deep"]).is_err());
+    assert_eq!(ds.lower_candidates(&["p-4"]).unwrap().sheet.rule_count(), 1);
+
+    // 用合法 AST 覆盖后自动恢复正常编译。
+    ds.register_static_utility("probe-deep", vec![AstNode::decl("color", "red")]);
+    assert_eq!(
+        ds.lower_candidates(&["probe-deep"])
+            .unwrap()
+            .sheet
+            .rule_count(),
+        1
+    );
+
+    // 用超预算宽 AST 覆盖先前合法工具时，旧条目必须被清除并报错。
+    let wide_nodes: Vec<AstNode> = (0..5_000)
+        .map(|i| AstNode::decl(format!("--p{i}"), "1"))
+        .collect();
+    ds.register_static_utility("probe-deep", wide_nodes);
+    assert!(ds.compile_candidate("probe-deep").is_none());
+    assert!(ds.lower_candidates(&["probe-deep"]).is_err());
+
+    // 2. 构造 20,000 层 `Variant::Compound` 并安全迭代释放，无栈溢出。
+    let mut v = Arc::new(Variant::Static {
+        root: "hover".to_owned(),
+    });
+    for _ in 0..20_000 {
+        v = Arc::new(Variant::Compound {
+            root: "not".to_owned(),
+            variant: v,
+            modifier: None,
+        });
+    }
+    drop(v);
+}
+
+#[test]
+fn negated_and_malformed_arbitrary_at_rules_degrade_to_dead_branches_and_container_field() {
+    let mut ds = DesignSystem::new();
+    // 1. 非法/未知任意 at-rule（含 `not-[@media_only_screen]:`、顶层 `;`/`{` 注入等）退化为死分支，不毒化同批合法候选。
+    let dead_candidates = [
+        "not-[@media_only_screen]:p-4",
+        "not-[@media(width>=1px)_and_(height>=1px)]:p-4",
+        "not-[@supports(display:grid)_and_(color:red)]:p-4",
+        "not-[@container(width>=1px)_and_(height>=1px)]:p-4",
+        "not-[@container_sidebar_(width>=1px)_and_(height>=1px)]:p-4",
+        "not-[@container_none_(width>=1px)]:p-4",
+        "[@unknown_foo]:p-4",
+        "not-[@media_]:p-4",
+        "[@media_invalid_foo_bar]:p-4",
+        "[@media_screen;foo]:p-4",
+    ];
+    for dead in dead_candidates {
+        let single = ds
+            .lower_candidates(&[dead])
+            .expect("single invalid arbitrary at-rule must degrade to dead branch");
+        assert_eq!(
+            single.sheet.rule_count(),
+            0,
+            "expected dead arbitrary at-rule `{dead}` to emit 0 rules"
+        );
+    }
+    let mut batch: Vec<&str> = dead_candidates.to_vec();
+    batch.push("p-2");
+    let lowered = ds.lower_candidates(&batch).expect(
+        "invalid arbitrary at-rules must degrade to dead branches instead of aborting batch",
+    );
+    assert_eq!(lowered.sheet.rule_count(), 1);
+    assert!(lowered.conflicts.is_empty());
+
+    // 1a. 合法具名取反 `@container sidebar not (width>=1px)` 保留并按容器宽度求值。
+    let lowered_named_not = ds
+        .lower_candidates(&["not-[@container_sidebar_(width>=1px)]:p-4", "p-2"])
+        .expect("valid named negated container query must lower cleanly");
+    assert_eq!(lowered_named_not.sheet.rule_count(), 2);
+    let mut narrow_tree = ElementTree::new();
+    let narrow_host = narrow_tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::Size,
+                vec!["sidebar".to_owned()],
+                Some((FixedPx::from_px_i32(0), FixedPx::from_px_i32(100))),
+            ),
+        )
+        .unwrap();
+    let narrow_child = narrow_tree
+        .add_node(
+            Some(narrow_host),
+            NodeFacts::new("div")
+                .with_class("not-[@container_sidebar_(width>=1px)]:p-4")
+                .with_class("p-2"),
+        )
+        .unwrap();
+    let named_env = tailwind_theme_env(Environment::full_cascade());
+    let narrow_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&lowered_named_not.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::in_tree(Arc::new(narrow_tree), narrow_child),
+        &Inherited::root(&named_env),
+        None,
+        &named_env,
+    )
+    .unwrap();
+    assert_eq!(
+        narrow_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 1b. 函数形态 `not-[@container_sidebar(width>=1px)]:p-4`（`<general-enclosed>`）不中断批下沉且按 Kleene 三值逻辑恒不匹配。
+    let lowered_ge = ds
+        .lower_candidates(&["not-[@container_sidebar(width>=1px)]:p-4", "p-2"])
+        .expect("general-enclosed container function must not abort lowering");
+    let mut ge_tree = ElementTree::new();
+    let ge_host = ge_tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_container(
+                ContainerTypeFact::Size,
+                vec!["sidebar".to_owned()],
+                Some((FixedPx::from_px_i32(500), FixedPx::from_px_i32(500))),
+            ),
+        )
+        .unwrap();
+    let ge_child = ge_tree
+        .add_node(
+            Some(ge_host),
+            NodeFacts::new("div")
+                .with_class("not-[@container_sidebar(width>=1px)]:p-4")
+                .with_class("p-2"),
+        )
+        .unwrap();
+    let ge_env = tailwind_theme_env(Environment::full_cascade());
+    let ge_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&lowered_ge.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::in_tree(Arc::new(ge_tree), ge_child),
+        &Inherited::root(&ge_env),
+        None,
+        &ge_env,
+    )
+    .unwrap();
+    assert_eq!(
+        ge_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(8))
+    );
+
+    // 2. 空 `[@media_]:p-4` 无条件生效；逗号列表 `[@media_invalid_foo,screen]:p-4` 仅保留合法 `@media screen`。
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let uncond_facts = Facts::standalone(NodeFacts::new("div").with_class("[@media_]:p-4"));
+    let tr_uncond = resolve_lowered(&["[@media_]:p-4"], &uncond_facts, &env);
+    assert_eq!(
+        tr_uncond.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    let partial_facts =
+        Facts::standalone(NodeFacts::new("div").with_class("[@media_invalid_foo,screen]:p-4"));
+    let tr_partial = resolve_lowered(&["[@media_invalid_foo,screen]:p-4"], &partial_facts, &env);
+    assert_eq!(
+        tr_partial.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // 3. `before:not-[@media_only_screen]:p-4` 保留外层 `::before { content: var(--tw-content); }`，裁剪死内层 `@media`。
+    let lowered_before = ds
+        .lower_candidates(&["before:not-[@media_only_screen]:p-4"])
+        .expect("before + dead at-rule must preserve outer ::before content rule");
+    assert_eq!(lowered_before.sheet.rule_count(), 1);
+
+    // 4. `@container/field` 在 `CapabilityMatrix::CURRENT` 下端到端编译并匹配 `@md/field:p-4`。
+    let lowered_field = ds
+        .lower_candidates_checked(
+            &["@container/field", "@md/field:p-4"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("@container/field must pass S01 CURRENT capability matrix");
+    let mut tree = ElementTree::new();
+    let host = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("@container/field")
+                .with_container(
+                    ContainerTypeFact::InlineSize,
+                    vec!["field".to_owned()],
+                    Some((FixedPx::from_px_i32(500), FixedPx::from_px_i32(200))),
+                ),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(host),
+            NodeFacts::new("div").with_class("@md/field:p-4"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+    let layers = StyleLayers {
+        utilities: &[&lowered_field.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let s01_env = tailwind_theme_env(Environment::new());
+    let host_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), host),
+        &Inherited::root(&s01_env),
+        None,
+        &s01_env,
+    )
+    .unwrap();
+    assert_eq!(host_tr.style.props.container_name.as_deref(), Some("field"));
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, child),
+        &Inherited::from_parent(&host_tr.style),
+        Some(&host_tr.style),
+        &s01_env,
+    )
+    .unwrap();
+    assert_eq!(
+        child_tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
 }

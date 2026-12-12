@@ -17,10 +17,11 @@ use super::property_syntax::{
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver, SlotState, is_typed_registration};
 use super::resolve_var::{
-    TokenSafeWriter, contains_attr_call_ascii, expand_attr_in_text, expand_attr_in_text_skip_var,
-    extract_active_referenced_custom_ids, extract_referenced_custom_ids,
-    extract_top_level_var_targets, find_matching_paren, has_real_var_token,
-    parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes, unscale_px_tokens,
+    ParsedAttrCall, TokenSafeWriter, contains_attr_call_ascii, expand_attr_in_text,
+    expand_attr_in_text_skip_var, extract_active_referenced_custom_ids,
+    extract_referenced_custom_ids, extract_top_level_var_targets, find_matching_paren,
+    has_real_var_token, parse_attr_call, parse_single_wide_keyword, split_var_args,
+    tarjan_cyclic_nodes, unscale_px_tokens,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
@@ -463,6 +464,7 @@ impl<'a> CustomResolver<'a> {
     ) -> BTreeMap<CustomPropId, ThemeResolved> {
         let mut slots: BTreeMap<CustomPropId, ThemeSlot> = BTreeMap::new();
         let mut pending_set: BTreeSet<CustomPropId> = BTreeSet::new();
+        let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
         let track_fs = self.needs_text_scale_track();
         for (id, raw) in self.env.theme_vars.iter() {
@@ -471,7 +473,8 @@ impl<'a> CustomResolver<'a> {
                 slots.insert(id, ThemeSlot::Done(done));
                 continue;
             }
-            let Some(pre) = expand_attr_in_text_skip_var(raw, self.facts) else {
+            let Some(pre) = self.unwind_theme_attr_and_revert(id, raw, &mut theme_revert_depth)
+            else {
                 let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
                 slots.insert(id, ThemeSlot::Done(done));
                 continue;
@@ -506,7 +509,6 @@ impl<'a> CustomResolver<'a> {
         let mut remaining_wait: BTreeMap<CustomPropId, usize> = BTreeMap::new();
         let mut ready: VecDeque<CustomPropId> = VecDeque::new();
         let mut in_queue: BTreeSet<CustomPropId> = BTreeSet::new();
-        let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
         let enqueue_or_wait =
             |id: CustomPropId,
@@ -636,9 +638,11 @@ impl<'a> CustomResolver<'a> {
                                 self.env.theme_vars.revert_layer_fallback(id, depth)
                             {
                                 theme_revert_depth.insert(id, depth + 1);
-                                let Some(next_fb) =
-                                    expand_attr_in_text_skip_var(next_fb, self.facts)
-                                else {
+                                let Some(next_fb) = self.unwind_theme_attr_and_revert(
+                                    id,
+                                    next_fb,
+                                    &mut theme_revert_depth,
+                                ) else {
                                     let done =
                                         self.finalize_theme_failure(id, ThemeResolved::Invalid);
                                     slots.insert(id, ThemeSlot::Done(done));
@@ -1064,6 +1068,43 @@ impl<'a> CustomResolver<'a> {
                     continue;
                 }
             }
+            if let CssToken::Function(name) = &tok.token
+                && name.eq_ignore_ascii_case("attr")
+                && let Some(close_idx) = find_matching_paren(&tokens, i)
+            {
+                let inner = &tokens[i + 1..close_idx];
+                let parsed = parse_attr_call(raw, inner, self.facts, depth)?;
+                match parsed {
+                    ParsedAttrCall::Present(rep) => writer.push_substituted(&rep),
+                    ParsedAttrCall::EmptyString => writer.push_substituted("\"\""),
+                    ParsedAttrCall::EmptyFallback => {}
+                    ParsedAttrCall::Fallback(fb_raw) => {
+                        let mut nested_spans = Vec::new();
+                        let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
+                            fb_raw,
+                            include_font_rel,
+                            depth + 1,
+                            from_theme_ctx,
+                            &mut nested_spans,
+                        )?;
+                        if !sub.is_empty() {
+                            writer.push_substituted(&sub);
+                        }
+                        if nested_hit_deferred {
+                            hit_deferred = true;
+                            let shift = writer.len().saturating_sub(sub.len());
+                            for (nid, a, b) in nested_spans {
+                                spans.push((nid, a + shift, b + shift));
+                            }
+                        }
+                    }
+                }
+                if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                    return None;
+                }
+                i = close_idx + 1;
+                continue;
+            }
             writer.push_literal(
                 &tok.token,
                 &raw[tok.span.offset..tok.span.offset + tok.span.len],
@@ -1071,6 +1112,29 @@ impl<'a> CustomResolver<'a> {
             i += 1;
         }
         Some((writer.into_string(), hit_deferred))
+    }
+
+    /// 在隔离主题求值路径中迭代展开顶层 `attr()`（跳过 `var()`）并沿 `revert_layer_fallback` 链
+    /// 逐层回退直接或经 `attr()` 产出的 `revert-layer`，直到落到非 `revert-layer` 原始串或耗尽。
+    fn unwind_theme_attr_and_revert(
+        &self,
+        id: CustomPropId,
+        initial_raw: &str,
+        theme_revert_depth: &mut BTreeMap<CustomPropId, usize>,
+    ) -> Option<String> {
+        let mut cur = initial_raw.to_owned();
+        loop {
+            let expanded = expand_attr_in_text_skip_var(&cur, self.facts)?;
+            if parse_single_wide_keyword(&expanded) == Some(CssWideKeyword::RevertLayer) {
+                let depth = theme_revert_depth.get(&id).copied().unwrap_or(0);
+                if let Some(next_fb) = self.env.theme_vars.revert_layer_fallback(id, depth) {
+                    cur = next_fb.to_owned();
+                    theme_revert_depth.insert(id, depth + 1);
+                    continue;
+                }
+            }
+            return Some(expanded);
+        }
     }
 
     /// 检测 `raw` 沿当前活跃 `var()` 边是否直接或间接依赖指定延迟集合中的任一已注册属性。
@@ -1083,7 +1147,8 @@ impl<'a> CustomResolver<'a> {
         let is_valid =
             |name: &str| matches!(self.lookup_custom_state(name), CustomLookup::Valid(_));
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
-        let mut queue: Vec<CustomPropId> = extract_active_referenced_custom_ids(raw, &is_valid);
+        let mut queue: Vec<CustomPropId> =
+            extract_active_referenced_custom_ids(raw, self.facts, &is_valid);
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
                 continue;
@@ -1094,7 +1159,7 @@ impl<'a> CustomResolver<'a> {
                 return true;
             }
             if let Some((src, src_from_theme)) = self.winning_source_raw.get(&id) {
-                let nexts = extract_active_referenced_custom_ids(src, &is_valid);
+                let nexts = extract_active_referenced_custom_ids(src, self.facts, &is_valid);
                 for target in nexts {
                     if *src_from_theme
                         && !self.facts.is_root()
@@ -1132,7 +1197,7 @@ impl<'a> CustomResolver<'a> {
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut fwd_edges: BTreeMap<CustomPropId, Vec<CustomPropId>> = BTreeMap::new();
         let mut queue: Vec<CustomPropId> =
-            extract_active_referenced_custom_ids(prop_raw, &is_valid);
+            extract_active_referenced_custom_ids(prop_raw, self.facts, &is_valid);
         let mut hit_targets = BTreeSet::new();
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
@@ -1144,16 +1209,17 @@ impl<'a> CustomResolver<'a> {
                 hit_targets.insert(id);
             }
             if let Some((raw, src_from_theme)) = self.winning_source_raw.get(&id) {
-                let nexts: Vec<CustomPropId> = extract_active_referenced_custom_ids(raw, &is_valid)
-                    .into_iter()
-                    .filter(|target| {
-                        !(*src_from_theme && !self.facts.is_root())
-                            || self
-                                .winning_source_raw
-                                .get(target)
-                                .is_some_and(|(_, ft)| *ft)
-                    })
-                    .collect();
+                let nexts: Vec<CustomPropId> =
+                    extract_active_referenced_custom_ids(raw, self.facts, &is_valid)
+                        .into_iter()
+                        .filter(|target| {
+                            !(*src_from_theme && !self.facts.is_root())
+                                || self
+                                    .winning_source_raw
+                                    .get(target)
+                                    .is_some_and(|(_, ft)| *ft)
+                        })
+                        .collect();
                 queue.extend(nexts.iter().copied());
                 fwd_edges.insert(id, nexts);
             }
@@ -1322,18 +1388,14 @@ impl<'a> CustomResolver<'a> {
                     },
                 );
             } else {
-                let (val, failed) = self.finalize_raw_value(
+                self.finish_substituted_custom(
                     id,
                     &raw,
                     def.as_ref(),
                     Some(calc),
                     Some(color_ctx),
                     from_theme,
-                );
-                if failed && let Some(entry) = self.winners.get_mut(&id) {
-                    entry.2 = true;
-                }
-                self.states.insert(id, SlotState::Done(val));
+                )?;
             }
         }
         self.run_reduction_fixpoint(Some(calc), Some(color_ctx))

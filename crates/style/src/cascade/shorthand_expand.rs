@@ -366,10 +366,9 @@ pub(crate) fn expand_grid_line_shorthand(
         // CSS Grid 2：省略 `/` 时若首值为单个 `<custom-ident>`（非 `auto`/`span` 及全局关键字），
         // 则 `end` 复写同一 `<custom-ident>`；其余形态（整数、`span`、`auto`）置为 `auto`。
         let end = match items {
-            [CssValue::Ident(s)]
-                if !s.eq_ignore_ascii_case("auto")
-                    && !s.eq_ignore_ascii_case("span")
-                    && !is_css_wide_ident(s) =>
+            [item]
+                if super::value::extract_custom_ident_excluding(item, &["auto", "span"])
+                    .is_some() =>
             {
                 single.clone()
             }
@@ -571,13 +570,6 @@ fn is_timing_fn_value(v: &CssValue) -> bool {
     }
 }
 
-fn is_css_wide_ident(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-    )
-}
-
 pub(crate) fn expand_transition_shorthand(
     value: &CssValue,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
@@ -632,7 +624,8 @@ fn parse_single_transition(
     };
     let mut timing = CssValue::Ident("ease".to_owned());
     let mut behavior = CssValue::Ident("normal".to_owned());
-    let mut time_count = 0u8;
+    let mut seen_dur = false;
+    let mut seen_delay = false;
     let mut seen_timing = false;
     let mut seen_behavior = false;
     let mut seen_prop = false;
@@ -643,27 +636,34 @@ fn parse_single_transition(
                 value,
                 unit: Unit::S | Unit::Ms,
             } if value.is_finite() => {
-                if time_count == 0 {
-                    if *value < 0.0 {
+                // CSS Transitions 1 `<time [0s,∞]> || <time>`：负字面量无法匹配 duration，
+                // 仅能落入 delay 槽位（对齐 Chrome 158 与 `capability_motion`）。
+                if *value < 0.0 {
+                    if seen_delay {
                         return None;
                     }
+                    seen_delay = true;
+                    delay = item.clone();
+                } else if !seen_dur {
+                    seen_dur = true;
                     dur = item.clone();
-                } else if time_count == 1 {
+                } else if !seen_delay {
+                    seen_delay = true;
                     delay = item.clone();
                 } else {
                     return None;
                 }
-                time_count += 1;
             }
             CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Ms(_))) => {
-                if time_count == 0 {
+                if !seen_dur {
+                    seen_dur = true;
                     dur = item.clone();
-                } else if time_count == 1 {
+                } else if !seen_delay {
+                    seen_delay = true;
                     delay = item.clone();
                 } else {
                     return None;
                 }
-                time_count += 1;
             }
             _ if is_timing_fn_value(item) => {
                 if seen_timing {
@@ -681,7 +681,7 @@ fn parse_single_transition(
                 seen_behavior = true;
                 behavior = item.clone();
             }
-            CssValue::Ident(s) if !is_css_wide_ident(s) => {
+            _ if super::value::extract_custom_ident_excluding(item, &[]).is_some() => {
                 if seen_prop {
                     return None;
                 }
@@ -780,7 +780,8 @@ fn parse_single_animation(
     let mut fill_mode = CssValue::Ident("none".to_owned());
     let mut play_state = CssValue::Ident("running".to_owned());
 
-    let mut time_count = 0u8;
+    let mut seen_dur = false;
+    let mut seen_delay = false;
     let mut seen_timing = false;
     let mut seen_iter = false;
     let mut seen_dir = false;
@@ -794,27 +795,32 @@ fn parse_single_animation(
                 value,
                 unit: Unit::S | Unit::Ms,
             } if value.is_finite() => {
-                if time_count == 0 {
-                    if *value < 0.0 {
+                if *value < 0.0 {
+                    if seen_delay {
                         return None;
                     }
+                    seen_delay = true;
+                    delay = item.clone();
+                } else if !seen_dur {
+                    seen_dur = true;
                     dur = item.clone();
-                } else if time_count == 1 {
+                } else if !seen_delay {
+                    seen_delay = true;
                     delay = item.clone();
                 } else {
                     return None;
                 }
-                time_count += 1;
             }
             CssValue::Calc(_) if matches!(calc_eval_kind(item), Some(EvalQty::Ms(_))) => {
-                if time_count == 0 {
+                if !seen_dur {
+                    seen_dur = true;
                     dur = item.clone();
-                } else if time_count == 1 {
+                } else if !seen_delay {
+                    seen_delay = true;
                     delay = item.clone();
                 } else {
                     return None;
                 }
-                time_count += 1;
             }
             CssValue::Number(n) if n.is_finite() && *n >= 0.0 => {
                 if seen_iter {
@@ -841,37 +847,42 @@ fn parse_single_animation(
                 seen_name = true;
                 name = item.clone();
             }
-            CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
-                "auto" if time_count == 0 => {
-                    time_count = 1;
-                    dur = CssValue::Ident("auto".to_owned());
+            _ if super::value::extract_ident_text(item).is_some() => {
+                let s = super::value::extract_ident_text(item)?;
+                match s.to_ascii_lowercase().as_str() {
+                    "auto" if !seen_dur => {
+                        seen_dur = true;
+                        dur = CssValue::Ident("auto".to_owned());
+                    }
+                    "infinite" if !seen_iter => {
+                        seen_iter = true;
+                        iter_count = item.clone();
+                    }
+                    "normal" | "reverse" | "alternate" | "alternate-reverse" if !seen_dir => {
+                        seen_dir = true;
+                        direction = item.clone();
+                    }
+                    "none" | "forwards" | "backwards" | "both" if !seen_fill => {
+                        seen_fill = true;
+                        fill_mode = item.clone();
+                    }
+                    "running" | "paused" if !seen_play => {
+                        seen_play = true;
+                        play_state = item.clone();
+                    }
+                    "none" if !seen_name => {
+                        seen_name = true;
+                        name = item.clone();
+                    }
+                    _ if super::value::extract_custom_ident_excluding(item, &[]).is_some()
+                        && !seen_name =>
+                    {
+                        seen_name = true;
+                        name = item.clone();
+                    }
+                    _ => return None,
                 }
-                "infinite" if !seen_iter => {
-                    seen_iter = true;
-                    iter_count = item.clone();
-                }
-                "normal" | "reverse" | "alternate" | "alternate-reverse" if !seen_dir => {
-                    seen_dir = true;
-                    direction = item.clone();
-                }
-                "none" | "forwards" | "backwards" | "both" if !seen_fill => {
-                    seen_fill = true;
-                    fill_mode = item.clone();
-                }
-                "running" | "paused" if !seen_play => {
-                    seen_play = true;
-                    play_state = item.clone();
-                }
-                "none" if !seen_name => {
-                    seen_name = true;
-                    name = item.clone();
-                }
-                _ if !is_css_wide_ident(s) && !s.eq_ignore_ascii_case("default") && !seen_name => {
-                    seen_name = true;
-                    name = item.clone();
-                }
-                _ => return None,
-            },
+            }
             _ => return None,
         }
     }
@@ -928,7 +939,7 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
                 seen_type = true;
                 ty = item.clone();
             }
-            CssValue::Ident(s) if !is_css_wide_ident(s) && !s.eq_ignore_ascii_case("default") => {
+            _ if super::value::extract_custom_ident_excluding(item, &[]).is_some() => {
                 if seen_type {
                     return None;
                 }
@@ -1137,7 +1148,9 @@ pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
             }
             zenui_css::value::CssColor::Named { name, .. } => (*name).to_owned(),
             zenui_css::value::CssColor::CurrentColor => "currentcolor".to_owned(),
-            zenui_css::value::CssColor::System(s) => format!("{s:?}"),
+            zenui_css::value::CssColor::System(s) => {
+                super::value::system_color_css_lower(*s).to_owned()
+            }
             zenui_css::value::CssColor::Rgb { r, g, b, alpha } => {
                 if let Some(a) = alpha {
                     format!(

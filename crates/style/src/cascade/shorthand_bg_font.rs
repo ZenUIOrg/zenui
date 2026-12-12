@@ -568,18 +568,23 @@ pub(crate) fn is_generic_family_ident(s: &str) -> bool {
 pub(crate) fn is_valid_single_family_entry(v: &CssValue) -> bool {
     match v {
         CssValue::String(_) => true,
-        CssValue::Ident(s) => !is_forbidden_family_ident(s),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => {
             !items.is_empty()
-                && !matches!(items.first(), Some(CssValue::Ident(first)) if items.len() > 1 && is_generic_family_ident(first))
-                && items
-                    .iter()
-                    .all(|i| matches!(i, CssValue::Ident(s) if !is_forbidden_family_ident(s)))
+                && !matches!(
+                    items.first().and_then(super::value::extract_ident_text),
+                    Some(first) if items.len() > 1 && is_generic_family_ident(&first)
+                )
+                && items.iter().all(|i| {
+                    super::value::extract_ident_text(i)
+                        .is_some_and(|s| !is_forbidden_family_ident(&s))
+                })
         }
-        _ => false,
+        other => {
+            super::value::extract_ident_text(other).is_some_and(|s| !is_forbidden_family_ident(&s))
+        }
     }
 }
 

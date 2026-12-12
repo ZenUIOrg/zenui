@@ -967,15 +967,17 @@ pub(crate) fn apply_typography_and_effects(
         P::ListStyleType => {
             let txt = match value {
                 CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
-                CssValue::Ident(s) => {
-                    let lower = s.to_ascii_lowercase();
-                    if is_predefined_list_style_keyword(&lower) {
-                        lower
-                    } else {
-                        s.clone()
+                other => match super::value::extract_ident_text(other) {
+                    Some(s) => {
+                        let lower = s.to_ascii_lowercase();
+                        if is_predefined_list_style_keyword(&lower) {
+                            lower
+                        } else {
+                            s.into_owned()
+                        }
                     }
-                }
-                other => serialize_css_value_raw(other),
+                    None => serialize_css_value_raw(other),
+                },
             };
             style.props.list_style_type = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -1143,25 +1145,13 @@ pub(crate) fn apply_typography_and_effects(
                 }
                 let mut names = Vec::with_capacity(items.len());
                 for item in items {
-                    let CssValue::Ident(s) = item else {
+                    let Some(name) = super::value::extract_custom_ident_excluding(
+                        item,
+                        &["none", "and", "not", "or"],
+                    ) else {
                         return Ok(None);
                     };
-                    if matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "none"
-                            | "and"
-                            | "not"
-                            | "or"
-                            | "default"
-                            | "initial"
-                            | "inherit"
-                            | "unset"
-                            | "revert"
-                            | "revert-layer"
-                    ) {
-                        return Ok(None);
-                    }
-                    names.push(s.as_str());
+                    names.push(name.into_owned());
                 }
                 let txt = names.join(" ");
                 style.props.container_name = Some(Arc::from(txt.as_str()));

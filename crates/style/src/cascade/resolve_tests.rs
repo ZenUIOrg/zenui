@@ -802,7 +802,26 @@ fn media_and_container_queries_censor_nan_and_compare_aspect_ratio_edges() {
         ),
         (
             "(aspect-ratio = calc(0) / calc(0))",
-            [false, true, false, false],
+            [false, true, true, false],
+        ),
+        ("(aspect-ratio = 0/0)", [false, true, true, false]),
+        ("(aspect-ratio < 0/0)", [true, false, false, true]),
+        ("(aspect-ratio <= 0/0)", [true, true, true, true]),
+        ("(aspect-ratio > 0/0)", [false, false, false, false]),
+        ("(aspect-ratio >= 0/0)", [false, true, true, false]),
+        ("(min-aspect-ratio: 0/0)", [false, true, true, false]),
+        ("(max-aspect-ratio: 0/0)", [true, true, true, true]),
+        ("(aspect-ratio = 1/0)", [false, true, true, false]),
+        ("(aspect-ratio < 1/0)", [true, false, false, true]),
+        ("(aspect-ratio)", [true, true, true, true]),
+        ("(orientation)", [true, true, true, true]),
+        (
+            "(aspect-ratio = 1 / calc(infinity))",
+            [false, false, false, false],
+        ),
+        (
+            "(aspect-ratio = calc(infinity) / 1)",
+            [false, false, false, false],
         ),
         (
             "not (aspect-ratio > calc(infinity) / calc(infinity))",
@@ -826,6 +845,22 @@ fn media_and_container_queries_censor_nan_and_compare_aspect_ratio_edges() {
             [false, false, false, false],
         ),
     ];
+    let media_box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let eval_media_ar = |w: i32, h: i32, cond: &str| -> bool {
+        let env_ar = Environment {
+            viewport_width: FixedPx::from_px_i32(w),
+            viewport_height: FixedPx::from_px_i32(h),
+            ..Environment::full_cascade()
+        };
+        let tr = resolve_single_css(
+            &format!("@media {cond} {{ .box {{ z-index: 5; }} }}"),
+            "",
+            &media_box_facts,
+            &env_ar,
+        )
+        .unwrap();
+        tr.style.layout.z_index == ZIndexVal::Integer(5)
+    };
     let geoms = [(200, 100), (0, 0), (200, 0), (0, 100)];
     for &(cond, expected) in ar_matrix {
         for (idx, &(w, h)) in geoms.iter().enumerate() {
@@ -833,6 +868,11 @@ fn media_and_container_queries_censor_nan_and_compare_aspect_ratio_edges() {
                 eval_container(w, h, cond),
                 expected[idx],
                 "container {w}x{h} `{cond}`"
+            );
+            assert_eq!(
+                eval_media_ar(w, h, cond),
+                expected[idx],
+                "media {w}x{h} `{cond}`"
             );
         }
     }
@@ -1001,4 +1041,424 @@ fn recursive_attr_fallback_var_interleaving_and_direct_content_lists() {
     .unwrap();
     assert_eq!(tr_deep.computed_value("--d"), "");
     assert_eq!(tr_deep.style.props.content.as_deref(), Some("\"fallback\""));
+}
+
+#[test]
+fn deferred_math_percent_hint_round_trip_and_pure_deferred_atan2() {
+    let env = Environment::full_cascade();
+    let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+
+    // 1. `0px + 50%` 保留 `+ 0px` 维持 `percent_hint = Length`，跨 `@property` -> `var()` 重解析不触发 IACVT。
+    let tr_prop = resolve_single_css(
+        r#"
+        @property --w {
+            syntax: "<length-percentage>";
+            inherits: false;
+            initial-value: 0px;
+        }
+        .box {
+            --w: calc(sin(atan2(10px + 20%, 0px + 50%)) * 100px);
+            width: var(--w);
+        }
+        "#,
+        "",
+        &box_facts,
+        &env,
+    )
+    .unwrap();
+    assert!(!tr_prop.properties["width"].invalid_at_computed_value_time);
+    let SizeValue::Length(lp_w) = tr_prop.style.layout.width else {
+        panic!("expected deferred length width");
+    };
+    assert!((lp_w.resolve_px(200.0) - 44.721).abs() < 0.2);
+
+    // 2. 纯 `%` / 纯 `px` 延迟节点保留 `percent_hint = None`，禁止与带 `percent_hint = Length` 节点混入 `atan2`。
+    for (expr, expected_200) in [
+        ("calc(atan2(10px + 20%, 0px + 50%) / 1deg * 1px)", 26.565),
+        (
+            "calc(atan2(10px + 20%, min(0px + 50%, 60%)) / 1deg * 1px)",
+            26.565,
+        ),
+        ("calc(atan2(50%, 50% * sign(10% - 5px)) / 1deg * 1px)", 45.0),
+        (
+            "calc(atan2(10px, 10px * sign(10% - 5px)) / 1deg * 1px)",
+            45.0,
+        ),
+        ("calc(50% * sign(10% - 5px))", 100.0),
+    ] {
+        let tr = resolve_single_css(&format!(".box {{ width: {expr}; }}"), "", &box_facts, &env)
+            .unwrap();
+        assert!(
+            !tr.properties["width"].invalid_at_computed_value_time,
+            "`{expr}` must stay valid"
+        );
+        let SizeValue::Length(lp) = tr.style.layout.width else {
+            panic!("expected length for `{expr}`");
+        };
+        assert!(
+            (lp.resolve_px(200.0) - expected_200).abs() < 0.2,
+            "`{expr}` expected {expected_200}px, got {}px",
+            lp.resolve_px(200.0)
+        );
+    }
+
+    for bad in [
+        "(width: calc(atan2(10px + 20%, 50%) / 1deg * 1px))",
+        "(width: calc(atan2(10px + 20%, min(50%, 60%)) / 1deg * 1px))",
+        "(width: calc(atan2(10px + 20%, 50% * sign(10% - 5px)) / 1deg * 1px))",
+        "(width: calc(atan2(10px + 20%, 10px * sign(10% - 5px)) / 1deg * 1px))",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "`{bad}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn unified_attr_var_interleaving_typed_missing_malformed_and_wide_unwinding() {
+    let env = Environment::full_cascade();
+    let rich_facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("box")
+            .with_attr("data-present", "ok"),
+    );
+
+    // 1. 显式类型缺失（`raw-string` 无回退）、未知单位（`string`/`foo`）与畸形 `attr()` 语义对齐 Chrome 158。
+    let tr_typed = resolve_single_css(
+        r#"
+        @property --p-str { syntax: "<string>"; inherits: false; initial-value: "INIT_STR"; }
+        .box {
+            --rs-miss: attr(data-m raw-string);
+            --rs-empty-fb: attr(data-m raw-string, );
+            --str-present: attr(data-present string);
+            --str-fb: attr(data-present string, "fb-str");
+            --foo-fb: attr(data-present foo, "fb-foo");
+            --mal-empty: attr();
+            --mal-num: attr(123, "fb");
+            --mal-mut: attr(123, attr(data-present));
+            --mal-untaken: attr(data-present, attr());
+            --p-str: attr(data-m raw-string);
+            --c-rs: var(--rs-miss, "VAR_FB");
+            --c-empty: var(--rs-empty-fb, "VAR_FB");
+            --c-str: var(--str-present, "VAR_FB");
+            --c-mal: var(--mal-empty, "VAR_FB");
+        }
+        "#,
+        "",
+        &rich_facts,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_typed.computed_value("--rs-miss"), "");
+    assert_eq!(tr_typed.computed_value("--c-rs"), "\"VAR_FB\"");
+    assert_eq!(tr_typed.computed_value("--c-empty"), "");
+    assert_eq!(tr_typed.computed_value("--str-present"), "");
+    assert_eq!(tr_typed.computed_value("--c-str"), "\"VAR_FB\"");
+    assert_eq!(tr_typed.computed_value("--str-fb"), "\"fb-str\"");
+    assert_eq!(tr_typed.computed_value("--foo-fb"), "\"fb-foo\"");
+    assert_eq!(tr_typed.computed_value("--mal-empty"), "");
+    assert_eq!(tr_typed.computed_value("--mal-num"), "");
+    assert_eq!(tr_typed.computed_value("--mal-mut"), "");
+    assert_eq!(tr_typed.computed_value("--mal-untaken"), "");
+    assert_eq!(tr_typed.computed_value("--c-mal"), "\"VAR_FB\"");
+    assert_eq!(tr_typed.computed_value("--p-str"), "\"INIT_STR\"");
+
+    for (decl, expected) in [
+        ("content: \"p\" attr(data-m raw-string);", None),
+        (
+            "content: \"a\" attr(data-m raw-string, ) \"b\";",
+            Some("\"ab\""),
+        ),
+        ("content: attr(data-present string);", None),
+        (
+            "content: attr(data-present string, \"fb\");",
+            Some("\"fb\""),
+        ),
+        ("content: attr(data-present foo, \"fb\");", Some("\"fb\"")),
+        (
+            "content: var(--missing, attr(data-present, var(--also-missing)));",
+            Some("\"ok\""),
+        ),
+    ] {
+        let tr = resolve_single_css(&format!(".box {{ {decl} }}"), "", &rich_facts, &env).unwrap();
+        assert_eq!(tr.style.props.content.as_deref(), expected, "`{decl}`");
+    }
+
+    // 2. `strict_theme_tokens` 下未激活的 `var()` 嵌套在命中 `attr()` 回退内不得报错；
+    //    标准属性、简写、`direction` 及 `font-size` 环检测统一处理 `var()`/`attr()` 交织。
+    let strict_env = Environment {
+        strict_theme_tokens: true,
+        ..Environment::full_cascade()
+    };
+    let tr_strict = resolve_single_css(
+        ".box { content: var(--missing, attr(data-present, var(--also-missing))); }",
+        "",
+        &rich_facts,
+        &strict_env,
+    )
+    .unwrap();
+    assert_eq!(tr_strict.style.props.content.as_deref(), Some("\"ok\""));
+
+    let tr_interleave = resolve_single_css(
+        r#"
+        @property --em { syntax: "<length>"; inherits: false; initial-value: 0px; }
+        .box {
+            --m: 20px;
+            --em: 2em;
+            width: var(--missing, attr(data-m, 42px));
+            padding: attr(data-m, 10px) var(--m);
+            margin: var(--missing, attr(data-m, 8px));
+            direction: var(--missing, attr(data-m, rtl));
+            margin-inline-start: 15px;
+            font-size: attr(data-present, var(--em));
+            min-width: var(--em);
+        }
+        "#,
+        "",
+        &rich_facts,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr_interleave.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(42)))
+    );
+    assert_eq!(
+        tr_interleave.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(10))
+    );
+    assert_eq!(
+        tr_interleave.style.layout.padding.right,
+        LengthPercentage::Px(FixedPx::from_px_i32(20))
+    );
+    assert_eq!(
+        tr_interleave.style.layout.margin.right,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(15)))
+    );
+    assert_eq!(tr_interleave.computed_value("direction"), "rtl");
+    assert_eq!(
+        tr_interleave.style.layout.min_width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(32)))
+    );
+
+    // 3. `attr()` 展开为 CSS 宽关键字（含 `revert-layer`）在自定义属性、`@property`、`ThemeVars` 与直连 `content` 统一生效。
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(None, NodeFacts::new("div").with_class("parent"))
+        .unwrap();
+    let child = tree
+        .add_node(Some(parent), NodeFacts::new("div").with_class("child"))
+        .unwrap();
+    let tree = Arc::new(tree);
+    let theme = ThemeVars::parse_theme_css(
+        r#"
+        @layer a, b;
+        @layer a { :root { --tr: 14px; } }
+        @layer b { :root { --tr: attr(data-m, revert-layer); } }
+        "#,
+    )
+    .unwrap();
+    let theme_env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        @property --len { syntax: "<length>"; inherits: true; initial-value: 5px; }
+        @layer lo, hi;
+        @layer lo {
+            .parent { --len: 20px; --u: 20px; --v: 10px; content: "from-lo"; }
+            .child  { --v: 10px; content: "from-lo"; }
+        }
+        @layer hi {
+            .child {
+                --v: attr(data-m, revert-layer);
+                --len: attr(data-m, initial);
+                --u: attr(data-m, initial);
+                --from-parent: attr(data-m, inherit);
+                content: attr(data-m, revert-layer);
+                width: var(--tr);
+            }
+        }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), parent),
+        &Inherited::root(&theme_env),
+        None,
+        &theme_env,
+    )
+    .unwrap();
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, child),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &theme_env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.computed_value("--v"), "10px");
+    assert_eq!(c_tr.computed_value("--len"), "5px");
+    assert_eq!(c_tr.computed_value("--u"), "");
+    assert_eq!(c_tr.style.props.content.as_deref(), Some("\"from-lo\""));
+    assert_eq!(
+        c_tr.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(14)))
+    );
+}
+
+#[test]
+fn custom_ident_color_collisions_and_motion_shorthand_negative_times() {
+    let env = Environment::full_cascade();
+
+    // 1. 与系统色/命名色冲突的 `<custom-ident>`（`field`/`canvas`/`mark`/`red`/`currentcolor`/`transparent`）。
+    let mut tree = ElementTree::new();
+    let parent = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("host").with_container(
+                ContainerTypeFact::InlineSize,
+                vec!["field".to_owned()],
+                Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(100))),
+            ),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(parent),
+            NodeFacts::new("div")
+                .with_class("target")
+                .with_attr("field", "from-field"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        .host { container: field / inline-size; }
+        @container field (width >= 200px) { .target { z-index: 9; } }
+        .target {
+            container-name: canvas mark red currentcolor transparent;
+            animation: 1s red;
+            transition: field 1s;
+            grid-column: field;
+            grid-row-start: span 1 field;
+            grid-template-columns: [field] 1fr [red];
+            list-style: field;
+            will-change: mark;
+            color-scheme: red;
+            content: attr(field) " " counter(field);
+            font-family: Red Hat Display;
+        }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let host_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), parent),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(host_tr.style.props.container_name.as_deref(), Some("field"));
+
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, child),
+        &Inherited::from_parent(&host_tr.style),
+        Some(&host_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr.style.layout.z_index, ZIndexVal::Integer(9));
+    assert_eq!(
+        tr.style.props.container_name.as_deref(),
+        Some("canvas mark red currentcolor transparent")
+    );
+    assert_eq!(tr.computed_value("animation-name"), "red");
+    assert_eq!(tr.computed_value("transition-property"), "field");
+    assert_eq!(tr.computed_value("grid-column-start"), "field");
+    assert_eq!(tr.computed_value("grid-column-end"), "field");
+    assert_eq!(tr.computed_value("grid-row-start"), "span field");
+    assert_eq!(
+        tr.computed_value("grid-template-columns"),
+        "[field] 1fr [red]"
+    );
+    assert_eq!(tr.computed_value("list-style-type"), "field");
+    assert_eq!(tr.computed_value("will-change"), "mark");
+    assert_eq!(tr.computed_value("color-scheme"), "red");
+    assert_eq!(
+        tr.computed_value("content"),
+        "\"from-field\" \" \" counter(field)"
+    );
+
+    // 2. `transition` / `animation` 简写首参负 `<time>` 与 `auto` 时长对齐 Chrome 158。
+    let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    for (decl, exp_dur, exp_delay) in [
+        ("transition: -1s opacity;", "0s", "-1s"),
+        ("transition: -1s 2s opacity;", "2s", "-1s"),
+        ("transition: -1s opacity 2s;", "2s", "-1s"),
+        ("transition: 2s -1s opacity;", "2s", "-1s"),
+        ("transition: -1s calc(-2s) opacity;", "0s", "-1s"),
+        ("transition: calc(-1s) -2s opacity;", "0s", "-2s"),
+        ("transition: -0s 1s opacity;", "0s", "1s"),
+    ] {
+        let tr_m = resolve_single_css(&format!(".box {{ {decl} }}"), "", &box_facts, &env).unwrap();
+        assert_eq!(
+            tr_m.computed_value("transition-duration"),
+            exp_dur,
+            "`{decl}`"
+        );
+        assert_eq!(
+            tr_m.computed_value("transition-delay"),
+            exp_delay,
+            "`{decl}`"
+        );
+    }
+    for (decl, exp_dur, exp_delay) in [
+        ("animation: -1s fade;", "0s", "-1s"),
+        ("animation: -1s 2s fade;", "2s", "-1s"),
+        ("animation: -1s auto fade;", "0s", "-1s"),
+        ("animation: auto -1s fade;", "0s", "-1s"),
+    ] {
+        let tr_a = resolve_single_css(&format!(".box {{ {decl} }}"), "", &box_facts, &env).unwrap();
+        assert_eq!(tr_a.computed_value("animation-name"), "fade", "`{decl}`");
+        assert_eq!(
+            tr_a.computed_value("animation-duration"),
+            exp_dur,
+            "`{decl}`"
+        );
+        assert_eq!(
+            tr_a.computed_value("animation-delay"),
+            exp_delay,
+            "`{decl}`"
+        );
+    }
+    for bad in [
+        "(transition: -1s -2s opacity)",
+        "(animation: -1s -2s fade)",
+        "(animation: 2s auto fade)",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(bad)
+                .unwrap(),
+            "`{bad}` must be rejected"
+        );
+    }
 }

@@ -1261,6 +1261,10 @@ fn format_validated_syntax_value(
                 }
                 other => std::slice::from_ref(other),
             };
+            let joiner = if *sep == '#' { ", " } else { " " };
+            if let PropertySyntax::Ident(expected) = inner.as_ref() {
+                return Some(vec![expected.as_str(); items.len()].join(joiner));
+            }
             let mut formatted = Vec::with_capacity(items.len());
             for item in items {
                 let item_raw = serialize_css_value_raw(item);
@@ -1268,7 +1272,6 @@ fn format_validated_syntax_value(
                     inner, item, &item_raw, calc, color_ctx,
                 )?);
             }
-            let joiner = if *sep == '#' { ", " } else { " " };
             Some(formatted.join(joiner))
         }
         PropertySyntax::TransformFunction | PropertySyntax::TransformList => {
