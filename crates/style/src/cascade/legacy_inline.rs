@@ -10,30 +10,17 @@ use crate::theme::Theme;
 use crate::token::{RadiusValue, TokenId, TokenValue};
 use crate::{
     AlignSelf, BorderStyle, Color, ContainerType, Display, GridAutoFlow, GridSpan, GridTemplate,
-    GridTrack, ImageAlignX, ImageAlignY, Length, LengthUnit, LoopAnimation, ObjectFit, Overflow,
-    PaintTransform, Position, Property, StyleValue, TextAlign, TextDecoration, TextOverflow,
-    TextWrapMode, WordBreak,
+    GridTrack, Length, LengthUnit, LoopAnimation, ObjectFit, Overflow, PaintTransform, Position,
+    Property, StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use super::InlineDecl;
-use super::facts::{Environment, ResolveError};
-use super::types::{CascadeDirection, ColorSchemePref};
+use super::facts::ResolveError;
 use super::value::Decl;
 
 /// 将 `layers.inline` 全部声明（含统一 [`Decl`] 与旧类型化声明）降级为带单调顺序键的级联 [`Decl`] 列表。
-pub(crate) fn lower_inline_batch(
-    inline: &[InlineDecl],
-    env: &Environment,
-) -> Result<Vec<(u32, Decl)>, ResolveError> {
+pub(crate) fn lower_inline_batch(inline: &[InlineDecl]) -> Result<Vec<(u32, Decl)>, ResolveError> {
     let mut out = Vec::with_capacity(inline.len());
-    // `ObjectPositionX` / `ObjectPositionY` 共同映射到单个 CSS 属性 `object-position`，
-    // 按 normal 与 `!important` 两条轨道各自保留最后一次写入，避免后写轴覆盖先写轴。
-    let mut norm_obj_x: Option<ImageAlignX> = None;
-    let mut norm_obj_y: Option<ImageAlignY> = None;
-    let mut norm_obj_order: Option<u32> = None;
-    let mut imp_obj_x: Option<ImageAlignX> = None;
-    let mut imp_obj_y: Option<ImageAlignY> = None;
-    let mut imp_obj_order: Option<u32> = None;
 
     for (idx, item) in inline.iter().enumerate() {
         let base_order = u32::try_from(idx).unwrap_or(u32::MAX / 4).saturating_mul(4);
@@ -50,56 +37,12 @@ pub(crate) fn lower_inline_batch(
         let important = item.important();
         let value = unwrap_token(property, raw_value)?;
 
-        match (property, value) {
-            (Property::ObjectPositionX, StyleValue::ImageAlignX(ax)) => {
-                if important {
-                    imp_obj_x = Some(ax);
-                    imp_obj_order = Some(base_order);
-                } else {
-                    norm_obj_x = Some(ax);
-                    norm_obj_order = Some(base_order);
-                }
-                continue;
-            }
-            (Property::ObjectPositionY, StyleValue::ImageAlignY(ay)) => {
-                if important {
-                    imp_obj_y = Some(ay);
-                    imp_obj_order = Some(base_order);
-                } else {
-                    norm_obj_y = Some(ay);
-                    norm_obj_order = Some(base_order);
-                }
-                continue;
-            }
-            _ => {}
-        }
-
-        let pairs = lower_legacy_pair(property, value, env)?;
+        let pairs = lower_legacy_pair(property, value)?;
         for (sub_idx, (css_prop, css_val)) in pairs.into_iter().enumerate() {
             let decl = parse_single_decl(css_prop, &css_val, important, property)?;
             let order = base_order.saturating_add(u32::try_from(sub_idx).unwrap_or(3));
             out.push((order, decl));
         }
-    }
-
-    if let Some(order) = norm_obj_order {
-        let css_val = format_object_position(norm_obj_x, norm_obj_y, env.direction);
-        let decl = parse_single_decl(
-            "object-position",
-            &css_val,
-            false,
-            Property::ObjectPositionX,
-        )?;
-        out.push((order, decl));
-    }
-    if let Some(order) = imp_obj_order {
-        let css_val = format_object_position(
-            imp_obj_x.or(norm_obj_x),
-            imp_obj_y.or(norm_obj_y),
-            env.direction,
-        );
-        let decl = parse_single_decl("object-position", &css_val, true, Property::ObjectPositionX)?;
-        out.push((order, decl));
     }
 
     Ok(out)
@@ -220,7 +163,6 @@ fn unwrap_token(property: Property, value: StyleValue) -> Result<StyleValue, Res
 fn lower_legacy_pair(
     property: Property,
     value: StyleValue,
-    env: &Environment,
 ) -> Result<Vec<(&'static str, String)>, ResolveError> {
     let px = |p: i32| format!("{p}px");
     let non_neg_px = |p: i32| format!("{}px", p.max(0));
@@ -369,17 +311,13 @@ fn lower_legacy_pair(
             ("flex-basis", "0px".to_owned()),
         ]),
         (Property::FlexShrink, StyleValue::Shrink) => Ok(vec![("flex-shrink", "0".to_owned())]),
-        (Property::Background, StyleValue::Color(c)) => Ok(vec![(
-            "background-color",
-            format_legacy_color(c, env.color_scheme),
-        )]),
-        (Property::TextColor, StyleValue::Color(c)) => {
-            Ok(vec![("color", format_legacy_color(c, env.color_scheme))])
+        (Property::Background, StyleValue::Color(c)) => {
+            Ok(vec![("background-color", format_legacy_color(c))])
         }
-        (Property::BorderColor, StyleValue::Color(c)) => Ok(vec![(
-            "border-color",
-            format_legacy_color(c, env.color_scheme),
-        )]),
+        (Property::TextColor, StyleValue::Color(c)) => Ok(vec![("color", format_legacy_color(c))]),
+        (Property::BorderColor, StyleValue::Color(c)) => {
+            Ok(vec![("border-color", format_legacy_color(c))])
+        }
         (Property::BorderWidth, StyleValue::Points(p)) => Ok(vec![("border-width", non_neg_px(p))]),
         (Property::BorderTop, StyleValue::Points(p)) => {
             Ok(vec![("border-top-width", non_neg_px(p))])
@@ -404,10 +342,9 @@ fn lower_legacy_pair(
         (Property::OutlineWidth, StyleValue::Points(p)) => {
             Ok(vec![("outline-width", non_neg_px(p))])
         }
-        (Property::OutlineColor, StyleValue::Color(c)) => Ok(vec![(
-            "outline-color",
-            format_legacy_color(c, env.color_scheme),
-        )]),
+        (Property::OutlineColor, StyleValue::Color(c)) => {
+            Ok(vec![("outline-color", format_legacy_color(c))])
+        }
         (Property::OutlineOffset, StyleValue::Points(p)) => Ok(vec![("outline-offset", px(p))]),
         (Property::Radius, StyleValue::Points(p)) => Ok(vec![("border-radius", non_neg_px(p))]),
         (Property::Radius, StyleValue::Radius(RadiusValue::Points(p))) => {
@@ -487,15 +424,14 @@ fn lower_legacy_pair(
             }
             .to_owned(),
         )]),
-        (Property::MirrorInRtl, StyleValue::MirrorInRtl) => Ok(vec![(
-            "transform",
-            if env.direction == CascadeDirection::Rtl {
-                "scaleX(-1)"
-            } else {
-                "none"
-            }
-            .to_owned(),
-        )]),
+        (Property::MirrorInRtl, _) => Err(unsupported(
+            property,
+            "legacy `MirrorInRtl` is an icon-leaf flag with no independent standard CSS property equivalent; migrate to a directional CSS selector (`[dir=rtl]` / `rtl:`) or explicit icon prop",
+        )),
+        (Property::ObjectPositionX | Property::ObjectPositionY, _) => Err(unsupported(
+            property,
+            "CSS `object-position` is a single atomic property without independent X/Y longhands; use `InlineDecl::parse_css(\"object-position: ...\", ...)`",
+        )),
         (Property::IconStroke, StyleValue::Points(p)) => Ok(vec![("stroke-width", non_neg_px(p))]),
         (Property::ObjectFit, StyleValue::ObjectFit(of)) => Ok(vec![(
             "object-fit",
@@ -535,7 +471,7 @@ fn lower_legacy_pair(
                         sh.offset_y(),
                         sh.blur().max(0),
                         sh.spread(),
-                        format_legacy_color(Color::Token(sh.color()), env.color_scheme)
+                        format_legacy_color(Color::Token(sh.color()))
                     ),
                 )])
             }
@@ -645,7 +581,9 @@ fn scale_alpha(alpha: u8, percent: u8) -> u8 {
     u8::try_from(scaled).unwrap_or(u8::MAX)
 }
 
-fn format_legacy_color(color: Color, scheme: ColorSchemePref) -> String {
+/// 将旧颜色值格式化为 CSS 颜色表达式：`Color::Token` / `Color::TokenAlpha` 发射 `light-dark(...)`，
+/// 使主题色令牌自动遵循元素级 `color-scheme` 与 `env.color_scheme`，避免在阶段 1 过早绑定环境配色。
+fn format_legacy_color(color: Color) -> String {
     match color {
         Color::Literal(rgba) => format_rgba(rgba),
         Color::Token(ct) | Color::TokenAlpha(ct, _) => {
@@ -653,15 +591,13 @@ fn format_legacy_color(color: Color, scheme: ColorSchemePref) -> String {
                 Color::TokenAlpha(_, pct) => Some(pct),
                 _ => None,
             };
-            let theme = match scheme {
-                ColorSchemePref::Light => Theme::light(),
-                ColorSchemePref::Dark => Theme::dark(),
-            };
-            let mut rgba = theme.color(ct).unwrap_or([0, 0, 0, 255]);
+            let mut light = Theme::light().color(ct).unwrap_or([0, 0, 0, 255]);
+            let mut dark = Theme::dark().color(ct).unwrap_or([0, 0, 0, 255]);
             if let Some(pct) = alpha_pct {
-                rgba[3] = scale_alpha(rgba[3], pct);
+                light[3] = scale_alpha(light[3], pct);
+                dark[3] = scale_alpha(dark[3], pct);
             }
-            format_rgba(rgba)
+            format!("light-dark({}, {})", format_rgba(light), format_rgba(dark))
         }
     }
 }
@@ -694,36 +630,4 @@ fn format_paint_transform(tr: PaintTransform) -> String {
     } else {
         parts.join(" ")
     }
-}
-
-fn format_object_position(
-    x: Option<ImageAlignX>,
-    y: Option<ImageAlignY>,
-    dir: CascadeDirection,
-) -> String {
-    let x_str = match x.unwrap_or(ImageAlignX::Center) {
-        ImageAlignX::Start => {
-            if dir == CascadeDirection::Rtl {
-                "100%"
-            } else {
-                "0%"
-            }
-        }
-        ImageAlignX::End => {
-            if dir == CascadeDirection::Rtl {
-                "0%"
-            } else {
-                "100%"
-            }
-        }
-        ImageAlignX::Center => "50%",
-        ImageAlignX::Left => "0%",
-        ImageAlignX::Right => "100%",
-    };
-    let y_str = match y.unwrap_or(ImageAlignY::Center) {
-        ImageAlignY::Start => "0%",
-        ImageAlignY::Center => "50%",
-        ImageAlignY::End => "100%",
-    };
-    format!("{x_str} {y_str}")
 }

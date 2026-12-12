@@ -23,7 +23,9 @@ use super::resolve_apply_text_fx::apply_typography_and_effects;
 use super::resolve_current_color::single_color_current_color_template;
 use super::resolve_format::{format_grid_line_value, format_grid_tracks_value};
 use super::shorthand::serialize_css_value_raw;
-use super::types::{FixedFactor, FixedPx, GapVal, LengthPercentage, SizeValue};
+use super::types::{
+    DeferredMathNode, FixedFactor, FixedPx, GapVal, LengthPercentage, MathLengthId, SizeValue,
+};
 
 /// 单条长手属性的应用结果（子分派内部使用）。
 pub(crate) struct AppliedOutcome {
@@ -760,13 +762,27 @@ pub(crate) fn apply_standard_longhand(
         }
         P::StrokeWidth => {
             let is_calc = matches!(value, CssValue::Calc(_));
-            let (lp, txt) = if let Some(EvalQty::Number(n)) = eval_css_qty(value, calc_ctx) {
-                if !is_calc && (!n.is_finite() || n < 0.0) {
-                    return Ok(None);
+            let (lp, txt) = if let Some(q) = eval_css_qty(value, calc_ctx)
+                && q.is_number_like()
+            {
+                if let Some(n) = q.to_number() {
+                    if !is_calc && (!n.is_finite() || n < 0.0) {
+                        return Ok(None);
+                    }
+                    let clamped = css_clamp_non_neg_unbounded(n);
+                    let px = FixedPx::from_f64_px(clamped);
+                    (LengthPercentage::Px(px), format_css_px(px.to_f64_px()))
+                } else {
+                    let Some(node) = q.to_deferred_node() else {
+                        return Ok(None);
+                    };
+                    let clamped = DeferredMathNode::ClampNonNegative(Box::new(node));
+                    let css = clamped.to_css_string();
+                    let Some(id) = MathLengthId::try_intern(clamped) else {
+                        return Ok(None);
+                    };
+                    (LengthPercentage::Math(id), css)
                 }
-                let clamped = css_clamp_non_neg_unbounded(n);
-                let px = FixedPx::from_f64_px(clamped);
-                (LengthPercentage::Px(px), format_css_px(px.to_f64_px()))
             } else {
                 let Some(res) = eval_lp(value, calc_ctx, true) else {
                     return Ok(None);

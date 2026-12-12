@@ -22,9 +22,9 @@ use zenui_style::cascade::{
 use crate::compile_util::ThemeLookup;
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
-    MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, has_top_level_combinator,
-    has_top_level_comma, has_unquoted_double_colon, prune_dead_selector_branches,
-    strip_amp_for_compound, substitute_amp_checked,
+    MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
+    has_top_level_combinator, has_top_level_comma, has_unquoted_double_colon,
+    prune_dead_selector_branches, strip_amp_for_compound, substitute_amp_checked,
 };
 use crate::order::{AstNode, Variant, VariantRegistry};
 use crate::utility::{DesignSystem, OrderedEmission};
@@ -76,7 +76,9 @@ pub struct ClassConflictWarning {
     pub winner: String,
     /// 被覆盖的较早类名。
     pub overridden: String,
-    /// 双方共同携带的规范变体列表（空表示无变体基态）。
+    /// 冲突所属变体标签列表（空表示无变体基态）：双方原始变体序列完全一致时保留原序；
+    /// 否则（变体顺序不同或等价条件不同拼写，如 `dark:hover:` vs `hover:dark:`、`sm:` vs `min-[40rem]:`）
+    /// 返回胜出候选按字典序排序后的变体标签列表。
     pub variants: Vec<String>,
     /// `overridden` 发射的全部有效声明是否均被其他类覆盖。
     pub completely_shadowed: bool,
@@ -389,7 +391,7 @@ struct LoweringState {
     selector: String,
     selector_pattern: String,
     at_rules: Vec<(String, String)>,
-    nested_under_pseudo_element: bool,
+    in_css_nesting: bool,
 }
 
 /// 自顶向下（最外层变体到最内层变体）下沉候选变体栈：
@@ -414,7 +416,7 @@ fn lower_candidate_top_down(
         selector: base_selector.to_owned(),
         selector_pattern: "&".to_owned(),
         at_rules: Vec::new(),
-        nested_under_pseudo_element: false,
+        in_css_nesting: false,
     }];
     let mut out_rules: Vec<FlattenedCssRule> = Vec::new();
 
@@ -431,11 +433,21 @@ fn lower_candidate_top_down(
             };
             let mut next_states = Vec::with_capacity(states.len());
             for st in states {
-                let next_sel = substitute_amp_checked(tpl, &st.selector)?;
-                if parse_selector_list(&next_sel, SelectorProfile::FullCascade).is_err() {
-                    continue;
-                }
-                let next_pat = substitute_amp_checked(tpl, &st.selector_pattern)?;
+                let (next_sel, next_pat) = if st.in_css_nesting {
+                    let parent = desugar_nested_parent_for_amp(&st.selector);
+                    let sel = substitute_amp_checked(tpl, &parent)?;
+                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    (sel.clone(), sel)
+                } else {
+                    let sel = substitute_amp_checked(tpl, &st.selector)?;
+                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    let pat = substitute_amp_checked(tpl, &st.selector_pattern)?;
+                    (sel, pat)
+                };
                 if !is_last {
                     if out_rules.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                         return Err(SheetParseError::Parse(format!(
@@ -453,7 +465,7 @@ fn lower_candidate_top_down(
                     selector: next_sel,
                     selector_pattern: next_pat,
                     at_rules: st.at_rules,
-                    nested_under_pseudo_element: !is_last,
+                    in_css_nesting: true,
                 });
             }
             if is_last && !next_states.is_empty() {
@@ -482,31 +494,31 @@ fn lower_candidate_top_down(
         let mut next_states = Vec::new();
         for st in &states {
             for w in &wrappers {
-                let (next_sel, next_pat, next_nested_pe) =
-                    if !w.is_style_rule && !w.wraps_in_amp_rule {
-                        (
-                            st.selector.clone(),
-                            st.selector_pattern.clone(),
-                            st.nested_under_pseudo_element,
-                        )
-                    } else if st.nested_under_pseudo_element {
-                        // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明时把后续样式规则变体
-                        // （含 `not-*hover` 的 `& { ... }` 与 `[&]`）嵌套在 `::before { ... }` 内，
-                        // 按 CSS Nesting 1 把伪元素父级折叠为空列表 `:is()`；中间选择器（如 `:is():is(.a)`）
-                        // 必须保留至更深层 `:not(&)` 展开，仅在最终发射阶段由 `prune_dead_selector_branches` 裁剪死分支。
-                        let desugared = combine_nested_selector(":is()", &w.selector)?;
-                        if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
-                            continue;
-                        }
-                        (desugared.clone(), desugared, false)
-                    } else {
-                        let sel = combine_nested_selector(&st.selector, &w.selector)?;
-                        if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
-                            continue;
-                        }
-                        let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
-                        (sel, pat, false)
-                    };
+                let (next_sel, next_pat, next_nesting) = if !w.is_style_rule && !w.wraps_in_amp_rule
+                {
+                    (
+                        st.selector.clone(),
+                        st.selector_pattern.clone(),
+                        st.in_css_nesting,
+                    )
+                } else if st.in_css_nesting {
+                    // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明后，把其余所有样式规则变体
+                    // 与工具内部嵌套规则持续置入 CSS 嵌套块内；每层按 CSS Nesting Level 1 剥离父级含伪元素分支
+                    //（全含伪元素时退化为 `:is()`），并保留中间死选择器供更深层 `:not(&)` 展开。
+                    let parent = desugar_nested_parent_for_amp(&st.selector);
+                    let desugared = combine_nested_selector(&parent, &w.selector)?;
+                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    (desugared.clone(), desugared, true)
+                } else {
+                    let sel = combine_nested_selector(&st.selector, &w.selector)?;
+                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
+                    (sel, pat, false)
+                };
                 if next_states.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                     return Err(SheetParseError::Parse(format!(
                         "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
@@ -518,7 +530,7 @@ fn lower_candidate_top_down(
                     selector: next_sel,
                     selector_pattern: next_pat,
                     at_rules,
-                    nested_under_pseudo_element: next_nested_pe,
+                    in_css_nesting: next_nesting,
                 });
             }
         }
@@ -535,7 +547,7 @@ fn lower_candidate_top_down(
             &st.selector,
             &st.selector_pattern,
             &st.at_rules,
-            st.nested_under_pseudo_element,
+            st.in_css_nesting,
             &mut out_rules,
         )?;
     }
@@ -548,7 +560,7 @@ fn flatten_lower_nodes(
     selector: &str,
     selector_pattern: &str,
     at_rules: &[(String, String)],
-    nested_under_pseudo_element: bool,
+    in_css_nesting: bool,
     out_rules: &mut Vec<FlattenedCssRule>,
 ) -> Result<(), SheetParseError> {
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
@@ -585,8 +597,12 @@ fn flatten_lower_nodes(
                 children,
             } => {
                 flush_pending(&mut pending_decls, out_rules)?;
-                let (combined_sel, combined_pat) = if nested_under_pseudo_element {
-                    let desugared = combine_nested_selector(":is()", nested_sel)?;
+                let (combined_sel, combined_pat) = if in_css_nesting {
+                    let parent = desugar_nested_parent_for_amp(selector);
+                    let desugared = combine_nested_selector(&parent, nested_sel)?;
+                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
                     (desugared.clone(), desugared)
                 } else {
                     (
@@ -600,7 +616,7 @@ fn flatten_lower_nodes(
                     &combined_sel,
                     &combined_pat,
                     at_rules,
-                    false,
+                    in_css_nesting,
                     out_rules,
                 )?;
             }
@@ -618,7 +634,7 @@ fn flatten_lower_nodes(
                     selector,
                     selector_pattern,
                     &child_at,
-                    nested_under_pseudo_element,
+                    in_css_nesting,
                     out_rules,
                 )?;
             }

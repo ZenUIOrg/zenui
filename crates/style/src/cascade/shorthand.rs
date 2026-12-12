@@ -9,6 +9,7 @@
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
+use super::capability::CapabilityMatrix;
 use super::capability_calc::value_contains_var;
 use super::decl_validate::is_valid_shorthand_component;
 use super::decl_validate_fn::{steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints};
@@ -289,15 +290,19 @@ pub(crate) fn expand_to_physical(
         .collect()
 }
 
-/// 在 `var()` 代换完成后重新解析并展开待代换简写，校验全部分量合法性（整条简写原子 IACVT）；
-/// 若代换后语法非法、含嵌套 CSS 全局关键字或包含 `!important` 注入则返回 `None`。
+/// 在 `var()` 代换完成后重新解析并展开待代换简写，校验全部分量合法性与当前能力矩阵约束（整条简写原子 IACVT）；
+/// 若代换后语法非法、超出能力矩阵、含嵌套 CSS 全局关键字或包含 `!important` 注入则返回 `None`。
 pub(crate) fn expand_shorthand_after_var(
     shorthand: StandardProperty,
     substituted_text: &str,
     dir: CascadeDirection,
+    capability: CapabilityMatrix,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
     let val = reparse_substituted_value(shorthand.css_name(), substituted_text)?;
     if let CssValue::Wide(kw) = val {
+        capability
+            .check_substituted_property_value(shorthand, &val, substituted_text)
+            .ok()?;
         return Some(
             shorthand_targets(shorthand, dir)
                 .into_iter()
@@ -308,6 +313,9 @@ pub(crate) fn expand_shorthand_after_var(
     if value_contains_var(&val) {
         return None;
     }
+    capability
+        .check_substituted_property_value(shorthand, &val, substituted_text)
+        .ok()?;
     if shorthand == StandardProperty::Columns
         && !top_level_non_zero_numbers_are_ints(substituted_text, true)
     {

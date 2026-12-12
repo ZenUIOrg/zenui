@@ -5,6 +5,7 @@ use zenui_style::cascade::{
     NodeFacts, PseudoStateFlags, Resolve, StyleLayers, ThemeVars,
 };
 
+use crate::order::AstNode;
 use crate::utility::DesignSystem;
 
 fn tailwind_theme_env(env: Environment) -> Environment {
@@ -273,4 +274,116 @@ fn comma_separated_partial_amp_variants_never_leak_global_selectors() {
         &env,
     );
     assert_eq!(tr_g.computed_value("padding-top"), "16px");
+}
+
+#[test]
+fn chained_and_nested_pseudo_element_variants_match_tailwind_and_chrome() {
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let b_facts = Facts::standalone(NodeFacts::new("div").with_class("b"));
+
+    // 1. `before:` / `after:` 触发 CSS 嵌套块后，连续伪元素与嵌套任意 `:not(&)` 必须按宽容 `:is()` 复活。
+    for cand in [
+        "before:after:[.b:not(&)]:p-4",
+        "before:before:[.b:not(&)]:p-4",
+        "before:placeholder:[.b:not(&)]:p-4",
+        "before:marker:[.b:not(&)]:p-4",
+        "before:first-letter:[.b:not(&)]:p-4",
+        "before:[&::after]:[.b:not(&)]:p-4",
+        "before:hover:placeholder:[.b:not(&)]:p-4",
+        "before:placeholder:hover:[.b:not(&)]:p-4",
+    ] {
+        let tr = resolve_lowered(&[cand], &b_facts, &env);
+        assert_eq!(
+            tr.computed_value("padding-top"),
+            "16px",
+            "`{cand}` must match `.b` via nested CSS forgiving `:is()` desugaring"
+        );
+    }
+
+    // 2. 终端 `before:` / `after:` 与自定义嵌套规则工具组合同样保持 CSS 嵌套块语义。
+    for cand in ["before:rev-u", "after:rev-u", "before:after:rev-u"] {
+        let mut ds = DesignSystem::new();
+        ds.register_static_utility(
+            "rev-u",
+            vec![AstNode::Rule {
+                selector: ".b:not(&)".to_owned(),
+                nodes: vec![AstNode::Declaration {
+                    property: "padding-top".to_owned(),
+                    value: Some("16px".to_owned()),
+                    important: false,
+                }],
+            }],
+        );
+        let lowered = ds.lower_candidates(&[cand]).unwrap();
+        let layers = StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        };
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &b_facts,
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            tr.computed_value("padding-top"),
+            "16px",
+            "terminal `{cand}` with nested `.b:not(&)` utility must match `.b`"
+        );
+    }
+
+    // 3. 多分支宽容剥离与跨层嵌套链对齐 Tailwind 4.3.5 + Chrome 158。
+    let c_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let bc_facts = Facts::standalone(NodeFacts::new("div").with_classes(["b", "c"]));
+    let tr_multi_c = resolve_lowered(
+        &["before:[.b:not(&),&::after]:[.c:not(&)]:p-4"],
+        &c_facts,
+        &env,
+    );
+    let tr_multi_bc = resolve_lowered(
+        &["before:[.b:not(&),&::after]:[.c:not(&)]:p-4"],
+        &bc_facts,
+        &env,
+    );
+    assert_eq!(tr_multi_c.computed_value("padding-top"), "16px");
+    assert_eq!(tr_multi_bc.computed_value("padding-top"), "0px");
+
+    let tr_chain_c = resolve_lowered(
+        &["before:[.b:not(&)]:after:[.c:not(&)]:p-4"],
+        &c_facts,
+        &env,
+    );
+    let tr_chain_bc = resolve_lowered(
+        &["before:[.b:not(&)]:after:[.c:not(&)]:p-4"],
+        &bc_facts,
+        &env,
+    );
+    assert_eq!(tr_chain_c.computed_value("padding-top"), "16px");
+    assert_eq!(tr_chain_bc.computed_value("padding-top"), "16px");
+
+    let b_after_facts = Facts::standalone(NodeFacts::new("div").with_class("b"))
+        .with_pseudo_element(Some(CascadePseudoElement::After));
+    let tr_b_after = resolve_lowered(&["before:[.b:not(&)]:after:p-4"], &b_after_facts, &env);
+    assert_eq!(tr_b_after.computed_value("padding-top"), "16px");
+
+    // 4. 外层扁平拼接产生非法双伪元素或死 `:is()` 分支时保持 0px（不误复活）。
+    for dead in [
+        "placeholder:before:[.b:not(&)]:p-4",
+        "placeholder:after:[.b:not(&)]:p-4",
+        "placeholder:placeholder:[.b:not(&)]:p-4",
+        "[&::before]:[&::after]:[.b:not(&)]:p-4",
+        "before:after:p-4",
+        "before:after:not-hover:p-4",
+        "before:placeholder:not-hover:p-4",
+        "before:space-y-4",
+    ] {
+        let tr = resolve_lowered(&[dead], &b_facts, &env);
+        assert_eq!(
+            tr.computed_value("padding-top"),
+            "0px",
+            "`{dead}` must remain dead on `.b`"
+        );
+    }
 }

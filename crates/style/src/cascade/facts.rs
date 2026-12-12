@@ -316,7 +316,16 @@ impl ElementTree {
     }
 
     /// 添加一个节点，可选挂接到父节点末尾并维护兄弟链表。
+    ///
+    /// # Panics
+    ///
+    /// 当 `parent` 为 `Some(id)` 且 `id` 不属于当前元素树（越界）时 panic，防止写入悬空父指针。
     pub fn add_node(&mut self, parent: Option<NodeId>, facts: NodeFacts) -> NodeId {
+        assert!(
+            parent.is_none_or(|p| p.0 < self.nodes.len()),
+            "parent {parent:?} out of bounds for ElementTree of len {}",
+            self.nodes.len()
+        );
         let id = NodeId(self.nodes.len());
         let prev_sibling = parent.and_then(|p| self.nodes.get(p.0)?.children.last().copied());
         self.nodes.push(TreeNode {

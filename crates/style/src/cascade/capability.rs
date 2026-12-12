@@ -549,6 +549,30 @@ impl CapabilityMatrix {
         check_property_value(std_prop, value, raw_value)
     }
 
+    /// 在 `resolve` 阶段对完成 `var()` 代换后的标准声明执行能力矩阵重检。
+    ///
+    /// `FULL_CASCADE` 始终放行；`CURRENT` 下校验属性本身处于 S01 `Supported` 集合，
+    /// 且代换后的值满足 S01 值级/简写分量门禁（其中 `animation` 走 `spin`/`pulse` 代换后白名单），
+    /// 未通过时由调用方按 CSS Variables 1 判为计算值阶段失效（IACVT）。
+    pub(crate) fn check_substituted_property_value(
+        self,
+        prop: StandardProperty,
+        value: &CssValue,
+        raw_value: &str,
+    ) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::FullCascade) {
+            return Ok(());
+        }
+        let status = standard_property_status(prop);
+        if !status.is_supported() {
+            return Err(CapabilityError::new(prop.css_name(), status));
+        }
+        if prop == StandardProperty::Animation {
+            return super::capability_motion::check_substituted_s01_animation(value, raw_value);
+        }
+        check_property_value(prop, value, raw_value)
+    }
+
     /// 校验选择器列表中的所有伪元素与伪类。
     ///
     /// # Errors

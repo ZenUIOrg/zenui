@@ -393,3 +393,31 @@ pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
     }
     out
 }
+
+fn complex_has_pseudo_element(sel: &ComplexSelector) -> bool {
+    sel.head.pseudo_element.is_some() || sel.tail.iter().any(|(_, c)| c.pseudo_element.is_some())
+}
+
+/// 按 CSS Nesting Level 1 与 Selectors 4 宽容 `:is()` 列表语义：
+/// 当嵌套规则把外层选择器代换给 `&` 时，丢弃包含伪元素的逗号分支；
+/// 若所有分支均含伪元素（或为空），返回无匹配空列表 `:is()`。
+pub(crate) fn desugar_nested_parent_for_amp(parent_selector: &str) -> String {
+    let mut live = Vec::new();
+    for raw in crate::candidate::split_top_level(parent_selector, ',') {
+        let branch = raw.trim();
+        if branch.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_selector_list(branch, SelectorProfile::FullCascade) else {
+            continue;
+        };
+        if !parsed.selectors.iter().any(complex_has_pseudo_element) {
+            live.push(branch);
+        }
+    }
+    if live.is_empty() {
+        ":is()".to_owned()
+    } else {
+        live.join(", ")
+    }
+}

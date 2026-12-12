@@ -194,7 +194,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
     // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
-    let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline, env)?;
+    let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
     for (order, decl) in lowered_inline {
         let importance = if decl.important {
             Importance::Important
@@ -963,7 +963,8 @@ fn winning_candidate_var_raw(
                     return Ok(Some((slice, wrappers, shorthand_key)));
                 }
                 if let Some(sub) = substitute_resolved_vars_checked(raw_text, custom, false, 0)?
-                    && let Some(pairs) = expand_shorthand_after_var(*shorthand, &sub, dir)
+                    && let Some(pairs) =
+                        expand_shorthand_after_var(*shorthand, &sub, dir, env.capability)
                     && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
                 {
                     match val {
@@ -982,7 +983,6 @@ fn winning_candidate_var_raw(
                         _ => {}
                     }
                 }
-                let _ = env;
                 return Ok((!slice.is_empty()).then_some((slice, wrappers, shorthand_key)));
             }
             _ => return Ok(None),
@@ -1071,9 +1071,13 @@ fn eval_physical_slot(
                     };
                     match substituted {
                         Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
-                            matches!(v, CssValue::Wide(_))
+                            (matches!(v, CssValue::Wide(_))
                                 || (!value_contains_var(v)
-                                    && is_valid_physical_longhand(prop, v, Some(&sub)))
+                                    && is_valid_physical_longhand(prop, v, Some(&sub))))
+                                && env
+                                    .capability
+                                    .check_substituted_property_value(prop, v, &sub)
+                                    .is_ok()
                         }),
                         None => None,
                     }
@@ -1106,9 +1110,10 @@ fn eval_physical_slot(
                     };
                     match substituted {
                         Some(sub) => {
-                            expand_shorthand_after_var(*shorthand, &sub, dir).and_then(|pairs| {
-                                pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
-                            })
+                            expand_shorthand_after_var(*shorthand, &sub, dir, env.capability)
+                                .and_then(|pairs| {
+                                    pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
+                                })
                         }
                         None => None,
                     }

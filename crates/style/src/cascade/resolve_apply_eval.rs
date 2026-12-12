@@ -228,7 +228,7 @@ pub(crate) fn eval_border_width(value: &CssValue, ctx: &CalcContext) -> Option<(
 
 pub(crate) fn eval_border_style(
     value: &CssValue,
-    allow_auto: bool,
+    is_outline: bool,
 ) -> Option<(BorderStyleVal, String)> {
     let CssValue::Ident(s) = value else {
         return None;
@@ -236,7 +236,7 @@ pub(crate) fn eval_border_style(
     let lower = s.to_ascii_lowercase();
     let v = match lower.as_str() {
         "none" => BorderStyleVal::None,
-        "hidden" => BorderStyleVal::Hidden,
+        "hidden" if !is_outline => BorderStyleVal::Hidden,
         "solid" => BorderStyleVal::Solid,
         "dashed" => BorderStyleVal::Dashed,
         "dotted" => BorderStyleVal::Dotted,
@@ -245,7 +245,7 @@ pub(crate) fn eval_border_style(
         "ridge" => BorderStyleVal::Ridge,
         "inset" => BorderStyleVal::Inset,
         "outset" => BorderStyleVal::Outset,
-        "auto" if allow_auto => BorderStyleVal::Auto,
+        "auto" if is_outline => BorderStyleVal::Auto,
         _ => return None,
     };
     Some((v, lower))

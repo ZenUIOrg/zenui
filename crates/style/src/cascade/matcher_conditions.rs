@@ -685,12 +685,11 @@ fn eval_container_aspect_ratio(
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {
-    const EPS: f64 = 1e-6;
     match op {
-        RangeOp::Lt => lhs < rhs - EPS,
-        RangeOp::Le => lhs <= rhs + EPS,
-        RangeOp::Gt => lhs > rhs + EPS,
-        RangeOp::Ge => lhs >= rhs - EPS,
-        RangeOp::Eq => (lhs - rhs).abs() <= EPS,
+        RangeOp::Lt => lhs < rhs,
+        RangeOp::Le => lhs <= rhs,
+        RangeOp::Gt => lhs > rhs,
+        RangeOp::Ge => lhs >= rhs,
+        RangeOp::Eq => lhs == rhs,
     }
 }

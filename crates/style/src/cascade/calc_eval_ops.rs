@@ -6,7 +6,7 @@ use super::types::{DeferredMathNode, FixedPercent, FixedPx, MathF64};
 
 pub(super) const EXP_ZERO: [i16; 6] = [0, 0, 0, 0, 0, 0];
 pub(super) const EXP_PX: [i16; 6] = [1, 0, 0, 0, 0, 0];
-const EXP_DEG: [i16; 6] = [0, 1, 0, 0, 0, 0];
+pub(super) const EXP_DEG: [i16; 6] = [0, 1, 0, 0, 0, 0];
 const EXP_MS: [i16; 6] = [0, 0, 1, 0, 0, 0];
 const EXP_HZ: [i16; 6] = [0, 0, 0, 1, 0, 0];
 const EXP_DPPX: [i16; 6] = [0, 0, 0, 0, 1, 0];

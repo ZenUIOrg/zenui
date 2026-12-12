@@ -7,7 +7,7 @@
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval_ops::{
-    EXP_ZERO, HINT_PX, add_qty, div_qty, is_valid_final_exps, linear_compound_to_deferred,
+    EXP_DEG, EXP_ZERO, HINT_PX, add_qty, div_qty, is_valid_final_exps, linear_compound_to_deferred,
     linear_to_deferred, mul_qty, neg_qty, normalize_final_qty, pct_unit_node, px_unit_node,
     scalar_compound_to_deferred,
 };
@@ -102,6 +102,84 @@ pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
         f64::from(f32::MAX)
     } else {
         n
+    }
+}
+
+pub(crate) fn css_sin_deg(d: f64) -> f64 {
+    if !d.is_finite() {
+        return f64::NAN;
+    }
+    let rem = d.rem_euclid(360.0);
+    if rem == 0.0 || rem == 180.0 || rem == 360.0 {
+        0.0
+    } else if rem == 90.0 {
+        1.0
+    } else if rem == 270.0 {
+        -1.0
+    } else {
+        rem.to_radians().sin()
+    }
+}
+
+pub(crate) fn css_cos_deg(d: f64) -> f64 {
+    if !d.is_finite() {
+        return f64::NAN;
+    }
+    let rem = d.rem_euclid(360.0);
+    if rem == 0.0 || rem == 360.0 {
+        1.0
+    } else if rem == 90.0 || rem == 270.0 {
+        0.0
+    } else if rem == 180.0 {
+        -1.0
+    } else {
+        rem.to_radians().cos()
+    }
+}
+
+pub(crate) fn css_tan_deg(d: f64) -> f64 {
+    if !d.is_finite() {
+        return f64::NAN;
+    }
+    let rem = d.rem_euclid(360.0);
+    if rem == 0.0 || rem == 180.0 || rem == 360.0 {
+        0.0
+    } else if rem == 45.0 || rem == 225.0 {
+        1.0
+    } else if rem == 135.0 || rem == 315.0 {
+        -1.0
+    } else if rem == 90.0 {
+        f64::INFINITY
+    } else if rem == 270.0 {
+        f64::NEG_INFINITY
+    } else {
+        rem.to_radians().tan()
+    }
+}
+
+pub(crate) fn css_pow(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
+        f64::NAN
+    } else {
+        a.powf(b)
+    }
+}
+
+pub(crate) fn css_log(a: f64, base: Option<f64>) -> f64 {
+    if let Some(b) = base {
+        if a.is_nan() || b.is_nan() || a < 0.0 || b <= 0.0 || b == 1.0 {
+            f64::NAN
+        } else if b == 10.0 {
+            a.log10()
+        } else if b == 2.0 {
+            a.log2()
+        } else {
+            a.log(b)
+        }
+    } else if a.is_nan() || a < 0.0 {
+        f64::NAN
+    } else {
+        a.ln()
     }
 }
 
@@ -386,7 +464,7 @@ impl EvalQty {
         }
     }
 
-    pub(super) fn is_number_like(&self) -> bool {
+    pub(crate) fn is_number_like(&self) -> bool {
         match self {
             Self::Number(_) | Self::DeferredNumber(_) => true,
             Self::Compound { exps, .. } => {
@@ -819,110 +897,169 @@ fn eval_math_fn(
                 ))))
             }
         }
-        "sin" => {
-            let d = angle_deg(&expr_arg(0)?)?;
-            let res = if !d.is_finite() {
-                f64::NAN
+        "sin" | "cos" | "tan" => {
+            let arg = expr_arg(0)?;
+            if let Some(d) = angle_deg(&arg) {
+                let res = match name {
+                    "sin" => css_sin_deg(d),
+                    "cos" => css_cos_deg(d),
+                    _ => css_tan_deg(d),
+                };
+                return Some(EvalQty::Number(res));
+            }
+            let (node, is_deg) = if arg.is_number_like() {
+                (arg.to_deferred_node()?, false)
+            } else if let EvalQty::DeferredCompound {
+                node,
+                exps,
+                percent_hint: None,
+            } = arg
+                && exps == EXP_DEG
+            {
+                (node, true)
             } else {
-                let rem = d.rem_euclid(360.0);
-                if rem == 0.0 || rem == 180.0 || rem == 360.0 {
-                    0.0
-                } else if rem == 90.0 {
-                    1.0
-                } else if rem == 270.0 {
-                    -1.0
-                } else {
-                    rem.to_radians().sin()
-                }
+                return None;
             };
-            Some(EvalQty::Number(res))
-        }
-        "cos" => {
-            let d = angle_deg(&expr_arg(0)?)?;
-            let res = if !d.is_finite() {
-                f64::NAN
-            } else {
-                let rem = d.rem_euclid(360.0);
-                if rem == 0.0 || rem == 360.0 {
-                    1.0
-                } else if rem == 90.0 || rem == 270.0 {
-                    0.0
-                } else if rem == 180.0 {
-                    -1.0
-                } else {
-                    rem.to_radians().cos()
-                }
+            let deferred = match name {
+                "sin" => DeferredMathNode::Sin {
+                    arg: Box::new(node),
+                    is_deg,
+                },
+                "cos" => DeferredMathNode::Cos {
+                    arg: Box::new(node),
+                    is_deg,
+                },
+                _ => DeferredMathNode::Tan {
+                    arg: Box::new(node),
+                    is_deg,
+                },
             };
-            Some(EvalQty::Number(res))
+            Some(EvalQty::DeferredNumber(deferred))
         }
-        "tan" => {
-            let d = angle_deg(&expr_arg(0)?)?;
-            let res = if !d.is_finite() {
-                f64::NAN
-            } else {
-                let rem = d.rem_euclid(360.0);
-                if rem == 0.0 || rem == 180.0 || rem == 360.0 {
-                    0.0
-                } else if rem == 45.0 || rem == 225.0 {
-                    1.0
-                } else if rem == 135.0 || rem == 315.0 {
-                    -1.0
-                } else if rem == 90.0 {
-                    f64::INFINITY
-                } else if rem == 270.0 {
-                    f64::NEG_INFINITY
-                } else {
-                    rem.to_radians().tan()
-                }
+        "asin" | "acos" | "atan" => {
+            let arg = expr_arg(0)?;
+            if let Some(n) = arg.to_number() {
+                let d = match name {
+                    "asin" => n.asin().to_degrees(),
+                    "acos" => n.acos().to_degrees(),
+                    _ => n.atan().to_degrees(),
+                };
+                return Some(EvalQty::Deg(d));
+            }
+            if !arg.is_number_like() {
+                return None;
+            }
+            let inner = Box::new(arg.to_deferred_node()?);
+            let node = match name {
+                "asin" => DeferredMathNode::Asin(inner),
+                "acos" => DeferredMathNode::Acos(inner),
+                _ => DeferredMathNode::Atan(inner),
             };
-            Some(EvalQty::Number(res))
+            Some(EvalQty::DeferredCompound {
+                node,
+                exps: EXP_DEG,
+                percent_hint: None,
+            })
         }
-        "asin" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.asin().to_degrees())),
-        "acos" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.acos().to_degrees())),
-        "atan" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.atan().to_degrees())),
         "atan2" => {
             let lhs = expr_arg(0)?;
             let rhs = expr_arg(1)?;
-            let (y, x) = same_unit_pair(&lhs, &rhs).or_else(|| match (&lhs, &rhs) {
+            if let Some((y, x)) = same_unit_pair(&lhs, &rhs).or_else(|| match (&lhs, &rhs) {
                 (
                     EvalQty::Compound { value: y, exps: e1 },
                     EvalQty::Compound { value: x, exps: e2 },
                 ) if e1 == e2 => Some((*y, *x)),
                 _ => None,
-            })?;
-            Some(EvalQty::Deg(y.atan2(x).to_degrees()))
+            }) {
+                return Some(EvalQty::Deg(y.atan2(x).to_degrees()));
+            }
+            let is_hinted_lp = |q: &EvalQty| {
+                matches!(q, EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_))
+                    || matches!(
+                        q,
+                        EvalQty::Compound { exps, .. }
+                            if exps[1..5] == [0; 4]
+                                && exps[0] != 0
+                                && exps[5] != 0
+                                && exps[0].checked_add(exps[5]) == Some(1)
+                    )
+            };
+            if (lhs.is_number_like() && rhs.is_number_like())
+                || (is_hinted_lp(&lhs) && is_hinted_lp(&rhs))
+            {
+                let node = DeferredMathNode::Atan2(
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(rhs.to_deferred_node()?),
+                );
+                return Some(EvalQty::DeferredCompound {
+                    node,
+                    exps: EXP_DEG,
+                    percent_hint: None,
+                });
+            }
+            None
         }
         "pow" => {
-            let a = expr_arg(0)?.to_number()?;
-            let b = expr_arg(1)?.to_number()?;
-            let res = if a.is_nan() || b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
-                f64::NAN
-            } else {
-                a.powf(b)
-            };
-            Some(EvalQty::Number(res))
+            let lhs = expr_arg(0)?;
+            let rhs = expr_arg(1)?;
+            if let (Some(a), Some(b)) = (lhs.to_number(), rhs.to_number()) {
+                return Some(EvalQty::Number(css_pow(a, b)));
+            }
+            if lhs.is_number_like() && rhs.is_number_like() {
+                return Some(EvalQty::DeferredNumber(DeferredMathNode::Pow(
+                    Box::new(lhs.to_deferred_node()?),
+                    Box::new(rhs.to_deferred_node()?),
+                )));
+            }
+            None
         }
-        "sqrt" => Some(EvalQty::Number(expr_arg(0)?.to_number()?.sqrt())),
-        "exp" => Some(EvalQty::Number(expr_arg(0)?.to_number()?.exp())),
-        "log" => {
-            let a = expr_arg(0)?.to_number()?;
-            let res = if let Some(b_qty) = expr_arg(1) {
-                let b = b_qty.to_number()?;
-                if a.is_nan() || b.is_nan() || a < 0.0 || b <= 0.0 || b == 1.0 {
-                    f64::NAN
-                } else if b == 10.0 {
-                    a.log10()
-                } else if b == 2.0 {
-                    a.log2()
-                } else {
-                    a.log(b)
-                }
-            } else if a.is_nan() || a < 0.0 {
-                f64::NAN
+        "sqrt" => {
+            let arg = expr_arg(0)?;
+            if let Some(a) = arg.to_number() {
+                Some(EvalQty::Number(a.sqrt()))
+            } else if arg.is_number_like() {
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Sqrt(Box::new(
+                    arg.to_deferred_node()?,
+                ))))
             } else {
-                a.ln()
+                None
+            }
+        }
+        "exp" => {
+            let arg = expr_arg(0)?;
+            if let Some(a) = arg.to_number() {
+                Some(EvalQty::Number(a.exp()))
+            } else if arg.is_number_like() {
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Exp(Box::new(
+                    arg.to_deferred_node()?,
+                ))))
+            } else {
+                None
+            }
+        }
+        "log" => {
+            let lhs = expr_arg(0)?;
+            let rhs = match args.len() {
+                1 => None,
+                2 => Some(expr_arg(1)?),
+                _ => return None,
             };
-            Some(EvalQty::Number(res))
+            if let Some(a) = lhs.to_number()
+                && rhs.as_ref().is_none_or(|b| b.to_number().is_some())
+            {
+                return Some(EvalQty::Number(css_log(a, rhs.and_then(|b| b.to_number()))));
+            }
+            if lhs.is_number_like() && rhs.as_ref().is_none_or(EvalQty::is_number_like) {
+                let b_node = match rhs {
+                    Some(b) => Some(Box::new(b.to_deferred_node()?)),
+                    None => None,
+                };
+                return Some(EvalQty::DeferredNumber(DeferredMathNode::Log(
+                    Box::new(lhs.to_deferred_node()?),
+                    b_node,
+                )));
+            }
+            None
         }
         "hypot" => {
             if args.is_empty() {

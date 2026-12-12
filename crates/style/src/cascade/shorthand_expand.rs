@@ -14,15 +14,17 @@ use super::shorthand::{shorthand_targets, space_items};
 use super::shorthand_bg_font::wrap_comma_layers;
 use super::types::CascadeDirection;
 
-fn is_line_style_ident(v: &CssValue) -> bool {
-    matches!(
-        v,
-        CssValue::Ident(s)
-            if matches!(
-                s.to_ascii_lowercase().as_str(),
-                "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-            )
-    )
+fn is_line_style_ident(v: &CssValue, is_outline: bool) -> bool {
+    let CssValue::Ident(s) = v else {
+        return false;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "none" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+        | "outset" => true,
+        "hidden" => !is_outline,
+        "auto" => is_outline,
+        _ => false,
+    }
 }
 
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
@@ -187,7 +189,7 @@ pub(crate) fn expand_border_shorthand(
     let mut style = None;
     let mut color = None;
     for item in items {
-        if style.is_none() && is_line_style_ident(item) {
+        if style.is_none() && is_line_style_ident(item, false) {
             style = Some(item.clone());
         } else if width.is_none() && is_border_width_val(item) {
             width = Some(item.clone());
@@ -228,10 +230,7 @@ pub(crate) fn expand_outline_shorthand(
     let mut style = None;
     let mut color = None;
     for item in items {
-        if style.is_none()
-            && (is_line_style_ident(item)
-                || matches!(item, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")))
-        {
+        if style.is_none() && is_line_style_ident(item, true) {
             style = Some(item.clone());
         } else if width.is_none() && is_border_width_val(item) {
             width = Some(item.clone());

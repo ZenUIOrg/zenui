@@ -209,6 +209,19 @@ fn is_non_neg_num(v: &CssValue) -> bool {
     }
 }
 
+/// 专用于语法同时接受 `<number>` 与 `<length-percentage>` 的属性（如 `line-height`、`stroke-width`）：
+/// 允许在无百分比基数上下文中依赖延迟长度/百分比消去产生无量纲标量的数学表达式。
+fn is_non_neg_num_lp(v: &CssValue) -> bool {
+    match v {
+        CssValue::Number(n) => n.is_finite() && *n >= 0.0,
+        CssValue::Calc(_) => {
+            let ctx = dummy_calc_ctx();
+            eval_css_qty(v, &ctx).is_some_and(|q| q.is_number_like())
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn is_num_or_pct_full(v: &CssValue) -> bool {
     if matches!(v, CssValue::Calc(_)) {
         let ctx = dummy_calc_ctx();
@@ -246,14 +259,14 @@ fn is_border_width_val(v: &CssValue) -> bool {
     kw(v, &["thin", "medium", "thick"]) || is_len(v, true)
 }
 
-fn is_border_style_val(v: &CssValue, allow_auto: bool) -> bool {
+fn is_border_style_val(v: &CssValue, is_outline: bool) -> bool {
     kw(
         v,
         &[
-            "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset",
-            "outset",
+            "none", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
         ],
-    ) || (allow_auto && kw(v, &["auto"]))
+    ) || (!is_outline && kw(v, &["hidden"]))
+        || (is_outline && kw(v, &["auto"]))
 }
 
 pub(super) fn is_color(v: &CssValue) -> bool {
@@ -898,7 +911,7 @@ pub(crate) fn is_valid_physical_longhand(
                 || matches!(v, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url"))
                 || is_color(v)
         }
-        P::StrokeWidth => is_non_neg_num(v) || is_lp(v, true),
+        P::StrokeWidth => is_non_neg_num_lp(v) || is_lp(v, true),
         P::ObjectFit => kw(v, &["fill", "contain", "cover", "none", "scale-down"]),
         P::ImageRendering => kw(
             v,
@@ -993,7 +1006,7 @@ pub(crate) fn is_valid_physical_longhand(
                 ],
             ) || is_lp(v, true)
         }
-        P::LineHeight => kw(v, &["normal"]) || is_non_neg_num(v) || is_lp(v, true),
+        P::LineHeight => kw(v, &["normal"]) || is_non_neg_num_lp(v) || is_lp(v, true),
         P::FontWeight => {
             kw(v, &["normal", "bold", "bolder", "lighter"])
                 || matches!(v, CssValue::Number(n) if n.is_finite() && (1.0..=1000.0).contains(n))

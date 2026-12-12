@@ -405,6 +405,28 @@ pub(crate) enum DeferredMathNode {
     Rem(Box<Self>, Box<Self>),
     /// `hypot(a, b, ...)`
     Hypot(Vec<Self>),
+    /// `sin(x)`（`is_deg == true` 时入参为角度制，否则为弧度制）。
+    Sin { arg: Box<Self>, is_deg: bool },
+    /// `cos(x)`（`is_deg == true` 时入参为角度制，否则为弧度制）。
+    Cos { arg: Box<Self>, is_deg: bool },
+    /// `tan(x)`（`is_deg == true` 时入参为角度制，否则为弧度制）。
+    Tan { arg: Box<Self>, is_deg: bool },
+    /// `asin(x)`（输出角度制）。
+    Asin(Box<Self>),
+    /// `acos(x)`（输出角度制）。
+    Acos(Box<Self>),
+    /// `atan(x)`（输出角度制）。
+    Atan(Box<Self>),
+    /// `atan2(y, x)`（输出角度制）。
+    Atan2(Box<Self>, Box<Self>),
+    /// `pow(a, b)`
+    Pow(Box<Self>, Box<Self>),
+    /// `sqrt(x)`
+    Sqrt(Box<Self>),
+    /// `exp(x)`
+    Exp(Box<Self>),
+    /// `log(a)` 或 `log(a, base)`
+    Log(Box<Self>, Option<Box<Self>>),
     /// 非负属性使用值期钳制（求值结果 `max(0px, inner)`，保持原始计算值文本序列化）。
     ClampNonNegative(Box<Self>),
 }
@@ -471,6 +493,35 @@ impl DeferredMathNode {
             ),
             Self::Hypot(items) => super::calc_eval::css_hypot(
                 items.iter().map(|item| item.evaluate_px(percent_basis_px)),
+            ),
+            Self::Sin { arg, is_deg } => {
+                let x = arg.evaluate_px(percent_basis_px);
+                super::calc_eval::css_sin_deg(if *is_deg { x } else { x.to_degrees() })
+            }
+            Self::Cos { arg, is_deg } => {
+                let x = arg.evaluate_px(percent_basis_px);
+                super::calc_eval::css_cos_deg(if *is_deg { x } else { x.to_degrees() })
+            }
+            Self::Tan { arg, is_deg } => {
+                let x = arg.evaluate_px(percent_basis_px);
+                super::calc_eval::css_tan_deg(if *is_deg { x } else { x.to_degrees() })
+            }
+            Self::Asin(inner) => inner.evaluate_px(percent_basis_px).asin().to_degrees(),
+            Self::Acos(inner) => inner.evaluate_px(percent_basis_px).acos().to_degrees(),
+            Self::Atan(inner) => inner.evaluate_px(percent_basis_px).atan().to_degrees(),
+            Self::Atan2(y, x) => y
+                .evaluate_px(percent_basis_px)
+                .atan2(x.evaluate_px(percent_basis_px))
+                .to_degrees(),
+            Self::Pow(a, b) => super::calc_eval::css_pow(
+                a.evaluate_px(percent_basis_px),
+                b.evaluate_px(percent_basis_px),
+            ),
+            Self::Sqrt(inner) => inner.evaluate_px(percent_basis_px).sqrt(),
+            Self::Exp(inner) => inner.evaluate_px(percent_basis_px).exp(),
+            Self::Log(a, base) => super::calc_eval::css_log(
+                a.evaluate_px(percent_basis_px),
+                base.as_ref().map(|b| b.evaluate_px(percent_basis_px)),
             ),
             Self::ClampNonNegative(inner) => {
                 let v = inner.evaluate_px(percent_basis_px);
@@ -551,6 +602,42 @@ impl DeferredMathNode {
                 let parts: Vec<String> = items.iter().map(Self::to_css_string).collect();
                 format!("hypot({})", parts.join(", "))
             }
+            Self::Sin { arg, is_deg } => {
+                if *is_deg {
+                    format!("sin(calc({} * 1deg))", arg.to_css_string())
+                } else {
+                    format!("sin({})", arg.to_css_string())
+                }
+            }
+            Self::Cos { arg, is_deg } => {
+                if *is_deg {
+                    format!("cos(calc({} * 1deg))", arg.to_css_string())
+                } else {
+                    format!("cos({})", arg.to_css_string())
+                }
+            }
+            Self::Tan { arg, is_deg } => {
+                if *is_deg {
+                    format!("tan(calc({} * 1deg))", arg.to_css_string())
+                } else {
+                    format!("tan({})", arg.to_css_string())
+                }
+            }
+            Self::Asin(inner) => format!("calc(asin({}) / 1deg)", inner.to_css_string()),
+            Self::Acos(inner) => format!("calc(acos({}) / 1deg)", inner.to_css_string()),
+            Self::Atan(inner) => format!("calc(atan({}) / 1deg)", inner.to_css_string()),
+            Self::Atan2(y, x) => {
+                format!(
+                    "calc(atan2({}, {}) / 1deg)",
+                    y.to_css_string(),
+                    x.to_css_string()
+                )
+            }
+            Self::Pow(a, b) => format!("pow({}, {})", a.to_css_string(), b.to_css_string()),
+            Self::Sqrt(inner) => format!("sqrt({})", inner.to_css_string()),
+            Self::Exp(inner) => format!("exp({})", inner.to_css_string()),
+            Self::Log(a, Some(b)) => format!("log({}, {})", a.to_css_string(), b.to_css_string()),
+            Self::Log(a, None) => format!("log({})", a.to_css_string()),
             Self::ClampNonNegative(inner) => inner.to_css_string(),
         }
     }
