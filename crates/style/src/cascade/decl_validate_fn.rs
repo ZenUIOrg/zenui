@@ -466,7 +466,7 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
             }
             _ => {
                 seen_scheme = true;
-                out.push(s.into_owned());
+                out.push(zenui_css::at_rule::escape_css_ident(&s));
             }
         }
     }

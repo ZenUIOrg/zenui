@@ -303,163 +303,277 @@ pub(crate) fn parse_relative_color_generic(
     })
 }
 
+/// 相对颜色数学函数序列化校验缓冲区上限，防止手工构造巨型 AST 触发内存放大 DoS。
+const MAX_REL_MATH_SRC_BYTES: usize = 64 * 1024;
+
+enum RelSerFrame<'a> {
+    Value { val: &'a CssValue, depth: usize },
+    Lit(&'static str),
+}
+
+enum CalcSerFrame<'a> {
+    Expr { expr: &'a CalcExpr, depth: usize },
+    Lit(&'a str),
+}
+
 fn serialize_rel_math_value(v: &CssValue, rel_kws: &[&str], out: &mut String) -> bool {
-    match v {
-        CssValue::Ident(id) => {
-            let lower = id.to_ascii_lowercase();
-            if rel_kws.iter().any(|k| lower == *k) {
-                out.push('1');
-                true
-            } else if matches!(
-                lower.as_str(),
-                "pi" | "e"
-                    | "infinity"
-                    | "-infinity"
-                    | "nan"
-                    | "nearest"
-                    | "up"
-                    | "down"
-                    | "to-zero"
-            ) {
-                out.push_str(&lower);
-                true
-            } else {
-                false
-            }
+    let mut stack = vec![RelSerFrame::Value { val: v, depth: 0 }];
+    while let Some(frame) = stack.pop() {
+        if out.len() > MAX_REL_MATH_SRC_BYTES || stack.len() > MAX_REL_MATH_SRC_BYTES {
+            return false;
         }
-        CssValue::Number(n) if n.is_finite() => {
-            out.push_str(&format!("{n}"));
-            true
-        }
-        CssValue::Percentage(p) if p.is_finite() => {
-            out.push_str(&format!("{p}%"));
-            true
-        }
-        CssValue::Dimension { value, unit } if value.is_finite() => {
-            out.push_str(&format!("{value}{}", unit_suffix_for_check(unit)));
-            true
-        }
-        CssValue::Delim(ch @ ('+' | '-' | '*' | '/')) => {
-            out.push(*ch);
-            true
-        }
-        CssValue::Var { name, .. } => {
-            out.push_str("var(");
-            out.push_str(name);
-            out.push(')');
-            true
-        }
-        CssValue::ParenBlock(inner) => {
-            out.push('(');
-            let ok = serialize_rel_math_value(inner, rel_kws, out);
-            out.push(')');
-            ok
-        }
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => {
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
+        match frame {
+            RelSerFrame::Lit(s) => out.push_str(s),
+            RelSerFrame::Value { val, depth } => match val {
+                CssValue::Ident(id) => {
+                    let lower = id.to_ascii_lowercase();
+                    if rel_kws.iter().any(|k| lower == *k) {
+                        out.push('1');
+                    } else if matches!(
+                        lower.as_str(),
+                        "pi" | "e"
+                            | "infinity"
+                            | "-infinity"
+                            | "nan"
+                            | "nearest"
+                            | "up"
+                            | "down"
+                            | "to-zero"
+                    ) {
+                        out.push_str(&lower);
+                    } else {
+                        return false;
+                    }
                 }
-                if !serialize_rel_math_value(item, rel_kws, out) {
-                    return false;
+                CssValue::Number(n) if n.is_finite() => {
+                    out.push_str(&format!("{n}"));
                 }
-            }
-            !items.is_empty()
-        }
-        CssValue::Function { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if !is_css_math_fn_name(&lower) || args.is_empty() {
-                return false;
-            }
-            out.push_str(&lower);
-            out.push('(');
-            for (i, arg) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+                CssValue::Percentage(p) if p.is_finite() => {
+                    out.push_str(&format!("{p}%"));
                 }
-                if !serialize_rel_math_value(arg, rel_kws, out) {
-                    return false;
+                CssValue::Dimension { value, unit } if value.is_finite() => {
+                    out.push_str(&format!("{value}{}", unit_suffix_for_check(unit)));
                 }
-            }
-            out.push(')');
-            true
-        }
-        CssValue::Calc(expr) => {
-            if infer_calc_dim_type(expr).is_none() {
-                return false;
-            }
-            out.push('(');
-            serialize_calc_expr_for_check(expr, out);
-            out.push(')');
-            true
-        }
-        _ => false,
-    }
-}
-
-fn serialize_calc_expr_for_check(expr: &CalcExpr, out: &mut String) {
-    match expr {
-        CalcExpr::Number(_) | CalcExpr::Const(_) => out.push('1'),
-        CalcExpr::Percentage(_) => out.push_str("1%"),
-        CalcExpr::Dimension { unit, .. } => {
-            out.push('1');
-            out.push_str(unit_suffix_for_check(unit));
-        }
-        CalcExpr::Var { .. } => out.push_str("var(--dyn)"),
-        CalcExpr::Neg(inner) => serialize_calc_expr_for_check(inner, out),
-        CalcExpr::Add(a, b) => serialize_calc_bin_for_check(a, " + ", b, out),
-        CalcExpr::Sub(a, b) => serialize_calc_bin_for_check(a, " - ", b, out),
-        CalcExpr::Mul(a, b) => serialize_calc_bin_for_check(a, " * ", b, out),
-        CalcExpr::Div(a, b) => serialize_calc_bin_for_check(a, " / ", b, out),
-        CalcExpr::Min(args) => serialize_calc_fn_list_for_check("min", args, out),
-        CalcExpr::Max(args) => serialize_calc_fn_list_for_check("max", args, out),
-        CalcExpr::Clamp(lo, mid, hi) => {
-            out.push_str("clamp(");
-            serialize_calc_expr_for_check(lo, out);
-            out.push_str(", ");
-            serialize_calc_expr_for_check(mid, out);
-            out.push_str(", ");
-            serialize_calc_expr_for_check(hi, out);
-            out.push(')');
-        }
-        CalcExpr::MathFn { name, args } => {
-            out.push_str(name);
-            out.push('(');
-            for (i, arg) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+                CssValue::Delim(ch @ ('+' | '-' | '*' | '/')) => {
+                    out.push(*ch);
                 }
-                match arg {
-                    CalcMathArg::Keyword(kw) => out.push_str(kw),
-                    CalcMathArg::Expr(e) => serialize_calc_expr_for_check(e, out),
+                CssValue::Var { name, .. } => {
+                    out.push_str("var(");
+                    out.push_str(name);
+                    out.push(')');
                 }
-            }
-            out.push(')');
+                CssValue::ParenBlock(inner) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push('(');
+                    stack.push(RelSerFrame::Lit(")"));
+                    stack.push(RelSerFrame::Value {
+                        val: inner,
+                        depth: depth + 1,
+                    });
+                }
+                CssValue::List {
+                    separator: ListSeparator::Space,
+                    items,
+                } => {
+                    if items.is_empty() {
+                        return false;
+                    }
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(RelSerFrame::Value { val: item, depth });
+                        if i > 0 {
+                            stack.push(RelSerFrame::Lit(" "));
+                        }
+                    }
+                }
+                CssValue::Function { name, args } => {
+                    let lower = name.to_ascii_lowercase();
+                    if depth >= MAX_VALUE_DEPTH || !is_css_math_fn_name(&lower) || args.is_empty() {
+                        return false;
+                    }
+                    out.push_str(&lower);
+                    out.push('(');
+                    stack.push(RelSerFrame::Lit(")"));
+                    for (i, arg) in args.iter().enumerate().rev() {
+                        stack.push(RelSerFrame::Value {
+                            val: arg,
+                            depth: depth + 1,
+                        });
+                        if i > 0 {
+                            stack.push(RelSerFrame::Lit(", "));
+                        }
+                    }
+                }
+                CssValue::Calc(expr) => {
+                    if depth >= MAX_VALUE_DEPTH || infer_calc_dim_type(expr).is_none() {
+                        return false;
+                    }
+                    out.push('(');
+                    if !serialize_calc_expr_for_check(expr, depth + 1, out) {
+                        return false;
+                    }
+                    out.push(')');
+                }
+                _ => return false,
+            },
         }
     }
+    out.len() <= MAX_REL_MATH_SRC_BYTES
 }
 
-fn serialize_calc_bin_for_check(a: &CalcExpr, op: &str, b: &CalcExpr, out: &mut String) {
-    out.push('(');
-    serialize_calc_expr_for_check(a, out);
-    out.push_str(op);
-    serialize_calc_expr_for_check(b, out);
-    out.push(')');
-}
-
-fn serialize_calc_fn_list_for_check(name: &str, args: &[CalcExpr], out: &mut String) {
-    out.push_str(name);
-    out.push('(');
-    for (i, arg) in args.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+fn serialize_calc_expr_for_check(expr: &CalcExpr, base_depth: usize, out: &mut String) -> bool {
+    let mut stack = vec![CalcSerFrame::Expr {
+        expr,
+        depth: base_depth,
+    }];
+    while let Some(frame) = stack.pop() {
+        if out.len() > MAX_REL_MATH_SRC_BYTES || stack.len() > MAX_REL_MATH_SRC_BYTES {
+            return false;
         }
-        serialize_calc_expr_for_check(arg, out);
+        match frame {
+            CalcSerFrame::Lit(s) => out.push_str(s),
+            CalcSerFrame::Expr { expr, depth } => match expr {
+                CalcExpr::Number(_) | CalcExpr::Const(_) => out.push('1'),
+                CalcExpr::Percentage(_) => out.push_str("1%"),
+                CalcExpr::Dimension { unit, .. } => {
+                    out.push('1');
+                    out.push_str(unit_suffix_for_check(unit));
+                }
+                CalcExpr::Var { .. } => out.push_str("var(--dyn)"),
+                CalcExpr::Neg(inner) => {
+                    stack.push(CalcSerFrame::Expr { expr: inner, depth });
+                }
+                CalcExpr::Add(a, b) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push('(');
+                    stack.push(CalcSerFrame::Lit(")"));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: b,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(" + "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: a,
+                        depth: depth + 1,
+                    });
+                }
+                CalcExpr::Sub(a, b) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push('(');
+                    stack.push(CalcSerFrame::Lit(")"));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: b,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(" - "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: a,
+                        depth: depth + 1,
+                    });
+                }
+                CalcExpr::Mul(a, b) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push('(');
+                    stack.push(CalcSerFrame::Lit(")"));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: b,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(" * "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: a,
+                        depth: depth + 1,
+                    });
+                }
+                CalcExpr::Div(a, b) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push('(');
+                    stack.push(CalcSerFrame::Lit(")"));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: b,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(" / "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: a,
+                        depth: depth + 1,
+                    });
+                }
+                CalcExpr::Min(args) | CalcExpr::Max(args) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    let fn_name = if matches!(expr, CalcExpr::Min(_)) {
+                        "min("
+                    } else {
+                        "max("
+                    };
+                    out.push_str(fn_name);
+                    stack.push(CalcSerFrame::Lit(")"));
+                    for (i, arg) in args.iter().enumerate().rev() {
+                        stack.push(CalcSerFrame::Expr {
+                            expr: arg,
+                            depth: depth + 1,
+                        });
+                        if i > 0 {
+                            stack.push(CalcSerFrame::Lit(", "));
+                        }
+                    }
+                }
+                CalcExpr::Clamp(lo, mid, hi) => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push_str("clamp(");
+                    stack.push(CalcSerFrame::Lit(")"));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: hi,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(", "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: mid,
+                        depth: depth + 1,
+                    });
+                    stack.push(CalcSerFrame::Lit(", "));
+                    stack.push(CalcSerFrame::Expr {
+                        expr: lo,
+                        depth: depth + 1,
+                    });
+                }
+                CalcExpr::MathFn { name, args } => {
+                    if depth >= MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    out.push_str(name);
+                    out.push('(');
+                    stack.push(CalcSerFrame::Lit(")"));
+                    for (i, arg) in args.iter().enumerate().rev() {
+                        match arg {
+                            CalcMathArg::Keyword(kw) => stack.push(CalcSerFrame::Lit(kw.as_str())),
+                            CalcMathArg::Expr(e) => stack.push(CalcSerFrame::Expr {
+                                expr: e,
+                                depth: depth + 1,
+                            }),
+                        }
+                        if i > 0 {
+                            stack.push(CalcSerFrame::Lit(", "));
+                        }
+                    }
+                }
+            },
+        }
     }
-    out.push(')');
+    out.len() <= MAX_REL_MATH_SRC_BYTES
 }
 
 fn unit_suffix_for_check(unit: &Unit) -> &str {
@@ -516,7 +630,9 @@ pub fn check_relative_color_math_fn(
         if i > 0 {
             inner_src.push_str(", ");
         }
-        if !serialize_rel_math_value(arg, rel_keywords, &mut inner_src) {
+        if !serialize_rel_math_value(arg, rel_keywords, &mut inner_src)
+            || inner_src.len() > MAX_REL_MATH_SRC_BYTES
+        {
             return false;
         }
     }

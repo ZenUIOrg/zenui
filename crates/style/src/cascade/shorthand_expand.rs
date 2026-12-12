@@ -1144,7 +1144,7 @@ pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
             CssWideKeyword::Revert => "revert".to_owned(),
             CssWideKeyword::RevertLayer => "revert-layer".to_owned(),
         },
-        CssValue::Ident(s) => s.clone(),
+        CssValue::Ident(s) => zenui_css::at_rule::escape_css_ident(s),
         CssValue::String(s) => escape_css_string_literal(s),
         CssValue::Number(n) => format!("{n}"),
         CssValue::Percentage(p) => format!("{p}%"),

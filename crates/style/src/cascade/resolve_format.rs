@@ -1172,10 +1172,11 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
             }
             other => {
                 if let Some(s) = super::value::extract_ident_text(other) {
+                    let escaped = zenui_css::at_rule::escape_css_ident(&s);
                     if ident_part.is_none() {
-                        ident_part = Some(s.into_owned());
+                        ident_part = Some(escaped);
                     } else {
-                        extra_parts.push(s.into_owned());
+                        extra_parts.push(escaped);
                     }
                 } else {
                     extra_parts.push(format_value_with_lengths(other, ctx));

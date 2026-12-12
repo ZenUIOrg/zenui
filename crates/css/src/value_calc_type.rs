@@ -183,26 +183,42 @@ impl CalcDimType {
     }
 }
 
-/// 递归检测数学表达式子树中是否包含 `var()`，用于放行可展开为多实参的动态数学函数调用。
+/// 迭代检测数学表达式子树中是否包含 `var()`，用于放行可展开为多实参的动态数学函数调用。
 pub(crate) fn expr_contains_var(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Neg(inner) => expr_contains_var(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            expr_contains_var(a) || expr_contains_var(b)
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            CalcExpr::Var { .. } => return true,
+            CalcExpr::Neg(inner) => stack.push(inner),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
+                stack.extend(xs.iter().rev());
+            }
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(c);
+                stack.push(b);
+                stack.push(a);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args.iter().rev() {
+                    if let CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
+            CalcExpr::Number(_)
+            | CalcExpr::Const(_)
+            | CalcExpr::Percentage(_)
+            | CalcExpr::Dimension { .. } => {}
         }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(expr_contains_var),
-        CalcExpr::Clamp(a, b, c) => {
-            expr_contains_var(a) || expr_contains_var(b) || expr_contains_var(c)
-        }
-        CalcExpr::MathFn { args, .. } => args
-            .iter()
-            .any(|arg| matches!(arg, CalcMathArg::Expr(e) if expr_contains_var(e))),
-        CalcExpr::Number(_)
-        | CalcExpr::Const(_)
-        | CalcExpr::Percentage(_)
-        | CalcExpr::Dimension { .. } => false,
     }
+    false
 }
 
 fn apply_percent_hint(mut v: DimVec, hint: BaseDim) -> Option<DimVec> {
@@ -324,136 +340,107 @@ fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     }
 }
 
-fn combine_final_args<'a>(mut iter: impl Iterator<Item = &'a CalcExpr>) -> Option<CalcDimType> {
-    let mut acc = infer_calc_dim_type(iter.next()?)?.resolve_to_valid_final()?;
+enum InferOp {
+    Add,
+    Mul,
+    Div,
+    CombineFinal(usize),
+    RoundSingle,
+    Abs,
+    Sign,
+    Trig,
+    InvTrig,
+    Atan2,
+    Pow,
+    Log(usize),
+    NumberOnly,
+}
+
+enum InferFrame<'a> {
+    Eval(&'a CalcExpr),
+    Apply(InferOp),
+}
+
+fn combine_final_results(items: &[CalcDimType]) -> Option<CalcDimType> {
+    let mut iter = items.iter().copied();
+    let mut acc = iter.next()?.resolve_to_valid_final()?;
     for item in iter {
-        let next = infer_calc_dim_type(item)?.resolve_to_valid_final()?;
+        let next = item.resolve_to_valid_final()?;
         acc = add_types(acc, next)?;
     }
     Some(acc.clear_hint_if_number())
 }
 
-/// 按 CSS Values 4 量纲代数推导 `CalcExpr` 的维度类型；类型不兼容或含非法单位时返回 `None`。
-pub(crate) fn infer_calc_dim_type(expr: &CalcExpr) -> Option<CalcDimType> {
-    match expr {
-        CalcExpr::Number(_) | CalcExpr::Const(_) => Some(CalcDimType::Concrete(DimVec::number())),
-        CalcExpr::Percentage(_) => Some(CalcDimType::Concrete(DimVec::unit(BaseDim::Percent))),
-        CalcExpr::Dimension { unit, .. } => {
-            BaseDim::from_unit(unit).map(|dim| CalcDimType::Concrete(DimVec::unit(dim)))
+fn apply_infer_op(op: InferOp, results: &mut Vec<CalcDimType>) -> Option<()> {
+    let out = match op {
+        InferOp::Add => {
+            let b = results.pop()?;
+            let a = results.pop()?;
+            add_types(a, b)?
         }
-        CalcExpr::Var { .. } => Some(CalcDimType::Dynamic),
-        CalcExpr::Neg(inner) => infer_calc_dim_type(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
-            add_types(infer_calc_dim_type(a)?, infer_calc_dim_type(b)?)
+        InferOp::Mul => {
+            let b = results.pop()?;
+            let a = results.pop()?;
+            mul_types(a, b)?
         }
-        CalcExpr::Mul(a, b) => mul_types(infer_calc_dim_type(a)?, infer_calc_dim_type(b)?),
-        CalcExpr::Div(a, b) => div_types(infer_calc_dim_type(a)?, infer_calc_dim_type(b)?),
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => combine_final_args(xs.iter()),
-        CalcExpr::Clamp(a, b, c) => {
-            combine_final_args([a.as_ref(), b.as_ref(), c.as_ref()].into_iter())
+        InferOp::Div => {
+            let b = results.pop()?;
+            let a = results.pop()?;
+            div_types(a, b)?
         }
-        CalcExpr::MathFn { name, args } => infer_math_fn_type(name, args),
-    }
-}
-
-fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
-    let exprs: Vec<&CalcExpr> = args
-        .iter()
-        .filter_map(|arg| match arg {
-            CalcMathArg::Expr(e) => Some(e),
-            CalcMathArg::Keyword(_) => None,
-        })
-        .collect();
-
-    match name {
-        "clamp" => (exprs.len() < 3 && exprs.iter().any(|e| expr_contains_var(e)))
-            .then_some(CalcDimType::Dynamic),
-        "round" => match exprs.as_slice() {
-            // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；含 `var()` 的单参可能展开为多参数或数值，保留 `Dynamic`。
-            [a] => match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) => Some(CalcDimType::Concrete(
-                    v.resolve_to_number()?.clear_hint_if_number(),
-                )),
-            },
-            [a, b] => combine_final_args([*a, *b].into_iter()),
-            // 3 参数 `round(var(--strategy), b, c)` 首参为动态舍入策略，结果维度由 `b`/`c` 决定。
-            [CalcExpr::Var { .. }, b, c] => combine_final_args([*b, *c].into_iter()),
-            _ => None,
+        InferOp::CombineFinal(n) => {
+            let start = results.len().checked_sub(n)?;
+            let combined = combine_final_results(&results[start..])?;
+            results.truncate(start);
+            combined
+        }
+        InferOp::RoundSingle => match results.pop()? {
+            CalcDimType::Dynamic => CalcDimType::Dynamic,
+            CalcDimType::Concrete(v) => {
+                CalcDimType::Concrete(v.resolve_to_number()?.clear_hint_if_number())
+            }
         },
-        "mod" | "rem" => {
-            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
-                return Some(CalcDimType::Dynamic);
-            }
-            combine_final_args(exprs.into_iter())
-        }
-        "hypot" => combine_final_args(exprs.into_iter()),
-        "abs" => {
-            let [a] = exprs.as_slice() else {
-                return None;
-            };
-            let ta = infer_calc_dim_type(a)?.resolve_to_valid_final()?;
-            Some(ta.clear_hint_if_number())
-        }
-        "sign" => {
-            let [a] = exprs.as_slice() else {
-                return None;
-            };
-            let ta = infer_calc_dim_type(a)?.resolve_to_valid_final()?;
-            Some(match ta {
-                CalcDimType::Dynamic => CalcDimType::Dynamic,
-                CalcDimType::Concrete(v) => CalcDimType::Concrete(DimVec {
-                    exponents: [0; 6],
-                    percent_hint: None,
-                    uses_percent: v.uses_percent,
-                }),
-            })
-        }
-        "sin" | "cos" | "tan" => {
-            let [a] = exprs.as_slice() else {
-                return None;
-            };
-            match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) => {
-                    let r = v.resolve_to_valid_final()?;
-                    (r.is_number() || (r.is_angle() && r.percent_hint.is_none())).then_some(
-                        CalcDimType::Concrete(DimVec {
-                            exponents: [0; 6],
-                            percent_hint: None,
-                            uses_percent: r.uses_percent,
-                        }),
-                    )
-                }
-            }
-        }
-        "asin" | "acos" | "atan" => {
-            let [a] = exprs.as_slice() else {
-                return None;
-            };
-            match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) => {
-                    let r = v.resolve_to_number()?;
-                    Some(CalcDimType::Concrete(DimVec {
-                        exponents: [0, 1, 0, 0, 0, 0],
+        InferOp::Abs => results
+            .pop()?
+            .resolve_to_valid_final()?
+            .clear_hint_if_number(),
+        InferOp::Sign => match results.pop()?.resolve_to_valid_final()? {
+            CalcDimType::Dynamic => CalcDimType::Dynamic,
+            CalcDimType::Concrete(v) => CalcDimType::Concrete(DimVec {
+                exponents: [0; 6],
+                percent_hint: None,
+                uses_percent: v.uses_percent,
+            }),
+        },
+        InferOp::Trig => match results.pop()? {
+            CalcDimType::Dynamic => CalcDimType::Dynamic,
+            CalcDimType::Concrete(v) => {
+                let r = v.resolve_to_valid_final()?;
+                (r.is_number() || (r.is_angle() && r.percent_hint.is_none())).then_some(
+                    CalcDimType::Concrete(DimVec {
+                        exponents: [0; 6],
                         percent_hint: None,
                         uses_percent: r.uses_percent,
-                    }))
-                }
+                    }),
+                )?
             }
-        }
-        "atan2" => {
-            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
-                return Some(CalcDimType::Dynamic);
+        },
+        InferOp::InvTrig => match results.pop()? {
+            CalcDimType::Dynamic => CalcDimType::Dynamic,
+            CalcDimType::Concrete(v) => {
+                let r = v.resolve_to_number()?;
+                CalcDimType::Concrete(DimVec {
+                    exponents: [0, 1, 0, 0, 0, 0],
+                    percent_hint: None,
+                    uses_percent: r.uses_percent,
+                })
             }
-            let [a, b] = exprs.as_slice() else {
-                return None;
-            };
-            let ta = infer_calc_dim_type(a)?;
-            let tb = infer_calc_dim_type(b)?;
+        },
+        InferOp::Atan2 => {
+            let tb = results.pop()?;
+            let ta = results.pop()?;
             match (ta, tb) {
-                (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
+                (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => CalcDimType::Dynamic,
                 (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
                     if va.is_valid_final() && vb.is_valid_final() {
                         if va.is_number() && vb.is_number() {
@@ -472,56 +459,50 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                         // `atan2(Y, X)` 允许任意可约同构的中间复合量纲（如 `10px * 2px`、`1 / 2px`）。
                         add_types(CalcDimType::Concrete(va), CalcDimType::Concrete(vb))?;
                     }
-                    Some(CalcDimType::Concrete(DimVec {
+                    CalcDimType::Concrete(DimVec {
                         exponents: [0, 1, 0, 0, 0, 0],
                         percent_hint: None,
                         uses_percent: va.uses_percent || vb.uses_percent,
-                    }))
+                    })
                 }
             }
         }
-        "pow" => {
-            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
-                return Some(CalcDimType::Dynamic);
-            }
-            let [a, b] = exprs.as_slice() else {
-                return None;
-            };
-            let ta = infer_calc_dim_type(a)?;
-            let tb = infer_calc_dim_type(b)?;
+        InferOp::Pow => {
+            let tb = results.pop()?;
+            let ta = results.pop()?;
             match (ta, tb) {
-                (CalcDimType::Dynamic, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
+                (CalcDimType::Dynamic, CalcDimType::Dynamic) => CalcDimType::Dynamic,
                 (CalcDimType::Dynamic, CalcDimType::Concrete(v))
                 | (CalcDimType::Concrete(v), CalcDimType::Dynamic) => {
-                    v.resolve_to_number().map(|_| CalcDimType::Dynamic)
+                    v.resolve_to_number()?;
+                    CalcDimType::Dynamic
                 }
                 (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
                     let ra = va.resolve_to_number()?;
                     let rb = vb.resolve_to_number()?;
                     let (a_aligned, b_aligned) = align_percent_hints(ra, rb)?;
-                    Some(CalcDimType::Concrete(DimVec {
+                    CalcDimType::Concrete(DimVec {
                         exponents: [0; 6],
                         percent_hint: None,
                         uses_percent: a_aligned.uses_percent || b_aligned.uses_percent,
-                    }))
+                    })
                 }
             }
         }
-        "log" => {
-            if !(1..=2).contains(&exprs.len()) {
-                return None;
-            }
+        InferOp::Log(n) => {
+            let start = results.len().checked_sub(n)?;
             let mut any_dynamic = false;
             let mut uses_percent = false;
-            for &arg in &exprs {
-                match infer_calc_dim_type(arg)? {
+            for item in &results[start..] {
+                match *item {
                     CalcDimType::Dynamic => any_dynamic = true,
                     CalcDimType::Concrete(v) => {
                         uses_percent |= v.resolve_to_number()?.uses_percent;
                     }
                 }
             }
-            Some(if any_dynamic {
+            results.truncate(start);
+            if any_dynamic {
                 CalcDimType::Dynamic
             } else {
                 CalcDimType::Concrete(DimVec {
@@ -529,26 +510,230 @@ fn infer_math_fn_type(name: &str, args: &[CalcMathArg]) -> Option<CalcDimType> {
                     percent_hint: None,
                     uses_percent,
                 })
-            })
+            }
         }
         // CSS Values 4 要求 `sqrt()` / `exp()` 入参严格为无量纲 `<number>`；
         // 部分浏览器解析器错误放行 `<percentage>` 或 `<length-percentage>`，此处严格遵循规范拒绝。
+        InferOp::NumberOnly => match results.pop()? {
+            CalcDimType::Dynamic => CalcDimType::Dynamic,
+            CalcDimType::Concrete(v) => {
+                let r = v.resolve_to_number()?;
+                CalcDimType::Concrete(DimVec {
+                    exponents: [0; 6],
+                    percent_hint: None,
+                    uses_percent: r.uses_percent,
+                })
+            }
+        },
+    };
+    results.push(out);
+    Some(())
+}
+
+fn push_math_fn_frames<'a>(
+    name: &str,
+    args: &'a [CalcMathArg],
+    work: &mut Vec<InferFrame<'a>>,
+    results: &mut Vec<CalcDimType>,
+) -> Option<()> {
+    let exprs: Vec<&'a CalcExpr> = args
+        .iter()
+        .filter_map(|arg| match arg {
+            CalcMathArg::Expr(e) => Some(e),
+            CalcMathArg::Keyword(_) => None,
+        })
+        .collect();
+
+    match name {
+        "clamp" => {
+            if exprs.len() < 3 && exprs.iter().any(|e| expr_contains_var(e)) {
+                results.push(CalcDimType::Dynamic);
+                Some(())
+            } else {
+                None
+            }
+        }
+        "round" => match exprs.as_slice() {
+            // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；含 `var()` 的单参可能展开为多参数或数值，保留 `Dynamic`。
+            [a] => {
+                work.push(InferFrame::Apply(InferOp::RoundSingle));
+                work.push(InferFrame::Eval(a));
+                Some(())
+            }
+            [a, b] => {
+                work.push(InferFrame::Apply(InferOp::CombineFinal(2)));
+                work.push(InferFrame::Eval(b));
+                work.push(InferFrame::Eval(a));
+                Some(())
+            }
+            // 3 参数 `round(var(--strategy), b, c)` 首参为动态舍入策略，结果维度由 `b`/`c` 决定。
+            [CalcExpr::Var { .. }, b, c] => {
+                work.push(InferFrame::Apply(InferOp::CombineFinal(2)));
+                work.push(InferFrame::Eval(c));
+                work.push(InferFrame::Eval(b));
+                Some(())
+            }
+            _ => None,
+        },
+        "mod" | "rem" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                results.push(CalcDimType::Dynamic);
+                return Some(());
+            }
+            if exprs.is_empty() {
+                return None;
+            }
+            work.push(InferFrame::Apply(InferOp::CombineFinal(exprs.len())));
+            for e in exprs.into_iter().rev() {
+                work.push(InferFrame::Eval(e));
+            }
+            Some(())
+        }
+        "hypot" => {
+            if exprs.is_empty() {
+                return None;
+            }
+            work.push(InferFrame::Apply(InferOp::CombineFinal(exprs.len())));
+            for e in exprs.into_iter().rev() {
+                work.push(InferFrame::Eval(e));
+            }
+            Some(())
+        }
+        "abs" => {
+            let [a] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::Abs));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "sign" => {
+            let [a] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::Sign));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "sin" | "cos" | "tan" => {
+            let [a] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::Trig));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "asin" | "acos" | "atan" => {
+            let [a] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::InvTrig));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "atan2" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                results.push(CalcDimType::Dynamic);
+                return Some(());
+            }
+            let [a, b] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::Atan2));
+            work.push(InferFrame::Eval(b));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "pow" => {
+            if exprs.len() == 1 && expr_contains_var(exprs[0]) {
+                results.push(CalcDimType::Dynamic);
+                return Some(());
+            }
+            let [a, b] = exprs.as_slice() else {
+                return None;
+            };
+            work.push(InferFrame::Apply(InferOp::Pow));
+            work.push(InferFrame::Eval(b));
+            work.push(InferFrame::Eval(a));
+            Some(())
+        }
+        "log" => {
+            if !(1..=2).contains(&exprs.len()) {
+                return None;
+            }
+            work.push(InferFrame::Apply(InferOp::Log(exprs.len())));
+            for e in exprs.into_iter().rev() {
+                work.push(InferFrame::Eval(e));
+            }
+            Some(())
+        }
         "sqrt" | "exp" => {
             let [a] = exprs.as_slice() else {
                 return None;
             };
-            match infer_calc_dim_type(a)? {
-                CalcDimType::Dynamic => Some(CalcDimType::Dynamic),
-                CalcDimType::Concrete(v) => {
-                    let r = v.resolve_to_number()?;
-                    Some(CalcDimType::Concrete(DimVec {
-                        exponents: [0; 6],
-                        percent_hint: None,
-                        uses_percent: r.uses_percent,
-                    }))
-                }
-            }
+            work.push(InferFrame::Apply(InferOp::NumberOnly));
+            work.push(InferFrame::Eval(a));
+            Some(())
         }
         _ => None,
     }
+}
+
+/// 按 CSS Values 4 量纲代数迭代推导 `CalcExpr` 的维度类型；类型不兼容或含非法单位时返回 `None`。
+pub(crate) fn infer_calc_dim_type(expr: &CalcExpr) -> Option<CalcDimType> {
+    let mut work = vec![InferFrame::Eval(expr)];
+    let mut results = Vec::new();
+    while let Some(frame) = work.pop() {
+        match frame {
+            InferFrame::Apply(op) => apply_infer_op(op, &mut results)?,
+            InferFrame::Eval(cur) => match cur {
+                CalcExpr::Number(_) | CalcExpr::Const(_) => {
+                    results.push(CalcDimType::Concrete(DimVec::number()));
+                }
+                CalcExpr::Percentage(_) => {
+                    results.push(CalcDimType::Concrete(DimVec::unit(BaseDim::Percent)));
+                }
+                CalcExpr::Dimension { unit, .. } => {
+                    let dim = BaseDim::from_unit(unit)?;
+                    results.push(CalcDimType::Concrete(DimVec::unit(dim)));
+                }
+                CalcExpr::Var { .. } => results.push(CalcDimType::Dynamic),
+                CalcExpr::Neg(inner) => work.push(InferFrame::Eval(inner)),
+                CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
+                    work.push(InferFrame::Apply(InferOp::Add));
+                    work.push(InferFrame::Eval(b));
+                    work.push(InferFrame::Eval(a));
+                }
+                CalcExpr::Mul(a, b) => {
+                    work.push(InferFrame::Apply(InferOp::Mul));
+                    work.push(InferFrame::Eval(b));
+                    work.push(InferFrame::Eval(a));
+                }
+                CalcExpr::Div(a, b) => {
+                    work.push(InferFrame::Apply(InferOp::Div));
+                    work.push(InferFrame::Eval(b));
+                    work.push(InferFrame::Eval(a));
+                }
+                CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
+                    if xs.is_empty() {
+                        return None;
+                    }
+                    work.push(InferFrame::Apply(InferOp::CombineFinal(xs.len())));
+                    for x in xs.iter().rev() {
+                        work.push(InferFrame::Eval(x));
+                    }
+                }
+                CalcExpr::Clamp(a, b, c) => {
+                    work.push(InferFrame::Apply(InferOp::CombineFinal(3)));
+                    work.push(InferFrame::Eval(c));
+                    work.push(InferFrame::Eval(b));
+                    work.push(InferFrame::Eval(a));
+                }
+                CalcExpr::MathFn { name, args } => {
+                    push_math_fn_frames(name, args, &mut work, &mut results)?;
+                }
+            },
+        }
+    }
+    results.pop()
 }

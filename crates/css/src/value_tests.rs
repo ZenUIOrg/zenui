@@ -527,3 +527,99 @@ fn parses_css_values_4_math_functions_top_level_nested_in_calc_and_in_colors() {
         assert!(parse_value(bad_url).is_err(), "`{bad_url:?}` must fail");
     }
 }
+
+#[test]
+fn check_relative_color_math_fn_resists_deep_and_wide_asts() {
+    use crate::value::{CalcExpr, ColorChannelSlot, ListSeparator, check_relative_color_math_fn};
+
+    let mut deep_paren = CssValue::Ident("r".to_owned());
+    for _ in 0..50_000 {
+        deep_paren = CssValue::ParenBlock(Box::new(deep_paren));
+    }
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[deep_paren],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_neg = CalcExpr::Number(1.0);
+    for _ in 0..50_000 {
+        deep_neg = CalcExpr::Neg(Box::new(deep_neg));
+    }
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[CssValue::Calc(deep_neg)],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_add = CalcExpr::Number(1.0);
+    for _ in 0..100 {
+        deep_add = CalcExpr::Add(Box::new(deep_add), Box::new(CalcExpr::Number(1.0)));
+    }
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[CssValue::Calc(deep_add)],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let mut deep_list = CssValue::Ident("r".to_owned());
+    for _ in 0..50_000 {
+        deep_list = CssValue::List {
+            separator: ListSeparator::Space,
+            items: vec![deep_list],
+        };
+    }
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[deep_list],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let wide = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![CssValue::Number(1.0); 50_000],
+    };
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[wide],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let valid_rel = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![
+            CssValue::Ident("r".to_owned()),
+            CssValue::Delim('+'),
+            CssValue::Number(0.1),
+        ],
+    };
+    assert!(check_relative_color_math_fn(
+        "calc",
+        &[valid_rel],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+
+    let invalid_dim = CssValue::List {
+        separator: ListSeparator::Space,
+        items: vec![
+            CssValue::Ident("r".to_owned()),
+            CssValue::Delim('+'),
+            CssValue::Dimension {
+                value: 10.0,
+                unit: Unit::Px,
+            },
+        ],
+    };
+    assert!(!check_relative_color_math_fn(
+        "calc",
+        &[invalid_dim],
+        ColorChannelSlot::NumPct,
+        &["r", "g", "b", "alpha"],
+    ));
+}

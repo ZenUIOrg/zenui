@@ -236,17 +236,14 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
         }
         MediaFeature::AspectRatio { op, value } => {
             let base_rem = env.initial_root_font_size.to_f64_px();
-            let Some((num, den)) = eval_aspect_ratio_value(value, base_rem, base_rem * 1.2, env)
+            let vw = env.viewport_width.to_f64_px();
+            let vh = env.viewport_height.to_f64_px();
+            let Some((num, den)) =
+                eval_aspect_ratio_value(value, base_rem, base_rem * 1.2, (vw, vh), env)
             else {
                 return TriBool::Unknown;
             };
-            TriBool::from_bool(compare_aspect_ratio(
-                env.viewport_width.to_f64_px(),
-                env.viewport_height.to_f64_px(),
-                *op,
-                num,
-                den,
-            ))
+            TriBool::from_bool(compare_aspect_ratio(vw, vh, *op, num, den))
         }
         MediaFeature::Orientation(val) => {
             let is_portrait = env.viewport_height >= env.viewport_width;
@@ -377,6 +374,8 @@ struct ResolvedContainer {
     height_px: f64,
     font_size_px: f64,
     line_height_px: f64,
+    outer_cq_w_px: f64,
+    outer_cq_h_px: f64,
 }
 
 fn match_container_node(
@@ -425,10 +424,17 @@ fn container_font_entry_matches(entry: &ContainerFontMetrics, filter: ContainerF
     };
     let name_ok = match filter.target_name {
         None => true,
-        Some(target) => entry
-            .names
-            .as_deref()
-            .is_some_and(|s| s.split_whitespace().any(|n| n == target)),
+        Some(target) => entry.names.as_deref().is_some_and(|s| {
+            if s.contains('\\') {
+                zenui_css::lexer::tokenize(s).is_ok_and(|toks| {
+                    toks.iter().any(
+                        |t| matches!(&t.token, zenui_css::lexer::CssToken::Ident(n) if n == target),
+                    )
+                })
+            } else {
+                s.split_whitespace().any(|n| n == target)
+            }
+        }),
     };
     axis_ok && name_ok
 }
@@ -468,6 +474,46 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
+/// 为 `@container` 条件表达式中的 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 解析外层容器基数：
+/// 从被查询容器自身的父节点向上按轴独立查找（inline 轴取最近 `inline-size`/`size`，block 轴取最近 `size`），
+/// 缺失时各自回退为小视口宽高。
+fn find_outer_cq_basis(
+    facts: &Facts,
+    start_parent: Option<super::facts::NodeId>,
+    env: &Environment,
+) -> (f64, f64) {
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
+    let FactsInner::InTree { tree, .. } = &facts.inner else {
+        return (vw, vh);
+    };
+    let mut cq_w: Option<f64> = None;
+    let mut cq_h: Option<f64> = None;
+    let mut cursor = start_parent;
+    while let Some(ancestor_id) = cursor {
+        if cq_w.is_some() && cq_h.is_some() {
+            break;
+        }
+        let Some(ancestor) = tree.tree_node(ancestor_id) else {
+            break;
+        };
+        let nf = &ancestor.facts;
+        if cq_w.is_none()
+            && matches!(
+                nf.container_type,
+                ContainerTypeFact::InlineSize | ContainerTypeFact::Size
+            )
+        {
+            cq_w = Some(nf.container_size.map_or(vw, |(w, _)| w.to_f64_px()));
+        }
+        if cq_h.is_none() && nf.container_type == ContainerTypeFact::Size {
+            cq_h = Some(nf.container_size.map_or(vh, |(_, h)| h.to_f64_px()));
+        }
+        cursor = ancestor.parent;
+    }
+    (cq_w.unwrap_or(vw), cq_h.unwrap_or(vh))
+}
+
 fn find_nearest_container(
     facts: &Facts,
     inherited: &Inherited,
@@ -489,11 +535,18 @@ fn find_nearest_container(
         let (width_px, height_px) = size?;
         let (font_size_px, line_height_px) =
             resolve_container_font_metrics(subject, 0, facts, inherited, filter, env);
+        let start_parent = match &facts.inner {
+            FactsInner::InTree { tree, node } => tree.parent(*node),
+            FactsInner::Standalone(_) => None,
+        };
+        let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, start_parent, env);
         return Some(ResolvedContainer {
             width_px,
             height_px,
             font_size_px,
             line_height_px,
+            outer_cq_w_px,
+            outer_cq_h_px,
         });
     }
     let FactsInner::InTree { tree, node } = &facts.inner else {
@@ -515,11 +568,14 @@ fn find_nearest_container(
                 filter,
                 env,
             );
+            let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
             return Some(ResolvedContainer {
                 width_px,
                 height_px,
                 font_size_px,
                 line_height_px,
+                outer_cq_w_px,
+                outer_cq_h_px,
             });
         }
         cursor = ancestor.parent;
@@ -549,23 +605,13 @@ fn eval_container_feature(
 ) -> TriBool {
     match feat {
         ContainerFeature::InlineSize { op, value } => {
-            let Some(rhs) = eval_container_length_px(
-                value,
-                container.font_size_px,
-                container.line_height_px,
-                env,
-            ) else {
+            let Some(rhs) = eval_container_length_px(value, container, env) else {
                 return TriBool::Unknown;
             };
             TriBool::from_bool(compare_range(container.width_px, *op, rhs))
         }
         ContainerFeature::BlockSize { op, value } => {
-            let Some(rhs) = eval_container_length_px(
-                value,
-                container.font_size_px,
-                container.line_height_px,
-                env,
-            ) else {
+            let Some(rhs) = eval_container_length_px(value, container, env) else {
                 return TriBool::Unknown;
             };
             TriBool::from_bool(compare_range(container.height_px, *op, rhs))
@@ -583,6 +629,7 @@ fn eval_container_feature(
                 value,
                 container.font_size_px,
                 container.line_height_px,
+                (container.outer_cq_w_px, container.outer_cq_h_px),
                 env,
             ) else {
                 return TriBool::Unknown;
@@ -669,18 +716,20 @@ fn eval_container_condition(
 }
 
 /// `@media` 查询中的长度换算：`rem`/`em` 均按未乘 `text_scale` 的初始根字号计算（ADR-0075），
-/// 直接复用 `calc_eval::eval_css_qty` 单一长度单位表。
+/// `cqw`..`cqmax` 按小视口宽高解析，直接复用 `calc_eval::eval_css_qty` 单一长度单位表。
 fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
     let base_rem = env.initial_root_font_size.to_f64_px();
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
     let ctx = super::calc_eval::CalcContext {
         root_font_size_px: base_rem,
         elem_font_size_px: base_rem,
         root_line_height_px: base_rem * 1.2,
         elem_line_height_px: base_rem * 1.2,
-        viewport_width_px: env.viewport_width.to_f64_px(),
-        viewport_height_px: env.viewport_height.to_f64_px(),
-        container_width_px: None,
-        container_height_px: None,
+        viewport_width_px: vw,
+        viewport_height_px: vh,
+        container_width_px: Some(vw),
+        container_height_px: Some(vh),
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -689,23 +738,23 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
 }
 
 /// `@container` 查询中的长度换算：`rem`/`rlh` 按未乘 `text_scale` 的初始根字号计算（ADR-0075），
-/// 而 `em`/`ex`/`ch`/`cap`/`ic`/`lh` 按命中的查询容器自身计算字号与行高换算（CSS Containment 3）。
+/// `em`/`ex`/`ch`/`cap`/`ic`/`lh` 按命中的查询容器自身计算字号与行高换算，
+/// `cqw`..`cqmax` 按该查询容器的外层查询容器（缺失轴各自回退至小视口）换算。
 fn eval_container_length_px(
     value: &CssValue,
-    container_font_size_px: f64,
-    container_line_height_px: f64,
+    container: ResolvedContainer,
     env: &Environment,
 ) -> Option<f64> {
     let base_rem = env.initial_root_font_size.to_f64_px();
     let ctx = super::calc_eval::CalcContext {
         root_font_size_px: base_rem,
-        elem_font_size_px: container_font_size_px,
+        elem_font_size_px: container.font_size_px,
         root_line_height_px: base_rem * 1.2,
-        elem_line_height_px: container_line_height_px,
+        elem_line_height_px: container.line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
-        container_width_px: None,
-        container_height_px: None,
+        container_width_px: Some(container.outer_cq_w_px),
+        container_height_px: Some(container.outer_cq_h_px),
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -717,6 +766,7 @@ fn eval_aspect_ratio_value(
     value: &CssValue,
     elem_font_size_px: f64,
     elem_line_height_px: f64,
+    cq_basis_px: (f64, f64),
     env: &Environment,
 ) -> Option<(f64, f64)> {
     let base_rem = env.initial_root_font_size.to_f64_px();
@@ -727,8 +777,8 @@ fn eval_aspect_ratio_value(
         elem_line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
-        container_width_px: None,
-        container_height_px: None,
+        container_width_px: Some(cq_basis_px.0),
+        container_height_px: Some(cq_basis_px.1),
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,

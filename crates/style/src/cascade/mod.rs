@@ -46,12 +46,14 @@ mod resolve_apply_bg;
 mod resolve_apply_eval;
 mod resolve_apply_fx;
 mod resolve_apply_text_fx;
+mod resolve_attr;
 mod resolve_current_color;
 mod resolve_custom;
 mod resolve_custom_defer;
 mod resolve_format;
 mod resolve_inherit;
 mod resolve_reset;
+mod resolve_theme;
 mod resolve_var;
 pub mod sheet;
 mod shorthand;
@@ -889,6 +891,8 @@ impl<'a> AnimateInput<'a> {
 
 #[cfg(test)]
 mod capability_tests;
+#[cfg(test)]
+mod resolve_attr_cssom_cq_tests;
 #[cfg(test)]
 mod resolve_edge_extra_tests;
 #[cfg(test)]

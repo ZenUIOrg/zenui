@@ -52,8 +52,8 @@ pub(crate) struct CalcContext {
     pub(crate) viewport_width_px: f64,
     /// 视口高度（像素）。
     pub(crate) viewport_height_px: f64,
-    /// 最近查询容器的 inline / block 尺寸基数（CSS Containment 3 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`）；
-    /// 在 `@media` / `@container` 查询条件长度求值中为 `None`。
+    /// 最近查询容器的 inline 尺寸基数（CSS Containment 3 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`；
+    /// 在 `@media` 中取小视口宽度，在 `@container` 中取被查询容器自身的外层查询容器宽度，缺失时回退至小视口宽度）。
     pub(crate) container_width_px: Option<f64>,
     /// 最近 `size` 查询容器的 block 尺寸基数（无查询容器时回退为视口高度）。
     pub(crate) container_height_px: Option<f64>,

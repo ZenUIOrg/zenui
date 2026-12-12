@@ -25,6 +25,7 @@ use super::matcher_conditions::{document_conditions_active, resolve_container_un
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
+use super::resolve_attr::has_attr_tainted_url;
 use super::resolve_custom::{
     CustomResolver, reparse_substituted_value, resolve_direction, substitute_resolved_vars_checked,
     substitute_resolved_vars_for_font_size,
@@ -934,7 +935,7 @@ fn winning_candidate_var_raw(
                 // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, facts, false, 0)?
                 {
-                    match reparse_substituted_value(target_prop.css_name(), &sub) {
+                    match reparse_substituted_value(target_prop.css_name(), &sub.text) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
                             let win_ll = cand.logical_layer;
                             active.retain(|&i| cands[i].logical_layer < win_ll);
@@ -965,7 +966,7 @@ fn winning_candidate_var_raw(
                 if let Some(sub) =
                     substitute_resolved_vars_checked(raw_text, custom, facts, false, 0)?
                     && let Some(pairs) =
-                        expand_shorthand_after_var(*shorthand, &sub, dir, env.capability)
+                        expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
                     && let Some((_, val)) = pairs.into_iter().find(|(p, _)| *p == target_prop)
                 {
                     match val {
@@ -1071,17 +1072,22 @@ fn eval_physical_slot(
                         )?
                     };
                     match substituted {
-                        Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
-                            (matches!(v, CssValue::Wide(_))
-                                || (!css_value_contains_var(v)
-                                    && !css_value_contains_attr(v)
-                                    && is_valid_physical_longhand(prop, v, Some(&sub))))
-                                && env
-                                    .capability
-                                    .check_substituted_property_value(prop, v, &sub)
-                                    .is_ok()
-                        }),
-                        None => None,
+                        Some(sub)
+                            if sub.tainted_spans.is_empty()
+                                || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
+                        {
+                            reparse_substituted_value(prop.css_name(), &sub.text).filter(|v| {
+                                (matches!(v, CssValue::Wide(_))
+                                    || (!css_value_contains_var(v)
+                                        && !css_value_contains_attr(v)
+                                        && is_valid_physical_longhand(prop, v, Some(&sub.text))))
+                                    && env
+                                        .capability
+                                        .check_substituted_property_value(prop, v, &sub.text)
+                                        .is_ok()
+                            })
+                        }
+                        _ => None,
                     }
                 } else {
                     Some(value.clone())
@@ -1113,13 +1119,16 @@ fn eval_physical_slot(
                         )?
                     };
                     match substituted {
-                        Some(sub) => {
-                            expand_shorthand_after_var(*shorthand, &sub, dir, env.capability)
+                        Some(sub)
+                            if sub.tainted_spans.is_empty()
+                                || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
+                        {
+                            expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
                                 .and_then(|pairs| {
                                     pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
                                 })
                         }
-                        None => None,
+                        _ => None,
                     }
                 }
             }

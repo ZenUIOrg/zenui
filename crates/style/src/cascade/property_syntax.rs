@@ -1341,11 +1341,15 @@ fn format_validated_leaf_syntax(
             };
             Some(format!("{}dppx", format_css_number(clamped)))
         }
-        PropertySyntax::CustomIdent
-        | PropertySyntax::StringVal
-        | PropertySyntax::Url
-        | PropertySyntax::Image
-        | PropertySyntax::Ident(_) => Some(raw.trim().to_owned()),
+        PropertySyntax::CustomIdent | PropertySyntax::Ident(_) => {
+            Some(super::value::extract_ident_text(val).map_or_else(
+                || raw.trim().to_owned(),
+                |s| zenui_css::at_rule::escape_css_ident(&s),
+            ))
+        }
+        PropertySyntax::StringVal | PropertySyntax::Url | PropertySyntax::Image => {
+            Some(raw.trim().to_owned())
+        }
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }
 }

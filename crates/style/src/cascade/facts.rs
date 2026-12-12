@@ -717,7 +717,7 @@ impl ThemeVars {
     ///
     /// 注意：`ThemeVars` 是扁平化的最低层默认令牌表，其中的 `!important` 仅在主题 CSS 内部决定
     /// 令牌胜出顺序，不会反向压过 `StyleLayers` 中任意作者层声明；若需跨样式表的 `!important`
-    /// 级联对抗，请改用 `StyleLayers::theme` 传入 [`super::CompiledSheet`]。
+    /// 级联对抗，请改用 `StyleLayers::base` 传入 [`super::CompiledSheet`]。
     ///
     /// # Errors
     ///

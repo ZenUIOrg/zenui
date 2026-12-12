@@ -1,0 +1,396 @@
+//! 纯主题层（`ThemeVars` + `@property`）记号流单步归约与 `attr()` 污点传播辅助。
+
+use std::collections::BTreeMap;
+
+use zenui_css::lexer::{CssToken, tokenize};
+
+use super::property::{CustomPropId, PropertyId};
+use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
+use super::resolve_attr::{CustomAttrOutcome, eval_attr_in_custom_step};
+use super::resolve_custom::{CustomLookup, CustomResolver};
+use super::resolve_var::{
+    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, split_var_args,
+};
+use super::sheet::RegisteredProperty;
+
+pub(super) const DEFER_COLOR_SCHEME: u8 = 1 << 0;
+pub(super) const DEFER_FONT_REL: u8 = 1 << 1;
+pub(super) const DEFER_LH_REL: u8 = 1 << 2;
+
+/// 纯主题层（`ThemeVars` + `@property`）一次性 O(V+E) 拓扑归约后的条目状态。
+#[derive(Clone, Debug)]
+pub(super) enum ThemeResolved {
+    /// 主题层求值有效：保留供 O(1) 读取的静态值、保留延迟依赖 `var()` 边的源文本、
+    /// 精确 3 桶延迟掩码（`color-scheme` / `font-size` / `line-height`）、
+    /// `text_scale != 1.0` 时的预去缩放字体轨道串，以及 `attr()` 污点标记。
+    Valid {
+        value: String,
+        deferred_raw: String,
+        deferred_flags: u8,
+        font_size_unscaled: Option<String>,
+        attr_tainted: bool,
+    },
+    /// 引用了未在主题与 `@property` 中定义的缺失令牌（记录根因名供 `strict_theme_tokens` 透传）。
+    MissingTheme(String),
+    /// 主题层成环、超深、超长或语法非法且无合法初始值。
+    Invalid,
+}
+
+pub(super) enum ThemeSlot {
+    Pending {
+        raw: String,
+        deferred_raw: String,
+        fs_raw: Option<String>,
+        deferred_flags: u8,
+        steps: usize,
+        attr_tainted: bool,
+    },
+    Done(ThemeResolved),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeSubMode {
+    Layout,
+    Deferred,
+    FontSize,
+}
+
+enum StreamOutcome {
+    Done(String, u8, bool, bool),
+    Pending(String, usize, u8, bool, bool),
+    Failed(ThemeResolved),
+    NoChange,
+}
+
+pub(super) fn lookup_theme_slot_for_attr(
+    var_name: &str,
+    slots: &BTreeMap<CustomPropId, ThemeSlot>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    resolver: &CustomResolver<'_>,
+) -> CustomLookup {
+    let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(var_name) else {
+        return CustomLookup::Missing(var_name.to_owned());
+    };
+    match slots.get(&cid) {
+        Some(ThemeSlot::Pending { .. }) => CustomLookup::Pending,
+        Some(ThemeSlot::Done(ThemeResolved::Valid {
+            value,
+            attr_tainted,
+            ..
+        })) => CustomLookup::Valid {
+            value: value.clone(),
+            attr_tainted: *attr_tainted,
+        },
+        Some(ThemeSlot::Done(ThemeResolved::MissingTheme(m))) => CustomLookup::Missing(m.clone()),
+        Some(ThemeSlot::Done(ThemeResolved::Invalid)) => CustomLookup::GuaranteedInvalid,
+        None => {
+            if let Some(d) = prop_defs.get(&cid) {
+                match resolver.resolve_theme_initial_entry(d) {
+                    ThemeResolved::Valid {
+                        value,
+                        attr_tainted,
+                        ..
+                    } => CustomLookup::Valid {
+                        value,
+                        attr_tainted,
+                    },
+                    _ => CustomLookup::GuaranteedInvalid,
+                }
+            } else {
+                CustomLookup::Missing(var_name.to_owned())
+            }
+        }
+    }
+}
+
+fn reduce_theme_stream(
+    raw: &str,
+    steps: usize,
+    mode: ThemeSubMode,
+    slots: &BTreeMap<CustomPropId, ThemeSlot>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    resolver: &CustomResolver<'_>,
+) -> StreamOutcome {
+    let Ok(tokens) = tokenize(raw) else {
+        return StreamOutcome::Failed(ThemeResolved::Invalid);
+    };
+    let mut writer = TokenSafeWriter::with_capacity(raw.len());
+    let mut changed = false;
+    let mut saw_deferred: u8 = 0;
+    let mut saw_fs_diff = false;
+    let mut saw_tainted = false;
+    let mut max_steps = steps;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("var")
+        {
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            };
+            let inner = &tokens[i + 1..close_idx];
+            let Some((var_name, fb)) = split_var_args(raw, inner) else {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            };
+            let target_id = PropertyId::try_from_css_name(&var_name)
+                .ok()
+                .and_then(|p| match p {
+                    PropertyId::Custom(cid) => Some(cid),
+                    PropertyId::Standard(_) => None,
+                });
+            let lookup = target_id.and_then(|cid| slots.get(&cid));
+            match lookup {
+                Some(ThemeSlot::Pending { .. }) => {
+                    let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                    writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                    i = close_idx + 1;
+                    continue;
+                }
+                Some(ThemeSlot::Done(ThemeResolved::Valid {
+                    value,
+                    deferred_flags: dep_flags,
+                    font_size_unscaled,
+                    attr_tainted: dep_tainted,
+                    ..
+                })) => {
+                    // 非根虚拟主题消费方不继承 `inherits: false` 属性，因此仅当依赖可继承（或未注册）时才传递延迟边。
+                    let propagated_flags = if *dep_flags != 0
+                        && target_id
+                            .and_then(|cid| prop_defs.get(&cid))
+                            .is_none_or(|d| d.inherits)
+                    {
+                        *dep_flags
+                    } else {
+                        0
+                    };
+                    if *dep_tainted {
+                        saw_tainted = true;
+                    }
+                    if propagated_flags != 0 {
+                        saw_deferred |= propagated_flags;
+                        if mode == ThemeSubMode::Deferred {
+                            let end_off =
+                                tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                            writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                    if font_size_unscaled.is_some() {
+                        saw_fs_diff = true;
+                    }
+                    let next_step = steps.saturating_add(1);
+                    if next_step > MAX_VAR_DEPTH {
+                        return StreamOutcome::Failed(ThemeResolved::Invalid);
+                    }
+                    max_steps = max_steps.max(next_step);
+                    let rep = if mode == ThemeSubMode::FontSize {
+                        font_size_unscaled.as_deref().unwrap_or(value.as_str())
+                    } else {
+                        value.as_str()
+                    };
+                    writer.push_substituted(rep);
+                    if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                        return StreamOutcome::Failed(ThemeResolved::Invalid);
+                    }
+                    changed = true;
+                    i = close_idx + 1;
+                    continue;
+                }
+                _ => {
+                    let reg_fallback = if lookup.is_none()
+                        && let Some(cid) = target_id
+                        && let Some(d) = prop_defs.get(&cid)
+                    {
+                        Some(resolver.resolve_theme_initial_entry(d))
+                    } else {
+                        None
+                    };
+                    if let Some(ThemeResolved::Valid { value, .. }) = reg_fallback {
+                        let next_step = steps.saturating_add(1);
+                        if next_step > MAX_VAR_DEPTH {
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        }
+                        max_steps = max_steps.max(next_step);
+                        writer.push_substituted(&value);
+                        if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        }
+                        changed = true;
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    if let Some(fb_raw) = fb {
+                        let next_step = steps.saturating_add(1);
+                        if next_step > MAX_VAR_DEPTH {
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        }
+                        max_steps = max_steps.max(next_step);
+                        if !fb_raw.is_empty() {
+                            writer.push_substituted(fb_raw);
+                        }
+                        if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        }
+                        changed = true;
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    return StreamOutcome::Failed(match (lookup, reg_fallback) {
+                        (Some(ThemeSlot::Done(ThemeResolved::MissingTheme(m))), _) => {
+                            ThemeResolved::MissingTheme(m.clone())
+                        }
+                        (None, None) => ThemeResolved::MissingTheme(var_name),
+                        _ => ThemeResolved::Invalid,
+                    });
+                }
+            }
+        }
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("attr")
+        {
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            };
+            let inner = &tokens[i + 1..close_idx];
+            let lookup_fn = |n: &str| lookup_theme_slot_for_attr(n, slots, prop_defs, resolver);
+            let Ok(outcome) = eval_attr_in_custom_step(
+                raw,
+                inner,
+                resolver.facts,
+                &lookup_fn,
+                false,
+                true,
+                steps,
+            ) else {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            };
+            let rep = match outcome {
+                CustomAttrOutcome::Pending => {
+                    let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                    writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                    i = close_idx + 1;
+                    continue;
+                }
+                CustomAttrOutcome::MissingTheme(m) => {
+                    return StreamOutcome::Failed(ThemeResolved::MissingTheme(m));
+                }
+                CustomAttrOutcome::Invalid => {
+                    return StreamOutcome::Failed(ThemeResolved::Invalid);
+                }
+                CustomAttrOutcome::Present(s) => Some(s),
+                CustomAttrOutcome::EmptyString => Some("\"\"".to_owned()),
+                CustomAttrOutcome::EmptyFallback => None,
+                CustomAttrOutcome::Fallback(fb) => (!fb.is_empty()).then(|| fb.to_owned()),
+            };
+            let next_step = steps.saturating_add(1);
+            if next_step > MAX_VAR_DEPTH {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            }
+            max_steps = max_steps.max(next_step);
+            saw_tainted = true;
+            if let Some(s) = rep {
+                writer.push_substituted(&s);
+            }
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            }
+            changed = true;
+            i = close_idx + 1;
+            continue;
+        }
+        writer.push_literal(
+            &tok.token,
+            &raw[tok.span.offset..tok.span.offset + tok.span.len],
+        );
+        i += 1;
+    }
+    if changed {
+        let next_raw = writer.into_string();
+        if !has_real_var_or_attr_token(&next_raw) {
+            StreamOutcome::Done(next_raw, saw_deferred, saw_fs_diff, saw_tainted)
+        } else {
+            StreamOutcome::Pending(next_raw, max_steps, saw_deferred, saw_fs_diff, saw_tainted)
+        }
+    } else if !has_real_var_or_attr_token(writer.as_str()) {
+        StreamOutcome::Done(writer.into_string(), saw_deferred, saw_fs_diff, saw_tainted)
+    } else {
+        StreamOutcome::NoChange
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reduce_theme_slot_once(
+    raw: &str,
+    deferred_raw: &str,
+    fs_raw: Option<&str>,
+    deferred_flags: u8,
+    steps: usize,
+    attr_tainted: bool,
+    slots: &BTreeMap<CustomPropId, ThemeSlot>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    resolver: &CustomResolver<'_>,
+) -> Option<ThemeSlot> {
+    let layout = reduce_theme_stream(raw, steps, ThemeSubMode::Layout, slots, prop_defs, resolver);
+    let (next_raw, next_steps, done_layout, saw_def, saw_fs, saw_tainted) = match layout {
+        StreamOutcome::Done(s, sd, sf, st) => (s, steps, true, sd, sf, st),
+        StreamOutcome::Pending(s, ns, sd, sf, st) => (s, ns, false, sd, sf, st),
+        StreamOutcome::Failed(err) => return Some(ThemeSlot::Done(err)),
+        StreamOutcome::NoChange => return None,
+    };
+    let next_dep_flags = deferred_flags | saw_def;
+    let next_tainted = attr_tainted | saw_tainted;
+    let next_deferred_raw = if next_dep_flags != 0 {
+        match reduce_theme_stream(
+            deferred_raw,
+            steps,
+            ThemeSubMode::Deferred,
+            slots,
+            prop_defs,
+            resolver,
+        ) {
+            StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
+            StreamOutcome::NoChange => deferred_raw.to_owned(),
+            StreamOutcome::Failed(_) => next_raw.clone(),
+        }
+    } else {
+        next_raw.clone()
+    };
+    let next_fs_raw = fs_raw.map(|fs_src| {
+        if saw_fs || fs_src != raw {
+            match reduce_theme_stream(
+                fs_src,
+                steps,
+                ThemeSubMode::FontSize,
+                slots,
+                prop_defs,
+                resolver,
+            ) {
+                StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
+                StreamOutcome::NoChange => fs_src.to_owned(),
+                StreamOutcome::Failed(_) => next_raw.clone(),
+            }
+        } else {
+            next_raw.clone()
+        }
+    });
+    if done_layout {
+        Some(ThemeSlot::Done(ThemeResolved::Valid {
+            value: next_raw,
+            deferred_raw: next_deferred_raw,
+            deferred_flags: next_dep_flags,
+            font_size_unscaled: next_fs_raw,
+            attr_tainted: next_tainted,
+        }))
+    } else {
+        Some(ThemeSlot::Pending {
+            raw: next_raw,
+            deferred_raw: next_deferred_raw,
+            fs_raw: next_fs_raw,
+            deferred_flags: next_dep_flags,
+            steps: next_steps,
+            attr_tainted: next_tainted,
+        })
+    }
+}

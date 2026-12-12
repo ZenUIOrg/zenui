@@ -1145,7 +1145,7 @@ fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
             if super::resolve_apply_fx::is_predefined_list_style_keyword(&lower) {
                 parts.push(lower);
             } else {
-                parts.push(s.into_owned());
+                parts.push(zenui_css::at_rule::escape_css_ident(&s));
             }
             continue;
         }
@@ -1174,16 +1174,20 @@ fn is_css_generic_font_family(lower: &str) -> bool {
 }
 
 fn is_unquotable_font_family_ident(s: &str) -> bool {
-    let Ok(tokens) = zenui_css::lexer::tokenize(s) else {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
         return false;
     };
-    let [tok] = tokens.as_slice() else {
+    if s == "-" || s.starts_with("--") || first.is_ascii_digit() {
         return false;
-    };
-    let zenui_css::lexer::CssToken::Ident(id) = &tok.token else {
+    }
+    if first == '-' && chars.next().is_some_and(|c| c.is_ascii_digit()) {
         return false;
-    };
-    if id != s {
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+    {
         return false;
     }
     let lower = s.to_ascii_lowercase();
@@ -1233,7 +1237,10 @@ pub(crate) fn format_font_family(value: &CssValue) -> String {
                     if is_css_generic_font_family(&lower) {
                         return lower;
                     }
-                    return s.into_owned();
+                    if is_unquotable_font_family_ident(&s) {
+                        return s.into_owned();
+                    }
+                    return escape_css_string_literal(&s);
                 }
                 serialize_css_value_raw(other)
             }
@@ -1258,7 +1265,7 @@ pub(crate) fn format_will_change(value: &CssValue) -> String {
                 if matches!(lower.as_str(), "auto" | "scroll-position" | "contents") {
                     return lower;
                 }
-                return s.into_owned();
+                return zenui_css::at_rule::escape_css_ident(&s);
             }
             serialize_css_value_raw(item)
         })
@@ -1284,7 +1291,7 @@ pub(crate) fn format_transition_property(value: &CssValue) -> String {
                 {
                     return lower;
                 }
-                return s.into_owned();
+                return zenui_css::at_rule::escape_css_ident(&s);
             }
             serialize_css_value_raw(item)
         })
@@ -1306,7 +1313,7 @@ pub(crate) fn format_animation_name(value: &CssValue) -> String {
             CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
             other => match super::value::extract_ident_text(other) {
                 Some(s) if s.eq_ignore_ascii_case("none") => "none".to_owned(),
-                Some(s) => s.into_owned(),
+                Some(s) => zenui_css::at_rule::escape_css_ident(&s),
                 None => serialize_css_value_raw(other),
             },
         })

@@ -16,11 +16,13 @@ use super::property_syntax::{
     contains_root_font_relative_unit, validate_syntax_value,
 };
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
-use super::resolve_custom_defer::ThemeResolved;
+use super::resolve_attr::{
+    CustomAttrOutcome, eval_attr_in_custom_step, extract_active_pending_targets,
+};
+use super::resolve_theme::ThemeResolved;
 use super::resolve_var::{
-    TokenSafeWriter, expand_attr_in_text, expand_attr_in_text_skip_var,
-    extract_top_level_var_targets, find_matching_paren, has_real_var_token,
-    parse_single_wide_keyword, split_var_args, tarjan_cyclic_nodes, unscale_px_tokens,
+    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
+    split_var_args, tarjan_cyclic_nodes,
 };
 pub(crate) use super::resolve_var::{
     escape_css_string_literal, reparse_substituted_value, resolve_direction,
@@ -44,6 +46,7 @@ pub(super) enum SlotState {
         def: Option<RegisteredProperty>,
         steps: usize,
         from_theme: bool,
+        attr_tainted: bool,
     },
     Done(CustomPropValue),
 }
@@ -53,7 +56,7 @@ pub(crate) struct CustomResolver<'a> {
     raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
     pub(super) facts: &'a Facts,
     pub(super) inherited: &'a Inherited,
-    parent_style: Option<&'a ComputedStyle>,
+    pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
@@ -74,6 +77,8 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) deferred_lh_rel: BTreeSet<CustomPropId>,
     /// 当 `text_scale != 1.0` 时，保存需供 `font-size` 使用的预去缩放自定义属性字体轨道串。
     pub(super) font_size_custom_unscaled: BTreeMap<CustomPropId, String>,
+    /// 当前元素携带 `attr()` 污点的自定义属性集合（含继承与传递感染）。
+    pub(super) attr_tainted: BTreeSet<CustomPropId>,
     pub(super) font_size_finalized: bool,
     pub(super) line_height_finalized: bool,
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
@@ -112,6 +117,7 @@ impl<'a> CustomResolver<'a> {
             deferred_font_rel: BTreeSet::new(),
             deferred_lh_rel: BTreeSet::new(),
             font_size_custom_unscaled,
+            attr_tainted: BTreeSet::new(),
             font_size_finalized: false,
             line_height_finalized: false,
             resolved_theme: None,
@@ -189,12 +195,13 @@ impl<'a> CustomResolver<'a> {
                     def,
                     steps,
                     from_theme,
+                    attr_tainted,
                 }) = self.states.get(&id).cloned()
                 else {
                     pending_set.remove(&id);
                     continue;
                 };
-                match self.reduce_one_step(id, &raw, steps, from_theme)? {
+                match self.reduce_one_step(id, &raw, steps, from_theme, attr_tainted)? {
                     StepOutcome::StillWaiting => {
                         self.enqueue_or_wait_pending(
                             id,
@@ -205,7 +212,10 @@ impl<'a> CustomResolver<'a> {
                             &mut in_queue,
                         );
                     }
-                    StepOutcome::DoneRaw(final_raw) => {
+                    StepOutcome::DoneRaw {
+                        raw: final_raw,
+                        attr_tainted: final_tainted,
+                    } => {
                         self.finish_substituted_custom(
                             id,
                             &final_raw,
@@ -213,6 +223,7 @@ impl<'a> CustomResolver<'a> {
                             override_calc,
                             override_color,
                             from_theme,
+                            final_tainted,
                         )?;
                         self.after_pending_step(
                             id,
@@ -226,8 +237,9 @@ impl<'a> CustomResolver<'a> {
                     StepOutcome::Reduced {
                         next_raw,
                         next_steps,
+                        attr_tainted: next_tainted,
                     } => {
-                        if has_real_var_token(&next_raw) {
+                        if has_real_var_or_attr_token(&next_raw) {
                             self.states.insert(
                                 id,
                                 SlotState::Pending {
@@ -235,6 +247,7 @@ impl<'a> CustomResolver<'a> {
                                     def,
                                     steps: next_steps,
                                     from_theme,
+                                    attr_tainted: next_tainted,
                                 },
                             );
                             self.enqueue_or_wait_pending(
@@ -253,6 +266,7 @@ impl<'a> CustomResolver<'a> {
                                 override_calc,
                                 override_color,
                                 from_theme,
+                                next_tainted,
                             )?;
                             self.after_pending_step(
                                 id,
@@ -344,10 +358,19 @@ impl<'a> CustomResolver<'a> {
         ready: &mut VecDeque<CustomPropId>,
         in_queue: &mut BTreeSet<CustomPropId>,
     ) {
-        let Some(SlotState::Pending { raw, .. }) = self.states.get(&id) else {
+        let Some(SlotState::Pending {
+            raw, from_theme, ..
+        }) = self.states.get(&id)
+        else {
             return;
         };
-        let targets = extract_top_level_var_targets(raw);
+        let targets = extract_active_pending_targets(raw, self.facts, &|name| {
+            if *from_theme && !self.facts.is_root() {
+                self.lookup_isolated_theme_state(name)
+            } else {
+                self.lookup_custom_state(name)
+            }
+        });
         let mut pending_deps = 0usize;
         for target_id in targets {
             if pending_set.contains(&target_id) {
@@ -488,6 +511,7 @@ impl<'a> CustomResolver<'a> {
                         ))
                     } else {
                         self.font_size_custom_unscaled.remove(&id);
+                        self.attr_tainted.remove(&id);
                         SlotState::Done(CustomPropValue::Valid(String::new()))
                     }
                 }
@@ -500,49 +524,44 @@ impl<'a> CustomResolver<'a> {
                         .unwrap_or_else(|| {
                             serialize_css_value_raw(&winner.decl.value.to_css_value())
                         });
-                    let expanded = if validate_declaration_value_str(&orig_raw, false, true).is_ok()
-                    {
-                        expand_attr_in_text_skip_var(&orig_raw, self.facts)
+                    if validate_declaration_value_str(&orig_raw, false, true).is_err() {
+                        self.winning_source_raw.remove(&id);
+                        iacvt = true;
+                        let val = if !is_typed_registration(def.as_ref()) {
+                            self.font_size_custom_unscaled.remove(&id);
+                            self.attr_tainted.remove(&id);
+                            CustomPropValue::GuaranteedInvalid
+                        } else {
+                            self.resolve_unset_value(
+                                id,
+                                def.as_ref(),
+                                override_calc,
+                                override_color,
+                            )
+                        };
+                        SlotState::Done(val)
                     } else {
-                        None
-                    };
-                    match expanded {
-                        None => {
-                            self.winning_source_raw.remove(&id);
-                            iacvt = true;
-                            let val = if !is_typed_registration(def.as_ref()) {
-                                self.font_size_custom_unscaled.remove(&id);
-                                CustomPropValue::GuaranteedInvalid
-                            } else {
-                                self.resolve_unset_value(
-                                    id,
-                                    def.as_ref(),
-                                    override_calc,
-                                    override_color,
-                                )
-                            };
-                            SlotState::Done(val)
-                        }
-                        Some(raw) => {
-                            self.winning_source_raw.insert(id, (raw.clone(), false));
-                            if has_real_var_token(&raw) {
-                                SlotState::Pending {
-                                    raw,
-                                    def: def.clone(),
-                                    steps: 0,
-                                    from_theme: false,
-                                }
-                            } else {
-                                let _ = self.finish_substituted_custom(
-                                    id,
-                                    &raw,
-                                    def.as_ref(),
-                                    override_calc,
-                                    override_color,
-                                    false,
-                                )?;
-                                return Ok(());
+                        self.winning_source_raw
+                            .insert(id, (orig_raw.clone(), false));
+                        if has_real_var_or_attr_token(&orig_raw) {
+                            SlotState::Pending {
+                                raw: orig_raw,
+                                def: def.clone(),
+                                steps: 0,
+                                from_theme: false,
+                                attr_tainted: false,
                             }
+                        } else {
+                            let _ = self.finish_substituted_custom(
+                                id,
+                                &orig_raw,
+                                def.as_ref(),
+                                override_calc,
+                                override_color,
+                                false,
+                                false,
+                            )?;
+                            return Ok(());
                         }
                     }
                 }
@@ -589,24 +608,20 @@ impl<'a> CustomResolver<'a> {
         override_color: Option<&ColorEvalCtx>,
     ) {
         loop {
-            let expanded = if validate_declaration_value_str(&cur_raw, false, true).is_ok() {
-                expand_attr_in_text_skip_var(&cur_raw, self.facts)
-            } else {
-                None
-            };
-            let Some(expanded) = expanded else {
+            if validate_declaration_value_str(&cur_raw, false, true).is_err() {
                 self.winning_source_raw.remove(&id);
                 self.set_winner_trace(id, None, true);
                 let val = if !is_typed_registration(def.as_ref()) {
                     self.font_size_custom_unscaled.remove(&id);
+                    self.attr_tainted.remove(&id);
                     CustomPropValue::GuaranteedInvalid
                 } else {
                     self.resolve_initial_value(id, def.as_ref())
                 };
                 self.states.insert(id, SlotState::Done(val));
                 return;
-            };
-            if let Some(kw) = parse_single_wide_keyword(&expanded) {
+            }
+            if let Some(kw) = parse_single_wide_keyword(&cur_raw) {
                 if kw == CssWideKeyword::RevertLayer {
                     let depth = self.theme_revert_depth.get(&id).copied().unwrap_or(0);
                     if let Some(next_fb) = self.env.theme_vars.revert_layer_fallback(id, depth) {
@@ -621,22 +636,24 @@ impl<'a> CustomResolver<'a> {
                 self.states.insert(id, SlotState::Done(val));
                 return;
             }
-            self.winning_source_raw.insert(id, (expanded.clone(), true));
-            let state = if has_real_var_token(&expanded) {
+            self.winning_source_raw.insert(id, (cur_raw.clone(), true));
+            let state = if has_real_var_or_attr_token(&cur_raw) {
                 SlotState::Pending {
-                    raw: expanded,
+                    raw: cur_raw,
                     def,
                     steps: 0,
                     from_theme: true,
+                    attr_tainted: false,
                 }
             } else {
                 let (val, failed) = self.finalize_raw_value(
                     id,
-                    &expanded,
+                    &cur_raw,
                     def.as_ref(),
                     override_calc,
                     override_color,
                     true,
+                    false,
                 );
                 if failed {
                     self.set_winner_trace(id, None, true);
@@ -657,6 +674,7 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
         from_theme: bool,
+        attr_tainted: bool,
     ) -> Result<bool, ResolveError> {
         if let Some(kw) = parse_single_wide_keyword(next_raw) {
             self.missing_theme_causes.remove(&id);
@@ -726,8 +744,15 @@ impl<'a> CustomResolver<'a> {
                 }
             }
         }
-        let (val, failed) =
-            self.finalize_raw_value(id, next_raw, def, override_calc, override_color, from_theme);
+        let (val, failed) = self.finalize_raw_value(
+            id,
+            next_raw,
+            def,
+            override_calc,
+            override_color,
+            from_theme,
+            attr_tainted,
+        );
         if failed && let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
         }
@@ -741,9 +766,17 @@ impl<'a> CustomResolver<'a> {
         raw: &str,
         steps: usize,
         from_theme: bool,
+        mut attr_tainted: bool,
     ) -> Result<StepOutcome, ResolveError> {
         let Ok(tokens) = tokenize(raw) else {
             return Ok(StepOutcome::Invalid);
+        };
+        let lookup_fn = |name: &str| {
+            if from_theme && !self.facts.is_root() {
+                self.lookup_isolated_theme_state(name)
+            } else {
+                self.lookup_custom_state(name)
+            }
         };
         let mut writer = TokenSafeWriter::with_capacity(raw.len());
         let mut changed = false;
@@ -762,11 +795,7 @@ impl<'a> CustomResolver<'a> {
                 let Some((var_name, fallback_slice)) = split_var_args(raw, inner) else {
                     return Ok(StepOutcome::Invalid);
                 };
-                let target_lookup = if from_theme && !self.facts.is_root() {
-                    self.lookup_isolated_theme_state(&var_name)
-                } else {
-                    self.lookup_custom_state(&var_name)
-                };
+                let target_lookup = lookup_fn(&var_name);
                 match target_lookup {
                     CustomLookup::Pending => {
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
@@ -774,7 +803,10 @@ impl<'a> CustomResolver<'a> {
                         i = close_idx + 1;
                         continue;
                     }
-                    CustomLookup::Valid(rep) => {
+                    CustomLookup::Valid {
+                        value: rep,
+                        attr_tainted: dep_tainted,
+                    } => {
                         let next_step = steps.saturating_add(1);
                         if next_step > MAX_VAR_DEPTH {
                             return Err(ResolveError::EvalDepthExceeded {
@@ -782,6 +814,7 @@ impl<'a> CustomResolver<'a> {
                             });
                         }
                         max_steps = max_steps.max(next_step);
+                        attr_tainted |= dep_tainted;
                         writer.push_substituted(&rep);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
                             return Err(ResolveError::EvalDepthExceeded {
@@ -800,14 +833,9 @@ impl<'a> CustomResolver<'a> {
                                     property: owner.as_str().to_owned(),
                                 });
                             }
-                            let Some(expanded_fb) =
-                                expand_attr_in_text_skip_var(fb_raw, self.facts)
-                            else {
-                                return Ok(StepOutcome::Invalid);
-                            };
                             max_steps = max_steps.max(next_step);
-                            if !expanded_fb.is_empty() {
-                                writer.push_substituted(&expanded_fb);
+                            if !fb_raw.is_empty() {
+                                writer.push_substituted(fb_raw);
                             }
                             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                                 return Err(ResolveError::EvalDepthExceeded {
@@ -830,6 +858,58 @@ impl<'a> CustomResolver<'a> {
                     }
                 }
             }
+            if let CssToken::Function(name) = &tok.token
+                && name.eq_ignore_ascii_case("attr")
+            {
+                let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                    return Ok(StepOutcome::Invalid);
+                };
+                let inner = &tokens[i + 1..close_idx];
+                let outcome = eval_attr_in_custom_step(
+                    raw,
+                    inner,
+                    self.facts,
+                    &lookup_fn,
+                    self.env.strict_theme_tokens,
+                    from_theme,
+                    steps,
+                )?;
+                let rep = match outcome {
+                    CustomAttrOutcome::Pending => {
+                        let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                        writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    CustomAttrOutcome::MissingTheme(m) => {
+                        return Ok(StepOutcome::MissingTheme(m));
+                    }
+                    CustomAttrOutcome::Invalid => return Ok(StepOutcome::Invalid),
+                    CustomAttrOutcome::Present(s) => Some(s),
+                    CustomAttrOutcome::EmptyString => Some("\"\"".to_owned()),
+                    CustomAttrOutcome::EmptyFallback => None,
+                    CustomAttrOutcome::Fallback(fb) => (!fb.is_empty()).then(|| fb.to_owned()),
+                };
+                let next_step = steps.saturating_add(1);
+                if next_step > MAX_VAR_DEPTH {
+                    return Err(ResolveError::EvalDepthExceeded {
+                        property: owner.as_str().to_owned(),
+                    });
+                }
+                max_steps = max_steps.max(next_step);
+                attr_tainted = true;
+                if let Some(s) = rep {
+                    writer.push_substituted(&s);
+                }
+                if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                    return Err(ResolveError::EvalDepthExceeded {
+                        property: owner.as_str().to_owned(),
+                    });
+                }
+                changed = true;
+                i = close_idx + 1;
+                continue;
+            }
             let slice = &raw[tok.span.offset..tok.span.offset + tok.span.len];
             writer.push_literal(&tok.token, slice);
             i += 1;
@@ -839,10 +919,14 @@ impl<'a> CustomResolver<'a> {
             Ok(StepOutcome::Reduced {
                 next_raw: writer.into_string(),
                 next_steps: max_steps,
+                attr_tainted,
             })
-        } else if !has_real_var_token(writer.as_str()) {
-            // 源码文本偶然包含 `var(`（例如字符串字面量或 `myvar(1)`），但无真实 `var()` 记号。
-            Ok(StepOutcome::DoneRaw(writer.into_string()))
+        } else if !has_real_var_or_attr_token(writer.as_str()) {
+            // 源码文本偶然包含 `var(` 或 `attr(`，但无真实替换函数记号。
+            Ok(StepOutcome::DoneRaw {
+                raw: writer.into_string(),
+                attr_tainted,
+            })
         } else {
             Ok(StepOutcome::StillWaiting)
         }
@@ -857,10 +941,20 @@ impl<'a> CustomResolver<'a> {
             .collect();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); pending_ids.len()];
         for (u, &id) in pending_ids.iter().enumerate() {
-            let Some(SlotState::Pending { raw, .. }) = self.states.get(&id) else {
+            let Some(SlotState::Pending {
+                raw, from_theme, ..
+            }) = self.states.get(&id)
+            else {
                 continue;
             };
-            for target_id in extract_top_level_var_targets(raw) {
+            let targets = extract_active_pending_targets(raw, self.facts, &|name| {
+                if *from_theme && !self.facts.is_root() {
+                    self.lookup_isolated_theme_state(name)
+                } else {
+                    self.lookup_custom_state(name)
+                }
+            });
+            for target_id in targets {
                 if let Some(&v) = index_of.get(&target_id) {
                     adj[u].push(v);
                 }
@@ -889,6 +983,7 @@ impl<'a> CustomResolver<'a> {
         let def = self.prop_defs.get(&id).cloned();
         let fallback = if !is_typed_registration(def.as_ref()) {
             self.font_size_custom_unscaled.remove(&id);
+            self.attr_tainted.remove(&id);
             CustomPropValue::GuaranteedInvalid
         } else if from_theme {
             self.resolve_initial_value(id, def.as_ref())
@@ -910,10 +1005,12 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
         from_theme: bool,
+        attr_tainted: bool,
     ) -> (CustomPropValue, bool) {
         let fallback_on_err = |this: &mut Self| -> CustomPropValue {
             if !is_typed_registration(def) {
                 this.font_size_custom_unscaled.remove(&id);
+                this.attr_tainted.remove(&id);
                 CustomPropValue::GuaranteedInvalid
             } else if from_theme {
                 this.resolve_initial_value(id, def)
@@ -921,25 +1018,23 @@ impl<'a> CustomResolver<'a> {
                 this.resolve_unset_value(id, def, override_calc, override_color)
             }
         };
-        let expanded = expand_attr_in_text(raw, self.facts);
-        let Some(substituted) = expanded else {
-            return (fallback_on_err(self), true);
-        };
+        let substituted = raw;
         if let Some(d) = def
             && d.syntax != PropertySyntax::Universal
         {
-            let needs_lh = contains_lh_unit(&substituted)
-                || (self.facts.is_root() && contains_rlh_unit(&substituted));
-            let needs_font_rel = contains_font_relative_unit(&substituted)
-                || (self.facts.is_root() && contains_root_font_relative_unit(&substituted));
+            let needs_lh = contains_lh_unit(substituted)
+                || (self.facts.is_root() && contains_rlh_unit(substituted));
+            let needs_font_rel = contains_font_relative_unit(substituted)
+                || (self.facts.is_root() && contains_root_font_relative_unit(substituted));
             if let (Some(calc), Some(color)) = (override_calc, override_color) {
-                return match validate_syntax_value(&d.syntax, &substituted, calc, color) {
+                return match validate_syntax_value(&d.syntax, substituted, calc, color) {
                     Some(typed) => {
                         if !self.line_height_finalized && needs_lh {
                             self.deferred_lh_rel.insert(id);
                         } else if !self.font_size_finalized && needs_font_rel {
                             self.deferred_font_rel.insert(id);
                         }
+                        self.set_attr_tainted(id, attr_tainted);
                         self.update_font_size_unscaled(
                             id,
                             &typed,
@@ -954,10 +1049,10 @@ impl<'a> CustomResolver<'a> {
                 };
             }
             // 先执行语法合法性校验，非法值立即回退（绝不将未校验脏串暴露给下游 `var()`）。
-            let Some(preliminary) = self.validate_typed_custom(&d.syntax, &substituted) else {
+            let Some(preliminary) = self.validate_typed_custom(&d.syntax, substituted) else {
                 return (fallback_on_err(self), true);
             };
-            if contains_light_dark_fn(&substituted) {
+            if contains_light_dark_fn(substituted) {
                 self.deferred_color_scheme.insert(id);
             }
             if !self.line_height_finalized && needs_lh {
@@ -965,86 +1060,20 @@ impl<'a> CustomResolver<'a> {
             } else if !self.font_size_finalized && needs_font_rel {
                 self.deferred_font_rel.insert(id);
             }
+            self.set_attr_tainted(id, attr_tainted);
             self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None);
             return (CustomPropValue::Valid(preliminary), false);
         }
-        self.update_font_size_unscaled(id, &substituted, raw, None, override_calc, override_color);
-        (CustomPropValue::Valid(substituted), false)
+        self.set_attr_tainted(id, attr_tainted);
+        self.update_font_size_unscaled(id, substituted, raw, None, override_calc, override_color);
+        (CustomPropValue::Valid(substituted.to_owned()), false)
     }
 
-    pub(super) fn update_font_size_unscaled(
-        &mut self,
-        id: CustomPropId,
-        layout_val: &str,
-        fallback_raw: &str,
-        def: Option<&RegisteredProperty>,
-        override_calc: Option<&CalcContext>,
-        override_color: Option<&ColorEvalCtx>,
-    ) {
-        if !self.needs_text_scale_track() {
-            return;
-        }
-        let src_raw = self
-            .winning_source_raw
-            .get(&id)
-            .map_or(fallback_raw, |(r, _)| r.as_str())
-            .to_owned();
-        let fs_expanded =
-            substitute_resolved_vars_for_font_size(&src_raw, self, self.facts, false, 0)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| fallback_raw.to_owned());
-        if let Some(d) = def
-            && d.syntax != PropertySyntax::Universal
-        {
-            let mut fs_calc = override_calc
-                .copied()
-                .unwrap_or_else(|| self.default_typed_calc());
-            fs_calc.scale_absolute_lengths = true;
-            fs_calc.percent_basis_px = None;
-            let mut fs_color = override_color
-                .copied()
-                .unwrap_or_else(|| self.default_typed_color(fs_calc));
-            fs_color.calc = fs_calc;
-            if let Some(fs_typed) =
-                validate_syntax_value(&d.syntax, &fs_expanded, &fs_calc, &fs_color)
-            {
-                let unscaled = unscale_px_tokens(&fs_typed, self.env.text_scale.to_f64());
-                if unscaled != layout_val {
-                    self.font_size_custom_unscaled.insert(id, unscaled);
-                    return;
-                }
-            }
-            self.font_size_custom_unscaled.remove(&id);
-            return;
-        }
-        if fs_expanded != layout_val {
-            self.font_size_custom_unscaled.insert(id, fs_expanded);
+    pub(super) fn set_attr_tainted(&mut self, id: CustomPropId, tainted: bool) {
+        if tainted {
+            self.attr_tainted.insert(id);
         } else {
-            self.font_size_custom_unscaled.remove(&id);
-        }
-    }
-
-    fn sync_inherited_font_size_unscaled(&mut self, id: CustomPropId, explicit_inherit: bool) {
-        let from_parent = explicit_inherit
-            .then(|| {
-                self.parent_style
-                    .and_then(|p| p.font_size_custom_unscaled.as_ref())
-                    .and_then(|m| m.get(&id))
-                    .cloned()
-            })
-            .flatten()
-            .or_else(|| {
-                self.inherited
-                    .font_size_custom_unscaled
-                    .as_ref()
-                    .and_then(|m| m.get(&id))
-                    .cloned()
-            });
-        if let Some(val) = from_parent {
-            self.font_size_custom_unscaled.insert(id, val);
-        } else {
-            self.font_size_custom_unscaled.remove(&id);
+            self.attr_tainted.remove(&id);
         }
     }
 
@@ -1059,7 +1088,10 @@ impl<'a> CustomResolver<'a> {
         }
         match self.states.get(&cid) {
             Some(SlotState::Pending { .. }) => CustomLookup::Pending,
-            Some(SlotState::Done(CustomPropValue::Valid(s))) => CustomLookup::Valid(s.clone()),
+            Some(SlotState::Done(CustomPropValue::Valid(s))) => CustomLookup::Valid {
+                value: s.clone(),
+                attr_tainted: self.attr_tainted.contains(&cid),
+            },
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid)) => {
                 CustomLookup::GuaranteedInvalid
             }
@@ -1082,7 +1114,14 @@ impl<'a> CustomResolver<'a> {
             && let Some(entry) = self.resolved_theme.as_ref().and_then(|m| m.get(&cid))
         {
             return match entry {
-                ThemeResolved::Valid { value, .. } => CustomLookup::Valid(value.clone()),
+                ThemeResolved::Valid {
+                    value,
+                    attr_tainted,
+                    ..
+                } => CustomLookup::Valid {
+                    value: value.clone(),
+                    attr_tainted: *attr_tainted,
+                },
                 ThemeResolved::MissingTheme(m) if self.env.strict_theme_tokens => {
                     CustomLookup::Missing(m.clone())
                 }
@@ -1100,6 +1139,7 @@ impl<'a> CustomResolver<'a> {
         def: Option<&RegisteredProperty>,
     ) -> CustomPropValue {
         self.font_size_custom_unscaled.remove(&id);
+        self.attr_tainted.remove(&id);
         match def.and_then(|d| d.initial_value.as_ref()) {
             Some(init) => {
                 if let Some(d) = def
@@ -1133,12 +1173,23 @@ impl<'a> CustomResolver<'a> {
             && let Some(val) = slots.values.get(&id)
         {
             self.sync_inherited_font_size_unscaled(id, true);
+            let parent_tainted = parent
+                .attr_tainted_custom
+                .as_ref()
+                .is_some_and(|set| set.contains(&id));
+            self.set_attr_tainted(id, parent_tainted);
             return val.clone();
         }
         if let Some(ref inherited_props) = self.inherited.custom_props
             && let Some(val) = inherited_props.values.get(&id)
         {
             self.sync_inherited_font_size_unscaled(id, false);
+            let inherited_tainted = self
+                .inherited
+                .attr_tainted_custom
+                .as_ref()
+                .is_some_and(|set| set.contains(&id));
+            self.set_attr_tainted(id, inherited_tainted);
             return val.clone();
         }
         if !self.inherited.from_parent && self.env.theme_vars.get(id).is_some() {
@@ -1250,7 +1301,10 @@ impl<'a> CustomResolver<'a> {
             return VarLookup::Missing(missing.clone());
         }
         match self.states.get(&id) {
-            Some(SlotState::Done(CustomPropValue::Valid(s))) => VarLookup::Valid(s.clone()),
+            Some(SlotState::Done(CustomPropValue::Valid(s))) => VarLookup::Valid {
+                value: s.clone(),
+                attr_tainted: self.attr_tainted.contains(&id),
+            },
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
             | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
             None => VarLookup::Missing(name.to_owned()),
@@ -1266,10 +1320,14 @@ impl<'a> CustomResolver<'a> {
         let mut reg_map = BTreeMap::new();
         let mut inherited_reg_map = BTreeMap::new();
         let mut custom_map = BTreeMap::new();
+        let mut tainted_set = BTreeSet::new();
         for (&id, state) in &self.states {
             let SlotState::Done(val) = state else {
                 continue;
             };
+            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
+                tainted_set.insert(id);
+            }
             if let Some(def) = self.prop_defs.get(&id) {
                 reg_map.insert(id, val.clone());
                 if def.inherits {
@@ -1303,6 +1361,9 @@ impl<'a> CustomResolver<'a> {
             style.font_size_custom_unscaled =
                 Some(Arc::new(self.font_size_custom_unscaled.clone()));
         }
+        if !tainted_set.is_empty() {
+            style.attr_tainted_custom = Some(Arc::new(tainted_set));
+        }
     }
 }
 
@@ -1332,21 +1393,28 @@ fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
 
 enum StepOutcome {
     StillWaiting,
-    DoneRaw(String),
-    Reduced { next_raw: String, next_steps: usize },
+    DoneRaw {
+        raw: String,
+        attr_tainted: bool,
+    },
+    Reduced {
+        next_raw: String,
+        next_steps: usize,
+        attr_tainted: bool,
+    },
     MissingTheme(String),
     Invalid,
 }
 
 pub(super) enum CustomLookup {
     Pending,
-    Valid(String),
+    Valid { value: String, attr_tainted: bool },
     GuaranteedInvalid,
     Missing(String),
 }
 
 pub(crate) enum VarLookup {
-    Valid(String),
+    Valid { value: String, attr_tainted: bool },
     GuaranteedInvalid,
     Missing(String),
 }

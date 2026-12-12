@@ -556,6 +556,8 @@ pub struct ComputedStyle {
     pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器的字体度量栈（稀疏表，仅存在容器祖先时分配，供后代 `@container` 内 `em`/`lh` 求值）。
     pub(crate) ancestor_container_fonts: Option<Arc<[ContainerFontMetrics]>>,
+    /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
+    pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
 }
 
 /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
@@ -846,6 +848,8 @@ pub struct Inherited {
     pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器（含自身为容器的父级）的字体度量栈（供 `@container` 内 `em`/`lh` 求值）。
     pub(crate) container_fonts: Option<Arc<[ContainerFontMetrics]>>,
+    /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
+    pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
     pub(crate) from_parent: bool,
 }
@@ -918,6 +922,7 @@ impl Inherited {
             inherited_system_colors: None,
             inherited_current_color_exprs: None,
             container_fonts: None,
+            attr_tainted_custom: None,
             from_parent: false,
         }
     }
@@ -999,6 +1004,18 @@ impl Inherited {
         } else {
             parent.ancestor_container_fonts.clone()
         };
+        let attr_tainted_custom = parent.attr_tainted_custom.as_ref().and_then(|set| {
+            let kept: std::collections::BTreeSet<CustomPropId> = set
+                .iter()
+                .copied()
+                .filter(|id| {
+                    custom_props
+                        .as_ref()
+                        .is_some_and(|cp| cp.values.contains_key(id))
+                })
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(kept))
+        });
         Self {
             color: parent.text.color,
             direction: parent.props.direction,
@@ -1054,6 +1071,7 @@ impl Inherited {
             inherited_system_colors,
             inherited_current_color_exprs,
             container_fonts,
+            attr_tainted_custom,
             from_parent: true,
         }
     }

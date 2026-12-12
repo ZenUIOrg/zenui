@@ -973,7 +973,7 @@ pub(crate) fn apply_typography_and_effects(
                         if is_predefined_list_style_keyword(&lower) {
                             lower
                         } else {
-                            s.into_owned()
+                            zenui_css::at_rule::escape_css_ident(&s)
                         }
                     }
                     None => serialize_css_value_raw(other),
@@ -1151,7 +1151,7 @@ pub(crate) fn apply_typography_and_effects(
                     ) else {
                         return Ok(None);
                     };
-                    names.push(name.into_owned());
+                    names.push(zenui_css::at_rule::escape_css_ident(&name));
                 }
                 let txt = names.join(" ");
                 style.props.container_name = Some(Arc::from(txt.as_str()));
