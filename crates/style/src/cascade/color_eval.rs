@@ -941,8 +941,10 @@ fn eval_color_mix(
         let v2 = comps2[i].unwrap_or(0.0);
         let val = if Some(i) == hue_idx {
             interpolate_hue(v1, v2, w2, method)
-        } else if alpha_both_missing || interp_alpha <= 1e-12 {
+        } else if alpha_both_missing {
             w1 * v1 + w2 * v2
+        } else if interp_alpha <= 1e-12 {
+            0.0
         } else {
             (w1 * a1 * v1 + w2 * a2 * v2) / interp_alpha
         };

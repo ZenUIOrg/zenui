@@ -8,6 +8,7 @@ use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, eval_angle_percentage_qty, eval_css_qty,
     format_css_number, format_css_px, format_length_percentage,
 };
+use super::capability_calc::{is_resolution_unit, space_items};
 use super::capability_images::{
     is_valid_conic_gradient_prelude, is_valid_linear_gradient_prelude,
     is_valid_radial_gradient_prelude,
@@ -17,6 +18,7 @@ use super::computed::{
     BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal, FontStyleVal,
 };
 use super::resolve_apply_eval::eval_lp;
+use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_strict;
 use super::types::{DeferredMathNode, FixedPercent, FixedPx, LengthPercentage, MathLengthId};
@@ -30,8 +32,11 @@ pub(crate) fn eval_single_image_fn(
         return None;
     };
     let lower = name.to_ascii_lowercase();
-    if lower == "url" || lower == "image-set" {
+    if lower == "url" {
         return Some(serialize_css_value_raw(value));
+    }
+    if lower == "image-set" {
+        return eval_image_set(args, ctx, color_ctx);
     }
     let is_linear = matches!(
         lower.as_str(),
@@ -82,6 +87,67 @@ pub(crate) fn eval_single_image_fn(
         }
     }
     Some(format!("{lower}({})", parts.join(", ")))
+}
+
+fn eval_image_set(
+    args: &[CssValue],
+    ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(args.len());
+    for opt in args {
+        let items = space_items(opt)?;
+        let (src, rest) = items.split_first()?;
+        let src_txt = match src {
+            CssValue::String(s) => format!("url({})", escape_css_string_literal(s)),
+            CssValue::Function { name, .. } if name.eq_ignore_ascii_case("url") => {
+                serialize_css_value_raw(src)
+            }
+            CssValue::Function { name, .. } if !name.eq_ignore_ascii_case("image-set") => {
+                eval_single_image_fn(src, ctx, color_ctx)?
+            }
+            _ => return None,
+        };
+        let mut res_txt: Option<String> = None;
+        let mut type_txt: Option<String> = None;
+        for extra in rest {
+            if let CssValue::Function { name, args: targs } = extra
+                && name.eq_ignore_ascii_case("type")
+                && let [CssValue::String(mime)] = targs.as_slice()
+                && type_txt.is_none()
+            {
+                type_txt = Some(format!("type({})", escape_css_string_literal(mime)));
+            } else if res_txt.is_none() {
+                let dppx = match extra {
+                    CssValue::Dimension { value, unit }
+                        if value.is_finite() && *value >= 0.0 && is_resolution_unit(unit) =>
+                    {
+                        eval_css_qty(extra, ctx)?.to_dppx()?
+                    }
+                    CssValue::Calc(_) => eval_css_qty(extra, ctx)?.to_dppx()?,
+                    _ => return None,
+                };
+                let clamped = if dppx.is_nan() || dppx <= 0.0 {
+                    0.0
+                } else {
+                    dppx
+                };
+                res_txt = Some(format!("{}dppx", format_css_number(clamped)));
+            } else {
+                return None;
+            }
+        }
+        let res = res_txt.unwrap_or_else(|| "1dppx".to_owned());
+        if let Some(ty) = type_txt {
+            rendered.push(format!("{src_txt} {res} {ty}"));
+        } else {
+            rendered.push(format!("{src_txt} {res}"));
+        }
+    }
+    Some(format!("image-set({})", rendered.join(", ")))
 }
 
 fn eval_single_background_image(

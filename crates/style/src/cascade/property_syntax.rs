@@ -18,10 +18,10 @@ use super::calc_eval::{
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
-    CalcExpected, as_ident_lower, check_calc_type, is_angle_unit, is_angle_value, is_color_value,
-    is_finite_calc_expected, is_finite_number, is_frequency_unit, is_length_percentage,
-    is_length_value, is_non_negative_length_value, is_number_or_percentage, is_resolution_unit,
-    is_time_unit, top_level_numbers_are_integers, value_contains_var,
+    CalcExpected, as_ident_lower, calc_contains_percentage, check_calc_type, is_angle_unit,
+    is_angle_value, is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
+    is_length_percentage, is_length_value, is_non_negative_length_value, is_number_or_percentage,
+    is_resolution_unit, is_time_unit, top_level_numbers_are_integers, value_contains_var,
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
@@ -561,7 +561,8 @@ fn matches_single_syntax_type(
             }
             CssValue::Number(n) => *n == 0.0,
             CssValue::Calc(expr) => {
-                (allow_relative_lengths || !calc_has_relative_length_unit(expr))
+                !calc_contains_percentage(expr)
+                    && (allow_relative_lengths || !calc_has_relative_length_unit(expr))
                     && if full_cascade {
                         eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
                             .is_some_and(|q| q.to_px().is_some())
@@ -638,6 +639,9 @@ fn matches_single_syntax_type(
                 value.is_finite() && matches!(unit, Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn)
             }
             CssValue::Calc(expr) => {
+                if calc_contains_percentage(expr) {
+                    return false;
+                }
                 if full_cascade {
                     (allow_relative_lengths || !calc_has_relative_length_unit(expr))
                         && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
@@ -653,6 +657,9 @@ fn matches_single_syntax_type(
                 value.is_finite() && matches!(unit, Unit::S | Unit::Ms)
             }
             CssValue::Calc(expr) => {
+                if calc_contains_percentage(expr) {
+                    return false;
+                }
                 if full_cascade {
                     (allow_relative_lengths || !calc_has_relative_length_unit(expr))
                         && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
@@ -668,6 +675,9 @@ fn matches_single_syntax_type(
                 value.is_finite() && *value >= 0.0 && is_resolution_unit(unit)
             }
             CssValue::Calc(expr) => {
+                if calc_contains_percentage(expr) {
+                    return false;
+                }
                 if full_cascade {
                     (allow_relative_lengths || !calc_has_relative_length_unit(expr))
                         && eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
@@ -1258,10 +1268,14 @@ fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Op
                     Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
                     Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
                     Some(EvalQty::PxPercent { px, pct }) => {
-                        format_length_percentage(LengthPercentage::Calc {
-                            percent: FixedPercent::from_f64_percent(pct),
-                            px: FixedPx::from_f64_px(px),
-                        })
+                        if px.abs() < 1e-9 {
+                            format!("{}%", format_css_number(pct))
+                        } else {
+                            format_length_percentage(LengthPercentage::Calc {
+                                percent: FixedPercent::from_f64_percent(pct),
+                                px: FixedPx::from_f64_px(px),
+                            })
+                        }
                     }
                     Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
                     Some(EvalQty::Number(n)) => format_css_number(n),
@@ -1335,10 +1349,14 @@ fn format_validated_syntax_value(
                 EvalQty::Number(0.0) if !is_calc => Some("0px".to_owned()),
                 EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
                 EvalQty::PxPercent { px, pct } => {
-                    Some(format_length_percentage(LengthPercentage::Calc {
-                        percent: FixedPercent::from_f64_percent(pct),
-                        px: FixedPx::from_f64_px(px),
-                    }))
+                    if px.abs() < 1e-9 {
+                        Some(format!("{}%", format_css_number(pct)))
+                    } else {
+                        Some(format_length_percentage(LengthPercentage::Calc {
+                            percent: FixedPercent::from_f64_percent(pct),
+                            px: FixedPx::from_f64_px(px),
+                        }))
+                    }
                 }
                 EvalQty::DeferredMath(node) => Some(node.to_css_string()),
                 _ => None,

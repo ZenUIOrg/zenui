@@ -224,7 +224,7 @@ fn validators_shorthands_and_evaluators_single_source_of_truth() {
          }",
         &env,
     );
-    assert_eq!(tr1.computed_value("color-scheme"), "only light dark");
+    assert_eq!(tr1.computed_value("color-scheme"), "light dark only");
     assert_eq!(tr1.style.layout.align_content, AlignVal::Baseline);
     assert_eq!(tr1.style.layout.justify_content, AlignVal::Start);
 

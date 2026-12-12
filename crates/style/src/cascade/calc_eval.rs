@@ -6,14 +6,24 @@
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
-use super::computed::ComputedLineHeight;
+use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
     DeferredMathNode, FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64,
     MathLengthId, RoundStrategy,
 };
 
 /// 计算元素当前用于 `lh` / `rlh` 单位换算的行高像素值（无字形度量时 `normal` 按 CSS Values 4 回退 `1.2em`）。
-pub(crate) fn computed_line_height_px(lh: ComputedLineHeight, font_size_px: f64) -> f64 {
+pub(crate) fn computed_line_height_px(
+    lh: ComputedLineHeight,
+    exact: Option<LineHeightExact>,
+    font_size_px: f64,
+) -> f64 {
+    if let Some(ex) = exact {
+        return match ex {
+            LineHeightExact::Number(n) => (n.to_f64() * font_size_px).min(f64::from(f32::MAX)),
+            LineHeightExact::Px(px) => px.to_f64(),
+        };
+    }
     match lh {
         ComputedLineHeight::Normal => font_size_px * 1.2,
         ComputedLineHeight::Number(f) => font_size_px * f.to_f64(),
@@ -1025,17 +1035,13 @@ pub(crate) fn format_css_px(px: f64) -> String {
             f64::from(super::types::MAX_CSS_PX_VALUE),
         )
     };
-    if clamped.abs() >= 1e7 {
-        let exp = clamped.abs().log10().floor() as i32;
-        let mantissa = clamped / 10.0_f64.powi(exp);
-        return format!("{mantissa:.5}e+{exp:02}px");
-    }
     format!("{}px", format_css_number(clamped))
 }
 
-/// 将浮点数规范格式化为无尾随零的小数串（`-0` / `NaN` 归零，极大值用科学计数法，永不泄漏裸 `NaN`/`inf`）。
+/// 将浮点数按 CSSOM / Blink `%.6g`（6 位有效数字，无尾随零，指数 `< -4` 或 `>= 6` 用科学计数法）规范格式化；
+/// `-0` / `NaN` 归零，`±infinity` 钳制至 `±f64::MAX`，永不泄漏裸 `NaN`/`inf`。
 pub(crate) fn format_css_number(v: f64) -> String {
-    if v.is_nan() {
+    if v.is_nan() || v == 0.0 {
         return "0".to_owned();
     }
     let finite = if v.is_infinite() {
@@ -1047,19 +1053,31 @@ pub(crate) fn format_css_number(v: f64) -> String {
     } else {
         v
     };
-    if finite.abs() >= 1e15 {
-        let exp = finite.abs().log10().floor() as i32;
-        let mantissa = finite / 10.0_f64.powi(exp);
-        let sign = if exp >= 0 { "+" } else { "-" };
-        return format!("{mantissa:.5}e{sign}{:02}", exp.abs());
+    let sign = if finite.is_sign_negative() { "-" } else { "" };
+    let abs = finite.abs();
+    // 借助 `{abs:.5e}` 完成 6 位有效数字的 IEEE 四舍五入（含 `9.999999` 进位）。
+    let sci = format!("{abs:.5e}");
+    let Some((mant_str, exp_str)) = sci.split_once('e') else {
+        return "0".to_owned();
+    };
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    if !(-4..6).contains(&exp) {
+        let trimmed = mant_str.trim_end_matches('0').trim_end_matches('.');
+        let exp_sign = if exp >= 0 { '+' } else { '-' };
+        return format!("{sign}{trimmed}e{exp_sign}{:02}", exp.abs());
     }
-    let clean = if finite.abs() < 1e-9 { 0.0 } else { finite };
-    let rounded = (clean * 10_000.0).round() / 10_000.0;
-    if (rounded - rounded.round()).abs() < 1e-6 {
-        format!("{}", rounded.round() as i64)
+    let digits: String = mant_str.chars().filter(|&c| c != '.').collect();
+    let trimmed = digits.trim_end_matches('0');
+    if exp < 0 {
+        let zeros = (-exp - 1) as usize;
+        format!("{sign}0.{}{trimmed}", "0".repeat(zeros))
     } else {
-        let s = format!("{rounded:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let int_len = (exp + 1) as usize;
+        if trimmed.len() <= int_len {
+            format!("{sign}{trimmed}{}", "0".repeat(int_len - trimmed.len()))
+        } else {
+            format!("{sign}{}.{}", &trimmed[..int_len], &trimmed[int_len..])
+        }
     }
 }
 

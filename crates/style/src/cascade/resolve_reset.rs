@@ -11,7 +11,7 @@ use zenui_css::parser::parse_inline_style;
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
-use super::computed::{ComputedStyle, Inherited};
+use super::computed::{ComputedStyle, Inherited, OverflowVal};
 use super::facts::Environment;
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
@@ -73,6 +73,7 @@ pub(crate) fn evaluated_color_from_parts(
                 ),
                 elem_line_height_px: computed_line_height_px(
                     inherited.line_height,
+                    inherited.line_height_exact,
                     inherited.font_size.to_f64_px(),
                 ),
                 viewport_width_px: env.viewport_width.to_f64_px(),
@@ -232,7 +233,10 @@ pub(crate) fn reset_property_to_initial(
         P::FontStyle => style.text.font_style = init.text.font_style,
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
-        P::LineHeight => style.text.line_height = init.text.line_height,
+        P::LineHeight => {
+            style.text.line_height = init.text.line_height;
+            style.line_height_exact = None;
+        }
         P::LetterSpacing => style.text.letter_spacing = init.text.letter_spacing,
         P::WordSpacing => style.text.word_spacing = init.text.word_spacing,
         P::TextAlign => style.text.text_align = init.text.text_align,
@@ -932,6 +936,37 @@ pub(crate) fn apply_forced_colors(
         style.paint.text_shadow = None;
         if record_trace && let Some(tr) = traces.get_mut("text-shadow") {
             tr.value = "none".to_owned();
+        }
+    }
+}
+
+/// 按 CSS Overflow 3 规范化 `overflow-x` / `overflow-y` 配对计算值：
+/// 仅当一轴为 `visible` 且另一轴为 `hidden` / `scroll` / `auto` 时，`visible` 轴规范化为 `auto`；
+/// `clip` 与任意轴组合均保持不变（与 Chrome 158 一致）。
+pub(crate) fn apply_overflow_normalization(
+    style: &mut ComputedStyle,
+    traces: &mut BTreeMap<String, PropertyTrace>,
+    record_trace: bool,
+) {
+    let is_scroll_container = |v: OverflowVal| {
+        matches!(
+            v,
+            OverflowVal::Hidden | OverflowVal::Scroll | OverflowVal::Auto
+        )
+    };
+    if style.layout.overflow_x == OverflowVal::Visible
+        && is_scroll_container(style.layout.overflow_y)
+    {
+        style.layout.overflow_x = OverflowVal::Auto;
+        if record_trace && let Some(tr) = traces.get_mut("overflow-x") {
+            tr.value = "auto".to_owned();
+        }
+    } else if style.layout.overflow_y == OverflowVal::Visible
+        && is_scroll_container(style.layout.overflow_x)
+    {
+        style.layout.overflow_y = OverflowVal::Auto;
+        if record_trace && let Some(tr) = traces.get_mut("overflow-y") {
+            tr.value = "auto".to_owned();
         }
     }
 }

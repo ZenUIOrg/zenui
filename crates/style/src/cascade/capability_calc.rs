@@ -611,6 +611,31 @@ pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
     }
 }
 
+/// 判断 `calc()` 表达式树中是否包含任意 `<percentage>` 节点（用于禁止非百分比属性/语法在 `calc()` 中出现 `% / %` 等百分比词法）。
+pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Percentage(_) => true,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Dimension { .. }
+        | CalcExpr::Var { .. } => false,
+        CalcExpr::Neg(inner) => calc_contains_percentage(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_contains_percentage(a) || calc_contains_percentage(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_percentage),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_contains_percentage(a)
+                || calc_contains_percentage(b)
+                || calc_contains_percentage(c)
+        }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            zenui_css::value::CalcMathArg::Expr(e) => calc_contains_percentage(e),
+            zenui_css::value::CalcMathArg::Keyword(_) => false,
+        }),
+    }
+}
+
 pub(super) fn value_contains_var(v: &CssValue) -> bool {
     match v {
         CssValue::Var { .. } => true,

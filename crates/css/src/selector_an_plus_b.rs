@@ -195,7 +195,8 @@ pub(crate) fn is_valid_functional_pseudo_element_args(lower: &str, inner: &[Span
         "view-transition-group"
         | "view-transition-image-pair"
         | "view-transition-old"
-        | "view-transition-new" => {
+        | "view-transition-new"
+        | "scroll-button" => {
             non_ws.len() == 1 && matches!(non_ws[0], CssToken::Ident(_) | CssToken::Delim('*'))
         }
         _ => false,
@@ -241,28 +242,51 @@ pub(crate) fn trailing_policy_for_pseudo_element(pe: &PseudoElement) -> Trailing
     }
 }
 
-pub(crate) fn can_chain_pseudo_element(first: &PseudoElement, second: &PseudoElement) -> bool {
-    let is_tree_abiding_leaf = matches!(
-        second,
+fn is_scoping_pseudo_element(pe: &PseudoElement) -> bool {
+    matches!(pe, PseudoElement::Slotted(_))
+        || matches!(pe, PseudoElement::Other(name) if name.starts_with("part("))
+}
+
+fn is_element_backed_chain_head(pe: &PseudoElement) -> bool {
+    matches!(
+        pe,
+        PseudoElement::Other(name)
+            if name == "details-content"
+                || name.starts_with("part(")
+                || name.starts_with("picker(")
+    )
+}
+
+fn is_slotted_chainable_target(pe: &PseudoElement) -> bool {
+    matches!(
+        pe,
         PseudoElement::Before | PseudoElement::After | PseudoElement::Placeholder
     ) || matches!(
-        second,
-        PseudoElement::Other(name) if matches!(name.as_str(), "marker" | "file-selector-button")
-    );
-    let is_typographic_or_highlight_leaf = matches!(second, PseudoElement::Selection)
-        || matches!(
-            second,
-            PseudoElement::Other(name) if matches!(name.as_str(), "first-line" | "first-letter")
-        );
+        pe,
+        PseudoElement::Other(name)
+            if matches!(
+                name.as_str(),
+                "marker"
+                    | "file-selector-button"
+                    | "backdrop"
+                    | "details-content"
+                    | "view-transition"
+                    | "scroll-marker"
+                    | "scroll-marker-group"
+                    | "column"
+                    | "checkmark"
+                    | "picker-icon"
+            ) || name.starts_with("view-transition-")
+                || name.starts_with("picker(")
+                || name.starts_with("scroll-button(")
+    )
+}
+
+pub(crate) fn can_chain_pseudo_element(first: &PseudoElement, second: &PseudoElement) -> bool {
     match first {
-        PseudoElement::Chained(_, tail) => {
-            matches!(tail.as_ref(), PseudoElement::Before | PseudoElement::After)
-                && matches!(second, PseudoElement::Other(name) if name == "marker")
-        }
-        PseudoElement::Slotted(_) => is_tree_abiding_leaf,
-        PseudoElement::Other(name) if name.starts_with("part(") || name == "details-content" => {
-            is_tree_abiding_leaf || is_typographic_or_highlight_leaf
-        }
+        PseudoElement::Chained(_, tail) => can_chain_pseudo_element(tail, second),
+        f if is_element_backed_chain_head(f) => !is_scoping_pseudo_element(second),
+        PseudoElement::Slotted(_) => is_slotted_chainable_target(second),
         PseudoElement::Before | PseudoElement::After => {
             matches!(second, PseudoElement::Other(name) if name == "marker")
         }

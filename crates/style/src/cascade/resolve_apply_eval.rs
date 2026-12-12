@@ -12,7 +12,7 @@ use super::calc_eval::{
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
     AlignVal, AspectRatioVal, BorderStyleVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle,
-    Effects, FontVariantNumericFlags, TextDecorationLineFlags, TextShadowLayer,
+    Effects, FontVariantNumericFlags, LineHeightExact, TextDecorationLineFlags, TextShadowLayer,
 };
 use super::facts::Facts;
 use super::property::StandardProperty;
@@ -26,7 +26,7 @@ use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{
     DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
-    LengthPercentageOrAuto, MathLengthId, SizeValue,
+    LengthPercentageOrAuto, MathF64, MathLengthId, SizeValue,
 };
 
 pub(crate) fn effects_mut(style: &mut ComputedStyle) -> &mut Effects {
@@ -503,30 +503,46 @@ pub(crate) fn eval_font_variant_numeric(
 pub(crate) fn eval_line_height(
     value: &CssValue,
     ctx: &CalcContext,
-) -> Option<(ComputedLineHeight, String)> {
+) -> Option<(ComputedLineHeight, Option<LineHeightExact>, String)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some((ComputedLineHeight::Normal, "normal".to_owned()));
+        return Some((ComputedLineHeight::Normal, None, "normal".to_owned()));
     }
     let is_calc = matches!(value, CssValue::Calc(_));
-    match eval_css_qty(value, ctx)? {
+    let no_pct_ctx = CalcContext {
+        percent_basis_px: None,
+        ..*ctx
+    };
+    let qty = match eval_css_qty(value, &no_pct_ctx) {
+        Some(EvalQty::Percent(pct)) => EvalQty::Percent(pct),
+        _ => eval_css_qty(value, ctx)?,
+    };
+    match qty {
         EvalQty::Number(n) => {
             if n < 0.0 && !is_calc {
                 return None;
             }
-            let clamped = n.max(0.0);
-            let used_px = clamped * ctx.elem_font_size_px;
+            let clamped = css_clamp_non_neg_unbounded(n);
+            let used_px = (clamped * ctx.elem_font_size_px).min(f64::from(f32::MAX));
+            let exact =
+                (clamped > 2000.0).then(|| LineHeightExact::Number(MathF64::from_f64(clamped)));
             Some((
                 ComputedLineHeight::Number(FixedFactor::from_f64(clamped)),
-                format_css_px(used_px),
+                exact,
+                format!("{}px", format_css_number(used_px)),
             ))
         }
         EvalQty::Px(px) => {
             if px < 0.0 && !is_calc {
                 return None;
             }
-            let clamped = px.max(0.0);
+            let clamped = if px.is_nan() || px <= 0.0 {
+                0.0
+            } else {
+                px.min(f64::from(super::types::MAX_CSS_PX_VALUE))
+            };
             Some((
                 ComputedLineHeight::Px(FixedPx::from_f64_px(clamped)),
+                None,
                 format_css_px(clamped),
             ))
         }
@@ -534,10 +550,18 @@ pub(crate) fn eval_line_height(
             if pct < 0.0 && !is_calc {
                 return None;
             }
-            let px = (ctx.elem_font_size_px * (pct.max(0.0) / 100.0)).max(0.0);
+            let pct_clamped = if pct.is_nan() || pct <= 0.0 {
+                0.0
+            } else {
+                pct.min(f64::from(i32::MAX))
+            };
+            let px = (ctx.elem_font_size_px * (pct_clamped / 100.0)).max(0.0);
+            let exact = (px > f64::from(super::types::MAX_CSS_PX_VALUE))
+                .then(|| LineHeightExact::Px(MathF64::from_f64(px)));
             Some((
                 ComputedLineHeight::Px(FixedPx::from_f64_px(px)),
-                format_css_px(px),
+                exact,
+                format!("{}px", format_css_number(px)),
             ))
         }
         _ => None,
@@ -807,7 +831,15 @@ pub(crate) fn eval_filter_list(
                     if num < 0.0 && !is_calc {
                         return None;
                     }
-                    format!("{lower}({})", format_css_number(num.max(0.0)))
+                    let clamped =
+                        if matches!(lower.as_str(), "grayscale" | "invert" | "opacity" | "sepia") {
+                            css_clamp_f64(num, 0.0, 1.0)
+                        } else if num.is_nan() || num <= 0.0 {
+                            0.0
+                        } else {
+                            num
+                        };
+                    format!("{lower}({})", format_css_number(clamped))
                 } else {
                     return None;
                 }
@@ -1017,34 +1049,56 @@ pub(crate) fn eval_rotate(
     else {
         return None;
     };
-    match items.as_slice() {
-        [CssValue::Ident(axis), ang] => {
-            let lower = axis.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "x" | "y" | "z") {
-                return None;
-            }
-            let deg = eval_angle_deg(ang, ctx, false)?;
-            let txt = if lower == "z" {
-                format!("{}deg", format_css_number(deg.to_f64_deg()))
-            } else {
-                format!("{lower} {}deg", format_css_number(deg.to_f64_deg()))
-            };
-            Some((Some(deg), txt))
+    let format_axis_rot = |axis: &str, ang: &CssValue| -> Option<(Option<FixedDeg>, String)> {
+        let lower = axis.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "x" | "y" | "z") {
+            return None;
         }
-        [x, y, z, ang] => {
-            let nx = eval_css_qty(x, ctx)?.to_number()?;
-            let ny = eval_css_qty(y, ctx)?.to_number()?;
-            let nz = eval_css_qty(z, ctx)?.to_number()?;
-            let deg = eval_angle_deg(ang, ctx, false)?;
-            let txt = format!(
+        let deg = eval_angle_deg(ang, ctx, false)?;
+        let txt = if lower == "z" {
+            format!("{}deg", format_css_number(deg.to_f64_deg()))
+        } else {
+            format!("{lower} {}deg", format_css_number(deg.to_f64_deg()))
+        };
+        Some((Some(deg), txt))
+    };
+    let format_vec_rot = |x: &CssValue,
+                          y: &CssValue,
+                          z: &CssValue,
+                          ang: &CssValue|
+     -> Option<(Option<FixedDeg>, String)> {
+        let nx = eval_css_qty(x, ctx)?.to_number()?;
+        let ny = eval_css_qty(y, ctx)?.to_number()?;
+        let nz = eval_css_qty(z, ctx)?.to_number()?;
+        let deg = eval_angle_deg(ang, ctx, false)?;
+        let d = deg.to_f64_deg();
+        let neg_d = if d == 0.0 { 0.0 } else { -d };
+        let txt = if ny == 0.0 && nz == 0.0 && nx != 0.0 {
+            format!(
+                "x {}deg",
+                format_css_number(if nx > 0.0 { d } else { neg_d })
+            )
+        } else if nx == 0.0 && nz == 0.0 && ny != 0.0 {
+            format!(
+                "y {}deg",
+                format_css_number(if ny > 0.0 { d } else { neg_d })
+            )
+        } else if nx == 0.0 && ny == 0.0 && nz != 0.0 {
+            format!("{}deg", format_css_number(if nz > 0.0 { d } else { neg_d }))
+        } else {
+            format!(
                 "{} {} {} {}deg",
                 format_css_number(nx),
                 format_css_number(ny),
                 format_css_number(nz),
-                format_css_number(deg.to_f64_deg())
-            );
-            Some((Some(deg), txt))
-        }
+                format_css_number(d)
+            )
+        };
+        Some((Some(deg), txt))
+    };
+    match items.as_slice() {
+        [CssValue::Ident(axis), ang] | [ang, CssValue::Ident(axis)] => format_axis_rot(axis, ang),
+        [a, b, c, d] => format_vec_rot(a, b, c, d).or_else(|| format_vec_rot(b, c, d, a)),
         _ => None,
     }
 }
@@ -1367,10 +1421,14 @@ pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> 
             Some(EvalQty::Px(px)) => format_css_px(px),
             Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
             Some(EvalQty::PxPercent { px, pct }) => {
-                format_length_percentage(LengthPercentage::Calc {
-                    percent: FixedPercent::from_f64_percent(pct),
-                    px: FixedPx::from_f64_px(px),
-                })
+                if px.abs() < 1e-9 {
+                    format!("{}%", format_css_number(pct))
+                } else {
+                    format_length_percentage(LengthPercentage::Calc {
+                        percent: FixedPercent::from_f64_percent(pct),
+                        px: FixedPx::from_f64_px(px),
+                    })
+                }
             }
             Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
             Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),

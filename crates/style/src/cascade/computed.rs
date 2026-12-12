@@ -13,7 +13,7 @@ use super::property::CustomPropId;
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
     FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
-    LengthPercentageOrAuto, SizeValue,
+    LengthPercentageOrAuto, MathF64, SizeValue,
 };
 use super::value::CascadeSystemColor;
 
@@ -536,6 +536,17 @@ pub struct ComputedStyle {
     /// `forced-colors: active` 且 `forced-color-adjust: auto` 覆盖作者 `color` 前的未强制计算色
     ///（供 `forced-color-adjust: none` 子元素按 CSS Color Adjust 1 继承未强制计算色，区别于 `preserve-parent-color`）。
     pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
+    /// 超出定点范围的无单位/百分比 `line-height` 精确保真值（用于 `1lh`/`1rlh`、子元素继承与规范像素格式化）。
+    pub(crate) line_height_exact: Option<LineHeightExact>,
+}
+
+/// 超出定点范围时保真的 `line-height` 内部精确表示（位级 `Eq + Hash`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LineHeightExact {
+    /// 无单位倍数（已夹紧至 `[0, f32::MAX]`）。
+    Number(MathF64),
+    /// 已乘本元素字号的百分比像素值（百分比夹紧至 `i32::MAX`）。
+    Px(MathF64),
 }
 
 impl ComputedStyle {
@@ -640,6 +651,8 @@ pub struct Inherited {
     pub(crate) root_line_height_px: Option<FixedPx>,
     /// 父级在 `forced-colors: active` 下被覆盖前的未强制计算 `color`（供 `forced-color-adjust: none` 继承）。
     pub(crate) unforced_color: Option<(ColorRgba, Option<Arc<str>>, Option<CascadeSystemColor>)>,
+    /// 父级超出定点范围的 `line-height` 精确值（沿继承链同步传播）。
+    pub(crate) line_height_exact: Option<LineHeightExact>,
 }
 
 impl Default for Inherited {
@@ -701,6 +714,7 @@ impl Inherited {
             font_size_custom_unscaled: None,
             root_line_height_px: None,
             unforced_color: None,
+            line_height_exact: None,
         }
     }
 
@@ -783,6 +797,7 @@ impl Inherited {
             font_size_custom_unscaled,
             root_line_height_px: parent.root_line_height_px,
             unforced_color: parent.unforced_color.clone(),
+            line_height_exact: parent.line_height_exact,
         }
     }
 }

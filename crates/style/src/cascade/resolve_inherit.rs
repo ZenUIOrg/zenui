@@ -101,6 +101,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::LineHeight => {
             style.text.line_height = inherited.line_height;
+            style.line_height_exact = inherited.line_height_exact;
             return;
         }
         P::LetterSpacing => {

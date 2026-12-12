@@ -619,7 +619,8 @@ struct SelectorParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
     profile: SelectorProfile,
-    in_has: bool,
+    disallow_has: bool,
+    compound_only: bool,
     depth: usize,
     forgiving: bool,
     strict_known_pseudos: bool,
@@ -630,13 +631,13 @@ impl<'a> SelectorParser<'a> {
     fn new(
         tokens: &'a [SpannedToken],
         profile: SelectorProfile,
-        in_has: bool,
+        disallow_has: bool,
         depth: usize,
     ) -> Self {
         Self::new_with_forgiving(
             tokens,
             profile,
-            in_has,
+            disallow_has,
             depth,
             profile == SelectorProfile::FullCascade,
         )
@@ -645,11 +646,11 @@ impl<'a> SelectorParser<'a> {
     fn new_with_forgiving(
         tokens: &'a [SpannedToken],
         profile: SelectorProfile,
-        in_has: bool,
+        disallow_has: bool,
         depth: usize,
         forgiving: bool,
     ) -> Self {
-        Self::new_full(tokens, profile, in_has, depth, forgiving, false)
+        Self::new_full(tokens, profile, disallow_has, depth, forgiving, false)
     }
 
     fn new_strict_supports(tokens: &'a [SpannedToken], profile: SelectorProfile) -> Self {
@@ -659,7 +660,7 @@ impl<'a> SelectorParser<'a> {
     fn new_full(
         tokens: &'a [SpannedToken],
         profile: SelectorProfile,
-        in_has: bool,
+        disallow_has: bool,
         depth: usize,
         forgiving: bool,
         strict_known_pseudos: bool,
@@ -668,7 +669,8 @@ impl<'a> SelectorParser<'a> {
             tokens,
             pos: 0,
             profile,
-            in_has,
+            disallow_has,
+            compound_only: false,
             depth,
             forgiving,
             strict_known_pseudos,
@@ -679,14 +681,16 @@ impl<'a> SelectorParser<'a> {
     fn child_parser(
         &self,
         tokens: &'a [SpannedToken],
-        in_has: bool,
+        disallow_has: bool,
+        compound_only: bool,
         inherit_trailing_policy: bool,
     ) -> Self {
         Self {
             tokens,
             pos: 0,
             profile: self.profile,
-            in_has,
+            disallow_has,
+            compound_only,
             depth: self.depth + 1,
             forgiving: self.forgiving,
             strict_known_pseudos: self.strict_known_pseudos,
@@ -813,6 +817,7 @@ impl<'a> SelectorParser<'a> {
         let mut element = None;
         let mut simples = Vec::new();
         let mut pseudo_element = None;
+        let mut pseudo_chain_depth = 0usize;
 
         // 可选前导元素类型或 `*`（不能出现在 `&` 或其他简单选择器之后）。
         if let Some(tok) = self.peek() {
@@ -914,6 +919,13 @@ impl<'a> SelectorParser<'a> {
                             if self.profile == SelectorProfile::FullCascade
                                 && can_chain_pseudo_element(&prev_pe, &next_pe)
                             {
+                                pseudo_chain_depth += 1;
+                                if pseudo_chain_depth >= MAX_SELECTOR_DEPTH {
+                                    return Err(ParseError::new(
+                                        "selector nesting exceeds maximum depth",
+                                        tok.span.offset,
+                                    ));
+                                }
                                 pseudo_element = Some(PseudoElement::Chained(
                                     Box::new(prev_pe),
                                     Box::new(next_pe),
@@ -1103,7 +1115,7 @@ impl<'a> SelectorParser<'a> {
                             offset,
                         ));
                     }
-                    let mut sub = self.child_parser(inner, self.in_has, false);
+                    let mut sub = self.child_parser(inner, true, true, false);
                     sub.skip_ws();
                     let compound = sub.parse_compound()?;
                     sub.skip_ws();
@@ -1160,7 +1172,12 @@ impl<'a> SelectorParser<'a> {
                                 {
                                     continue;
                                 }
-                                let mut sub = self.child_parser(branch, self.in_has, true);
+                                let mut sub = self.child_parser(
+                                    branch,
+                                    self.disallow_has,
+                                    self.compound_only,
+                                    true,
+                                );
                                 match sub.parse_complex() {
                                     Ok(sel) => {
                                         sub.skip_ws();
@@ -1169,6 +1186,7 @@ impl<'a> SelectorParser<'a> {
                                         });
                                         if sub.peek().is_none()
                                             && !selector_contains_pseudo_element(&sel)
+                                            && (!self.compound_only || sel.tail.is_empty())
                                             && policy_ok
                                         {
                                             surviving.push(sel);
@@ -1189,7 +1207,8 @@ impl<'a> SelectorParser<'a> {
                                 PseudoClass::Where(surviving)
                             });
                         }
-                        let mut sub = self.child_parser(inner, self.in_has, true);
+                        let mut sub =
+                            self.child_parser(inner, self.disallow_has, self.compound_only, true);
                         let list = sub.parse_list()?;
                         sub.skip_ws();
                         if let Some(extra) = sub.peek() {
@@ -1205,7 +1224,9 @@ impl<'a> SelectorParser<'a> {
                                     offset,
                                 ));
                             }
-                            if self.profile == SelectorProfile::Restricted && !sel.tail.is_empty() {
+                            if (self.profile == SelectorProfile::Restricted || self.compound_only)
+                                && !sel.tail.is_empty()
+                            {
                                 return Err(ParseError::new(
                                     format!("`:{lower}(…)` only accepts compound selectors"),
                                     offset,
@@ -1221,7 +1242,7 @@ impl<'a> SelectorParser<'a> {
                         })
                     }
                     "has" => {
-                        if self.in_has {
+                        if self.disallow_has {
                             return Err(ParseError::new(
                                 "nested `:has()` selectors are not allowed",
                                 offset,
@@ -1233,7 +1254,7 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = self.child_parser(inner, true, false);
+                        let mut sub = self.child_parser(inner, true, false, false);
                         let rels = sub.parse_relative_list(offset)?;
                         Ok(PseudoClass::Has(rels))
                     }
@@ -1257,7 +1278,8 @@ impl<'a> SelectorParser<'a> {
                             let ab = parse_an_plus_b(ab_tokens, offset)?;
                             // CSS Selectors 4: `of <complex-selector-list>` 顶层非容错（`parse_list()` 严格），
                             // 同时透传 `self.forgiving` 以保留内层 `:is()` / `:where()` 在样式表中的容错语义。
-                            let mut sub = self.child_parser(sel_tokens, self.in_has, false);
+                            let mut sub =
+                                self.child_parser(sel_tokens, self.disallow_has, false, false);
                             let list = sub.parse_list()?;
                             sub.skip_ws();
                             if let Some(extra) = sub.peek() {
@@ -1321,7 +1343,7 @@ impl<'a> SelectorParser<'a> {
                                 offset,
                             ));
                         }
-                        let mut sub = self.child_parser(inner, self.in_has, false);
+                        let mut sub = self.child_parser(inner, true, true, false);
                         sub.skip_ws();
                         let compound = sub.parse_compound()?;
                         sub.skip_ws();

@@ -99,8 +99,20 @@ pub(crate) fn list_has_nesting(list: &SelectorList) -> bool {
     list.selectors.iter().any(complex_has_nesting)
 }
 
-/// CSS 嵌套选择器展开后允许的最大复合选择器节点总数，防止 `& &` 指数膨胀。
-const MAX_DESUGARED_SELECTOR_NODES: usize = 1024;
+/// CSS 嵌套选择器展开后允许的最大选择器节点预算（含复合选择器、元素选择器、简单选择器与伪元素），
+/// 防止 `& &` 指数膨胀与超宽父选择器重复克隆放大。
+const MAX_DESUGARED_SELECTOR_NODES: usize = 2048;
+
+fn spend_budget(remaining: &mut usize, cost: usize, offset: usize) -> Result<(), ParseError> {
+    if *remaining < cost {
+        return Err(ParseError::new(
+            "nested selector expansion exceeds maximum node budget",
+            offset,
+        ));
+    }
+    *remaining -= cost;
+    Ok(())
+}
 
 fn count_complex_nodes(sel: &ComplexSelector) -> usize {
     let mut n = 1usize;
@@ -113,15 +125,15 @@ fn count_complex_nodes(sel: &ComplexSelector) -> usize {
 
 fn count_pseudo_element_nodes(pe: &PseudoElement) -> usize {
     match pe {
-        PseudoElement::Slotted(inner) => count_compound_nodes(inner),
-        PseudoElement::Chained(first, second) => {
-            count_pseudo_element_nodes(first).saturating_add(count_pseudo_element_nodes(second))
-        }
+        PseudoElement::Slotted(inner) => 1usize.saturating_add(count_compound_nodes(inner)),
+        PseudoElement::Chained(first, second) => 1usize
+            .saturating_add(count_pseudo_element_nodes(first))
+            .saturating_add(count_pseudo_element_nodes(second)),
         PseudoElement::Before
         | PseudoElement::After
         | PseudoElement::Placeholder
         | PseudoElement::Selection
-        | PseudoElement::Other(_) => 0,
+        | PseudoElement::Other(_) => 1,
     }
 }
 
@@ -186,8 +198,9 @@ fn count_pseudo_class_nodes(pc: &PseudoClass) -> usize {
 }
 
 fn count_compound_nodes(comp: &CompoundSelector) -> usize {
-    let mut n = 1usize;
+    let mut n = 1usize.saturating_add(usize::from(comp.element.is_some()));
     for s in &comp.simples {
+        n = n.saturating_add(1);
         match s {
             SimpleSelector::PseudoClass(pc) => {
                 n = n.saturating_add(count_pseudo_class_nodes(pc));
@@ -223,6 +236,7 @@ pub(crate) fn desugar_top_level_nesting(
             tail: Vec::new(),
         }],
     };
+    let scope_cost = count_complex_nodes(&scope_parent.selectors[0]);
     let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
     let mut selectors = Vec::with_capacity(list.selectors.len());
     for sel in &list.selectors {
@@ -230,7 +244,7 @@ pub(crate) fn desugar_top_level_nesting(
         selectors.push(replace_nesting_in_complex(
             sel,
             &scope_parent,
-            1,
+            scope_cost,
             true,
             &mut replaced,
             &mut remaining,
@@ -284,13 +298,7 @@ pub(crate) fn desugar_nested_selector_list(
             offset,
         )?;
         if let Some(leading_comb) = rel.leading {
-            if remaining < parent_cost.max(1) {
-                return Err(ParseError::new(
-                    "nested selector expansion exceeds maximum node budget",
-                    offset,
-                ));
-            }
-            remaining -= parent_cost.max(1);
+            spend_budget(&mut remaining, parent_cost.max(1), offset)?;
             let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
             tail.push((leading_comb, desugared.head));
             tail.extend(desugared.tail);
@@ -307,13 +315,7 @@ pub(crate) fn desugar_nested_selector_list(
         } else if replaced {
             selectors.push(desugared);
         } else {
-            if remaining < parent_cost.max(1) {
-                return Err(ParseError::new(
-                    "nested selector expansion exceeds maximum node budget",
-                    offset,
-                ));
-            }
-            remaining -= parent_cost.max(1);
+            spend_budget(&mut remaining, parent_cost.max(1), offset)?;
             let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
             tail.push((Combinator::Descendant, desugared.head));
             tail.extend(desugared.tail);
@@ -377,25 +379,19 @@ fn replace_nesting_in_compound(
     remaining: &mut usize,
     offset: usize,
 ) -> Result<CompoundSelector, ParseError> {
-    if *remaining == 0 {
-        return Err(ParseError::new(
-            "nested selector expansion exceeds maximum node budget",
-            offset,
-        ));
-    }
-    *remaining -= 1;
+    spend_budget(
+        remaining,
+        1usize.saturating_add(usize::from(comp.element.is_some())),
+        offset,
+    )?;
     let mut simples = Vec::with_capacity(comp.simples.len());
     for s in &comp.simples {
+        if !matches!(s, SimpleSelector::Nesting) {
+            spend_budget(remaining, 1, offset)?;
+        }
         let next = match s {
             SimpleSelector::Nesting => {
-                let cost = parent_cost.max(1);
-                if *remaining < cost {
-                    return Err(ParseError::new(
-                        "nested selector expansion exceeds maximum node budget",
-                        offset,
-                    ));
-                }
-                *remaining -= cost;
+                spend_budget(remaining, parent_cost.max(1), offset)?;
                 *replaced = true;
                 if use_where {
                     SimpleSelector::PseudoClass(PseudoClass::Where(parent.selectors.clone()))
@@ -554,6 +550,7 @@ fn replace_nesting_in_pseudo_element(
     remaining: &mut usize,
     offset: usize,
 ) -> Result<PseudoElement, ParseError> {
+    spend_budget(remaining, 1, offset)?;
     match pe {
         PseudoElement::Slotted(inner) => Ok(PseudoElement::Slotted(Box::new(
             replace_nesting_in_compound(
@@ -759,9 +756,16 @@ mod tests {
         let host_bomb = ".a { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { color: red; } } } } } }";
         let host_ctx_bomb = ".a { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { :host-context(&&&&) { color: red; } } } } } }";
         let slotted_leaf_bomb = ".a { :host(&&&&) { :host(&&&&) { :host(&&&&) { :host(&&&&) { ::slotted(&&&&) { color: red; } } } } } }";
-        for bomb in [host_bomb, host_ctx_bomb, slotted_leaf_bomb] {
+        let wide_parent = ".a".repeat(10_000);
+        let wide_parent_bomb = format!("{wide_parent} {{ {} {{ color: red; }} }}", "&".repeat(500));
+        for bomb in [
+            host_bomb,
+            host_ctx_bomb,
+            slotted_leaf_bomb,
+            wide_parent_bomb.as_str(),
+        ] {
             let err = parse_stylesheet(bomb, SelectorProfile::FullCascade)
-                .expect_err("exponential scoping nesting must hit node budget");
+                .expect_err("exponential or wide-parent nesting must hit node budget");
             assert!(
                 err.message().contains("maximum node budget"),
                 "unexpected error for `{bomb}`: {}",

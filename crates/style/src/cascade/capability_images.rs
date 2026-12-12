@@ -8,9 +8,9 @@
 use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod};
 
 use super::capability_calc::{
-    CalcExpected, as_ident_lower, is_angle_value, is_color_value, is_finite_calc_expected,
-    is_length_percentage, is_non_negative_length_percentage, is_non_negative_length_value,
-    is_resolution_unit, space_items,
+    CalcExpected, as_ident_lower, calc_contains_percentage, is_angle_value, is_color_value,
+    is_finite_calc_expected, is_length_percentage, is_non_negative_length_percentage,
+    is_non_negative_length_value, is_resolution_unit, space_items,
 };
 use super::capability_paint::is_valid_position;
 
@@ -24,6 +24,9 @@ fn is_resolution_value_with(v: &CssValue, full_cascade: bool) -> bool {
             value.is_finite() && *value >= 0.0 && is_resolution_unit(unit)
         }
         CssValue::Calc(expr) => {
+            if calc_contains_percentage(expr) {
+                return false;
+            }
             if full_cascade {
                 super::calc_eval::eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
                     .is_some_and(|q| q.to_dppx().is_some())

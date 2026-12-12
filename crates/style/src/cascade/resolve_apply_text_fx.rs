@@ -27,9 +27,9 @@ use super::resolve_apply_eval::{
     eval_box_shadow, eval_content_value, eval_filter_list, eval_font_size, eval_font_style,
     eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height, eval_lp,
     eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_text_decoration_line, eval_text_shadow, eval_time_seconds, eval_transform_origin,
-    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
-    format_value_with_lengths,
+    eval_single_image_fn, eval_text_decoration_line, eval_text_shadow, eval_time_seconds,
+    eval_transform_origin, eval_transform_text, eval_translate, format_comma_ident_list,
+    format_font_family, format_value_with_lengths,
 };
 use super::resolve_custom::escape_css_string_literal;
 use super::resolve_format::format_timing_fn;
@@ -173,10 +173,11 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::LineHeight => {
-            let Some((lh, txt)) = eval_line_height(value, calc_ctx) else {
+            let Some((lh, exact, txt)) = eval_line_height(value, calc_ctx) else {
                 return Ok(None);
             };
             style.text.line_height = lh;
+            style.line_height_exact = exact;
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1229,6 +1230,29 @@ pub(crate) fn apply_typography_and_effects(
                 }
                 n.max(1).to_string()
             } else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ListStyleImage => {
+            let txt = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                "none".to_owned()
+            } else {
+                let Some(img) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
+                    return Ok(None);
+                };
+                img
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskImage => {
+            let Some((_, txt)) = eval_background_image(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
             AppliedOutcome {

@@ -473,10 +473,113 @@ fn trailing_policy_in_not_and_three_level_pseudo_element_chaining() {
         "::slotted(.a)::selection",
         "::slotted(.a)::first-line",
         "::slotted(.a)::first-letter",
+        "::part(a)::part(b)",
+        "::details-content::part(b)",
+        "::slotted(.a)::part(b)",
+        "::details-content::slotted(.a)",
+        "::part(a)::before::backdrop",
     ] {
         assert!(
             parse_complex_selector_unforgiving(bad, SelectorProfile::FullCascade).is_err(),
             "expected `{bad}` to be rejected"
+        );
+    }
+
+    // 3. 元素背书伪元素（`::details-content` / `::part(...)` / `::picker(...)`）及 `::slotted(...)` 的完整级联链与深度上限。
+    for (ok, expected_spec) in [
+        ("::details-content::details-content", [0, 0, 2]),
+        ("::details-content::backdrop", [0, 0, 2]),
+        ("::details-content::view-transition", [0, 0, 2]),
+        ("::details-content::highlight(foo)", [0, 0, 2]),
+        ("::details-content::scroll-marker", [0, 0, 2]),
+        ("::details-content::-webkit-scrollbar", [0, 0, 2]),
+        ("::part(x)::details-content", [0, 0, 2]),
+        ("::part(x)::backdrop", [0, 0, 2]),
+        ("::part(x)::details-content::before", [0, 0, 3]),
+        ("::part(x)::details-content::before::marker", [0, 0, 4]),
+        ("::part(x)::scroll-button(up)", [0, 0, 2]),
+        ("::picker(select)::checkmark", [0, 0, 2]),
+        ("::slotted(.a)::backdrop", [0, 1, 2]),
+        ("::slotted(.a)::details-content", [0, 1, 2]),
+        ("::slotted(.a)::details-content::before", [0, 1, 3]),
+        ("::slotted(.a)::details-content::selection", [0, 1, 3]),
+    ] {
+        let parsed = parse_complex_selector_unforgiving(ok, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("expected `{ok}` to be accepted: {e}"));
+        assert_eq!(
+            parsed.specificity().as_array(),
+            expected_spec,
+            "unexpected specificity for `{ok}`"
+        );
+    }
+    let deep_chain = "::details-content".repeat(40);
+    assert!(
+        parse_complex_selector(&deep_chain, SelectorProfile::FullCascade).is_err(),
+        "excessive pseudo-element chain depth must be rejected"
+    );
+
+    // 4. 作用域选择器（`:host()` / `:host-context()` / `::slotted()`）向内透传禁止 `:has()` 与复合选择器约束，
+    //    `:nth-child(... of S)` 重置复合约束但仍禁止 `:has()`。
+    for scope_bad in [
+        ":host(:has(.a))",
+        ":host(:not(.a > .b))",
+        ":host(:is(.a > .b))",
+        ":host(:where(.a > .b))",
+        ":host(:is(:has(.a)))",
+        ":host(:nth-child(2n of :has(.a)))",
+        ":host-context(:has(.a))",
+        ":host-context(:not(.a .b))",
+        ":host-context(:is(.a > .b))",
+        "::slotted(:has(.a))",
+        "::slotted(:not(.a .b))",
+        "::slotted(:is(.a > .b))",
+        "::slotted(:nth-last-child(2n of :has(.a)))",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(scope_bad, SelectorProfile::FullCascade).is_err(),
+            "unforgiving mode must reject `{scope_bad}`"
+        );
+    }
+    for strict_sheet_bad in [
+        ":host(:has(.a))",
+        ":host(:not(.a > .b))",
+        ":host-context(:not(.a .b))",
+        "::slotted(:has(.a))",
+        "::slotted(:not(.a > .b))",
+        ":host(:nth-child(2n of :has(.a)))",
+    ] {
+        assert!(
+            parse_complex_selector(strict_sheet_bad, SelectorProfile::FullCascade).is_err(),
+            "stylesheet mode must reject `{strict_sheet_bad}`"
+        );
+    }
+    // 样式表模式下 `:is()` / `:where()` 容错剥离非法复杂分支或 `:has()` 分支，特异性不虚高。
+    for (forgiving_sel, expected_spec) in [
+        (":host(:is(.a, .b > .c))", [0, 2, 0]),
+        (":host(:is(.a, :has(.b)))", [0, 2, 0]),
+        (":host(:is(.a > .b))", [0, 1, 0]),
+        (":host(:not(:is(.a > .b)))", [0, 1, 0]),
+        ("::slotted(:is(.a, .b > .c))", [0, 1, 1]),
+    ] {
+        let parsed = parse_complex_selector(forgiving_sel, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("stylesheet mode should parse `{forgiving_sel}`: {e}"));
+        assert_eq!(
+            parsed.specificity().as_array(),
+            expected_spec,
+            "unexpected specificity for `{forgiving_sel}`"
+        );
+    }
+    for scope_ok in [
+        ":host(:is(.a))",
+        ":host(:not(.a))",
+        ":host(:nth-child(2n of .a > .b))",
+        "::slotted(:nth-child(2n of .a > .b))",
+        ":host(.a):has(.b)",
+        ":host(:host(.a))",
+    ] {
+        assert!(
+            parse_complex_selector_unforgiving(scope_ok, SelectorProfile::FullCascade).is_ok(),
+            "expected `{scope_ok}` to be accepted"
         );
     }
 }

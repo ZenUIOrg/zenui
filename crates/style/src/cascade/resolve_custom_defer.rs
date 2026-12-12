@@ -13,7 +13,8 @@ use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver, SlotState};
 use super::resolve_var::{
     TokenSafeWriter, extract_active_referenced_custom_ids, extract_referenced_custom_ids,
-    find_matching_paren, has_real_var_token, split_var_args,
+    extract_top_level_var_targets, find_matching_paren, has_real_var_token, split_var_args,
+    tarjan_cyclic_nodes,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
@@ -21,7 +22,110 @@ enum ThemeExpand {
     Ok(String),
     MissingTheme(String),
     Invalid,
-    Cycle(CustomPropId),
+}
+
+enum ThemeSlot {
+    Pending { raw: String, steps: usize },
+    Valid(String),
+    MissingTheme(String),
+    Invalid,
+}
+
+fn reduce_theme_slot_once(
+    raw: &str,
+    steps: usize,
+    slots: &BTreeMap<CustomPropId, ThemeSlot>,
+) -> Option<ThemeSlot> {
+    let Ok(tokens) = tokenize(raw) else {
+        return Some(ThemeSlot::Invalid);
+    };
+    let mut writer = TokenSafeWriter::with_capacity(raw.len());
+    let mut changed = false;
+    let mut max_steps = steps;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("var")
+        {
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return Some(ThemeSlot::Invalid);
+            };
+            let inner = &tokens[i + 1..close_idx];
+            let Some((var_name, fb)) = split_var_args(raw, inner) else {
+                return Some(ThemeSlot::Invalid);
+            };
+            let lookup = PropertyId::try_from_css_name(&var_name)
+                .ok()
+                .and_then(|p| match p {
+                    PropertyId::Custom(cid) => slots.get(&cid),
+                    PropertyId::Standard(_) => None,
+                });
+            match lookup {
+                Some(ThemeSlot::Pending { .. }) => {
+                    let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
+                    writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                    i = close_idx + 1;
+                    continue;
+                }
+                Some(ThemeSlot::Valid(rep)) => {
+                    let next_step = steps.saturating_add(1);
+                    if next_step > MAX_VAR_DEPTH {
+                        return Some(ThemeSlot::Invalid);
+                    }
+                    max_steps = max_steps.max(next_step);
+                    writer.push_substituted(rep);
+                    if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                        return Some(ThemeSlot::Invalid);
+                    }
+                    changed = true;
+                    i = close_idx + 1;
+                    continue;
+                }
+                Some(ThemeSlot::Invalid) | Some(ThemeSlot::MissingTheme(_)) | None => {
+                    if let Some(fb_raw) = fb {
+                        let next_step = steps.saturating_add(1);
+                        if next_step > MAX_VAR_DEPTH {
+                            return Some(ThemeSlot::Invalid);
+                        }
+                        max_steps = max_steps.max(next_step);
+                        writer.push_substituted(fb_raw);
+                        if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                            return Some(ThemeSlot::Invalid);
+                        }
+                        changed = true;
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    return Some(match lookup {
+                        Some(ThemeSlot::MissingTheme(m)) => ThemeSlot::MissingTheme(m.clone()),
+                        None => ThemeSlot::MissingTheme(var_name),
+                        _ => ThemeSlot::Invalid,
+                    });
+                }
+            }
+        }
+        writer.push_literal(
+            &tok.token,
+            &raw[tok.span.offset..tok.span.offset + tok.span.len],
+        );
+        i += 1;
+    }
+    if changed {
+        let next_raw = writer.into_string();
+        if !has_real_var_token(&next_raw) {
+            Some(ThemeSlot::Valid(next_raw))
+        } else {
+            Some(ThemeSlot::Pending {
+                raw: next_raw,
+                steps: max_steps,
+            })
+        }
+    } else if !has_real_var_token(writer.as_str()) {
+        Some(ThemeSlot::Valid(writer.into_string()))
+    } else {
+        None
+    }
 }
 
 impl<'a> CustomResolver<'a> {
@@ -35,9 +139,8 @@ impl<'a> CustomResolver<'a> {
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
     ) -> CustomPropValue {
-        let mut visited = BTreeSet::new();
-        visited.insert(root_id);
-        let expanded = match self.expand_theme_var_text(theme_raw, &mut visited, 0) {
+        self.clear_deferred(root_id);
+        let expanded = match self.expand_theme_var_graph(root_id, theme_raw) {
             ThemeExpand::Ok(text) => {
                 self.missing_theme_causes.remove(&root_id);
                 text
@@ -51,7 +154,7 @@ impl<'a> CustomResolver<'a> {
                     CustomPropValue::GuaranteedInvalid
                 };
             }
-            ThemeExpand::Invalid | ThemeExpand::Cycle(_) => {
+            ThemeExpand::Invalid => {
                 self.missing_theme_causes.remove(&root_id);
                 return if def.is_some() {
                     self.resolve_initial_value(root_id, def)
@@ -75,110 +178,140 @@ impl<'a> CustomResolver<'a> {
         val
     }
 
-    fn expand_theme_var_text(
-        &self,
-        input: &str,
-        visited: &mut BTreeSet<CustomPropId>,
-        depth: usize,
-    ) -> ThemeExpand {
-        if depth > MAX_VAR_DEPTH {
-            return ThemeExpand::Invalid;
+    fn expand_theme_var_graph(&self, root_id: CustomPropId, theme_raw: &str) -> ThemeExpand {
+        if !has_real_var_token(theme_raw) {
+            return ThemeExpand::Ok(theme_raw.to_owned());
         }
-        if !has_real_var_token(input) {
-            return ThemeExpand::Ok(input.to_owned());
-        }
-        let Ok(tokens) = tokenize(input) else {
-            return ThemeExpand::Invalid;
-        };
-        let mut writer = TokenSafeWriter::with_capacity(input.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            let tok = &tokens[i];
-            if let CssToken::Function(name) = &tok.token
-                && name.eq_ignore_ascii_case("var")
-            {
-                let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                    return ThemeExpand::Invalid;
-                };
-                let inner = &tokens[i + 1..close_idx];
-                let Some((var_name, fb)) = split_var_args(input, inner) else {
-                    return ThemeExpand::Invalid;
-                };
-                let resolved = match PropertyId::try_from_css_name(&var_name) {
-                    Ok(PropertyId::Custom(cid)) => {
-                        if visited.contains(&cid) {
-                            ThemeExpand::Cycle(cid)
-                        } else if let Some(val) = self
-                            .inherited
-                            .custom_props
-                            .as_ref()
-                            .and_then(|cp| cp.values.get(&cid))
-                        {
-                            match val {
-                                CustomPropValue::Valid(s) => ThemeExpand::Ok(s.clone()),
-                                CustomPropValue::GuaranteedInvalid => ThemeExpand::Invalid,
-                            }
-                        } else if let Some(raw_next) = self.env.theme_vars.get(cid) {
-                            visited.insert(cid);
-                            let res = self.expand_theme_var_text(raw_next, visited, depth + 1);
-                            visited.remove(&cid);
-                            match res {
-                                ThemeExpand::Cycle(target) if target == cid => ThemeExpand::Invalid,
-                                other => other,
-                            }
-                        } else if let Some(prop_def) = self.prop_defs.get(&cid) {
-                            match prop_def.initial_value.as_ref() {
-                                Some(init) if prop_def.syntax != PropertySyntax::Universal => {
-                                    match self.validate_typed_initial(&prop_def.syntax, init) {
-                                        Some(norm) => ThemeExpand::Ok(norm),
-                                        None => ThemeExpand::Invalid,
-                                    }
-                                }
-                                Some(init) => ThemeExpand::Ok(init.clone()),
-                                None => ThemeExpand::Invalid,
-                            }
-                        } else {
-                            ThemeExpand::MissingTheme(var_name)
+        let mut slots: BTreeMap<CustomPropId, ThemeSlot> = BTreeMap::new();
+        let mut discover: VecDeque<CustomPropId> = VecDeque::new();
+        slots.insert(
+            root_id,
+            ThemeSlot::Pending {
+                raw: theme_raw.to_owned(),
+                steps: 0,
+            },
+        );
+        discover.push_back(root_id);
+        while let Some(cur) = discover.pop_front() {
+            let Some(ThemeSlot::Pending { raw, .. }) = slots.get(&cur) else {
+                continue;
+            };
+            let refs = extract_referenced_custom_ids(raw);
+            for dep in refs {
+                if slots.contains_key(&dep) {
+                    continue;
+                }
+                let slot = if let Some(val) = self
+                    .inherited
+                    .custom_props
+                    .as_ref()
+                    .and_then(|cp| cp.values.get(&dep))
+                {
+                    match val {
+                        CustomPropValue::Valid(s) => ThemeSlot::Valid(s.clone()),
+                        CustomPropValue::GuaranteedInvalid => ThemeSlot::Invalid,
+                    }
+                } else if let Some(raw_next) = self.env.theme_vars.get(dep) {
+                    if !has_real_var_token(raw_next) {
+                        ThemeSlot::Valid(raw_next.to_owned())
+                    } else {
+                        discover.push_back(dep);
+                        ThemeSlot::Pending {
+                            raw: raw_next.to_owned(),
+                            steps: 0,
                         }
                     }
-                    _ => ThemeExpand::Invalid,
-                };
-                let rep = match resolved {
-                    ThemeExpand::Ok(v) => v,
-                    ThemeExpand::Cycle(target) => return ThemeExpand::Cycle(target),
-                    ThemeExpand::MissingTheme(missing) => match fb {
-                        Some(fb_raw) => {
-                            match self.expand_theme_var_text(fb_raw, visited, depth + 1) {
-                                ThemeExpand::Ok(v) => v,
-                                other => return other,
+                } else if let Some(prop_def) = self.prop_defs.get(&dep) {
+                    match prop_def.initial_value.as_ref() {
+                        Some(init) if prop_def.syntax != PropertySyntax::Universal => {
+                            match self.validate_typed_initial(&prop_def.syntax, init) {
+                                Some(norm) => ThemeSlot::Valid(norm),
+                                None => ThemeSlot::Invalid,
                             }
                         }
-                        None => return ThemeExpand::MissingTheme(missing),
-                    },
-                    ThemeExpand::Invalid => match fb {
-                        Some(fb_raw) => {
-                            match self.expand_theme_var_text(fb_raw, visited, depth + 1) {
-                                ThemeExpand::Ok(v) => v,
-                                other => return other,
-                            }
-                        }
-                        None => return ThemeExpand::Invalid,
-                    },
+                        Some(init) => ThemeSlot::Valid(init.clone()),
+                        None => ThemeSlot::Invalid,
+                    }
+                } else {
+                    ThemeSlot::MissingTheme(dep.as_str().to_owned())
                 };
-                writer.push_substituted(&rep);
-                if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                    return ThemeExpand::Invalid;
+                slots.insert(dep, slot);
+            }
+        }
+
+        loop {
+            if !matches!(slots.get(&root_id), Some(ThemeSlot::Pending { .. })) {
+                break;
+            }
+            let pending_ids: Vec<CustomPropId> = slots
+                .iter()
+                .filter_map(|(&id, s)| matches!(s, ThemeSlot::Pending { .. }).then_some(id))
+                .collect();
+            if pending_ids.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for &id in &pending_ids {
+                let Some(ThemeSlot::Pending { raw, steps }) = slots.get(&id).map(|s| match s {
+                    ThemeSlot::Pending { raw, steps } => ThemeSlot::Pending {
+                        raw: raw.clone(),
+                        steps: *steps,
+                    },
+                    _ => unreachable!(),
+                }) else {
+                    continue;
+                };
+                let next_slot = reduce_theme_slot_once(&raw, steps, &slots);
+                if let Some(updated) = next_slot {
+                    slots.insert(id, updated);
+                    progressed = true;
                 }
-                i = close_idx + 1;
+            }
+            if progressed {
                 continue;
             }
-            writer.push_literal(
-                &tok.token,
-                &input[tok.span.offset..tok.span.offset + tok.span.len],
-            );
-            i += 1;
+            // 无进展时对剩余活跃 `var()` 依赖图求 Tarjan SCC，所有位于强连通分量中的主题变量一并判定失效，
+            // 非环下游节点在下一轮按其 fallback 正常收口。
+            let rem_pending: Vec<CustomPropId> = slots
+                .iter()
+                .filter_map(|(&id, s)| matches!(s, ThemeSlot::Pending { .. }).then_some(id))
+                .collect();
+            if rem_pending.is_empty() {
+                break;
+            }
+            let idx_of: BTreeMap<CustomPropId, usize> = rem_pending
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); rem_pending.len()];
+            for (u, &id) in rem_pending.iter().enumerate() {
+                let Some(ThemeSlot::Pending { raw, .. }) = slots.get(&id) else {
+                    continue;
+                };
+                for target in extract_top_level_var_targets(raw) {
+                    if let Some(&v) = idx_of.get(&target) {
+                        adj[u].push(v);
+                    }
+                }
+            }
+            let cyclic = tarjan_cyclic_nodes(&adj);
+            if cyclic.is_empty() {
+                for id in rem_pending {
+                    slots.insert(id, ThemeSlot::Invalid);
+                }
+                break;
+            }
+            for node_idx in cyclic {
+                slots.insert(rem_pending[node_idx], ThemeSlot::Invalid);
+            }
         }
-        ThemeExpand::Ok(writer.into_string())
+
+        match slots.remove(&root_id) {
+            Some(ThemeSlot::Valid(s)) => ThemeExpand::Ok(s),
+            Some(ThemeSlot::MissingTheme(m)) => ThemeExpand::MissingTheme(m),
+            _ => ThemeExpand::Invalid,
+        }
     }
 
     /// Pass 5a 后按元素生效 `color-scheme` 最终求值含 `light-dark()` 的注册属性并重算全部下游链。

@@ -253,13 +253,17 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::OnlyChild
             | PseudoClass::FirstOfType
             | PseudoClass::LastOfType
-            | PseudoClass::OnlyOfType
-            | PseudoClass::NthChild(_)
-            | PseudoClass::NthChildOf(_, _)
-            | PseudoClass::NthLastChild(_)
-            | PseudoClass::NthLastChildOf(_, _)
-            | PseudoClass::NthOfType(_)
-            | PseudoClass::NthLastOfType(_) => false,
+            | PseudoClass::OnlyOfType => true,
+            PseudoClass::NthChild(ab)
+            | PseudoClass::NthLastChild(ab)
+            | PseudoClass::NthOfType(ab)
+            | PseudoClass::NthLastOfType(ab) => ab.matches(1),
+            PseudoClass::NthChildOf(ab, filter) | PseudoClass::NthLastChildOf(ab, filter) => {
+                ab.matches(1)
+                    && filter
+                        .iter()
+                        .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env))
+            }
             PseudoClass::Scope => true,
             PseudoClass::Vendor(_) | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => {
                 false
@@ -749,6 +753,59 @@ fn element_matches(sel: Option<&ElementSelector>, tag: &str) -> bool {
     }
 }
 
+/// WHATWG HTML 标准规定的 46 个默认 ASCII 大小写不敏感属性值匹配列表（显式 `s` 修饰符仍强制区分大小写）。
+fn is_html_case_insensitive_attr(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
+}
+
 fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
     let Some(actual) = node.attr(&attr.name) else {
         return false;
@@ -756,7 +813,11 @@ fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
     let Some(ref matcher) = attr.matcher else {
         return true;
     };
-    let case_insensitive = matches!(attr.case_sensitivity, AttrCaseSensitivity::Insensitive);
+    let case_insensitive = match attr.case_sensitivity {
+        AttrCaseSensitivity::Insensitive => true,
+        AttrCaseSensitivity::Sensitive => false,
+        AttrCaseSensitivity::Default => is_html_case_insensitive_attr(&attr.name),
+    };
     match matcher {
         AttrMatcher::Exact(expected) => {
             if case_insensitive {
@@ -861,7 +922,9 @@ fn child_index_1based(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
 }
 
 fn child_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
-    let parent = tree.parent(node_id)?;
+    let Some(parent) = tree.parent(node_id) else {
+        return tree.node(node_id).map(|_| (1, 1));
+    };
     let siblings = tree.children(parent);
     let idx = siblings.iter().position(|&id| id == node_id)?;
     Some((idx + 1, siblings.len()))
@@ -880,7 +943,9 @@ fn filtered_child_position(
     if budget.exhausted || !self_matches {
         return None;
     }
-    let parent = tree.parent(node_id)?;
+    let Some(parent) = tree.parent(node_id) else {
+        return Some((1, 1));
+    };
     let mut idx = 0usize;
     let mut total = 0usize;
     for &sib in tree.children(parent) {
@@ -911,8 +976,10 @@ fn filtered_child_position(
 }
 
 fn type_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
-    let parent = tree.parent(node_id)?;
     let my_tag = &tree.node(node_id)?.tag;
+    let Some(parent) = tree.parent(node_id) else {
+        return Some((1, 1));
+    };
     let mut idx = 0usize;
     let mut total = 0usize;
     for &sib in tree.children(parent) {

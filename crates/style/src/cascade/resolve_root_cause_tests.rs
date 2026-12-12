@@ -798,12 +798,12 @@ fn rc8_and_rc9_boundary_invariants_and_forced_colors_preserve_parent() {
         LengthPercentage::Px(FixedPx::from_px_i32(22))
     );
 
-    // 4. 独立节点与树根节点一致，不命中 `:first-child` 等结构伪类。
+    // 4. 按 Selectors 4 语义，独立节点与树根节点均作为唯一子元素命中 `:first-child` 等结构伪类。
     let tr_standalone = resolve_box(
         ".box:first-child { z-index: 99; } .box { padding-top: 4px; }",
         &env,
     );
-    assert_eq!(tr_standalone.style.layout.z_index, ZIndexVal::Auto);
+    assert_eq!(tr_standalone.style.layout.z_index, ZIndexVal::Integer(99));
 
     // 5. `MatchBudget` 在深层 `:not(...)` 耗尽时 fail-closed，绝不翻转为假阳性命中。
     let mut deep_tree = ElementTree::new();

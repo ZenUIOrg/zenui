@@ -10,8 +10,8 @@ use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability_calc::{
-    as_ident_lower, is_angle_value, is_full_cascade_length_unit, is_number_or_percentage,
-    is_time_unit, space_items, value_contains_var,
+    as_ident_lower, calc_contains_percentage, is_angle_value, is_full_cascade_length_unit,
+    is_number_or_percentage, is_time_unit, space_items, value_contains_var,
 };
 use super::capability_images::is_full_cascade_image_value;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
@@ -163,7 +163,10 @@ pub(super) fn is_lp(v: &CssValue, non_negative: bool) -> bool {
 
 pub(super) fn is_len(v: &CssValue, non_negative: bool) -> bool {
     match v {
-        CssValue::Calc(_) => {
+        CssValue::Calc(expr) => {
+            if calc_contains_percentage(expr) {
+                return false;
+            }
             let ctx = dummy_calc_ctx();
             eval_css_qty(v, &ctx).is_some_and(|q| q.to_px().is_some())
         }
@@ -216,7 +219,10 @@ pub(super) fn is_num_or_pct_full(v: &CssValue) -> bool {
 }
 
 pub(super) fn is_angle_full(v: &CssValue) -> bool {
-    if matches!(v, CssValue::Calc(_)) {
+    if let CssValue::Calc(expr) = v {
+        if calc_contains_percentage(expr) {
+            return false;
+        }
         let ctx = dummy_calc_ctx();
         return eval_css_qty(v, &ctx).is_some_and(|q| matches!(q, EvalQty::Deg(_)));
     }
@@ -259,7 +265,10 @@ fn is_time(v: &CssValue, non_negative: bool) -> bool {
         CssValue::Dimension { value, unit } if is_time_unit(unit) => {
             value.is_finite() && (!non_negative || *value >= 0.0)
         }
-        CssValue::Calc(_) => {
+        CssValue::Calc(expr) => {
+            if calc_contains_percentage(expr) {
+                return false;
+            }
             let ctx = dummy_calc_ctx();
             eval_css_qty(v, &ctx).is_some_and(|q| matches!(q, EvalQty::Ms(_)))
         }
@@ -330,7 +339,11 @@ pub(crate) fn is_valid_physical_longhand(
         P::Position => kw(v, &["static", "relative", "absolute", "fixed", "sticky"]),
         P::Top | P::Right | P::Bottom | P::Left => kw(v, &["auto"]) || is_lp(v, false),
         P::Isolation => kw(v, &["auto", "isolate"]),
-        P::ZIndex => kw(v, &["auto"]) || is_int(v, None, raw_value),
+        P::ZIndex => {
+            kw(v, &["auto"])
+                || (!matches!(v, CssValue::Calc(expr) if calc_contains_percentage(expr))
+                    && is_int(v, None, raw_value))
+        }
         P::Order => is_int(v, None, raw_value),
         P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
             is_valid_grid_line(v, raw_value)
@@ -457,12 +470,19 @@ pub(crate) fn is_valid_physical_longhand(
                 return true;
             }
             space_items(v).is_some_and(|items| match items {
-                [axis, ang] => kw(axis, &["x", "y", "z"]) && is_angle_full(ang),
-                [x, y, z, ang] => {
-                    is_full_number(x)
-                        && is_full_number(y)
-                        && is_full_number(z)
-                        && is_angle_full(ang)
+                [a, b] => {
+                    (kw(a, &["x", "y", "z"]) && is_angle_full(b))
+                        || (is_angle_full(a) && kw(b, &["x", "y", "z"]))
+                }
+                [a, b, c, d] => {
+                    (is_full_number(a)
+                        && is_full_number(b)
+                        && is_full_number(c)
+                        && is_angle_full(d))
+                        || (is_angle_full(a)
+                            && is_full_number(b)
+                            && is_full_number(c)
+                            && is_full_number(d))
                 }
                 _ => false,
             })

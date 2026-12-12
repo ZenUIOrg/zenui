@@ -14,11 +14,11 @@ use super::calc_eval::{
 use super::color_eval::EvaluatedColor;
 use super::computed::{
     AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontVariantNumericFlags,
-    SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
+    LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, format_value_with_lengths};
-use super::shorthand::serialize_css_value_raw;
+use super::shorthand::{logical_to_physical, serialize_css_value_raw};
 use super::types::{CascadeDirection, ForcedColorAdjust, LengthPercentageOrAuto, SizeValue};
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串。
@@ -28,6 +28,11 @@ pub(crate) fn format_computed_property_default(
     exact_color: Option<EvaluatedColor>,
 ) -> String {
     use StandardProperty as P;
+    let prop = if prop.is_logical() {
+        logical_to_physical(prop, style.props.direction)
+    } else {
+        prop
+    };
     match prop {
         // --- 方向 ---
         P::Direction => match style.props.direction {
@@ -170,13 +175,25 @@ pub(crate) fn format_computed_property_default(
             format_css_number(style.text.font_stretch.to_f64_percent())
         ),
         P::FontVariantNumeric => fmt_font_variant_numeric(style.text.font_variant_numeric),
-        P::LineHeight => match style.text.line_height {
-            ComputedLineHeight::Normal => "normal".to_owned(),
-            ComputedLineHeight::Number(f) => {
-                format_css_px(f.to_f64() * style.text.font_size.to_f64_px())
+        P::LineHeight => {
+            if let Some(exact) = style.line_height_exact {
+                let used_px = match exact {
+                    LineHeightExact::Number(n) => {
+                        (n.to_f64() * style.text.font_size.to_f64_px()).min(f64::from(f32::MAX))
+                    }
+                    LineHeightExact::Px(px) => px.to_f64(),
+                };
+                format!("{}px", format_css_number(used_px))
+            } else {
+                match style.text.line_height {
+                    ComputedLineHeight::Normal => "normal".to_owned(),
+                    ComputedLineHeight::Number(f) => {
+                        format_css_px(f.to_f64() * style.text.font_size.to_f64_px())
+                    }
+                    ComputedLineHeight::Px(px) => format_css_px(px.to_f64_px()),
+                }
             }
-            ComputedLineHeight::Px(px) => format_css_px(px.to_f64_px()),
-        },
+        }
         P::LetterSpacing => fmt_spacing(style.text.letter_spacing),
         P::WordSpacing => fmt_spacing(style.text.word_spacing),
         P::TextAlign => style.text.text_align.as_css_str().to_owned(),

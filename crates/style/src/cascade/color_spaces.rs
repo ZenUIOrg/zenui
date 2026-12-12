@@ -512,6 +512,9 @@ pub(crate) fn to_space_components(
         if same {
             return (channels, alpha);
         }
+        if channels.iter().all(Option::is_none) {
+            return ([None, None, None], alpha);
+        }
     }
 
     // 记录源空间中的缺失同类分量类别，转换后回填。
@@ -594,6 +597,29 @@ pub(crate) fn to_space_components(
         {
             *slot = None;
         }
+    }
+
+    // CSS Color 4：在 Lab/LCH/OKLab/OKLCH 之间转换时，若源色两个色度/对立轴分量同时为 `none`，
+    // 目标空间对应的两个色度/对立轴分量均保持 `none`（避免伪造 `0` 色度污染 `color-mix()` 与相对色）。
+    if let EvaluatedColor::Color {
+        space, channels, ..
+    } = c
+        && matches!(
+            space,
+            EvalColorSpace::Oklab
+                | EvalColorSpace::Lab
+                | EvalColorSpace::Oklch
+                | EvalColorSpace::Lch
+        )
+        && matches!(
+            target,
+            ColorSpace::Oklab | ColorSpace::Lab | ColorSpace::Oklch | ColorSpace::Lch
+        )
+        && channels[1].is_none()
+        && channels[2].is_none()
+    {
+        out[1] = None;
+        out[2] = None;
     }
 
     (out, alpha)

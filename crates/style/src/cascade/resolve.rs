@@ -32,16 +32,17 @@ use super::resolve_custom::{
 };
 use super::resolve_format::format_computed_property_default;
 use super::resolve_reset::{
-    apply_border_style_width_zeroing, apply_forced_colors, compute_used_color_scheme,
-    copy_property_from_parent, evaluated_color_from_parts, parent_evaluated_color,
-    reset_property_to_initial,
+    apply_border_style_width_zeroing, apply_forced_colors, apply_overflow_normalization,
+    compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
+    parent_evaluated_color, reset_property_to_initial,
 };
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
     StyleLayers,
 };
 use super::shorthand::{
-    ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
+    ExpandedDecl, expand_shorthand_after_var, expand_to_physical, logical_to_physical,
+    serialize_css_value_raw,
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref};
 use super::value::{Decl, css_value_contains_var};
@@ -88,7 +89,17 @@ impl ResolveTrace {
         }
         match PropertyId::try_from_css_name(property) {
             Ok(PropertyId::Standard(std_prop)) => {
-                format_computed_property_default(std_prop, &self.style, None)
+                let target = if std_prop.is_logical() {
+                    logical_to_physical(std_prop, self.style.props.direction)
+                } else {
+                    std_prop
+                };
+                if target != std_prop
+                    && let Some(entry) = self.properties.get(target.css_name())
+                {
+                    return entry.value.clone();
+                }
+                format_computed_property_default(target, &self.style, None)
             }
             Ok(PropertyId::Custom(cid)) => {
                 if let Some(ref slots) = self.style.slots
@@ -279,8 +290,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let initial_root_lh_px = inherited
         .root_line_height_px
         .map_or(root_fs_px * 1.2, FixedPx::to_f64_px);
-    let parent_lh_px =
-        computed_line_height_px(inherited.line_height, inherited.font_size.to_f64_px());
+    let parent_lh_px = computed_line_height_px(
+        inherited.line_height,
+        inherited.line_height_exact,
+        inherited.font_size.to_f64_px(),
+    );
     let base_calc_ctx = CalcContext {
         root_font_size_px: root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
@@ -481,6 +495,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         }
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
+            style.line_height_exact = inherited.line_height_exact;
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -520,8 +535,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
             )?;
         }
     }
-    let elem_lh_px =
-        computed_line_height_px(style.text.line_height, style.text.font_size.to_f64_px());
+    let elem_lh_px = computed_line_height_px(
+        style.text.line_height,
+        style.line_height_exact,
+        style.text.font_size.to_f64_px(),
+    );
     if facts.is_root() {
         style.root_line_height_px = Some(FixedPx::from_f64_px(elem_lh_px));
     }
@@ -644,8 +662,9 @@ pub(crate) fn resolve_layers_with_trace_inner(
         )?;
     }
 
-    // 阶段 7：Used-value 修正（`border-style: none|hidden` 归零边框宽度 + `forced-colors` 强制系统色）。
+    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化 + `forced-colors` 强制系统色）。
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
+    apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
     apply_forced_colors(
         &mut style,
         inherited,
@@ -1237,6 +1256,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_numeric = inherited.font_variant_numeric;
     style.text.line_height = inherited.line_height;
+    style.line_height_exact = inherited.line_height_exact;
     style.text.letter_spacing = inherited.letter_spacing;
     style.text.word_spacing = inherited.word_spacing;
     style.text.text_align = inherited.text_align;

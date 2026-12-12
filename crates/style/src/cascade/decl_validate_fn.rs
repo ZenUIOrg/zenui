@@ -459,12 +459,15 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
             }
             _ => {
                 seen_scheme = true;
+                out.push(lower);
             }
         }
-        out.push(lower);
     }
     if !seen_scheme {
         return None;
+    }
+    if seen_only {
+        out.push("only".to_owned());
     }
     Some(Some(Arc::from(out.join(" ").as_str())))
 }

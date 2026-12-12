@@ -1243,15 +1243,21 @@ fn lower_dos_bounds_amp_combinators_not_guards_nth_of_and_conflict_slots() {
         );
     }
 
-    // 6. `details-content:not-open:p-4` 下沉为 `::details-content:not(:is([open], :popover-open, :open))`，
-    //    在样式表宽容模式下经 `:not()` 透传尾随策略正常解析并保留规则。
-    let dc_out = ds
-        .lower_candidates(&["details-content:not-open:p-4"])
-        .expect("details-content:not-open:p-4 must lower cleanly");
-    assert!(dc_out.unknown.is_empty());
-    assert_eq!(
-        dc_out.sheet.rule_count(),
-        1,
-        "lowered sheet must retain details-content:not-open:p-4 rule"
-    );
+    // 6. `details-content:not-open:p-4`、`details-content:backdrop:bg-red-500` 与
+    //    `details-content:details-content:p-4` 在样式表模式下正常解析并保留规则。
+    for cand in [
+        "details-content:not-open:p-4",
+        "details-content:backdrop:bg-red-500",
+        "details-content:details-content:p-4",
+    ] {
+        let out = ds
+            .lower_candidates(&[cand])
+            .unwrap_or_else(|e| panic!("`{cand}` must lower cleanly: {e}"));
+        assert!(out.unknown.is_empty(), "`{cand}` should not be unknown");
+        assert_eq!(
+            out.sheet.rule_count(),
+            1,
+            "lowered sheet must retain rule for `{cand}`"
+        );
+    }
 }

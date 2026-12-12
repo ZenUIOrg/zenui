@@ -1032,6 +1032,7 @@ impl<'a> CustomResolver<'a> {
                 .map_or(root_fs * 1.2, FixedPx::to_f64_px),
             elem_line_height_px: computed_line_height_px(
                 self.inherited.line_height,
+                self.inherited.line_height_exact,
                 self.inherited.font_size.to_f64_px(),
             ),
             viewport_width_px: self.env.viewport_width.to_f64_px(),
