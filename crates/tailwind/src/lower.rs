@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
@@ -371,6 +372,7 @@ struct LoweringState {
     selector: String,
     selector_pattern: String,
     at_rules: Vec<(String, String)>,
+    nested_under_pseudo_element: bool,
 }
 
 /// 自顶向下（最外层变体到最内层变体）下沉候选变体栈：
@@ -395,6 +397,7 @@ fn lower_candidate_top_down(
         selector: base_selector.to_owned(),
         selector_pattern: "&".to_owned(),
         at_rules: Vec::new(),
+        nested_under_pseudo_element: false,
     }];
     let mut out_rules: Vec<FlattenedCssRule> = Vec::new();
 
@@ -433,6 +436,7 @@ fn lower_candidate_top_down(
                     selector: next_sel,
                     selector_pattern: next_pat,
                     at_rules: st.at_rules,
+                    nested_under_pseudo_element: !is_last,
                 });
             }
             if is_last && !next_states.is_empty() {
@@ -469,32 +473,51 @@ fn lower_candidate_top_down(
         let mut next_states = Vec::new();
         for st in &states {
             for w in &wrappers {
-                let next_sel = if w.selector == "&" {
-                    st.selector.clone()
+                let (next_sel, next_pat, next_nested_pe) = if w.selector == "&" {
+                    (
+                        st.selector.clone(),
+                        st.selector_pattern.clone(),
+                        st.nested_under_pseudo_element,
+                    )
+                } else if st.nested_under_pseudo_element {
+                    // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明时把后续变体嵌套在
+                    // `::before { <w.selector> { ... } }` 内，按 CSS Nesting 1 `:is()` 过滤伪元素父选择器。
+                    let probe = format!("{} {{ {} {{ color: red; }} }}", st.selector, w.selector);
+                    let live = parse_stylesheet(&probe, SelectorProfile::FullCascade).is_ok_and(
+                        |parsed| {
+                            parsed.rules.iter().any(|r| {
+                                matches!(r, ParsedRule::Style { declarations, .. } if !declarations.is_empty())
+                            })
+                        },
+                    );
+                    if !live {
+                        continue;
+                    }
+                    let desugared = substitute_amp_checked(&w.selector, ":is()")?;
+                    if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    (desugared.clone(), desugared, false)
                 } else {
-                    combine_nested_selector(&st.selector, &w.selector)?
+                    let sel = combine_nested_selector(&st.selector, &w.selector)?;
+                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        continue;
+                    }
+                    let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
+                    (sel, pat, false)
                 };
-                if w.selector != "&"
-                    && parse_selector_list(&next_sel, SelectorProfile::FullCascade).is_err()
-                {
-                    continue;
-                }
                 if next_states.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                     return Err(SheetParseError::Parse(format!(
                         "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
                     )));
                 }
-                let next_pat = if w.selector == "&" {
-                    st.selector_pattern.clone()
-                } else {
-                    combine_nested_selector(&st.selector_pattern, &w.selector)?
-                };
                 let mut at_rules = st.at_rules.clone();
                 at_rules.extend(w.at_rules.iter().cloned());
                 next_states.push(LoweringState {
                     selector: next_sel,
                     selector_pattern: next_pat,
                     at_rules,
+                    nested_under_pseudo_element: next_nested_pe,
                 });
             }
         }

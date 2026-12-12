@@ -13,7 +13,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
@@ -23,6 +22,7 @@ use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
+use super::matcher_conditions::document_conditions_active;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
@@ -160,7 +160,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
     // 阶段 1：跨样式表构造全原点层次化 `@layer` 顺序，收集活动 `@property` 与全部命中规则声明。
-    let layer_table = OriginLayerTable::build(layers);
+    let layer_table = OriginLayerTable::build(layers, env);
     let mut prop_defs_ranked: BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)> =
         BTreeMap::new();
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
@@ -286,17 +286,19 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let mut current_color_props: BTreeSet<StandardProperty> = BTreeSet::new();
 
     // 阶段 5a：求值 `color-scheme`，确定本元素 `light-dark()` 生效配色方案。
-    let root_fs_px = env.scaled_root_font_size().to_f64_px();
+    let initial_root_fs_px = inherited
+        .root_font_size_px
+        .map_or_else(|| env.scaled_root_font_size().to_f64_px(), MathF64::to_f64);
     let initial_root_lh_px = inherited
         .root_line_height_px
-        .map_or(root_fs_px * 1.2, MathF64::to_f64);
+        .map_or(initial_root_fs_px * 1.2, MathF64::to_f64);
     let parent_lh_px = computed_line_height_px(
         inherited.line_height,
         inherited.line_height_exact,
         inherited.font_size.to_f64_px(),
     );
     let base_calc_ctx = CalcContext {
-        root_font_size_px: root_fs_px,
+        root_font_size_px: initial_root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
         root_line_height_px: initial_root_lh_px,
         elem_line_height_px: parent_lh_px,
@@ -374,7 +376,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`、`lh` 基数为父级 `line-height`；
     // 若 `font-size` 与含字体/行高相对单位的已注册自定义属性构成循环，环上全部属性与 `font-size` 均回退）。
     let font_size_ctx = CalcContext {
-        root_font_size_px: root_fs_px,
+        root_font_size_px: initial_root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
         root_line_height_px: initial_root_lh_px,
         elem_line_height_px: parent_lh_px,
@@ -392,7 +394,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
-        if let Some(raw_fs) = winning_candidate_var_raw(
+        if let Some((raw_fs, wrappers)) = winning_candidate_var_raw(
             cands,
             StandardProperty::FontSize,
             &custom_state,
@@ -400,6 +402,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             env,
         )? && custom_state.detect_and_break_deferred_cycle(
             &raw_fs,
+            &wrappers,
             true,
             &base_calc_ctx,
             &color_ctx_scheme,
@@ -448,9 +451,16 @@ pub(crate) fn resolve_layers_with_trace_inner(
         }
     }
 
-    // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`），供随后的 `line-height` 消费。
+    // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`
+    // 及 `:root` 下 `rem`/`rex`/`rch`/`rcap`/`ric`），供随后的 `line-height` 消费。
+    if facts.is_root() {
+        style.root_font_size_px = Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
+    }
+    let final_root_fs_px = style
+        .root_font_size_px
+        .map_or(initial_root_fs_px, MathF64::to_f64);
     let post_fs_calc_ctx = CalcContext {
-        root_font_size_px: root_fs_px,
+        root_font_size_px: final_root_fs_px,
         elem_font_size_px: style.text.font_size.to_f64_px(),
         root_line_height_px: initial_root_lh_px,
         elem_line_height_px: parent_lh_px,
@@ -479,7 +489,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
-        if let Some(raw_lh) = winning_candidate_var_raw(
+        if let Some((raw_lh, wrappers)) = winning_candidate_var_raw(
             cands,
             StandardProperty::LineHeight,
             &custom_state,
@@ -487,6 +497,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             env,
         )? && custom_state.detect_and_break_deferred_cycle(
             &raw_lh,
+            &wrappers,
             false,
             &post_fs_calc_ctx,
             &color_ctx_post_fs,
@@ -549,7 +560,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
     // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
     let elem_calc_ctx = CalcContext {
-        root_font_size_px: root_fs_px,
+        root_font_size_px: final_root_fs_px,
         elem_font_size_px: style.text.font_size.to_f64_px(),
         root_line_height_px: final_root_lh_px,
         elem_line_height_px: elem_lh_px,
@@ -735,7 +746,7 @@ fn collect_origin_sheets(
 ) {
     for (sheet_idx, sheet) in sheets.iter().enumerate() {
         for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
-            if conditions_active(&prop_rule.conditions, facts, env) {
+            if document_conditions_active(&prop_rule.conditions, env) {
                 let (_, logical_layer) = layer_table.resolve_rank(
                     origin,
                     sheet_idx,
@@ -808,37 +819,13 @@ fn collect_origin_sheets(
     }
 }
 
-/// 从 `font` 简写原始文本中按顶层 `/` 切出 `font-size` 或 `line-height` 对应片段，
-/// 避免 `font: 30px/var(--em) sans-serif` 误触发 `font-size` 循环。
-fn font_shorthand_cycle_slice(raw_text: &str, target_prop: StandardProperty) -> &str {
-    let Ok(tokens) = tokenize(raw_text) else {
-        return raw_text;
-    };
-    let mut depth = 0usize;
-    for tok in &tokens {
-        match &tok.token {
-            CssToken::Function(_) | CssToken::LeftParen | CssToken::LeftBracket => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
-            CssToken::Delim('/') if depth == 0 => {
-                return if target_prop == StandardProperty::FontSize {
-                    &raw_text[..tok.span.offset]
-                } else {
-                    &raw_text[tok.span.offset + tok.span.len..]
-                };
-            }
-            _ => {}
-        }
-    }
-    raw_text
-}
-
 fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
     target_prop: StandardProperty,
     custom: &CustomResolver<'_>,
     dir: CascadeDirection,
     env: &Environment,
-) -> Result<Option<String>, ResolveError> {
+) -> Result<Option<(String, Vec<CustomPropId>)>, ResolveError> {
     let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
@@ -873,7 +860,7 @@ fn winning_candidate_var_raw(
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
                 if custom.references_deferred_for(&raw, include_font_rel) {
-                    return Ok(Some(raw));
+                    return Ok(Some((raw, Vec::new())));
                 }
                 // 若 `var()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(&raw, custom, false, 0)? {
@@ -893,20 +880,20 @@ fn winning_candidate_var_raw(
                         _ => {}
                     }
                 }
-                return Ok(Some(raw));
+                return Ok(Some((raw, Vec::new())));
             }
             ExpandedDecl::PendingShorthand {
                 shorthand,
                 raw_text,
                 ..
             } => {
-                let slice = if *shorthand == StandardProperty::Font {
-                    font_shorthand_cycle_slice(raw_text, target_prop)
+                let (slice, wrappers) = if *shorthand == StandardProperty::Font {
+                    custom.font_shorthand_cycle_slice_and_wrappers(raw_text, target_prop)
                 } else {
-                    raw_text.as_str()
+                    (raw_text.clone(), Vec::new())
                 };
-                if custom.references_deferred_for(slice, include_font_rel) {
-                    return Ok(Some(slice.to_owned()));
+                if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
+                    return Ok(Some((slice, wrappers)));
                 }
                 if let Some(sub) = substitute_resolved_vars_checked(raw_text, custom, false, 0)?
                     && let Some(pairs) = expand_shorthand_after_var(*shorthand, &sub, dir)
@@ -929,7 +916,7 @@ fn winning_candidate_var_raw(
                     }
                 }
                 let _ = env;
-                return Ok(Some(slice.to_owned()));
+                return Ok((!slice.is_empty()).then_some((slice, wrappers)));
             }
             _ => return Ok(None),
         }
@@ -1168,7 +1155,9 @@ fn eval_physical_slot(
                 color_ctx,
                 facts,
                 env,
-                inherited.font_weight,
+                inherited
+                    .font_weight_exact
+                    .map_or(f64::from(inherited.font_weight), MathF64::to_f64),
             )? {
                 let is_direct_current_color = matches!(
                     val,
@@ -1265,12 +1254,14 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.color_css = inherited.color_css.clone();
     style.color_system = inherited.color_system;
     style.color_exact = inherited.color_exact;
+    style.root_font_size_px = inherited.root_font_size_px;
     style.root_line_height_px = inherited.root_line_height_px;
     style.computed_text_overrides = inherited.inherited_text_overrides.clone();
     style.system_color_props = inherited.inherited_system_colors.clone();
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;
+    style.font_weight_exact = inherited.font_weight_exact;
     style.text.font_style = inherited.font_style;
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_numeric = inherited.font_variant_numeric;

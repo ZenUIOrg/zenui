@@ -93,6 +93,18 @@ pub enum ParsedRule {
     },
 }
 
+/// `FullCascade` 下单次 `@layer` 声明（语句或块）与其包围的文档级条件链。
+///
+/// 按 CSS Cascade 5，位于 `@media` / `@supports` 内的 `@layer` 仅在对应文档级条件
+/// 激活时建立或参与层序；元素级 `@container` 与 `@starting-style` 不门控层序。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerOrderDecl {
+    /// 限定层名（具名段经 CSS 标识符转义，匿名块为 `(anonymous#N)`）。
+    pub name: String,
+    /// 包围本层声明的文档级条件链（仅保留 `Media` 与 `Supports`，由外到内）。
+    pub conditions: Vec<RuleCondition>,
+}
+
 /// 解析完成的一张样式表。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedSheet {
@@ -104,6 +116,8 @@ pub struct ParsedSheet {
     /// （按首次声明顺序；具名段经 CSS 标识符转义，匿名块分配不可碰撞的合成段 `(anonymous#N)`，
     /// 消费方按未转义 `.` 切分即可重建层级优先级）。
     pub layer_order: Vec<String>,
+    /// 带文档级条件（`@media` / `@supports`）的 `@layer` 声明顺序；用于求值阶段跳过未激活条件块中的 `@layer`。
+    pub layer_decls: Vec<LayerOrderDecl>,
 }
 
 impl ParsedSheet {
@@ -142,10 +156,25 @@ impl SheetBuilder {
         selector.collect_class_hooks_into(&mut self.sheet.hooks, &mut self.seen_hooks);
     }
 
-    fn record_layer(&mut self, name: String) {
+    fn record_layer(&mut self, name: String, conditions: &[RuleCondition]) {
         if self.seen_layers.insert(name.clone()) {
-            self.sheet.layer_order.push(name);
+            self.sheet.layer_order.push(name.clone());
         }
+        let doc_conditions: Vec<RuleCondition> = conditions
+            .iter()
+            .filter(|c| matches!(c, RuleCondition::Media(_) | RuleCondition::Supports(_)))
+            .cloned()
+            .collect();
+        if self.sheet.layer_decls.iter().any(|existing| {
+            existing.name == name
+                && (existing.conditions.is_empty() || existing.conditions == doc_conditions)
+        }) {
+            return;
+        }
+        self.sheet.layer_decls.push(LayerOrderDecl {
+            name,
+            conditions: doc_conditions,
+        });
     }
 }
 
@@ -442,7 +471,7 @@ fn parse_rule_list(
                             Some(parent) => format!("{parent}.{child}"),
                             None => child,
                         };
-                        out.record_layer(qualified.clone());
+                        out.record_layer(qualified.clone(), conditions);
                         let mut sub_pos = 0;
                         parse_rule_list(
                             src,
@@ -468,7 +497,7 @@ fn parse_rule_list(
                                 Some(parent) => format!("{parent}.{child}"),
                                 None => child,
                             };
-                            out.record_layer(ln);
+                            out.record_layer(ln, conditions);
                         }
                     }
                 }
@@ -688,18 +717,19 @@ fn parse_style_block_with_nesting(
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
                 let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
-                let composed_sel = match selector.as_ref() {
-                    Some(parent_sel) => desugar_nested_selector_list(
-                        parent_sel,
-                        &raw_nested_sel,
-                        &mut out.remaining_nesting_nodes,
-                        nested_offset,
-                    )?,
-                    None => None,
+                let empty_parent = SelectorList {
+                    selectors: Vec::new(),
                 };
+                let parent_sel = selector.as_ref().unwrap_or(&empty_parent);
+                let composed_sel = desugar_nested_selector_list(
+                    parent_sel,
+                    &raw_nested_sel,
+                    &mut out.remaining_nesting_nodes,
+                    nested_offset,
+                )?;
+                let before_rules = out.sheet.rules.len();
                 if let Some(composed_sel) = composed_sel {
                     out.record_hooks(&composed_sel);
-                    let before_rules = out.sheet.rules.len();
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -709,16 +739,10 @@ fn parse_style_block_with_nesting(
                         depth + 1,
                         out,
                     )?;
-                    if out.sheet.rules.len() > before_rules {
-                        emitted_any = true;
-                    }
                 } else {
-                    // 父选择器全为伪元素时，按 CSS Nesting 1 `:is()` 宽容规则该嵌套样式规则无法匹配任何元素；
-                    // 仍校验块内语法，但不产出无效规则也不污染外部 hooks，同时共享样式表级嵌套预算。
-                    let mut ignored = SheetBuilder {
-                        remaining_nesting_nodes: out.remaining_nesting_nodes,
-                        ..SheetBuilder::default()
-                    };
+                    // 父选择器全为伪元素或中间层永不匹配时，本层自身声明不产出规则也不污染 hooks；
+                    // 仍直接在真实 `out` 上递归解析子块（`selector = None`），使更深层的 `:not(&)` / `:is(&, …)`
+                    // 按空父列表 `:is()` 正常产出活规则。
                     parse_style_block_with_nesting(
                         src,
                         nested_block,
@@ -726,9 +750,11 @@ fn parse_style_block_with_nesting(
                         conditions,
                         layer,
                         depth + 1,
-                        &mut ignored,
+                        out,
                     )?;
-                    out.remaining_nesting_nodes = ignored.remaining_nesting_nodes;
+                }
+                if out.sheet.rules.len() > before_rules {
+                    emitted_any = true;
                 }
             }
         } else {

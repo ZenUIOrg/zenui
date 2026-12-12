@@ -640,7 +640,31 @@ pub(crate) fn space_items(value: &CssValue) -> Vec<CssValue> {
         CssValue::List {
             separator: ListSeparator::Space,
             items,
-        } => items.clone(),
+        } => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let CssValue::Ratio {
+                    numerator,
+                    denominator,
+                } = item
+                {
+                    out.push(CssValue::Number(*numerator));
+                    out.push(CssValue::Delim('/'));
+                    out.push(CssValue::Number(*denominator));
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            out
+        }
+        CssValue::Ratio {
+            numerator,
+            denominator,
+        } => vec![
+            CssValue::Number(*numerator),
+            CssValue::Delim('/'),
+            CssValue::Number(*denominator),
+        ],
         other => vec![other.clone()],
     }
 }

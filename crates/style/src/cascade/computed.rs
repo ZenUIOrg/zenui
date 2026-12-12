@@ -275,8 +275,6 @@ pub struct PaintStyle {
     pub(crate) border_radius_y: Option<BorderRadii>,
     /// `outline-color`（RGBA8）
     pub outline_color: ColorRgba,
-    /// `outline-color: auto` 标志（为 `true` 时遵循平台焦点环色）。
-    pub outline_color_auto: bool,
     /// `outline-style`
     pub outline_style: BorderStyleVal,
     /// `outline-width`（CSS 初始值 `medium` = 3px）
@@ -323,7 +321,6 @@ impl Default for PaintStyle {
             border_radius: BorderRadii::default(),
             border_radius_y: None,
             outline_color: ColorRgba::BLACK,
-            outline_color_auto: false,
             outline_style: BorderStyleVal::None,
             outline_width: FixedPx::from_px_i32(3),
             outline_offset: FixedPx::ZERO,
@@ -534,11 +531,15 @@ pub struct ComputedStyle {
     /// 当 `text_scale != 1.0` 时，为需要避免与 `font-size` 绝对单位二次缩放的自定义属性保存
     /// 预除回 `text_scale` 的精确字体轨道串，确保混合 `calc(1rem + 1px)` 及多跳链代数无损。
     pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
+    /// `:root` 元素计算得出的无损字号像素值（沿继承链传播供后代 `rem`/`rex`/`rch`/`rcap`/`ric` 使用）。
+    pub(crate) root_font_size_px: Option<MathF64>,
     /// `:root` 元素计算得出的无损行高像素值（沿继承链传播供后代 `rlh` 使用）。
     pub(crate) root_line_height_px: Option<MathF64>,
     /// `forced-colors: active` 且 `forced-color-adjust: auto` 覆盖作者 `color` 前的未强制计算色
     ///（供 `forced-color-adjust: none` 子元素按 CSS Color Adjust 1 继承未强制计算色，区别于 `preserve-parent-color`）。
     pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
+    /// 非整数 `font-weight`（如 `402.5`、`1.25`）的无损精确值，供 `bolder`/`lighter` 阈值判定与 CSS 格式化保真。
+    pub(crate) font_weight_exact: Option<MathF64>,
     /// 超出定点范围的无单位/百分比 `line-height` 精确保真值（用于 `1lh`/`1rlh`、子元素继承与规范像素格式化）。
     pub(crate) line_height_exact: Option<LineHeightExact>,
     /// 仅在强类型字段无法无损重建规范 CSS 串时按需记录的稀疏覆盖表（涵盖 35 个无独立槽位长手、
@@ -715,10 +716,14 @@ pub struct Inherited {
     pub(crate) color_exact: Option<ExactColor>,
     /// 沿树继承且在 `text_scale != 1.0` 下需供 `font-size` 消费的预去缩放自定义属性映射。
     pub(crate) font_size_custom_unscaled: Option<Arc<BTreeMap<CustomPropId, String>>>,
+    /// 从 `:root` 传播下来的无损根元素计算字号像素值（供后代 `rem`/`rex`/`rch`/`rcap`/`ric` 使用）。
+    pub(crate) root_font_size_px: Option<MathF64>,
     /// 从 `:root` 传播下来的无损根元素计算行高像素值（供后代 `rlh` 使用）。
     pub(crate) root_line_height_px: Option<MathF64>,
     /// 父级在 `forced-colors: active` 下被覆盖前的未强制计算 `color`（供 `forced-color-adjust: none` 继承）。
     pub(crate) unforced_color: Option<UnforcedColorSnapshot>,
+    /// 父级非整数 `font-weight` 精确值（沿继承链传播供 `bolder`/`lighter` 边界判定）。
+    pub(crate) font_weight_exact: Option<MathF64>,
     /// 父级超出定点范围的 `line-height` 精确值（沿继承链同步传播）。
     pub(crate) line_height_exact: Option<LineHeightExact>,
     /// 父级继承属性对应的稀疏规范文本覆盖（仅含 `StandardProperty::is_inherited()` 属性）。
@@ -788,8 +793,10 @@ impl Inherited {
             color_system: None,
             color_exact: None,
             font_size_custom_unscaled: None,
+            root_font_size_px: None,
             root_line_height_px: None,
             unforced_color: None,
+            font_weight_exact: None,
             line_height_exact: None,
             inherited_text_overrides: None,
             inherited_system_colors: None,
@@ -891,8 +898,10 @@ impl Inherited {
             color_system: parent.color_system,
             color_exact: parent.color_exact,
             font_size_custom_unscaled,
+            root_font_size_px: parent.root_font_size_px,
             root_line_height_px: parent.root_line_height_px,
             unforced_color: parent.unforced_color.clone(),
+            font_weight_exact: parent.font_weight_exact,
             line_height_exact: parent.line_height_exact,
             inherited_text_overrides,
             inherited_system_colors,

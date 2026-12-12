@@ -40,7 +40,7 @@ use super::resolve_format::format_timing_fn;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
-    LengthPercentageOrAuto,
+    LengthPercentageOrAuto, MathF64,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -52,7 +52,7 @@ pub(crate) fn apply_typography_and_effects(
     color_ctx: &ColorEvalCtx,
     facts: &Facts,
     env: &Environment,
-    parent_font_weight: u16,
+    parent_font_weight: f64,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -99,10 +99,12 @@ pub(crate) fn apply_typography_and_effects(
             let Some(w) = eval_font_weight(value, calc_ctx, parent_font_weight) else {
                 return Ok(None);
             };
-            style.text.font_weight = w;
+            let rounded = w.round();
+            style.text.font_weight = rounded as u16;
+            style.font_weight_exact = ((w - rounded).abs() > 1e-9).then(|| MathF64::from_f64(w));
             AppliedOutcome {
                 color: None,
-                css_text: w.to_string(),
+                css_text: format_css_number(w),
             }
         }
         P::FontStyle => {

@@ -311,6 +311,7 @@ pub(crate) fn desugar_nested_selector_list(
                 || !complex_has_nesting(&rel.selector)
                 || complex_has_direct_top_level_nesting(&rel.selector))
         {
+            spend_budget(&mut remaining, 1, offset)?;
             continue;
         }
         let mut replaced = false;

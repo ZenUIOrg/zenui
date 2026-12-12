@@ -73,7 +73,9 @@ pub(crate) fn evaluated_color_from_parts(
             system_colors: env.system_colors,
             used_color_scheme,
             calc: CalcContext {
-                root_font_size_px: env.scaled_root_font_size().to_f64_px(),
+                root_font_size_px: inherited
+                    .root_font_size_px
+                    .map_or_else(|| env.scaled_root_font_size().to_f64_px(), MathF64::to_f64),
                 elem_font_size_px: inherited.font_size.to_f64_px(),
                 root_line_height_px: inherited.root_line_height_px.map_or_else(
                     || env.scaled_root_font_size().to_f64_px() * 1.2,
@@ -241,7 +243,10 @@ pub(crate) fn reset_property_to_initial(
         }
         P::FontFamily => style.text.font_family = init.text.font_family,
         P::FontSize => style.text.font_size = env.scaled_root_font_size(),
-        P::FontWeight => style.text.font_weight = init.text.font_weight,
+        P::FontWeight => {
+            style.text.font_weight = init.text.font_weight;
+            style.font_weight_exact = None;
+        }
         P::FontStyle => style.text.font_style = init.text.font_style,
         P::FontStretch => style.text.font_stretch = init.text.font_stretch,
         P::FontVariantNumeric => style.text.font_variant_numeric = init.text.font_variant_numeric,
@@ -392,7 +397,6 @@ pub(crate) fn reset_property_to_initial(
             }
         }
         P::OutlineColor => {
-            style.paint.outline_color_auto = false;
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
             current_color_props.insert(prop);
@@ -840,7 +844,6 @@ pub(crate) fn apply_forced_colors(
 
     // 边框、轮廓与文字装饰色：未显式声明或显式/简写来自 `currentColor`（如 `border: 1px solid`）时
     // 同步到最终前景色（确保 `preserve-parent-color` 生效）；显式作者非系统色覆盖为 `CanvasText`。
-    let outline_auto = style.paint.outline_color_auto;
     let saved_sys_props = style.system_color_props.clone();
     let has_saved_sys =
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
@@ -873,9 +876,6 @@ pub(crate) fn apply_forced_colors(
     let mut cleared_overrides = Vec::new();
     let mut sys_updates: Vec<(StandardProperty, Option<CascadeSystemColor>)> = Vec::new();
     for (prop, field) in border_slots {
-        if prop == StandardProperty::OutlineColor && outline_auto {
-            continue;
-        }
         let is_current_color = current_color_props.contains(&prop);
         match exact_colors.get(&prop).copied() {
             None => {

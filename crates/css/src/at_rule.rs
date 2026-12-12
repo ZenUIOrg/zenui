@@ -40,6 +40,9 @@ pub enum MediaType {
     Screen,
     /// `print`
     Print,
+    /// 其它有效 CSS Media Queries 4 媒体类型（如 `speech` 或未知媒体类型，仅 `FullCascade` 接受；
+    /// 桌面视口下恒不匹配，但 `not speech` 可匹配）。
+    Other,
 }
 
 /// `@media` 特征条件。
@@ -447,6 +450,13 @@ fn parse_single_media_query(
             }
             "print" => {
                 media_type = Some(MediaType::Print);
+                pos += 1;
+            }
+            other
+                if profile == SelectorProfile::FullCascade
+                    && !matches!(other, "only" | "not" | "and" | "or" | "layer") =>
+            {
+                media_type = Some(MediaType::Other);
                 pos += 1;
             }
             other => {

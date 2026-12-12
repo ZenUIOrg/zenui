@@ -486,13 +486,19 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
     )
 }
 
-/// `FULL_CASCADE` 统一长度单位表：在 [`is_length_unit`] 基础上纳入字体度量单位（`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`），
+/// `FULL_CASCADE` 统一长度单位表：在 [`is_length_unit`] 基础上纳入字体度量单位
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`/`rex`/`rch`/`rcap`/`ric`），
 /// 与 `calc_eval::eval_dimension` 和媒体/容器查询共享同一权威。
 pub(super) fn is_full_cascade_length_unit(unit: &Unit) -> bool {
     is_length_unit(unit)
         || matches!(
             unit,
             Unit::Ch | Unit::Ex | Unit::Cap | Unit::Ic | Unit::Lh | Unit::Rlh
+        )
+        || matches!(
+            unit,
+            Unit::Other(u)
+                if matches!(u.to_ascii_lowercase().as_str(), "rex" | "rch" | "rcap" | "ric")
         )
 }
 

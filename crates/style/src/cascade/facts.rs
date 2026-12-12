@@ -10,8 +10,10 @@ use std::sync::Arc;
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
 
+use super::Importance;
 use super::capability::CapabilityMatrix;
 use super::property::{CustomPropId, PropertyId};
+use super::sheet::LayerRankTable;
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
     ContrastPref, FixedFactor, FixedPx, ForcedColorsPref, HoverPref, PointerPref,
@@ -616,24 +618,49 @@ impl ThemeVars {
     pub fn parse_theme_css(css: &str) -> Result<Self, String> {
         let parsed =
             parse_stylesheet(css, SelectorProfile::FullCascade).map_err(|e| e.to_string())?;
-        let mut out = Self::new();
-        for rule in parsed.rules {
+        let unconditional_layers: Vec<String> = parsed
+            .layer_decls
+            .iter()
+            .filter(|d| d.conditions.is_empty())
+            .map(|d| d.name.clone())
+            .collect();
+        let layer_table = LayerRankTable::from_layer_order(&unconditional_layers);
+        let mut entries: Vec<(bool, u32, usize, usize, String, String)> = Vec::new();
+        for (rule_idx, rule) in parsed.rules.into_iter().enumerate() {
             if let ParsedRule::Style {
                 selector,
                 declarations,
                 conditions,
-                ..
+                layer,
             } = rule
                 && conditions.is_empty()
                 && selector_targets_theme_root(&selector)
             {
-                for decl in declarations {
+                for (decl_idx, decl) in declarations.into_iter().enumerate() {
                     if PropertyId::is_valid_custom_name(&decl.property) {
-                        out.insert(&decl.property, decl.raw_value)
-                            .map_err(|e| e.to_string())?;
+                        let imp = if decl.important {
+                            Importance::Important
+                        } else {
+                            Importance::Normal
+                        };
+                        let rank = layer_table.rank_for(layer.as_deref(), imp);
+                        entries.push((
+                            decl.important,
+                            rank,
+                            rule_idx,
+                            decl_idx,
+                            decl.property,
+                            decl.raw_value,
+                        ));
                     }
                 }
             }
+        }
+        entries.sort_by_key(|(imp, rank, r_idx, d_idx, _, _)| (*imp, *rank, *r_idx, *d_idx));
+        let mut out = Self::new();
+        for (_, _, _, _, property, raw_value) in entries {
+            out.insert(&property, raw_value)
+                .map_err(|e| e.to_string())?;
         }
         Ok(out)
     }

@@ -481,7 +481,8 @@ fn custom_props_indirect_cycles_text_scale_lh_rlh_and_initial_light_dark() {
         ..StyleLayers::EMPTY
     };
     let mut tree_ts = ElementTree::new();
-    let tp = tree_ts.add_node(None, NodeFacts::new("div").with_classes(["parent"]));
+    let t_root = tree_ts.add_node(None, NodeFacts::new("html"));
+    let tp = tree_ts.add_node(Some(t_root), NodeFacts::new("div").with_classes(["parent"]));
     let tc = tree_ts.add_node(Some(tp), NodeFacts::new("div").with_classes(["child"]));
     let tree_ts = Arc::new(tree_ts);
     let p_ts = Resolve::resolve_layers_with_trace(

@@ -1043,6 +1043,23 @@ pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
     })
 }
 
+/// 检测记号流中是否含依赖 `:root` 计算 `font-size` 的根字体相对长度单位（`rem`/`rex`/`rch`/`rcap`/`ric`）。
+pub(crate) fn contains_root_font_relative_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. }
+                if matches!(
+                    unit.to_ascii_lowercase().as_str(),
+                    "rem" | "rex" | "rch" | "rcap" | "ric"
+                )
+        )
+    })
+}
+
 /// 检测记号流中是否含依赖本元素计算 `line-height` 的 `lh` 单位。
 pub(crate) fn contains_lh_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {

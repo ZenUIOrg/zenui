@@ -113,6 +113,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::FontWeight => {
             style.text.font_weight = inherited.font_weight;
+            style.font_weight_exact = inherited.font_weight_exact;
             return;
         }
         P::FontStyle => {
@@ -588,21 +589,18 @@ pub(crate) fn copy_property_from_parent(
         }
         P::OutlineColor => {
             style.paint.outline_color = parent.paint.outline_color;
-            style.paint.outline_color_auto = parent.paint.outline_color_auto;
-            if !parent.paint.outline_color_auto {
-                exact_colors.insert(
-                    prop,
-                    evaluated_color_from_parts(
-                        parent.paint.outline_color,
-                        override_str.as_deref(),
-                        parent_sys,
-                        None,
-                        inherited,
-                        env,
-                        used_color_scheme,
-                    ),
-                );
-            }
+            exact_colors.insert(
+                prop,
+                evaluated_color_from_parts(
+                    parent.paint.outline_color,
+                    override_str.as_deref(),
+                    parent_sys,
+                    None,
+                    inherited,
+                    env,
+                    used_color_scheme,
+                ),
+            );
         }
         P::OutlineStyle => style.paint.outline_style = parent.paint.outline_style,
         P::OutlineWidth => style.paint.outline_width = parent.paint.outline_width,

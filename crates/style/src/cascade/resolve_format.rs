@@ -190,7 +190,10 @@ pub(crate) fn format_computed_property_typed(
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.color).to_css_string()),
         P::FontFamily => style.text.font_family.as_str().to_owned(),
         P::FontSize => format_css_px(style.text.font_size.to_f64_px()),
-        P::FontWeight => style.text.font_weight.to_string(),
+        P::FontWeight => style.font_weight_exact.map_or_else(
+            || style.text.font_weight.to_string(),
+            |w| format_css_number(w.to_f64()),
+        ),
         P::FontStyle => style.text.font_style.as_css_str().to_owned(),
         P::FontStretch => format!(
             "{}%",
@@ -305,15 +308,9 @@ pub(crate) fn format_computed_property_typed(
             style.paint.border_radius.bottom_left,
             style.paint.border_radius_y.map(|y| y.bottom_left),
         ),
-        P::OutlineColor => {
-            if style.paint.outline_color_auto {
-                "auto".to_owned()
-            } else {
-                exact_color
-                    .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.outline_color))
-                    .to_css_string()
-            }
-        }
+        P::OutlineColor => exact_color
+            .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.outline_color))
+            .to_css_string(),
         P::OutlineStyle => style.paint.outline_style.as_css_str().to_owned(),
         P::OutlineWidth => format_css_px(style.paint.outline_width.to_f64_px()),
         P::OutlineOffset => format_css_px(style.paint.outline_offset.to_f64_px()),

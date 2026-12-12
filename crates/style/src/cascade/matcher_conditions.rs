@@ -78,6 +78,16 @@ pub(crate) fn conditions_active(
     })
 }
 
+/// 仅求值文档级条件（`@media` 与 `@supports`），用于门控 `@layer` 声明顺序与 `@property` 登记。
+/// 按 CSS Cascade 5 与 Properties & Values 1，元素级 `@container` 与 `@starting-style` 不门控这两类文档级规则。
+pub(crate) fn document_conditions_active(conditions: &[RuleCondition], env: &Environment) -> bool {
+    conditions.iter().all(|cond| match cond {
+        RuleCondition::Media(list) => eval_media_query_list(list, env),
+        RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
+        RuleCondition::Container(_) | RuleCondition::StartingStyle => true,
+    })
+}
+
 /// 在给定能力矩阵下求值 `@supports` 条件。
 pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: CapabilityMatrix) -> bool {
     if matrix.profile() == CapabilityProfile::Current {
@@ -180,6 +190,7 @@ fn eval_media_query(query: &MediaQuery, env: &Environment) -> TriBool {
         None | Some(MediaType::All) => TriBool::True,
         Some(MediaType::Screen) => TriBool::from_bool(env.media_type == CascadeMediaType::Screen),
         Some(MediaType::Print) => TriBool::from_bool(env.media_type == CascadeMediaType::Print),
+        Some(MediaType::Other) => TriBool::False,
     };
     let cond_match = match &query.condition {
         Some(cond) => eval_media_condition(cond, env),
@@ -326,37 +337,55 @@ fn eval_container_query(query: &ContainerQuery, facts: &Facts, env: &Environment
     final_tri.is_true()
 }
 
+fn match_container_node(
+    node: &super::facts::NodeFacts,
+    target_name: Option<&str>,
+    needs_inline: bool,
+    needs_block: bool,
+) -> Option<Option<(f64, f64)>> {
+    let axis_ok = if needs_block {
+        node.container_type == ContainerTypeFact::Size
+    } else if needs_inline {
+        matches!(
+            node.container_type,
+            ContainerTypeFact::InlineSize | ContainerTypeFact::Size
+        )
+    } else {
+        node.container_type != ContainerTypeFact::Normal
+    };
+    let name_ok = match target_name {
+        None => true,
+        Some(name) => node.container_names.iter().any(|n| n == name),
+    };
+    (axis_ok && name_ok).then(|| {
+        node.container_size
+            .map(|(w, h)| (w.to_f64_px(), h.to_f64_px()))
+    })
+}
+
 fn find_nearest_container(
     facts: &Facts,
     target_name: Option<&str>,
     needs_inline: bool,
     needs_block: bool,
 ) -> Option<(f64, f64)> {
+    // CSS Containment 3：伪元素的宿主元素位于其容器祖先链之首；若宿主不满足轴或容器名，继续沿祖先链向上回退。
+    if facts.pseudo_element.is_some()
+        && let Some(subject) = facts.subject()
+        && let Some(size) = match_container_node(subject, target_name, needs_inline, needs_block)
+    {
+        return size;
+    }
     let FactsInner::InTree { tree, node } = &facts.inner else {
         return None;
     };
     let mut cursor = tree.parent(*node);
     while let Some(ancestor_id) = cursor {
         let ancestor = tree.tree_node(ancestor_id)?;
-        let axis_ok = if needs_block {
-            ancestor.facts.container_type == ContainerTypeFact::Size
-        } else if needs_inline {
-            matches!(
-                ancestor.facts.container_type,
-                ContainerTypeFact::InlineSize | ContainerTypeFact::Size
-            )
-        } else {
-            ancestor.facts.container_type != ContainerTypeFact::Normal
-        };
-        let name_ok = match target_name {
-            None => true,
-            Some(name) => ancestor.facts.container_names.iter().any(|n| n == name),
-        };
-        if axis_ok && name_ok {
-            return ancestor
-                .facts
-                .container_size
-                .map(|(w, h)| (w.to_f64_px(), h.to_f64_px()));
+        if let Some(size) =
+            match_container_node(&ancestor.facts, target_name, needs_inline, needs_block)
+        {
+            return size;
         }
         cursor = ancestor.parent;
     }

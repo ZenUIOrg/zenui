@@ -388,25 +388,25 @@ pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(Fix
 pub(crate) fn eval_font_weight(
     value: &CssValue,
     ctx: &CalcContext,
-    parent_weight: u16,
-) -> Option<u16> {
+    parent_weight: f64,
+) -> Option<f64> {
     if let CssValue::Ident(s) = value {
         return match s.to_ascii_lowercase().as_str() {
-            "normal" => Some(400),
-            "bold" => Some(700),
-            "bolder" => Some(if parent_weight < 350 {
-                400
-            } else if parent_weight < 550 {
-                700
+            "normal" => Some(400.0),
+            "bold" => Some(700.0),
+            "bolder" => Some(if parent_weight < 350.0 {
+                400.0
+            } else if parent_weight < 550.0 {
+                700.0
             } else {
-                parent_weight.max(900)
+                parent_weight.max(900.0)
             }),
-            "lighter" => Some(if parent_weight < 550 {
-                parent_weight.min(100)
-            } else if parent_weight < 750 {
-                400
+            "lighter" => Some(if parent_weight < 550.0 {
+                parent_weight.min(100.0)
+            } else if parent_weight < 750.0 {
+                400.0
             } else {
-                700
+                700.0
             }),
             _ => None,
         };
@@ -416,7 +416,7 @@ pub(crate) fn eval_font_weight(
     if !is_calc && (!n.is_finite() || !(1.0..=1000.0).contains(&n)) {
         return None;
     }
-    Some(css_clamp_f64(n, 1.0, 1000.0).round() as u16)
+    Some(css_clamp_f64(n, 1.0, 1000.0))
 }
 
 pub(crate) fn eval_font_variant_numeric(

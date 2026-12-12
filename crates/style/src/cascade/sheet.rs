@@ -12,12 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style, parse_stylesheet,
+    LayerOrderDecl, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
+    parse_stylesheet,
 };
 use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::decl_validate::is_valid_full_cascade_decl;
+use super::facts::Environment;
+use super::matcher_conditions::document_conditions_active;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
 use super::value::{Decl, DeclInternError};
@@ -368,7 +371,7 @@ pub(crate) struct OriginLayerTable {
 }
 
 impl OriginLayerTable {
-    pub(crate) fn build(layers: &StyleLayers<'_>) -> Self {
+    pub(crate) fn build(layers: &StyleLayers<'_>, env: &Environment) -> Self {
         let origin_slices = [layers.base, layers.components, layers.utilities];
         let mut tables = [
             LayerRankTable::default(),
@@ -379,8 +382,11 @@ impl OriginLayerTable {
             let mut merged_order = Vec::new();
             let mut seen_layers: HashSet<String> = HashSet::new();
             for (sheet_idx, sheet) in sheets.iter().enumerate() {
-                for raw in &sheet.data.layer_order {
-                    let qualified = qualify_layer_for_sheet(origin_idx, sheet_idx, raw);
+                for decl in &sheet.data.layer_order {
+                    if !document_conditions_active(&decl.conditions, env) {
+                        continue;
+                    }
+                    let qualified = qualify_layer_for_sheet(origin_idx, sheet_idx, &decl.name);
                     if seen_layers.insert(qualified.clone()) {
                         merged_order.push(qualified);
                     }
@@ -495,7 +501,7 @@ pub(crate) struct CompiledSheetData {
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
     pub(crate) hooks: Vec<String>,
-    pub(crate) layer_order: Vec<String>,
+    pub(crate) layer_order: Vec<LayerOrderDecl>,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -631,8 +637,7 @@ pub struct SheetBuilder {
     keyframes: Vec<KeyframesDef>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
-    layer_order: Vec<String>,
-    layer_order_seen: HashSet<String>,
+    layer_order: Vec<LayerOrderDecl>,
     next_auto_order: u32,
     next_insertion_seq: u32,
     anon_batch_seq: u32,
@@ -656,7 +661,6 @@ impl SheetBuilder {
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
             layer_order: Vec::new(),
-            layer_order_seen: HashSet::new(),
             next_auto_order: 0,
             next_insertion_seq: 0,
             anon_batch_seq: 0,
@@ -725,11 +729,18 @@ impl SheetBuilder {
     ) -> Result<(), SheetParseError> {
         let batch_id = self.anon_batch_seq;
         self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
-        for layer in parsed.layer_order {
-            let qualified = qualify_builder_anon_layer(&layer, batch_id);
-            if self.layer_order_seen.insert(qualified.clone()) {
-                self.layer_order.push(qualified);
+        for decl in parsed.layer_decls {
+            let qualified = qualify_builder_anon_layer(&decl.name, batch_id);
+            if self.layer_order.iter().any(|existing| {
+                existing.name == qualified
+                    && (existing.conditions.is_empty() || existing.conditions == decl.conditions)
+            }) {
+                continue;
             }
+            self.layer_order.push(LayerOrderDecl {
+                name: qualified,
+                conditions: decl.conditions,
+            });
         }
         for hook in parsed.hooks {
             if self.hooks_seen.insert(hook.clone()) {

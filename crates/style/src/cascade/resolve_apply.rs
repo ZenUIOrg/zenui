@@ -42,7 +42,7 @@ pub(crate) fn apply_standard_longhand(
     color_ctx: &ColorEvalCtx,
     facts: &Facts,
     env: &Environment,
-    parent_font_weight: u16,
+    parent_font_weight: f64,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -645,21 +645,13 @@ pub(crate) fn apply_standard_longhand(
             }
         }
         P::OutlineColor => {
-            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
-                style.paint.outline_color_auto = true;
-                AppliedOutcome {
-                    color: None,
-                    css_text: "auto".to_owned(),
-                }
-            } else if let Some(c) = eval_css_color(value, color_ctx) {
-                style.paint.outline_color_auto = false;
-                style.paint.outline_color = c.to_rgba8();
-                AppliedOutcome {
-                    color: Some(c),
-                    css_text: c.to_css_string(),
-                }
-            } else {
+            let Some(c) = eval_css_color(value, color_ctx) else {
                 return Ok(None);
+            };
+            style.paint.outline_color = c.to_rgba8();
+            AppliedOutcome {
+                color: Some(c),
+                css_text: c.to_css_string(),
             }
         }
         P::TextDecorationColor => {

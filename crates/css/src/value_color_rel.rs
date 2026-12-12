@@ -7,8 +7,8 @@
 
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
 use crate::value::{
-    CssValue, ListSeparator, MAX_VALUE_DEPTH, Unit, parse_component_depth, split_top_level_commas,
-    take_paren_slice, trim_ws,
+    CalcExpr, CalcMathArg, CssValue, ListSeparator, MAX_VALUE_DEPTH, Unit, parse_component_depth,
+    split_top_level_commas, take_paren_slice, trim_ws,
 };
 use crate::value_calc_type::{CalcDimType, infer_calc_dim_type};
 use crate::value_color::ColorChannelSlot;
@@ -388,20 +388,78 @@ fn serialize_rel_math_value(v: &CssValue, rel_kws: &[&str], out: &mut String) ->
             true
         }
         CssValue::Calc(expr) => {
-            let Some(ty) = infer_calc_dim_type(expr) else {
+            if infer_calc_dim_type(expr).is_none() {
                 return false;
-            };
-            match ty {
-                CalcDimType::Dynamic => out.push_str("var(--dyn)"),
-                CalcDimType::Concrete(vec) if vec.is_number() => out.push('1'),
-                CalcDimType::Concrete(vec) if vec.is_percentage() => out.push_str("1%"),
-                CalcDimType::Concrete(vec) if vec.is_angle() => out.push_str("1deg"),
-                _ => return false,
             }
+            out.push('(');
+            serialize_calc_expr_for_check(expr, out);
+            out.push(')');
             true
         }
         _ => false,
     }
+}
+
+fn serialize_calc_expr_for_check(expr: &CalcExpr, out: &mut String) {
+    match expr {
+        CalcExpr::Number(_) | CalcExpr::Const(_) => out.push('1'),
+        CalcExpr::Percentage(_) => out.push_str("1%"),
+        CalcExpr::Dimension { unit, .. } => {
+            out.push('1');
+            out.push_str(unit_suffix_for_check(unit));
+        }
+        CalcExpr::Var { .. } => out.push_str("var(--dyn)"),
+        CalcExpr::Neg(inner) => serialize_calc_expr_for_check(inner, out),
+        CalcExpr::Add(a, b) => serialize_calc_bin_for_check(a, " + ", b, out),
+        CalcExpr::Sub(a, b) => serialize_calc_bin_for_check(a, " - ", b, out),
+        CalcExpr::Mul(a, b) => serialize_calc_bin_for_check(a, " * ", b, out),
+        CalcExpr::Div(a, b) => serialize_calc_bin_for_check(a, " / ", b, out),
+        CalcExpr::Min(args) => serialize_calc_fn_list_for_check("min", args, out),
+        CalcExpr::Max(args) => serialize_calc_fn_list_for_check("max", args, out),
+        CalcExpr::Clamp(lo, mid, hi) => {
+            out.push_str("clamp(");
+            serialize_calc_expr_for_check(lo, out);
+            out.push_str(", ");
+            serialize_calc_expr_for_check(mid, out);
+            out.push_str(", ");
+            serialize_calc_expr_for_check(hi, out);
+            out.push(')');
+        }
+        CalcExpr::MathFn { name, args } => {
+            out.push_str(name);
+            out.push('(');
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                match arg {
+                    CalcMathArg::Keyword(kw) => out.push_str(kw),
+                    CalcMathArg::Expr(e) => serialize_calc_expr_for_check(e, out),
+                }
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn serialize_calc_bin_for_check(a: &CalcExpr, op: &str, b: &CalcExpr, out: &mut String) {
+    out.push('(');
+    serialize_calc_expr_for_check(a, out);
+    out.push_str(op);
+    serialize_calc_expr_for_check(b, out);
+    out.push(')');
+}
+
+fn serialize_calc_fn_list_for_check(name: &str, args: &[CalcExpr], out: &mut String) {
+    out.push_str(name);
+    out.push('(');
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        serialize_calc_expr_for_check(arg, out);
+    }
+    out.push(')');
 }
 
 fn unit_suffix_for_check(unit: &Unit) -> &str {

@@ -6,6 +6,7 @@
 
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
+use super::calc_eval_ops::{add_qty, div_qty, mul_qty, neg_qty};
 use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
     DeferredMathNode, FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64,
@@ -241,6 +242,15 @@ pub(crate) enum EvalQty {
     Dppx(f64),
     /// 频率（赫兹，`1khz = 1000hz`）。
     Hz(f64),
+    /// 中间复合标量量纲（如 `10px * 10px`、`1 / 2px`、`50% * 2px`），指数顺序 `[Px, Deg, Ms, Hz, Dppx, Pct]`。
+    Compound { value: f64, exps: [i16; 6] },
+    /// 带线性 `px + %` 组合的中间复合量纲（如 `(10px + 50%) * 2px`）。
+    LinearCompound { px: f64, pct: f64, exps: [i16; 6] },
+    /// 带非线性延迟节点的中间复合量纲（如 `min(10px, 50%) * 2px`）。
+    DeferredCompound {
+        node: DeferredMathNode,
+        exps: [i16; 6],
+    },
 }
 
 impl EvalQty {
@@ -355,14 +365,14 @@ impl EvalQty {
         }
     }
 
-    fn is_length_percentage_like(&self) -> bool {
+    pub(super) fn is_length_percentage_like(&self) -> bool {
         matches!(
             self,
             Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_)
         )
     }
 
-    fn is_number_like(&self) -> bool {
+    pub(super) fn is_number_like(&self) -> bool {
         matches!(self, Self::Number(_) | Self::DeferredNumber(_))
     }
 }
@@ -506,6 +516,9 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Ms => Some(EvalQty::Ms(value)),
         Unit::S => Some(EvalQty::Ms(value * 1000.0)),
         Unit::Other(u) => match u.to_ascii_lowercase().as_str() {
+            "rex" | "rch" => Some(EvalQty::Px(value * ctx.root_font_size_px * 0.5)),
+            "rcap" => Some(EvalQty::Px(value * ctx.root_font_size_px * 0.7)),
+            "ric" => Some(EvalQty::Px(value * ctx.root_font_size_px)),
             "in" => Some(EvalQty::Px(value * 96.0 * abs_scale)),
             "cm" => Some(EvalQty::Px(value * (96.0 / 2.54) * abs_scale)),
             "mm" => Some(EvalQty::Px(value * (96.0 / 25.4) * abs_scale)),
@@ -530,174 +543,6 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             "khz" => Some(EvalQty::Hz(value * 1000.0)),
             _ => None,
         },
-        _ => None,
-    }
-}
-
-fn neg_qty(q: EvalQty) -> EvalQty {
-    match q {
-        EvalQty::Number(v) => EvalQty::Number(-v),
-        EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
-            Box::new(node),
-            MathF64::from_f64(-1.0),
-        )),
-        EvalQty::Px(v) => EvalQty::Px(-v),
-        EvalQty::Percent(v) => EvalQty::Percent(-v),
-        EvalQty::PxPercent { px, pct } => EvalQty::PxPercent { px: -px, pct: -pct },
-        EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
-            Box::new(node),
-            MathF64::from_f64(-1.0),
-        )),
-        EvalQty::Deg(v) => EvalQty::Deg(-v),
-        EvalQty::Ms(v) => EvalQty::Ms(-v),
-        EvalQty::Dppx(v) => EvalQty::Dppx(-v),
-        EvalQty::Hz(v) => EvalQty::Hz(-v),
-    }
-}
-
-fn add_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
-    match (a, b) {
-        (EvalQty::Number(x), EvalQty::Number(y)) => Some(EvalQty::Number(x + y)),
-        (lhs, rhs) if lhs.is_number_like() && rhs.is_number_like() => {
-            Some(EvalQty::DeferredNumber(DeferredMathNode::Add(
-                Box::new(lhs.to_deferred_node()?),
-                Box::new(rhs.to_deferred_node()?),
-            )))
-        }
-        (EvalQty::Px(x), EvalQty::Px(y)) => Some(EvalQty::Px(x + y)),
-        (EvalQty::Percent(x), EvalQty::Percent(y)) => Some(EvalQty::Percent(x + y)),
-        (EvalQty::Px(px), EvalQty::Percent(pct)) | (EvalQty::Percent(pct), EvalQty::Px(px)) => {
-            Some(EvalQty::PxPercent { px, pct })
-        }
-        (EvalQty::PxPercent { px, pct }, EvalQty::Px(d))
-        | (EvalQty::Px(d), EvalQty::PxPercent { px, pct }) => {
-            Some(EvalQty::PxPercent { px: px + d, pct })
-        }
-        (EvalQty::PxPercent { px, pct }, EvalQty::Percent(dp))
-        | (EvalQty::Percent(dp), EvalQty::PxPercent { px, pct }) => {
-            Some(EvalQty::PxPercent { px, pct: pct + dp })
-        }
-        (EvalQty::PxPercent { px: px1, pct: p1 }, EvalQty::PxPercent { px: px2, pct: p2 }) => {
-            Some(EvalQty::PxPercent {
-                px: px1 + px2,
-                pct: p1 + p2,
-            })
-        }
-        (lhs, rhs) if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() => {
-            let l = lhs.to_deferred_node()?;
-            let r = rhs.to_deferred_node()?;
-            Some(EvalQty::DeferredMath(DeferredMathNode::Add(
-                Box::new(l),
-                Box::new(r),
-            )))
-        }
-        (EvalQty::Deg(x), EvalQty::Deg(y)) => Some(EvalQty::Deg(x + y)),
-        (EvalQty::Ms(x), EvalQty::Ms(y)) => Some(EvalQty::Ms(x + y)),
-        (EvalQty::Dppx(x), EvalQty::Dppx(y)) => Some(EvalQty::Dppx(x + y)),
-        (EvalQty::Hz(x), EvalQty::Hz(y)) => Some(EvalQty::Hz(x + y)),
-        _ => None,
-    }
-}
-
-fn mul_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
-    match (a, b) {
-        (EvalQty::Number(x), EvalQty::Number(y)) => Some(EvalQty::Number(x * y)),
-        (EvalQty::Number(s), other) | (other, EvalQty::Number(s)) => Some(scale_qty(other, s)),
-        (EvalQty::DeferredNumber(s), other) | (other, EvalQty::DeferredNumber(s)) => {
-            if other.is_length_percentage_like() {
-                Some(EvalQty::DeferredMath(DeferredMathNode::Mul(
-                    Box::new(other.to_deferred_node()?),
-                    Box::new(s),
-                )))
-            } else if other.is_number_like() {
-                Some(EvalQty::DeferredNumber(DeferredMathNode::Mul(
-                    Box::new(other.to_deferred_node()?),
-                    Box::new(s),
-                )))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn scale_qty(q: EvalQty, s: f64) -> EvalQty {
-    match q {
-        EvalQty::Number(v) => EvalQty::Number(v * s),
-        EvalQty::DeferredNumber(node) => EvalQty::DeferredNumber(DeferredMathNode::Scale(
-            Box::new(node),
-            MathF64::from_f64(s),
-        )),
-        EvalQty::Px(v) => EvalQty::Px(v * s),
-        EvalQty::Percent(v) => EvalQty::Percent(v * s),
-        EvalQty::PxPercent { px, pct } => EvalQty::PxPercent {
-            px: px * s,
-            pct: pct * s,
-        },
-        EvalQty::DeferredMath(node) => EvalQty::DeferredMath(DeferredMathNode::Scale(
-            Box::new(node),
-            MathF64::from_f64(s),
-        )),
-        EvalQty::Deg(v) => EvalQty::Deg(v * s),
-        EvalQty::Ms(v) => EvalQty::Ms(v * s),
-        EvalQty::Dppx(v) => EvalQty::Dppx(v * s),
-        EvalQty::Hz(v) => EvalQty::Hz(v * s),
-    }
-}
-
-fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
-    match (a, b) {
-        (EvalQty::Number(v), EvalQty::Number(d)) => Some(EvalQty::Number(v / d)),
-        (EvalQty::Px(v), EvalQty::Number(d)) => Some(EvalQty::Px(v / d)),
-        (EvalQty::Percent(v), EvalQty::Number(d)) => Some(EvalQty::Percent(v / d)),
-        (EvalQty::PxPercent { px, pct }, EvalQty::Number(d)) => Some(EvalQty::PxPercent {
-            px: px / d,
-            pct: pct / d,
-        }),
-        (EvalQty::Deg(v), EvalQty::Number(d)) => Some(EvalQty::Deg(v / d)),
-        (EvalQty::Ms(v), EvalQty::Number(d)) => Some(EvalQty::Ms(v / d)),
-        (EvalQty::Dppx(v), EvalQty::Number(d)) => Some(EvalQty::Dppx(v / d)),
-        (EvalQty::Hz(v), EvalQty::Number(d)) => Some(EvalQty::Hz(v / d)),
-        (EvalQty::DeferredMath(node), EvalQty::Number(d)) => {
-            Some(EvalQty::DeferredMath(DeferredMathNode::Div(
-                Box::new(node),
-                Box::new(DeferredMathNode::Number(MathF64::from_f64(d))),
-            )))
-        }
-        (EvalQty::DeferredNumber(node), EvalQty::Number(d)) => {
-            Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
-                Box::new(node),
-                Box::new(DeferredMathNode::Number(MathF64::from_f64(d))),
-            )))
-        }
-        (lhs, EvalQty::DeferredNumber(d)) => {
-            if lhs.is_length_percentage_like() {
-                Some(EvalQty::DeferredMath(DeferredMathNode::Div(
-                    Box::new(lhs.to_deferred_node()?),
-                    Box::new(d),
-                )))
-            } else if lhs.is_number_like() {
-                Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
-                    Box::new(lhs.to_deferred_node()?),
-                    Box::new(d),
-                )))
-            } else {
-                None
-            }
-        }
-        (EvalQty::Px(x), EvalQty::Px(y))
-        | (EvalQty::Deg(x), EvalQty::Deg(y))
-        | (EvalQty::Ms(x), EvalQty::Ms(y))
-        | (EvalQty::Dppx(x), EvalQty::Dppx(y))
-        | (EvalQty::Hz(x), EvalQty::Hz(y))
-        | (EvalQty::Percent(x), EvalQty::Percent(y)) => Some(EvalQty::Number(x / y)),
-        (lhs, rhs) if lhs.is_length_percentage_like() && rhs.is_length_percentage_like() => {
-            Some(EvalQty::DeferredNumber(DeferredMathNode::Div(
-                Box::new(lhs.to_deferred_node()?),
-                Box::new(rhs.to_deferred_node()?),
-            )))
-        }
         _ => None,
     }
 }
@@ -851,6 +696,9 @@ fn eval_math_fn(
                 EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => {
                     EvalQty::DeferredMath(DeferredMathNode::Abs(Box::new(v.to_deferred_node()?)))
                 }
+                EvalQty::Compound { .. }
+                | EvalQty::LinearCompound { .. }
+                | EvalQty::DeferredCompound { .. } => return None,
             })
         }
         "sign" => {
@@ -934,7 +782,15 @@ fn eval_math_fn(
         "acos" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.acos().to_degrees())),
         "atan" => Some(EvalQty::Deg(expr_arg(0)?.to_number()?.atan().to_degrees())),
         "atan2" => {
-            let (y, x) = same_unit_pair(&expr_arg(0)?, &expr_arg(1)?)?;
+            let lhs = expr_arg(0)?;
+            let rhs = expr_arg(1)?;
+            let (y, x) = same_unit_pair(&lhs, &rhs).or_else(|| match (&lhs, &rhs) {
+                (
+                    EvalQty::Compound { value: y, exps: e1 },
+                    EvalQty::Compound { value: x, exps: e2 },
+                ) if e1 == e2 => Some((*y, *x)),
+                _ => None,
+            })?;
             Some(EvalQty::Deg(y.atan2(x).to_degrees()))
         }
         "pow" => {
@@ -1077,7 +933,12 @@ fn qty_scalar(q: &EvalQty) -> Option<f64> {
         | EvalQty::Ms(v)
         | EvalQty::Dppx(v)
         | EvalQty::Hz(v) => Some(*v),
-        EvalQty::DeferredNumber(_) | EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => None,
+        EvalQty::DeferredNumber(_)
+        | EvalQty::PxPercent { .. }
+        | EvalQty::DeferredMath(_)
+        | EvalQty::Compound { .. }
+        | EvalQty::LinearCompound { .. }
+        | EvalQty::DeferredCompound { .. } => None,
     }
 }
 
@@ -1103,7 +964,11 @@ fn replace_scalar(template: &EvalQty, val: f64) -> EvalQty {
         EvalQty::Ms(_) => EvalQty::Ms(val),
         EvalQty::Dppx(_) => EvalQty::Dppx(val),
         EvalQty::Hz(_) => EvalQty::Hz(val),
-        EvalQty::PxPercent { .. } | EvalQty::DeferredMath(_) => EvalQty::Px(val),
+        EvalQty::PxPercent { .. }
+        | EvalQty::DeferredMath(_)
+        | EvalQty::Compound { .. }
+        | EvalQty::LinearCompound { .. }
+        | EvalQty::DeferredCompound { .. } => EvalQty::Px(val),
     }
 }
 

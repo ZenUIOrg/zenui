@@ -360,7 +360,10 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
         check_decl("outline-style: solid solid").unwrap_err().status,
         CapabilityStatus::Unsupported { .. }
     ));
-    assert!(check_decl("outline-color: auto").is_ok());
+    assert!(matches!(
+        check_decl("outline-color: auto").unwrap_err().status,
+        CapabilityStatus::Unsupported { .. }
+    ));
 
     // 转义科学计数法维度、自定义属性顶层 `!`、裸 `--`、border/outline 简写精确分级与 `calc(-1px)` 夹紧语义。
     assert!(!eval_sup(r"(opacity: 0\65 0)"));

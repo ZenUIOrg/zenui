@@ -1155,6 +1155,7 @@ fn cursor_non_finite_gradients_values4_color4_mask_pos_dash_match_and_bool_media
            min-width: calc(10px + (0 / 0) * 1%);
            color: color(srgb 1 0 0 / 0.99995);
            background-color: oklch(0.6 0.2 140 / 0.99995);
+           mask-image: none, none, none;
            mask-position: center, top left, right bottom;
          }
          @supports (cursor: url(\"a.png\") calc(infinity) 0, pointer) {

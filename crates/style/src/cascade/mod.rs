@@ -18,6 +18,7 @@
 //! 暴露任何 `zenui-css` 内部语法树类型。
 
 mod calc_eval;
+mod calc_eval_ops;
 pub mod capability;
 mod capability_calc;
 mod capability_color;
@@ -916,6 +917,8 @@ mod capability_tests;
 mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
+#[cfg(test)]
+mod resolve_parity_deep_tests;
 #[cfg(test)]
 mod resolve_parity_extra_tests;
 #[cfg(test)]

@@ -235,10 +235,7 @@ pub(crate) fn expand_outline_shorthand(
             style = Some(item.clone());
         } else if width.is_none() && is_border_width_val(item) {
             width = Some(item.clone());
-        } else if color.is_none()
-            && (is_color_val(item)
-                || matches!(item, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")))
-        {
+        } else if color.is_none() && is_color_val(item) {
             color = Some(item.clone());
         } else {
             return None;

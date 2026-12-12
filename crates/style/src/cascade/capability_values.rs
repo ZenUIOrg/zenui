@@ -400,14 +400,14 @@ pub(super) fn check_property_value(
             }
         }
         P::OutlineColor => {
-            if is_color_value(value) || matches!(as_ident_lower(value).as_deref(), Some("auto")) {
+            if is_color_value(value) {
                 Ok(())
             } else {
                 Err(unsupported(
                     prop_name,
                     raw_value,
-                    "expected a single CSS color value or `auto`",
-                    "use `auto`, a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
+                    "expected a single CSS color value",
+                    "use a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
                 ))
             }
         }

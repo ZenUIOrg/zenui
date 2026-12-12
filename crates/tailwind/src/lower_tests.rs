@@ -1395,3 +1395,102 @@ fn quoted_and_escaped_amp_in_arbitrary_variants_preserve_class_scope() {
         LengthPercentage::Px(FixedPx::ZERO)
     );
 }
+
+#[test]
+fn before_nested_selector_variants_follow_css_nesting_parity_with_tailwind_cli() {
+    use zenui_style::cascade::CascadePseudoElement;
+
+    let mut ds = DesignSystem::new();
+    let lowered = ds
+        .lower_candidates(&[
+            "before:[.group_&]:p-4",
+            "before:group-hover:p-4",
+            "[.group_&]:before:p-4",
+            "file:hover:p-4",
+        ])
+        .expect("lower pseudo-element nested selector variants");
+
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+    let util = [&lowered.sheet];
+    let layers = StyleLayers {
+        utilities: &util,
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let grp = tree.add_node(
+        None,
+        NodeFacts::new("div")
+            .with_class("group")
+            .with_states(PseudoStateFlags::HOVER),
+    );
+    let item = tree.add_node(
+        Some(grp),
+        NodeFacts::new("div").with_classes(["before:[.group_&]:p-4", "before:group-hover:p-4"]),
+    );
+    let live_item = tree.add_node(
+        Some(grp),
+        NodeFacts::new("div").with_classes(["[.group_&]:before:p-4"]),
+    );
+    let file_item = tree.add_node(
+        Some(grp),
+        NodeFacts::new("input")
+            .with_classes(["file:hover:p-4"])
+            .with_states(PseudoStateFlags::HOVER),
+    );
+    let tree = Arc::new(tree);
+
+    // `before:[.group_&]:p-4` / `before:group-hover:p-4` 仅保留外层 `::before { content: var(--tw-content); }`，
+    // 内层因 CSS Nesting 1 伪元素剥离而丢弃，不产生 `padding`。
+    let dead_pe = Facts::in_tree(Arc::clone(&tree), item)
+        .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let tr_dead =
+        Resolve::resolve_layers_with_trace(&layers, &dead_pe, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(tr_dead.computed_value("content"), "\"\"");
+    assert_eq!(
+        tr_dead.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::ZERO)
+    );
+
+    // `[.group_&]:before:p-4` 与 `file:hover:p-4` 仍产生有效 `padding: 16px`。
+    let live_pe = Facts::in_tree(Arc::clone(&tree), live_item)
+        .with_pseudo_element(Some(CascadePseudoElement::Before));
+    let tr_live =
+        Resolve::resolve_layers_with_trace(&layers, &live_pe, &Inherited::root(&env), None, &env)
+            .unwrap();
+    assert_eq!(
+        tr_live.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+
+    // `file:hover:p-4` 不经过 `before:`/`after:` 嵌套壳，直接展平为有效单条规则；
+    // `before:[:not(&)]:p-4` 在 CSS Nesting 1 下产出外层 `::before` 与内层活规则 `:not(:is())` 共 2 条规则。
+    assert_eq!(
+        ds.lower_candidates(&["file:hover:p-4"])
+            .expect("lower file:hover:p-4")
+            .sheet
+            .rule_count(),
+        1
+    );
+    assert_eq!(
+        ds.lower_candidates(&["before:[.group_&]:p-4"])
+            .expect("lower before:[.group_&]:p-4")
+            .sheet
+            .rule_count(),
+        1
+    );
+    assert_eq!(
+        ds.lower_candidates(&["before:[:not(&)]:p-4"])
+            .expect("lower before:[:not(&)]:p-4")
+            .sheet
+            .rule_count(),
+        2
+    );
+    let _ = (tree, file_item);
+}

@@ -522,7 +522,7 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
            font-variation-settings: 'wght' 650;
            cursor: col-resize;
            justify-content: left;
-           outline-color: auto;
+           outline-color: rgb(12, 34, 56);
            object-fit: cover;
            box-shadow: 1px 2px 3px 4px rgb(10, 20, 30);
            direction: rtl;
@@ -595,8 +595,11 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
     );
     assert_eq!(p_tr.style.props.cursor, CursorVal::ColResize);
     assert_eq!(p_tr.style.layout.justify_content, AlignVal::Left);
-    assert!(p_tr.style.paint.outline_color_auto);
-    assert_eq!(p_tr.computed_value("outline-color"), "auto");
+    assert_eq!(
+        p_tr.style.paint.outline_color,
+        ColorRgba::new(12, 34, 56, 255)
+    );
+    assert_eq!(p_tr.computed_value("outline-color"), "rgb(12, 34, 56)");
     assert_eq!(p_tr.style.paint.object_fit, ObjectFitVal::Cover);
 
     let inherited_from_p = Inherited::from_parent(&p_tr.style);
@@ -637,7 +640,11 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
         c2_tr.computed_value("box-shadow"),
         "rgb(10, 20, 30) 1px 2px 3px 4px"
     );
-    assert!(c2_tr.style.paint.outline_color_auto);
+    assert_eq!(
+        c2_tr.style.paint.outline_color,
+        ColorRgba::new(12, 34, 56, 255)
+    );
+    assert_eq!(c2_tr.computed_value("outline-color"), "rgb(12, 34, 56)");
 
     let c3_tr = resolve_full_with_sheets(
         &[],

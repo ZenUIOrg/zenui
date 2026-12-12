@@ -17,6 +17,8 @@
 mod at_rule_tokens;
 mod named_colors;
 mod parser_nesting;
+#[cfg(test)]
+mod parser_nesting_tests;
 mod selector_an_plus_b;
 mod value_calc;
 mod value_calc_type;
@@ -32,7 +34,7 @@ pub mod value;
 
 pub use lexer::{MacroToken, MacroTokenKind, ParseError, Span};
 pub use parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
+    LayerOrderDecl, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_css_tokens,
     parse_inline_style, parse_stylesheet,
 };
 pub use selector::{SelectorList, SelectorProfile, Specificity};

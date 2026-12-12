@@ -743,8 +743,8 @@ pub(crate) fn is_valid_physical_longhand(
         | P::BorderLeftColor
         | P::BackgroundColor
         | P::Color
+        | P::OutlineColor
         | P::TextDecorationColor => is_color(v),
-        P::OutlineColor => kw(v, &["auto"]) || is_color(v),
         P::BackgroundImage | P::MaskImage => {
             let items = comma_items(v);
             !items.is_empty()

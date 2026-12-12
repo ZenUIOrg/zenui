@@ -14,7 +14,7 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::property::{CustomPropId, PropertyId};
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
-    validate_syntax_value,
+    contains_root_font_relative_unit, validate_syntax_value,
 };
 use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
 use super::resolve_custom_defer::ThemeResolved;
@@ -31,6 +31,12 @@ use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{ColorSchemePref, MathF64};
 use super::value::Value;
+
+/// 仅非通用语法（`syntax != "*"`）的 `@property` 才在 IACVT 时回退至 `unset`/`initial-value`；
+/// 通用语法（`syntax: "*"`）按 CSS Properties & Values 1 与未注册属性一致，在 IACVT 时成为 guaranteed-invalid。
+pub(super) fn is_typed_registration(def: Option<&RegisteredProperty>) -> bool {
+    def.is_some_and(|d| d.syntax != PropertySyntax::Universal)
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum SlotState {
@@ -57,6 +63,8 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) winning_source_raw: BTreeMap<CustomPropId, (String, bool)>,
     /// 已在 Tarjan SCC 或 Pass 5 延迟循环检测中永久失效的属性集合，后续脏集重算不得复活。
     pub(super) cycle_broken: BTreeSet<CustomPropId>,
+    /// 源自纯主题层且已破环的属性集合，刷新 `resolved_theme` 时保持失效不复活。
+    pub(super) theme_cycle_broken: BTreeSet<CustomPropId>,
     pub(super) missing_theme_causes: BTreeMap<CustomPropId, String>,
     /// 需要按最终 `color-scheme` 重算的已注册自定义属性 ID 集合（仅存 ID，绝不缓存过期串）。
     pub(super) deferred_color_scheme: BTreeSet<CustomPropId>,
@@ -97,6 +105,7 @@ impl<'a> CustomResolver<'a> {
             winner_layers: BTreeMap::new(),
             winning_source_raw: BTreeMap::new(),
             cycle_broken: BTreeSet::new(),
+            theme_cycle_broken: BTreeSet::new(),
             missing_theme_causes: BTreeMap::new(),
             deferred_color_scheme: BTreeSet::new(),
             deferred_font_rel: BTreeSet::new(),
@@ -773,13 +782,13 @@ impl<'a> CustomResolver<'a> {
     ) {
         self.clear_deferred(id);
         let def = self.prop_defs.get(&id).cloned();
-        let fallback = if from_theme {
-            self.resolve_initial_value(id, def.as_ref())
-        } else if def.is_some() {
-            self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)
-        } else {
+        let fallback = if !is_typed_registration(def.as_ref()) {
             self.font_size_custom_unscaled.remove(&id);
             CustomPropValue::GuaranteedInvalid
+        } else if from_theme {
+            self.resolve_initial_value(id, def.as_ref())
+        } else {
+            self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)
         };
         if let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
@@ -798,13 +807,13 @@ impl<'a> CustomResolver<'a> {
         from_theme: bool,
     ) -> (CustomPropValue, bool) {
         let fallback_on_err = |this: &mut Self| -> CustomPropValue {
-            if from_theme {
-                this.resolve_initial_value(id, def)
-            } else if def.is_some() {
-                this.resolve_unset_value(id, def, override_calc, override_color)
-            } else {
+            if !is_typed_registration(def) {
                 this.font_size_custom_unscaled.remove(&id);
                 CustomPropValue::GuaranteedInvalid
+            } else if from_theme {
+                this.resolve_initial_value(id, def)
+            } else {
+                this.resolve_unset_value(id, def, override_calc, override_color)
             }
         };
         let expanded = expand_attr_in_text(raw, self.facts);
@@ -816,14 +825,14 @@ impl<'a> CustomResolver<'a> {
         {
             let needs_lh = contains_lh_unit(&substituted)
                 || (self.facts.is_root() && contains_rlh_unit(&substituted));
+            let needs_font_rel = contains_font_relative_unit(&substituted)
+                || (self.facts.is_root() && contains_root_font_relative_unit(&substituted));
             if let (Some(calc), Some(color)) = (override_calc, override_color) {
                 return match validate_syntax_value(&d.syntax, &substituted, calc, color) {
                     Some(typed) => {
                         if !self.line_height_finalized && needs_lh {
                             self.deferred_lh_rel.insert(id);
-                        } else if !self.font_size_finalized
-                            && contains_font_relative_unit(&substituted)
-                        {
+                        } else if !self.font_size_finalized && needs_font_rel {
                             self.deferred_font_rel.insert(id);
                         }
                         self.update_font_size_unscaled(
@@ -848,7 +857,7 @@ impl<'a> CustomResolver<'a> {
             }
             if !self.line_height_finalized && needs_lh {
                 self.deferred_lh_rel.insert(id);
-            } else if !self.font_size_finalized && contains_font_relative_unit(&substituted) {
+            } else if !self.font_size_finalized && needs_font_rel {
                 self.deferred_font_rel.insert(id);
             }
             self.update_font_size_unscaled(id, &preliminary, raw, Some(d), None, None);
@@ -953,7 +962,7 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
-    fn lookup_isolated_theme_state(&self, name: &str) -> CustomLookup {
+    pub(super) fn lookup_isolated_theme_state(&self, name: &str) -> CustomLookup {
         let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
@@ -1049,10 +1058,13 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(super) fn default_typed_calc(&self) -> CalcContext {
-        let root_fs = self.env.scaled_root_font_size().to_f64_px();
+        let root_fs = self.inherited.root_font_size_px.map_or_else(
+            || self.env.scaled_root_font_size().to_f64_px(),
+            MathF64::to_f64,
+        );
         CalcContext {
             root_font_size_px: root_fs,
-            elem_font_size_px: root_fs,
+            elem_font_size_px: self.inherited.font_size.to_f64_px(),
             root_line_height_px: self
                 .inherited
                 .root_line_height_px
