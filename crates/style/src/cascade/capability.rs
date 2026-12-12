@@ -17,6 +17,7 @@ use zenui_css::parser::{
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
     SelectorList, SelectorProfile, SimpleSelector, ZENUI_ELEMENTS, parse_selector_list,
+    parse_selector_list_unforgiving,
 };
 use zenui_css::value::CssValue;
 
@@ -186,10 +187,12 @@ impl CapabilityMatrix {
                 reason: "pseudo-element boxes and painting are scheduled for step S03",
                 suggestion: Some("render an explicit child element until S03 lands"),
             },
-            PseudoElement::Other(_) => CapabilityStatus::Unsupported {
-                reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
-                suggestion: "use an explicit child element or slot",
-            },
+            PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
+                CapabilityStatus::Unsupported {
+                    reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
+                    suggestion: "use an explicit child element or slot",
+                }
+            }
         }
     }
 
@@ -387,7 +390,11 @@ impl CapabilityMatrix {
             } else {
                 SelectorProfile::Restricted
             };
-        let list = parse_selector_list(selector, profile).map_err(|_| {
+        let list = match self.profile {
+            CapabilityProfile::Current => parse_selector_list_unforgiving(selector, profile),
+            CapabilityProfile::FullCascade => parse_selector_list(selector, profile),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 selector,
                 CapabilityStatus::Unsupported {
@@ -467,10 +474,10 @@ impl CapabilityMatrix {
 
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
     pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
-        let sel_profile = match self.profile {
-            CapabilityProfile::Current => SelectorProfile::Restricted,
-            CapabilityProfile::FullCascade => SelectorProfile::FullCascade,
-        };
+        if self.profile == CapabilityProfile::FullCascade {
+            return super::matcher_conditions::eval_supports_condition(cond, self);
+        }
+        let sel_profile = SelectorProfile::Restricted;
         cond.evaluate(
             &|prop, val| {
                 // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
@@ -575,6 +582,8 @@ impl CapabilityMatrix {
                     PseudoElement::Placeholder => "::placeholder".to_owned(),
                     PseudoElement::Selection => "::selection".to_owned(),
                     PseudoElement::Other(other) => format!("::{other}"),
+                    PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
+                    PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
                 };
                 return Err(CapabilityError::new(name, status));
             }
@@ -582,7 +591,11 @@ impl CapabilityMatrix {
         for simple in &compound.simples {
             if let SimpleSelector::PseudoClass(pc) = simple {
                 match pc {
-                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::NthChildOf(_, list)
+                    | PseudoClass::NthLastChildOf(_, list) => {
                         for inner in list {
                             self.check_complex_selector(inner)?;
                         }
@@ -610,7 +623,27 @@ impl CapabilityMatrix {
                             },
                         ));
                     }
-                    PseudoClass::Host => {
+                    PseudoClass::Vendor(name) => {
+                        return Err(CapabilityError::new(
+                            format!(":{name}"),
+                            CapabilityStatus::Unsupported {
+                                reason: "browser vendor pseudo-classes do not apply to native desktop widgets",
+                                suggestion: "use standard supported pseudo-classes or `data-*` attributes",
+                            },
+                        ));
+                    }
+                    PseudoClass::Lang(_) => {
+                        return Err(CapabilityError::new(
+                            ":lang(...)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`:lang(...)` selector matching is outside ZenUI's restricted selector profile",
+                                suggestion: "use explicit `data-*` attributes or `[lang=...]`",
+                            },
+                        ));
+                    }
+                    PseudoClass::Host
+                    | PseudoClass::HostSelector(_)
+                    | PseudoClass::HostContext(_) => {
                         return Err(CapabilityError::new(
                             ":host",
                             CapabilityStatus::Unsupported {
@@ -721,7 +754,9 @@ impl CapabilityMatrix {
                     },
                 ))
             }
-            ParsedRule::Property { rule, conditions } => {
+            ParsedRule::Property {
+                rule, conditions, ..
+            } => {
                 for cond in conditions {
                     check_rule_condition(cond)?;
                 }
@@ -738,7 +773,6 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
-    #[cfg(test)]
     pub(crate) fn check_and_prune_sheet(
         self,
         sheet: &mut ParsedSheet,
@@ -825,6 +859,15 @@ fn check_restricted_compound_structure(
                         }
                         check_restricted_complex_structure(item, raw_label, in_has)?;
                     }
+                }
+                PseudoClass::NthChildOf(_, _) | PseudoClass::NthLastChildOf(_, _) => {
+                    return Err(CapabilityError::new(
+                        raw_label,
+                        CapabilityStatus::Unsupported {
+                            reason: "`:nth-child(… of …)` is outside ZenUI's restricted selector profile",
+                            suggestion: "use plain `:nth-child(An+B)` or class hooks in S01",
+                        },
+                    ));
                 }
                 PseudoClass::Has(rels) => {
                     if in_has {
@@ -1063,6 +1106,18 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "extended flex/grid alignment properties land in step S02",
             suggestion: Some("use `align-items`, `align-self`, or `justify-content` in S01"),
         },
+        P::InlineSize
+        | P::BlockSize
+        | P::MinInlineSize
+        | P::MaxInlineSize
+        | P::MinBlockSize
+        | P::MaxBlockSize
+        | P::OverflowInline
+        | P::OverflowBlock => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "logical sizing and overflow properties land with the S02 box model",
+            suggestion: Some("use `width`/`height` and `overflow-x`/`overflow-y` in S01"),
+        },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
         P::BorderStartRadius
@@ -1233,6 +1288,8 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::ScrollbarColor
         | P::ScrollbarGutter
         | P::OverscrollBehavior
+        | P::OverscrollBehaviorInline
+        | P::OverscrollBehaviorBlock
         | P::OverscrollBehaviorX
         | P::OverscrollBehaviorY
         | P::ScrollBehavior => CapabilityStatus::Deferred {

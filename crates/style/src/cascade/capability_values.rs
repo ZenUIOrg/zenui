@@ -4,7 +4,7 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CssColor, CssValue, ListSeparator};
+use zenui_css::value::{CssColor, CssValue, CssWideKeyword, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
@@ -130,6 +130,22 @@ pub(super) fn check_property_value(
     // `animation` 对 `var(...)` 只放行 `--animate-spin` 与 `--animate-pulse`，因此先处理。
     if matches!(prop, StandardProperty::Animation) {
         return check_s01_animation(value, raw_value);
+    }
+    // CSS Display 3 规定 `display` 初始值为 `inline`，在 S01 中明确不受支持；
+    // 禁止 `display: initial` / `display: unset` 借宽关键字快路径绕过 S01 `display` 准入门禁。
+    if prop == StandardProperty::Display
+        && matches!(
+            value,
+            CssValue::Wide(CssWideKeyword::Initial | CssWideKeyword::Unset)
+        )
+    {
+        return Err(CapabilityError {
+            target: prop_name.to_owned(),
+            status: CapabilityStatus::Unsupported {
+                reason: "CSS initial `display` is `inline`, which is unsupported in ZenUI S01; `display: initial` and `display: unset` cannot bypass the S01 display gate",
+                suggestion: "use `display: flex`, `display: grid`, or `display: none`",
+            },
+        });
     }
     // 按 CSS Custom Properties 1 与 parse/resolve 阶段分离契约：
     // 任意 `var(--name[, fallback])` 在解析期均保留为符号引用（即使 fallback 为任意 `<declaration-value>`），
@@ -400,14 +416,14 @@ pub(super) fn check_property_value(
             }
         }
         P::OutlineColor => {
-            if is_color_value(value) || matches!(as_ident_lower(value).as_deref(), Some("auto")) {
+            if is_color_value(value) {
                 Ok(())
             } else {
                 Err(unsupported(
                     prop_name,
                     raw_value,
-                    "expected a single CSS color value or `auto`",
-                    "use `auto`, a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
+                    "expected a single CSS color value",
+                    "use a hex/named/oklch/rgb/hsl/`color-mix()` color, `currentColor`, or `var(--...)`",
                 ))
             }
         }

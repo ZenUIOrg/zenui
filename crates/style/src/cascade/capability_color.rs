@@ -2,7 +2,7 @@
 
 use zenui_css::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
-    check_color_mix_nfa, check_color_space_nfa,
+    check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
 };
 
 use super::capability_calc::{
@@ -61,6 +61,10 @@ fn value_has_non_finite_calc(v: &CssValue) -> bool {
     match v {
         CssValue::Var { .. } => false,
         CssValue::Calc(expr) => calc_is_const_non_finite(expr),
+        CssValue::Ident(id) => matches!(
+            id.to_ascii_lowercase().as_str(),
+            "nan" | "infinity" | "-infinity"
+        ),
         CssValue::List { items, .. } => items.iter().any(value_has_non_finite_calc),
         CssValue::Function { args, .. } => args.iter().any(value_has_non_finite_calc),
         CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
@@ -186,6 +190,11 @@ fn is_valid_color_slot_token(
         }
         return rel_keywords.is_some_and(|kws| kws.contains(&kw.as_str()));
     }
+    if let CssValue::Function { name, args } = v
+        && let Some(kws) = rel_keywords
+    {
+        return check_relative_color_math_fn(name, args, slot, kws);
+    }
     match slot {
         ColorChannelSlot::NumPct => is_color_num_pct_channel(v),
         ColorChannelSlot::AngleNum => is_color_angle_num_channel(v),
@@ -218,6 +227,25 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
         }
     }
     true
+}
+
+fn collect_color_axis_idents(v: &CssValue, saw_rgb: &mut bool, saw_xyz: &mut bool) {
+    match v {
+        CssValue::Ident(id) => match id.to_ascii_lowercase().as_str() {
+            "r" | "g" | "b" => *saw_rgb = true,
+            "x" | "y" | "z" => *saw_xyz = true,
+            _ => {}
+        },
+        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+            for arg in args {
+                collect_color_axis_idents(arg, saw_rgb, saw_xyz);
+            }
+        }
+        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+            collect_color_axis_idents(inner, saw_rgb, saw_xyz);
+        }
+        _ => {}
+    }
 }
 
 fn color_fn_space_spec(s: &CssValue) -> Option<ColorFnSpec> {
@@ -377,11 +405,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
             let mut saw_rgb = false;
             let mut saw_xyz = false;
             for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
-                match as_ident_lower(tok).as_deref() {
-                    Some("r" | "g" | "b") => saw_rgb = true,
-                    Some("x" | "y" | "z") => saw_xyz = true,
-                    _ => {}
-                }
+                collect_color_axis_idents(tok, &mut saw_rgb, &mut saw_xyz);
             }
             if saw_rgb && saw_xyz {
                 return false;
@@ -432,11 +456,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
                 let mut saw_rgb = false;
                 let mut saw_xyz = false;
                 for tok in channels.iter().chain(after_slash.into_iter().flatten()) {
-                    match as_ident_lower(tok).as_deref() {
-                        Some("r" | "g" | "b") => saw_rgb = true,
-                        Some("x" | "y" | "z") => saw_xyz = true,
-                        _ => {}
-                    }
+                    collect_color_axis_idents(tok, &mut saw_rgb, &mut saw_xyz);
                 }
                 if saw_rgb && saw_xyz {
                     return false;

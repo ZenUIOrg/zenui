@@ -52,10 +52,8 @@ pub struct CompiledEmission {
 
 /// 单条解析并展开后的 Tailwind 候选（1:N 发射模型）。
 ///
-/// S01 PR 1 产出候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
+/// 提供候选的只读 [`Candidate`] 视图（含变体链与 `!important`）与全部独立规则发射；
 /// 字段封装为私有并经只读访问器暴露，保证公开视图与内部下沉 at-rule / 主题阈值快照始终一致。
-/// 将变体链下沉为完整 `ParsedRule` 选择器与 `@media`/`@container`/`@supports` 条件的级联装配
-/// 属于 S01 后续 `resolve` 集成阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCandidate {
     /// 原始候选类名。
@@ -64,20 +62,30 @@ pub struct CompiledCandidate {
     candidate: Candidate,
     /// 本候选展开出的全部独立发射（若 `@supports` 变体静态裁剪为死分支，则为空）。
     emissions: Vec<CompiledEmission>,
+    /// 与 `emissions` 逐项对应：标记该条发射是否由 `before:`/`after:` 变体合成注入了
+    /// 非 `!important` 的 `content: var(--tw-content)`（供下沉层在真实伪元素嵌套层重放）。
+    injected_pseudo_content: Vec<bool>,
     /// 编译期从设计系统主题与下沉管线快照的命名断点、容器查询阈值与按 `Variant` 键控的 at-rule 快照，
     /// 供 `check_capability` / `supports_active` 闭默认校验。
     resolved_thresholds: ResolvedVariantThresholds,
 }
 
+pub(crate) struct CollectedEmissions {
+    pub(crate) ordered: Vec<OrderedEmission>,
+    pub(crate) injected_pseudo_content: Vec<bool>,
+    pub(crate) thresholds: HashMap<String, ResolvedVariantThresholds>,
+    pub(crate) unknown: Vec<String>,
+}
+
 /// 跨候选全局排序后的一条独立规则发射（对应 Tailwind 4.3.5 `compileCandidates` 的输出项）。
 ///
-/// PR 2 级联下沉阶段直接按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
+/// 级联下沉模块按此顺序逐条消费，保证多发射候选与其他候选之间的精确交错级联顺序。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderedEmission {
     /// 所属原始候选类名。
     pub raw: String,
-    /// 变体链（按书写顺序，从外到内；PR 2 级联下沉包裹选择器/at-rule 时须按 `.iter().rev()` 自内向外应用，
-    /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，须按 `applyVariant -> not -> 主题展开` 顺序下沉）。
+    /// 变体链（按书写顺序，从外到内；下沉模块按 `variants.iter()` 顺序逐层改写/包裹 AST 节点，
+    /// 其中外层带 `not-*` 的条件 at-rule 变体保留原始已解析形态，按 `applyVariant -> not -> 主题展开` 顺序下沉）。
     pub variants: Vec<Variant>,
     /// 是否携带 `!important`。
     pub important: bool,
@@ -397,7 +405,9 @@ fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) ->
             zenui_css::selector::SimpleSelector::PseudoClass(
                 zenui_css::selector::PseudoClass::Is(items)
                 | zenui_css::selector::PseudoClass::Where(items)
-                | zenui_css::selector::PseudoClass::Not(items),
+                | zenui_css::selector::PseudoClass::Not(items)
+                | zenui_css::selector::PseudoClass::NthChildOf(_, items)
+                | zenui_css::selector::PseudoClass::NthLastChildOf(_, items),
             ) => items.iter().any(|sel| {
                 compound_has_pe(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_pe(c))
             }),
@@ -407,6 +417,10 @@ fn selector_list_has_pseudo_element(list: &zenui_css::selector::SelectorList) ->
                 compound_has_pe(&rel.selector.head)
                     || rel.selector.tail.iter().any(|(_, c)| compound_has_pe(c))
             }),
+            zenui_css::selector::SimpleSelector::PseudoClass(
+                zenui_css::selector::PseudoClass::HostSelector(inner)
+                | zenui_css::selector::PseudoClass::HostContext(inner),
+            ) => compound_has_pe(inner),
             _ => false,
         })
     }
@@ -946,7 +960,7 @@ impl DesignSystem {
     /// 与 Tailwind 4.3.5 `compileAstNodes` 一致：每条发射分别先按工具主体计算 `property_sort`，
     /// 再应用 `!important`（跳过 `AtRoot`）。
     ///
-    /// 对 `before:`/`after:` 变体，在 PR 1 扁平发射模型中将 `@property --tw-content` 与非
+    /// 对 `before:`/`after:` 变体，在扁平发射模型中将 `@property --tw-content` 与非
     /// `!important` 的 `content: var(--tw-content)` 提升去重（若主体已显式携带相同节点则不重复插
     /// 入，而 `before:content-["x"]!` 保留非 `!important` 的变体 `content` 与 `!important` 主体
     /// 声明两条记录）。
@@ -983,6 +997,7 @@ impl DesignSystem {
             )
         });
         let mut emissions = Vec::with_capacity(raw_emissions.len());
+        let mut injected_pseudo_content = Vec::with_capacity(raw_emissions.len());
         for raw_em in raw_emissions {
             if raw_em.nodes.is_empty() {
                 continue;
@@ -992,6 +1007,7 @@ impl DesignSystem {
             if candidate.important {
                 mark_nodes_important(&mut nodes);
             }
+            let mut injected = false;
             if has_before_or_after {
                 if !ast_registers_tw_property(&nodes, "--tw-content") {
                     nodes.insert(0, crate::properties::at_root_properties(&["--tw-content"]));
@@ -1002,6 +1018,7 @@ impl DesignSystem {
                         .position(|n| !matches!(n, AstNode::AtRoot { .. }))
                         .unwrap_or(nodes.len());
                     nodes.insert(insert_at, AstNode::decl("content", "var(--tw-content)"));
+                    injected = true;
                 }
             }
             emissions.push(CompiledEmission {
@@ -1009,6 +1026,7 @@ impl DesignSystem {
                 nodes,
                 property_sort,
             });
+            injected_pseudo_content.push(injected);
         }
         if emissions.is_empty() {
             return None;
@@ -1022,6 +1040,7 @@ impl DesignSystem {
             raw: raw.to_owned(),
             candidate,
             emissions,
+            injected_pseudo_content,
             resolved_thresholds,
         })
     }
@@ -1048,21 +1067,34 @@ impl DesignSystem {
         if matrix.profile() == CapabilityProfile::Current {
             if !compiled.supports_active(matrix) {
                 compiled.emissions.clear();
+                compiled.injected_pseudo_content.clear();
             } else {
-                for emission in &mut compiled.emissions {
+                let mut kept_em = Vec::with_capacity(compiled.emissions.len());
+                let mut kept_inj = Vec::with_capacity(compiled.injected_pseudo_content.len());
+                for (mut emission, injected) in compiled
+                    .emissions
+                    .into_iter()
+                    .zip(compiled.injected_pseudo_content)
+                {
                     prune_inactive_supports_ast(&mut emission.nodes, matrix);
+                    if !emission.nodes.is_empty() {
+                        kept_em.push(emission);
+                        kept_inj.push(injected);
+                    }
                 }
-                compiled.emissions.retain(|e| !e.nodes.is_empty());
+                compiled.emissions = kept_em;
+                compiled.injected_pseudo_content = kept_inj;
             }
         }
         Ok(Some(compiled))
     }
 
-    /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`）。
-    fn sort_compiled_emissions(
+    /// 内部共享的整表全局发射排序实现（对应 Tailwind 4.3.5 `compileCandidates`），
+    /// 同时保留每条发射是否合成注入 `content: var(--tw-content)` 的平行标志位。
+    fn sort_compiled_emissions_with_flags(
         &mut self,
         compiled_list: Vec<CompiledCandidate>,
-    ) -> Vec<OrderedEmission> {
+    ) -> (Vec<OrderedEmission>, Vec<bool>) {
         // 与 `variant-mask` 判定表一致：仅当有效去重候选数 > 1 时查 variantOrderMap。
         let variant_order_map: Option<HashMap<String, usize>> = if compiled_list.len() > 1 {
             Some(self.ensure_variant_order().raw_order.clone())
@@ -1070,7 +1102,7 @@ impl DesignSystem {
             None
         };
 
-        let mut ordered = Vec::new();
+        let mut pairs: Vec<(OrderedEmission, bool)> = Vec::new();
         for compiled in compiled_list {
             let mut mask = VariantMask::empty();
             if let Some(ref map) = variant_order_map {
@@ -1081,24 +1113,38 @@ impl DesignSystem {
                     }
                 }
             }
-            for emission in compiled.emissions {
+            for (emission, injected) in compiled
+                .emissions
+                .into_iter()
+                .zip(compiled.injected_pseudo_content)
+            {
                 let sort_key = RuleSortKey {
                     variant_mask: mask.clone(),
                     properties: emission.property_sort,
                     candidate: compiled.raw.clone(),
                 };
-                ordered.push(OrderedEmission {
-                    raw: compiled.raw.clone(),
-                    variants: compiled.candidate.variants.clone(),
-                    important: compiled.candidate.important,
-                    root: emission.root,
-                    sort_key,
-                    nodes: emission.nodes,
-                });
+                pairs.push((
+                    OrderedEmission {
+                        raw: compiled.raw.clone(),
+                        variants: compiled.candidate.variants.clone(),
+                        important: compiled.candidate.important,
+                        root: emission.root,
+                        sort_key,
+                        nodes: emission.nodes,
+                    },
+                    injected,
+                ));
             }
         }
-        ordered.sort_by(|a, z| compare_rule_sort(&a.sort_key, &z.sort_key));
-        ordered
+        pairs.sort_by(|(a, _), (z, _)| compare_rule_sort(&a.sort_key, &z.sort_key));
+        pairs.into_iter().unzip()
+    }
+
+    fn sort_compiled_emissions(
+        &mut self,
+        compiled_list: Vec<CompiledCandidate>,
+    ) -> Vec<OrderedEmission> {
+        self.sort_compiled_emissions_with_flags(compiled_list).0
     }
 
     /// 编译一组候选类名并按 Tailwind 4.3.5 `compileCandidates` 规则做发射级全局排序。
@@ -1161,6 +1207,48 @@ impl DesignSystem {
             .iter()
             .map(|&raw| (raw.to_owned(), ranks.get(raw).copied()))
             .collect()
+    }
+
+    /// 供下沉桥接模块复用：收集去重后的有序发射、对应变体阈值快照与未知类名列表。
+    pub(crate) fn collect_sorted_emissions_with_thresholds(
+        &mut self,
+        classes: &[&str],
+        matrix: Option<CapabilityMatrix>,
+    ) -> Result<CollectedEmissions, CapabilityError> {
+        let mut seen = std::collections::HashSet::with_capacity(classes.len());
+        let mut compiled_list = Vec::new();
+        let mut thresholds = HashMap::new();
+        let mut unknown = Vec::new();
+        for &raw in classes {
+            if !seen.insert(raw) {
+                continue;
+            }
+            let compiled = match matrix {
+                Some(m) => self.compile_checked(raw, m)?,
+                None => self.compile_candidate(raw),
+            };
+            match compiled {
+                Some(c) => {
+                    if !c.emissions.is_empty() {
+                        thresholds.insert(c.raw.clone(), c.resolved_thresholds.clone());
+                        compiled_list.push(c);
+                    }
+                }
+                None => unknown.push(raw.to_owned()),
+            }
+        }
+        let (ordered, injected_pseudo_content) =
+            self.sort_compiled_emissions_with_flags(compiled_list);
+        Ok(CollectedEmissions {
+            ordered,
+            injected_pseudo_content,
+            thresholds,
+            unknown,
+        })
+    }
+
+    pub(crate) fn theme_lookup(&self) -> &ThemeLookup {
+        &self.theme
     }
 
     #[cfg(test)]

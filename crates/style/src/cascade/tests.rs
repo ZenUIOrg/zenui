@@ -21,9 +21,19 @@ where
 
 #[test]
 fn stages_read_only_what_the_contract_allows() {
-    assert_contract::<Parse, ParseInput<'static>, Sheet, ReadsNothing>();
-    assert_contract::<Compose, ComposeInput, StyleSet, ReadsNothing>();
-    assert_contract::<Resolve, ResolveInput<'static>, ComputedStyle, ReadsThemeAndEnvironment>();
+    assert_contract::<
+        Parse,
+        ParseInput<'static>,
+        Result<CompiledSheet, SheetParseError>,
+        ReadsNothing,
+    >();
+    assert_contract::<Compose, ComposeInput, Result<StyleSet, StyleSetInternError>, ReadsNothing>();
+    assert_contract::<
+        Resolve,
+        ResolveInput<'static>,
+        Result<ComputedStyle, ResolveError>,
+        ReadsThemeAndEnvironment,
+    >();
     assert_contract::<Animate, AnimateInput<'static>, ComputedStyle, ReadsClock>();
 }
 
@@ -142,36 +152,41 @@ fn style_sets_intern_by_content_and_compare_by_handle() {
             .with_caller(&CALLER)
             .into_parts()
     };
-    let first = StyleSet::intern(parts());
-    let second = StyleSet::intern(parts());
+    let first = StyleSet::try_intern(parts()).unwrap();
+    let second = StyleSet::try_intern(parts()).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.parts(), parts());
 
-    let with_extra = StyleSet::intern(
+    let with_extra = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&SCOPE)
             .with_caller(&CALLER)
             .with_caller(&OTHER)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_ne!(first, with_extra);
     assert_eq!(with_extra.parts().utilities().len(), 2);
 
     // 同一原点内的重复 sheet 只留一份；跨原点不合并。
-    let duplicated = StyleSet::intern(
+    let duplicated = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&SCOPE)
             .with_scope(&SCOPE)
             .with_caller(&SCOPE)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_eq!(duplicated.parts().components(), [SheetRef::new(&SCOPE)]);
     assert_eq!(duplicated.parts().utilities(), [SheetRef::new(&SCOPE)]);
 
     assert!(StyleSet::EMPTY.is_empty());
-    assert_eq!(StyleSet::intern(StyleSetParts::new()), StyleSet::EMPTY);
+    assert_eq!(
+        StyleSet::try_intern(StyleSetParts::new()).unwrap(),
+        StyleSet::EMPTY
+    );
     assert!(!first.is_empty());
-    assert_eq!(Compose::run(ComposeInput::new()), StyleSet::EMPTY);
+    assert_eq!(Compose::run(ComposeInput::new()).unwrap(), StyleSet::EMPTY);
 }
 
 #[test]
@@ -195,30 +210,15 @@ fn sheet_refs_compare_by_identity_not_by_hook_list() {
 }
 
 #[test]
-fn class_token_sheets_intern_by_content() {
-    let first = Sheet::interned_class_tokens(&["flex", "gap-3"]);
-    let second = Sheet::interned_class_tokens(&["flex", "gap-3"]);
-    let other = Sheet::interned_class_tokens(&["flex"]);
-    assert!(std::ptr::eq(first, second));
-    assert!(!std::ptr::eq(first, other));
-    assert_eq!(first.tokens(), Some(&["flex", "gap-3"][..]));
-    assert_eq!(SheetRef::new(first), SheetRef::new(second));
-    assert_ne!(SheetRef::new(first), SheetRef::new(other));
-    // 当前的限制：驻留按书写顺序比较，顺序不同就是两张表；步骤 1 的规范化
-    // 会消除这个差别。
-    let reordered = Sheet::interned_class_tokens(&["gap-3", "flex"]);
-    assert!(!std::ptr::eq(first, reordered));
-}
-
-#[test]
 fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
     static COPY: Sheet = Sheet::scope(&["card", "row"]);
-    let set = StyleSet::intern(
+    let set = StyleSet::try_intern(
         ComposeInput::new()
             .with_scope(&COPY)
             .with_scope(&SCOPE)
             .into_parts(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         set.parts().components(),
         [SheetRef::new(&COPY), SheetRef::new(&SCOPE)],
@@ -227,9 +227,9 @@ fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
 
 #[test]
 fn resolve_and_animate_inputs_expose_the_contract_fields() {
-    let facts = Facts { _private: () };
-    let inherited = Inherited { _private: () };
-    let environment = Environment { _private: () };
+    let facts = Facts::default();
+    let environment = Environment::default();
+    let inherited = Inherited::root(&environment);
     let resolve = ResolveInput::new(
         StyleSet::EMPTY,
         &facts,
@@ -243,8 +243,8 @@ fn resolve_and_animate_inputs_expose_the_contract_fields() {
     assert!(std::ptr::eq(resolve.inherited(), &inherited));
     assert!(std::ptr::eq(resolve.environment(), &environment));
 
-    let from = ComputedStyle { _private: () };
-    let to = ComputedStyle { _private: () };
+    let from = ComputedStyle::initial();
+    let to = ComputedStyle::initial();
     let animate = AnimateInput::new(&from, &to, Clock::from_millis(16));
     assert!(std::ptr::eq(animate.from(), &from));
     assert!(std::ptr::eq(animate.to(), &to));

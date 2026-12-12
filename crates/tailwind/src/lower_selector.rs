@@ -1,0 +1,395 @@
+//! Tailwind 下沉阶段的选择器拼接、`&` 代换与死分支裁剪辅助。
+
+use zenui_css::selector::{
+    ComplexSelector, CompoundSelector, PseudoClass, SelectorProfile, SimpleSelector,
+    parse_selector_list,
+};
+use zenui_style::cascade::SheetParseError;
+
+/// 单个下沉选择器文本允许的最大字节上限，防止重复多 `&` 任意变体叠加造成指数内存爆炸。
+pub(crate) const MAX_LOWERED_SELECTOR_BYTES: usize = 16_384;
+
+/// 按 CSS Nesting Level 1 语义逐逗号分支组合外层选择器 `outer` 与嵌套选择器 `nested`：
+/// - 含未引用 `&` 的分支把 `&` 替换为 `outer`（多分支/组合符外层按需包 `:is(...)`）；
+/// - 不含 `&` 的分支按隐式后代（或前导组合符）前置 `outer`（多分支外层包 `:is(outer)`），
+///   避免如 `[.a,&]:p-4`、`[&_p,.a]:m-2`、`before:[.a,.b:not(&)]:p-4` 泄漏未限定作用域的裸全局 `.a`。
+pub(crate) fn combine_nested_selector(
+    outer: &str,
+    nested: &str,
+) -> Result<String, SheetParseError> {
+    let outer_has_comma = has_top_level_comma(outer);
+    let raw_branches = crate::candidate::split_top_level(nested, ',');
+    let mut combined_branches = Vec::with_capacity(raw_branches.len());
+    let mut total_bytes = 0usize;
+
+    for raw_branch in raw_branches {
+        let branch = raw_branch.trim();
+        if branch.is_empty() {
+            continue;
+        }
+        let part = if crate::candidate::has_unquoted_amp(branch) {
+            substitute_amp_checked(branch, outer)?
+        } else if outer_has_comma {
+            let needed = outer.len() + branch.len() + 6;
+            if needed > MAX_LOWERED_SELECTOR_BYTES {
+                return Err(SheetParseError::Parse(format!(
+                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                )));
+            }
+            format!(":is({outer}) {branch}")
+        } else {
+            let needed = outer.len() + branch.len() + 1;
+            if needed > MAX_LOWERED_SELECTOR_BYTES {
+                return Err(SheetParseError::Parse(format!(
+                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                )));
+            }
+            format!("{outer} {branch}")
+        };
+        if !combined_branches.is_empty() {
+            total_bytes = total_bytes.saturating_add(2);
+        }
+        total_bytes = total_bytes.saturating_add(part.len());
+        if total_bytes > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        combined_branches.push(part);
+    }
+
+    Ok(combined_branches.join(", "))
+}
+
+fn is_dead_complex_selector(sel: &ComplexSelector) -> bool {
+    compound_is_dead(&sel.head) || sel.tail.iter().any(|(_, c)| compound_is_dead(c))
+}
+
+fn compound_is_dead(comp: &CompoundSelector) -> bool {
+    comp.simples.iter().any(|s| match s {
+        SimpleSelector::PseudoClass(
+            PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::NthChildOf(_, list)
+            | PseudoClass::NthLastChildOf(_, list),
+        ) => list.is_empty() || list.iter().all(is_dead_complex_selector),
+        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+            rels.is_empty() || rels.iter().all(|r| is_dead_complex_selector(&r.selector))
+        }
+        _ => false,
+    })
+}
+
+/// 逐顶层逗号分支校验并剪除因伪元素嵌套展开为空 `:is()` 而恒不匹配的死分支。
+/// 若全部分支非法或恒不匹配则返回 `None`；否则返回拼接后的合法活选择器串。
+pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
+    let raw_branches = crate::candidate::split_top_level(selector, ',');
+    let mut live_branches = Vec::with_capacity(raw_branches.len());
+    for raw_branch in raw_branches {
+        let branch = raw_branch.trim();
+        if branch.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_selector_list(branch, SelectorProfile::FullCascade) else {
+            return None;
+        };
+        if parsed
+            .selectors
+            .iter()
+            .any(|sel| !is_dead_complex_selector(sel))
+        {
+            live_branches.push(branch);
+        }
+    }
+    if live_branches.is_empty() {
+        return None;
+    }
+    let joined = live_branches.join(", ");
+    parse_selector_list(&joined, SelectorProfile::FullCascade)
+        .ok()
+        .map(|_| joined)
+}
+
+/// 判定选择器串在顶层（括号、方括号与引号外）是否包含逗号分隔的多个选择器。
+pub(crate) fn has_top_level_comma(selector: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in selector.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 判定选择器串在引号与转义之外是否包含伪元素双冒号 `::`。
+pub(crate) fn has_unquoted_double_colon(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 判定选择器串在顶层（括号、方括号与引号外）是否包含组合符（空白、`>`、`+`、`~`）。
+pub(crate) fn has_top_level_combinator(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 将模板选择器中引号外的 `&` 替换为 `replacement`（保留引号内字面 `&`）；
+/// 按 CSS Nesting Level 1 语义：当 `replacement` 含顶层逗号，或含顶层组合符且 `&` 不在顶层分支起始位置时，
+/// 将 `replacement` 包裹为 `:is(...)` 以保持分组、绑定对象与优先级一致；
+/// 输出字节数超过 [`MAX_LOWERED_SELECTOR_BYTES`] 时立即返回错误以防止指数展开 OOM。
+pub(crate) fn substitute_amp_checked(
+    template: &str,
+    replacement: &str,
+) -> Result<String, SheetParseError> {
+    if !template.contains('&') {
+        if template.len() > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        return Ok(template.to_owned());
+    }
+    if template.trim() == "&" {
+        if replacement.len() > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        return Ok(replacement.to_owned());
+    }
+    let has_comma = has_top_level_comma(replacement);
+    let has_comb = !has_comma && has_top_level_combinator(replacement);
+    let wrapped = if has_comma || has_comb {
+        Some(format!(":is({replacement})"))
+    } else {
+        None
+    };
+    let mut out = String::with_capacity(
+        (template.len() + replacement.len() + 6).min(MAX_LOWERED_SELECTOR_BYTES),
+    );
+    let mut depth = 0usize;
+    let mut at_branch_start = true;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in template.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            at_branch_start = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            at_branch_start = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            at_branch_start = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            out.push(ch);
+            at_branch_start = false;
+            continue;
+        }
+        if ch == '&' {
+            let need_wrap = has_comma || (has_comb && !(depth == 0 && at_branch_start));
+            let chunk = if need_wrap {
+                wrapped.as_deref().unwrap_or(replacement)
+            } else {
+                replacement
+            };
+            if out.len().saturating_add(chunk.len()) > MAX_LOWERED_SELECTOR_BYTES {
+                return Err(SheetParseError::Parse(format!(
+                    "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                )));
+            }
+            out.push_str(chunk);
+            at_branch_start = false;
+            continue;
+        }
+        if out.len().saturating_add(ch.len_utf8()) > MAX_LOWERED_SELECTOR_BYTES {
+            return Err(SheetParseError::Parse(format!(
+                "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+            )));
+        }
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                at_branch_start = false;
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                at_branch_start = false;
+            }
+            ',' if depth == 0 => {
+                at_branch_start = true;
+            }
+            c if depth == 0 && c.is_ascii_whitespace() => {}
+            _ => {
+                at_branch_start = false;
+            }
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+/// 将用于复合变体内层的选择器按连续 `&+` 段落剥去前导 `&+` 或替换为单个 `*`，
+/// 与 Tailwind 4.3.5 `replaceAmps` 语义一致（确保 `&&` → `*`、`&&.foo` → `.foo`、`.a&&.b` → `.a**.b`）。
+pub(crate) fn strip_amp_for_compound(selector: &str) -> String {
+    let bytes = selector.as_bytes();
+    let mut out = String::with_capacity(selector.len());
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = selector[i..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += ch_len;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            i += ch_len;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch as u32 == u32::from(q) {
+                in_quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch as u8);
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch != '&' {
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'&' {
+            i += 1;
+        }
+        let run_end = i;
+        let at_compound_start = run_start == 0
+            || matches!(
+                bytes[run_start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b'('
+            );
+        let followed_by_compound = bytes.get(run_end).is_some_and(|&b| {
+            !matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b',' | b'>' | b'+' | b'~' | b')'
+            )
+        });
+        if at_compound_start && followed_by_compound {
+            // `&&.foo` / `&[a]` -> 剥去前导 `&+`。
+        } else if at_compound_start {
+            // 独立 `&&` / `&` -> 单个通配符 `*`。
+            out.push('*');
+        } else {
+            // 复合选择器中段的 `&` 逐个替换为 `*`（如 `.a&&.b` -> `.a**.b`）。
+            for _ in run_start..run_end {
+                out.push('*');
+            }
+        }
+    }
+    out
+}

@@ -34,7 +34,7 @@ use crate::token::{
     SpacingToken, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, TransformToken, ZLayerToken,
 };
 
-mod oklch;
+pub(crate) mod oklch;
 
 #[cfg(test)]
 mod tests;

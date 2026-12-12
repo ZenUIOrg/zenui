@@ -1,0 +1,1288 @@
+//! 排版、变换、滤镜、动画与交互长手属性求值与 [`ComputedStyle`] 写入。
+
+use std::sync::Arc;
+
+use zenui_css::value::{CssValue, ListSeparator};
+
+use super::calc_eval::{
+    CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, eval_length_px,
+    format_css_number, format_css_px,
+};
+use super::color_eval::{ColorEvalCtx, eval_css_color};
+use super::computed::{
+    ComputedStyle, ContainerTypeVal, FontSmoothingVal, HyphensVal, ImageRenderingVal,
+    ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
+    ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
+    TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
+    WhiteSpaceCollapseVal, WordBreakVal,
+};
+use super::decl_validate_fn::{eval_color_scheme, is_valid_timing_fn};
+use super::facts::{Environment, Facts, ResolveError};
+use super::property::StandardProperty;
+use super::resolve_apply::AppliedOutcome;
+use super::resolve_apply_bg::{
+    eval_background_or_mask_size, eval_border_spacing, eval_cursor_value, eval_mask_position,
+    eval_non_neg_len_or_auto, eval_zoom,
+};
+use super::resolve_apply_eval::{
+    effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
+    eval_background_box_list, eval_background_image, eval_background_repeat_list,
+    eval_bg_position_axis, eval_blend_mode_list, eval_border_style, eval_border_width,
+    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
+    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
+    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
+    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
+    eval_transform_text, eval_translate, format_comma_ident_list, format_font_family,
+    format_value_with_lengths,
+};
+use super::resolve_apply_fx::{
+    eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
+    eval_text_shadow, extract_font_family_name, is_generic_font_family,
+    is_predefined_list_style_keyword,
+};
+use super::resolve_current_color::scrollbar_color_template;
+use super::resolve_format::format_timing_fn;
+use super::shorthand::serialize_css_value_raw;
+use super::types::{
+    FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
+    LengthPercentageOrAuto, MathF64,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_typography_and_effects(
+    prop: StandardProperty,
+    value: &CssValue,
+    style: &mut ComputedStyle,
+    calc_ctx: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+    facts: &Facts,
+    env: &Environment,
+    parent_font_weight: f64,
+    current_color_template: &mut Option<String>,
+) -> Result<Option<AppliedOutcome>, ResolveError> {
+    use StandardProperty as P;
+    let out = match prop {
+        // --- Typography ---
+        P::FontFamily => {
+            let txt = format_font_family(value);
+            if let Some(ref allowed) = env.registered_fonts {
+                let family_items = match value {
+                    CssValue::List {
+                        separator: ListSeparator::Comma,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                for item in family_items {
+                    let fam = extract_font_family_name(item);
+                    if fam.is_empty() || is_generic_font_family(&fam) {
+                        continue;
+                    }
+                    if !allowed.iter().any(|f| f.eq_ignore_ascii_case(&fam)) {
+                        return Err(ResolveError::UnknownFontFamily { family: fam });
+                    }
+                }
+            }
+            let id = FontFamilyId::try_intern(&txt)
+                .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
+            style.text.font_family = id;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::FontSize => {
+            let Some((px, txt)) = eval_font_size(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.text.font_size = px;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::FontWeight => {
+            let Some(w) = eval_font_weight(value, calc_ctx, parent_font_weight) else {
+                return Ok(None);
+            };
+            let rounded = w.round();
+            style.text.font_weight = rounded as u16;
+            style.font_weight_exact = ((w - rounded).abs() > 1e-9).then(|| MathF64::from_f64(w));
+            AppliedOutcome {
+                color: None,
+                css_text: format_css_number(w),
+            }
+        }
+        P::FontStyle => {
+            let Some((fs, txt)) = eval_font_style(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.text.font_style = fs;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::FontStretch => {
+            let pct = match value {
+                CssValue::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                    "ultra-condensed" => 50.0,
+                    "extra-condensed" => 62.5,
+                    "condensed" => 75.0,
+                    "semi-condensed" => 87.5,
+                    "normal" => 100.0,
+                    "semi-expanded" => 112.5,
+                    "expanded" => 125.0,
+                    "extra-expanded" => 150.0,
+                    "ultra-expanded" => 200.0,
+                    _ => return Ok(None),
+                },
+                _ => {
+                    let is_calc = matches!(value, CssValue::Calc(_));
+                    let Some(EvalQty::Percent(p)) = eval_css_qty(value, calc_ctx) else {
+                        return Ok(None);
+                    };
+                    if !is_calc && (!p.is_finite() || p < 0.0) {
+                        return Ok(None);
+                    }
+                    css_clamp_non_neg_unbounded(p)
+                }
+            };
+            style.text.font_stretch = FixedPercent::from_f64_percent(pct);
+            AppliedOutcome {
+                color: None,
+                css_text: format!("{}%", format_css_number(pct)),
+            }
+        }
+        P::FontFeatureSettings => {
+            let Some(val) = eval_font_feature_settings(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.props.font_feature_settings = val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::FontVariationSettings => {
+            let Some(val) = eval_font_variation_settings(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.props.font_variation_settings = val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::FontVariantNumeric => {
+            let Some((flags, txt)) = eval_font_variant_numeric(value) else {
+                return Ok(None);
+            };
+            style.text.font_variant_numeric = flags;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::LineHeight => {
+            let Some((lh, exact, txt)) = eval_line_height(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.text.line_height = lh;
+            style.line_height_exact = exact;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::LetterSpacing | P::WordSpacing => {
+            let (sp, txt) = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal"))
+            {
+                let norm_txt = if prop == P::WordSpacing {
+                    "0px"
+                } else {
+                    "normal"
+                };
+                (SpacingVal::Normal, norm_txt.to_owned())
+            } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, false) {
+                match lp {
+                    LengthPercentage::Px(px) if prop == P::LetterSpacing && px == FixedPx::ZERO => {
+                        (SpacingVal::Normal, "normal".to_owned())
+                    }
+                    LengthPercentage::Px(px) => (SpacingVal::Px(px), raw_txt),
+                    LengthPercentage::Percent(p) => (SpacingVal::Percent(p), raw_txt),
+                    other => (SpacingVal::Calc(other), raw_txt),
+                }
+            } else {
+                return Ok(None);
+            };
+            if prop == P::LetterSpacing {
+                style.text.letter_spacing = sp;
+            } else {
+                style.text.word_spacing = sp;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TextAlign => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_align = match lower.as_str() {
+                "start" => TextAlignVal::Start,
+                "end" => TextAlignVal::End,
+                "left" => TextAlignVal::Left,
+                "right" => TextAlignVal::Right,
+                "center" => TextAlignVal::Center,
+                "justify" => TextAlignVal::Justify,
+                "match-parent" => TextAlignVal::Start,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TextIndent => {
+            let Some((lp, txt)) = eval_lp(value, calc_ctx, false) else {
+                return Ok(None);
+            };
+            style.text.text_indent = lp;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TextTransform => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_transform = match lower.as_str() {
+                "none" => TextTransformVal::None,
+                "uppercase" => TextTransformVal::Uppercase,
+                "lowercase" => TextTransformVal::Lowercase,
+                "capitalize" => TextTransformVal::Capitalize,
+                "full-width" | "full-size-kana" => TextTransformVal::None,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TextOverflow => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_overflow = match lower.as_str() {
+                "clip" => TextOverflowVal::Clip,
+                "ellipsis" => TextOverflowVal::Ellipsis,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TextDecorationLine => {
+            let Some((flags, txt)) = eval_text_decoration_line(value) else {
+                return Ok(None);
+            };
+            style.text.text_decoration_line = flags;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TextDecorationStyle => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_decoration_style = match lower.as_str() {
+                "solid" => TextDecorationStyleVal::Solid,
+                "double" => TextDecorationStyleVal::Double,
+                "dotted" => TextDecorationStyleVal::Dotted,
+                "dashed" => TextDecorationStyleVal::Dashed,
+                "wavy" => TextDecorationStyleVal::Wavy,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TextDecorationThickness | P::TextUnderlineOffset => {
+            let (v, txt) = if prop == P::TextDecorationThickness
+                && matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font"))
+            {
+                (LengthPercentageOrAuto::Auto, "from-font".to_owned())
+            } else {
+                let Some(pair) = eval_lp_or_auto(value, calc_ctx, false) else {
+                    return Ok(None);
+                };
+                pair
+            };
+            if prop == P::TextDecorationThickness {
+                style.text.text_decoration_thickness = v;
+            } else {
+                style.text.text_underline_offset = v;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TextWrapMode => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_wrap_mode = match lower.as_str() {
+                "wrap" => TextWrapModeVal::Wrap,
+                "nowrap" => TextWrapModeVal::Nowrap,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TextWrapStyle => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.text_wrap_style = match lower.as_str() {
+                "auto" => TextWrapStyleVal::Auto,
+                "balance" => TextWrapStyleVal::Balance,
+                "pretty" => TextWrapStyleVal::Pretty,
+                "stable" => TextWrapStyleVal::Stable,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::WhiteSpaceCollapse => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.white_space_collapse = match lower.as_str() {
+                "collapse" => WhiteSpaceCollapseVal::Collapse,
+                "preserve" => WhiteSpaceCollapseVal::Preserve,
+                "preserve-breaks" => WhiteSpaceCollapseVal::PreserveBreaks,
+                "preserve-spaces" => WhiteSpaceCollapseVal::PreserveSpaces,
+                "break-spaces" => WhiteSpaceCollapseVal::BreakSpaces,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::WordBreak => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.word_break = match lower.as_str() {
+                "normal" => WordBreakVal::Normal,
+                "break-all" => WordBreakVal::BreakAll,
+                "keep-all" => WordBreakVal::KeepAll,
+                "auto-phrase" => WordBreakVal::AutoPhrase,
+                "break-word" => WordBreakVal::Normal,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::OverflowWrap => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.overflow_wrap = match lower.as_str() {
+                "normal" => OverflowWrapVal::Normal,
+                "break-word" => OverflowWrapVal::BreakWord,
+                "anywhere" => OverflowWrapVal::Anywhere,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::Hyphens | P::WebkitHyphens => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.hyphens = match lower.as_str() {
+                "manual" => HyphensVal::Manual,
+                "none" => HyphensVal::None,
+                "auto" => HyphensVal::Auto,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::TabSize => {
+            let is_calc = matches!(value, CssValue::Calc(_));
+            match eval_css_qty(value, calc_ctx) {
+                Some(EvalQty::Number(n)) if is_calc || (n.is_finite() && n >= 0.0) => {
+                    let clamped = css_clamp_non_neg_unbounded(n);
+                    style.text.tab_size = TabSizeVal::Number(FixedFactor::from_f64(clamped));
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format_css_number(clamped),
+                    }
+                }
+                Some(EvalQty::Px(px)) if is_calc || (px.is_finite() && px >= 0.0) => {
+                    let clamped = css_clamp_non_neg_unbounded(px);
+                    style.text.tab_size = TabSizeVal::Px(FixedPx::from_f64_px(clamped));
+                    AppliedOutcome {
+                        color: None,
+                        css_text: format_css_px(clamped),
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        P::WebkitFontSmoothing => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.font_smoothing = match lower.as_str() {
+                "auto" | "subpixel-antialiased" => FontSmoothingVal::Auto,
+                "antialiased" => FontSmoothingVal::Antialiased,
+                "none" => FontSmoothingVal::None,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::MozOsxFontSmoothing => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.text.font_smoothing = match lower.as_str() {
+                "auto" => FontSmoothingVal::Auto,
+                "grayscale" => FontSmoothingVal::Antialiased,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::WebkitLineClamp => {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                style.text.line_clamp = 0;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "none".to_owned(),
+                }
+            } else if let Some(n) = eval_integer(value, calc_ctx) {
+                let is_calc = matches!(value, CssValue::Calc(_));
+                if n < 1 && !is_calc {
+                    return Ok(None);
+                }
+                let clamped = n.clamp(1, i32::from(u16::MAX));
+                style.text.line_clamp = clamped as u16;
+                AppliedOutcome {
+                    color: None,
+                    css_text: clamped.to_string(),
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+
+        // --- Outline / Opacity / Shadows / Paint ---
+        P::OutlineWidth => {
+            let Some((px, txt)) = eval_border_width(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.paint.outline_width = px;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::OutlineStyle => {
+            let Some((st, txt)) = eval_border_style(value, true) else {
+                return Ok(None);
+            };
+            style.paint.outline_style = st;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::OutlineOffset => {
+            let Some(px) = eval_length_px(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.paint.outline_offset = FixedPx::from_f64_px(px);
+            AppliedOutcome {
+                color: None,
+                css_text: format_css_px(px),
+            }
+        }
+        P::Opacity => {
+            let val = match eval_css_qty(value, calc_ctx) {
+                Some(EvalQty::Number(n)) => n,
+                Some(EvalQty::Percent(p)) => p / 100.0,
+                _ => return Ok(None),
+            };
+            let clamped = if val.is_nan() {
+                if matches!(value, CssValue::Calc(_)) {
+                    0.0
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                val.clamp(0.0, 1.0)
+            };
+            style.paint.opacity = FixedFactor::from_f64(clamped);
+            AppliedOutcome {
+                color: None,
+                css_text: format_css_number(clamped),
+            }
+        }
+        P::BoxShadow => {
+            let Some((layers, txt, tmpl)) = eval_box_shadow(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            style.paint.box_shadow = layers;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TextShadow => {
+            let Some((layers, txt, tmpl)) = eval_text_shadow(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            style.paint.text_shadow = layers;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundImage => {
+            let Some((img, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            style.paint.background_image = img;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundPositionX | P::BackgroundPositionY => {
+            let Some((lp, txt)) =
+                eval_bg_position_axis(value, calc_ctx, prop == P::BackgroundPositionX)
+            else {
+                return Ok(None);
+            };
+            if prop == P::BackgroundPositionX {
+                style.paint.background_position_x = lp;
+            } else {
+                style.paint.background_position_y = lp;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundRepeat => {
+            let Some((rep, txt)) = eval_background_repeat_list(value) else {
+                return Ok(None);
+            };
+            style.paint.background_repeat = rep;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundOrigin | P::BackgroundClip => {
+            let Some((v, txt)) = eval_background_box_list(value, prop == P::BackgroundClip) else {
+                return Ok(None);
+            };
+            if prop == P::BackgroundOrigin {
+                style.paint.background_origin = v;
+            } else {
+                style.paint.background_clip = v;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundAttachment => {
+            let Some((att, txt)) = eval_background_attachment_list(value) else {
+                return Ok(None);
+            };
+            style.paint.background_attachment = att;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundBlendMode | P::MixBlendMode => {
+            let is_bg = prop == P::BackgroundBlendMode;
+            let Some((v, txt)) = eval_blend_mode_list(value, is_bg, !is_bg) else {
+                return Ok(None);
+            };
+            if is_bg {
+                style.paint.background_blend_mode = v;
+            } else {
+                effects_mut(style).mix_blend_mode = v;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BackgroundSize => {
+            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.paint.background_size = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+
+        // --- Effects / Transforms / Filter / Motion ---
+        P::Translate => {
+            let Some((val, txt)) = eval_translate(value, calc_ctx) else {
+                return Ok(None);
+            };
+            effects_mut(style).translate = val;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Scale => {
+            let Some((val, txt)) = eval_scale(value, calc_ctx) else {
+                return Ok(None);
+            };
+            effects_mut(style).scale = val;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Rotate => {
+            let Some((val, txt)) = eval_rotate(value, calc_ctx) else {
+                return Ok(None);
+            };
+            effects_mut(style).rotate = val;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Transform => {
+            let txt = eval_transform_text(value, calc_ctx);
+            effects_mut(style).transform = (txt != "none").then(|| Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TransformOrigin => {
+            let Some((origin, txt)) = eval_transform_origin(value, calc_ctx) else {
+                return Ok(None);
+            };
+            effects_mut(style).transform_origin = origin;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Filter | P::BackdropFilter | P::WebkitBackdropFilter => {
+            let Some((txt, tmpl)) = eval_filter_list(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            let eff = effects_mut(style);
+            let stored = (txt != "none").then(|| Arc::from(txt.as_str()));
+            if prop == P::Filter {
+                eff.filter = stored;
+            } else {
+                eff.backdrop_filter = stored;
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ClipPath => {
+            let txt = format_value_with_lengths(value, calc_ctx);
+            effects_mut(style).clip_path = (txt != "none").then(|| Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::WillChange => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TransitionDuration | P::TransitionDelay | P::AnimationDuration | P::AnimationDelay => {
+            let non_neg = matches!(prop, P::TransitionDuration | P::AnimationDuration);
+            let allow_auto = prop == P::AnimationDuration;
+            let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg, allow_auto) else {
+                return Ok(None);
+            };
+            let eff = effects_mut(style);
+            match prop {
+                P::TransitionDuration => eff.transition_duration = ms,
+                P::TransitionDelay => eff.transition_delay = ms,
+                P::AnimationDuration => eff.animation_duration = ms,
+                P::AnimationDelay => eff.animation_delay = ms,
+                _ => {}
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TransitionProperty => {
+            let txt = format_comma_ident_list(value);
+            effects_mut(style).transition_property = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TransitionTimingFunction | P::AnimationTimingFunction => {
+            if !is_valid_timing_fn(value) {
+                return Ok(None);
+            }
+            let txt = format_timing_fn(value, calc_ctx);
+            let eff = effects_mut(style);
+            if prop == P::TransitionTimingFunction {
+                eff.transition_timing_function = Some(Arc::from(txt.as_str()));
+            } else {
+                eff.animation_timing_function = Some(Arc::from(txt.as_str()));
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::AnimationName => {
+            let txt = serialize_css_value_raw(value);
+            effects_mut(style).animation_name = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::AnimationIterationCount => {
+            let Some(txt) = eval_animation_iteration_count(value, calc_ctx) else {
+                return Ok(None);
+            };
+            effects_mut(style).animation_iteration_count = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::AnimationDirection => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            effects_mut(style).animation_direction = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::AnimationFillMode => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            effects_mut(style).animation_fill_mode = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::AnimationPlayState => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            effects_mut(style).animation_play_state = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+
+        // --- Interaction / Scroll / Lists / Content / Forced Colors ---
+        P::Cursor => {
+            let Some((cursor, txt)) = eval_cursor_value(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            style.props.cursor = cursor;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::PointerEvents => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.pointer_events = match lower.as_str() {
+                "none" => PointerEventsVal::None,
+                "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
+                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEventsVal::Auto,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::UserSelect | P::WebkitUserSelect => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.user_select = match lower.as_str() {
+                "auto" => UserSelectVal::Auto,
+                "none" => UserSelectVal::None,
+                "text" => UserSelectVal::Text,
+                "all" => UserSelectVal::All,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::Resize => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.resize = match lower.as_str() {
+                "none" => ResizeVal::None,
+                "both" => ResizeVal::Both,
+                "horizontal" | "inline" => ResizeVal::Horizontal,
+                "vertical" | "block" => ResizeVal::Vertical,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
+            let Some(px) = eval_length_px(value, calc_ctx) else {
+                return Ok(None);
+            };
+            let fpx = FixedPx::from_f64_px(px);
+            match prop {
+                P::ScrollMarginTop => style.props.scroll_margin.top = fpx,
+                P::ScrollMarginRight => style.props.scroll_margin.right = fpx,
+                P::ScrollMarginBottom => style.props.scroll_margin.bottom = fpx,
+                P::ScrollMarginLeft => style.props.scroll_margin.left = fpx,
+                _ => {}
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_css_px(px),
+            }
+        }
+        P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft => {
+            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, true) else {
+                return Ok(None);
+            };
+            match prop {
+                P::ScrollPaddingTop => style.props.scroll_padding.top = v,
+                P::ScrollPaddingRight => style.props.scroll_padding.right = v,
+                P::ScrollPaddingBottom => style.props.scroll_padding.bottom = v,
+                P::ScrollPaddingLeft => style.props.scroll_padding.left = v,
+                _ => {}
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ScrollSnapType => {
+            let txt = eval_scroll_snap_type(value);
+            style.props.scroll_snap_type = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ScrollSnapAlign => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            style.props.scroll_snap_align = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::TouchAction => {
+            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
+            style.props.touch_action = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ListStyleType => {
+            let txt = match value {
+                CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+                CssValue::Ident(s) => {
+                    let lower = s.to_ascii_lowercase();
+                    if is_predefined_list_style_keyword(&lower) {
+                        lower
+                    } else {
+                        s.clone()
+                    }
+                }
+                other => serialize_css_value_raw(other),
+            };
+            style.props.list_style_type = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ListStylePosition => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.list_style_position = match lower.as_str() {
+                "outside" => ListStylePositionVal::Outside,
+                "inside" => ListStylePositionVal::Inside,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::Content => {
+            let Some((txt, tmpl)) = eval_content_value(value, facts, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            style.props.content = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ForcedColorAdjust => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.forced_color_adjust = match lower.as_str() {
+                "auto" => ForcedColorAdjust::Auto,
+                "none" => ForcedColorAdjust::None,
+                "preserve-parent-color" => ForcedColorAdjust::PreserveParentColor,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ColorScheme => {
+            let Some(scheme_val) = eval_color_scheme(value) else {
+                return Ok(None);
+            };
+            style.props.color_scheme = scheme_val.clone();
+            AppliedOutcome {
+                color: None,
+                css_text: scheme_val.as_deref().unwrap_or("normal").to_owned(),
+            }
+        }
+        P::ScrollbarColor => {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+                style.props.scrollbar_color = None;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "auto".to_owned(),
+                }
+            } else if let CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } = value
+                && items.len() == 2
+                && let (Some(thumb), Some(track)) = (
+                    eval_css_color(&items[0], color_ctx),
+                    eval_css_color(&items[1], color_ctx),
+                )
+            {
+                *current_color_template =
+                    scrollbar_color_template(&items[0], &items[1], thumb, track, color_ctx);
+                style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
+                AppliedOutcome {
+                    color: None,
+                    css_text: format!("{} {}", thumb.to_css_string(), track.to_css_string()),
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        P::ScrollbarWidth => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.scrollbar_width = match lower.as_str() {
+                "auto" => ScrollbarWidthVal::Auto,
+                "thin" => ScrollbarWidthVal::Thin,
+                "none" => ScrollbarWidthVal::None,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ObjectFit => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.paint.object_fit = match lower.as_str() {
+                "fill" => ObjectFitVal::Fill,
+                "contain" => ObjectFitVal::Contain,
+                "cover" => ObjectFitVal::Cover,
+                "none" => ObjectFitVal::None,
+                "scale-down" => ObjectFitVal::ScaleDown,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ObjectPosition => {
+            let Some(txt) = eval_object_position_value(value, calc_ctx) else {
+                return Ok(None);
+            };
+            style.paint.object_position = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ContainerType => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.container_type = match lower.as_str() {
+                "normal" => ContainerTypeVal::Normal,
+                "size" => ContainerTypeVal::Size,
+                "inline-size" => ContainerTypeVal::InlineSize,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ContainerName => {
+            if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                style.props.container_name = None;
+                AppliedOutcome {
+                    color: None,
+                    css_text: "none".to_owned(),
+                }
+            } else {
+                let items = match value {
+                    CssValue::List {
+                        separator: ListSeparator::Space,
+                        items,
+                    } => items.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if items.is_empty() {
+                    return Ok(None);
+                }
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    let CssValue::Ident(s) = item else {
+                        return Ok(None);
+                    };
+                    if matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "none"
+                            | "and"
+                            | "not"
+                            | "or"
+                            | "default"
+                            | "initial"
+                            | "inherit"
+                            | "unset"
+                            | "revert"
+                            | "revert-layer"
+                    ) {
+                        return Ok(None);
+                    }
+                    names.push(s.as_str());
+                }
+                let txt = names.join(" ");
+                style.props.container_name = Some(Arc::from(txt.as_str()));
+                AppliedOutcome {
+                    color: None,
+                    css_text: txt,
+                }
+            }
+        }
+        P::ImageRendering => {
+            let CssValue::Ident(s) = value else {
+                return Ok(None);
+            };
+            let lower = s.to_ascii_lowercase();
+            style.props.image_rendering = match lower.as_str() {
+                "auto" | "smooth" | "high-quality" | "-webkit-optimize-contrast" => {
+                    ImageRenderingVal::Auto
+                }
+                "crisp-edges" => ImageRenderingVal::CrispEdges,
+                "pixelated" => ImageRenderingVal::Pixelated,
+                _ => return Ok(None),
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: lower,
+            }
+        }
+        P::ColumnCount => {
+            let txt = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+                "auto".to_owned()
+            } else if let Some(n) = eval_integer(value, calc_ctx) {
+                let is_calc = matches!(value, CssValue::Calc(_));
+                if !is_calc && n < 1 {
+                    return Ok(None);
+                }
+                n.max(1).to_string()
+            } else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ListStyleImage => {
+            let txt = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
+                "none".to_owned()
+            } else {
+                let Some((img, tmpl)) = eval_single_image_fn(value, calc_ctx, color_ctx) else {
+                    return Ok(None);
+                };
+                *current_color_template = tmpl;
+                img
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskImage => {
+            let Some((_, txt, tmpl)) = eval_background_image(value, calc_ctx, color_ctx) else {
+                return Ok(None);
+            };
+            *current_color_template = tmpl;
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskSize => {
+            let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::ColumnWidth | P::ColumnHeight => {
+            let Some(txt) = eval_non_neg_len_or_auto(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::BorderSpacing => {
+            let Some(txt) = eval_border_spacing(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::MaskPosition => {
+            let Some(txt) = eval_mask_position(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Zoom => {
+            let Some(txt) = eval_zoom(value, calc_ctx) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        _ => {
+            let txt = format_value_with_lengths(value, calc_ctx);
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+    };
+    Ok(Some(out))
+}

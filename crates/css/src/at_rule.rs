@@ -6,14 +6,15 @@
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 
-use crate::lexer::{CssToken, ParseError, SpannedToken, step_delim, tokenize};
+use crate::at_rule_supports::parse_supports_root;
+use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
 use crate::selector::SelectorProfile;
 use crate::value::{CssValue, parse_value_tokens};
 
 pub use crate::at_rule_tokens::escape_css_ident;
 pub(crate) use crate::at_rule_tokens::{
-    find_top_level_colon, has_top_level_range_op, parse_range_feature, render_tokens,
-    render_tokens_raw, skip_ws, split_commas, take_paren, trim_ws,
+    find_top_level_colon, has_top_level_range_op, parse_range_feature, render_tokens_raw, skip_ws,
+    split_commas, take_paren, trim_ws,
 };
 
 /// 范围比较运算符（供 `@media` / `@container` 范围查询）。
@@ -40,6 +41,9 @@ pub enum MediaType {
     Screen,
     /// `print`
     Print,
+    /// 其它有效 CSS Media Queries 4 媒体类型（如 `speech` 或未知媒体类型，仅 `FullCascade` 接受；
+    /// 桌面视口下恒不匹配，但 `not speech` 可匹配）。
+    Other,
 }
 
 /// `@media` 特征条件。
@@ -140,6 +144,18 @@ pub enum ContainerFeature {
         /// 长度值。
         value: CssValue,
     },
+    /// `orientation: portrait | landscape`（仅 `FullCascade` 接受）。
+    Orientation(String),
+    /// `aspect-ratio` 比较（`min-aspect-ratio` / `max-aspect-ratio` / `aspect-ratio > 1`，仅 `FullCascade` 接受）。
+    AspectRatio {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 比例或数值。
+        value: CssValue,
+    },
+    /// 布尔容器尺寸特征（如 `(width)`、`(inline-size)`、`(height)`、`(block-size)`、
+    /// `(aspect-ratio)`、`(orientation)`，仅 `FullCascade` 接受）。
+    Boolean(String),
     /// 其它查询特征（如 `style(...)`）。
     Other(String),
 }
@@ -187,6 +203,9 @@ pub enum SupportsCondition {
     },
     /// `selector(...)` 选择器支持检查。
     Selector(String),
+    /// CSS Conditional Rules `<general-enclosed>`（未知函数或无法按声明/条件解析的括号分组，
+    /// 仅 `FullCascade` 接受，二值求值恒为 `false`）。
+    GeneralEnclosed,
     /// `not <cond>`
     Not(Box<SupportsCondition>),
     /// `<lhs> and <rhs>`
@@ -205,6 +224,7 @@ impl SupportsCondition {
         match self {
             Self::Declaration { property, value } => supports_decl(property, value),
             Self::Selector(sel) => supports_selector(sel),
+            Self::GeneralEnclosed => false,
             Self::Not(inner) => !inner.evaluate(supports_decl, supports_selector),
             Self::And(lhs, rhs) => {
                 lhs.evaluate(supports_decl, supports_selector)
@@ -378,19 +398,20 @@ pub fn parse_container_query(
 
 /// 解析 `@supports` 条件前奏。
 ///
-/// `_profile` 保留与 `@media`/`@container` 对称的签名；按 CSS Conditional Rules Level 4，
-/// `selector(...)` 中的未知选择器不在解析期报错，而是留到静态求值阶段返回 `false`。
+/// 按 CSS Conditional Rules Level 3/4：`selector(...)` 中的未知选择器不在解析期报错，
+/// 而是留到静态求值阶段返回 `false`；`FullCascade` 档位下还接受 `<general-enclosed>`
+/// （静态求值为 `false`），`Restricted` 档位继续严格报错。
 ///
 /// # Errors
 ///
 /// 语法非法、无括号混用 `and`/`or` 或括号不匹配时返回 [`ParseError`]。
 pub fn parse_supports_condition(
     prelude: &str,
-    _profile: SelectorProfile,
+    profile: SelectorProfile,
 ) -> Result<SupportsCondition, ParseError> {
     let tokens = tokenize(prelude)?;
     let mut pos = 0;
-    let cond = parse_supports_root(&tokens, &mut pos)?;
+    let cond = parse_supports_root(&tokens, &mut pos, profile)?;
     skip_ws(&tokens, &mut pos);
     if let Some(tok) = tokens.get(pos) {
         return Err(ParseError::new(
@@ -447,6 +468,13 @@ fn parse_single_media_query(
             }
             "print" => {
                 media_type = Some(MediaType::Print);
+                pos += 1;
+            }
+            other
+                if profile == SelectorProfile::FullCascade
+                    && !matches!(other, "only" | "not" | "and" | "or" | "layer") =>
+            {
+                media_type = Some(MediaType::Other);
                 pos += 1;
             }
             other => {
@@ -1082,6 +1110,27 @@ fn parse_container_paren_depth(
                 op: RangeOp::Eq,
                 value: val,
             },
+            "orientation" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::Orientation(expect_ident_value(&val, span.offset)?)
+            }
+            "min-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Eq,
+                    value: val,
+                }
+            }
             other => {
                 return Err(ParseError::new(
                     format!("unsupported `@container` feature `{other}`"),
@@ -1092,11 +1141,29 @@ fn parse_container_paren_depth(
         out.push(feat.clone());
         return Ok(ContainerCondition::Feature(feat));
     }
+    if profile == SelectorProfile::FullCascade
+        && let [
+            SpannedToken {
+                token: CssToken::Ident(name),
+                ..
+            },
+        ] = trimmed
+    {
+        let lower = name.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "not" | "and" | "or") {
+            let feat = ContainerFeature::Boolean(lower);
+            out.push(feat.clone());
+            return Ok(ContainerCondition::Feature(feat));
+        }
+    }
     let mut range_conds = Vec::new();
     parse_range_feature(trimmed, |axis, op, value, offset| {
         let feat = match axis {
             "width" | "inline-size" => ContainerFeature::InlineSize { op, value },
             "height" | "block-size" => ContainerFeature::BlockSize { op, value },
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio { op, value }
+            }
             other => {
                 return Err(ParseError::new(
                     format!("unsupported `@container` range feature `{other}`"),
@@ -1112,220 +1179,6 @@ fn parse_container_paren_depth(
         Ok(range_conds.pop().unwrap())
     } else {
         Ok(ContainerCondition::And(range_conds))
-    }
-}
-
-const MAX_SUPPORTS_OPS: usize = 64;
-
-fn parse_supports_root(
-    tokens: &[SpannedToken],
-    pos: &mut usize,
-) -> Result<SupportsCondition, ParseError> {
-    let mut ops = 0usize;
-    parse_supports_condition_depth(tokens, pos, 0, &mut ops)
-}
-
-/// 按 CSS Conditional Rules Level 3 解析 `<supports-condition>`：
-/// 要么是单个 `not <supports-in-parens>`，要么是同质 `and` 链或同质 `or` 链；
-/// 混用 `and`/`or` 或在 `and`/`or` 后直接写未加括号的 `not` 必须显式加括号。
-fn parse_supports_condition_depth(
-    tokens: &[SpannedToken],
-    pos: &mut usize,
-    depth: usize,
-    ops: &mut usize,
-) -> Result<SupportsCondition, ParseError> {
-    if depth > MAX_QUERY_DEPTH {
-        return Err(ParseError::new(
-            "`@supports` condition nesting exceeds maximum depth",
-            tokens.get(*pos).map_or(0, |t| t.span.offset),
-        ));
-    }
-    skip_ws(tokens, pos);
-    let Some(tok) = tokens.get(*pos) else {
-        return Err(ParseError::new("expected `@supports` condition", 0));
-    };
-    if let CssToken::Ident(kw) = &tok.token
-        && kw.eq_ignore_ascii_case("not")
-    {
-        *ops += 1;
-        if *ops > MAX_SUPPORTS_OPS {
-            return Err(ParseError::new(
-                "`@supports` condition exceeds maximum operator count",
-                tok.span.offset,
-            ));
-        }
-        *pos += 1;
-        let inner = parse_supports_in_parens_depth(tokens, pos, depth + 1, ops)?;
-        return Ok(SupportsCondition::Not(Box::new(inner)));
-    }
-    let mut lhs = parse_supports_in_parens_depth(tokens, pos, depth, ops)?;
-    let mut chain_is_and: Option<bool> = None;
-    loop {
-        skip_ws(tokens, pos);
-        let Some(SpannedToken {
-            token: CssToken::Ident(kw),
-            span,
-        }) = tokens.get(*pos)
-        else {
-            break;
-        };
-        let is_and = if kw.eq_ignore_ascii_case("and") {
-            true
-        } else if kw.eq_ignore_ascii_case("or") {
-            false
-        } else {
-            break;
-        };
-        if let Some(prev_is_and) = chain_is_and
-            && prev_is_and != is_and
-        {
-            return Err(ParseError::new(
-                "mixed `and`/`or` in `@supports` requires parentheses",
-                span.offset,
-            ));
-        }
-        chain_is_and = Some(is_and);
-        *ops += 1;
-        if *ops > MAX_SUPPORTS_OPS {
-            return Err(ParseError::new(
-                "`@supports` condition exceeds maximum operator count",
-                span.offset,
-            ));
-        }
-        *pos += 1;
-        let rhs = parse_supports_in_parens_depth(tokens, pos, depth, ops)?;
-        lhs = if is_and {
-            SupportsCondition::And(Box::new(lhs), Box::new(rhs))
-        } else {
-            SupportsCondition::Or(Box::new(lhs), Box::new(rhs))
-        };
-    }
-    Ok(lhs)
-}
-
-fn parse_supports_in_parens_depth(
-    tokens: &[SpannedToken],
-    pos: &mut usize,
-    depth: usize,
-    ops: &mut usize,
-) -> Result<SupportsCondition, ParseError> {
-    if depth > MAX_QUERY_DEPTH {
-        return Err(ParseError::new(
-            "`@supports` condition nesting exceeds maximum depth",
-            tokens.get(*pos).map_or(0, |t| t.span.offset),
-        ));
-    }
-    skip_ws(tokens, pos);
-    let Some(tok) = tokens.get(*pos) else {
-        return Err(ParseError::new("expected `@supports` condition", 0));
-    };
-    let offset = tok.span.offset;
-    match &tok.token {
-        CssToken::Function(name) if name.eq_ignore_ascii_case("selector") => {
-            *pos += 1;
-            let inner = take_paren(tokens, pos, offset)?;
-            let text = render_tokens(inner);
-            // 按 CSS Conditional Rules Level 4，未知选择器在 `selector(...)` 内不报错，
-            // 仅在静态求值阶段返回 false。
-            Ok(SupportsCondition::Selector(text))
-        }
-        CssToken::LeftParen => {
-            *pos += 1;
-            let inner = take_paren(tokens, pos, offset)?;
-            let trimmed = trim_ws(inner);
-            // 区分嵌套条件 `(not (...))` / `((...) and (...))` 与声明 `(prop: val)`；
-            // `(not: value)` 中 `not` 后紧跟冒号，按声明查询解析。
-            let second_non_ws = trimmed
-                .iter()
-                .skip(1)
-                .find(|t| !matches!(t.token, CssToken::Whitespace))
-                .map(|t| &t.token);
-            let is_nested_cond =
-                matches!(trimmed.first().map(|t| &t.token), Some(CssToken::LeftParen))
-                    || (matches!(
-                        trimmed.first().map(|t| &t.token),
-                        Some(CssToken::Ident(kw)) if kw.eq_ignore_ascii_case("not")
-                    ) && !matches!(second_non_ws, Some(CssToken::Colon)))
-                    || matches!(
-                        trimmed.first().map(|t| &t.token),
-                        Some(CssToken::Function(f)) if f.eq_ignore_ascii_case("selector")
-                    );
-            if is_nested_cond {
-                let mut sub_pos = 0;
-                let cond = parse_supports_condition_depth(trimmed, &mut sub_pos, depth + 1, ops)?;
-                skip_ws(trimmed, &mut sub_pos);
-                if let Some(extra) = trimmed.get(sub_pos) {
-                    return Err(ParseError::new(
-                        format!(
-                            "unexpected trailing token `{:?}` in `@supports` group",
-                            extra.token
-                        ),
-                        extra.span.offset,
-                    ));
-                }
-                return Ok(cond);
-            }
-            if let Some(colon) = find_top_level_colon(inner) {
-                let left = trim_ws(&inner[..colon]);
-                let raw_right = &inner[colon + 1..];
-                let right = trim_ws(raw_right);
-                let [
-                    SpannedToken {
-                        token: CssToken::Ident(prop),
-                        ..
-                    },
-                ] = left
-                else {
-                    return Err(ParseError::new(
-                        "expected single property name in `@supports (prop: val)`",
-                        offset,
-                    ));
-                };
-                if right.is_empty() && !prop.starts_with("--") {
-                    return Err(ParseError::new(
-                        format!("missing value for `{prop}` in `@supports`"),
-                        offset,
-                    ));
-                }
-                // `@supports (prop: val)` 只包含单条声明，不允许顶层分号（如 `(display: flex;)`）或错配分组。
-                let mut stack = Vec::new();
-                for tok in right {
-                    if matches!(tok.token, CssToken::Semicolon) && stack.is_empty() {
-                        return Err(ParseError::new(
-                            "unexpected `;` inside `@supports (prop: val)`",
-                            tok.span.offset,
-                        ));
-                    }
-                    step_delim(&mut stack, &tok.token)
-                        .map_err(|msg| ParseError::new(msg, tok.span.offset))?;
-                }
-                if !stack.is_empty() {
-                    return Err(ParseError::new(
-                        "unterminated delimiter inside `@supports (prop: val)`",
-                        offset,
-                    ));
-                }
-                let property = if prop.starts_with("--") {
-                    prop.clone()
-                } else {
-                    prop.to_ascii_lowercase()
-                };
-                let value = if property.starts_with("--") {
-                    render_tokens_raw(raw_right)
-                } else {
-                    render_tokens(right)
-                };
-                return Ok(SupportsCondition::Declaration { property, value });
-            }
-            Err(ParseError::new(
-                "invalid `@supports` parenthesized condition",
-                offset,
-            ))
-        }
-        _ => Err(ParseError::new(
-            "expected `(...)`, `not (...)`, or `selector(...)` in `@supports`",
-            offset,
-        )),
     }
 }
 

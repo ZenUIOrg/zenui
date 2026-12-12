@@ -26,6 +26,8 @@ pub(super) enum CalcExpected {
     AnglePercentage,
     /// 时间（如 `transition-duration`、`transition` 简写中的时长）。
     Time,
+    /// 分辨率（如 `@property <resolution>`、`image-set()`）。
+    Resolution,
     /// 纯百分比（如 `color-mix()` 混合比例）。
     Percentage,
 }
@@ -39,6 +41,7 @@ enum CalcType {
     Angle,
     AnglePercentage,
     Time,
+    Resolution,
     /// 含 `var(...)`，具体单位在 resolve 阶段展开后确定。
     Dynamic,
 }
@@ -86,6 +89,7 @@ fn matches_expected(ty: CalcType, expected: CalcExpected) -> bool {
             CalcType::Angle | CalcType::Percentage | CalcType::AnglePercentage | CalcType::Dynamic
         ),
         CalcExpected::Time => matches!(ty, CalcType::Time | CalcType::Dynamic),
+        CalcExpected::Resolution => matches!(ty, CalcType::Resolution | CalcType::Dynamic),
         CalcExpected::Percentage => matches!(ty, CalcType::Percentage | CalcType::Dynamic),
     }
 }
@@ -99,6 +103,7 @@ fn combine_additive(a: CalcType, b: CalcType) -> Option<CalcType> {
         (T::Length, T::Length) => Some(T::Length),
         (T::Angle, T::Angle) => Some(T::Angle),
         (T::Time, T::Time) => Some(T::Time),
+        (T::Resolution, T::Resolution) => Some(T::Resolution),
         (T::Length, T::Percentage)
         | (T::Percentage, T::Length)
         | (T::LengthPercentage, T::Length | T::Percentage | T::LengthPercentage)
@@ -121,6 +126,8 @@ enum ConstUnit<'a> {
     AngleDeg,
     /// 时间，统一换算至 `ms`（覆盖 `ms`/`s`）。
     TimeMs,
+    /// 分辨率，统一换算至 `dppx`（覆盖 `dppx`/`x`/`dpi`/`dpcm`）。
+    ResDppx,
     /// 相对长度（`rem`/`em`/`vw` 等），仅同单位之间静态折叠。
     Relative(&'a Unit),
 }
@@ -131,7 +138,8 @@ impl PartialEq for ConstUnit<'_> {
             (Self::Percent, Self::Percent)
             | (Self::AbsLenPx, Self::AbsLenPx)
             | (Self::AngleDeg, Self::AngleDeg)
-            | (Self::TimeMs, Self::TimeMs) => true,
+            | (Self::TimeMs, Self::TimeMs)
+            | (Self::ResDppx, Self::ResDppx) => true,
             (Self::Relative(a), Self::Relative(b)) => a.as_str().eq_ignore_ascii_case(b.as_str()),
             _ => false,
         }
@@ -159,6 +167,13 @@ fn canonical_dim<'a>(value: f64, unit: &'a Unit) -> (f64, ConstUnit<'a>) {
         Unit::Grad => (value * 0.9, ConstUnit::AngleDeg),
         Unit::Ms => (value, ConstUnit::TimeMs),
         Unit::S => (value * 1000.0, ConstUnit::TimeMs),
+        Unit::Other(u) if u.eq_ignore_ascii_case("dppx") || u.eq_ignore_ascii_case("x") => {
+            (value, ConstUnit::ResDppx)
+        }
+        Unit::Other(u) if u.eq_ignore_ascii_case("dpi") => (value / 96.0, ConstUnit::ResDppx),
+        Unit::Other(u) if u.eq_ignore_ascii_case("dpcm") => {
+            (value * (2.54 / 96.0), ConstUnit::ResDppx)
+        }
         other => (value, ConstUnit::Relative(other)),
     }
 }
@@ -365,6 +380,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
                 Some(T::Angle)
             } else if is_time_unit(unit) {
                 Some(T::Time)
+            } else if is_resolution_unit(unit) {
+                Some(T::Resolution)
             } else {
                 None
             }
@@ -423,7 +440,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
 }
 
 /// S01 放行绝对长度、根/元素字号（`rem`/`em`）与视口长度；依赖字体度量的单位
-/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）留待后续字体度量接入。
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）在 `CURRENT` 下留待后续字体度量接入，
+/// 在 `FULL_CASCADE` 下经 [`is_full_cascade_length_unit`] 统一放行。
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
     matches!(
         unit,
@@ -456,8 +474,32 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
                     | "lvmax"
                     | "dvmin"
                     | "dvmax"
+                    | "vi"
+                    | "svi"
+                    | "lvi"
+                    | "dvi"
+                    | "vb"
+                    | "svb"
+                    | "lvb"
+                    | "dvb"
             )
     )
+}
+
+/// `FULL_CASCADE` 统一长度单位表：在 [`is_length_unit`] 基础上纳入字体度量单位
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`/`rex`/`rch`/`rcap`/`ric`），
+/// 与 `calc_eval::eval_dimension` 和媒体/容器查询共享同一权威。
+pub(super) fn is_full_cascade_length_unit(unit: &Unit) -> bool {
+    is_length_unit(unit)
+        || matches!(
+            unit,
+            Unit::Ch | Unit::Ex | Unit::Cap | Unit::Ic | Unit::Lh | Unit::Rlh
+        )
+        || matches!(
+            unit,
+            Unit::Other(u)
+                if matches!(u.to_ascii_lowercase().as_str(), "rex" | "rch" | "rcap" | "ric")
+        )
 }
 
 pub(super) fn is_angle_unit(unit: &Unit) -> bool {
@@ -466,6 +508,20 @@ pub(super) fn is_angle_unit(unit: &Unit) -> bool {
 
 pub(super) fn is_time_unit(unit: &Unit) -> bool {
     matches!(unit, Unit::S | Unit::Ms)
+}
+
+pub(super) fn is_resolution_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Other(u) if matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")
+    )
+}
+
+pub(super) fn is_frequency_unit(unit: &Unit) -> bool {
+    matches!(
+        unit,
+        Unit::Other(u) if matches!(u.to_ascii_lowercase().as_str(), "hz" | "khz")
+    )
 }
 
 pub(super) fn is_angle_value(v: &CssValue) -> bool {
@@ -556,6 +612,31 @@ pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
         }
         CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
             zenui_css::value::CalcMathArg::Expr(e) => calc_contains_var(e),
+            zenui_css::value::CalcMathArg::Keyword(_) => false,
+        }),
+    }
+}
+
+/// 判断 `calc()` 表达式树中是否包含任意 `<percentage>` 节点（用于禁止非百分比属性/语法在 `calc()` 中出现 `% / %` 等百分比词法）。
+pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
+    match expr {
+        CalcExpr::Percentage(_) => true,
+        CalcExpr::Number(_)
+        | CalcExpr::Const(_)
+        | CalcExpr::Dimension { .. }
+        | CalcExpr::Var { .. } => false,
+        CalcExpr::Neg(inner) => calc_contains_percentage(inner),
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
+            calc_contains_percentage(a) || calc_contains_percentage(b)
+        }
+        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_percentage),
+        CalcExpr::Clamp(a, b, c) => {
+            calc_contains_percentage(a)
+                || calc_contains_percentage(b)
+                || calc_contains_percentage(c)
+        }
+        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
+            zenui_css::value::CalcMathArg::Expr(e) => calc_contains_percentage(e),
             zenui_css::value::CalcMathArg::Keyword(_) => false,
         }),
     }

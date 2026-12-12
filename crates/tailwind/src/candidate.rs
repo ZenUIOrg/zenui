@@ -79,7 +79,7 @@ pub struct Candidate {
     /// 变体链（按书写顺序，从外到内；如 `md:hover:p-4` 存为 `[md, hover]`）。
     ///
     /// 注意 `DesignSystem::parse_candidate` 为对齐 Tailwind 4.3.5 `variant_cache` 插入顺序与短路语义，
-    /// 内部按右→左解析后再反转为书写顺序；PR 2 级联下沉包裹选择器与 at-rule 时须按 `.iter().rev()` 自内向外应用。
+    /// 内部按右→左解析后再反转为书写顺序；下沉阶段按 Tailwind `applyVariant` 语义自外向内顺序展开。
     pub variants: Vec<Variant>,
     /// 工具主体。
     pub utility: UtilityCandidate,
@@ -216,10 +216,38 @@ fn is_valid_named_utility_stem(s: &str) -> bool {
     is_valid_named_value(rest)
 }
 
+/// 判断选择器文本中是否存在位于引号与反斜杠转义之外的真实 CSS 嵌套 `&` 符号。
+pub(crate) fn has_unquoted_amp(s: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for b in s.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'&' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 与 Tailwind 4.3.5 `parseVariant` 一致地归一化任意变体选择器：
 /// - 以 `@` 开头保持原样（`relative = false`）；
 /// - 以 `>`/`+`/`~` 开头的相对选择器保持原样并标 `relative = true`；
-/// - 不含 `&` 的普通选择器包裹为 `&:is(<sel>)`，使 `[.foo]` 与 `[&:is(.foo)]` 排序键等价。
+/// - 不含未引用 `&` 的普通选择器包裹为 `&:is(<sel>)`，使 `[.foo]` 与 `[&:is(.foo)]` 排序键等价且不丢失类作用域。
 fn normalize_arbitrary_variant_selector(selector: String) -> (String, bool) {
     if selector.starts_with('@') {
         return (selector, false);
@@ -227,7 +255,7 @@ fn normalize_arbitrary_variant_selector(selector: String) -> (String, bool) {
     if selector.starts_with(['>', '+', '~']) {
         return (selector, true);
     }
-    if !selector.contains('&') {
+    if !has_unquoted_amp(&selector) {
         return (format!("&:is({selector})"), false);
     }
     (selector, false)

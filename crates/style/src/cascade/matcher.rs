@@ -1,0 +1,1126 @@
+//! CSS Selectors Level 4 选择器匹配引擎（含独立节点/整树一致性与防 DoS 步数/记忆化上界）。
+//!
+//! 条件规则（`@media` / `@container` / `@supports` / `@starting-style`）求值位于
+//! [`super::matcher_conditions`] 并由此模块统一重导出。
+
+use std::collections::HashSet;
+
+use zenui_css::selector::{
+    AttrCaseSensitivity, AttrMatcher, AttributeSelector, Combinator, ComplexSelector,
+    CompoundSelector, ElementSelector, PseudoClass, PseudoElement, RelativeSelector, SelectorList,
+    SimpleSelector, TextDirection,
+};
+
+use super::facts::{
+    ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
+};
+pub(crate) use super::matcher_conditions::conditions_active;
+use super::sheet::CascadeSpecificity;
+use super::types::{CascadeDirection, CascadePseudoElement};
+
+/// 单次选择器匹配允许的最大节点访问/回溯步数，防止极端深树或病态组合符链引发 DoS。
+const MAX_MATCH_STEPS: usize = 65_536;
+
+struct MatchBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl MatchBudget {
+    const fn new() -> Self {
+        Self {
+            remaining: MAX_MATCH_STEPS,
+            exhausted: false,
+        }
+    }
+
+    fn take_step(&mut self) -> bool {
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+/// 匹配选择器列表，返回所有实际命中分支中的最高特异性（未命中返回 `None`）。
+pub(crate) fn match_selector_list(
+    list: &SelectorList,
+    facts: &Facts,
+    env: &Environment,
+) -> Option<CascadeSpecificity> {
+    let mut best: Option<CascadeSpecificity> = None;
+    for sel in &list.selectors {
+        let mut budget = MatchBudget::new();
+        if match_complex_for_subject(sel, facts, env, &mut budget) && !budget.exhausted {
+            let spec = CascadeSpecificity::from_css(sel.specificity());
+            best = Some(best.map_or(spec, |prev| prev.max(spec)));
+        }
+    }
+    best
+}
+
+fn match_complex_for_subject(
+    sel: &ComplexSelector,
+    facts: &Facts,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
+    let subject = sel.subject();
+    if !pseudo_element_matches(subject.pseudo_element.as_ref(), facts.pseudo_element) {
+        return false;
+    }
+    match &facts.inner {
+        FactsInner::Standalone(node) => {
+            if !sel.tail.is_empty() {
+                return false;
+            }
+            match_compound_standalone(&sel.head, node, env)
+        }
+        FactsInner::InTree { tree, node } => {
+            match_complex_in_tree(sel, tree, *node, env, true, budget)
+        }
+    }
+}
+
+fn pseudo_element_matches(
+    sel_pe: Option<&PseudoElement>,
+    target_pe: Option<CascadePseudoElement>,
+) -> bool {
+    matches!(
+        (sel_pe, target_pe),
+        (None, None)
+            | (
+                Some(PseudoElement::Before),
+                Some(CascadePseudoElement::Before)
+            )
+            | (
+                Some(PseudoElement::After),
+                Some(CascadePseudoElement::After)
+            )
+            | (
+                Some(PseudoElement::Placeholder),
+                Some(CascadePseudoElement::Placeholder)
+            )
+            | (
+                Some(PseudoElement::Selection),
+                Some(CascadePseudoElement::Selection)
+            )
+    )
+}
+
+fn match_complex_in_tree(
+    sel: &ComplexSelector,
+    tree: &ElementTree,
+    node: NodeId,
+    env: &Environment,
+    allow_subject_pseudo_element: bool,
+    budget: &mut MatchBudget,
+) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
+    if sel.tail.is_empty() {
+        if !allow_subject_pseudo_element && sel.head.pseudo_element.is_some() {
+            return false;
+        }
+        return match_compound_in_tree(&sel.head, tree, node, env, budget);
+    }
+    let last_idx = sel.tail.len() - 1;
+    let (_, last_compound) = &sel.tail[last_idx];
+    if !allow_subject_pseudo_element && last_compound.pseudo_element.is_some() {
+        return false;
+    }
+    if !match_compound_in_tree(last_compound, tree, node, env, budget) {
+        return false;
+    }
+    let mut failed = HashSet::new();
+    match_combinator_chain(sel, last_idx, tree, node, env, budget, &mut failed)
+}
+
+fn match_combinator_chain(
+    sel: &ComplexSelector,
+    tail_idx: usize,
+    tree: &ElementTree,
+    right_node: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
+) -> bool {
+    if !budget.take_step() || failed.contains(&(tail_idx, right_node)) {
+        return false;
+    }
+    let combinator = sel.tail[tail_idx].0;
+    let left_compound = if tail_idx == 0 {
+        &sel.head
+    } else {
+        &sel.tail[tail_idx - 1].1
+    };
+    if left_compound.pseudo_element.is_some() {
+        return false;
+    }
+    let mut check_left = |candidate: NodeId, budget: &mut MatchBudget| -> bool {
+        if !match_compound_in_tree(left_compound, tree, candidate, env, budget) {
+            return false;
+        }
+        if tail_idx == 0 {
+            true
+        } else {
+            match_combinator_chain(sel, tail_idx - 1, tree, candidate, env, budget, failed)
+        }
+    };
+    let matched = match combinator {
+        Combinator::Child => tree
+            .parent(right_node)
+            .is_some_and(|p| check_left(p, budget)),
+        Combinator::Descendant => {
+            let mut cursor = tree.parent(right_node);
+            let mut found = false;
+            while let Some(ancestor) = cursor {
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(ancestor, budget) {
+                    found = true;
+                    break;
+                }
+                cursor = tree.parent(ancestor);
+            }
+            found
+        }
+        Combinator::NextSibling => tree
+            .tree_node(right_node)
+            .and_then(|n| n.prev_sibling)
+            .is_some_and(|s| check_left(s, budget)),
+        Combinator::SubsequentSibling => {
+            let mut cursor = tree.tree_node(right_node).and_then(|n| n.prev_sibling);
+            let mut found = false;
+            while let Some(sib) = cursor {
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(sib, budget) {
+                    found = true;
+                    break;
+                }
+                cursor = tree.tree_node(sib).and_then(|n| n.prev_sibling);
+            }
+            found
+        }
+    };
+    if !matched {
+        failed.insert((tail_idx, right_node));
+    }
+    matched
+}
+
+fn match_compound_standalone(
+    compound: &CompoundSelector,
+    node: &NodeFacts,
+    env: &Environment,
+) -> bool {
+    if !element_matches(compound.element.as_ref(), &node.tag) {
+        return false;
+    }
+    compound
+        .simples
+        .iter()
+        .all(|s| match_simple_standalone(s, node, env))
+}
+
+fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Environment) -> bool {
+    match simple {
+        SimpleSelector::Nesting => false,
+        SimpleSelector::Class(c) => node.has_class(c),
+        SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
+        SimpleSelector::Attribute(attr) => attr_matches(attr, node),
+        SimpleSelector::PseudoClass(pc) => match pc {
+            PseudoClass::Dir(dir) => {
+                let resolved = resolve_single_node_direction(node).unwrap_or(env.direction);
+                dir_matches(*dir, resolved)
+            }
+            PseudoClass::Not(list) => !list
+                .iter()
+                .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env)),
+            PseudoClass::Is(list) | PseudoClass::Where(list) => list
+                .iter()
+                .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env)),
+            PseudoClass::Has(_) => false,
+            PseudoClass::Empty => !node.has_text_content,
+            PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType => true,
+            PseudoClass::NthChild(ab)
+            | PseudoClass::NthLastChild(ab)
+            | PseudoClass::NthOfType(ab)
+            | PseudoClass::NthLastOfType(ab) => ab.matches(1),
+            PseudoClass::NthChildOf(ab, filter) | PseudoClass::NthLastChildOf(ab, filter) => {
+                ab.matches(1)
+                    && filter
+                        .iter()
+                        .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env))
+            }
+            PseudoClass::Scope => true,
+            PseudoClass::Lang(ranges) => resolve_single_node_lang(node)
+                .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
+            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                node.states.contains(PseudoStateFlags::HOST)
+                    && match_compound_standalone(inner, node, env)
+            }
+            PseudoClass::Vendor(_) => false,
+            other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
+        },
+    }
+}
+
+fn match_compound_in_tree(
+    compound: &CompoundSelector,
+    tree: &ElementTree,
+    node_id: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
+    let Some(t_node) = tree.tree_node(node_id) else {
+        return false;
+    };
+    if !element_matches(compound.element.as_ref(), &t_node.facts.tag) {
+        return false;
+    }
+    compound
+        .simples
+        .iter()
+        .all(|s| match_simple_in_tree(s, tree, node_id, env, budget))
+}
+
+fn match_simple_in_tree(
+    simple: &SimpleSelector,
+    tree: &ElementTree,
+    node_id: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
+    let Some(t_node) = tree.tree_node(node_id) else {
+        return false;
+    };
+    let node = &t_node.facts;
+    match simple {
+        SimpleSelector::Nesting => false,
+        SimpleSelector::Class(c) => node.has_class(c),
+        SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
+        SimpleSelector::Attribute(attr) => attr_matches(attr, node),
+        SimpleSelector::PseudoClass(pc) => match pc {
+            PseudoClass::Dir(dir) => {
+                let resolved = resolve_node_direction(tree, node_id, env.direction);
+                dir_matches(*dir, resolved)
+            }
+            PseudoClass::Not(list) => {
+                let any_matched = list
+                    .iter()
+                    .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget));
+                // 步数预算耗尽时必须 fail-closed，绝不因取反翻转为假阳性命中。
+                if budget.exhausted {
+                    return false;
+                }
+                !any_matched
+            }
+            PseudoClass::Is(list) | PseudoClass::Where(list) => list
+                .iter()
+                .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget)),
+            PseudoClass::Has(rels) => rels
+                .iter()
+                .any(|rel| match_relative_has(rel, tree, node_id, env, budget)),
+            PseudoClass::Empty => t_node.children.is_empty() && !node.has_text_content,
+            PseudoClass::FirstChild => child_index_1based(tree, node_id) == Some(1),
+            PseudoClass::LastChild => {
+                let Some((idx, total)) = child_position(tree, node_id) else {
+                    return false;
+                };
+                idx == total
+            }
+            PseudoClass::OnlyChild => {
+                let Some((_, total)) = child_position(tree, node_id) else {
+                    return false;
+                };
+                total == 1
+            }
+            PseudoClass::FirstOfType => {
+                type_position(tree, node_id).is_some_and(|(idx, _)| idx == 1)
+            }
+            PseudoClass::LastOfType => {
+                type_position(tree, node_id).is_some_and(|(idx, total)| idx == total)
+            }
+            PseudoClass::OnlyOfType => {
+                type_position(tree, node_id).is_some_and(|(_, total)| total == 1)
+            }
+            PseudoClass::NthChild(ab) => {
+                child_index_1based(tree, node_id).is_some_and(|idx| ab.matches(idx))
+            }
+            PseudoClass::NthChildOf(ab, filter) => {
+                filtered_child_position(tree, node_id, filter, env, budget)
+                    .is_some_and(|(idx, _)| ab.matches(idx))
+            }
+            PseudoClass::NthLastChild(ab) => child_position(tree, node_id)
+                .is_some_and(|(idx, total)| ab.matches(total - idx + 1)),
+            PseudoClass::NthLastChildOf(ab, filter) => {
+                filtered_child_position(tree, node_id, filter, env, budget)
+                    .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+            }
+            PseudoClass::NthOfType(ab) => {
+                type_position(tree, node_id).is_some_and(|(idx, _)| ab.matches(idx))
+            }
+            PseudoClass::NthLastOfType(ab) => {
+                type_position(tree, node_id).is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+            }
+            PseudoClass::Root => {
+                t_node.parent.is_none() || node.states.contains(PseudoStateFlags::ROOT)
+            }
+            PseudoClass::Scope => {
+                node.states.contains(PseudoStateFlags::SCOPE)
+                    || (!ancestor_chain_has_scope(tree, node_id)
+                        && (t_node.parent.is_none()
+                            || node.states.contains(PseudoStateFlags::ROOT)))
+            }
+            PseudoClass::Lang(ranges) => resolve_node_lang(tree, node_id)
+                .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
+            PseudoClass::HostSelector(inner) => {
+                node.states.contains(PseudoStateFlags::HOST)
+                    && match_compound_in_tree(inner, tree, node_id, env, budget)
+            }
+            PseudoClass::HostContext(inner) => {
+                if !node.states.contains(PseudoStateFlags::HOST) {
+                    return false;
+                }
+                let mut cursor = Some(node_id);
+                while let Some(cur) = cursor {
+                    if !budget.take_step() {
+                        return false;
+                    }
+                    if match_compound_in_tree(inner, tree, cur, env, budget) {
+                        return true;
+                    }
+                    cursor = tree.parent(cur);
+                }
+                false
+            }
+            PseudoClass::Vendor(_) => false,
+            other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
+        },
+    }
+}
+
+/// 锚定 `:has(rel)` 为 `[:scope] <leading_or_descendant> <rel.selector>`，
+/// 使用显式迭代栈与步数预算遍历，避免深树栈溢出与组合符回溯爆炸。
+fn match_relative_has(
+    rel: &RelativeSelector,
+    tree: &ElementTree,
+    anchor: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
+    let leading = rel.leading.unwrap_or(Combinator::Descendant);
+    let mut candidates = Vec::new();
+    match leading {
+        Combinator::Child => {
+            for &child in tree.children(anchor) {
+                if !budget.take_step() {
+                    break;
+                }
+                collect_chain_targets(&rel.selector, tree, child, env, budget, &mut candidates);
+                if !candidates.is_empty() {
+                    return true;
+                }
+            }
+        }
+        Combinator::Descendant => {
+            collect_descendants_iterative(tree, anchor, budget, &mut candidates);
+            let mut failed = HashSet::new();
+            return candidates.into_iter().any(|desc| {
+                match_complex_anchored_at(
+                    &rel.selector,
+                    leading,
+                    anchor,
+                    tree,
+                    desc,
+                    env,
+                    budget,
+                    &mut failed,
+                )
+            });
+        }
+        Combinator::NextSibling => {
+            if let Some(next) = tree.tree_node(anchor).and_then(|n| n.next_sibling) {
+                collect_chain_targets(&rel.selector, tree, next, env, budget, &mut candidates);
+            }
+        }
+        Combinator::SubsequentSibling => {
+            let mut sib = tree.tree_node(anchor).and_then(|n| n.next_sibling);
+            while let Some(s) = sib {
+                if !budget.take_step() {
+                    break;
+                }
+                collect_chain_targets(&rel.selector, tree, s, env, budget, &mut candidates);
+                if !candidates.is_empty() {
+                    return true;
+                }
+                sib = tree.tree_node(s).and_then(|n| n.next_sibling);
+            }
+        }
+    }
+    !candidates.is_empty()
+}
+
+/// 迭代收集后代节点（显式栈 + 步数预算，彻底杜绝深树递归栈溢出）。
+fn collect_descendants_iterative(
+    tree: &ElementTree,
+    root: NodeId,
+    budget: &mut MatchBudget,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack: Vec<NodeId> = Vec::new();
+    for &child in tree.children(root).iter().rev() {
+        stack.push(child);
+    }
+    while let Some(curr) = stack.pop() {
+        if !budget.take_step() {
+            break;
+        }
+        out.push(curr);
+        for &child in tree.children(curr).iter().rev() {
+            stack.push(child);
+        }
+    }
+}
+
+fn collect_chain_targets(
+    sel: &ComplexSelector,
+    tree: &ElementTree,
+    head_candidate: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+    out: &mut Vec<NodeId>,
+) {
+    if !budget.take_step() || !match_compound_in_tree(&sel.head, tree, head_candidate, env, budget)
+    {
+        return;
+    }
+    if sel.tail.is_empty() {
+        out.push(head_candidate);
+        return;
+    }
+    let mut visited = HashSet::new();
+    advance_forward(sel, 0, tree, head_candidate, env, budget, &mut visited, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_forward(
+    sel: &ComplexSelector,
+    tail_idx: usize,
+    tree: &ElementTree,
+    current: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+    visited: &mut HashSet<(usize, NodeId)>,
+    out: &mut Vec<NodeId>,
+) {
+    if !budget.take_step() || !visited.insert((tail_idx, current)) {
+        return;
+    }
+    let (comb, compound) = &sel.tail[tail_idx];
+    let mut next_nodes = Vec::new();
+    match comb {
+        Combinator::Child => next_nodes.extend_from_slice(tree.children(current)),
+        Combinator::Descendant => {
+            collect_descendants_iterative(tree, current, budget, &mut next_nodes);
+        }
+        Combinator::NextSibling => {
+            if let Some(n) = tree.tree_node(current).and_then(|t| t.next_sibling) {
+                next_nodes.push(n);
+            }
+        }
+        Combinator::SubsequentSibling => {
+            let mut s = tree.tree_node(current).and_then(|t| t.next_sibling);
+            while let Some(id) = s {
+                if !budget.take_step() {
+                    break;
+                }
+                next_nodes.push(id);
+                s = tree.tree_node(id).and_then(|t| t.next_sibling);
+            }
+        }
+    }
+    for cand in next_nodes {
+        if !budget.take_step() {
+            return;
+        }
+        if !match_compound_in_tree(compound, tree, cand, env, budget) {
+            continue;
+        }
+        if tail_idx + 1 == sel.tail.len() {
+            out.push(cand);
+            return;
+        }
+        advance_forward(sel, tail_idx + 1, tree, cand, env, budget, visited, out);
+        if !out.is_empty() {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_complex_anchored_at(
+    sel: &ComplexSelector,
+    leading: Combinator,
+    anchor: NodeId,
+    tree: &ElementTree,
+    subject: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
+) -> bool {
+    if !budget.take_step() || !match_compound_in_tree(sel.subject(), tree, subject, env, budget) {
+        return false;
+    }
+    if sel.tail.is_empty() {
+        return is_related_to_anchor(leading, anchor, tree, subject, budget);
+    }
+    match_chain_to_anchor(
+        sel,
+        sel.tail.len() - 1,
+        leading,
+        anchor,
+        tree,
+        subject,
+        env,
+        budget,
+        failed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_chain_to_anchor(
+    sel: &ComplexSelector,
+    tail_idx: usize,
+    leading: Combinator,
+    anchor: NodeId,
+    tree: &ElementTree,
+    right_node: NodeId,
+    env: &Environment,
+    budget: &mut MatchBudget,
+    failed: &mut HashSet<(usize, NodeId)>,
+) -> bool {
+    if !budget.take_step() || failed.contains(&(tail_idx, right_node)) {
+        return false;
+    }
+    let combinator = sel.tail[tail_idx].0;
+    let left_compound = if tail_idx == 0 {
+        &sel.head
+    } else {
+        &sel.tail[tail_idx - 1].1
+    };
+    let mut check_left = |candidate: NodeId, budget: &mut MatchBudget| -> bool {
+        if !match_compound_in_tree(left_compound, tree, candidate, env, budget) {
+            return false;
+        }
+        if tail_idx == 0 {
+            is_related_to_anchor(leading, anchor, tree, candidate, budget)
+        } else {
+            match_chain_to_anchor(
+                sel,
+                tail_idx - 1,
+                leading,
+                anchor,
+                tree,
+                candidate,
+                env,
+                budget,
+                failed,
+            )
+        }
+    };
+    let matched = match combinator {
+        Combinator::Child => tree
+            .parent(right_node)
+            .is_some_and(|p| check_left(p, budget)),
+        Combinator::Descendant => {
+            let mut c = tree.parent(right_node);
+            let mut found = false;
+            while let Some(ancestor) = c {
+                if ancestor == anchor || !budget.take_step() {
+                    break;
+                }
+                if check_left(ancestor, budget) {
+                    found = true;
+                    break;
+                }
+                c = tree.parent(ancestor);
+            }
+            found
+        }
+        Combinator::NextSibling => tree
+            .tree_node(right_node)
+            .and_then(|n| n.prev_sibling)
+            .is_some_and(|s| check_left(s, budget)),
+        Combinator::SubsequentSibling => {
+            let mut c = tree.tree_node(right_node).and_then(|n| n.prev_sibling);
+            let mut found = false;
+            while let Some(sib) = c {
+                if !budget.take_step() {
+                    break;
+                }
+                if check_left(sib, budget) {
+                    found = true;
+                    break;
+                }
+                c = tree.tree_node(sib).and_then(|n| n.prev_sibling);
+            }
+            found
+        }
+    };
+    if !matched {
+        failed.insert((tail_idx, right_node));
+    }
+    matched
+}
+
+fn is_related_to_anchor(
+    leading: Combinator,
+    anchor: NodeId,
+    tree: &ElementTree,
+    node: NodeId,
+    budget: &mut MatchBudget,
+) -> bool {
+    match leading {
+        Combinator::Child => tree.parent(node) == Some(anchor),
+        Combinator::Descendant => {
+            let mut c = tree.parent(node);
+            while let Some(ancestor) = c {
+                if !budget.take_step() {
+                    return false;
+                }
+                if ancestor == anchor {
+                    return true;
+                }
+                c = tree.parent(ancestor);
+            }
+            false
+        }
+        Combinator::NextSibling => {
+            tree.tree_node(anchor).and_then(|n| n.next_sibling) == Some(node)
+        }
+        Combinator::SubsequentSibling => {
+            let mut s = tree.tree_node(anchor).and_then(|n| n.next_sibling);
+            while let Some(sib) = s {
+                if !budget.take_step() {
+                    return false;
+                }
+                if sib == node {
+                    return true;
+                }
+                s = tree.tree_node(sib).and_then(|n| n.next_sibling);
+            }
+            false
+        }
+    }
+}
+
+fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        let Some(node) = tree.tree_node(id) else {
+            break;
+        };
+        if node.facts.states.contains(PseudoStateFlags::SCOPE) {
+            return true;
+        }
+        cursor = node.parent;
+    }
+    false
+}
+
+fn node_lang_attr(node: &NodeFacts) -> Option<&str> {
+    node.attr("lang").or_else(|| node.attr("xml:lang"))
+}
+
+fn resolve_single_node_lang(node: &NodeFacts) -> Option<&str> {
+    node_lang_attr(node).filter(|s| !s.is_empty())
+}
+
+fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&str> {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        let node = tree.tree_node(id)?;
+        if let Some(val) = node_lang_attr(&node.facts) {
+            // HTML / Selectors 4: 显式空 `lang=""` 终止祖先语言继承，声明“语言未知”。
+            return (!val.is_empty()).then_some(val);
+        }
+        cursor = node.parent;
+    }
+    None
+}
+
+/// 按 RFC 4647 扩展语言范围过滤算法匹配 `:lang(...)`（ASCII 大小写不敏感，支持 `*` 与子标签跳过，单字符子标签阻断跳过）。
+fn lang_matches_rfc4647(lang: &str, range: &str) -> bool {
+    let lang_subs: Vec<&str> = lang.split('-').collect();
+    let range_subs: Vec<&str> = range.split('-').collect();
+    if lang_subs.is_empty()
+        || range_subs.is_empty()
+        || lang_subs[0].is_empty()
+        || range_subs[0].is_empty()
+    {
+        return false;
+    }
+    if range_subs[0] != "*" && !range_subs[0].eq_ignore_ascii_case(lang_subs[0]) {
+        return false;
+    }
+    let mut li = 1usize;
+    let mut ri = 1usize;
+    while ri < range_subs.len() {
+        let r = range_subs[ri];
+        if r == "*" {
+            ri += 1;
+            continue;
+        }
+        if li >= lang_subs.len() {
+            return false;
+        }
+        if r.eq_ignore_ascii_case(lang_subs[li]) {
+            ri += 1;
+            li += 1;
+        } else if lang_subs[li].len() == 1 {
+            return false;
+        } else {
+            li += 1;
+        }
+    }
+    true
+}
+
+/// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取书写方向提示；
+/// 当 `walk_ancestors` 为 `true` 时，对树内节点沿祖先链向上查找（与 `:dir()` 语义一致）。
+pub(crate) fn resolve_facts_direction_hint(
+    facts: &Facts,
+    walk_ancestors: bool,
+) -> Option<CascadeDirection> {
+    match &facts.inner {
+        FactsInner::Standalone(node) => resolve_single_node_direction(node),
+        FactsInner::InTree { tree, node } => {
+            if !walk_ancestors {
+                return tree
+                    .tree_node(*node)
+                    .and_then(|t| resolve_single_node_direction(&t.facts));
+            }
+            let mut cursor = Some(*node);
+            while let Some(id) = cursor {
+                let Some(t_node) = tree.tree_node(id) else {
+                    break;
+                };
+                if let Some(dir) = resolve_single_node_direction(&t_node.facts) {
+                    return Some(dir);
+                }
+                cursor = t_node.parent;
+            }
+            None
+        }
+    }
+}
+
+fn element_matches(sel: Option<&ElementSelector>, tag: &str) -> bool {
+    match sel {
+        None | Some(ElementSelector::Universal) => true,
+        Some(ElementSelector::Tag(t)) => t.eq_ignore_ascii_case(tag),
+    }
+}
+
+/// WHATWG HTML 标准规定的 46 个默认 ASCII 大小写不敏感属性值匹配列表（显式 `s` 修饰符仍强制区分大小写）。
+fn is_html_case_insensitive_attr(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
+}
+
+fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
+    let Some(actual) = node.attr(&attr.name) else {
+        return false;
+    };
+    let Some(ref matcher) = attr.matcher else {
+        return true;
+    };
+    let case_insensitive = match attr.case_sensitivity {
+        AttrCaseSensitivity::Insensitive => true,
+        AttrCaseSensitivity::Sensitive => false,
+        AttrCaseSensitivity::Default => is_html_case_insensitive_attr(&attr.name),
+    };
+    match matcher {
+        AttrMatcher::Exact(expected) => {
+            if case_insensitive {
+                actual.eq_ignore_ascii_case(expected)
+            } else {
+                actual == expected
+            }
+        }
+        AttrMatcher::Includes(word) => {
+            if word.is_empty() || word.chars().any(char::is_whitespace) {
+                return false;
+            }
+            actual.split_ascii_whitespace().any(|tok| {
+                if case_insensitive {
+                    tok.eq_ignore_ascii_case(word)
+                } else {
+                    tok == word
+                }
+            })
+        }
+        AttrMatcher::Prefix(prefix) => {
+            if prefix.is_empty() {
+                return false;
+            }
+            if case_insensitive {
+                actual
+                    .get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            } else {
+                actual.starts_with(prefix.as_str())
+            }
+        }
+        AttrMatcher::Suffix(suffix) => {
+            if suffix.is_empty() {
+                return false;
+            }
+            if case_insensitive {
+                actual.len() >= suffix.len()
+                    && actual
+                        .get(actual.len() - suffix.len()..)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+            } else {
+                actual.ends_with(suffix.as_str())
+            }
+        }
+        AttrMatcher::Substring(sub) => {
+            if sub.is_empty() {
+                return false;
+            }
+            if case_insensitive {
+                actual
+                    .to_ascii_lowercase()
+                    .contains(&sub.to_ascii_lowercase())
+            } else {
+                actual.contains(sub.as_str())
+            }
+        }
+        AttrMatcher::DashMatch(prefix) => {
+            let matches_prefix = if case_insensitive {
+                actual.len() >= prefix.len()
+                    && actual
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            } else {
+                actual.starts_with(prefix.as_str())
+            };
+            matches_prefix
+                && (actual.len() == prefix.len()
+                    || actual.as_bytes().get(prefix.len()) == Some(&b'-'))
+        }
+    }
+}
+
+fn dir_matches(expected: TextDirection, actual: CascadeDirection) -> bool {
+    matches!(
+        (expected, actual),
+        (TextDirection::Ltr, CascadeDirection::Ltr) | (TextDirection::Rtl, CascadeDirection::Rtl)
+    )
+}
+
+fn resolve_single_node_direction(node: &NodeFacts) -> Option<CascadeDirection> {
+    if let Some(dir) = node.direction {
+        return Some(dir);
+    }
+    let attr_dir = node.attr("dir")?;
+    if attr_dir.eq_ignore_ascii_case("rtl") {
+        Some(CascadeDirection::Rtl)
+    } else if attr_dir.eq_ignore_ascii_case("ltr") {
+        Some(CascadeDirection::Ltr)
+    } else {
+        None
+    }
+}
+
+fn resolve_node_direction(
+    tree: &ElementTree,
+    node_id: NodeId,
+    default_dir: CascadeDirection,
+) -> CascadeDirection {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        let Some(node) = tree.tree_node(id) else {
+            break;
+        };
+        if let Some(dir) = resolve_single_node_direction(&node.facts) {
+            return dir;
+        }
+        cursor = node.parent;
+    }
+    default_dir
+}
+
+fn child_index_1based(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
+    child_position(tree, node_id).map(|(idx, _)| idx)
+}
+
+fn child_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
+    let Some(parent) = tree.parent(node_id) else {
+        return tree.node(node_id).map(|_| (1, 1));
+    };
+    let siblings = tree.children(parent);
+    let idx = siblings.iter().position(|&id| id == node_id)?;
+    Some((idx + 1, siblings.len()))
+}
+
+fn filtered_child_position(
+    tree: &ElementTree,
+    node_id: NodeId,
+    filter: &[ComplexSelector],
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> Option<(usize, usize)> {
+    let self_matches = filter
+        .iter()
+        .any(|c| match_complex_in_tree(c, tree, node_id, env, false, budget));
+    if budget.exhausted || !self_matches {
+        return None;
+    }
+    let Some(parent) = tree.parent(node_id) else {
+        return Some((1, 1));
+    };
+    let mut idx = 0usize;
+    let mut total = 0usize;
+    for &sib in tree.children(parent) {
+        if !budget.take_step() {
+            return None;
+        }
+        let matches = if sib == node_id {
+            true
+        } else {
+            filter
+                .iter()
+                .any(|c| match_complex_in_tree(c, tree, sib, env, false, budget))
+        };
+        if budget.exhausted {
+            return None;
+        }
+        if matches {
+            total += 1;
+            if sib == node_id {
+                idx = total;
+            }
+        }
+    }
+    if budget.exhausted {
+        return None;
+    }
+    (idx > 0).then_some((idx, total))
+}
+
+fn type_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
+    let my_tag = &tree.node(node_id)?.tag;
+    let Some(parent) = tree.parent(node_id) else {
+        return Some((1, 1));
+    };
+    let mut idx = 0usize;
+    let mut total = 0usize;
+    for &sib in tree.children(parent) {
+        if let Some(s) = tree.node(sib)
+            && s.tag.eq_ignore_ascii_case(my_tag)
+        {
+            total += 1;
+            if sib == node_id {
+                idx = total;
+            }
+        }
+    }
+    (idx > 0).then_some((idx, total))
+}
+
+fn state_flag_for_pseudo(pc: &PseudoClass) -> Option<PseudoStateFlags> {
+    match pc {
+        PseudoClass::Hover => Some(PseudoStateFlags::HOVER),
+        PseudoClass::Focus => Some(PseudoStateFlags::FOCUS),
+        PseudoClass::FocusVisible => Some(PseudoStateFlags::FOCUS_VISIBLE),
+        PseudoClass::FocusWithin => Some(PseudoStateFlags::FOCUS_WITHIN),
+        PseudoClass::Active => Some(PseudoStateFlags::ACTIVE),
+        PseudoClass::Disabled => Some(PseudoStateFlags::DISABLED),
+        PseudoClass::Enabled => Some(PseudoStateFlags::ENABLED),
+        PseudoClass::Checked => Some(PseudoStateFlags::CHECKED),
+        PseudoClass::Indeterminate => Some(PseudoStateFlags::INDETERMINATE),
+        PseudoClass::PlaceholderShown => Some(PseudoStateFlags::PLACEHOLDER_SHOWN),
+        PseudoClass::Autofill => Some(PseudoStateFlags::AUTOFILL),
+        PseudoClass::Optional => Some(PseudoStateFlags::OPTIONAL),
+        PseudoClass::Required => Some(PseudoStateFlags::REQUIRED),
+        PseudoClass::Valid => Some(PseudoStateFlags::VALID),
+        PseudoClass::Invalid => Some(PseudoStateFlags::INVALID),
+        PseudoClass::UserValid => Some(PseudoStateFlags::USER_VALID),
+        PseudoClass::UserInvalid => Some(PseudoStateFlags::USER_INVALID),
+        PseudoClass::InRange => Some(PseudoStateFlags::IN_RANGE),
+        PseudoClass::OutOfRange => Some(PseudoStateFlags::OUT_OF_RANGE),
+        PseudoClass::ReadOnly => Some(PseudoStateFlags::READ_ONLY),
+        PseudoClass::Target => Some(PseudoStateFlags::TARGET),
+        PseudoClass::Visited => Some(PseudoStateFlags::VISITED),
+        PseudoClass::Inert => Some(PseudoStateFlags::INERT),
+        PseudoClass::Open => Some(PseudoStateFlags::OPEN),
+        PseudoClass::PopoverOpen => Some(PseudoStateFlags::POPOVER_OPEN),
+        PseudoClass::Default => Some(PseudoStateFlags::DEFAULT_STATE),
+        PseudoClass::Host => Some(PseudoStateFlags::HOST),
+        PseudoClass::Scope => Some(PseudoStateFlags::SCOPE),
+        PseudoClass::Root => Some(PseudoStateFlags::ROOT),
+        _ => None,
+    }
+}

@@ -6,6 +6,8 @@ use crate::value::{
     Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
 };
 use crate::value_calc_type::{CalcDimType, infer_calc_dim_type};
+pub use crate::value_color_rel::check_relative_color_math_fn;
+use crate::value_color_rel::{parse_relative_color_generic, starts_with_var_call};
 
 fn is_calc_percentage_or_dynamic(expr: &CalcExpr) -> bool {
     match infer_calc_dim_type(expr) {
@@ -781,6 +783,9 @@ fn is_valid_slot_token(
             (ColorChannelSlot::PctOnly, Some(CalcDimType::Concrete(v))) => v.is_percentage(),
             _ => false,
         },
+        CssValue::Function { name, args } => {
+            rel_keywords.is_some_and(|kws| check_relative_color_math_fn(name, args, slot, kws))
+        }
         _ => false,
     }
 }
@@ -957,7 +962,13 @@ fn parse_channel_color_or_var(
     match strict_parse(inner, offset, depth) {
         Ok(val) => Ok(val),
         Err(err) if tokens_contain_var_call(inner) || starts_with_from_ident(inner) => {
-            let generic = crate::value::parse_generic_function_args(name, inner, offset, depth)?;
+            let generic = parse_relative_color_generic(
+                name,
+                inner,
+                offset,
+                depth,
+                Some(grammar.rel_keywords()),
+            )?;
             let CssValue::Function { ref args, .. } = generic else {
                 return Err(err);
             };
@@ -1075,6 +1086,25 @@ pub(crate) fn parse_oklch_or_var(
     )
 }
 
+pub(crate) fn parse_other_color_fn(
+    lower: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+) -> Result<CssValue, ParseError> {
+    if starts_with_from_ident(inner) || starts_with_var_call(inner) {
+        let fixed_kws: Option<&'static [&'static str]> = match lower {
+            "hwb" => Some(&["h", "w", "b", "alpha"]),
+            "lab" | "oklab" => Some(&["l", "a", "b", "alpha"]),
+            "lch" => Some(&["l", "c", "h", "alpha"]),
+            _ => None,
+        };
+        parse_relative_color_generic(lower, inner, offset, depth, fixed_kws)
+    } else {
+        crate::value::parse_generic_function_args(lower, inner, offset, depth)
+    }
+}
+
 /// `color-mix()` 在静态语法齐全时保持严格解析；仅在含直接 `var()` 时通过精确 13 状态
 /// 位掩码 NFA 校验可达性并保留符号级 `Function`。
 pub(crate) fn parse_color_mix_or_var(
@@ -1186,6 +1216,13 @@ mod tests {
             "rgb(100%, 50%, 0.5, var(--a))",
             "rgb(255 var(--x) r)",
             "hsl(var(--x) r g b)",
+            "hsl(from rgb(255, 0, 0) calc(h + 120deg) s l)",
+            "hsl(from rgb(255, 0, 0) h calc(s - 50%) l)",
+            "hsl(from rgb(255, 0, 0) calc(r + 10) s l)",
+            "hsl(from rgb(255, 0, 0) calc(h + 10px) s l)",
+            "hsl(from rgb(255, 0, 0) h calc(h * 1deg) l)",
+            "rgb(from red calc(r - 50%) g b)",
+            "oklch(from red l c calc(h + 30deg))",
         ] {
             assert!(
                 parse_value(bad).is_err(),
@@ -1193,6 +1230,12 @@ mod tests {
             );
         }
         for ok in [
+            "hsl(from rgb(255, 0, 0) calc(h + 120) s l)",
+            "hwb(from rgb(255, 0, 0) calc(h + 240) w b)",
+            "rgb(from red calc(r * 0.5) g b / calc(alpha / 2))",
+            "oklch(from red calc(l + 0.1) min(c, 0.2) calc(h + 30))",
+            "color(from color(display-p3 1 0 0) display-p3 calc(r * 0.5) g b)",
+            "color(from color(xyz 0.5 0.5 0.5) xyz calc(x + 0.1) y z)",
             "rgb(var(--channels))",
             "rgb(var(--rg), 0)",
             "rgb(var(--r) 0, 0)",
