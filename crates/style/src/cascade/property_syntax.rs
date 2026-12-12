@@ -18,7 +18,7 @@ use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_contains_percentage, check_calc_type, is_angle_unit,
     is_angle_value, is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
     is_length_percentage, is_length_value, is_non_negative_length_value, is_number_or_percentage,
-    is_resolution_unit, is_time_unit, top_level_numbers_are_integers, value_contains_var,
+    is_resolution_unit, is_time_unit, top_level_numbers_are_integers,
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
@@ -31,6 +31,7 @@ use super::resolve_current_color::{
 use super::resolve_custom::reparse_substituted_value;
 use super::sheet::PropertySyntax;
 use super::shorthand::serialize_css_value_raw;
+use super::value::{css_value_contains_attr, css_value_contains_var};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyntaxMultiplier {
@@ -258,13 +259,27 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
     }
 }
 
-/// 检查 `@property initial-value` 是否计算独立（允许绝对长度与视口相对长度，禁止 `var()`、CSS 全局关键字及字号/行高/容器相对单位）。
+/// 检查 `@property initial-value` 是否计算独立（允许绝对长度与视口相对长度，禁止 `var()`、`attr()`、CSS 全局关键字及字号/行高/容器相对单位）。
 pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
-    if value_contains_var(val) {
+    if css_value_contains_var(val) || css_value_contains_attr(val) {
         return false;
     }
     match val {
         CssValue::Wide(_) => false,
+        CssValue::RawTokens(raw) => tokenize(raw).is_ok_and(|tokens| {
+            tokens.iter().all(|t| match &t.token {
+                CssToken::Function(name) => !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "var" | "env" | "attr" | "if"
+                ),
+                CssToken::Dimension { unit, .. } => {
+                    let u = Unit::from_css(unit);
+                    is_computationally_independent_length_unit(&u)
+                        || is_context_free_non_length_unit(&u)
+                }
+                _ => true,
+            })
+        }),
         CssValue::Dimension { unit, .. } => {
             is_computationally_independent_length_unit(unit)
                 || is_context_free_non_length_unit(unit)
@@ -802,43 +817,51 @@ fn matches_syntax_component(
     }
 }
 
-/// 校验运行期自定义属性值是否匹配 [`PropertySyntax`]（覆盖全部语法原子、`Union` 与 `+`/`#` 列表）。
+/// 校验运行期自定义属性值是否匹配 [`PropertySyntax`]（迭代遍历 `Union`，避免深度构造导致栈溢出）。
 pub(crate) fn matches_public_syntax_runtime(
     syntax: &PropertySyntax,
     val: &CssValue,
     raw: &str,
 ) -> bool {
-    match syntax {
-        PropertySyntax::Universal => true,
-        PropertySyntax::Union(branches) => branches
-            .iter()
-            .any(|b| matches_public_syntax_runtime(b, val, raw)),
-        PropertySyntax::Multiplier(inner, mult) => {
-            let m = if *mult == '+' {
-                SyntaxMultiplier::Plus
-            } else {
-                SyntaxMultiplier::Hash
-            };
-            let Some(dt) = public_atom_to_data_type(inner) else {
-                return false;
-            };
-            let comp = SyntaxComponent {
-                data_type: dt,
-                multiplier: m,
-            };
-            matches_syntax_component(&comp, val, raw, true, true)
-        }
-        atom => {
-            let Some(dt) = public_atom_to_data_type(atom) else {
-                return false;
-            };
-            let comp = SyntaxComponent {
-                data_type: dt,
-                multiplier: SyntaxMultiplier::Single,
-            };
-            matches_syntax_component(&comp, val, raw, true, true)
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        match node {
+            PropertySyntax::Universal => return true,
+            PropertySyntax::Union(branches) => {
+                for b in branches.iter().rev() {
+                    stack.push(b);
+                }
+            }
+            PropertySyntax::Multiplier(inner, mult) => {
+                let m = if *mult == '+' {
+                    SyntaxMultiplier::Plus
+                } else {
+                    SyntaxMultiplier::Hash
+                };
+                if let Some(dt) = public_atom_to_data_type(inner) {
+                    let comp = SyntaxComponent {
+                        data_type: dt,
+                        multiplier: m,
+                    };
+                    if matches_syntax_component(&comp, val, raw, true, true) {
+                        return true;
+                    }
+                }
+            }
+            atom => {
+                if let Some(dt) = public_atom_to_data_type(atom) {
+                    let comp = SyntaxComponent {
+                        data_type: dt,
+                        multiplier: SyntaxMultiplier::Single,
+                    };
+                    if matches_syntax_component(&comp, val, raw, true, true) {
+                        return true;
+                    }
+                }
+            }
         }
     }
+    false
 }
 
 fn public_atom_to_data_type(atom: &PropertySyntax) -> Option<SyntaxDataType> {
@@ -1183,6 +1206,70 @@ fn format_validated_syntax_value(
     calc: &CalcContext,
     color_ctx: &ColorEvalCtx,
 ) -> Option<String> {
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        match node {
+            PropertySyntax::Union(branches) => {
+                for b in branches.iter().rev() {
+                    stack.push(b);
+                }
+            }
+            PropertySyntax::Multiplier(inner, sep) => {
+                if !matches_public_syntax_runtime(node, val, raw) {
+                    continue;
+                }
+                let expected_sep = if *sep == '#' {
+                    ListSeparator::Comma
+                } else {
+                    ListSeparator::Space
+                };
+                let items: &[CssValue] = match val {
+                    CssValue::List { separator, items } if *separator == expected_sep => {
+                        items.as_slice()
+                    }
+                    other => std::slice::from_ref(other),
+                };
+                let joiner = if *sep == '#' { ", " } else { " " };
+                if let PropertySyntax::Ident(expected) = inner.as_ref() {
+                    return Some(vec![expected.as_str(); items.len()].join(joiner));
+                }
+                let mut formatted = Vec::with_capacity(items.len());
+                let mut ok = true;
+                for item in items {
+                    let item_raw = serialize_css_value_raw(item);
+                    if let Some(s) =
+                        format_validated_leaf_syntax(inner, item, &item_raw, calc, color_ctx)
+                    {
+                        formatted.push(s);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Some(formatted.join(joiner));
+                }
+            }
+            leaf => {
+                if !matches_public_syntax_runtime(leaf, val, raw) {
+                    continue;
+                }
+                if let Some(s) = format_validated_leaf_syntax(leaf, val, raw, calc, color_ctx) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_validated_leaf_syntax(
+    syntax: &PropertySyntax,
+    val: &CssValue,
+    raw: &str,
+    calc: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+) -> Option<String> {
     match syntax {
         PropertySyntax::Universal => Some(raw.to_owned()),
         PropertySyntax::Length => {
@@ -1242,38 +1329,6 @@ fn format_validated_syntax_value(
             EvalQty::Ms(ms) => Some(format!("{}s", format_css_number(ms / 1000.0))),
             _ => None,
         },
-        PropertySyntax::Union(branches) => branches.iter().find_map(|b| {
-            if matches_public_syntax_runtime(b, val, raw) {
-                format_validated_syntax_value(b, val, raw, calc, color_ctx)
-            } else {
-                None
-            }
-        }),
-        PropertySyntax::Multiplier(inner, sep) => {
-            let expected_sep = if *sep == '#' {
-                ListSeparator::Comma
-            } else {
-                ListSeparator::Space
-            };
-            let items: &[CssValue] = match val {
-                CssValue::List { separator, items } if *separator == expected_sep => {
-                    items.as_slice()
-                }
-                other => std::slice::from_ref(other),
-            };
-            let joiner = if *sep == '#' { ", " } else { " " };
-            if let PropertySyntax::Ident(expected) = inner.as_ref() {
-                return Some(vec![expected.as_str(); items.len()].join(joiner));
-            }
-            let mut formatted = Vec::with_capacity(items.len());
-            for item in items {
-                let item_raw = serialize_css_value_raw(item);
-                formatted.push(format_validated_syntax_value(
-                    inner, item, &item_raw, calc, color_ctx,
-                )?);
-            }
-            Some(formatted.join(joiner))
-        }
         PropertySyntax::TransformFunction | PropertySyntax::TransformList => {
             format_transform_value_with_lengths(val, calc).or_else(|| Some(raw.trim().to_owned()))
         }
@@ -1291,5 +1346,6 @@ fn format_validated_syntax_value(
         | PropertySyntax::Url
         | PropertySyntax::Image
         | PropertySyntax::Ident(_) => Some(raw.trim().to_owned()),
+        PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }
 }

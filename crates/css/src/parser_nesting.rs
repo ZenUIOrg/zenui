@@ -308,7 +308,7 @@ pub(crate) fn desugar_nested_selector_list(
     let mut selectors = Vec::with_capacity(nested.len());
     for rel in nested {
         let mut replaced = false;
-        let desugared = replace_nesting_in_complex(
+        let mut desugared = replace_nesting_in_complex(
             &rel.selector,
             &effective_parent,
             parent_cost,
@@ -317,11 +317,19 @@ pub(crate) fn desugar_nested_selector_list(
             &mut remaining,
             offset,
         )?;
+        let empty_comp = || CompoundSelector {
+            element: None,
+            simples: Vec::new(),
+            pseudo_element: None,
+        };
         if let Some(leading_comb) = rel.leading {
             spend_budget(&mut remaining, parent_cost.max(1), offset)?;
             let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
-            tail.push((leading_comb, desugared.head));
-            tail.extend(desugared.tail);
+            tail.push((
+                leading_comb,
+                std::mem::replace(&mut desugared.head, empty_comp()),
+            ));
+            tail.append(&mut desugared.tail);
             selectors.push(ComplexSelector {
                 head: CompoundSelector {
                     element: None,
@@ -337,8 +345,11 @@ pub(crate) fn desugar_nested_selector_list(
         } else {
             spend_budget(&mut remaining, parent_cost.max(1), offset)?;
             let mut tail = Vec::with_capacity(desugared.tail.len() + 1);
-            tail.push((Combinator::Descendant, desugared.head));
-            tail.extend(desugared.tail);
+            tail.push((
+                Combinator::Descendant,
+                std::mem::replace(&mut desugared.head, empty_comp()),
+            ));
+            tail.append(&mut desugared.tail);
             selectors.push(ComplexSelector {
                 head: CompoundSelector {
                     element: None,

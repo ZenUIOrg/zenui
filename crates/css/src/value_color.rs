@@ -421,10 +421,11 @@ fn parse_color_mix_stop(
         CssValue::Var { .. } => true,
         _ => false,
     };
-    match value {
+    let mut value = value;
+    match &mut value {
         CssValue::List {
             separator: ListSeparator::Space,
-            mut items,
+            items,
         } if items.len() == 2 => {
             let second = items.pop().unwrap();
             let first = items.pop().unwrap();
@@ -447,8 +448,8 @@ fn parse_color_mix_stop(
             offset,
         )),
         CssValue::Empty => Err(ParseError::new("empty `color-mix()` stop", offset)),
-        color if is_color_mix_color_like(&color) => Ok(ColorMixStop {
-            color,
+        other if is_color_mix_color_like(other) => Ok(ColorMixStop {
+            color: std::mem::replace(other, CssValue::Empty),
             percentage: None,
         }),
         _ => Err(ParseError::new("invalid `color-mix()` color stop", offset)),

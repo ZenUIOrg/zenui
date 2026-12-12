@@ -12,7 +12,8 @@ use zenui_css::at_rule::{
     SupportsCondition, parse_container_query, parse_media_query_list, parse_supports_condition,
 };
 use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style, parse_stylesheet,
+    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
+    parse_inline_style_full_cascade, parse_stylesheet,
 };
 use zenui_css::selector::{
     Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
@@ -329,7 +330,11 @@ impl CapabilityMatrix {
         } else {
             format!("{property}: {value}")
         };
-        let parsed = parse_inline_style(&text).map_err(|_| {
+        let parsed = match self.profile {
+            CapabilityProfile::FullCascade => parse_inline_style_full_cascade(&text),
+            CapabilityProfile::Current => parse_inline_style(&text),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 text.clone(),
                 CapabilityStatus::Unsupported {
@@ -361,7 +366,11 @@ impl CapabilityMatrix {
     ///
     /// 声明解析失败或任一声明超出当前能力矩阵范围时返回 [`CapabilityError`]。
     pub fn check_inline_style_css(self, input: &str) -> Result<(), CapabilityError> {
-        let decls = parse_inline_style(input).map_err(|_| {
+        let decls = match self.profile {
+            CapabilityProfile::FullCascade => parse_inline_style_full_cascade(input),
+            CapabilityProfile::Current => parse_inline_style(input),
+        }
+        .map_err(|_| {
             CapabilityError::new(
                 input,
                 CapabilityStatus::Unsupported {

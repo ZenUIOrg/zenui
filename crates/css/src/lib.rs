@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod at_rule_iter;
 mod at_rule_supports;
 mod at_rule_tokens;
 mod named_colors;
@@ -23,10 +24,12 @@ mod parser_nesting;
 #[cfg(test)]
 mod parser_nesting_tests;
 mod selector_an_plus_b;
+mod selector_iter;
 mod value_calc;
 mod value_calc_type;
 mod value_color;
 mod value_color_rel;
+mod value_iter;
 mod value_subst;
 
 pub mod at_rule;

@@ -5,7 +5,7 @@
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit};
+use zenui_css::value::{CalcExpr, CssValue, ListSeparator, Unit};
 
 pub(super) use super::capability_color::is_color_value;
 
@@ -487,13 +487,24 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
 }
 
 /// `FULL_CASCADE` 统一长度单位表：在 [`is_length_unit`] 基础上纳入字体度量单位
-/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`/`rex`/`rch`/`rcap`/`ric`），
-/// 与 `calc_eval::eval_dimension` 和媒体/容器查询共享同一权威。
+/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`/`rex`/`rch`/`rcap`/`ric`）与容器查询长度单位
+/// （`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`），与 `calc_eval::eval_dimension` 共享同一权威。
 pub(super) fn is_full_cascade_length_unit(unit: &Unit) -> bool {
     is_length_unit(unit)
         || matches!(
             unit,
-            Unit::Ch | Unit::Ex | Unit::Cap | Unit::Ic | Unit::Lh | Unit::Rlh
+            Unit::Ch
+                | Unit::Ex
+                | Unit::Cap
+                | Unit::Ic
+                | Unit::Lh
+                | Unit::Rlh
+                | Unit::Cqw
+                | Unit::Cqh
+                | Unit::Cqi
+                | Unit::Cqb
+                | Unit::Cqmin
+                | Unit::Cqmax
         )
         || matches!(
             unit,
@@ -595,28 +606,6 @@ pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
     }
 }
 
-pub(super) fn calc_contains_var(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Number(_)
-        | CalcExpr::Const(_)
-        | CalcExpr::Percentage(_)
-        | CalcExpr::Dimension { .. } => false,
-        CalcExpr::Neg(inner) => calc_contains_var(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_contains_var(a) || calc_contains_var(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_var),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_contains_var(a) || calc_contains_var(b) || calc_contains_var(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
-            zenui_css::value::CalcMathArg::Expr(e) => calc_contains_var(e),
-            zenui_css::value::CalcMathArg::Keyword(_) => false,
-        }),
-    }
-}
-
 /// 判断 `calc()` 表达式树中是否包含任意 `<percentage>` 节点（用于禁止非百分比属性/语法在 `calc()` 中出现 `% / %` 等百分比词法）。
 pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
     match expr {
@@ -639,41 +628,6 @@ pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
             zenui_css::value::CalcMathArg::Expr(e) => calc_contains_percentage(e),
             zenui_css::value::CalcMathArg::Keyword(_) => false,
         }),
-    }
-}
-
-pub(super) fn value_contains_var(v: &CssValue) -> bool {
-    match v {
-        CssValue::Var { .. } => true,
-        CssValue::Calc(expr) => calc_contains_var(expr),
-        CssValue::List { items, .. } => items.iter().any(value_contains_var),
-        CssValue::Function { args, .. } => args.iter().any(value_contains_var),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => value_contains_var(inner),
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            value_contains_var(r)
-                || value_contains_var(g)
-                || value_contains_var(b)
-                || alpha.as_deref().is_some_and(value_contains_var)
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
-            value_contains_var(h)
-                || value_contains_var(s)
-                || value_contains_var(l)
-                || alpha.as_deref().is_some_and(value_contains_var)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            value_contains_var(l)
-                || value_contains_var(c)
-                || value_contains_var(h)
-                || alpha.as_deref().is_some_and(value_contains_var)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            value_contains_var(&left.color)
-                || value_contains_var(&right.color)
-                || left.percentage.as_ref().is_some_and(value_contains_var)
-                || right.percentage.as_ref().is_some_and(value_contains_var)
-        }
-        _ => false,
     }
 }
 

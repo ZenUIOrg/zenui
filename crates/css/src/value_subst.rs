@@ -131,19 +131,19 @@ fn is_valid_attr_type_syntax(tokens: &[SpannedToken]) -> bool {
 }
 
 fn is_known_attr_syntax_type(ty: &str, has_multiplier: bool) -> bool {
-    let lower = ty.to_ascii_lowercase();
-    if lower == "transform-list" {
+    // CSS Properties & Values Level 1 `<syntax>` 数据类型名区分大小写，仅接受小写规范名；
+    // CSS Values Level 5 出于安全边界禁止在 `attr(... type(...))` 中使用 `<url>`。
+    if ty == "transform-list" {
         return !has_multiplier;
     }
     matches!(
-        lower.as_str(),
+        ty,
         "length"
             | "number"
             | "percentage"
             | "length-percentage"
             | "color"
             | "image"
-            | "url"
             | "integer"
             | "angle"
             | "time"
@@ -277,11 +277,15 @@ pub(crate) fn is_recoverable_subst_error(err: &ParseError) -> bool {
         || msg.starts_with("disallowed `")
 }
 
-/// 检查记号切片中是否存在真实 `attr(` 函数记号。
-pub(crate) fn tokens_contain_attr(tokens: &[SpannedToken]) -> bool {
-    tokens
-        .iter()
-        .any(|t| matches!(&t.token, CssToken::Function(f) if f.eq_ignore_ascii_case("attr")))
+/// 检查记号切片中是否存在真实 `var(` 或 `attr(` 替换函数记号。
+pub(crate) fn tokens_contain_var_or_attr(tokens: &[SpannedToken]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Function(f)
+                if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("attr")
+        )
+    })
 }
 
 /// 校验任意 `<declaration-value>` 记号流（用于自定义属性、`var()`/`attr()` 回退值、

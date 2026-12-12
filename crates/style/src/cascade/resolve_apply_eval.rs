@@ -1154,6 +1154,46 @@ fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
     format!("{fn_lower}({})", parts.join(", "))
 }
 
+fn is_css_generic_font_family(lower: &str) -> bool {
+    matches!(
+        lower,
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "math"
+            | "emoji"
+            | "fangsong"
+    )
+}
+
+fn is_unquotable_font_family_ident(s: &str) -> bool {
+    let Ok(tokens) = zenui_css::lexer::tokenize(s) else {
+        return false;
+    };
+    let [tok] = tokens.as_slice() else {
+        return false;
+    };
+    let zenui_css::lexer::CssToken::Ident(id) = &tok.token else {
+        return false;
+    };
+    if id != s {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    !is_css_generic_font_family(&lower)
+        && !matches!(
+            lower.as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+        )
+}
+
 pub(crate) fn format_font_family(value: &CssValue) -> String {
     let items = match value {
         CssValue::List {
@@ -1164,29 +1204,39 @@ pub(crate) fn format_font_family(value: &CssValue) -> String {
     };
     items
         .iter()
-        .map(|item| {
-            if let Some(s) = super::value::extract_ident_text(item) {
-                let lower = s.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "serif"
-                        | "sans-serif"
-                        | "monospace"
-                        | "cursive"
-                        | "fantasy"
-                        | "system-ui"
-                        | "ui-serif"
-                        | "ui-sans-serif"
-                        | "ui-monospace"
-                        | "ui-rounded"
-                        | "math"
-                        | "emoji"
-                        | "fangsong"
-                ) {
-                    return lower;
+        .map(|item| match item {
+            CssValue::String(s) => {
+                if is_unquotable_font_family_ident(s) {
+                    s.clone()
+                } else {
+                    escape_css_string_literal(s)
                 }
             }
-            serialize_css_value_raw(item)
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items: parts,
+            } if parts.len() > 1 => {
+                let joined = parts
+                    .iter()
+                    .map(|p| {
+                        super::value::extract_ident_text(p)
+                            .map(std::borrow::Cow::into_owned)
+                            .unwrap_or_else(|| serialize_css_value_raw(p))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                escape_css_string_literal(&joined)
+            }
+            other => {
+                if let Some(s) = super::value::extract_ident_text(other) {
+                    let lower = s.to_ascii_lowercase();
+                    if is_css_generic_font_family(&lower) {
+                        return lower;
+                    }
+                    return s.into_owned();
+                }
+                serialize_css_value_raw(other)
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")

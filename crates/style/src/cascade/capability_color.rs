@@ -7,8 +7,9 @@ use zenui_css::value::{
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_is_const_non_finite, is_angle_unit, is_finite_calc_expected,
-    is_finite_calc_number, space_items, value_contains_var,
+    is_finite_calc_number, space_items,
 };
+use super::value::css_value_contains_var;
 
 fn is_color_num_pct_channel(v: &CssValue) -> bool {
     matches!(v, CssValue::Number(n) if n.is_finite())
@@ -506,7 +507,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
         CssValue::Color(_) | CssValue::Var { .. } => true,
         CssValue::Function { name, args } => {
             let lower = name.to_ascii_lowercase();
-            let has_var = args.iter().any(value_contains_var);
+            let has_var = args.iter().any(css_value_contains_var);
             let no_non_finite_calc = !args.iter().any(value_has_non_finite_calc);
             match lower.as_str() {
                 "rgb" | "rgba" | "hsl" | "hsla" => {

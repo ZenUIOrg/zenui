@@ -11,7 +11,7 @@ use zenui_css::value::{CssValue, ListSeparator};
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability_calc::{
     as_ident_lower, calc_contains_percentage, is_angle_value, is_full_cascade_length_unit,
-    is_number_or_percentage, is_time_unit, space_items, value_contains_var,
+    is_number_or_percentage, is_time_unit, space_items,
 };
 use super::capability_images::is_full_cascade_image_value;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
@@ -43,6 +43,8 @@ pub(super) fn dummy_calc_ctx() -> CalcContext {
         elem_line_height_px: 19.2,
         viewport_width_px: 1280.0,
         viewport_height_px: 800.0,
+        container_width_px: Some(1280.0),
+        container_height_px: Some(800.0),
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -60,7 +62,7 @@ fn dummy_color_ctx() -> ColorEvalCtx {
 
 /// 检查值 AST 中是否包含延迟 `var()` 或 `attr()` 代换。
 pub(crate) fn value_has_substitution(value: &CssValue) -> bool {
-    value_contains_var(value) || super::value::css_value_contains_attr(value)
+    super::value::css_value_contains_var(value) || super::value::css_value_contains_attr(value)
 }
 
 fn contains_malformed_var_fn(value: &CssValue) -> bool {
@@ -671,11 +673,7 @@ pub(crate) fn is_valid_physical_longhand(
                 })
         }
         P::ListStylePosition => kw(v, &["inside", "outside"]),
-        P::ListStyleType => {
-            kw(v, &["none"])
-                || matches!(v, CssValue::String(_))
-                || is_valid_custom_ident_excluding(v, &[])
-        }
+        P::ListStyleType => matches!(v, CssValue::String(_)) || is_valid_counter_style(v),
         P::ListStyleImage => kw(v, &["none"]) || is_full_cascade_image_value(v),
         P::Appearance => kw(
             v,
@@ -1291,28 +1289,57 @@ pub(crate) fn is_valid_physical_longhand(
     }
 }
 
+fn is_valid_symbols_fn(v: &CssValue) -> bool {
+    let CssValue::Function { name, args } = v else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("symbols") {
+        return false;
+    }
+    let [only] = args.as_slice() else {
+        return false;
+    };
+    let Some(items) = space_items(only) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let (min_syms, syms) = if let Some(sys) = as_ident_lower(&items[0]) {
+        match sys.as_str() {
+            "cyclic" | "symbolic" | "fixed" => (1usize, &items[1..]),
+            "numeric" | "alphabetic" => (2usize, &items[1..]),
+            _ => return false,
+        }
+    } else {
+        (1usize, items)
+    };
+    syms.len() >= min_syms
+        && syms
+            .iter()
+            .all(|s| matches!(s, CssValue::String(_)) || is_full_cascade_image_value(s))
+}
+
+fn is_valid_counter_style(v: &CssValue) -> bool {
+    kw(v, &["none"]) || is_valid_custom_ident_excluding(v, &[]) || is_valid_symbols_fn(v)
+}
+
 fn is_valid_counter_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };
     match name.to_ascii_lowercase().as_str() {
         "counter" => match args.as_slice() {
-            [ident] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident] => is_valid_custom_ident_excluding(ident, &[]),
             [ident, style] => {
-                is_valid_custom_ident_excluding(ident, &["none"])
-                    && (kw(style, &["none"])
-                        || matches!(style, CssValue::String(_))
-                        || is_valid_custom_ident_excluding(style, &[]))
+                is_valid_custom_ident_excluding(ident, &[]) && is_valid_counter_style(style)
             }
             _ => false,
         },
         "counters" => match args.as_slice() {
-            [ident, CssValue::String(_)] => is_valid_custom_ident_excluding(ident, &["none"]),
+            [ident, CssValue::String(_)] => is_valid_custom_ident_excluding(ident, &[]),
             [ident, CssValue::String(_), style] => {
-                is_valid_custom_ident_excluding(ident, &["none"])
-                    && (kw(style, &["none"])
-                        || matches!(style, CssValue::String(_))
-                        || is_valid_custom_ident_excluding(style, &[]))
+                is_valid_custom_ident_excluding(ident, &[]) && is_valid_counter_style(style)
             }
             _ => false,
         },

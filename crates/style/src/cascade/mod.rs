@@ -39,6 +39,7 @@ mod matcher;
 mod matcher_conditions;
 pub mod property;
 mod property_syntax;
+mod property_syntax_traits;
 pub mod resolve;
 mod resolve_apply;
 mod resolve_apply_bg;
@@ -103,8 +104,6 @@ pub use value::{
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-
-use zenui_css::parser::parse_inline_style;
 
 use crate::{Property, StyleValue};
 
@@ -332,49 +331,10 @@ impl InlineDecl {
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
-        let is_full = matrix.profile() == CapabilityProfile::FullCascade;
-        let parsed = if is_full {
-            zenui_css::parser::parse_inline_style_full_cascade(input)
-        } else {
-            parse_inline_style(input)
-        }
-        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-        let mut out = Vec::with_capacity(parsed.len());
-        for decl in &parsed {
-            if is_full {
-                if PropertyId::is_valid_custom_name(&decl.property) {
-                    if zenui_css::value::validate_declaration_value_str(
-                        &decl.raw_value,
-                        false,
-                        true,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                } else {
-                    let lower = decl.property.to_ascii_lowercase();
-                    if let Some(std_prop) = StandardProperty::from_css_name(&lower)
-                        && !decl_validate::is_valid_full_cascade_decl(
-                            std_prop,
-                            &decl.value,
-                            Some(&decl.raw_value),
-                        )
-                    {
-                        continue;
-                    }
-                }
-                match Decl::try_from_parsed(decl) {
-                    Ok(d) => out.push(Self::from_decl(d)),
-                    Err(DeclInternError::UnknownProperty(_)) => {}
-                    Err(e) => return Err(SheetParseError::Intern(e)),
-                }
-            } else {
-                matrix.check_declaration(decl)?;
-                out.push(Self::from_decl(Decl::try_from_parsed(decl)?));
-            }
-        }
-        Ok(out)
+        Ok(sheet::parse_inline_decls(input, matrix)?
+            .into_iter()
+            .map(Self::from_decl)
+            .collect())
     }
 
     /// 是否携带 `!important`。
@@ -947,5 +907,7 @@ mod resolve_root_cause_tests;
 mod resolve_tests;
 #[cfg(test)]
 mod resolve_values_and_invariants_tests;
+#[cfg(test)]
+mod resolve_var_attr_syntax_tests;
 #[cfg(test)]
 mod tests;

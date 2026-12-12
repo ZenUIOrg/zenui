@@ -539,17 +539,19 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         Decl::try_from_parsed(&parse_inline_style("width: calc(var(--x, 1px + 2px))").unwrap()[0])
             .unwrap();
     assert_ne!(calc_unspaced, calc_spaced);
+    let calc_unspaced_v = calc_unspaced.value.to_css_value();
     let CssValue::Calc(CalcExpr::Var {
         fallback_raw: Some(fb_u),
         ..
-    }) = calc_unspaced.value.to_css_value()
+    }) = &calc_unspaced_v
     else {
         panic!("expected CalcExpr::Var");
     };
+    let calc_spaced_v = calc_spaced.value.to_css_value();
     let CssValue::Calc(CalcExpr::Var {
         fallback_raw: Some(fb_s),
         ..
-    }) = calc_spaced.value.to_css_value()
+    }) = &calc_spaced_v
     else {
         panic!("expected CalcExpr::Var");
     };

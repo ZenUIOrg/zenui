@@ -98,7 +98,6 @@ impl SelectorList {
 }
 
 /// 组合符连接的复合选择器链（从左到右存储；最右侧是匹配主体）。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ComplexSelector {
     /// 最左侧的复合选择器。
     pub head: CompoundSelector,
@@ -107,15 +106,6 @@ pub struct ComplexSelector {
 }
 
 impl ComplexSelector {
-    /// 按 W3C Selectors Level 4 / ADR-0074 规则计算特异性。
-    pub fn specificity(&self) -> Specificity {
-        let mut total = self.head.specificity();
-        for (_, compound) in &self.tail {
-            total = total + compound.specificity();
-        }
-        total
-    }
-
     /// 匹配主体（最右侧的复合选择器）。
     pub fn subject(&self) -> &CompoundSelector {
         self.tail.last().map_or(&self.head, |(_, c)| c)
@@ -125,17 +115,6 @@ impl ComplexSelector {
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
         let mut seen: HashSet<String> = out.iter().cloned().collect();
         self.collect_class_hooks_into(out, &mut seen);
-    }
-
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
-        self.head.collect_class_hooks_into(out, seen);
-        for (_, compound) in &self.tail {
-            compound.collect_class_hooks_into(out, seen);
-        }
     }
 }
 
@@ -153,7 +132,6 @@ pub enum Combinator {
 }
 
 /// 单个元素上不带组合符的复合选择器。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CompoundSelector {
     /// 元素类型或通配符 `*`。
     pub element: Option<ElementSelector>,
@@ -164,66 +142,10 @@ pub struct CompoundSelector {
 }
 
 impl CompoundSelector {
-    /// 计算复合选择器的特异性。
-    pub fn specificity(&self) -> Specificity {
-        let mut total = match &self.element {
-            Some(ElementSelector::Tag(_)) => Specificity::ELEMENT,
-            Some(ElementSelector::Universal) | None => Specificity::ZERO,
-        };
-        for simple in &self.simples {
-            total = total + simple.specificity();
-        }
-        if let Some(pe) = &self.pseudo_element {
-            total = total + pe.specificity();
-        }
-        total
-    }
-
     /// 收集复合选择器及其逻辑伪类参数中的 `.class` 名。
     pub fn collect_class_hooks(&self, out: &mut Vec<String>) {
         let mut seen: HashSet<String> = out.iter().cloned().collect();
         self.collect_class_hooks_into(out, &mut seen);
-    }
-
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
-        for simple in &self.simples {
-            match simple {
-                SimpleSelector::Class(name) => {
-                    if seen.insert(name.clone()) {
-                        out.push(name.clone());
-                    }
-                }
-                SimpleSelector::PseudoClass(
-                    PseudoClass::Not(list)
-                    | PseudoClass::Is(list)
-                    | PseudoClass::Where(list)
-                    | PseudoClass::NthChildOf(_, list)
-                    | PseudoClass::NthLastChildOf(_, list),
-                ) => {
-                    for selector in list {
-                        selector.collect_class_hooks_into(out, seen);
-                    }
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
-                    for relative in list {
-                        relative.selector.collect_class_hooks_into(out, seen);
-                    }
-                }
-                SimpleSelector::PseudoClass(
-                    PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner),
-                ) => {
-                    inner.collect_class_hooks_into(out, seen);
-                }
-                _ => {}
-            }
-        }
-        if let Some(pe) = &self.pseudo_element {
-            pe.collect_class_hooks_into(out, seen);
-        }
     }
 }
 
@@ -321,7 +243,6 @@ pub struct RelativeSelector {
 }
 
 /// 伪类。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoClass {
     /// `:hover`
     Hover,
@@ -428,7 +349,6 @@ pub enum PseudoClass {
 }
 
 /// 伪元素。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     /// `::before`
     Before,

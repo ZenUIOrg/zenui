@@ -1,7 +1,5 @@
 //! 选择器内的微语法辅助解析（`:dir(...)`、`:nth-*(An+B)` 与顶层逗号切分）。
 
-use std::collections::HashSet;
-
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 use crate::selector::{
     AnPlusB, ComplexSelector, PseudoClass, PseudoElement, SelectorProfile, SimpleSelector,
@@ -37,65 +35,6 @@ impl AnPlusB {
             return false;
         }
         diff / a >= 0
-    }
-}
-
-impl PseudoClass {
-    /// 伪类的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Where(_) => Specificity::ZERO,
-            Self::Not(list) | Self::Is(list) => list
-                .iter()
-                .map(ComplexSelector::specificity)
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            Self::NthChildOf(_, list) | Self::NthLastChildOf(_, list) => {
-                Specificity::CLASS
-                    + list
-                        .iter()
-                        .map(ComplexSelector::specificity)
-                        .max()
-                        .unwrap_or(Specificity::ZERO)
-            }
-            Self::Has(list) => list
-                .iter()
-                .map(|rel| rel.selector.specificity())
-                .max()
-                .unwrap_or(Specificity::ZERO),
-            Self::HostSelector(inner) | Self::HostContext(inner) => {
-                Specificity::CLASS + inner.specificity()
-            }
-            _ => Specificity::CLASS,
-        }
-    }
-}
-
-impl PseudoElement {
-    /// 伪元素（含 `::slotted(...)` 参数与级联伪元素链）的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Before | Self::After | Self::Placeholder | Self::Selection | Self::Other(_) => {
-                Specificity::ELEMENT
-            }
-            Self::Slotted(inner) => Specificity::ELEMENT + inner.specificity(),
-            Self::Chained(first, second) => first.specificity() + second.specificity(),
-        }
-    }
-
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
-        match self {
-            Self::Slotted(inner) => inner.collect_class_hooks_into(out, seen),
-            Self::Chained(first, second) => {
-                first.collect_class_hooks_into(out, seen);
-                second.collect_class_hooks_into(out, seen);
-            }
-            Self::Before | Self::After | Self::Placeholder | Self::Selection | Self::Other(_) => {}
-        }
     }
 }
 

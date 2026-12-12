@@ -436,7 +436,7 @@ fn rejects_invalid_at_rules_colors_and_selectors() {
     assert!(parse_value("rgb(255 / 0.5)").is_err());
     assert!(matches!(
         parse_value("rgb(var(--ch) / 0.5)").unwrap(),
-        CssValue::Function { name, .. } if name == "rgb"
+        CssValue::Function { ref name, .. } if name == "rgb"
     ));
     assert!(parse_value("oklch(0.5 / 0.2)").is_err());
     assert!(parse_value("rgb(255, , 0)").is_err());
@@ -808,10 +808,10 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         r"selector(.\31 x)",
     ] {
         let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Selector(rendered) = cond else {
+        let SupportsCondition::Selector(rendered) = &cond else {
             panic!("expected selector condition for `{raw}`");
         };
-        let reparsed = parse_selector_list(&rendered, SelectorProfile::Restricted)
+        let reparsed = parse_selector_list(rendered, SelectorProfile::Restricted)
             .unwrap_or_else(|e| panic!("failed to reparse `{rendered}` from `{raw}`: {e}"));
         assert_eq!(reparsed.selectors.len(), 1);
     }
@@ -953,7 +953,7 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         (r"(opacity: 0\45 0)", r"0\45 0"),
     ] {
         let cond = parse_supports_condition(raw, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Declaration { value, .. } = cond else {
+        let SupportsCondition::Declaration { value, .. } = &cond else {
             panic!("expected declaration for `{raw}`");
         };
         assert_eq!(value, expected_val, "round-trip escaped dimension `{raw}`");
@@ -967,11 +967,11 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
     // `\<newline>` / `\<CR>` / `\<FF>` 非法转义经 `render_tokens` 往返仍保留为非法转义。
     for bad_esc in ["selector(.\\\na)", "selector(.\\\ra)", "selector(.\\\x0Ca)"] {
         let cond = parse_supports_condition(bad_esc, SelectorProfile::Restricted).unwrap();
-        let SupportsCondition::Selector(rendered) = cond else {
+        let SupportsCondition::Selector(rendered) = &cond else {
             panic!("expected selector condition for `{bad_esc:?}`");
         };
         assert_eq!(rendered, ".\\\na");
-        assert!(parse_selector_list(&rendered, SelectorProfile::Restricted).is_err());
+        assert!(parse_selector_list(rendered, SelectorProfile::Restricted).is_err());
     }
     let bad_decl_esc =
         parse_supports_condition("(container-name: \\\na)", SelectorProfile::Restricted).unwrap();

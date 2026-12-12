@@ -8,7 +8,7 @@ use zenui_css::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
     MediaQueryList, MediaType, RangeOp, SupportsCondition,
 };
-use zenui_css::parser::{RuleCondition, parse_inline_style};
+use zenui_css::parser::{RuleCondition, parse_inline_style_full_cascade};
 use zenui_css::value::{CssValue, validate_declaration_value_str};
 
 use super::calc_eval::computed_line_height_px;
@@ -127,13 +127,13 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         return false;
     };
     let decl_text = format!("{prop_trimmed}: {val_trimmed}");
-    if let Ok(parsed) = parse_inline_style(&decl_text)
-        && let [decl] = parsed.as_slice()
-    {
-        return is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value));
-    }
-    super::resolve_var::has_real_attr_token(val_trimmed)
-        && validate_declaration_value_str(val_trimmed, true, true).is_ok()
+    let Ok(parsed) = parse_inline_style_full_cascade(&decl_text) else {
+        return false;
+    };
+    let [decl] = parsed.as_slice() else {
+        return false;
+    };
+    is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
 }
 
 fn eval_media_query_list(list: &MediaQueryList, env: &Environment) -> bool {
@@ -165,24 +165,59 @@ fn eval_media_query(query: &MediaQuery, env: &Environment) -> TriBool {
 }
 
 fn eval_media_condition(cond: &MediaCondition, env: &Environment) -> TriBool {
-    match cond {
-        MediaCondition::Feature(feat) => eval_media_feature(feat, env),
-        MediaCondition::Not(inner) => eval_media_condition(inner, env).not(),
-        MediaCondition::And(items) => {
-            let mut acc = TriBool::True;
-            for item in items {
-                acc = acc.and(eval_media_condition(item, env));
+    enum Frame<'a> {
+        Eval(&'a MediaCondition),
+        Not,
+        And(usize),
+        Or(usize),
+    }
+    let mut frames = vec![Frame::Eval(cond)];
+    let mut vals: Vec<TriBool> = Vec::new();
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Eval(node) => match node {
+                MediaCondition::Feature(feat) => vals.push(eval_media_feature(feat, env)),
+                MediaCondition::Not(inner) => {
+                    frames.push(Frame::Not);
+                    frames.push(Frame::Eval(inner));
+                }
+                MediaCondition::And(items) => {
+                    frames.push(Frame::And(items.len()));
+                    for item in items.iter().rev() {
+                        frames.push(Frame::Eval(item));
+                    }
+                }
+                MediaCondition::Or(items) => {
+                    frames.push(Frame::Or(items.len()));
+                    for item in items.iter().rev() {
+                        frames.push(Frame::Eval(item));
+                    }
+                }
+            },
+            Frame::Not => {
+                if let Some(v) = vals.last_mut() {
+                    *v = v.not();
+                }
             }
-            acc
-        }
-        MediaCondition::Or(items) => {
-            let mut acc = TriBool::False;
-            for item in items {
-                acc = acc.or(eval_media_condition(item, env));
+            Frame::And(len) => {
+                let start = vals.len().saturating_sub(len);
+                let mut acc = TriBool::True;
+                for v in vals.drain(start..) {
+                    acc = acc.and(v);
+                }
+                vals.push(acc);
             }
-            acc
+            Frame::Or(len) => {
+                let start = vals.len().saturating_sub(len);
+                let mut acc = TriBool::False;
+                for v in vals.drain(start..) {
+                    acc = acc.or(v);
+                }
+                vals.push(acc);
+            }
         }
     }
+    vals.pop().unwrap_or(TriBool::Unknown)
 }
 
 fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
@@ -493,85 +528,144 @@ fn find_nearest_container(
     None
 }
 
+/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
+/// 找不到对应查询容器时回退为小视口宽高）。
+pub(crate) fn resolve_container_unit_basis(
+    facts: &Facts,
+    inherited: &Inherited,
+    env: &Environment,
+) -> (f64, f64) {
+    let cq_w = find_nearest_container(facts, inherited, None, true, false, env)
+        .map_or_else(|| env.viewport_width.to_f64_px(), |c| c.width_px);
+    let cq_h = find_nearest_container(facts, inherited, None, false, true, env)
+        .map_or_else(|| env.viewport_height.to_f64_px(), |c| c.height_px);
+    (cq_w, cq_h)
+}
+
+fn eval_container_feature(
+    feat: &ContainerFeature,
+    container: ResolvedContainer,
+    env: &Environment,
+) -> TriBool {
+    match feat {
+        ContainerFeature::InlineSize { op, value } => {
+            let Some(rhs) = eval_container_length_px(
+                value,
+                container.font_size_px,
+                container.line_height_px,
+                env,
+            ) else {
+                return TriBool::Unknown;
+            };
+            TriBool::from_bool(compare_range(container.width_px, *op, rhs))
+        }
+        ContainerFeature::BlockSize { op, value } => {
+            let Some(rhs) = eval_container_length_px(
+                value,
+                container.font_size_px,
+                container.line_height_px,
+                env,
+            ) else {
+                return TriBool::Unknown;
+            };
+            TriBool::from_bool(compare_range(container.height_px, *op, rhs))
+        }
+        ContainerFeature::Orientation(val) => {
+            let is_portrait = container.height_px >= container.width_px;
+            match val.to_ascii_lowercase().as_str() {
+                "portrait" => TriBool::from_bool(is_portrait),
+                "landscape" => TriBool::from_bool(!is_portrait),
+                _ => TriBool::Unknown,
+            }
+        }
+        ContainerFeature::AspectRatio { op, value } => {
+            let Some((num, den)) = eval_aspect_ratio_value(
+                value,
+                container.font_size_px,
+                container.line_height_px,
+                env,
+            ) else {
+                return TriBool::Unknown;
+            };
+            TriBool::from_bool(compare_aspect_ratio(
+                container.width_px,
+                container.height_px,
+                *op,
+                num,
+                den,
+            ))
+        }
+        ContainerFeature::Boolean(name) => match name.as_str() {
+            "width" | "inline-size" => TriBool::from_bool(container.width_px > 0.0),
+            "height" | "block-size" => TriBool::from_bool(container.height_px > 0.0),
+            // 仅在查询容器满足 `container-type: size`（`needs_block == true`）时可达此处。
+            "aspect-ratio" | "orientation" => TriBool::True,
+            _ => TriBool::Unknown,
+        },
+        ContainerFeature::Other(_) => TriBool::Unknown,
+    }
+}
+
 fn eval_container_condition(
     cond: &ContainerCondition,
     container: ResolvedContainer,
     env: &Environment,
 ) -> TriBool {
-    match cond {
-        ContainerCondition::Feature(feat) => match feat {
-            ContainerFeature::InlineSize { op, value } => {
-                let Some(rhs) = eval_container_length_px(
-                    value,
-                    container.font_size_px,
-                    container.line_height_px,
-                    env,
-                ) else {
-                    return TriBool::Unknown;
-                };
-                TriBool::from_bool(compare_range(container.width_px, *op, rhs))
-            }
-            ContainerFeature::BlockSize { op, value } => {
-                let Some(rhs) = eval_container_length_px(
-                    value,
-                    container.font_size_px,
-                    container.line_height_px,
-                    env,
-                ) else {
-                    return TriBool::Unknown;
-                };
-                TriBool::from_bool(compare_range(container.height_px, *op, rhs))
-            }
-            ContainerFeature::Orientation(val) => {
-                let is_portrait = container.height_px >= container.width_px;
-                match val.to_ascii_lowercase().as_str() {
-                    "portrait" => TriBool::from_bool(is_portrait),
-                    "landscape" => TriBool::from_bool(!is_portrait),
-                    _ => TriBool::Unknown,
+    enum Frame<'a> {
+        Eval(&'a ContainerCondition),
+        Not,
+        And(usize),
+        Or(usize),
+    }
+    let mut frames = vec![Frame::Eval(cond)];
+    let mut vals: Vec<TriBool> = Vec::new();
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Eval(node) => match node {
+                ContainerCondition::Feature(feat) => {
+                    vals.push(eval_container_feature(feat, container, env));
+                }
+                ContainerCondition::Not(inner) => {
+                    frames.push(Frame::Not);
+                    frames.push(Frame::Eval(inner));
+                }
+                ContainerCondition::And(items) => {
+                    frames.push(Frame::And(items.len()));
+                    for item in items.iter().rev() {
+                        frames.push(Frame::Eval(item));
+                    }
+                }
+                ContainerCondition::Or(items) => {
+                    frames.push(Frame::Or(items.len()));
+                    for item in items.iter().rev() {
+                        frames.push(Frame::Eval(item));
+                    }
+                }
+            },
+            Frame::Not => {
+                if let Some(v) = vals.last_mut() {
+                    *v = v.not();
                 }
             }
-            ContainerFeature::AspectRatio { op, value } => {
-                let Some((num, den)) = eval_aspect_ratio_value(
-                    value,
-                    container.font_size_px,
-                    container.line_height_px,
-                    env,
-                ) else {
-                    return TriBool::Unknown;
-                };
-                TriBool::from_bool(compare_aspect_ratio(
-                    container.width_px,
-                    container.height_px,
-                    *op,
-                    num,
-                    den,
-                ))
+            Frame::And(len) => {
+                let start = vals.len().saturating_sub(len);
+                let mut acc = TriBool::True;
+                for v in vals.drain(start..) {
+                    acc = acc.and(v);
+                }
+                vals.push(acc);
             }
-            ContainerFeature::Boolean(name) => match name.as_str() {
-                "width" | "inline-size" => TriBool::from_bool(container.width_px > 0.0),
-                "height" | "block-size" => TriBool::from_bool(container.height_px > 0.0),
-                // 仅在查询容器满足 `container-type: size`（`needs_block == true`）时可达此处。
-                "aspect-ratio" | "orientation" => TriBool::True,
-                _ => TriBool::Unknown,
-            },
-            ContainerFeature::Other(_) => TriBool::Unknown,
-        },
-        ContainerCondition::Not(inner) => eval_container_condition(inner, container, env).not(),
-        ContainerCondition::And(items) => {
-            let mut acc = TriBool::True;
-            for item in items {
-                acc = acc.and(eval_container_condition(item, container, env));
+            Frame::Or(len) => {
+                let start = vals.len().saturating_sub(len);
+                let mut acc = TriBool::False;
+                for v in vals.drain(start..) {
+                    acc = acc.or(v);
+                }
+                vals.push(acc);
             }
-            acc
-        }
-        ContainerCondition::Or(items) => {
-            let mut acc = TriBool::False;
-            for item in items {
-                acc = acc.or(eval_container_condition(item, container, env));
-            }
-            acc
         }
     }
+    vals.pop().unwrap_or(TriBool::Unknown)
 }
 
 /// `@media` 查询中的长度换算：`rem`/`em` 均按未乘 `text_scale` 的初始根字号计算（ADR-0075），
@@ -585,6 +679,8 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
         elem_line_height_px: base_rem * 1.2,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: None,
+        container_height_px: None,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -608,6 +704,8 @@ fn eval_container_length_px(
         elem_line_height_px: container_line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: None,
+        container_height_px: None,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -629,6 +727,8 @@ fn eval_aspect_ratio_value(
         elem_line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: None,
+        container_height_px: None,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,

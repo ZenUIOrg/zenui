@@ -197,7 +197,6 @@ pub fn has_top_level_semicolon(input: &str) -> bool {
 /// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对
 /// 相邻 token 的 `Span::end()` / `Span::start()` 写入 `spaced_before`，使
 /// [`tokens_to_css`] 能无歧义、无猜测地还原选择器组合符、连续负值与字符串字面量。
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacroToken {
     /// 与前一兄弟 token 之间是否存在源码空白。
     pub spaced_before: bool,
@@ -240,7 +239,6 @@ impl MacroToken {
 }
 
 /// [`MacroToken`] 的载荷种类。
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MacroTokenKind {
     /// 标识符或关键字。
     Ident(String),
@@ -255,6 +253,197 @@ pub enum MacroTokenKind {
         /// 组内保留空白边界的词法单元。
         tokens: Vec<MacroToken>,
     },
+}
+
+impl Drop for MacroTokenKind {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Self::Group { tokens, .. } = self {
+            stack.append(tokens);
+        }
+        while let Some(mut tok) = stack.pop() {
+            if let Self::Group { tokens, .. } = &mut tok.kind {
+                stack.append(tokens);
+            }
+        }
+    }
+}
+
+impl Clone for MacroToken {
+    fn clone(&self) -> Self {
+        Self {
+            spaced_before: self.spaced_before,
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+impl Clone for MacroTokenKind {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Visit {
+                spaced_before: bool,
+                kind: &'a MacroTokenKind,
+            },
+            FinishGroup {
+                spaced_before: bool,
+                delimiter: Delimiter,
+                len: usize,
+            },
+        }
+        let mut frames = vec![Frame::Visit {
+            spaced_before: false,
+            kind: self,
+        }];
+        let mut out: Vec<MacroToken> = Vec::new();
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Visit {
+                    spaced_before,
+                    kind,
+                } => match kind {
+                    Self::Ident(s) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Ident(s.clone()),
+                    }),
+                    Self::Punct(ch) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Punct(*ch),
+                    }),
+                    Self::Literal(s) => out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Literal(s.clone()),
+                    }),
+                    Self::Group { delimiter, tokens } => {
+                        frames.push(Frame::FinishGroup {
+                            spaced_before,
+                            delimiter: *delimiter,
+                            len: tokens.len(),
+                        });
+                        for child in tokens.iter().rev() {
+                            frames.push(Frame::Visit {
+                                spaced_before: child.spaced_before,
+                                kind: &child.kind,
+                            });
+                        }
+                    }
+                },
+                Frame::FinishGroup {
+                    spaced_before,
+                    delimiter,
+                    len,
+                } => {
+                    let start = out.len().saturating_sub(len);
+                    let tokens = out.split_off(start);
+                    out.push(MacroToken {
+                        spaced_before,
+                        kind: Self::Group { delimiter, tokens },
+                    });
+                }
+            }
+        }
+        out.pop().map_or_else(|| Self::Punct(' '), |tok| tok.kind)
+    }
+}
+
+impl PartialEq for MacroToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.spaced_before == other.spaced_before && self.kind == other.kind
+    }
+}
+impl Eq for MacroToken {}
+
+impl PartialEq for MacroTokenKind {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Ident(sa), Self::Ident(sb)) | (Self::Literal(sa), Self::Literal(sb)) => {
+                    if sa != sb {
+                        return false;
+                    }
+                }
+                (Self::Punct(ca), Self::Punct(cb)) => {
+                    if ca != cb {
+                        return false;
+                    }
+                }
+                (
+                    Self::Group {
+                        delimiter: da,
+                        tokens: ta,
+                    },
+                    Self::Group {
+                        delimiter: db,
+                        tokens: tb,
+                    },
+                ) => {
+                    if da != db || ta.len() != tb.len() {
+                        return false;
+                    }
+                    for (xa, xb) in ta.iter().zip(tb.iter()).rev() {
+                        if xa.spaced_before != xb.spaced_before {
+                            return false;
+                        }
+                        stack.push((&xa.kind, &xb.kind));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl Eq for MacroTokenKind {}
+
+impl fmt::Debug for MacroToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MacroToken {{ spaced_before: {:?}, kind: ",
+            self.spaced_before
+        )?;
+        fmt::Debug::fmt(&self.kind, f)?;
+        f.write_str(" }")
+    }
+}
+
+impl fmt::Debug for MacroTokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Op<'a> {
+            Kind(&'a MacroTokenKind),
+            Text(&'static str),
+            Owned(String),
+        }
+        let mut stack = vec![Op::Kind(self)];
+        while let Some(op) = stack.pop() {
+            match op {
+                Op::Text(s) => f.write_str(s)?,
+                Op::Owned(s) => f.write_str(&s)?,
+                Op::Kind(kind) => match kind {
+                    Self::Ident(s) => write!(f, "Ident({s:?})")?,
+                    Self::Punct(ch) => write!(f, "Punct({ch:?})")?,
+                    Self::Literal(s) => write!(f, "Literal({s:?})")?,
+                    Self::Group { delimiter, tokens } => {
+                        write!(f, "Group {{ delimiter: {delimiter:?}, tokens: [")?;
+                        stack.push(Op::Text("] }"));
+                        for (idx, tok) in tokens.iter().enumerate().rev() {
+                            stack.push(Op::Text(" }"));
+                            stack.push(Op::Kind(&tok.kind));
+                            stack.push(Op::Owned(format!(
+                                "MacroToken {{ spaced_before: {:?}, kind: ",
+                                tok.spaced_before
+                            )));
+                            if idx > 0 {
+                                stack.push(Op::Text(", "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 const MAX_MACRO_GROUP_DEPTH: usize = 64;

@@ -141,7 +141,7 @@ fn case_sensitive_custom_idents_preserve_casing_across_color_collisions_and_prop
     assert_eq!(tr.computed_value("color-scheme"), "Field Canvas only");
     assert_eq!(
         tr.computed_value("font-family"),
-        "Red Hat Display, Canvas, currentColor, sans-serif"
+        "\"Red Hat Display\", Canvas, currentColor, sans-serif"
     );
     assert_eq!(
         tr.computed_value("content"),

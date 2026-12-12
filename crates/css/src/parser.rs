@@ -22,7 +22,7 @@ use crate::selector::{
 };
 use crate::value::{
     CssValue, ListSeparator, MAX_VALUE_DEPTH, is_recoverable_subst_error, parse_value_tokens,
-    tokens_contain_attr, validate_declaration_value_tokens,
+    tokens_contain_var_or_attr, validate_declaration_value_tokens,
 };
 
 /// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
@@ -862,8 +862,8 @@ fn parse_property_block(
     let tolerant = profile == SelectorProfile::FullCascade;
     for decl in decls {
         match decl.property.as_str() {
-            "syntax" => match decl.value {
-                CssValue::String(s) => rule.syntax = Some(s),
+            "syntax" => match &decl.value {
+                CssValue::String(s) => rule.syntax = Some(s.clone()),
                 _ if tolerant => {}
                 _ => {
                     return Err(ParseError::new(
@@ -1295,12 +1295,16 @@ fn parse_single_declaration(
         // 自定义属性始终按 `<declaration-value>` 递归校验嵌套 `var()` 与 `attr()` 语法。
         validate_declaration_value_tokens(value_tokens, 0, true)?;
     }
-    let value = match parse_value_tokens(value_tokens) {
+    let has_full_cascade_subst =
+        mode == DeclListMode::StyleFullCascade && tokens_contain_var_or_attr(value_tokens);
+    let mut value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
         Err(_) if allow_raw_value => {
             CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
         }
-        Err(_) if mode == DeclListMode::StyleFullCascade && tokens_contain_attr(value_tokens) => {
+        Err(_) if has_full_cascade_subst => {
+            // CSS Variables 1 / Values 5：含合法 `var()`/`attr()` 的标准属性在解析期保留原始记号流，
+            // 推迟至替换完成后再执行完整属性语法校验。
             validate_declaration_value_tokens(value_tokens, 0, true)?;
             CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
         }
@@ -1315,10 +1319,15 @@ fn parse_single_declaration(
             } if items.iter().any(|item| matches!(item, CssValue::Empty))
         )
     {
-        return Err(ParseError::new(
-            format!("empty comma-separated item in `{property}` value"),
-            prop_span.offset,
-        ));
+        if has_full_cascade_subst {
+            validate_declaration_value_tokens(value_tokens, 0, true)?;
+            value = CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens));
+        } else {
+            return Err(ParseError::new(
+                format!("empty comma-separated item in `{property}` value"),
+                prop_span.offset,
+            ));
+        }
     }
     Ok(ParsedDeclaration {
         property,

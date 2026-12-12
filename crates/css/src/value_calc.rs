@@ -195,15 +195,16 @@ impl<'a> CalcParser<'a> {
                 self.pos += 1;
                 let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
                 if lower == "var" {
-                    return match parse_var_depth(inner, tok_offset, self.depth + 1)? {
+                    let mut parsed = parse_var_depth(inner, tok_offset, self.depth + 1)?;
+                    return match &mut parsed {
                         CssValue::Var {
                             name,
                             fallback,
                             fallback_raw,
                         } => Ok(CalcExpr::Var {
-                            name,
-                            fallback,
-                            fallback_raw,
+                            name: std::mem::take(name),
+                            fallback: fallback.take(),
+                            fallback_raw: fallback_raw.take(),
                         }),
                         _ => unreachable!(),
                     };

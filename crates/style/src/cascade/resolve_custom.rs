@@ -1167,6 +1167,11 @@ impl<'a> CustomResolver<'a> {
             || self.env.scaled_root_font_size().to_f64_px(),
             MathF64::to_f64,
         );
+        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
+            self.facts,
+            self.inherited,
+            self.env,
+        );
         CalcContext {
             root_font_size_px: root_fs,
             elem_font_size_px: self.inherited.font_size.to_f64_px(),
@@ -1181,6 +1186,8 @@ impl<'a> CustomResolver<'a> {
             ),
             viewport_width_px: self.env.viewport_width.to_f64_px(),
             viewport_height_px: self.env.viewport_height.to_f64_px(),
+            container_width_px: Some(cq_w),
+            container_height_px: Some(cq_h),
             text_scale: self.env.text_scale.to_f64(),
             scale_absolute_lengths: false,
             percent_basis_px: None,

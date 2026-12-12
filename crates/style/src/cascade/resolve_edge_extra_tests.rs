@@ -591,10 +591,7 @@ fn shorthands_elliptical_radius_aspect_ratio_validators_and_mixed_negative_calc_
     );
     assert_eq!(font_tr.style.text.font_weight, 700);
     assert_eq!(font_tr.style.text.font_size, FixedPx::from_px_i32(16));
-    assert_eq!(
-        font_tr.computed_value("font-family"),
-        "\"Inter\", sans-serif"
-    );
+    assert_eq!(font_tr.computed_value("font-family"), "Inter, sans-serif");
     assert_eq!(font_tr.computed_value("font-feature-settings"), "normal");
     assert_eq!(font_tr.computed_value("font-variation-settings"), "normal");
 

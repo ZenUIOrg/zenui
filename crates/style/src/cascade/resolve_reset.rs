@@ -88,6 +88,8 @@ pub(crate) fn evaluated_color_from_parts(
                 ),
                 viewport_width_px: env.viewport_width.to_f64_px(),
                 viewport_height_px: env.viewport_height.to_f64_px(),
+                container_width_px: Some(env.viewport_width.to_f64_px()),
+                container_height_px: Some(env.viewport_height.to_f64_px()),
                 text_scale: env.text_scale.to_f64(),
                 scale_absolute_lengths: false,
                 percent_basis_px: None,

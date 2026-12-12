@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
     LayerOrderDecl, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
-    parse_stylesheet,
+    parse_inline_style_full_cascade, parse_stylesheet,
 };
 use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
+use zenui_css::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
 use super::decl_validate::is_valid_full_cascade_decl;
@@ -69,7 +70,7 @@ impl CascadeSpecificity {
 /// 级联全序比较键：较大者胜出。
 ///
 /// 排序权重依次为：
-/// 1. `origin_importance`：由 [`Origin::precedence`] 决定的 0..8 顺序（普通层序与
+/// 1. `origin_importance`：由 [`Origin::precedence`] 决定的 0..=7 顺序（普通层序与
 ///    `!important` 反转层序）；
 /// 2. `layer_rank`：同一原点内层次化 `@layer` 的名次（普通升序、重要反转；无 `@layer`
 ///    时恒为 0）；
@@ -180,7 +181,6 @@ impl fmt::Display for SheetInternError {
 impl std::error::Error for SheetInternError {}
 
 /// CSS `@property` 语法描述符的结构化表示（CSS Properties & Values API Level 1）。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PropertySyntax {
     /// 通用语法 `*`（接受任意合法记号流）。
     Universal,
@@ -574,18 +574,27 @@ impl CompiledSheet {
     }
 }
 
-/// 直接将内联 `style` 声明列表解析为单条 `:scope` 规则的 [`CompiledSheet`]，
-/// 杜绝字符串拼接导致的 `}` 规则逃逸注入。
-pub(crate) fn parse_inline_as_scope_sheet(
+/// 按能力矩阵解析并过滤内联 CSS 声明串，供 [`InlineDecl::parse_css`] 与
+/// `Parse::run(ParseInput::StyleText(..))` 共用，保证两条内联入口语义完全一致。
+pub(crate) fn parse_inline_decls(
     inline: &str,
     matrix: CapabilityMatrix,
-) -> Result<CompiledSheet, SheetParseError> {
-    let parsed = parse_inline_style(inline).map_err(|e| SheetParseError::Parse(e.to_string()))?;
+) -> Result<Vec<Decl>, SheetParseError> {
     let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+    let parsed = if is_full {
+        parse_inline_style_full_cascade(inline)
+    } else {
+        parse_inline_style(inline)
+    }
+    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
     let mut decls = Vec::with_capacity(parsed.len());
     for decl in &parsed {
         if is_full {
-            if let Some(std_prop) =
+            if PropertyId::is_valid_custom_name(&decl.property) {
+                if validate_declaration_value_str(&decl.raw_value, false, true).is_err() {
+                    continue;
+                }
+            } else if let Some(std_prop) =
                 StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
                 && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
             {
@@ -601,6 +610,16 @@ pub(crate) fn parse_inline_as_scope_sheet(
             decls.push(Decl::try_from_parsed(decl)?);
         }
     }
+    Ok(decls)
+}
+
+/// 直接将内联 `style` 声明列表解析为单条 `:scope` 规则的 [`CompiledSheet`]，
+/// 杜绝字符串拼接导致的 `}` 规则逃逸注入。
+pub(crate) fn parse_inline_as_scope_sheet(
+    inline: &str,
+    matrix: CapabilityMatrix,
+) -> Result<CompiledSheet, SheetParseError> {
+    let decls = parse_inline_decls(inline, matrix)?;
     let mut rules = Vec::new();
     if !decls.is_empty() {
         let selector = parse_selector_list(":scope", SelectorProfile::Restricted)

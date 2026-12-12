@@ -406,6 +406,7 @@ pub(crate) enum ParsedAttrCall<'a> {
 enum AttrKind<'a> {
     Legacy,
     RawString,
+    Number,
     Unit(&'a str),
     TypeSyntax(&'a str),
     UnknownUnit,
@@ -434,10 +435,28 @@ fn is_known_attr_unit(lower: &str) -> bool {
             | "vmax"
             | "svw"
             | "svh"
+            | "svi"
+            | "svb"
+            | "svmin"
+            | "svmax"
             | "lvw"
             | "lvh"
+            | "lvi"
+            | "lvb"
+            | "lvmin"
+            | "lvmax"
             | "dvw"
             | "dvh"
+            | "dvi"
+            | "dvb"
+            | "dvmin"
+            | "dvmax"
+            | "cqw"
+            | "cqh"
+            | "cqi"
+            | "cqb"
+            | "cqmin"
+            | "cqmax"
             | "cm"
             | "mm"
             | "q"
@@ -485,6 +504,8 @@ fn parse_attr_header<'a>(
             let lower = ty.to_ascii_lowercase();
             if lower == "raw-string" {
                 AttrKind::RawString
+            } else if lower == "number" {
+                AttrKind::Number
             } else if is_known_attr_unit(&lower) {
                 AttrKind::Unit(ty.as_str())
             } else {
@@ -529,8 +550,15 @@ fn parse_attr_header<'a>(
     Some((attr_name.as_str(), kind, fallback_raw))
 }
 
-fn eval_attr_unit_value(attr_val: &str, unit: &str) -> Option<String> {
-    let tokens = tokenize(attr_val.trim()).ok()?;
+fn has_leading_css_ws(s: &str) -> bool {
+    s.starts_with([' ', '\t', '\n', '\r', '\x0C'])
+}
+
+fn parse_attr_finite_number(attr_val: &str) -> Option<f64> {
+    if has_leading_css_ws(attr_val) {
+        return None;
+    }
+    let tokens = tokenize(attr_val).ok()?;
     let non_ws: Vec<&SpannedToken> = tokens
         .iter()
         .filter(|t| !matches!(t.token, CssToken::Whitespace))
@@ -544,23 +572,73 @@ fn eval_attr_unit_value(attr_val: &str, unit: &str) -> Option<String> {
     else {
         return None;
     };
-    if !value.is_finite() {
-        return None;
-    }
+    value.is_finite().then_some(*value)
+}
+
+fn eval_attr_number_value(attr_val: &str) -> Option<String> {
+    parse_attr_finite_number(attr_val).map(format_css_number)
+}
+
+fn eval_attr_unit_value(attr_val: &str, unit: &str) -> Option<String> {
+    let value = parse_attr_finite_number(attr_val)?;
     Some(format!(
         "{}{}",
-        format_css_number(*value),
+        format_css_number(value),
         unit.to_ascii_lowercase()
     ))
+}
+
+fn is_single_css_wide_keyword(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let non_ws: Vec<&SpannedToken> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace))
+        .collect();
+    let [
+        SpannedToken {
+            token: CssToken::Ident(id),
+            ..
+        },
+    ] = non_ws.as_slice()
+    else {
+        return false;
+    };
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+fn syntax_contains_url(root: &PropertySyntax) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            PropertySyntax::Url => return true,
+            PropertySyntax::Union(items) => stack.extend(items.iter()),
+            PropertySyntax::Multiplier(inner, _) => stack.push(inner),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn eval_attr_type_syntax_value(attr_val: &str, syntax_str: &str) -> Option<String> {
     let trimmed = attr_val.trim();
     validate_declaration_value_str(trimmed, false, false).ok()?;
+    if is_single_css_wide_keyword(trimmed) {
+        // CSS Values 5 `attr(... type(<syntax>))`（含 `type(*)`）拒绝 CSS-wide 关键字，
+        // 触发回退或 guaranteed-invalid，避免属性值伪造级联回滚指令。
+        return None;
+    }
     if syntax_str == "*" {
         return Some(trimmed.to_owned());
     }
     let syntax = PropertySyntax::parse(syntax_str)?;
+    if syntax_contains_url(&syntax) {
+        return None;
+    }
     let parsed = parse_value(trimmed).ok()?;
     if matches_public_syntax_runtime(&syntax, &parsed, trimmed) {
         Some(trimmed.to_owned())
@@ -607,6 +685,14 @@ pub(crate) fn parse_attr_call<'a>(
         AttrKind::RawString => {
             if let Some(attr_val) = present {
                 return Some(ParsedAttrCall::Present(escape_css_string_literal(attr_val)));
+            }
+            take_fallback(fallback_raw)
+        }
+        AttrKind::Number => {
+            if let Some(attr_val) = present
+                && let Some(converted) = eval_attr_number_value(attr_val)
+            {
+                return Some(ParsedAttrCall::Present(converted));
             }
             take_fallback(fallback_raw)
         }
@@ -774,6 +860,7 @@ pub(crate) fn resolve_direction(
     active.sort_by_key(|&i| cands[i].key);
 
     let mut chosen: Option<(usize, CssValue, bool)> = None;
+    let mut reverted_past_author = false;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
         if let Value::Wide(kw) = cand.decl.value {
@@ -784,7 +871,9 @@ pub(crate) fn resolve_direction(
                     continue;
                 }
                 CssWideKeyword::Revert => {
-                    // 四档 Origin 均属 Author 原点：revert 回滚整组 Author 候选至继承/初始值。
+                    // 四档 Origin 均属 Author 原点，且 HTML `dir` 属 Author 表现提示；
+                    // `revert` 回滚全部 Author 候选与 `dir` 提示至继承方向。
+                    reverted_past_author = true;
                     break;
                 }
                 other => {
@@ -809,6 +898,7 @@ pub(crate) fn resolve_direction(
                         continue;
                     }
                     Some(CssValue::Wide(CssWideKeyword::Revert)) => {
+                        reverted_past_author = true;
                         break;
                     }
                     Some(parsed_val) => (parsed_val, false),
@@ -824,10 +914,29 @@ pub(crate) fn resolve_direction(
     }
 
     let Some((idx, effective, mut iacvt)) = chosen else {
-        return Ok((fallback_dir, None));
+        let dir = if reverted_past_author {
+            inherited.direction
+        } else {
+            fallback_dir
+        };
+        let trace = (record_trace && !cands.is_empty()).then(|| {
+            let mut matched: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
+            matched.sort();
+            matched.dedup();
+            PropertyTrace {
+                value: match dir {
+                    CascadeDirection::Ltr => "ltr".to_owned(),
+                    CascadeDirection::Rtl => "rtl".to_owned(),
+                },
+                winner: None,
+                matched,
+                invalid_at_computed_value_time: false,
+            }
+        });
+        return Ok((dir, trace));
     };
     let winner = &cands[idx];
-    let dir = match effective {
+    let dir = match &effective {
         CssValue::Wide(CssWideKeyword::Initial) => CascadeDirection::Ltr,
         CssValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset) => inherited.direction,
         CssValue::Ident(s) if s.eq_ignore_ascii_case("rtl") => CascadeDirection::Rtl,

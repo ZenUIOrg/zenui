@@ -308,7 +308,7 @@ fn preserves_var_fallback_whitespace_boundaries_for_calc_substitution() {
         let parsed =
             parse_value(var_color).unwrap_or_else(|e| panic!("`{var_color}` should parse: {e}"));
         assert!(
-            matches!(parsed, CssValue::Function { name, .. } if name == expected_fn),
+            matches!(parsed, CssValue::Function { ref name, .. } if name == expected_fn),
             "`{var_color}` should preserve symbolic `{expected_fn}()` function"
         );
     }

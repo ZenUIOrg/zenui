@@ -1424,7 +1424,7 @@ fn custom_ident_color_collisions_and_motion_shorthand_negative_times() {
         tr.computed_value("content"),
         "\"from-field\" \" \" counter(field)"
     );
-    assert_eq!(tr.computed_value("font-family"), "Red Hat Display");
+    assert_eq!(tr.computed_value("font-family"), "\"Red Hat Display\"");
 
     // 2. `transition` / `animation` 简写首参负 `<time>` 与 `auto` 时长对齐 Chrome 158。
     let box_facts = Facts::standalone(NodeFacts::new("div").with_class("box"));

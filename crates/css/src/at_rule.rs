@@ -98,7 +98,6 @@ pub enum MediaFeature {
 }
 
 /// `@media` 布尔条件表达式（对齐 CSS Media Queries Level 4 `<media-condition>`）。
-#[derive(Clone, Debug, PartialEq)]
 pub enum MediaCondition {
     /// 单个媒体特性（`width >= 48rem`、`prefers-color-scheme: dark` 等）。
     Feature(MediaFeature),
@@ -168,7 +167,6 @@ pub enum ContainerFeature {
 }
 
 /// `@container` 布尔条件表达式（对齐 CSS Containment Level 3 `<container-condition>`）。
-#[derive(Clone, Debug, PartialEq)]
 pub enum ContainerCondition {
     /// 单个容器尺寸或扩展特征（`width >= 30rem`、`style(...)` 等）。
     Feature(ContainerFeature),
@@ -199,7 +197,6 @@ pub struct ContainerQuery {
 }
 
 /// `@supports` 布尔条件 AST。
-#[derive(Clone, Debug, PartialEq)]
 pub enum SupportsCondition {
     /// `(property: value)` 声明支持检查。
     Declaration {
@@ -219,30 +216,6 @@ pub enum SupportsCondition {
     And(Box<SupportsCondition>, Box<SupportsCondition>),
     /// `<lhs> or <rhs>`
     Or(Box<SupportsCondition>, Box<SupportsCondition>),
-}
-
-impl SupportsCondition {
-    /// 在展开期对 `@supports` 条件求值。
-    pub fn evaluate(
-        &self,
-        supports_decl: &impl Fn(&str, &str) -> bool,
-        supports_selector: &impl Fn(&str) -> bool,
-    ) -> bool {
-        match self {
-            Self::Declaration { property, value } => supports_decl(property, value),
-            Self::Selector(sel) => supports_selector(sel),
-            Self::GeneralEnclosed => false,
-            Self::Not(inner) => !inner.evaluate(supports_decl, supports_selector),
-            Self::And(lhs, rhs) => {
-                lhs.evaluate(supports_decl, supports_selector)
-                    && rhs.evaluate(supports_decl, supports_selector)
-            }
-            Self::Or(lhs, rhs) => {
-                lhs.evaluate(supports_decl, supports_selector)
-                    || rhs.evaluate(supports_decl, supports_selector)
-            }
-        }
-    }
 }
 
 /// `@property` 规则解析结果。

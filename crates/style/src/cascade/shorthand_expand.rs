@@ -943,6 +943,13 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
                 seen_type = true;
                 ty = item.clone();
             }
+            CssValue::Function { name, .. } if name.eq_ignore_ascii_case("symbols") => {
+                if seen_type {
+                    return None;
+                }
+                seen_type = true;
+                ty = item.clone();
+            }
             _ if super::value::extract_custom_ident_excluding(item, &[]).is_some() => {
                 if seen_type {
                     return None;

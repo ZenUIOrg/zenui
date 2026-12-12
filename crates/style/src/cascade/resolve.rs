@@ -16,13 +16,12 @@ use std::sync::Arc;
 use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
-use super::capability_calc::value_contains_var;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
-use super::matcher_conditions::document_conditions_active;
+use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
@@ -293,6 +292,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         inherited.line_height_exact,
         inherited.font_size.to_f64_px(),
     );
+    let (cq_w_px, cq_h_px) = resolve_container_unit_basis(facts, inherited, env);
     let base_calc_ctx = CalcContext {
         root_font_size_px: initial_root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
@@ -300,6 +300,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: Some(cq_w_px),
+        container_height_px: Some(cq_h_px),
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -381,6 +383,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: Some(cq_w_px),
+        container_height_px: Some(cq_h_px),
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: true,
         percent_basis_px: Some(inherited.font_size.to_f64_px()),
@@ -497,6 +501,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         elem_line_height_px: parent_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: Some(cq_w_px),
+        container_height_px: Some(cq_h_px),
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -606,6 +612,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         elem_line_height_px: elem_lh_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
+        container_width_px: Some(cq_w_px),
+        container_height_px: Some(cq_h_px),
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -1065,7 +1073,7 @@ fn eval_physical_slot(
                     match substituted {
                         Some(sub) => reparse_substituted_value(prop.css_name(), &sub).filter(|v| {
                             (matches!(v, CssValue::Wide(_))
-                                || (!value_contains_var(v)
+                                || (!css_value_contains_var(v)
                                     && !css_value_contains_attr(v)
                                     && is_valid_physical_longhand(prop, v, Some(&sub))))
                                 && env

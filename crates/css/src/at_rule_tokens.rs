@@ -651,11 +651,11 @@ mod tests {
             let parsed =
                 crate::at_rule::parse_supports_condition(cond_src, SelectorProfile::FullCascade)
                     .unwrap_or_else(|e| panic!("`@supports {cond_src}` failed: {e}"));
-            let crate::at_rule::SupportsCondition::Declaration { property, value } = parsed else {
+            let crate::at_rule::SupportsCondition::Declaration { property, value } = &parsed else {
                 panic!("expected declaration in `{cond_src}`");
             };
             assert_eq!(property, "background-image");
-            let reparsed = crate::value::parse_value(&value)
+            let reparsed = crate::value::parse_value(value)
                 .unwrap_or_else(|e| panic!("reparse `{value:?}` failed: {e}"));
             assert_eq!(
                 reparsed,

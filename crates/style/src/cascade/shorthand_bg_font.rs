@@ -629,6 +629,41 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
         return None;
     }
 
+    // CSS Fonts 3 `<system-font>` 简写形式：仅允许单一关键字，不可与字号/字重/回退字体列表混写；
+    // 重置全部 `font-*` 与 `line-height` 长手并使用通用 `system-ui` 字体族，保证跨平台确定性且不触发注册字体报错。
+    if first_items.len() == 1
+        && fallback_families.is_empty()
+        && let CssValue::Ident(kw) = &first_items[0]
+    {
+        let sys_size_px = match kw.to_ascii_lowercase().as_str() {
+            "caption" | "icon" | "message-box" => Some(16.0),
+            "menu" | "small-caption" | "status-bar" => Some(12.0),
+            _ => None,
+        };
+        if let Some(px) = sys_size_px {
+            return Some(vec![
+                (P::FontStyle, CssValue::Ident("normal".to_owned())),
+                (P::FontVariantNumeric, CssValue::Ident("normal".to_owned())),
+                (P::FontWeight, CssValue::Number(400.0)),
+                (P::FontStretch, CssValue::Percentage(100.0)),
+                (
+                    P::FontSize,
+                    CssValue::Dimension {
+                        value: px,
+                        unit: zenui_css::value::Unit::Px,
+                    },
+                ),
+                (P::LineHeight, CssValue::Ident("normal".to_owned())),
+                (P::FontFamily, CssValue::Ident("system-ui".to_owned())),
+                (P::FontFeatureSettings, CssValue::Ident("normal".to_owned())),
+                (
+                    P::FontVariationSettings,
+                    CssValue::Ident("normal".to_owned()),
+                ),
+            ]);
+        }
+    }
+
     let size_idx = first_items.iter().position(is_font_size_token)?;
     let mut style = CssValue::Ident("normal".to_owned());
     let mut weight = CssValue::Number(400.0);

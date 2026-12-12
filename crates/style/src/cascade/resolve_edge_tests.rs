@@ -800,10 +800,7 @@ fn shorthand_strictness_negative_lengths_integer_rounding_and_registered_fonts()
         ..Environment::full_cascade()
     };
     let ok_font = resolve_single_css(".box { font-family: 'Inter', sans-serif; }", "", &font_env);
-    assert_eq!(
-        ok_font.computed_value("font-family"),
-        "\"Inter\", sans-serif"
-    );
+    assert_eq!(ok_font.computed_value("font-family"), "Inter, sans-serif");
 
     let bad_sheet = CompiledSheet::parse_css(
         ".box { font-family: 'Inter', 'MissingFont', sans-serif; }",

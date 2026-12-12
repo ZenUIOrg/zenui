@@ -296,7 +296,8 @@ fn full_cascade_drops_malformed_subst_decls_and_preserves_color_ident_case() {
         ("field", "field"),
         ("CurrentColor", "CurrentColor"),
     ] {
-        let CssValue::Color(c) = parse_value(raw).unwrap() else {
+        let parsed = parse_value(raw).unwrap();
+        let CssValue::Color(c) = &parsed else {
             panic!("expected color for `{raw}`");
         };
         assert_eq!(c.ident_text(), Some(expected));
@@ -305,4 +306,195 @@ fn full_cascade_drops_malformed_subst_decls_and_preserves_color_ident_case() {
             CssColor::Named { .. } | CssColor::System { .. } | CssColor::CurrentColor(_)
         ));
     }
+}
+
+#[test]
+fn full_cascade_var_raw_tokens_and_attr_type_case_url_rules() {
+    use crate::parser::{
+        ParsedRule, parse_inline_style, parse_inline_style_full_cascade, parse_stylesheet,
+    };
+    use crate::selector::SelectorProfile;
+    use crate::value::{CssValue, validate_declaration_value_str};
+
+    let inline = parse_inline_style_full_cascade(
+        "width: calc(10px var(--rhs)); background: , var(--a); color: rgb(var(--x) garbage);",
+    )
+    .unwrap();
+    assert_eq!(inline.len(), 3);
+    assert!(matches!(inline[0].value, CssValue::RawTokens(_)));
+    assert!(matches!(inline[1].value, CssValue::RawTokens(_)));
+    assert!(matches!(inline[2].value, CssValue::RawTokens(_)));
+
+    // 严格内联模式（`CURRENT`）仍拒绝这些非常规语法。
+    assert!(parse_inline_style("width: calc(10px var(--rhs));").is_err());
+    assert!(parse_inline_style("background: , var(--a);").is_err());
+
+    let sheet = parse_stylesheet(
+        ".a { width: calc(10px var(--op) 20px); }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    let [ParsedRule::Style { declarations, .. }] = sheet.rules.as_slice() else {
+        panic!("expected style rule");
+    };
+    assert_eq!(declarations.len(), 1);
+    assert!(matches!(declarations[0].value, CssValue::RawTokens(_)));
+
+    // `attr(... type(<LENGTH>))` 大小写敏感拒绝；`attr(... type(<url>))` 按 CSS Values 5 安全限制拒绝。
+    assert!(
+        validate_declaration_value_str("attr(data-w type(<length>), 10px)", true, true).is_ok()
+    );
+    assert!(
+        validate_declaration_value_str("attr(data-w type(<LENGTH>), 10px)", true, true).is_err()
+    );
+    assert!(
+        validate_declaration_value_str("attr(data-u type(<url>), url(a.png))", true, true).is_err()
+    );
+    assert!(
+        validate_declaration_value_str("attr(data-u type(<url> | <color>), red)", true, true)
+            .is_err()
+    );
+}
+
+#[test]
+fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use crate::at_rule::{
+        ContainerCondition, ContainerFeature, MediaCondition, MediaFeature, SupportsCondition,
+    };
+    use crate::lexer::{MacroToken, MacroTokenKind};
+    use crate::selector::{
+        ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SimpleSelector, Specificity,
+    };
+    use crate::syntax::{Delimiter, Spacing, Token, scan};
+    use crate::value::{CalcExpr, CssColor, CssValue};
+
+    const DEPTH: usize = 50_000;
+
+    // 1. MediaCondition / ContainerCondition / SupportsCondition (+ evaluate)
+    let mut mc = MediaCondition::Feature(MediaFeature::Other {
+        name: "x".to_owned(),
+        value: None,
+    });
+    let mut cc = ContainerCondition::Feature(ContainerFeature::Other("x".to_owned()));
+    let mut sc = SupportsCondition::Declaration {
+        property: "color".to_owned(),
+        value: "red".to_owned(),
+    };
+    for _ in 0..DEPTH {
+        mc = MediaCondition::Not(Box::new(mc));
+        cc = ContainerCondition::Not(Box::new(cc));
+        sc = SupportsCondition::Not(Box::new(sc));
+    }
+    assert_eq!(mc, mc.clone());
+    assert_eq!(cc, cc.clone());
+    assert_eq!(sc, sc.clone());
+    assert!(sc.evaluate(&|_, _| true, &|_| false));
+    let _ = format!("{mc:?}");
+    let _ = format!("{cc:?}");
+    let _ = format!("{sc:?}");
+    drop(mc);
+    drop(cc);
+    drop(sc);
+
+    // 2. CssValue / CalcExpr / CssColor
+    let mut val = CssValue::Number(1.0);
+    let mut calc = CalcExpr::Number(1.0);
+    for _ in 0..DEPTH {
+        val = CssValue::ParenBlock(Box::new(val));
+        calc = CalcExpr::Neg(Box::new(calc));
+    }
+    let col = CssColor::Rgb {
+        r: Box::new(val.clone()),
+        g: Box::new(CssValue::Number(0.0)),
+        b: Box::new(CssValue::Number(0.0)),
+        alpha: None,
+    };
+    assert_eq!(val, val.clone());
+    assert_eq!(calc, calc.clone());
+    assert_eq!(col, col.clone());
+    let _ = format!("{val:?}");
+    let _ = format!("{calc:?}");
+    let _ = format!("{col:?}");
+    drop(col);
+    drop(calc);
+    drop(val);
+
+    // 3. ComplexSelector / PseudoClass / PseudoElement (+ specificity & collect_class_hooks)
+    let mut sel = ComplexSelector {
+        head: CompoundSelector {
+            element: None,
+            simples: vec![SimpleSelector::Class("leaf".to_owned())],
+            pseudo_element: None,
+        },
+        tail: Vec::new(),
+    };
+    for _ in 0..DEPTH {
+        sel = ComplexSelector {
+            head: CompoundSelector {
+                element: None,
+                simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(vec![sel]))],
+                pseudo_element: None,
+            },
+            tail: Vec::new(),
+        };
+    }
+    let sel_clone = sel.clone();
+    assert_eq!(sel, sel_clone);
+    let mut h1 = DefaultHasher::new();
+    let mut h2 = DefaultHasher::new();
+    sel.hash(&mut h1);
+    sel_clone.hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+    assert_eq!(sel.specificity(), Specificity::CLASS);
+    let mut hooks = Vec::new();
+    sel.collect_class_hooks(&mut hooks);
+    assert_eq!(hooks, vec!["leaf".to_owned()]);
+    let _ = format!("{sel:?}");
+    drop(sel_clone);
+    drop(sel);
+
+    let mut pe = PseudoElement::Before;
+    for _ in 0..DEPTH {
+        pe = PseudoElement::Chained(Box::new(pe), Box::new(PseudoElement::After));
+    }
+    assert_eq!(pe, pe.clone());
+    assert_eq!(
+        pe.specificity(),
+        Specificity::new(0, 0, u16::try_from(DEPTH + 1).unwrap())
+    );
+    drop(pe);
+
+    // 4. MacroToken & Token (+ scan depth bound)
+    let mut mtok = MacroToken::ident("x", false);
+    let mut tok = Token::Ident("x".to_owned());
+    for _ in 0..DEPTH {
+        mtok = MacroToken {
+            spaced_before: false,
+            kind: MacroTokenKind::Group {
+                delimiter: Delimiter::Parenthesis,
+                tokens: vec![mtok],
+            },
+        };
+        tok = Token::Group {
+            delimiter: Delimiter::Brace,
+            tokens: vec![
+                Token::Punct {
+                    ch: '@',
+                    spacing: Spacing::Joint,
+                },
+                Token::Ident("media".to_owned()),
+                tok,
+            ],
+        };
+    }
+    assert_eq!(mtok, mtok.clone());
+    assert_eq!(tok, tok.clone());
+    let _ = format!("{mtok:?}");
+    let _ = format!("{tok:?}");
+    assert!(scan(&[tok.clone()]).is_err());
+    drop(mtok);
+    drop(tok);
 }

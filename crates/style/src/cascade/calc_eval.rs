@@ -52,6 +52,11 @@ pub(crate) struct CalcContext {
     pub(crate) viewport_width_px: f64,
     /// 视口高度（像素）。
     pub(crate) viewport_height_px: f64,
+    /// 最近查询容器的 inline / block 尺寸基数（CSS Containment 3 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`）；
+    /// 在 `@media` / `@container` 查询条件长度求值中为 `None`。
+    pub(crate) container_width_px: Option<f64>,
+    /// 最近 `size` 查询容器的 block 尺寸基数（无查询容器时回退为视口高度）。
+    pub(crate) container_height_px: Option<f64>,
     /// 系统文本缩放倍数。
     pub(crate) text_scale: f64,
     /// 仅在求值 `font-size` 本身时为 `true`：只缩放绝对长度（`px`/`pt` 等），
@@ -609,6 +614,20 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
             Some(EvalQty::Px(value * ctx.viewport_height_px / 100.0))
         }
+        Unit::Cqw | Unit::Cqi => ctx
+            .container_width_px
+            .map(|w| EvalQty::Px(value * w / 100.0)),
+        Unit::Cqh | Unit::Cqb => ctx
+            .container_height_px
+            .map(|h| EvalQty::Px(value * h / 100.0)),
+        Unit::Cqmin => ctx
+            .container_width_px
+            .zip(ctx.container_height_px)
+            .map(|(w, h)| EvalQty::Px(value * w.min(h) / 100.0)),
+        Unit::Cqmax => ctx
+            .container_width_px
+            .zip(ctx.container_height_px)
+            .map(|(w, h)| EvalQty::Px(value * w.max(h) / 100.0)),
         Unit::Ch => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.5)),
         Unit::Ex => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.5)),
         Unit::Cap => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.7)),

@@ -1359,7 +1359,7 @@ fn shorthands_gradients_validators_and_grid_single_source_invariants() {
         tr_ff.style.text.font_family,
         super::types::FontFamilyId::DEFAULT_SANS
     );
-    assert_eq!(tr_ff.computed_value("font-family"), "\"GoodFont\"");
+    assert_eq!(tr_ff.computed_value("font-family"), "GoodFont");
 
     // 互斥/重复关键字拒绝：`font-variant-numeric`、`text-decoration-line`、`contain`、`touch-action`。
     let tr_mut = resolve_box(

@@ -364,15 +364,15 @@ impl RelBindings<'_> {
         }
         src.push(')');
         let v = zenui_css::value::parse_value(&src).ok()?;
-        match v {
-            CssValue::Calc(expr) => match eval_calc_expr(&expr, &ctx.calc)? {
+        match &v {
+            CssValue::Calc(expr) => match eval_calc_expr(expr, &ctx.calc)? {
                 EvalQty::Number(n) => Some(n),
                 EvalQty::Percent(p) if !as_angle => Some(p * pct_ref / 100.0),
                 EvalQty::Deg(d) if as_angle => Some(d),
                 _ => None,
             },
-            CssValue::Number(n) => Some(n),
-            CssValue::Percentage(p) if !as_angle => Some(p * pct_ref / 100.0),
+            CssValue::Number(n) => Some(*n),
+            CssValue::Percentage(p) if !as_angle => Some(*p * pct_ref / 100.0),
             _ => None,
         }
     }

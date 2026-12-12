@@ -13,7 +13,7 @@ pub use crate::value_color::{
 };
 pub use crate::value_subst::validate_declaration_value_str;
 pub(crate) use crate::value_subst::{
-    is_recoverable_subst_error, parse_attr_depth, parse_var_depth, tokens_contain_attr,
+    is_recoverable_subst_error, parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
     validate_declaration_value_tokens,
 };
 
@@ -374,7 +374,6 @@ pub struct ColorMixStop {
 }
 
 /// 符号保留的 CSS 颜色表达式。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CssColor {
     /// 十六进制颜色，解码为 sRGB RGBA8。
     Hex([u8; 4]),
@@ -494,7 +493,6 @@ impl CalcConst {
 }
 
 /// `calc()` / `min()` / `max()` / `clamp()` 及 CSS Values 4 数学表达式 AST。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CalcExpr {
     /// 标量数字字面量。
     Number(f64),
@@ -553,7 +551,6 @@ pub enum ListSeparator {
 }
 
 /// 符号保留的 CSS 声明值。
-#[derive(Clone, Debug, PartialEq)]
 pub enum CssValue {
     /// 空值（例如 `--tw-empty:;`）。
     Empty,

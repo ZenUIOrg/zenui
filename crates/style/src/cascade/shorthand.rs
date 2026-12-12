@@ -10,7 +10,6 @@
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityMatrix;
-use super::capability_calc::value_contains_var;
 use super::decl_validate::is_valid_shorthand_component;
 use super::decl_validate_fn::{steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints};
 use super::property::StandardProperty;
@@ -310,7 +309,7 @@ pub(crate) fn expand_shorthand_after_var(
                 .collect(),
         );
     }
-    if value_contains_var(&val) || super::value::css_value_contains_attr(&val) {
+    if css_value_contains_var(&val) || super::value::css_value_contains_attr(&val) {
         return None;
     }
     capability
