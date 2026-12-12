@@ -144,6 +144,15 @@ pub enum ContainerFeature {
         /// 长度值。
         value: CssValue,
     },
+    /// `orientation: portrait | landscape`（仅 `FullCascade` 接受）。
+    Orientation(String),
+    /// `aspect-ratio` 比较（`min-aspect-ratio` / `max-aspect-ratio` / `aspect-ratio > 1`，仅 `FullCascade` 接受）。
+    AspectRatio {
+        /// 比较运算符。
+        op: RangeOp,
+        /// 比例或数值。
+        value: CssValue,
+    },
     /// 布尔容器尺寸特征（如 `(width)`、`(inline-size)`、`(height)`、`(block-size)`、
     /// `(aspect-ratio)`、`(orientation)`，仅 `FullCascade` 接受）。
     Boolean(String),
@@ -1101,6 +1110,27 @@ fn parse_container_paren_depth(
                 op: RangeOp::Eq,
                 value: val,
             },
+            "orientation" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::Orientation(expect_ident_value(&val, span.offset)?)
+            }
+            "min-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio {
+                    op: RangeOp::Eq,
+                    value: val,
+                }
+            }
             other => {
                 return Err(ParseError::new(
                     format!("unsupported `@container` feature `{other}`"),
@@ -1131,6 +1161,9 @@ fn parse_container_paren_depth(
         let feat = match axis {
             "width" | "inline-size" => ContainerFeature::InlineSize { op, value },
             "height" | "block-size" => ContainerFeature::BlockSize { op, value },
+            "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                ContainerFeature::AspectRatio { op, value }
+            }
             other => {
                 return Err(ParseError::new(
                     format!("unsupported `@container` range feature `{other}`"),

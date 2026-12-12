@@ -477,6 +477,10 @@ fn root_computed_font_size_drives_rem_root_units_and_cycle_breaking() {
     assert_eq!(tr_scaled.computed_value("width"), "80px");
 }
 
+// 遵循 W3C CSS Properties & Values 1 与 CSS Variables 1 规范：已注册 `<length>` 自定义属性上的 `em`/`lh`
+// 按元素自身最终字号/行高求值，与长手写法（`font-size: 30px; line-height: var(--em)` -> `60px`）一致；
+// 当 `font` 简写中的字号/行高槽位形成循环依赖时，整个 `font` 简写原子化失效回退至继承值，不复现 Blink
+// `ApplyHighPriority` 因 `font-family`/`font-kerning` 先于 `font-size` 求值而产生的属性顺序敏感行为。
 #[test]
 fn font_shorthand_var_cycle_detection_and_deferred_theme_isolation() {
     let env = Environment::full_cascade();

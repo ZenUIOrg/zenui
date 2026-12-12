@@ -185,6 +185,24 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                     }
+                    ContainerFeature::Orientation(val) => {
+                        return Err(CapabilityError::new(
+                            format!("@container (orientation: {val})"),
+                            CapabilityStatus::Unsupported {
+                                reason: "`@container (orientation: ...)` is not enabled in S01 CURRENT profile",
+                                suggestion: "use inline-size or block-size range conditions",
+                            },
+                        ));
+                    }
+                    ContainerFeature::AspectRatio { .. } => {
+                        return Err(CapabilityError::new(
+                            "@container (aspect-ratio)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`@container (aspect-ratio ...)` is not enabled in S01 CURRENT profile",
+                                suggestion: "use inline-size or block-size range conditions",
+                            },
+                        ));
+                    }
                     ContainerFeature::Boolean(name) => {
                         return Err(CapabilityError::new(
                             format!("@container ({name})"),

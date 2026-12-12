@@ -13,7 +13,7 @@ use super::facts::Environment;
 use super::property::{CustomPropId, StandardProperty};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedDeg, FixedFactor, FixedMs,
-    FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
+    FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, GapVal, LengthPercentage,
     LengthPercentageOrAuto, MathF64, SizeValue,
 };
 use super::value::CascadeSystemColor;
@@ -92,9 +92,9 @@ pub struct LayoutStyle {
     /// `justify-self`
     pub justify_self: AlignVal,
     /// `row-gap`
-    pub row_gap: LengthPercentage,
+    pub row_gap: GapVal,
     /// `column-gap`
-    pub column_gap: LengthPercentage,
+    pub column_gap: GapVal,
     /// `grid-auto-flow`
     pub grid_auto_flow: GridAutoFlowVal,
 }
@@ -102,7 +102,7 @@ pub struct LayoutStyle {
 impl Default for LayoutStyle {
     fn default() -> Self {
         Self {
-            display: DisplayVal::Block,
+            display: DisplayVal::Inline,
             position: PositionVal::Static,
             box_sizing: BoxSizingVal::ContentBox,
             visibility: VisibilityVal::Visible,
@@ -139,8 +139,8 @@ impl Default for LayoutStyle {
             justify_content: AlignVal::Normal,
             justify_items: AlignVal::Normal,
             justify_self: AlignVal::Auto,
-            row_gap: LengthPercentage::Px(FixedPx::ZERO),
-            column_gap: LengthPercentage::Px(FixedPx::ZERO),
+            row_gap: GapVal::Normal,
+            column_gap: GapVal::Normal,
             grid_auto_flow: GridAutoFlowVal::Row,
         }
     }
@@ -309,8 +309,8 @@ impl Default for PaintStyle {
             background_color: ColorRgba::TRANSPARENT,
             background_image: None,
             background_size: None,
-            background_position_x: LengthPercentage::Px(FixedPx::ZERO),
-            background_position_y: LengthPercentage::Px(FixedPx::ZERO),
+            background_position_x: LengthPercentage::Percent(FixedPercent::ZERO),
+            background_position_y: LengthPercentage::Percent(FixedPercent::ZERO),
             background_repeat: BackgroundRepeatVal::Repeat,
             background_origin: BackgroundBoxVal::PaddingBox,
             background_clip: BackgroundBoxVal::BorderBox,

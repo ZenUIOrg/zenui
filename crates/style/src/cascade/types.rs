@@ -369,6 +369,8 @@ pub(crate) enum DeferredMathNode {
     Number(MathF64),
     /// 绝对像素。
     Px(FixedPx),
+    /// 超出 `FixedPx` 范围或非有限（`NaN`/`±infinity`）的高精度像素节点（避免中间量过早钳制或退化）。
+    PxExact(MathF64),
     /// 纯百分比。
     Percent(FixedPercent),
     /// 超出 `FixedPercent` 范围的高精度纯百分比（保留如 `3.40282e+38%` 供计算值序列化与继承）。
@@ -412,6 +414,7 @@ impl DeferredMathNode {
         match self {
             Self::Number(n) => n.to_f64(),
             Self::Px(px) => px.to_f64_px(),
+            Self::PxExact(px) => px.to_f64(),
             Self::Percent(pct) => percent_basis_px * pct.to_f64_percent() / 100.0,
             Self::PercentExact(pct) => percent_basis_px * pct.to_f64() / 100.0,
             Self::Linear { percent, px } => {
@@ -478,8 +481,16 @@ impl DeferredMathNode {
 
     pub(crate) fn to_css_string(&self) -> String {
         match self {
-            Self::Number(n) => super::calc_eval::format_css_number(n.to_f64()),
+            Self::Number(n) => super::calc_eval::format_calc_number(n.to_f64()),
             Self::Px(px) => super::calc_eval::format_css_px(px.to_f64_px()),
+            Self::PxExact(px) => {
+                let v = px.to_f64();
+                if v.is_finite() {
+                    format!("{}px", super::calc_eval::format_css_number(v))
+                } else {
+                    format!("calc({} * 1px)", super::calc_eval::format_calc_number(v))
+                }
+            }
             Self::Percent(pct) => {
                 format!(
                     "{}%",
@@ -487,7 +498,12 @@ impl DeferredMathNode {
                 )
             }
             Self::PercentExact(pct) => {
-                format!("{}%", super::calc_eval::format_css_number(pct.to_f64()))
+                let v = pct.to_f64();
+                if v.is_finite() {
+                    format!("{}%", super::calc_eval::format_css_number(v))
+                } else {
+                    format!("calc({} * 1%)", super::calc_eval::format_calc_number(v))
+                }
             }
             Self::Linear { percent, px } => {
                 super::calc_eval::format_length_percentage(LengthPercentage::Calc {
@@ -514,7 +530,7 @@ impl DeferredMathNode {
             Self::Scale(inner, s) => format!(
                 "calc({} * {})",
                 inner.to_css_string(),
-                super::calc_eval::format_css_number(s.to_f64())
+                super::calc_eval::format_calc_number(s.to_f64())
             ),
             Self::Mul(a, b) => format!("calc({} * {})", a.to_css_string(), b.to_css_string()),
             Self::Div(a, b) => format!("calc({} / {})", a.to_css_string(), b.to_css_string()),
@@ -677,6 +693,27 @@ pub enum SizeValue {
     FitContent,
     /// 定点长度、百分比或线性 `calc()`。
     Length(LengthPercentage),
+}
+
+/// 盒间距值（`row-gap` / `column-gap`，CSS Box Alignment 初始值为 `normal`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GapVal {
+    /// CSS 初始值 `normal`（在 flex/grid 布局期解析为 `0px`）。
+    #[default]
+    Normal,
+    /// 显式长度或百分比。
+    Length(LengthPercentage),
+}
+
+impl GapVal {
+    /// 转为布局期使用的 [`LengthPercentage`]（`Normal` 映射为 `0px`）。
+    #[must_use]
+    pub const fn to_length_percentage(self) -> LengthPercentage {
+        match self {
+            Self::Normal => LengthPercentage::Px(FixedPx::ZERO),
+            Self::Length(lp) => lp,
+        }
+    }
 }
 
 /// 四边盒模型值（上、右、下、左）。

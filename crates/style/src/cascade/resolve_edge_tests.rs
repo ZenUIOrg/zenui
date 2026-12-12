@@ -172,13 +172,14 @@ fn full_cascade_drops_invalid_literals_pre_cascade_but_iacvt_var_and_keeps_parse
     assert_eq!(t_lit.computed_value("display"), "flex");
     assert!(!t_lit.properties["display"].invalid_at_computed_value_time);
 
-    // 含 `var()` 的声明进入级联决胜并在求值期触发 IACVT -> `unset` (`block`)。
+    // 含 `var()` 的声明进入级联决胜并在求值期触发 IACVT -> `unset` (`inline`)。
     let t_var = resolve_single_css(
         ".box { --bad: bogus; display: flex; display: var(--bad); }",
         "",
         &env,
     );
-    assert_eq!(t_var.style.layout.display, DisplayVal::Block);
+    assert_eq!(t_var.style.layout.display, DisplayVal::Inline);
+    assert_eq!(t_var.computed_value("display"), "inline");
     assert!(t_var.properties["display"].invalid_at_computed_value_time);
 
     // `Parse::run(ParseInput::StyleText(...))` 禁止通过 `}` 闭合逃逸注入额外规则。

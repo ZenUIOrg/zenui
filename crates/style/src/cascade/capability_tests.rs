@@ -1137,7 +1137,6 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         // 禁止 `<number> + <percentage>`
         "opacity: calc(50% + 0.5)",
         "scale: calc(100% + 1)",
-        "opacity: min(50%, 0.5)",
         "transform: scale(calc(1 + 10%))",
         // `flex` 非法前置无单位 `0` / 数值 `calc()` 基底
         "flex: 0 1 1",
@@ -1194,6 +1193,12 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             check_decl(bad_cross_unit)
         );
     }
+    // `min(50%, 0.5)` 在解析期即因 `<percentage>` 与 `<number>` 量纲不兼容被拒绝。
+    assert!(parse_inline_style("opacity: min(50%, 0.5)").is_err());
+    assert!(
+        CompiledSheet::parse_css(".x { opacity: min(50%, 0.5); }", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
 
     for ok_grid_and_calc in [
         "opacity: calc(10%)",

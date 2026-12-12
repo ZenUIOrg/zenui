@@ -7,9 +7,12 @@
 //! 而长度单位（如 `em`）与 `light-dark()` 配色方案分支在声明元素处即已锁定。
 
 use zenui_css::parser::parse_inline_style;
-use zenui_css::value::{ColorMixStop, CssColor, CssValue, HueInterpolationMethod, ListSeparator};
+use zenui_css::value::{
+    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
+    Unit,
+};
 
-use super::calc_eval::{EvalQty, eval_css_qty, format_css_number};
+use super::calc_eval::{CalcContext, EvalQty, eval_css_qty, format_calc_number, format_css_number};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, color_space_css_name, eval_css_color};
 use super::property::StandardProperty;
 use super::shorthand::serialize_css_value_raw;
@@ -167,6 +170,9 @@ pub(crate) fn format_color_preserving_current_color(
                         Some(EvalQty::Percent(p)) if p.is_finite() => {
                             format!("{}%", format_css_number(p))
                         }
+                        Some(EvalQty::Percent(p)) => {
+                            format!("calc({} * 1%)", format_calc_number(p))
+                        }
                         _ => serialize_css_value_raw(pct),
                     };
                     Some(format!("{c} {pct_str}"))
@@ -180,7 +186,243 @@ pub(crate) fn format_color_preserving_current_color(
                 "color-mix(in {space_name}{hue_suffix}, {l_str}, {r_str})"
             ))
         }
+        CssValue::Function { name, args } if args.len() == 1 => {
+            let lower = name.to_ascii_lowercase();
+            let is_rel_fn = matches!(
+                lower.as_str(),
+                "rgb"
+                    | "rgba"
+                    | "hsl"
+                    | "hsla"
+                    | "hwb"
+                    | "lab"
+                    | "lch"
+                    | "oklab"
+                    | "oklch"
+                    | "color"
+            );
+            let flat = flatten_space_values(args);
+            if is_rel_fn
+                && flat.len() >= 2
+                && matches!(flat[0], CssValue::Ident(s) if s.eq_ignore_ascii_case("from"))
+            {
+                let origin = format_color_preserving_current_color(flat[1], color_ctx)?;
+                let mut rest = Vec::with_capacity(flat.len().saturating_sub(2));
+                for item in &flat[2..] {
+                    rest.push(format_rel_channel_locking_lengths(item, &color_ctx.calc));
+                }
+                return Some(format!("{lower}(from {origin} {})", rest.join(" ")));
+            }
+            Some(serialize_css_value_raw(val))
+        }
         _ => Some(serialize_css_value_raw(val)),
+    }
+}
+
+fn flatten_space_values(vals: &[CssValue]) -> Vec<&CssValue> {
+    let mut out = Vec::new();
+    for v in vals {
+        match v {
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } => out.extend(flatten_space_values(items)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_exact_f64_for_calc(n: f64) -> String {
+    if !n.is_finite() {
+        format_calc_number(n)
+    } else if n == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{n}")
+    }
+}
+
+fn format_unit_suffix(unit: &Unit) -> &str {
+    match unit {
+        Unit::Px => "px",
+        Unit::Pt => "pt",
+        Unit::Rem => "rem",
+        Unit::Em => "em",
+        Unit::Vw => "vw",
+        Unit::Vh => "vh",
+        Unit::Dvw => "dvw",
+        Unit::Dvh => "dvh",
+        Unit::Svw => "svw",
+        Unit::Svh => "svh",
+        Unit::Lvw => "lvw",
+        Unit::Lvh => "lvh",
+        Unit::Ch => "ch",
+        Unit::Ex => "ex",
+        Unit::Cap => "cap",
+        Unit::Ic => "ic",
+        Unit::Lh => "lh",
+        Unit::Rlh => "rlh",
+        Unit::Cqw => "cqw",
+        Unit::Cqh => "cqh",
+        Unit::Cqi => "cqi",
+        Unit::Cqb => "cqb",
+        Unit::Cqmin => "cqmin",
+        Unit::Cqmax => "cqmax",
+        Unit::Fr => "fr",
+        Unit::Deg => "deg",
+        Unit::Rad => "rad",
+        Unit::Grad => "grad",
+        Unit::Turn => "turn",
+        Unit::Ms => "ms",
+        Unit::S => "s",
+        Unit::Other(s) => s.as_str(),
+    }
+}
+
+fn format_dim_locking_lengths(
+    value: f64,
+    unit: &Unit,
+    calc: &CalcContext,
+    in_calc: bool,
+) -> String {
+    if let Some(EvalQty::Px(px)) = eval_css_qty(
+        &CssValue::Dimension {
+            value,
+            unit: unit.clone(),
+        },
+        calc,
+    ) {
+        return if px.is_finite() {
+            format!("{}px", format_exact_f64_for_calc(px))
+        } else if in_calc {
+            format!("({} * 1px)", format_calc_number(px))
+        } else {
+            format!("calc({} * 1px)", format_calc_number(px))
+        };
+    }
+    let suffix = format_unit_suffix(unit);
+    if value.is_finite() {
+        format!("{}{suffix}", format_exact_f64_for_calc(value))
+    } else if in_calc {
+        format!("({} * 1{suffix})", format_calc_number(value))
+    } else {
+        format!("calc({} * 1{suffix})", format_calc_number(value))
+    }
+}
+
+fn format_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> String {
+    match expr {
+        CalcExpr::Number(n) => format_exact_f64_for_calc(*n),
+        CalcExpr::Const(c) => format_exact_f64_for_calc(c.value()),
+        CalcExpr::Percentage(p) => {
+            if p.is_finite() {
+                format!("{}%", format_exact_f64_for_calc(*p))
+            } else {
+                format!("({} * 1%)", format_calc_number(*p))
+            }
+        }
+        CalcExpr::Dimension { value, unit } => format_dim_locking_lengths(*value, unit, calc, true),
+        CalcExpr::Neg(inner) => format!("(-1 * ({}))", format_calc_locking_lengths(inner, calc)),
+        CalcExpr::Add(a, b) => format!(
+            "({} + {})",
+            format_calc_locking_lengths(a, calc),
+            format_calc_locking_lengths(b, calc)
+        ),
+        CalcExpr::Sub(a, b) => format!(
+            "({} - {})",
+            format_calc_locking_lengths(a, calc),
+            format_calc_locking_lengths(b, calc)
+        ),
+        CalcExpr::Mul(a, b) => format!(
+            "({} * {})",
+            format_calc_locking_lengths(a, calc),
+            format_calc_locking_lengths(b, calc)
+        ),
+        CalcExpr::Div(a, b) => format!(
+            "({} / {})",
+            format_calc_locking_lengths(a, calc),
+            format_calc_locking_lengths(b, calc)
+        ),
+        CalcExpr::Min(items) => format!(
+            "min({})",
+            items
+                .iter()
+                .map(|i| format_calc_locking_lengths(i, calc))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CalcExpr::Max(items) => format!(
+            "max({})",
+            items
+                .iter()
+                .map(|i| format_calc_locking_lengths(i, calc))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CalcExpr::Clamp(a, b, c) => format!(
+            "clamp({}, {}, {})",
+            format_calc_locking_lengths(a, calc),
+            format_calc_locking_lengths(b, calc),
+            format_calc_locking_lengths(c, calc)
+        ),
+        CalcExpr::MathFn { name, args } => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|arg| match arg {
+                    CalcMathArg::Expr(e) => format_calc_locking_lengths(e, calc),
+                    CalcMathArg::Keyword(k) => k.clone(),
+                })
+                .collect();
+            format!("{name}({})", parts.join(", "))
+        }
+        CalcExpr::Var { .. } => String::new(),
+    }
+}
+
+fn format_rel_channel_locking_lengths(v: &CssValue, calc: &CalcContext) -> String {
+    match v {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items
+            .iter()
+            .map(|i| format_rel_channel_locking_lengths(i, calc))
+            .collect::<Vec<_>>()
+            .join(" "),
+        CssValue::List {
+            separator: ListSeparator::Comma,
+            items,
+        } => items
+            .iter()
+            .map(|i| format_rel_channel_locking_lengths(i, calc))
+            .collect::<Vec<_>>()
+            .join(", "),
+        CssValue::Dimension { value, unit } => {
+            format_dim_locking_lengths(*value, unit, calc, false)
+        }
+        CssValue::Calc(expr) => format!("calc({})", format_calc_locking_lengths(expr, calc)),
+        CssValue::ParenBlock(inner) => {
+            format!("({})", format_rel_channel_locking_lengths(inner, calc))
+        }
+        CssValue::Function { name, args } => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| format_rel_channel_locking_lengths(a, calc))
+                .collect();
+            format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
+        }
+        CssValue::Delim(ch) => ch.to_string(),
+        CssValue::Ident(s) => s.clone(),
+        CssValue::Number(n) => format_exact_f64_for_calc(*n),
+        CssValue::Percentage(p) => {
+            if p.is_finite() {
+                format!("{}%", format_exact_f64_for_calc(*p))
+            } else {
+                format!("calc({} * 1%)", format_calc_number(*p))
+            }
+        }
+        other => serialize_css_value_raw(other),
     }
 }
 

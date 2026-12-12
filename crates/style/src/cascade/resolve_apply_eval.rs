@@ -138,20 +138,20 @@ pub(crate) fn eval_aspect_ratio(
         } => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    let auto_count = items
-        .iter()
-        .filter(|i| matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")))
-        .count();
-    if auto_count > 1 {
+    let (has_auto, rest): (bool, &[CssValue]) = match items {
+        [CssValue::Ident(s), tail @ ..] if s.eq_ignore_ascii_case("auto") => (true, tail),
+        [head @ .., CssValue::Ident(s)] if s.eq_ignore_ascii_case("auto") => (true, head),
+        all => (false, all),
+    };
+    if rest.is_empty()
+        || rest
+            .iter()
+            .any(|i| matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")))
+    {
         return None;
     }
-    let has_auto = auto_count == 1;
-    let rest: Vec<&CssValue> = items
-        .iter()
-        .filter(|i| !matches!(i, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")))
-        .collect();
 
-    let (n, d) = match rest.as_slice() {
+    let (n, d) = match rest {
         [
             CssValue::Ratio {
                 numerator,

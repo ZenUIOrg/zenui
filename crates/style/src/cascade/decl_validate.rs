@@ -409,12 +409,15 @@ pub(crate) fn is_valid_physical_longhand(
             let Some(items) = space_items(v) else {
                 return false;
             };
-            let auto_count = items.iter().filter(|i| kw(i, &["auto"])).count();
-            if auto_count > 1 {
+            let rest: &[CssValue] = match items {
+                [first, tail @ ..] if kw(first, &["auto"]) => tail,
+                [head @ .., last] if kw(last, &["auto"]) => head,
+                all => all,
+            };
+            if rest.is_empty() || rest.iter().any(|i| kw(i, &["auto"])) {
                 return false;
             }
-            let rest: Vec<&CssValue> = items.iter().filter(|i| !kw(i, &["auto"])).collect();
-            match rest.as_slice() {
+            match rest {
                 [
                     CssValue::Ratio {
                         numerator,

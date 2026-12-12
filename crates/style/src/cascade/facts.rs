@@ -825,6 +825,13 @@ pub enum ResolveError {
     },
     /// 字体族或属性驻留表容量耗尽。
     InternCapacity(String),
+    /// 遗留类型化 [`super::InlineDecl::new`] 声明无法降级到统一 CSS 级联声明（如无对应 CSS 属性或类型不匹配）。
+    UnsupportedInlineDecl {
+        /// 来源旧属性名称。
+        property: String,
+        /// 不支持的具体原因。
+        detail: String,
+    },
 }
 
 impl fmt::Display for ResolveError {
@@ -843,6 +850,12 @@ impl fmt::Display for ResolveError {
                 write!(f, "value evaluation depth limit exceeded on `{property}`")
             }
             Self::InternCapacity(msg) => write!(f, "{msg}"),
+            Self::UnsupportedInlineDecl { property, detail } => {
+                write!(
+                    f,
+                    "unsupported legacy inline declaration `{property}`: {detail}"
+                )
+            }
         }
     }
 }

@@ -198,7 +198,12 @@ pub(crate) fn apply_typography_and_effects(
         P::LetterSpacing | P::WordSpacing => {
             let (sp, txt) = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal"))
             {
-                (SpacingVal::Normal, "normal".to_owned())
+                let norm_txt = if prop == P::WordSpacing {
+                    "0px"
+                } else {
+                    "normal"
+                };
+                (SpacingVal::Normal, norm_txt.to_owned())
             } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, false) {
                 match lp {
                     LengthPercentage::Px(px) if prop == P::LetterSpacing && px == FixedPx::ZERO => {

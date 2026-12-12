@@ -328,15 +328,19 @@ fn eval_container_query(
     env: &Environment,
 ) -> bool {
     let needs_block = query.features.iter().any(|f| {
-        matches!(f, ContainerFeature::BlockSize { .. })
-            || matches!(
-                f,
-                ContainerFeature::Boolean(name)
-                    if matches!(
-                        name.as_str(),
-                        "height" | "block-size" | "aspect-ratio" | "orientation"
-                    )
-            )
+        matches!(
+            f,
+            ContainerFeature::BlockSize { .. }
+                | ContainerFeature::Orientation(_)
+                | ContainerFeature::AspectRatio { .. }
+        ) || matches!(
+            f,
+            ContainerFeature::Boolean(name)
+                if matches!(
+                    name.as_str(),
+                    "height" | "block-size" | "aspect-ratio" | "orientation"
+                )
+        )
     });
     let needs_inline = query.features.iter().any(|f| {
         matches!(f, ContainerFeature::InlineSize { .. })
@@ -549,6 +553,27 @@ fn eval_container_condition(
                 };
                 TriBool::from_bool(compare_range(container.height_px, *op, rhs))
             }
+            ContainerFeature::Orientation(val) => {
+                let is_portrait = container.height_px >= container.width_px;
+                match val.to_ascii_lowercase().as_str() {
+                    "portrait" => TriBool::from_bool(is_portrait),
+                    "landscape" => TriBool::from_bool(!is_portrait),
+                    _ => TriBool::Unknown,
+                }
+            }
+            ContainerFeature::AspectRatio { op, value } => {
+                let Some((num, den)) = eval_container_aspect_ratio(value, container, env) else {
+                    return TriBool::Unknown;
+                };
+                if container.width_px == 0.0 && container.height_px == 0.0 {
+                    return TriBool::Unknown;
+                }
+                TriBool::from_bool(compare_range(
+                    container.width_px * den,
+                    *op,
+                    container.height_px * num,
+                ))
+            }
             ContainerFeature::Boolean(name) => match name.as_str() {
                 "width" | "inline-size" => TriBool::from_bool(container.width_px > 0.0),
                 "height" | "block-size" => TriBool::from_bool(container.height_px > 0.0),
@@ -615,6 +640,48 @@ fn eval_container_length_px(
         percent_basis_px: None,
     };
     super::calc_eval::eval_length_px(value, &ctx)
+}
+
+fn eval_container_aspect_ratio(
+    value: &CssValue,
+    container: ResolvedContainer,
+    env: &Environment,
+) -> Option<(f64, f64)> {
+    let base_rem = env.initial_root_font_size.to_f64_px();
+    let ctx = super::calc_eval::CalcContext {
+        root_font_size_px: base_rem,
+        elem_font_size_px: container.font_size_px,
+        root_line_height_px: base_rem * 1.2,
+        elem_line_height_px: container.line_height_px,
+        viewport_width_px: env.viewport_width.to_f64_px(),
+        viewport_height_px: env.viewport_height.to_f64_px(),
+        text_scale: 1.0,
+        scale_absolute_lengths: false,
+        percent_basis_px: None,
+    };
+    let eval_part = |v: &CssValue| -> Option<f64> {
+        let n = super::calc_eval::eval_css_qty(v, &ctx)?.to_number()?;
+        (n.is_finite() && n >= 0.0).then_some(n)
+    };
+    let (num, den) = match value {
+        CssValue::Ratio {
+            numerator,
+            denominator,
+        } => (*numerator, *denominator),
+        CssValue::List {
+            separator: zenui_css::value::ListSeparator::Space,
+            items,
+        } => match items.as_slice() {
+            [a, CssValue::Delim('/'), b] => (eval_part(a)?, eval_part(b)?),
+            _ => return None,
+        },
+        other => (eval_part(other)?, 1.0),
+    };
+    if !num.is_finite() || !den.is_finite() || num < 0.0 || den < 0.0 || (num == 0.0 && den == 0.0)
+    {
+        return None;
+    }
+    Some((num, den))
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {

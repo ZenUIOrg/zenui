@@ -19,7 +19,9 @@ use super::computed::{
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, eval_lp, format_value_with_lengths};
 use super::shorthand::{logical_to_physical, serialize_css_value_raw};
-use super::types::{CascadeDirection, ForcedColorAdjust, LengthPercentageOrAuto, SizeValue};
+use super::types::{
+    CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
+};
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串（优先返回无损稀疏覆盖）。
 pub(crate) fn format_computed_property_default(
@@ -129,8 +131,8 @@ pub(crate) fn format_computed_property_typed(
         P::JustifyContent => style.layout.justify_content.as_css_str().to_owned(),
         P::JustifyItems => style.layout.justify_items.as_css_str().to_owned(),
         P::JustifySelf => style.layout.justify_self.as_css_str().to_owned(),
-        P::RowGap => format_length_percentage(style.layout.row_gap),
-        P::ColumnGap => format_length_percentage(style.layout.column_gap),
+        P::RowGap => fmt_gap(style.layout.row_gap),
+        P::ColumnGap => fmt_gap(style.layout.column_gap),
         P::GridAutoFlow => style.layout.grid_auto_flow.as_css_str().to_owned(),
 
         // --- 网格轨道 ---
@@ -220,7 +222,10 @@ pub(crate) fn format_computed_property_typed(
             }
         }
         P::LetterSpacing => fmt_spacing(style.text.letter_spacing),
-        P::WordSpacing => fmt_spacing(style.text.word_spacing),
+        P::WordSpacing => match style.text.word_spacing {
+            SpacingVal::Normal => "0px".to_owned(),
+            other => fmt_spacing(other),
+        },
         P::TextAlign => style.text.text_align.as_css_str().to_owned(),
         P::TextIndent => format_length_percentage(style.text.text_indent),
         P::TextTransform => style.text.text_transform.as_css_str().to_owned(),
@@ -744,6 +749,13 @@ fn fmt_size(v: SizeValue) -> String {
         SizeValue::MaxContent => "max-content".to_owned(),
         SizeValue::FitContent => "fit-content".to_owned(),
         SizeValue::Length(lp) => format_length_percentage(lp),
+    }
+}
+
+fn fmt_gap(v: GapVal) -> String {
+    match v {
+        GapVal::Normal => "normal".to_owned(),
+        GapVal::Length(lp) => format_length_percentage(lp),
     }
 }
 

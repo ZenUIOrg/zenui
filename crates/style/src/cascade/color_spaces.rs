@@ -382,7 +382,11 @@ fn fmt_opt_pct_channel(v: Option<f64>) -> String {
 }
 
 pub(crate) fn sanitize_bounded(v: f64, lo: f64, hi: f64) -> f64 {
-    if v.is_nan() { lo } else { v.clamp(lo, hi) }
+    if v.is_nan() {
+        0.0_f64.clamp(lo, hi)
+    } else {
+        v.clamp(lo, hi)
+    }
 }
 
 pub(crate) fn sanitize_non_neg(v: f64) -> f64 {

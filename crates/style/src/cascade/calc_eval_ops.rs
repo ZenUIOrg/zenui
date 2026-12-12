@@ -103,17 +103,29 @@ fn synthesize_percent_hint(a: [i16; 6], b: [i16; 6]) -> Option<u8> {
     (a[hi].checked_add(a[5])? == b[hi].checked_add(b[5])?).then_some(h)
 }
 
-fn px_unit_node(v: f64) -> DeferredMathNode {
+/// 检查六维指数向量是否为合法的 CSS Values 4 最终类型（无量纲或单一基础量纲的 `+1` 次幂）。
+pub(super) fn is_valid_final_exps(exps: [i16; 6]) -> bool {
+    let mut non_zero = 0u8;
+    for &exp in &exps {
+        if exp == 0 {
+            continue;
+        }
+        if exp != 1 {
+            return false;
+        }
+        non_zero += 1;
+    }
+    non_zero <= 1
+}
+
+pub(super) fn px_unit_node(v: f64) -> DeferredMathNode {
     if v.is_finite()
         && v.abs() <= 1_000_000.0
         && (FixedPx::from_f64_px(v).to_f64_px() - v).abs() <= 1e-6
     {
         DeferredMathNode::Px(FixedPx::from_f64_px(v))
     } else {
-        DeferredMathNode::Scale(
-            Box::new(DeferredMathNode::Px(FixedPx::from_px_i32(1))),
-            MathF64::from_f64(v),
-        )
+        DeferredMathNode::PxExact(MathF64::from_f64(v))
     }
 }
 
@@ -130,7 +142,7 @@ pub(super) fn pct_unit_node(v: f64) -> DeferredMathNode {
 
 /// 将线性 `px + pct` 无损转换为 `DeferredMathNode`（超出定点范围时退化为高精度 `Add`，避免静默截断）。
 pub(super) fn linear_to_deferred(px: f64, pct: f64) -> DeferredMathNode {
-    if !px.is_nan() && px.abs() < 1e-9 {
+    if px == 0.0 {
         return pct_unit_node(pct);
     }
     if px.is_finite()
@@ -146,6 +158,39 @@ pub(super) fn linear_to_deferred(px: f64, pct: f64) -> DeferredMathNode {
         }
     } else {
         DeferredMathNode::Add(Box::new(pct_unit_node(pct)), Box::new(px_unit_node(px)))
+    }
+}
+
+/// 将 `EvalQty::LinearCompound { px, pct, exps }` 转为保留精确 `px^px_exp` 维度的 `DeferredMathNode`。
+///
+/// `linear_to_deferred(px, pct)` 自带 `px^1` 量纲；当目标 `px` 指数不为 `1` 时，按差值
+/// `delta = px_exp - 1` 补乘或补除 `1px^|delta|`，确保序列化出的 `calc(...)` 维持完整量纲代数。
+pub(super) fn linear_compound_to_deferred(
+    px: f64,
+    pct: f64,
+    px_exp: i16,
+) -> Option<DeferredMathNode> {
+    let delta = px_exp.checked_sub(1)?;
+    if delta.unsigned_abs() > MAX_DEFERRED_COMPOUND_POWER {
+        return None;
+    }
+    let mut node = linear_to_deferred(px, pct);
+    if delta == 0 {
+        return Some(node);
+    }
+    let one_px = || DeferredMathNode::Px(FixedPx::from_px_i32(1));
+    if delta > 0 {
+        for _ in 0..delta {
+            node = DeferredMathNode::Mul(Box::new(node), Box::new(one_px()));
+        }
+        Some(node)
+    } else {
+        let neg = (-delta) as usize;
+        let mut denom = one_px();
+        for _ in 1..neg {
+            denom = DeferredMathNode::Mul(Box::new(denom), Box::new(one_px()));
+        }
+        Some(DeferredMathNode::Div(Box::new(node), Box::new(denom)))
     }
 }
 
@@ -283,14 +328,16 @@ impl EvalQty {
         }
     }
 
-    fn to_deferred_with_dims(&self) -> Option<(DeferredMathNode, [i16; 6], Option<u8>)> {
+    pub(super) fn to_deferred_with_dims(&self) -> Option<(DeferredMathNode, [i16; 6], Option<u8>)> {
         match self {
             Self::DeferredNumber(n) => Some((n.clone(), EXP_ZERO, None)),
             Self::PxPercent { px, pct } => Some((linear_to_deferred(*px, *pct), EXP_PX, HINT_PX)),
             Self::DeferredMath(n) => Some((n.clone(), EXP_PX, HINT_PX)),
-            Self::LinearCompound { px, pct, exps } => {
-                Some((linear_to_deferred(*px, *pct), *exps, HINT_PX))
-            }
+            Self::LinearCompound { px, pct, exps } => Some((
+                linear_compound_to_deferred(*px, *pct, exps[0])?,
+                *exps,
+                HINT_PX,
+            )),
             Self::DeferredCompound {
                 node,
                 exps,

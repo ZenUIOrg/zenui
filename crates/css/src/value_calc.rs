@@ -254,20 +254,34 @@ pub(crate) fn parse_math_function_depth(
             for part in parts {
                 exprs.push(parse_calc_expr_depth(part, offset, depth)?);
             }
-            Ok(if lower == "min" {
+            let expr = if lower == "min" {
                 CalcExpr::Min(exprs)
             } else {
                 CalcExpr::Max(exprs)
-            })
+            };
+            if infer_calc_dim_type(&expr).is_none() {
+                return Err(ParseError::new(
+                    format!("`{lower}()` arguments have incompatible or invalid dimensional types"),
+                    offset,
+                ));
+            }
+            Ok(expr)
         })(),
         "clamp" => (|| {
             let parts = split_top_level_commas(inner)?;
             if parts.len() == 3 {
-                return Ok(CalcExpr::Clamp(
+                let expr = CalcExpr::Clamp(
                     Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
                     Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
                     Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
-                ));
+                );
+                if infer_calc_dim_type(&expr).is_none() {
+                    return Err(ParseError::new(
+                        "`clamp()` arguments have incompatible or invalid dimensional types",
+                        offset,
+                    ));
+                }
+                return Ok(expr);
             }
             if (1..3).contains(&parts.len()) {
                 let mut args = Vec::with_capacity(parts.len());

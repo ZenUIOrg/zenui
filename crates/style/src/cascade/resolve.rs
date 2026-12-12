@@ -192,12 +192,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
         .map(|(k, (_, v))| (k, v))
         .collect();
 
-    // Inline 声明
+    // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
-    for (idx, inline) in layers.inline.iter().enumerate() {
-        let Some(decl) = inline.to_cascade_decl() else {
-            continue;
-        };
+    let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline, env)?;
+    for (order, decl) in lowered_inline {
         let importance = if decl.important {
             Importance::Important
         } else {
@@ -210,7 +208,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
             CascadeSpecificity::ZERO,
             0,
             0,
-            idx as u32,
+            order,
         );
         let cand = RawCandidate {
             key,

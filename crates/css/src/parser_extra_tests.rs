@@ -158,3 +158,59 @@ fn supports_general_enclosed_parses_as_false_in_full_cascade_only() {
     assert!(parse_supports_condition("(foo [bar)", SelectorProfile::FullCascade).is_err());
     assert!(parse_supports_condition("unknown-fn([a)", SelectorProfile::FullCascade).is_err());
 }
+
+#[test]
+fn min_max_clamp_reject_compound_dimensions_at_parse_time() {
+    use crate::value::parse_value;
+
+    for bad in [
+        "min(10px * 10px, 20px * 20px)",
+        "max(10px * 10px, 20px * 20px)",
+        "clamp(10px * 10px, 15px * 15px, 20px * 20px)",
+        "calc(min(10px * 10px, 20px * 20px) / 10px)",
+        "calc(max((10px + 50%) * 2px, 10px * 10px) / 10px)",
+    ] {
+        assert!(
+            parse_value(bad).is_err(),
+            "`{bad}` must fail parse-time dimensional validation"
+        );
+    }
+
+    for ok in [
+        "min(10px, 50%)",
+        "max(10px, var(--x))",
+        "clamp(10px, 50%, 100px)",
+        "calc(calc(10px * 10px) / 1px)",
+    ] {
+        assert!(
+            parse_value(ok).is_ok(),
+            "`{ok}` must remain valid CSS Values 4 math"
+        );
+    }
+}
+
+#[test]
+fn container_orientation_and_aspect_ratio_parse_in_full_cascade_only() {
+    for raw in [
+        "(orientation: portrait)",
+        "(orientation: landscape)",
+        "(aspect-ratio > 1)",
+        "(aspect-ratio >= 16 / 9)",
+        "(min-aspect-ratio: 3 / 2)",
+        "(max-aspect-ratio: 2 / 1)",
+    ] {
+        let cq = parse_container_query(raw, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("failed to parse `@container {raw}`: {e}"));
+        assert!(
+            cq.features.iter().any(|f| matches!(
+                f,
+                ContainerFeature::Orientation(_) | ContainerFeature::AspectRatio { .. }
+            )),
+            "`{raw}` should parse into orientation/aspect-ratio container feature"
+        );
+        assert!(
+            parse_container_query(raw, SelectorProfile::Restricted).is_err(),
+            "`{raw}` must stay rejected in Restricted profile"
+        );
+    }
+}

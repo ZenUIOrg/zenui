@@ -34,6 +34,7 @@ mod computed_enums;
 mod decl_validate;
 mod decl_validate_fn;
 pub mod facts;
+mod legacy_inline;
 mod matcher;
 mod matcher_conditions;
 pub mod property;
@@ -89,7 +90,7 @@ pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
     CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
     FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
-    HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
+    GapVal, HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
     MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
     ReducedMotionPref, SizeValue,
 };
@@ -410,11 +411,6 @@ impl InlineDecl {
             InlineDeclKind::Cascade(decl) => Some(decl),
             InlineDeclKind::Legacy { .. } => None,
         }
-    }
-
-    /// 供内部 resolve 消费：返回 [`Decl`]（旧类型化形态返回 `None`）。
-    pub(crate) const fn to_cascade_decl(self) -> Option<Decl> {
-        self.as_decl()
     }
 }
 
@@ -919,6 +915,8 @@ mod capability_tests;
 mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
+#[cfg(test)]
+mod resolve_invariants_extra_tests;
 #[cfg(test)]
 mod resolve_parity_deep_tests;
 #[cfg(test)]

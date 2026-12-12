@@ -104,7 +104,7 @@ pub(crate) fn eval_single_image_fn(
             is_linear,
             is_radial,
             is_conic,
-            all_legacy_stops,
+            Some(all_legacy_stops),
         );
         if !pre_txt.is_empty() {
             parts.push(pre_txt);
@@ -116,7 +116,7 @@ pub(crate) fn eval_single_image_fn(
         let mut tparts = Vec::with_capacity(tmpl_stop_parts.len() + usize::from(has_prelude));
         if has_prelude {
             let pre_txt =
-                format_gradient_prelude(&args[0], ctx, is_linear, is_radial, is_conic, false);
+                format_gradient_prelude(&args[0], ctx, is_linear, is_radial, is_conic, None);
             if !pre_txt.is_empty() {
                 tparts.push(pre_txt);
             }
@@ -311,7 +311,7 @@ fn format_gradient_prelude(
     is_linear: bool,
     is_radial: bool,
     is_conic: bool,
-    all_legacy_stops: bool,
+    elide_default_for_legacy: Option<bool>,
 ) -> String {
     let items = match arg {
         CssValue::List {
@@ -390,7 +390,7 @@ fn format_gradient_prelude(
                     },
                 };
                 match deg {
-                    Some(d) if d.abs() < 1e-9 => {}
+                    Some(d) if d.is_nan() || d.abs() < 1e-9 => {}
                     Some(d) => {
                         out.push("from".to_owned());
                         out.push(format!("{}deg", format_css_number(d)));
@@ -450,8 +450,15 @@ fn format_gradient_prelude(
         }
     }
     if let Some((space, hue_method)) = interp {
-        let default_space = if all_legacy_stops { "srgb" } else { "oklab" };
-        if space != default_space || hue_method.is_some() {
+        let should_emit = match elide_default_for_legacy {
+            Some(all_legacy) => {
+                let default_space = if all_legacy { "srgb" } else { "oklab" };
+                space != default_space || hue_method.is_some()
+            }
+            // 继承模板无条件保留显式 `in <color-space>`，避免父/子在传统 sRGB 与非传统色（如 `oklch()`）间切换时静默丢弃插值空间。
+            None => true,
+        };
+        if should_emit {
             out.push("in".to_owned());
             out.push(space);
             if let Some(m) = hue_method {

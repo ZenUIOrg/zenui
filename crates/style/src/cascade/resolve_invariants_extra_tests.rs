@@ -1,0 +1,806 @@
+//! 级联与求值不变量补充回归测试：延迟复合量纲、非有限 `calc()` 序列化、`currentColor`
+//! 符号继承模板、CSS 初始值与 `CURRENT` 宽关键字门禁、`NaN` 有界钳制、旧类型化
+//! `InlineDecl::new` 完整降级以及 `@container (orientation/aspect-ratio)` 查询。
+
+use std::sync::Arc;
+
+use crate::token::{ColorToken, RadiusValue, ShadowToken, SpacingToken, TokenId};
+use crate::{
+    BorderStyle, Color, ContainerType, Cursor, Display, ImageAlignX, ImageAlignY, Length,
+    LoopAnimation, PaintTransform, Property, StyleValue, Transition,
+};
+
+use super::computed::{DisplayVal, FontStyleVal};
+use super::facts::{ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts, ResolveError};
+use super::resolve::ResolveTrace;
+use super::sheet::{CompiledSheet, StyleLayers};
+use super::types::{
+    CascadeDirection, ColorSchemePref, FixedPx, GapVal, LengthPercentage, MAX_CSS_PX_VALUE,
+    SizeValue,
+};
+use super::{CapabilityMatrix, Inherited, InlineDecl, Resolve};
+
+fn resolve_doc(
+    css: &str,
+    facts: &Facts,
+    inherited: &Inherited,
+    parent: Option<&super::ComputedStyle>,
+    env: &Environment,
+) -> ResolveTrace {
+    let sheet = CompiledSheet::parse_css(css, env.capability).expect("stylesheet should parse");
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    Resolve::resolve_layers_with_trace(&layers, facts, inherited, parent, env)
+        .expect("resolve should succeed")
+}
+
+fn width_px(tr: &ResolveTrace, basis_px: f32) -> f32 {
+    match tr.style.layout.width {
+        SizeValue::Length(lp) => lp.resolve_px(basis_px),
+        other => panic!("expected LengthPercentage width, got `{other:?}`"),
+    }
+}
+
+#[test]
+fn linear_compound_deferred_dimensions_and_math_round_trip() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --w1 { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        @property --w2 { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        @property --cx { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        @property --neg { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        @property --deg { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        .a {
+            --w1: calc(((10px + 50%) * 10px) / min(10px, 50%));
+            width: var(--w1);
+        }
+        .b {
+            --w2: calc((((10px + 50%) * 2px) + (min(10px, 50%) * 2px)) / 2px);
+            width: var(--w2);
+        }
+        .c {
+            --cx: calc(((10px + 50%) * 2px) * 50% / (10px * 10px));
+            width: var(--cx);
+        }
+        .d {
+            --neg: calc(((10px + 50%) / (10px * 10px)) * (min(10px, 50%) * 10px));
+            width: var(--neg);
+        }
+        .e {
+            --deg: calc(((10px + 50%) * 2deg / 1px + min(10px, 50%) * 2deg / 1px) * 1px / 2deg);
+            width: var(--deg);
+        }
+        .f {
+            width: calc(abs((10px + 50%) * 1deg / 1px) / 1deg * 1px);
+            height: calc(sign((10px + 50%) * 1deg / 1px) * 10px);
+        }
+    "#;
+    let root = Inherited::root(&env);
+
+    for (cls, prop_name, basis, expected) in [
+        ("a", "--w1", 100.0_f32, 60.0_f32),
+        ("b", "--w2", 100.0_f32, 70.0_f32),
+        ("c", "--cx", 100.0_f32, 60.0_f32),
+        ("c", "--cx", 200.0_f32, 220.0_f32),
+        ("d", "--neg", 100.0_f32, 60.0_f32),
+        ("e", "--deg", 100.0_f32, 70.0_f32),
+    ] {
+        let tr = resolve_doc(
+            css,
+            &Facts::standalone(NodeFacts::new("div").with_class(cls)),
+            &root,
+            None,
+            &env,
+        );
+        let serialized = tr.computed_value(prop_name);
+        assert_ne!(
+            serialized, "0px",
+            "`.{cls}` `{prop_name}` should not fall back to initial-value"
+        );
+        assert!(
+            CompiledSheet::parse_css(
+                &format!(".check {{ width: {serialized}; }}"),
+                CapabilityMatrix::FULL_CASCADE,
+            )
+            .is_ok(),
+            "serialized `{prop_name}` (`{serialized}`) must be valid CSS"
+        );
+        assert!(
+            !tr.properties["width"].invalid_at_computed_value_time,
+            "`.{cls}` `width: var({prop_name})` must not trigger IACVT (serialized `{serialized}`)"
+        );
+        let got = width_px(&tr, basis);
+        assert!(
+            (got - expected).abs() < 1e-2,
+            "`.{cls}` at basis={basis}: expected {expected}px, got {got}px (serialized `{serialized}`)"
+        );
+    }
+
+    let tr_f = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("f")),
+        &root,
+        None,
+        &env,
+    );
+    assert!((width_px(&tr_f, 100.0) - 60.0).abs() < 1e-2);
+    let fh_px = match tr_f.style.layout.height {
+        SizeValue::Length(lp) => lp.resolve_px(100.0),
+        other => panic!("expected LengthPercentage height for `.f`, got `{other:?}`"),
+    };
+    assert!((fh_px - 10.0).abs() < 1e-2);
+    assert!(
+        CompiledSheet::parse_css(
+            &format!(".check {{ height: {}; }}", tr_f.computed_value("height")),
+            CapabilityMatrix::FULL_CASCADE,
+        )
+        .is_ok()
+    );
+
+    // 复合非终态量纲在 `abs`/`min`/`max`/`clamp` 内必须被拒绝。
+    for bad in [
+        "(width: calc(abs(10px * 10px) / 10px))",
+        "(width: calc(abs((10px + 50%) * 2px) / 10px))",
+        "(width: calc(min(10px * 10px, 20px * 20px) / 10px))",
+        "(width: calc(max(10px * 10px, 20px * 20px) / 10px))",
+        "(width: calc(clamp(10px * 10px, 15px * 15px, 20px * 20px) / 10px))",
+    ] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(bad),
+            Ok(false),
+            "`@supports {bad}` must be false"
+        );
+    }
+}
+
+#[test]
+fn deferred_math_preserves_nan_infinity_and_large_intermediate_px() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --pnan { syntax: "<length-percentage>"; inherits: true; initial-value: 99px; }
+        @property --pinf { syntax: "<length-percentage>"; inherits: true; initial-value: 99px; }
+        @property --ninf { syntax: "<length-percentage>"; inherits: true; initial-value: 99px; }
+        .nan-px {
+            width: calc(min(50%, 10px) + (0px / 0));
+            text-indent: calc(min(50%, 10px) + (0px / 0));
+        }
+        .big {
+            width: calc(max(50%, 100000000px) / 1000000);
+        }
+        .nan-pct {
+            --pnan: calc(min(50%, 10px) + (0% / 0));
+            width: var(--pnan);
+            --pinf: calc(min(50%, 10px) + (1px / 0));
+            height: var(--pinf);
+            --ninf: calc(min(50%, 10px) + (-1px / 0));
+            min-width: var(--ninf);
+        }
+    "#;
+    let root = Inherited::root(&env);
+
+    let tr_nan = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("nan-px")),
+        &root,
+        None,
+        &env,
+    );
+    assert!(
+        width_px(&tr_nan, 200.0).abs() < 1e-3,
+        "non-negative width with deferred NaN must clamp to 0px, got {}",
+        width_px(&tr_nan, 200.0)
+    );
+    assert!(
+        tr_nan.computed_value("text-indent").contains("NaN"),
+        "deferred NaN serialization must preserve `NaN`, got `{}`",
+        tr_nan.computed_value("text-indent")
+    );
+
+    let tr_big = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("big")),
+        &root,
+        None,
+        &env,
+    );
+    let big_px = width_px(&tr_big, 200.0);
+    assert!(
+        (big_px - 100.0).abs() < 1e-2,
+        "large intermediate px divided back down must yield 100px, got {big_px}px"
+    );
+
+    let tr_prop = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("nan-pct")),
+        &root,
+        None,
+        &env,
+    );
+    assert!(
+        tr_prop.computed_value("--pnan").contains("NaN"),
+        "`--pnan` must preserve `NaN`, got `{}`",
+        tr_prop.computed_value("--pnan")
+    );
+    assert!(
+        width_px(&tr_prop, 200.0).abs() < 1e-3,
+        "`width: var(--pnan)` must round-trip `NaN` to 0px, got {}",
+        width_px(&tr_prop, 200.0)
+    );
+    assert!(
+        tr_prop.computed_value("--pinf").contains("infinity"),
+        "`--pinf` must preserve `infinity`, got `{}`",
+        tr_prop.computed_value("--pinf")
+    );
+    let h_px = match tr_prop.style.layout.height {
+        SizeValue::Length(lp) => lp.resolve_px(200.0),
+        other => panic!("expected LengthPercentage height, got `{other:?}`"),
+    };
+    assert!(
+        h_px >= (MAX_CSS_PX_VALUE as f32) - 1.0,
+        "`height: var(--pinf)` must saturate to MAX_CSS_PX_VALUE, got {h_px}"
+    );
+    assert!(
+        tr_prop.computed_value("--ninf").contains("-infinity"),
+        "`--ninf` must preserve `-infinity`, got `{}`",
+        tr_prop.computed_value("--ninf")
+    );
+    let mw_px = match tr_prop.style.layout.min_width {
+        SizeValue::Length(lp) => lp.resolve_px(200.0),
+        other => panic!("expected LengthPercentage min-width, got `{other:?}`"),
+    };
+    assert!(
+        mw_px.abs() < 1e-3,
+        "`min-width: var(--ninf)` must clamp to 0px, got {mw_px}"
+    );
+}
+
+#[test]
+fn relative_color_and_gradient_current_color_inheritance_templates() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --c { syntax: "<color>"; inherits: true; initial-value: black; }
+        .p1 {
+            font-size: 20px;
+            color: rgb(200, 100, 100);
+            border-top-color: rgb(from currentcolor calc(r * 1em / 80px) g b);
+            outline-color: rgb(from currentcolor r g b / calc(1em / 40px));
+            --c: rgb(from currentcolor calc(r * 1em / 80px) g b);
+        }
+        .c1 {
+            font-size: 40px;
+            color: rgb(200, 100, 100);
+            border-top-color: inherit;
+            outline-color: inherit;
+            border-bottom-color: var(--c);
+        }
+        .p2 {
+            color-scheme: light;
+            color: rgb(255, 0, 0);
+            border-top-color: rgb(from color-mix(in srgb, currentcolor 50%, Canvas) r g b);
+        }
+        .c2 {
+            color-scheme: dark;
+            color: rgb(0, 255, 0);
+            border-top-color: inherit;
+        }
+        .gp-oklab {
+            color: oklch(0.6 0.2 30);
+            list-style-image: linear-gradient(in oklab, currentcolor, red);
+            background-image: linear-gradient(in oklab, currentcolor, red);
+        }
+        .ch-oklab {
+            color: rgb(0, 0, 255);
+            background-image: inherit;
+        }
+        .gp-srgb {
+            color: rgb(255, 0, 0);
+            list-style-image: linear-gradient(in srgb, currentcolor, blue);
+        }
+        .ch-srgb {
+            color: oklch(0.6 0.2 30);
+        }
+        .gp-plain {
+            color: rgb(255, 0, 0);
+            list-style-image: linear-gradient(currentcolor, blue);
+        }
+        .ch-plain {
+            color: rgb(0, 128, 0);
+        }
+    "#;
+    let root = Inherited::root(&env);
+
+    let p1 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("p1")),
+        &root,
+        None,
+        &env,
+    );
+    let c1 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c1")),
+        &Inherited::from_parent(&p1.style),
+        Some(&p1.style),
+        &env,
+    );
+    assert_eq!(
+        p1.computed_value("border-top-color"),
+        "color(srgb 0.196078 0.392157 0.392157)"
+    );
+    assert_eq!(
+        c1.computed_value("border-top-color"),
+        "color(srgb 0.196078 0.392157 0.392157)"
+    );
+    assert_eq!(
+        c1.computed_value("border-bottom-color"),
+        "color(srgb 0.196078 0.392157 0.392157)"
+    );
+    assert_eq!(
+        p1.computed_value("outline-color"),
+        "color(srgb 0.784314 0.392157 0.392157 / 0.5)"
+    );
+    assert_eq!(
+        c1.computed_value("outline-color"),
+        "color(srgb 0.784314 0.392157 0.392157 / 0.5)"
+    );
+
+    let p2 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("p2")),
+        &root,
+        None,
+        &env,
+    );
+    let c2 = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("c2")),
+        &Inherited::from_parent(&p2.style),
+        Some(&p2.style),
+        &env,
+    );
+    assert_eq!(
+        p2.computed_value("border-top-color"),
+        "color(srgb 1 0.5 0.5)"
+    );
+    assert_eq!(
+        c2.computed_value("border-top-color"),
+        "color(srgb 0.5 1 0.5)"
+    );
+
+    let gp_ok = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("gp-oklab")),
+        &root,
+        None,
+        &env,
+    );
+    let ch_ok = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("ch-oklab")),
+        &Inherited::from_parent(&gp_ok.style),
+        Some(&gp_ok.style),
+        &env,
+    );
+    assert_eq!(
+        ch_ok.computed_value("list-style-image"),
+        "linear-gradient(in oklab, rgb(0, 0, 255), rgb(255, 0, 0))"
+    );
+    assert_eq!(
+        ch_ok.computed_value("background-image"),
+        "linear-gradient(in oklab, rgb(0, 0, 255), rgb(255, 0, 0))"
+    );
+
+    let gp_sr = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("gp-srgb")),
+        &root,
+        None,
+        &env,
+    );
+    let ch_sr = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("ch-srgb")),
+        &Inherited::from_parent(&gp_sr.style),
+        Some(&gp_sr.style),
+        &env,
+    );
+    assert_eq!(
+        ch_sr.computed_value("list-style-image"),
+        "linear-gradient(in srgb, oklch(0.6 0.2 30), rgb(0, 0, 255))"
+    );
+
+    let gp_pl = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("gp-plain")),
+        &root,
+        None,
+        &env,
+    );
+    let ch_pl = resolve_doc(
+        css,
+        &Facts::standalone(NodeFacts::new("div").with_class("ch-plain")),
+        &Inherited::from_parent(&gp_pl.style),
+        Some(&gp_pl.style),
+        &env,
+    );
+    assert_eq!(
+        ch_pl.computed_value("list-style-image"),
+        "linear-gradient(rgb(0, 128, 0), rgb(0, 0, 255))"
+    );
+}
+
+#[test]
+fn initial_values_current_display_gate_nan_clamps_and_aspect_ratio() {
+    let env = Environment::full_cascade();
+    let root = Inherited::root(&env);
+    let bare = Resolve::resolve_layers_with_trace(
+        &StyleLayers::EMPTY,
+        &Facts::standalone(NodeFacts::new("div")),
+        &root,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(bare.style.layout.display, DisplayVal::Inline);
+    assert_eq!(bare.style.layout.row_gap, GapVal::Normal);
+    assert_eq!(bare.style.layout.column_gap, GapVal::Normal);
+    assert_eq!(bare.computed_value("display"), "inline");
+    assert_eq!(bare.computed_value("row-gap"), "normal");
+    assert_eq!(bare.computed_value("column-gap"), "normal");
+    assert_eq!(bare.computed_value("background-position-x"), "0%");
+    assert_eq!(bare.computed_value("background-position-y"), "0%");
+    assert_eq!(bare.computed_value("word-spacing"), "0px");
+
+    let reset = resolve_doc(
+        ".x { display: flex; row-gap: 8px; column-gap: 12px; background-position: 10px 20px; word-spacing: 4px; all: initial; }",
+        &Facts::standalone(NodeFacts::new("div").with_class("x")),
+        &root,
+        None,
+        &env,
+    );
+    assert_eq!(reset.style.layout.display, DisplayVal::Inline);
+    assert_eq!(reset.computed_value("display"), "inline");
+    assert_eq!(reset.computed_value("row-gap"), "normal");
+    assert_eq!(reset.computed_value("column-gap"), "normal");
+    assert_eq!(reset.computed_value("background-position-x"), "0%");
+    assert_eq!(reset.computed_value("background-position-y"), "0%");
+    assert_eq!(reset.computed_value("word-spacing"), "0px");
+
+    // `CURRENT` 禁止 `display: initial` / `display: unset` 绕过 S01 `display` 门禁，同时保留 `inherit`。
+    assert!(
+        CompiledSheet::parse_css(".x { display: initial; }", CapabilityMatrix::CURRENT).is_err()
+    );
+    assert!(CompiledSheet::parse_css(".x { display: unset; }", CapabilityMatrix::CURRENT).is_err());
+    assert!(
+        CompiledSheet::parse_css(".x { display: inherit; }", CapabilityMatrix::CURRENT).is_ok()
+    );
+
+    // `font-style: oblique calc(NaN * 1deg)` 归零为 `normal`，`±infinity` 分别夹紧到 `±90deg`；
+    // `conic-gradient(from calc(NaN * 1deg), ...)` 省略 `from 0deg`。
+    let nan_css = r#"
+        .nan { font-style: oblique calc(NaN * 1deg); background-image: conic-gradient(from calc(NaN * 1deg), red, blue); }
+        .zdiv { font-style: oblique calc(0 / 0 * 1deg); }
+        .pinf { font-style: oblique calc(infinity * 1deg); }
+        .ninf { font-style: oblique calc(-infinity * 1deg); }
+    "#;
+    let tr_nan = resolve_doc(
+        nan_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("nan")),
+        &root,
+        None,
+        &env,
+    );
+    assert_eq!(tr_nan.style.text.font_style, FontStyleVal::Normal);
+    assert_eq!(tr_nan.computed_value("font-style"), "normal");
+    assert_eq!(
+        tr_nan.computed_value("background-image"),
+        "conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    let tr_zdiv = resolve_doc(
+        nan_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("zdiv")),
+        &root,
+        None,
+        &env,
+    );
+    assert_eq!(tr_zdiv.computed_value("font-style"), "normal");
+    let tr_pinf = resolve_doc(
+        nan_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("pinf")),
+        &root,
+        None,
+        &env,
+    );
+    assert_eq!(tr_pinf.computed_value("font-style"), "oblique 90deg");
+    let tr_ninf = resolve_doc(
+        nan_css,
+        &Facts::standalone(NodeFacts::new("div").with_class("ninf")),
+        &root,
+        None,
+        &env,
+    );
+    assert_eq!(tr_ninf.computed_value("font-style"), "oblique -90deg");
+
+    // `aspect-ratio` 禁止 `auto` 插入 `<ratio>` 内部。
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(aspect-ratio: 16 auto / 9)"),
+        Ok(false)
+    );
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(aspect-ratio: 16 / auto 9)"),
+        Ok(false)
+    );
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(aspect-ratio: auto 16 / 9)"),
+        Ok(true)
+    );
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE.evaluate_supports_css("(aspect-ratio: 16 / 9 auto)"),
+        Ok(true)
+    );
+}
+
+#[test]
+fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
+    let env = Environment::new();
+    let facts = Facts::standalone(NodeFacts::new("view"));
+    let root = Inherited::root(&env);
+
+    let inline = [
+        InlineDecl::new(Property::PaddingTop, StyleValue::Points(8)),
+        InlineDecl::new(
+            Property::PaddingX,
+            StyleValue::Token(TokenId::Spacing(SpacingToken::Step4)),
+        ),
+        InlineDecl::new(Property::Display, StyleValue::Display(Display::Flex)),
+        InlineDecl::new(Property::FlexGrow, StyleValue::Grow),
+        InlineDecl::new(Property::FlexShrink, StyleValue::Shrink),
+        InlineDecl::new(Property::Width, StyleValue::Length(Length::percent(50.0))),
+        InlineDecl::new(Property::Gap, StyleValue::Points(12)),
+        InlineDecl::new(
+            Property::BorderStyle,
+            StyleValue::BorderStyle(BorderStyle::Solid),
+        ),
+        InlineDecl::new(Property::BorderWidth, StyleValue::Points(2)),
+        InlineDecl::new(Property::Radius, StyleValue::Radius(RadiusValue::Full)),
+        InlineDecl::new(
+            Property::Background,
+            StyleValue::Color(Color::Literal([10, 20, 30, 255])),
+        ),
+        InlineDecl::new(
+            Property::TextColor,
+            StyleValue::Color(Color::Token(ColorToken::Foreground)),
+        ),
+        InlineDecl::new(
+            Property::ObjectPositionX,
+            StyleValue::ImageAlignX(ImageAlignX::Left),
+        ),
+        InlineDecl::new(
+            Property::ObjectPositionY,
+            StyleValue::ImageAlignY(ImageAlignY::End),
+        ),
+        InlineDecl::new(
+            Property::Cursor,
+            StyleValue::Cursor(Cursor::ResizeHorizontal),
+        ),
+        InlineDecl::new(
+            Property::Container,
+            StyleValue::Container(ContainerType::InlineSize),
+        ),
+        InlineDecl::new(
+            Property::Shadow,
+            StyleValue::Token(TokenId::Shadow(ShadowToken::Small)),
+        ),
+        InlineDecl::new(
+            Property::Transform,
+            StyleValue::Transform(PaintTransform::rotate(45.0)),
+        ),
+        InlineDecl::new(
+            Property::Transition,
+            StyleValue::Transition(Transition::FAST),
+        ),
+        InlineDecl::new(
+            Property::Animation,
+            StyleValue::Animation(LoopAnimation::Spin),
+        ),
+    ];
+    let layers = StyleLayers {
+        inline: &inline,
+        ..StyleLayers::EMPTY
+    };
+    let tr = Resolve::resolve_layers_with_trace(&layers, &facts, &root, None, &env).unwrap();
+    assert_eq!(
+        tr.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(8))
+    );
+    assert_eq!(
+        tr.style.layout.padding.left,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(
+        tr.style.layout.padding.right,
+        LengthPercentage::Px(FixedPx::from_px_i32(16))
+    );
+    assert_eq!(tr.style.layout.display, DisplayVal::Flex);
+    assert_eq!(tr.computed_value("flex-grow"), "1");
+    assert_eq!(tr.computed_value("flex-shrink"), "0");
+    assert_eq!(tr.computed_value("flex-basis"), "0px");
+    assert_eq!(tr.computed_value("width"), "50%");
+    assert_eq!(tr.computed_value("row-gap"), "12px");
+    assert_eq!(tr.computed_value("column-gap"), "12px");
+    assert_eq!(tr.computed_value("border-top-width"), "2px");
+    assert_eq!(tr.computed_value("background-color"), "rgb(10, 20, 30)");
+    assert_eq!(tr.computed_value("object-position"), "0% 100%");
+    assert_eq!(tr.computed_value("cursor"), "col-resize");
+    assert_eq!(tr.computed_value("container-type"), "inline-size");
+    assert_ne!(tr.computed_value("box-shadow"), "none");
+    assert_eq!(tr.computed_value("transition-duration"), "0.1s");
+    assert_eq!(tr.computed_value("animation-name"), "spin");
+
+    // 暗色环境下 `Color::Token` 与 RTL 下 `MirrorInRtl` 正确跟随环境。
+    let dark_rtl = Environment {
+        color_scheme: ColorSchemePref::Dark,
+        direction: CascadeDirection::Rtl,
+        ..Environment::new()
+    };
+    let dark_inline = [
+        InlineDecl::new(
+            Property::TextColor,
+            StyleValue::Color(Color::Token(ColorToken::Foreground)),
+        ),
+        InlineDecl::new(Property::MirrorInRtl, StyleValue::MirrorInRtl),
+    ];
+    let dark_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            inline: &dark_inline,
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Inherited::root(&dark_rtl),
+        None,
+        &dark_rtl,
+    )
+    .unwrap();
+    assert_ne!(
+        dark_tr.computed_value("color"),
+        tr.computed_value("color"),
+        "theme color token must switch between light and dark"
+    );
+    assert_ne!(dark_tr.computed_value("transform"), "none");
+
+    // `!important` 遗留 inline 声明压过普通 author 规则。
+    let author = CompiledSheet::parse_css(
+        ".box { padding-top: 24px !important; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let imp_inline =
+        [InlineDecl::new(Property::PaddingTop, StyleValue::Points(6)).with_important(true)];
+    let imp_tr = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&author],
+            inline: &imp_inline,
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("view").with_class("box")),
+        &root,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(imp_tr.computed_value("padding-top"), "6px");
+
+    // 无 CSS 对应属性或类型不匹配的遗留声明返回显式错误，绝不静默成功。
+    let bad_outline = [InlineDecl::new(
+        Property::OutlineRadius,
+        StyleValue::Points(4),
+    )];
+    assert!(matches!(
+        Resolve::resolve_layers(
+            &StyleLayers {
+                inline: &bad_outline,
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &root,
+            None,
+            &env,
+        ),
+        Err(ResolveError::UnsupportedInlineDecl { .. })
+    ));
+
+    let bad_mismatch = [InlineDecl::new(Property::PaddingTop, StyleValue::Row)];
+    assert!(matches!(
+        Resolve::resolve_layers(
+            &StyleLayers {
+                inline: &bad_mismatch,
+                ..StyleLayers::EMPTY
+            },
+            &facts,
+            &root,
+            None,
+            &env,
+        ),
+        Err(ResolveError::UnsupportedInlineDecl { .. })
+    ));
+}
+
+#[test]
+fn container_orientation_and_aspect_ratio_queries_match_size_containers() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @container (orientation: portrait) { .x { color: rgb(1, 2, 3); } }
+        @container (orientation: landscape) { .x { background-color: rgb(4, 5, 6); } }
+        @container (aspect-ratio > 1) { .x { outline-color: rgb(7, 8, 9); } }
+        @container (min-aspect-ratio: 3 / 2) { .x { z-index: 15; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 1. `Size` 容器（100x300 -> portrait, aspect-ratio = 1/3 <= 1）。
+    let mut tree_p = ElementTree::new();
+    let mut p_node = NodeFacts::new("div");
+    p_node.container_type = ContainerTypeFact::Size;
+    p_node.container_size = Some((FixedPx::from_px_i32(100), FixedPx::from_px_i32(300)));
+    let parent_p = tree_p.add_node(None, p_node);
+    let child_p = tree_p.add_node(Some(parent_p), NodeFacts::new("div").with_class("x"));
+    let tr_p = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(tree_p), child_p),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_p.computed_value("color"), "rgb(1, 2, 3)");
+    assert_eq!(tr_p.computed_value("background-color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(tr_p.computed_value("outline-color"), "rgb(1, 2, 3)");
+    assert_eq!(tr_p.computed_value("z-index"), "auto");
+
+    // 2. `Size` 容器（300x200 -> landscape, aspect-ratio = 3/2 > 1 且 >= 3/2）。
+    let mut tree_l = ElementTree::new();
+    let mut l_node = NodeFacts::new("div");
+    l_node.container_type = ContainerTypeFact::Size;
+    l_node.container_size = Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200)));
+    let parent_l = tree_l.add_node(None, l_node);
+    let child_l = tree_l.add_node(Some(parent_l), NodeFacts::new("div").with_class("x"));
+    let tr_l = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(tree_l), child_l),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_l.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(tr_l.computed_value("background-color"), "rgb(4, 5, 6)");
+    assert_eq!(tr_l.computed_value("outline-color"), "rgb(7, 8, 9)");
+    assert_eq!(tr_l.computed_value("z-index"), "15");
+
+    // 3. `InlineSize` 容器不能响应 `orientation` / `aspect-ratio`。
+    let mut tree_i = ElementTree::new();
+    let mut i_node = NodeFacts::new("div");
+    i_node.container_type = ContainerTypeFact::InlineSize;
+    i_node.container_size = Some((FixedPx::from_px_i32(300), FixedPx::from_px_i32(200)));
+    let parent_i = tree_i.add_node(None, i_node);
+    let child_i = tree_i.add_node(Some(parent_i), NodeFacts::new("div").with_class("x"));
+    let tr_i = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(tree_i), child_i),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_i.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(tr_i.computed_value("background-color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(tr_i.computed_value("z-index"), "auto");
+
+    // 4. `CURRENT` 剖面拒绝 `orientation` / `aspect-ratio` 容器查询。
+    assert!(CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).is_err());
+}

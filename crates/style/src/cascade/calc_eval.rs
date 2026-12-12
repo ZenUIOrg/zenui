@@ -7,8 +7,9 @@
 use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval_ops::{
-    EXP_ZERO, HINT_PX, add_qty, div_qty, linear_to_deferred, mul_qty, neg_qty, normalize_final_qty,
-    pct_unit_node, scalar_compound_to_deferred,
+    EXP_ZERO, HINT_PX, add_qty, div_qty, is_valid_final_exps, linear_compound_to_deferred,
+    linear_to_deferred, mul_qty, neg_qty, normalize_final_qty, pct_unit_node, px_unit_node,
+    scalar_compound_to_deferred,
 };
 use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
@@ -84,9 +85,13 @@ pub(crate) fn css_saturate_i32(n: f64) -> i32 {
     }
 }
 
-/// CSS Values 4 有界数值钳制：`NaN` 钳制至下界 `lo`，其余夹紧至 `[lo, hi]`。
+/// CSS Values 4 有界数值钳制：`NaN` 视为 `0` 再钳制至 `[lo, hi]`（如 `[-90, 90]` 落至 `0`，`[1, 1000]` 落至 `1`）。
 pub(crate) fn css_clamp_f64(n: f64, lo: f64, hi: f64) -> f64 {
-    if n.is_nan() { lo } else { n.clamp(lo, hi) }
+    if n.is_nan() {
+        0.0_f64.clamp(lo, hi)
+    } else {
+        n.clamp(lo, hi)
+    }
 }
 
 /// CSS Values 4 非负无上界实数钳制：`NaN` / `-∞` 归零，`+∞` 饱和至 `f32::MAX`。
@@ -262,7 +267,7 @@ impl EvalQty {
         match self {
             Self::Number(n) => Some(DeferredMathNode::Number(MathF64::from_f64(*n))),
             Self::DeferredNumber(node) => Some(node.clone()),
-            Self::Px(px) => Some(DeferredMathNode::Px(FixedPx::from_f64_px(*px))),
+            Self::Px(px) => Some(px_unit_node(*px)),
             Self::Percent(pct) => Some(pct_unit_node(*pct)),
             Self::PxPercent { px, pct } => Some(linear_to_deferred(*px, *pct)),
             Self::DeferredMath(node) => Some(node.clone()),
@@ -751,27 +756,40 @@ fn eval_math_fn(
                             exps: EXP_ZERO,
                             percent_hint: HINT_PX,
                         }
-                    } else {
+                    } else if is_valid_final_exps(exps) {
                         EvalQty::Compound {
                             value: value.abs(),
                             exps,
                         }
+                    } else {
+                        return None;
                     }
                 }
-                EvalQty::LinearCompound { px, pct, exps } => EvalQty::DeferredCompound {
-                    node: DeferredMathNode::Abs(Box::new(linear_to_deferred(px, pct))),
-                    exps,
-                    percent_hint: HINT_PX,
-                },
+                EvalQty::LinearCompound { px, pct, exps } => {
+                    if !is_valid_final_exps(exps) {
+                        return None;
+                    }
+                    let node = linear_compound_to_deferred(px, pct, exps[0])?;
+                    EvalQty::DeferredCompound {
+                        node: DeferredMathNode::Abs(Box::new(node)),
+                        exps,
+                        percent_hint: HINT_PX,
+                    }
+                }
                 EvalQty::DeferredCompound {
                     node,
                     exps,
                     percent_hint,
-                } => EvalQty::DeferredCompound {
-                    node: DeferredMathNode::Abs(Box::new(node)),
-                    exps,
-                    percent_hint,
-                },
+                } => {
+                    if !is_valid_final_exps(exps) {
+                        return None;
+                    }
+                    EvalQty::DeferredCompound {
+                        node: DeferredMathNode::Abs(Box::new(node)),
+                        exps,
+                        percent_hint,
+                    }
+                }
             })
         }
         "sign" => {
@@ -787,9 +805,17 @@ fn eval_math_fn(
                     x
                 };
                 Some(EvalQty::Number(s))
-            } else {
+            } else if let Some(node) = v.to_deferred_node() {
                 Some(EvalQty::DeferredNumber(DeferredMathNode::Sign(Box::new(
-                    v.to_deferred_node()?,
+                    node,
+                ))))
+            } else {
+                let (node, exps, _hint) = v.to_deferred_with_dims()?;
+                if !is_valid_final_exps(exps) {
+                    return None;
+                }
+                Some(EvalQty::DeferredNumber(DeferredMathNode::Sign(Box::new(
+                    node,
                 ))))
             }
         }
@@ -1188,6 +1214,22 @@ pub(crate) fn format_css_px(px: f64) -> String {
         )
     };
     format!("{}px", format_css_number(clamped))
+}
+
+/// 格式化延迟 `calc(...)` 树内部数值：保留 CSS Values 4 关键字 `NaN`/`infinity`/`-infinity`
+/// 以支撑 `@property` 序列化与 `var()` 往返求值，有限值复用 [`format_css_number`]。
+pub(crate) fn format_calc_number(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_owned()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "infinity".to_owned()
+        } else {
+            "-infinity".to_owned()
+        }
+    } else {
+        format_css_number(v)
+    }
 }
 
 /// 将浮点数按 CSSOM / Blink `%.6g`（6 位有效数字，无尾随零，指数 `< -4` 或 `>= 6` 用科学计数法）规范格式化；
