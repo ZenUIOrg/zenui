@@ -391,6 +391,7 @@ pub(crate) fn expand_text_decoration(
     }
     let mut lines: Vec<CssValue> = Vec::new();
     let mut seen_line_none = false;
+    let mut line_run_closed = false;
     let mut seen_style = false;
     let mut seen_color = false;
     let mut seen_thickness = false;
@@ -403,7 +404,7 @@ pub(crate) fn expand_text_decoration(
             let lower = s.to_ascii_lowercase();
             match lower.as_str() {
                 "none" => {
-                    if seen_line_none || !lines.is_empty() {
+                    if seen_line_none || !lines.is_empty() || line_run_closed {
                         return None;
                     }
                     seen_line_none = true;
@@ -411,6 +412,7 @@ pub(crate) fn expand_text_decoration(
                 }
                 "underline" | "overline" | "line-through" | "blink" => {
                     if seen_line_none
+                        || line_run_closed
                         || lines.iter().any(
                             |x| matches!(x, CssValue::Ident(k) if k.eq_ignore_ascii_case(&lower)),
                         )
@@ -423,6 +425,9 @@ pub(crate) fn expand_text_decoration(
                     if seen_style {
                         return None;
                     }
+                    if !lines.is_empty() {
+                        line_run_closed = true;
+                    }
                     seen_style = true;
                     style = item.clone();
                 }
@@ -430,12 +435,18 @@ pub(crate) fn expand_text_decoration(
                     if seen_thickness {
                         return None;
                     }
+                    if !lines.is_empty() {
+                        line_run_closed = true;
+                    }
                     seen_thickness = true;
                     thickness = item.clone();
                 }
                 _ if is_color_val(item) => {
                     if seen_color {
                         return None;
+                    }
+                    if !lines.is_empty() {
+                        line_run_closed = true;
                     }
                     seen_color = true;
                     color = item.clone();
@@ -446,11 +457,17 @@ pub(crate) fn expand_text_decoration(
             if seen_color {
                 return None;
             }
+            if !lines.is_empty() {
+                line_run_closed = true;
+            }
             seen_color = true;
             color = item.clone();
         } else if is_length_or_pct_val(item) {
             if seen_thickness {
                 return None;
+            }
+            if !lines.is_empty() {
+                line_run_closed = true;
             }
             seen_thickness = true;
             thickness = item.clone();
@@ -669,19 +686,15 @@ fn parse_single_transition(
                     return None;
                 }
             }
-            _ if is_timing_fn_value(item) => {
-                if seen_timing {
-                    return None;
-                }
+            _ if !seen_timing && is_timing_fn_value(item) => {
                 seen_timing = true;
                 timing = item.clone();
             }
             CssValue::Ident(s)
-                if s.eq_ignore_ascii_case("normal") || s.eq_ignore_ascii_case("allow-discrete") =>
+                if !seen_behavior
+                    && (s.eq_ignore_ascii_case("normal")
+                        || s.eq_ignore_ascii_case("allow-discrete")) =>
             {
-                if seen_behavior {
-                    return None;
-                }
                 seen_behavior = true;
                 behavior = item.clone();
             }

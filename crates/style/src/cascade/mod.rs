@@ -53,6 +53,7 @@ mod resolve_current_color;
 mod resolve_custom;
 mod resolve_custom_defer;
 mod resolve_format;
+mod resolve_format_fx;
 mod resolve_inherit;
 mod resolve_reset;
 mod resolve_theme;

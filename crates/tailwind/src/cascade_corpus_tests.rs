@@ -576,7 +576,39 @@ fn values_match(expected: &str, actual: &str) -> bool {
 }
 
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // 仅折叠引号外的 ASCII 空白，完整保留 CSS 字符串字面量内部的连续空格与内容。
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut pending_ws = false;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_ws = true;
+            }
+            continue;
+        }
+        if pending_ws {
+            out.push(' ');
+            pending_ws = false;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn approx_token_equal(a: &str, b: &str) -> bool {
@@ -592,20 +624,29 @@ fn approx_token_equal(a: &str, b: &str) -> bool {
             (Chunk::Text(tx), Chunk::Text(ty)) => tx == ty,
             (Chunk::Num(nx), Chunk::Num(ny)) => {
                 let diff = (nx - ny).abs();
-                let next_is_unit = matches!(
-                    ta.get(idx + 1),
-                    Some(Chunk::Text(t))
-                        if t.starts_with("px")
-                            || t.starts_with("deg")
-                            || t.starts_with("ms")
-                            || t.starts_with('s')
-                            || t.starts_with('%')
-                );
+                let next_text = match ta.get(idx + 1) {
+                    Some(Chunk::Text(t)) => t.as_str(),
+                    _ => "",
+                };
+                let is_seconds = next_text.starts_with('s')
+                    && !next_text
+                        .as_bytes()
+                        .get(1)
+                        .is_some_and(u8::is_ascii_alphabetic);
+                let next_is_unit = next_text.starts_with("px")
+                    || next_text.starts_with("deg")
+                    || next_text.starts_with("ms")
+                    || is_seconds
+                    || next_text.starts_with('%');
                 let mag = nx.abs().max(ny.abs());
-                if !next_is_unit && mag <= 1.0 {
+                if is_seconds {
+                    // 秒级时长采用 2ms 或千分之一相对容差，不放行 20ms 级漂移。
+                    diff <= 0.002 || diff <= 1e-3 * mag
+                } else if !next_is_unit && mag <= 1.0 {
                     // 归一化 `[0, 1]` 色彩通道、alpha 与 `opacity` 采用 0.002 紧容差。
                     diff <= 0.002
                 } else {
+                    // `FixedPx` (1/60px ≈ 0.0167px) 与 `FixedDeg`/`FixedPercent` 量化误差上界为 0.02。
                     let scale = mag.max(1.0);
                     diff <= 1e-3 * scale || diff <= 0.02
                 }
@@ -626,6 +667,25 @@ fn tokenize_numeric_chunks(s: &str) -> Vec<Chunk> {
     let mut i = 0usize;
     let mut text = String::new();
     while i < bytes.len() {
+        // CSS 字符串字面量按精确文本保留，不对其内部数字做近似切分。
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            text.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                let ch = s[i..].chars().next().unwrap();
+                text.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let esc = s[i..].chars().next().unwrap();
+                    text.push(esc);
+                    i += esc.len_utf8();
+                } else if ch as u32 == u32::from(q) {
+                    break;
+                }
+            }
+            continue;
+        }
         let is_num_start = bytes[i].is_ascii_digit()
             || (bytes[i] == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
             || (bytes[i] == b'-'
@@ -921,7 +981,7 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 let expected_real = if id == "compose-skew" {
                     "skewX(12deg)"
                 } else {
-                    "translateZ(0)"
+                    "translateZ(0px)"
                 };
                 if !actual_val.contains(expected_real) {
                     failures.push(format!(
@@ -976,9 +1036,16 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                     .iter()
                     .map(|v| v.as_str().unwrap())
                     .collect();
+                let actual_matched_set: BTreeSet<&str> = trace
+                    .properties
+                    .get(prop)
+                    .map(|pt| pt.matched.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
                 let pivotal_writers: Vec<String> = pivotal
                     .into_iter()
-                    .filter(|c| matched_set.contains(c.as_str()))
+                    .filter(|c| {
+                        matched_set.contains(c.as_str()) || actual_matched_set.contains(c.as_str())
+                    })
                     .collect();
                 if pivotal_writers != exp_sorted {
                     failures.push(format!(

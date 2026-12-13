@@ -473,13 +473,68 @@ pub struct Facts {
     pub(crate) pseudo_element: Option<CascadePseudoElement>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FactsInner {
-    Standalone(NodeFacts),
+    Standalone {
+        node: NodeFacts,
+        class_index: OnceLock<Option<Vec<usize>>>,
+    },
     InTree {
         tree: Arc<ElementTree>,
         node: NodeId,
     },
+}
+
+impl Clone for FactsInner {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Standalone { node, .. } => Self::Standalone {
+                node: node.clone(),
+                class_index: OnceLock::new(),
+            },
+            Self::InTree { tree, node } => Self::InTree {
+                tree: Arc::clone(tree),
+                node: *node,
+            },
+        }
+    }
+}
+
+impl fmt::Debug for FactsInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standalone { node, .. } => f.debug_tuple("Standalone").field(node).finish(),
+            Self::InTree { tree, node } => f
+                .debug_struct("InTree")
+                .field("tree", tree)
+                .field("node", node)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for FactsInner {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Standalone { node: a, .. }, Self::Standalone { node: b, .. }) => a == b,
+            (Self::InTree { tree: ta, node: na }, Self::InTree { tree: tb, node: nb }) => {
+                ta == tb && na == nb
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FactsInner {}
+
+pub(crate) fn standalone_has_class(
+    node: &NodeFacts,
+    class_index: &OnceLock<Option<Vec<usize>>>,
+    target: &str,
+) -> bool {
+    let idx = class_index
+        .get_or_init(|| super::facts_index::build_class_index(&node.classes))
+        .as_deref();
+    super::facts_index::has_class_indexed(&node.classes, idx, target)
 }
 
 impl Default for Facts {
@@ -492,7 +547,10 @@ impl Facts {
     /// 构造孤立单节点事实（无父子/兄弟关系）。
     pub fn standalone(node: NodeFacts) -> Self {
         Self {
-            inner: FactsInner::Standalone(node),
+            inner: FactsInner::Standalone {
+                node,
+                class_index: OnceLock::new(),
+            },
             pseudo_element: None,
         }
     }
@@ -520,7 +578,7 @@ impl Facts {
     /// 读取当前主体节点的 [`NodeFacts`]。
     pub fn subject(&self) -> Option<&NodeFacts> {
         match &self.inner {
-            FactsInner::Standalone(n) => Some(n),
+            FactsInner::Standalone { node, .. } => Some(node),
             FactsInner::InTree { tree, node } => tree.node(*node),
         }
     }
@@ -534,7 +592,7 @@ impl Facts {
             return false;
         }
         match &self.inner {
-            FactsInner::Standalone(n) => n.states.contains(PseudoStateFlags::ROOT),
+            FactsInner::Standalone { node, .. } => node.states.contains(PseudoStateFlags::ROOT),
             FactsInner::InTree { tree, node } => tree.tree_node(*node).is_some_and(|tn| {
                 tn.parent.is_none() || tn.facts.states.contains(PseudoStateFlags::ROOT)
             }),
@@ -702,18 +760,27 @@ struct ThemeDeclCand {
     raw_value: String,
 }
 
-fn unwind_theme_winner(active: &mut Vec<ThemeDeclCand>) -> Option<ThemeDeclCand> {
+fn unwind_theme_winner(
+    active: &mut Vec<ThemeDeclCand>,
+    max_ll: &mut Option<u32>,
+) -> Option<ThemeDeclCand> {
     while let Some(win) = active.pop() {
+        if max_ll.is_some_and(|lim| win.logical_layer >= lim) {
+            continue;
+        }
         match parse_single_wide_keyword(&win.raw_value) {
             Some(CssWideKeyword::RevertLayer) => {
-                active.retain(|c| c.logical_layer < win.logical_layer);
+                *max_ll = Some(win.logical_layer);
             }
             Some(
                 CssWideKeyword::Revert
                 | CssWideKeyword::Initial
                 | CssWideKeyword::Unset
                 | CssWideKeyword::Inherit,
-            ) => return None,
+            ) => {
+                active.clear();
+                return None;
+            }
             None => return Some(win),
         }
     }
@@ -823,7 +890,8 @@ impl ThemeVars {
         let mut out = Self::new();
         for (property, mut cands) in by_prop {
             cands.sort_by_key(|c| (c.important, c.cascade_rank, c.rule_idx, c.decl_idx));
-            let Some(mut cur) = unwind_theme_winner(&mut cands) else {
+            let mut max_ll: Option<u32> = None;
+            let Some(mut cur) = unwind_theme_winner(&mut cands, &mut max_ll) else {
                 continue;
             };
             let PropertyId::Custom(id) =
@@ -836,9 +904,8 @@ impl ThemeVars {
             if has_real_var_or_attr_token(&cur.raw_value) {
                 let mut chain = Vec::new();
                 while has_real_var_or_attr_token(&cur.raw_value) {
-                    let prev_ll = cur.logical_layer;
-                    cands.retain(|c| c.logical_layer < prev_ll);
-                    let Some(next_win) = unwind_theme_winner(&mut cands) else {
+                    max_ll = Some(cur.logical_layer);
+                    let Some(next_win) = unwind_theme_winner(&mut cands, &mut max_ll) else {
                         break;
                     };
                     chain.push(next_win.raw_value.clone());

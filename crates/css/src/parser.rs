@@ -16,7 +16,8 @@ use crate::lexer::{
 };
 use crate::parser_decls::{
     DeclListMode, is_hard_parse_limit_error, is_raw_decl_start, parse_declaration_list,
-    parse_property_block, slice_source_ref,
+    parse_property_block, parse_property_descriptors_full_cascade as parse_property_descs_impl,
+    parse_single_lowered_declaration as parse_single_lowered_decl_impl, slice_source_ref,
 };
 use crate::parser_nesting::{
     MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
@@ -1092,6 +1093,47 @@ pub(crate) fn skip_ws_and_semis(tokens: &[SpannedToken], pos: &mut usize) {
     ) {
         *pos += 1;
     }
+}
+
+/// 解析单个 `@layer` 块名（空输入返回 `Ok(None)` 表示匿名层；合法名称返回按段转义后的限定名）。
+///
+/// # Errors
+///
+/// 词法错误、含多段逗号列表、点号非法或超出 [`MAX_LAYER_NAME_BYTES`] 时返回 [`ParseError`]。
+pub fn parse_single_layer_name(params: &str) -> Result<Option<String>, ParseError> {
+    let tokens = tokenize(params)?;
+    let trimmed = trim_ws(&tokens);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let names = parse_layer_names(trimmed, 0)?;
+    if names.len() != 1 {
+        return Err(ParseError::new(
+            "`@layer` block accepts at most one layer name",
+            0,
+        ));
+    }
+    Ok(names.into_iter().next())
+}
+
+/// 在严格单声明边界内按 `FullCascade` 语义解析一条结构化下沉声明。
+///
+/// 与字符串拼接重解析不同，属性名与属性值被隔离词法化；畸形声明或注释隐藏的括号/分号返回 `Ok(None)`，
+/// 不会注入额外规则或中断同批其余候选；仅硬上限错误返回 `Err`。
+pub fn parse_single_lowered_declaration(
+    property: &str,
+    value: &str,
+    force_important: bool,
+) -> Result<Option<ParsedDeclaration>, ParseError> {
+    parse_single_lowered_decl_impl(property, value, force_important)
+}
+
+/// 按 `FullCascade` 描述符容错语义解析结构化下沉的 `@property` 规则。
+pub fn parse_property_descriptors_full_cascade(
+    name: &str,
+    descriptors: &[(String, String)],
+) -> Result<Option<PropertyRule>, ParseError> {
+    parse_property_descs_impl(name, descriptors)
 }
 
 #[cfg(test)]

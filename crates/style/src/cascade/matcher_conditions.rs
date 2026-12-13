@@ -540,7 +540,7 @@ fn find_nearest_container(
             resolve_container_font_metrics(subject, true, inherited, filter, env);
         let start_parent = match &facts.inner {
             FactsInner::InTree { tree, node } => tree.parent(*node),
-            FactsInner::Standalone(_) => None,
+            FactsInner::Standalone { .. } => None,
         };
         let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, start_parent, env);
         return Some(ResolvedContainer {

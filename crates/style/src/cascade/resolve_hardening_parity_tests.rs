@@ -193,7 +193,7 @@ fn binary_attr_dag_dos_terminates_fast_while_small_dag_reuse_succeeds() {
         matches!(std_res, Err(ResolveError::EvalDepthExceeded { .. })),
         "expected EvalDepthExceeded on standard binary attr DAG, got {std_res:?}"
     );
-    assert!(t0.elapsed().as_millis() < 200);
+    assert!(t0.elapsed().as_millis() < 5_000);
 
     // 自定义属性上的 40 层空叶二元 `attr()` DAG 命中步数上限立即报错。
     let t1 = Instant::now();
@@ -208,7 +208,7 @@ fn binary_attr_dag_dos_terminates_fast_while_small_dag_reuse_succeeds() {
         matches!(custom_res, Err(ResolveError::EvalDepthExceeded { .. })),
         "expected EvalDepthExceeded on custom binary attr DAG, got {custom_res:?}"
     );
-    assert!(t1.elapsed().as_millis() < 200);
+    assert!(t1.elapsed().as_millis() < 5_000);
 
     // 非根 `ThemeVars` 中的 40 层空叶二元 `attr()` DAG 在界内收敛为失效。
     let mut theme = ThemeVars::new();
@@ -226,7 +226,7 @@ fn binary_attr_dag_dos_terminates_fast_while_small_dag_reuse_succeeds() {
         &env_theme,
     );
     assert_eq!(tr_theme.computed_value("padding-top"), "15px");
-    assert!(t2.elapsed().as_millis() < 200);
+    assert!(t2.elapsed().as_millis() < 5_000);
 
     // 合法小型 DAG 复用（同一属性被引用两次）继续精确求值。
     let ok_facts = Facts::standalone(

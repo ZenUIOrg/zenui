@@ -17,7 +17,7 @@ use super::computed::{
     LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
 };
 use super::property::StandardProperty;
-use super::resolve_apply_eval::{eval_integer, eval_lp, format_value_with_lengths};
+use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_lengths};
 use super::shorthand::{logical_to_physical, serialize_css_value_raw};
 use super::types::{
     CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
@@ -1105,6 +1105,8 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
                 .collect();
             format!("{}({})", name.to_ascii_lowercase(), rendered.join(", "))
         }
+        CssValue::Ident(s) => s.to_ascii_lowercase(),
+        CssValue::BracketBlock(inner) => format!("[{}]", serialize_css_value_raw(inner)),
         CssValue::Number(n) if *n == 0.0 => "0px".to_owned(),
         CssValue::Number(n) => format_css_number(*n),
         CssValue::Dimension {
@@ -1119,8 +1121,7 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
             .map(|i| format_grid_tracks_value(i, ctx))
             .collect::<Vec<_>>()
             .join(" "),
-        other => eval_lp(other, ctx, true)
-            .map(|(_, txt)| txt)
+        other => format_lp_text(other, ctx, true)
             .unwrap_or_else(|| format_value_with_lengths(other, ctx)),
     }
 }

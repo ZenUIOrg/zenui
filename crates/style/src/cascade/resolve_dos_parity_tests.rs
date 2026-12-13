@@ -3,14 +3,29 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::deferred_math::{DeferredMathNode, MathF64};
+use super::property::CustomPropId;
+use super::sheet::SheetParseError;
 use super::types::{FixedPx, MathLengthId};
+use super::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
 use super::{
     CapabilityMatrix, ColorRgba, CompiledSheet, ContainerTypeFact, Decl, ElementTree, Environment,
     Facts, ForcedColorsPref, Inherited, InlineDecl, NodeFacts, PseudoStateFlags, Resolve,
     ResolveError, SheetBuilder, StyleLayers, ThemeVars,
 };
+
+fn resolve_one_result(css: &str, node: NodeFacts) -> Result<super::ResolveTrace, ResolveError> {
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(node);
+    Resolve::resolve_layers_with_trace(&layers, &facts, &Inherited::root(&env), None, &env)
+}
 
 fn resolve_one(css: &str, node: NodeFacts) -> super::ResolveTrace {
     let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
@@ -593,4 +608,511 @@ fn full_precision_time_angle_stroke_numeric_bounds_and_multi_keyword_display_mat
     assert_eq!(tr_prop.computed_value("color"), "rgb(0, 128, 0)");
     assert_eq!(tr_prop.computed_value("background-color"), "rgb(0, 0, 255)");
     assert_eq!(tr_prop.computed_value("border-top-color"), "rgb(9, 8, 7)");
+}
+
+#[test]
+fn property_initial_value_substitution_invalidates_rule_while_malformed_descriptor_recovers() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --p1 { syntax: "*"; inherits: false; initial-value: var(--x); }
+        @property --p2 { syntax: "*"; inherits: false; initial-value: attr(data-x); }
+        @property --p3 { syntax: "<color>"; inherits: true; initial-value: red; initial-value: var(--x); }
+        @property --p4 { syntax: "<color>"; inherits: true; initial-value: red; initial-value: attr(data-x); }
+        @property --ok1 { syntax: "<color>"; inherits: true; initial-value: red; initial-value: var(); }
+        @property --ok2 { syntax: "<color>"; inherits: true; initial-value: red; initial-value: ); }
+        @property --ok3 { syntax: "<color>"; inherits: true; initial-value: red; initial-value: 10px !important; }
+        @property --ok4 { syntax: "<color>"; inherits: true; initial-value: var(--x); initial-value: green; }
+        #parent { --p1: blue; --p2: blue; }
+        #child {
+            color: var(--p1, green);
+            background-color: var(--p2, green);
+            border-top-color: var(--p3, green);
+            border-right-color: var(--p4, green);
+            border-bottom-color: var(--ok1, blue);
+            border-left-color: var(--ok2, blue);
+            outline-color: var(--ok3, blue);
+            text-decoration-color: var(--ok4, blue);
+        }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut tree = ElementTree::new();
+    let p = tree
+        .add_node(None, NodeFacts::new("div").with_id("parent"))
+        .unwrap();
+    let c = tree
+        .add_node(Some(p), NodeFacts::new("div").with_id("child"))
+        .unwrap();
+    let tree = Arc::new(tree);
+    let parent_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), p),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let child_inherited = Inherited::from_parent(&parent_style);
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, c),
+        &child_inherited,
+        Some(&parent_style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr.computed_value("color"), "rgb(0, 0, 255)");
+    assert_eq!(tr.computed_value("background-color"), "rgb(0, 0, 255)");
+    assert_eq!(tr.computed_value("border-top-color"), "rgb(0, 128, 0)");
+    assert_eq!(tr.computed_value("border-right-color"), "rgb(0, 128, 0)");
+    assert_eq!(tr.computed_value("border-bottom-color"), "rgb(255, 0, 0)");
+    assert_eq!(tr.computed_value("border-left-color"), "rgb(255, 0, 0)");
+    assert_eq!(tr.computed_value("outline-color"), "rgb(255, 0, 0)");
+    assert_eq!(tr.computed_value("text-decoration-color"), "rgb(0, 128, 0)");
+}
+
+#[test]
+fn text_decoration_rejects_discontinuous_lines_and_transition_accepts_keyword_property_names() {
+    for bad in [
+        "underline red overline",
+        "underline solid overline",
+        "underline 2px overline",
+    ] {
+        assert!(
+            !CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(&format!("(text-decoration: {bad})"))
+                .unwrap(),
+            "@supports must reject discontinuous text-decoration `{bad}`"
+        );
+    }
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .evaluate_supports_css("(text-decoration: underline overline red)")
+            .unwrap()
+    );
+
+    let css = r#"
+        .a { text-decoration: solid blue; text-decoration: underline red overline; }
+        .b { --d: underline red overline; text-decoration: var(--d); }
+        .c { text-decoration: underline overline red; }
+        .t1 { transition: ease ease; }
+        .t2 { transition: ease linear; }
+        .t3 { transition: normal normal; }
+        .t4 { transition: allow-discrete allow-discrete; }
+    "#;
+    let tr_a = resolve_one(css, NodeFacts::new("div").with_class("a"));
+    assert_eq!(tr_a.computed_value("text-decoration-line"), "none");
+    assert_eq!(
+        tr_a.computed_value("text-decoration-color"),
+        "rgb(0, 0, 255)"
+    );
+
+    let tr_b = resolve_one(css, NodeFacts::new("div").with_class("b"));
+    assert_eq!(tr_b.computed_value("text-decoration-line"), "none");
+    assert_eq!(tr_b.computed_value("text-decoration-color"), "rgb(0, 0, 0)");
+
+    let tr_c = resolve_one(css, NodeFacts::new("div").with_class("c"));
+    assert_eq!(
+        tr_c.computed_value("text-decoration-line"),
+        "underline overline"
+    );
+    assert_eq!(
+        tr_c.computed_value("text-decoration-color"),
+        "rgb(255, 0, 0)"
+    );
+
+    for (cls, expected_prop) in [
+        ("t1", "ease"),
+        ("t2", "linear"),
+        ("t3", "normal"),
+        ("t4", "allow-discrete"),
+    ] {
+        let tr = resolve_one(css, NodeFacts::new("div").with_class(cls));
+        assert_eq!(tr.computed_value("transition-property"), expected_prop);
+    }
+}
+
+#[test]
+fn fallback_longhands_clip_path_grid_tracks_and_transform_canonicalize_zero_and_case() {
+    let css = r#"
+        .a {
+            vertical-align: 0;
+            table-layout: FIXED;
+            border-collapse: COLLAPSE;
+            caption-side: BOTTOM;
+            appearance: AUTO;
+            scroll-behavior: SMOOTH;
+            contain: LAYOUT STYLE PAINT;
+            break-inside: AVOID;
+            mask-repeat: REPEAT NO-REPEAT;
+            mask-clip: PADDING-BOX;
+            mask-mode: ALPHA;
+            mask-composite: SUBTRACT;
+            transition-behavior: ALLOW-DISCRETE;
+            field-sizing: CONTENT;
+            scrollbar-gutter: STABLE BOTH-EDGES;
+            clip-path: CONTENT-BOX INSET(0);
+            animation-timeline: SCROLL(ROOT INLINE), --MyTimeline;
+            animation-range-start: ENTRY 0;
+            animation-range-end: EXIT 100%;
+            grid-template-columns: [LineA] REPEAT(2, 10PX) 0 [LineB] AUTO;
+            grid-template-rows: [RowA] REPEAT(AUTO-FILL, 10PX) 0 [RowB];
+            column-count: 1000000;
+            transform: PERSPECTIVE(NONE) TRANSLATE(0) ROTATE(0) SCALE(0);
+            opacity: 0;
+            z-index: 0;
+        }
+        .b {
+            vertical-align: TOP;
+            clip-path: CIRCLE(50% AT CENTER);
+            contain: SIZE LAYOUT STYLE PAINT;
+            grid-template-columns: NONE;
+            animation-timeline: VIEW(10PX 0 INLINE);
+            animation-range-start: ENTRY 0%;
+        }
+        .c {
+            clip-path: POLYGON(NONZERO, 0 0, 100% 0, 100% 100%);
+            contain: PAINT LAYOUT;
+        }
+        .d {
+            clip-path: PATH(NONZERO, "M 0 0 L 10 10 Z");
+        }
+        .e {
+            clip-path: XYWH(0 0 10px 20px);
+        }
+    "#;
+    let tr_a = resolve_one(css, NodeFacts::new("div").with_class("a"));
+    assert_eq!(tr_a.computed_value("vertical-align"), "0px");
+    assert_eq!(tr_a.computed_value("table-layout"), "fixed");
+    assert_eq!(tr_a.computed_value("border-collapse"), "collapse");
+    assert_eq!(tr_a.computed_value("caption-side"), "bottom");
+    assert_eq!(tr_a.computed_value("appearance"), "auto");
+    assert_eq!(tr_a.computed_value("scroll-behavior"), "smooth");
+    assert_eq!(tr_a.computed_value("contain"), "content");
+    assert_eq!(tr_a.computed_value("break-inside"), "avoid");
+    assert_eq!(tr_a.computed_value("mask-repeat"), "repeat-x");
+    assert_eq!(tr_a.computed_value("mask-clip"), "padding-box");
+    assert_eq!(tr_a.computed_value("mask-mode"), "alpha");
+    assert_eq!(tr_a.computed_value("mask-composite"), "subtract");
+    assert_eq!(tr_a.computed_value("transition-behavior"), "allow-discrete");
+    assert_eq!(tr_a.computed_value("field-sizing"), "content");
+    assert_eq!(tr_a.computed_value("scrollbar-gutter"), "stable both-edges");
+    assert_eq!(tr_a.computed_value("clip-path"), "inset(0px) content-box");
+    assert_eq!(
+        tr_a.computed_value("animation-timeline"),
+        "scroll(root inline), --MyTimeline"
+    );
+    assert_eq!(tr_a.computed_value("animation-range-start"), "entry 0px");
+    assert_eq!(tr_a.computed_value("animation-range-end"), "exit");
+    assert_eq!(
+        tr_a.computed_value("grid-template-columns"),
+        "[LineA] repeat(2, 10px) 0px [LineB] auto"
+    );
+    assert_eq!(
+        tr_a.computed_value("grid-template-rows"),
+        "[RowA] repeat(auto-fill, 10px) 0px [RowB]"
+    );
+    assert_eq!(tr_a.computed_value("column-count"), "65535");
+    assert_eq!(
+        tr_a.computed_value("transform"),
+        "perspective(none) translate(0px) rotate(0deg) scale(0)"
+    );
+    assert_eq!(tr_a.computed_value("opacity"), "0");
+    assert_eq!(tr_a.computed_value("z-index"), "0");
+
+    let tr_b = resolve_one(css, NodeFacts::new("div").with_class("b"));
+    assert_eq!(tr_b.computed_value("vertical-align"), "top");
+    assert_eq!(tr_b.computed_value("clip-path"), "circle(50% at 50% 50%)");
+    assert_eq!(tr_b.computed_value("contain"), "strict");
+    assert_eq!(tr_b.computed_value("grid-template-columns"), "none");
+    assert_eq!(
+        tr_b.computed_value("animation-timeline"),
+        "view(inline 10px 0px)"
+    );
+    assert_eq!(tr_b.computed_value("animation-range-start"), "entry");
+
+    let tr_c = resolve_one(css, NodeFacts::new("div").with_class("c"));
+    assert_eq!(
+        tr_c.computed_value("clip-path"),
+        "polygon(0px 0px, 100% 0px, 100% 100%)"
+    );
+    assert_eq!(tr_c.computed_value("contain"), "layout paint");
+
+    let tr_d = resolve_one(css, NodeFacts::new("div").with_class("d"));
+    assert_eq!(
+        tr_d.computed_value("clip-path"),
+        "path(\"M 0 0 L 10 10 Z\")"
+    );
+
+    let tr_e = resolve_one(css, NodeFacts::new("div").with_class("e"));
+    assert_eq!(
+        tr_e.computed_value("clip-path"),
+        "inset(0px calc(100% - 10px) calc(100% - 20px) 0px)"
+    );
+}
+
+#[test]
+fn custom_property_budget_enforced_on_iacvt_cycle_fallback_and_property_initial_value_cap() {
+    // 1. 单条超过 64 KiB 的 `@property initial-value` 在构表期即被容量上限拒绝。
+    let huge_css = format!(
+        "@property --huge {{ syntax: \"*\"; inherits: false; initial-value: {}; }}",
+        "a".repeat(MAX_INTERNED_VALUE_BYTES + 16)
+    );
+    assert!(matches!(
+        CompiledSheet::parse_css(&huge_css, CapabilityMatrix::FULL_CASCADE),
+        Err(SheetParseError::Intern(DeclInternError::ValueCapacity))
+    ));
+
+    // 2. 20×60 KB `@property` 经 IACVT 回退填满 `RegisteredProps` 时触发 1 MiB 预算报错。
+    let mut iacvt_css = String::new();
+    let payload = "a".repeat(60_000);
+    for i in 0..20 {
+        iacvt_css.push_str(&format!(
+            "@property --p{i} {{ syntax: \"<string>\"; inherits: false; initial-value: \"{payload}\"; }}\n"
+        ));
+    }
+    iacvt_css.push_str(".box {");
+    for i in 0..20 {
+        iacvt_css.push_str(&format!("--p{i}: var(--missing);"));
+    }
+    iacvt_css.push('}');
+    assert!(matches!(
+        resolve_one_result(&iacvt_css, NodeFacts::new("div").with_class("box")),
+        Err(ResolveError::EvalDepthExceeded { .. })
+    ));
+
+    // 3. 20×60 KB 循环自定义属性在破环回退时同样受 1 MiB 预算约束。
+    let mut cycle_css = String::new();
+    for i in 0..20 {
+        cycle_css.push_str(&format!(
+            "@property --c{i} {{ syntax: \"<string>\"; inherits: false; initial-value: \"{payload}\"; }}\n"
+        ));
+    }
+    cycle_css.push_str(".box {");
+    for i in 0..20 {
+        let next = (i + 1) % 20;
+        cycle_css.push_str(&format!("--c{i}: var(--c{next});"));
+    }
+    cycle_css.push('}');
+    assert!(matches!(
+        resolve_one_result(&cycle_css, NodeFacts::new("div").with_class("box")),
+        Err(ResolveError::EvalDepthExceeded { .. })
+    ));
+
+    // 4. 预算内的正常 IACVT 回退继续生效。
+    let tr_ok = resolve_one(
+        r#"@property --small { syntax: "<color>"; inherits: false; initial-value: green; }
+           .box { --small: var(--missing); color: var(--small); }"#,
+        NodeFacts::new("div").with_class("box"),
+    );
+    assert_eq!(tr_ok.computed_value("color"), "rgb(0, 128, 0)");
+}
+
+#[test]
+fn revert_layer_unwinding_stays_linear_across_theme_custom_and_standard_properties() {
+    let layers_count = 3_000usize;
+
+    // 1. `ThemeVars::parse_theme_css` 大层数 `revert-layer` 展开保持线性耗时。
+    let mut theme_css = String::from("@layer l0 { :root { --x: 12px; } }\n");
+    for i in 1..layers_count {
+        theme_css.push_str(&format!(
+            "@layer l{i} {{ :root {{ --x: revert-layer; }} }}\n"
+        ));
+    }
+    let t0 = Instant::now();
+    let tv = ThemeVars::parse_theme_css(&theme_css).unwrap();
+    assert!(t0.elapsed().as_millis() < 5_000);
+    let x_id = CustomPropId::lookup_existing("--x").unwrap();
+    assert_eq!(tv.get(x_id), Some("12px"));
+
+    // 2. 自定义属性（直接 + 间接 `var()`）与标准属性（含 `direction`）大层数展开线性完成且保留语义。
+    let mut css = String::from(
+        "@layer base { .box { --v: 18px; --d: 24px; padding-top: 22px; direction: rtl; } }\n",
+    );
+    for i in 1..layers_count {
+        css.push_str(&format!(
+            "@layer s{i} {{ .box {{ --v: var(--missing, revert-layer); --d: revert-layer; padding-top: revert-layer; direction: revert-layer; }} }}\n"
+        ));
+    }
+    let t1 = Instant::now();
+    let tr = resolve_one(&css, NodeFacts::new("div").with_class("box"));
+    assert!(t1.elapsed().as_millis() < 5_000);
+    assert_eq!(tr.computed_value("--v"), "18px");
+    assert_eq!(tr.computed_value("--d"), "24px");
+    assert_eq!(tr.computed_value("padding-top"), "22px");
+    assert_eq!(tr.computed_value("direction"), "rtl");
+
+    // 3. `!important` 反转层序下的 `revert-layer` 展开语义与线性游标完全一致。
+    let imp_css = r#"
+        @layer a, b, c;
+        @layer a { .box { color: red; color: revert-layer !important; } }
+        @layer b { .box { color: blue !important; } }
+        @layer c { .box { color: green; } }
+    "#;
+    let tr_imp = resolve_one(imp_css, NodeFacts::new("div").with_class("box"));
+    assert_eq!(tr_imp.computed_value("color"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn selector_match_budget_and_indexed_class_lookup_bound_standalone_and_tree_matching() {
+    let env = Environment::full_cascade();
+
+    // 1. 大量 class × 大量 `.missing{i}` 规则借助排序索引在 standalone 与 tree 上均线性完成。
+    let n = 8_000usize;
+    let mut multi_rule_css = String::new();
+    for i in 0..n {
+        multi_rule_css.push_str(&format!(".missing{i} {{ color: red; }}\n"));
+    }
+    multi_rule_css.push_str(".hit { color: green; }\n");
+    let sheet = CompiledSheet::parse_css(&multi_rule_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let big_node = NodeFacts::new("div")
+        .with_classes((0..n).map(|i| format!("c{i}")))
+        .with_class("hit");
+
+    let t0 = Instant::now();
+    let tr_standalone = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(big_node.clone()),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_standalone.computed_value("color"), "rgb(0, 128, 0)");
+    assert!(t0.elapsed().as_millis() < 5_000);
+
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, big_node).unwrap();
+    let tree = Arc::new(tree);
+    let t1 = Instant::now();
+    let tr_tree = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, root),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_tree.computed_value("color"), "rgb(0, 128, 0)");
+    assert!(t1.elapsed().as_millis() < 5_000);
+
+    // 2. standalone `:not(...)` 触及 `MatchBudget` 时 fail-closed，绝不翻转误命中。
+    let huge_not_branches = (0..40_000)
+        .map(|i| format!(".nope{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tr_not = resolve_one(
+        &format!("div:not({huge_not_branches}) {{ color: red; }}"),
+        NodeFacts::new("div"),
+    );
+    assert_eq!(tr_not.computed_value("color"), "rgb(0, 0, 0)");
+
+    // 3. 大小写无关子串属性选择器 `[data-big*="NEEDLE" i]` 零堆拷贝正确匹配大属性。
+    let mut big_attr = "a".repeat(200_000);
+    big_attr.push_str("NeEdLe");
+    let tr_sub = resolve_one(
+        r#"div[data-big*="needle" i] { color: green; }"#,
+        NodeFacts::new("div").with_attr("data-big", big_attr),
+    );
+    assert_eq!(tr_sub.computed_value("color"), "rgb(0, 128, 0)");
+}
+
+#[test]
+fn attr_substitution_rejects_oversized_attributes_before_allocation() {
+    let huge = "x".repeat(2 * 1024 * 1024);
+    let ctrl_amp = "\0".repeat(20_000);
+
+    for (css, val) in [
+        (".box { --v: attr(data-big); }", huge.as_str()),
+        (".box { --v: attr(data-big raw-string); }", huge.as_str()),
+        (".box { --v: attr(data-big type(*)); }", huge.as_str()),
+        (".box { content: attr(data-big); }", huge.as_str()),
+        (
+            ".box { content: attr(data-big type(<string>)); }",
+            huge.as_str(),
+        ),
+        (".box { --v: attr(data-big); }", ctrl_amp.as_str()),
+        (
+            ".box { content: attr(data-big raw-string); }",
+            ctrl_amp.as_str(),
+        ),
+    ] {
+        let res = resolve_one_result(
+            css,
+            NodeFacts::new("div")
+                .with_class("box")
+                .with_attr("data-big", val),
+        );
+        assert!(
+            matches!(res, Err(ResolveError::EvalDepthExceeded { .. })),
+            "expected EvalDepthExceeded for `{css}`, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn direction_var_substitution_enforces_current_capability_matrix() {
+    let sheet = CompiledSheet::parse_css(
+        ".box { --d: revert-layer; direction: var(--d); }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let env_cur = Environment::new();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("box")),
+        &Inherited::root(&env_cur),
+        None,
+        &env_cur,
+    )
+    .unwrap();
+    assert_eq!(tr.computed_value("direction"), "ltr");
+    assert!(
+        tr.properties
+            .get("direction")
+            .is_some_and(|p| p.invalid_at_computed_value_time),
+        "CURRENT capability matrix must mark substituted direction revert-layer IACVT"
+    );
+}
+
+#[test]
+fn formatting_large_calc_percentages_avoids_math_length_interning() {
+    // 选取非对称超大百分比哨兵（314159.25%），验证纯字符串格式化路径不向全局 `MATH_LENGTHS` 驻留。
+    let sentinel = DeferredMathNode::Add(
+        Box::new(DeferredMathNode::PercentExact(MathF64::from_f64(
+            314_159.25,
+        ))),
+        Box::new(DeferredMathNode::Px(FixedPx::from_px_i32(7))),
+    );
+    assert!(!MathLengthId::contains_node(&sentinel));
+
+    let css = r#"
+        @property --lp { syntax: "<length-percentage>"; inherits: false; initial-value: 0px; }
+        .box {
+            --lp: calc(314159.25% + 7px);
+            object-position: calc(314159.25% + 7px) 0px;
+            mask-position: calc(314159.25% + 7px) 0px;
+            mask-size: calc(314159.25% + 7px) auto;
+            grid-template-columns: calc(314159.25% + 7px);
+            vertical-align: calc(314159.25% + 7px);
+        }
+    "#;
+    let tr = resolve_one(css, NodeFacts::new("div").with_class("box"));
+    assert_eq!(tr.computed_value("--lp"), "calc(314159% + 7px)");
+    assert_eq!(tr.computed_value("vertical-align"), "calc(314159% + 7px)");
+    assert!(
+        !MathLengthId::contains_node(&sentinel),
+        "text-only length-percentage formatting must not intern into global MATH_LENGTHS"
+    );
 }

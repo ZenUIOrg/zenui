@@ -298,7 +298,7 @@ fn validators_shorthands_and_evaluators_single_source_of_truth() {
         tr3.computed_value("content"),
         "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
     );
-    assert_eq!(tr3.computed_value("clip-path"), "inset(10px) border-box");
+    assert_eq!(tr3.computed_value("clip-path"), "inset(10px)");
     assert_eq!(tr3.computed_value("animation-name"), "spin");
     assert_eq!(tr3.computed_value("list-style-type"), "disc");
     assert_eq!(tr3.computed_value("will-change"), "transform");
@@ -1405,7 +1405,7 @@ fn shorthands_gradients_validators_and_grid_single_source_invariants() {
     );
     assert_eq!(
         tr_strict.computed_value("animation-timeline"),
-        "view(10px inline)"
+        "view(inline 10px)"
     );
     assert!(
         tr_strict

@@ -27,6 +27,9 @@ use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_p
 use super::value::{Decl, DeclInternError};
 use super::{Importance, InlineDecl, Origin};
 
+#[path = "sheet_lower.rs"]
+mod sheet_lower;
+
 /// 全局 class-token 表驻留池的容量上限。
 pub const MAX_INTERNED_CLASS_SHEETS: usize = 65_536;
 
@@ -988,6 +991,13 @@ fn convert_property_rule(
     rule: &PropertyRule,
     validate_full_cascade: bool,
 ) -> Result<Option<RegisteredProperty>, SheetParseError> {
+    if rule
+        .initial_value
+        .as_deref()
+        .is_some_and(|v| v.len() > super::value::MAX_INTERNED_VALUE_BYTES)
+    {
+        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+    }
     if validate_full_cascade && !is_valid_full_cascade_property_rule(rule) {
         return Ok(None);
     }

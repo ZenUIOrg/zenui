@@ -271,6 +271,8 @@ struct FlattenedCssRule {
 /// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
 const MAX_LOWERED_RULES_TOTAL: usize = 65_536;
 
+type HoistedPropertyList = Vec<(String, Vec<(String, String)>)>;
+
 fn lower_ordered_emissions(
     ordered: &[OrderedEmission],
     injected_flags: &[bool],
@@ -279,7 +281,7 @@ fn lower_ordered_emissions(
     theme: &ThemeLookup,
 ) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), SheetParseError> {
     let mut builder = SheetBuilder::for_lowered_rules();
-    let mut hoisted_properties: Vec<(String, String)> = Vec::new();
+    let mut hoisted_properties: HoistedPropertyList = Vec::new();
     let mut hoisted_positions: HashMap<String, usize> = HashMap::new();
     let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
     let mut next_rule_order = 0u32;
@@ -329,9 +331,21 @@ fn lower_ordered_emissions(
                     "lowered stylesheet exceeds maximum total rule limit ({MAX_LOWERED_RULES_TOTAL})"
                 )));
             }
-            let css_text = render_css_rule(&rule);
-            builder.push_css_rule(next_rule_order, &css_text, Some(&emission.raw))?;
+            let surviving = builder.push_lowered_rule(
+                next_rule_order,
+                &rule.selector,
+                &rule.at_rules,
+                &rule.decls,
+                Some(&emission.raw),
+            )?;
+            if surviving.is_empty() {
+                continue;
+            }
             next_rule_order = next_rule_order.saturating_add(1);
+            let surviving_decls: Vec<(String, String, bool)> = surviving
+                .into_iter()
+                .filter_map(|idx| rule.decls.get(idx).cloned())
+                .collect();
 
             let mut sorted_at = rule.at_rules;
             sorted_at.sort();
@@ -340,14 +354,14 @@ fn lower_ordered_emissions(
                 emission_order: emission_idx,
                 selector_pattern: rule.selector_pattern,
                 sorted_at_rules: sorted_at,
-                decls: rule.decls,
+                decls: surviving_decls,
                 skip_synthetic_tw_content: injected_content,
             });
         }
     }
 
-    for (_, prop_css) in hoisted_properties {
-        builder.push_property_css(&prop_css)?;
+    for (prop_name, descriptors) in hoisted_properties {
+        builder.push_lowered_property(&prop_name, &descriptors)?;
     }
 
     Ok((builder.build(), conflict_rules))
@@ -356,7 +370,7 @@ fn lower_ordered_emissions(
 fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
-    hoisted_props: &mut Vec<(String, String)>,
+    hoisted_props: &mut HoistedPropertyList,
     hoisted_positions: &mut HashMap<String, usize>,
     depth: usize,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
@@ -1164,7 +1178,7 @@ fn apply_not_compound(
 
 fn collect_hoisted_at_root(
     node: &AstNode,
-    hoisted_props: &mut Vec<(String, String)>,
+    hoisted_props: &mut HoistedPropertyList,
     hoisted_positions: &mut HashMap<String, usize>,
     depth: usize,
 ) -> Result<(), SheetParseError> {
@@ -1180,28 +1194,23 @@ fn collect_hoisted_at_root(
             nodes,
         } if name.eq_ignore_ascii_case("@property") => {
             let prop_name = params.trim().to_owned();
-            let mut css = format!("@property {prop_name} {{");
+            let mut descriptors: Vec<(String, String)> = Vec::new();
             for decl in nodes {
                 if let AstNode::Declaration {
                     property,
                     value: Some(val),
-                    ..
+                    important: false,
                 } = decl
                 {
-                    css.push(' ');
-                    css.push_str(property);
-                    css.push_str(": ");
-                    css.push_str(val);
-                    css.push(';');
+                    descriptors.push((property.clone(), val.clone()));
                 }
             }
-            css.push_str(" }");
             if let Some(&idx) = hoisted_positions.get(&prop_name) {
-                hoisted_props[idx].1 = css;
+                hoisted_props[idx].1 = descriptors;
             } else {
                 let idx = hoisted_props.len();
                 hoisted_positions.insert(prop_name.clone(), idx);
-                hoisted_props.push((prop_name, css));
+                hoisted_props.push((prop_name, descriptors));
             }
         }
         AstNode::AtRoot { nodes } => {
@@ -1394,34 +1403,6 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
         }
     }
     Some(out)
-}
-
-fn render_css_rule(rule: &FlattenedCssRule) -> String {
-    let mut css = String::new();
-    for (name, params) in &rule.at_rules {
-        css.push_str(name);
-        if !params.is_empty() {
-            css.push(' ');
-            css.push_str(params);
-        }
-        css.push_str(" { ");
-    }
-    css.push_str(&rule.selector);
-    css.push_str(" { ");
-    for (prop, val, important) in &rule.decls {
-        css.push_str(prop);
-        css.push_str(": ");
-        css.push_str(val);
-        if *important {
-            css.push_str(" !important");
-        }
-        css.push_str("; ");
-    }
-    css.push('}');
-    for _ in &rule.at_rules {
-        css.push_str(" }");
-    }
-    css
 }
 
 #[cfg(test)]

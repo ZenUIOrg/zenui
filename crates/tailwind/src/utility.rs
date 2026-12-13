@@ -1,8 +1,8 @@
 //! Tailwind CSS 4.3.5 前端设计系统：`DesignSystem`、变体名次缓存、规则编译与能力门禁。
 //!
 //! `DesignSystem` 把变体注册表、主题表、候选解析器、工具展开器与排序器统一成一个
-//! 前端入口，与 `zenui-style::cascade` 严格解耦：它只产出 CSS AST、排序键与
-//! 能力校验结果，不侵入引擎的级联或求值阶段。
+//! 前端入口，既可单独产出 CSS AST、排序键与能力校验结果，也经 [`crate::lower`] 将候选
+//! 下沉为 `zenui-style::cascade::CompiledSheet` 与类冲突告警，始终保持单向依赖不侵入引擎核心。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

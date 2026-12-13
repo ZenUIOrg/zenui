@@ -4,6 +4,7 @@
 //! [`super::matcher_conditions`] 并由此模块统一重导出。
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use zenui_css::selector::{
     AttrCaseSensitivity, AttrMatcher, AttributeSelector, Combinator, ComplexSelector,
@@ -13,6 +14,7 @@ use zenui_css::selector::{
 
 use super::facts::{
     ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
+    standalone_has_class,
 };
 pub(crate) use super::matcher_conditions::conditions_active;
 use super::sheet::CascadeSpecificity;
@@ -77,11 +79,11 @@ fn match_complex_for_subject(
         return false;
     }
     match &facts.inner {
-        FactsInner::Standalone(node) => {
+        FactsInner::Standalone { node, class_index } => {
             if !sel.tail.is_empty() {
                 return false;
             }
-            match_compound_standalone(&sel.head, node, env)
+            match_compound_standalone(&sel.head, node, class_index, env, budget)
         }
         FactsInner::InTree { tree, node } => {
             match_complex_in_tree(sel, tree, *node, env, true, budget)
@@ -223,21 +225,35 @@ fn match_combinator_chain(
 fn match_compound_standalone(
     compound: &CompoundSelector,
     node: &NodeFacts,
+    class_index: &OnceLock<Option<Vec<usize>>>,
     env: &Environment,
+    budget: &mut MatchBudget,
 ) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
     if !element_matches(compound.element.as_ref(), &node.tag) {
         return false;
     }
     compound
         .simples
         .iter()
-        .all(|s| match_simple_standalone(s, node, env))
+        .all(|s| match_simple_standalone(s, node, class_index, env, budget))
 }
 
-fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Environment) -> bool {
+fn match_simple_standalone(
+    simple: &SimpleSelector,
+    node: &NodeFacts,
+    class_index: &OnceLock<Option<Vec<usize>>>,
+    env: &Environment,
+    budget: &mut MatchBudget,
+) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
     match simple {
         SimpleSelector::Nesting => false,
-        SimpleSelector::Class(c) => node.has_class(c),
+        SimpleSelector::Class(c) => standalone_has_class(node, class_index, c),
         SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
@@ -245,12 +261,20 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
                 let resolved = resolve_single_node_direction(node).unwrap_or(env.direction);
                 dir_matches(*dir, resolved)
             }
-            PseudoClass::Not(list) => !list
-                .iter()
-                .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env)),
-            PseudoClass::Is(list) | PseudoClass::Where(list) => list
-                .iter()
-                .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env)),
+            PseudoClass::Not(list) => {
+                let any_matched = list.iter().any(|c| {
+                    c.tail.is_empty()
+                        && match_compound_standalone(&c.head, node, class_index, env, budget)
+                });
+                if budget.exhausted {
+                    return false;
+                }
+                !any_matched
+            }
+            PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|c| {
+                c.tail.is_empty()
+                    && match_compound_standalone(&c.head, node, class_index, env, budget)
+            }),
             PseudoClass::Has(_) => false,
             PseudoClass::Empty => !node.has_text_content,
             PseudoClass::FirstChild
@@ -265,16 +289,17 @@ fn match_simple_standalone(simple: &SimpleSelector, node: &NodeFacts, env: &Envi
             | PseudoClass::NthLastOfType(ab) => ab.matches(1),
             PseudoClass::NthChildOf(ab, filter) | PseudoClass::NthLastChildOf(ab, filter) => {
                 ab.matches(1)
-                    && filter
-                        .iter()
-                        .any(|c| c.tail.is_empty() && match_compound_standalone(&c.head, node, env))
+                    && filter.iter().any(|c| {
+                        c.tail.is_empty()
+                            && match_compound_standalone(&c.head, node, class_index, env, budget)
+                    })
             }
             PseudoClass::Scope => true,
             PseudoClass::Lang(ranges) => resolve_single_node_lang(node)
                 .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
             PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
                 node.states.contains(PseudoStateFlags::HOST)
-                    && match_compound_standalone(inner, node, env)
+                    && match_compound_standalone(inner, node, class_index, env, budget)
             }
             PseudoClass::Vendor(_) => false,
             other => state_flag_for_pseudo(other).is_some_and(|flag| node.states.contains(flag)),
@@ -289,6 +314,9 @@ fn match_compound_in_tree(
     env: &Environment,
     budget: &mut MatchBudget,
 ) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
     let Some(t_node) = tree.tree_node(node_id) else {
         return false;
     };
@@ -308,13 +336,16 @@ fn match_simple_in_tree(
     env: &Environment,
     budget: &mut MatchBudget,
 ) -> bool {
+    if !budget.take_step() {
+        return false;
+    }
     let Some(t_node) = tree.tree_node(node_id) else {
         return false;
     };
     let node = &t_node.facts;
     match simple {
         SimpleSelector::Nesting => false,
-        SimpleSelector::Class(c) => node.has_class(c),
+        SimpleSelector::Class(c) => tree.tree_index().has_class(node_id, &node.classes, c),
         SimpleSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
@@ -819,7 +850,7 @@ pub(crate) fn resolve_facts_direction_hint(
     walk_ancestors: bool,
 ) -> Option<CascadeDirection> {
     match &facts.inner {
-        FactsInner::Standalone(node) => resolve_single_node_direction(node),
+        FactsInner::Standalone { node, .. } => resolve_single_node_direction(node),
         FactsInner::InTree { tree, node } => {
             if !walk_ancestors {
                 return tree
@@ -954,9 +985,7 @@ fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
                 return false;
             }
             if case_insensitive {
-                actual
-                    .to_ascii_lowercase()
-                    .contains(&sub.to_ascii_lowercase())
+                contains_ascii_case_insensitive(actual, sub)
             } else {
                 actual.contains(sub.as_str())
             }
@@ -975,6 +1004,27 @@ fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
                     || actual.as_bytes().get(prefix.len()) == Some(&b'-'))
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let last_start = hb.len() - nb.len();
+    for start in 0..=last_start {
+        if hb[start].to_ascii_lowercase() == first
+            && hb[start..start + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn dir_matches(expected: TextDirection, actual: CascadeDirection) -> bool {

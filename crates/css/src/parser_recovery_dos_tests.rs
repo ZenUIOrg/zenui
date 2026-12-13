@@ -177,3 +177,88 @@ fn full_cascade_property_and_keyframes_recover_invalid_decls_while_restricted_st
         .is_err()
     );
 }
+
+#[test]
+fn property_full_cascade_preserves_substitution_descriptors_and_recovers_malformed_delimiters() {
+    // 1. `FullCascade` 下合法的 `var()`/`attr()` 描述符必须覆盖先前 `initial-value`，交由规则级校验使其失效。
+    let var_overwrite = parse_stylesheet(
+        r#"
+            @property --p1 { syntax: "<color>"; inherits: true; initial-value: green; initial-value: var(--x); }
+            @property --p2 { syntax: "<color>"; inherits: true; initial-value: green; initial-value: attr(data-x); }
+            @property --p3 { syntax: "*"; inherits: false; initial-value: var(--x, ); }
+            @property --p4 { syntax: "<color>"; inherits: true; initial-value: var(--x); initial-value: green; }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade preserves substitution initial-value descriptors");
+    assert_eq!(var_overwrite.rules.len(), 4);
+    let init_of = |idx: usize| -> Option<&str> {
+        let ParsedRule::Property { rule, .. } = &var_overwrite.rules[idx] else {
+            panic!("expected property rule at {idx}");
+        };
+        rule.initial_value.as_deref()
+    };
+    assert_eq!(init_of(0), Some("var(--x)"));
+    assert_eq!(init_of(1), Some("attr(data-x)"));
+    assert_eq!(init_of(2), Some("var(--x, )"));
+    assert_eq!(init_of(3), Some("green"));
+
+    // 2. 畸形 `var()`/`attr()`、含 `!important` 或孤立闭括号 `)` / `]` 仅丢弃该描述符，保留先前有效 `initial-value`。
+    let recover_sheet = parse_stylesheet(
+        r#"
+            @property --r1 { syntax: "<color>"; inherits: false; initial-value: green; initial-value: var(); }
+            @property --r2 { syntax: "<color>"; inherits: false; initial-value: green; initial-value: attr(); }
+            @property --r3 { syntax: "<color>"; inherits: false; initial-value: green; initial-value: var(--x, red !important); }
+            @property --r4 { syntax: "<color>"; inherits: false; initial-value: green; initial-value: ); }
+            @property --r5 { syntax: "<color>"; inherits: false; initial-value: green; foo: ]; }
+            @property --r6 { syntax: "<color>"; inherits: false; initial-value: green; initial-value: red !important; }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade recovers malformed @property descriptors");
+    assert_eq!(recover_sheet.rules.len(), 6);
+    for idx in 0..6 {
+        let ParsedRule::Property { rule, .. } = &recover_sheet.rules[idx] else {
+            panic!("expected property rule at {idx}");
+        };
+        assert_eq!(
+            rule.initial_value.as_deref(),
+            Some("green"),
+            "descriptor recovery failed at rule {idx}"
+        );
+    }
+
+    // 3. `@keyframes` 块内孤立闭括号仅丢弃该条声明，其余合法声明保留。
+    let kf = parse_stylesheet(
+        "@keyframes kf1 { from { color: red; width: ); padding-top: 7px; } }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade keyframes recovers past unmatched closing delimiter");
+    assert_eq!(kf.rules.len(), 1);
+    let ParsedRule::Keyframes { rule, .. } = &kf.rules[0] else {
+        panic!("expected keyframes rule");
+    };
+    assert_eq!(rule.stops.len(), 1);
+    let props: Vec<&str> = rule.stops[0]
+        .declarations
+        .iter()
+        .map(|(p, _, _)| p.as_str())
+        .collect();
+    assert_eq!(props, vec!["color", "padding-top"]);
+
+    // 4. `Restricted` 仍严格拒绝 `initial-value: var(--x)` 与孤立闭括号。
+    assert!(
+        parse_stylesheet(
+            r#"@property --p { syntax: "<color>"; inherits: false; initial-value: var(--x); }"#,
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@keyframes kf1 { from { color: red; width: ); } }",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+}

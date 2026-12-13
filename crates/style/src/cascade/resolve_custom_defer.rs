@@ -28,10 +28,10 @@ use super::resolve_theme::{
     lookup_theme_slot_for_attr, reduce_theme_slot_once,
 };
 use super::resolve_var::{
-    TokenSafeWriter, escape_css_string_literal, extract_active_referenced_custom_ids,
-    extract_referenced_custom_ids, find_matching_paren, has_real_var_or_attr_token,
-    parse_single_wide_keyword, split_var_args, substitute_resolved_vars_for_font_size,
-    tarjan_cyclic_nodes, unscale_px_tokens,
+    TokenSafeWriter, extract_active_referenced_custom_ids, extract_referenced_custom_ids,
+    find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword, split_var_args,
+    substitute_resolved_vars_for_font_size, tarjan_cyclic_nodes,
+    try_escape_css_string_literal_bounded, unscale_px_tokens,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
@@ -947,9 +947,9 @@ impl<'a> CustomResolver<'a> {
                 }
                 let present = self.facts.subject().and_then(|n| n.attr(attr_name));
                 let direct_rep = match (kind, present) {
-                    (AttrKind::Legacy | AttrKind::RawString, Some(v)) => {
-                        Some(escape_css_string_literal(v))
-                    }
+                    (AttrKind::Legacy | AttrKind::RawString, Some(v)) => Some(
+                        try_escape_css_string_literal_bounded(v, MAX_VAR_EXPANDED_BYTES)?,
+                    ),
                     (AttrKind::Legacy, None) if fb_raw.is_none() => Some("\"\"".to_owned()),
                     (AttrKind::Number, Some(v)) => eval_attr_number_value(v),
                     (AttrKind::Unit(u), Some(v)) => eval_attr_unit_value(v, u),
@@ -965,7 +965,9 @@ impl<'a> CustomResolver<'a> {
                         && !active_attrs.iter().any(|a| a == attr_name)
                     {
                         let trimmed = v.trim();
-                        if validate_declaration_value_str(trimmed, false, true).is_ok() {
+                        if trimmed.len() <= MAX_VAR_EXPANDED_BYTES
+                            && validate_declaration_value_str(trimmed, false, true).is_ok()
+                        {
                             let mut nested_spans = Vec::new();
                             active_attrs.push(attr_name.to_owned());
                             let expanded_opt = self.expand_non_deferred_for_font(
@@ -1207,7 +1209,7 @@ impl<'a> CustomResolver<'a> {
             } else {
                 self.resolve_unset_value(id, def.as_ref(), Some(calc), Some(color_ctx))?
             };
-            self.insert_state_unchecked(id, SlotState::Done(fb));
+            self.insert_state(id, SlotState::Done(fb))?;
         }
         self.re_reduce_dirty_set(&cycle_members, calc, color_ctx, false)?;
         Ok(true)

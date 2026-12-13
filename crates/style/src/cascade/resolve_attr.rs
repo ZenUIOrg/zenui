@@ -12,8 +12,8 @@ use super::property_syntax::matches_public_syntax_runtime;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver};
 use super::resolve_var::{
-    SubstitutedText, TokenSafeWriter, escape_css_string_literal, find_matching_paren,
-    has_real_var_or_attr_token, split_var_args, substitute_resolved_vars_with_attrs,
+    SubstitutedText, TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token,
+    split_var_args, substitute_resolved_vars_with_attrs, try_escape_css_string_literal_bounded,
 };
 use super::sheet::PropertySyntax;
 
@@ -354,9 +354,12 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
     match kind {
         AttrKind::Legacy => {
             if let Some(attr_val) = present {
-                return Ok(StandardAttrOutcome::Present(escape_css_string_literal(
-                    attr_val,
-                )));
+                let escaped =
+                    try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                        .ok_or_else(|| ResolveError::EvalDepthExceeded {
+                            property: "attr()".to_owned(),
+                        })?;
+                return Ok(StandardAttrOutcome::Present(escaped));
             }
             Ok(match fallback_raw {
                 Some("") => StandardAttrOutcome::EmptyFallback,
@@ -366,9 +369,12 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
         }
         AttrKind::RawString => {
             if let Some(attr_val) = present {
-                return Ok(StandardAttrOutcome::Present(escape_css_string_literal(
-                    attr_val,
-                )));
+                let escaped =
+                    try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                        .ok_or_else(|| ResolveError::EvalDepthExceeded {
+                            property: "attr()".to_owned(),
+                        })?;
+                return Ok(StandardAttrOutcome::Present(escaped));
             }
             Ok(take_fallback(fallback_raw))
         }
@@ -399,6 +405,11 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
                 return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
             }
             let trimmed = attr_val.trim();
+            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+                return Err(ResolveError::EvalDepthExceeded {
+                    property: "attr()".to_owned(),
+                });
+            }
             if validate_declaration_value_str(trimmed, false, true).is_err() {
                 return Ok(take_fallback(fallback_raw));
             }
@@ -474,7 +485,7 @@ fn substitute_inside_attr_custom(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> Result<CustomInnerSub, ResolveError> {
-    if depth > MAX_VAR_DEPTH {
+    if depth > MAX_VAR_DEPTH || input.len() > MAX_VAR_EXPANDED_BYTES {
         return Err(ResolveError::EvalDepthExceeded {
             property: "attr()".to_owned(),
         });
@@ -748,8 +759,13 @@ fn eval_attr_in_custom_step_inner(
     match kind {
         AttrKind::Legacy => {
             if let Some(attr_val) = present {
+                let escaped =
+                    try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                        .ok_or_else(|| ResolveError::EvalDepthExceeded {
+                            property: "attr()".to_owned(),
+                        })?;
                 return Ok(CustomInnerAttr::Resolved {
-                    value: escape_css_string_literal(attr_val),
+                    value: escaped,
                     attr_tainted: true,
                 });
             }
@@ -772,8 +788,13 @@ fn eval_attr_in_custom_step_inner(
         }
         AttrKind::RawString => {
             if let Some(attr_val) = present {
+                let escaped =
+                    try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                        .ok_or_else(|| ResolveError::EvalDepthExceeded {
+                            property: "attr()".to_owned(),
+                        })?;
                 return Ok(CustomInnerAttr::Resolved {
-                    value: escape_css_string_literal(attr_val),
+                    value: escaped,
                     attr_tainted: true,
                 });
             }
@@ -857,6 +878,11 @@ fn eval_attr_in_custom_step_inner(
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
             let trimmed = attr_val.trim();
+            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+                return Err(ResolveError::EvalDepthExceeded {
+                    property: "attr()".to_owned(),
+                });
+            }
             if validate_declaration_value_str(trimmed, false, true).is_err() {
                 return eval_custom_attr_fallback(
                     fallback_raw,
@@ -1012,6 +1038,9 @@ pub(crate) fn probe_attr_type_syntax_active(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> AttrActiveProbe {
+    if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+        return AttrActiveProbe::Succeeded;
+    }
     let sub_text = if has_real_var_or_attr_token(trimmed) {
         active_attrs.push(attr_name.to_owned());
         let res = substitute_inside_attr_custom(

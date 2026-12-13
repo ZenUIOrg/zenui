@@ -5,9 +5,10 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
-    eval_angle_deg_f64, eval_css_qty, eval_length_px, eval_px_percent_lp, format_css_number,
-    format_css_px, format_length_percentage, make_percent_lp,
+    CalcContext, EvalQty, clamp_css_percent, css_clamp_f64, css_clamp_non_neg_unbounded,
+    css_saturate_i32, eval_angle_deg_f64, eval_css_qty, eval_length_px, eval_px_percent_lp,
+    format_css_number, format_css_px, format_length_percentage, format_px_percent_text,
+    make_percent_lp,
 };
 use super::color_eval::ColorEvalCtx;
 use super::computed::{
@@ -24,7 +25,7 @@ use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{
-    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
+    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPx, LengthPercentage,
     LengthPercentageOrAuto, MathF64, MathLengthId, SizeValue,
 };
 
@@ -86,6 +87,45 @@ pub(crate) fn eval_lp(
             };
             let lp = MathLengthId::try_intern(final_node).map(LengthPercentage::Math)?;
             Some((lp, format_length_percentage(lp)))
+        }
+        _ => None,
+    }
+}
+
+/// 零驻留格式化 `<length-percentage>`（与 [`eval_lp`] 文本完全一致，但不向 `MATH_LENGTHS` 驻留句柄）。
+pub(crate) fn format_lp_text(
+    value: &CssValue,
+    ctx: &CalcContext,
+    non_negative: bool,
+) -> Option<String> {
+    let is_calc = matches!(value, CssValue::Calc(_));
+    let q = eval_css_qty(value, ctx)?;
+    match q {
+        EvalQty::Px(px) => {
+            if non_negative && px < 0.0 && !is_calc {
+                return None;
+            }
+            let v = if non_negative { px.max(0.0) } else { px };
+            Some(format_css_px(v))
+        }
+        EvalQty::Number(0.0) if !is_calc => Some("0px".to_owned()),
+        EvalQty::Percent(pct) => {
+            if non_negative && pct < 0.0 && !is_calc {
+                return None;
+            }
+            Some(format!(
+                "{}%",
+                format_css_number(clamp_css_percent(pct, non_negative))
+            ))
+        }
+        EvalQty::PxPercent { px, pct } => Some(format_px_percent_text(px, pct, non_negative)),
+        EvalQty::DeferredMath(node) => {
+            let final_node = if non_negative {
+                DeferredMathNode::ClampNonNegative(Box::new(node))
+            } else {
+                node
+            };
+            Some(final_node.to_css_string())
         }
         _ => None,
     }
@@ -803,10 +843,7 @@ pub(crate) fn eval_rotate(
 }
 
 pub(crate) fn eval_transform_text(value: &CssValue, ctx: &CalcContext) -> String {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
-        return "none".to_owned();
-    }
-    format_value_with_lengths(value, ctx)
+    super::resolve_format_fx::format_transform_list(value, ctx)
 }
 
 pub(crate) fn eval_transform_origin(
@@ -1282,16 +1319,7 @@ pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> 
         CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(value, ctx) {
             Some(EvalQty::Px(px)) => format_css_px(px),
             Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
-            Some(EvalQty::PxPercent { px, pct }) => {
-                if px.abs() < 1e-9 {
-                    format!("{}%", format_css_number(pct))
-                } else {
-                    format_length_percentage(LengthPercentage::Calc {
-                        percent: FixedPercent::from_f64_percent(pct),
-                        px: FixedPx::from_f64_px(px),
-                    })
-                }
-            }
+            Some(EvalQty::PxPercent { px, pct }) => format_px_percent_text(px, pct, false),
             Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
             Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
             Some(EvalQty::Number(n)) => format_css_number(n),

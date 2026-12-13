@@ -735,3 +735,82 @@ fn negated_and_malformed_arbitrary_at_rules_degrade_to_dead_branches_and_contain
         LengthPercentage::Px(FixedPx::from_px_i32(16))
     );
 }
+
+#[test]
+fn lowered_declarations_isolate_comment_hidden_braces_prevent_rule_injection_and_skip_invalid_conflicts()
+ {
+    let env = Environment::full_cascade();
+
+    // 1. 注释隐藏花括号不得逃逸注入全局规则、`@property` 或通用 `!important` 规则（含 checked FULL_CASCADE）。
+    let injection_candidates = [
+        r#"[color:red/*"*/}div{padding-top:99px}.x{/*"*/]"#,
+        r#"[color:red/*"*/}@property_--p{syntax:"<color>";inherits:false;initial-value:rgb(1,2,3)}.x{/*"*/]"#,
+        r#"[color/*"*/}div{padding-top:99px}.x{/*"*/:red]"#,
+        r#"p-[10px/*"*/}div{padding-top:99px}.x{/*"*/]"#,
+        r#"p-[length:4px/*"*/}*{color:rgb(255,0,0)_!important}.x{/*"*/]"#,
+    ];
+    for cls in injection_candidates {
+        let mut ds = DesignSystem::new();
+        let lowered = ds
+            .lower_candidates(&[cls])
+            .expect("isolated lowering must not abort");
+        assert_eq!(
+            lowered.sheet.rule_count(),
+            0,
+            "injected candidate `{cls}` must produce 0 rules"
+        );
+        let layers = StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        };
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value("padding-top"), "0px");
+        assert_eq!(tr.computed_value("color"), "rgb(0, 0, 0)");
+
+        let mut ds_checked = DesignSystem::new();
+        let checked = ds_checked
+            .lower_candidates_checked(&[cls], CapabilityMatrix::FULL_CASCADE)
+            .expect("FULL_CASCADE checked lowering must not abort");
+        assert_eq!(checked.sheet.rule_count(), 0);
+    }
+
+    // 2. 单个注释隐藏孤立花括号的畸形候选不得中止同批其余合法候选（如 `p-4`）。
+    let mut ds_batch = DesignSystem::new();
+    let batch = ds_batch
+        .lower_candidates(&[r#"[color:/*"*/}/*"*/]"#, "p-4"])
+        .expect("malformed sibling must not abort valid p-4");
+    assert_eq!(batch.sheet.rule_count(), 1);
+    let batch_layers = StyleLayers {
+        utilities: &[&batch.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let batch_env = tailwind_theme_env(Environment::full_cascade());
+    let tr_batch = Resolve::resolve_layers_with_trace(
+        &batch_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("p-4")),
+        &Inherited::root(&batch_env),
+        None,
+        &batch_env,
+    )
+    .unwrap();
+    assert_eq!(tr_batch.computed_value("padding-top"), "16px");
+
+    // 3. 被构表期过滤掉的无效字面量声明（如 `p-[bogus]`）不得与合法 `p-4` 产生误报类冲突告警。
+    let mut ds_conflict = DesignSystem::new();
+    let lowered_conflict = ds_conflict
+        .lower_candidates(&["p-[bogus]", "p-4"])
+        .expect("lowering invalid literal alongside valid candidate must succeed");
+    assert_eq!(lowered_conflict.sheet.rule_count(), 1);
+    assert!(
+        lowered_conflict.conflicts.is_empty(),
+        "dropped invalid declaration must not emit conflict warning: {:?}",
+        lowered_conflict.conflicts
+    );
+}

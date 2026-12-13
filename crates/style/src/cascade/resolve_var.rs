@@ -10,7 +10,7 @@ use super::calc_eval::format_css_px;
 use super::computed::Inherited;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::resolve_facts_direction_hint;
-use super::property::{CustomPropId, PropertyId};
+use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve::{
     MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate,
 };
@@ -470,19 +470,25 @@ pub(crate) struct TokenSafeWriter {
     out: String,
     last_emitted: Option<CssToken>,
     tainted_spans: Vec<(usize, usize)>,
+    overflowed: bool,
 }
 
 impl TokenSafeWriter {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
-            out: String::with_capacity(cap),
+            out: String::with_capacity(cap.min(MAX_VAR_EXPANDED_BYTES)),
             last_emitted: None,
             tainted_spans: Vec::new(),
+            overflowed: false,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.out.len()
+        if self.overflowed {
+            MAX_VAR_EXPANDED_BYTES + 1
+        } else {
+            self.out.len()
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -501,9 +507,25 @@ impl TokenSafeWriter {
     }
 
     pub(crate) fn push_literal(&mut self, tok: &CssToken, slice: &str) {
-        if let Some(prev) = &self.last_emitted
-            && needs_css_comment_separator(prev, tok)
+        if self.overflowed {
+            return;
+        }
+        let sep_len = usize::from(
+            self.last_emitted
+                .as_ref()
+                .is_some_and(|prev| needs_css_comment_separator(prev, tok)),
+        ) * 4;
+        if self
+            .out
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(slice.len())
+            > MAX_VAR_EXPANDED_BYTES
         {
+            self.overflowed = true;
+            return;
+        }
+        if sep_len > 0 {
             self.out.push_str("/**/");
         }
         self.out.push_str(slice);
@@ -519,6 +541,11 @@ impl TokenSafeWriter {
     }
 
     pub(crate) fn push_substituted_with_spans(&mut self, sub: &SubstitutedText) {
+        if self.overflowed || self.out.len().saturating_add(sub.text.len()) > MAX_VAR_EXPANDED_BYTES
+        {
+            self.overflowed = true;
+            return;
+        }
         let Ok(ts) = tokenize(&sub.text) else {
             let shift = self.out.len();
             self.out.push_str(&sub.text);
@@ -531,9 +558,22 @@ impl TokenSafeWriter {
         if ts.is_empty() {
             return;
         }
-        if let Some(prev) = &self.last_emitted
-            && needs_css_comment_separator(prev, &ts[0].token)
+        let needs_sep = self
+            .last_emitted
+            .as_ref()
+            .is_some_and(|prev| needs_css_comment_separator(prev, &ts[0].token));
+        if needs_sep
+            && self
+                .out
+                .len()
+                .saturating_add(4)
+                .saturating_add(sub.text.len())
+                > MAX_VAR_EXPANDED_BYTES
         {
+            self.overflowed = true;
+            return;
+        }
+        if needs_sep {
             self.out.push_str("/**/");
         }
         let shift = self.out.len();
@@ -545,6 +585,12 @@ impl TokenSafeWriter {
     }
 
     fn push_substituted_inner(&mut self, replacement: &str, tainted: bool) {
+        if self.overflowed
+            || self.out.len().saturating_add(replacement.len()) > MAX_VAR_EXPANDED_BYTES
+        {
+            self.overflowed = true;
+            return;
+        }
         let Ok(ts) = tokenize(replacement) else {
             let start = self.out.len();
             self.out.push_str(replacement);
@@ -558,9 +604,22 @@ impl TokenSafeWriter {
             // 空代换（如 `--e: ;`）绝不清空 `last_emitted`，确保两侧记号仍接受黏连检查。
             return;
         }
-        if let Some(prev) = &self.last_emitted
-            && needs_css_comment_separator(prev, &ts[0].token)
+        let needs_sep = self
+            .last_emitted
+            .as_ref()
+            .is_some_and(|prev| needs_css_comment_separator(prev, &ts[0].token));
+        if needs_sep
+            && self
+                .out
+                .len()
+                .saturating_add(4)
+                .saturating_add(replacement.len())
+                > MAX_VAR_EXPANDED_BYTES
         {
+            self.overflowed = true;
+            return;
+        }
+        if needs_sep {
             self.out.push_str("/**/");
         }
         let start = self.out.len();
@@ -675,6 +734,42 @@ pub(crate) fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
     out
 }
 
+/// 在字节预算内将文本转义为 CSS 双引号字符串字面量；超限时在分配前/分配中立即返回 `None`，
+/// 防止超大属性值或控制字符 6× 膨胀在触发 `MAX_VAR_EXPANDED_BYTES` 之前造成堆内存放大。
+pub(crate) fn try_escape_css_string_literal_bounded(s: &str, max_bytes: usize) -> Option<String> {
+    use std::fmt::Write as _;
+    if s.len().saturating_add(2) > max_bytes {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len().saturating_add(2).min(max_bytes));
+    out.push('"');
+    let mut scratch = String::with_capacity(8);
+    for ch in s.chars() {
+        let needed = match ch {
+            '\\' | '"' => 2,
+            '\0' => 6,
+            '\x01'..='\x1F' | '\x7F' => {
+                scratch.clear();
+                let _ = write!(scratch, "\\{:x} ", ch as u32);
+                scratch.len()
+            }
+            other => other.len_utf8(),
+        };
+        if out.len().saturating_add(needed).saturating_add(1) > max_bytes {
+            return None;
+        }
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\fffd "),
+            '\x01'..='\x1F' | '\x7F' => out.push_str(&scratch),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
 /// 转义任意文本为合法 CSS 双引号字符串字面量（按 CSSOM 字符串序列化转义全部 ASCII 控制字符、`\`、`"` 与 `\0`）。
 pub(crate) fn escape_css_string_literal(s: &str) -> String {
     use std::fmt::Write as _;
@@ -764,13 +859,16 @@ pub(crate) fn resolve_direction(
 
     let mut chosen: Option<(usize, CssValue, bool)> = None;
     let mut reverted_past_author = false;
+    let mut max_ll: Option<u32> = None;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+            continue;
+        }
         if let Value::Wide(kw) = cand.decl.value {
             match kw.to_css() {
                 CssWideKeyword::RevertLayer => {
-                    let win_ll = cand.logical_layer;
-                    active.retain(|&i| cands[i].logical_layer < win_ll);
+                    max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
@@ -795,17 +893,29 @@ pub(crate) fn resolve_direction(
             match substitute_resolved_vars_checked(&raw, custom, facts, env.strict_theme_tokens, 0)?
             {
                 Some(sub) => match reparse_substituted_value("direction", &sub.text) {
-                    Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
-                        let win_ll = cand.logical_layer;
-                        active.retain(|&i| cands[i].logical_layer < win_ll);
-                        continue;
+                    Some(parsed_val)
+                        if env
+                            .capability
+                            .check_substituted_property_value(
+                                StandardProperty::Direction,
+                                &parsed_val,
+                                &sub.text,
+                            )
+                            .is_ok() =>
+                    {
+                        match parsed_val {
+                            CssValue::Wide(CssWideKeyword::RevertLayer) => {
+                                max_ll = Some(cand.logical_layer);
+                                continue;
+                            }
+                            CssValue::Wide(CssWideKeyword::Revert) => {
+                                reverted_past_author = true;
+                                break;
+                            }
+                            other => (other, false),
+                        }
                     }
-                    Some(CssValue::Wide(CssWideKeyword::Revert)) => {
-                        reverted_past_author = true;
-                        break;
-                    }
-                    Some(parsed_val) => (parsed_val, false),
-                    None => (CssValue::Wide(CssWideKeyword::Inherit), true),
+                    _ => (CssValue::Wide(CssWideKeyword::Inherit), true),
                 },
                 None => (CssValue::Wide(CssWideKeyword::Inherit), true),
             }
@@ -930,6 +1040,11 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
     remaining_steps: &mut usize,
 ) -> Result<StandardSubOutcome, ResolveError> {
     if depth > MAX_VAR_DEPTH {
+        return Err(ResolveError::EvalDepthExceeded {
+            property: input.chars().take(64).collect(),
+        });
+    }
+    if input.len() > MAX_VAR_EXPANDED_BYTES {
         return Err(ResolveError::EvalDepthExceeded {
             property: input.chars().take(64).collect(),
         });

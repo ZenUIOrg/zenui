@@ -23,7 +23,7 @@ fn px(v: i32) -> FixedPx {
 }
 
 #[test]
-fn attr_tainted_url_security_matches_chrome_158() {
+fn attr_tainted_url_security_and_shorthand_fail_closed() {
     let env = Environment::full_cascade();
 
     // 1. `attr()` 产出 `<url>` 在消费属性上为 IACVT（绝不退回 `attr()` 自身回退）。
@@ -335,6 +335,8 @@ fn attr_tainted_url_security_matches_chrome_158() {
         &env,
     );
     assert_eq!(tr_all_url_props.computed_value("list-style-image"), "none");
+    // W3C CSS Values 5 fail-closed 契约：简写中含 `attr()` 污染 `<url>` 时整条简写原子 IACVT
+    //（`list-style-position` 一并回退至 `outside`，有意严于 Blink 局部保留子长手的行为）。
     assert_eq!(
         tr_all_url_props.computed_value("list-style-position"),
         "outside"

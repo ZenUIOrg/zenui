@@ -42,6 +42,10 @@ use super::resolve_apply_fx::{
 };
 use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
+use super::resolve_format_fx::{
+    format_animation_range, format_animation_timeline, format_clip_path, format_contain_value,
+    format_keyword_value, format_vertical_align,
+};
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
     CascadeDirection, FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
@@ -765,7 +769,7 @@ pub(crate) fn apply_typography_and_effects(
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
                 return Ok(None);
             }
-            let txt = format_value_with_lengths(value, calc_ctx);
+            let txt = format_clip_path(value, calc_ctx);
             effects_mut(style).clip_path = (txt != "none").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
@@ -1243,7 +1247,7 @@ pub(crate) fn apply_typography_and_effects(
                 if !is_calc && n < 1 {
                     return Ok(None);
                 }
-                n.max(1).to_string()
+                n.clamp(1, i32::from(u16::MAX)).to_string()
             } else {
                 return Ok(None);
             };
@@ -1320,6 +1324,79 @@ pub(crate) fn apply_typography_and_effects(
             AppliedOutcome {
                 color: None,
                 css_text: txt,
+            }
+        }
+        P::VerticalAlign => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_vertical_align(value, calc_ctx),
+            }
+        }
+        P::AnimationTimeline => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_animation_timeline(value, calc_ctx),
+            }
+        }
+        P::AnimationRangeStart | P::AnimationRangeEnd => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_animation_range(value, calc_ctx, prop == P::AnimationRangeEnd),
+            }
+        }
+        P::Contain => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_contain_value(value),
+            }
+        }
+        P::MaskRepeat => {
+            let Some((_, txt)) = eval_background_repeat_list(value) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
+        P::Appearance
+        | P::BorderCollapse
+        | P::BoxDecorationBreak
+        | P::BreakAfter
+        | P::BreakBefore
+        | P::BreakInside
+        | P::CaptionSide
+        | P::ColumnWrap
+        | P::FieldSizing
+        | P::MaskClip
+        | P::MaskComposite
+        | P::MaskMode
+        | P::MaskOrigin
+        | P::MaskType
+        | P::ScrollbarGutter
+        | P::ScrollBehavior
+        | P::ScrollSnapStop
+        | P::TableLayout
+        | P::TransitionBehavior
+        | P::WebkitBoxOrient => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
+            AppliedOutcome {
+                color: None,
+                css_text: format_keyword_value(value),
             }
         }
         _ => {

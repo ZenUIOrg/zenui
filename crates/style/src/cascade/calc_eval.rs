@@ -1266,6 +1266,60 @@ pub(crate) fn eval_px_percent_lp(
     (lp, format_length_percentage(lp))
 }
 
+/// 将 `(px, pct)` 线性长度百分比直接格式化为 CSS 计算值字符串，绝不向全局 `MATH_LENGTHS` 驻留。
+pub(crate) fn format_px_percent_text(px: f64, pct: f64, non_negative: bool) -> String {
+    if px.is_nan() || pct.is_nan() {
+        return "0%".to_owned();
+    }
+    if px.abs() < 1e-9 {
+        let c = clamp_css_percent(pct, non_negative);
+        return format!("{}%", format_css_number(c));
+    }
+    let clamped_pct = clamp_css_percent(pct, false);
+    let max_px = f64::from(super::types::MAX_CSS_PX_VALUE);
+    let clamped_px = if px.is_infinite() {
+        if px.is_sign_positive() {
+            max_px
+        } else {
+            -max_px
+        }
+    } else {
+        px.clamp(-max_px, max_px)
+    };
+    let needs_non_neg = non_negative && (clamped_px < 0.0 || clamped_pct < 0.0);
+    if clamped_pct.abs() > 214_748.0 {
+        let pct_node = DeferredMathNode::PercentExact(MathF64::from_f64(clamped_pct));
+        let linear = if clamped_px < 0.0 {
+            DeferredMathNode::Sub(
+                Box::new(pct_node),
+                Box::new(DeferredMathNode::Px(FixedPx::from_f64_px(-clamped_px))),
+            )
+        } else {
+            DeferredMathNode::Add(
+                Box::new(pct_node),
+                Box::new(DeferredMathNode::Px(FixedPx::from_f64_px(clamped_px))),
+            )
+        };
+        let node = if needs_non_neg {
+            DeferredMathNode::ClampNonNegative(Box::new(linear))
+        } else {
+            linear
+        };
+        return node.to_css_string();
+    }
+    if needs_non_neg {
+        let linear = DeferredMathNode::Linear {
+            percent: FixedPercent::from_f64_percent(clamped_pct),
+            px: FixedPx::from_f64_px(clamped_px),
+        };
+        return DeferredMathNode::ClampNonNegative(Box::new(linear)).to_css_string();
+    }
+    format_length_percentage(LengthPercentage::Calc {
+        percent: FixedPercent::from_f64_percent(clamped_pct),
+        px: FixedPx::from_f64_px(clamped_px),
+    })
+}
+
 /// 将计算像素值按浏览器规范格式化（例如 `16px`、`0.4px`、`3.35544e+07px`）。
 pub(crate) fn format_css_px(px: f64) -> String {
     let clamped = if px.is_nan() {

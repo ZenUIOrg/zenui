@@ -71,6 +71,7 @@ pub(crate) struct CustomResolver<'a> {
     total_state_bytes: usize,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
     winner_layers: BTreeMap<CustomPropId, u32>,
+    sorted_custom_order: BTreeMap<CustomPropId, Vec<usize>>,
     theme_revert_depth: BTreeMap<CustomPropId, usize>,
     /// 每个参与求值的自定义属性当前的原始胜出源文本与来源/污点元数据（回退为空/关键字/破环时移除）。
     pub(super) winning_source_raw: BTreeMap<CustomPropId, WinningSource>,
@@ -119,6 +120,7 @@ impl<'a> CustomResolver<'a> {
             total_state_bytes: 0,
             winners: BTreeMap::new(),
             winner_layers: BTreeMap::new(),
+            sorted_custom_order: BTreeMap::new(),
             theme_revert_depth: BTreeMap::new(),
             winning_source_raw: BTreeMap::new(),
             cycle_broken: BTreeSet::new(),
@@ -150,32 +152,19 @@ impl<'a> CustomResolver<'a> {
         state: SlotState,
     ) -> Result<(), ResolveError> {
         let added = Self::slot_byte_len(&state);
-        let removed = self
-            .states
-            .insert(id, state)
-            .map_or(0, |old| Self::slot_byte_len(&old));
-        self.total_state_bytes = self
+        let removed = self.states.get(&id).map_or(0, Self::slot_byte_len);
+        let next_total = self
             .total_state_bytes
             .saturating_sub(removed)
             .saturating_add(added);
-        if self.total_state_bytes > MAX_ELEMENT_CUSTOM_PROP_BYTES {
+        if next_total > MAX_ELEMENT_CUSTOM_PROP_BYTES {
             return Err(ResolveError::EvalDepthExceeded {
                 property: id.as_str().to_owned(),
             });
         }
+        self.states.insert(id, state);
+        self.total_state_bytes = next_total;
         Ok(())
-    }
-
-    pub(super) fn insert_state_unchecked(&mut self, id: CustomPropId, state: SlotState) {
-        let added = Self::slot_byte_len(&state);
-        let removed = self
-            .states
-            .insert(id, state)
-            .map_or(0, |old| Self::slot_byte_len(&old));
-        self.total_state_bytes = self
-            .total_state_bytes
-            .saturating_sub(removed)
-            .saturating_add(added);
     }
 
     pub(super) fn needs_text_scale_track(&self) -> bool {
@@ -522,27 +511,53 @@ impl<'a> CustomResolver<'a> {
         override_color: Option<&ColorEvalCtx>,
     ) -> Result<(), ResolveError> {
         let def = self.prop_defs.get(&id).cloned();
-        let filtered: Vec<RawCandidate> = self
-            .raw_custom
-            .get(&id)
-            .map(|list| {
-                list.iter()
-                    .filter(|c| max_ll_exclusive.is_none_or(|lim| c.logical_layer < lim))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (win_idx, reverted_past_author) = select_custom_winner_index(&filtered);
+        let (winner_info, reverted_past_author) = if let Some(list) = self.raw_custom.get(&id) {
+            let order = self.sorted_custom_order.entry(id).or_insert_with(|| {
+                let mut indices: Vec<usize> = (0..list.len()).collect();
+                indices.sort_by_key(|&i| list[i].key);
+                indices
+            });
+            let mut max_ll = max_ll_exclusive;
+            let mut found = None;
+            let mut reverted = false;
+            while let Some(idx) = order.pop() {
+                let cand = &list[idx];
+                if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+                    continue;
+                }
+                match cand.decl.value {
+                    Value::Wide(kw) => match kw.to_css() {
+                        CssWideKeyword::RevertLayer => {
+                            max_ll = Some(cand.logical_layer);
+                        }
+                        CssWideKeyword::Revert => {
+                            order.clear();
+                            reverted = true;
+                            break;
+                        }
+                        _ => {
+                            found = Some((cand.label.clone(), cand.logical_layer, cand.decl.value));
+                            break;
+                        }
+                    },
+                    _ => {
+                        found = Some((cand.label.clone(), cand.logical_layer, cand.decl.value));
+                        break;
+                    }
+                }
+            }
+            (found, reverted)
+        } else {
+            (None, false)
+        };
 
         let mut iacvt = false;
         self.missing_theme_causes.remove(&id);
         self.clear_deferred(id);
-        let state = if let Some(idx) = win_idx {
-            let winner = &filtered[idx];
-            let winner_lbl = winner.label.clone();
-            self.winner_layers.insert(id, winner.logical_layer);
+        let state = if let Some((winner_lbl, winner_ll, winner_val)) = winner_info {
+            self.winner_layers.insert(id, winner_ll);
             self.set_winner_trace(id, winner_lbl, false);
-            match winner.decl.value {
+            match winner_val {
                 Value::Wide(kw) => {
                     self.winning_source_raw.remove(&id);
                     let val = match kw.to_css() {
@@ -584,14 +599,10 @@ impl<'a> CustomResolver<'a> {
                     }
                 }
                 _ => {
-                    let orig_raw = winner
-                        .decl
-                        .value
+                    let orig_raw = winner_val
                         .author_custom_text()
-                        .or_else(|| winner.decl.value.raw_var_text())
-                        .unwrap_or_else(|| {
-                            serialize_css_value_raw(&winner.decl.value.to_css_value())
-                        });
+                        .or_else(|| winner_val.raw_var_text())
+                        .unwrap_or_else(|| serialize_css_value_raw(&winner_val.to_css_value()));
                     if validate_declaration_value_str(&orig_raw, false, true).is_err() {
                         self.winning_source_raw.remove(&id);
                         iacvt = true;
@@ -1083,8 +1094,7 @@ impl<'a> CustomResolver<'a> {
         if let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
         }
-        self.insert_state_unchecked(id, SlotState::Done(fallback));
-        Ok(())
+        self.insert_state(id, SlotState::Done(fallback))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1399,30 +1409,6 @@ impl<'a> CustomResolver<'a> {
             None => VarLookup::Missing(name.to_owned()),
         }
     }
-}
-
-fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
-    if items.is_empty() {
-        return (None, false);
-    }
-    let mut active: Vec<usize> = (0..items.len()).collect();
-    active.sort_by_key(|&i| items[i].key);
-    while let Some(idx) = active.pop() {
-        match items[idx].decl.value {
-            Value::Wide(kw) => match kw.to_css() {
-                CssWideKeyword::RevertLayer => {
-                    let win_ll = items[idx].logical_layer;
-                    active.retain(|&i| items[i].logical_layer < win_ll);
-                }
-                CssWideKeyword::Revert => {
-                    return (None, true);
-                }
-                _ => return (Some(idx), false),
-            },
-            _ => return (Some(idx), false),
-        }
-    }
-    (None, false)
 }
 
 enum StepOutcome {

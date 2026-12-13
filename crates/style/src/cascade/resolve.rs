@@ -922,16 +922,19 @@ fn winning_candidate_var_raw(
     let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
+    let mut max_ll: Option<u32> = None;
 
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+            continue;
+        }
         match &cand.expanded {
             ExpandedDecl::Direct {
                 value: CssValue::Wide(CssWideKeyword::RevertLayer),
                 ..
             } => {
-                let win_ll = cand.logical_layer;
-                active.retain(|&i| cands[i].logical_layer < win_ll);
+                max_ll = Some(cand.logical_layer);
                 continue;
             }
             ExpandedDecl::Direct {
@@ -956,8 +959,7 @@ fn winning_candidate_var_raw(
                 {
                     match reparse_substituted_value(target_prop.css_name(), &sub.text) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
-                            let win_ll = cand.logical_layer;
-                            active.retain(|&i| cands[i].logical_layer < win_ll);
+                            max_ll = Some(cand.logical_layer);
                             continue;
                         }
                         Some(CssValue::Wide(CssWideKeyword::Revert)) => {
@@ -990,8 +992,7 @@ fn winning_candidate_var_raw(
                 {
                     match val {
                         CssValue::Wide(CssWideKeyword::RevertLayer) => {
-                            let win_ll = cand.logical_layer;
-                            active.retain(|&i| cands[i].logical_layer < win_ll);
+                            max_ll = Some(cand.logical_layer);
                             continue;
                         }
                         CssValue::Wide(CssWideKeyword::Revert) => {
@@ -1040,8 +1041,12 @@ fn eval_physical_slot(
     active.sort_by_key(|&i| cands[i].key);
 
     let mut chosen: Option<(usize, Option<CssValue>)> = None;
+    let mut max_ll: Option<u32> = None;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
+            continue;
+        }
         if let ExpandedDecl::Direct {
             value: CssValue::Wide(kw),
             ..
@@ -1049,8 +1054,7 @@ fn eval_physical_slot(
         {
             match kw {
                 CssWideKeyword::RevertLayer => {
-                    let win_ll = cand.logical_layer;
-                    active.retain(|&i| cands[i].logical_layer < win_ll);
+                    max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
@@ -1153,8 +1157,7 @@ fn eval_physical_slot(
             }
         };
         if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
-            let win_ll = cand.logical_layer;
-            active.retain(|&i| cands[i].logical_layer < win_ll);
+            max_ll = Some(cand.logical_layer);
             continue;
         }
         if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {

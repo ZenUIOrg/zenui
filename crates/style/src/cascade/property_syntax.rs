@@ -11,7 +11,7 @@ use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_percent, css_saturate_i32, eval_css_qty, eval_length_px,
-    eval_px_percent_lp, format_css_number, format_css_px,
+    format_css_number, format_css_px, format_px_percent_text,
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
@@ -1150,7 +1150,7 @@ fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Op
                     Some(EvalQty::Percent(p)) => {
                         format!("{}%", format_css_number(clamp_css_percent(p, false)))
                     }
-                    Some(EvalQty::PxPercent { px, pct }) => eval_px_percent_lp(px, pct, false).1,
+                    Some(EvalQty::PxPercent { px, pct }) => format_px_percent_text(px, pct, false),
                     Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
                     Some(EvalQty::Number(n)) => format_css_number(n),
                     _ => serialize_css_value_raw(arg),
@@ -1293,7 +1293,7 @@ fn format_validated_leaf_syntax(
                     "{}%",
                     format_css_number(clamp_css_percent(p, false))
                 )),
-                EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp(px, pct, false).1),
+                EvalQty::PxPercent { px, pct } => Some(format_px_percent_text(px, pct, false)),
                 EvalQty::DeferredMath(node) => Some(node.to_css_string()),
                 _ => None,
             }

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_f64, eval_angle_percentage_qty, eval_css_qty, eval_length_px,
-    format_css_number, format_css_px, format_length_percentage,
+    CalcContext, EvalQty, clamp_css_percent, css_clamp_f64, eval_angle_percentage_qty,
+    eval_css_qty, eval_length_px, format_css_number, format_css_px, format_length_percentage,
+    format_px_percent_text,
 };
 use super::capability_calc::{is_resolution_unit, space_items};
 use super::capability_images::{
@@ -18,7 +19,7 @@ use super::computed::{
     BackgroundAttachmentVal, BackgroundBoxVal, BackgroundRepeatVal, BlendModeVal, CursorVal,
     FontStyleVal,
 };
-use super::resolve_apply_eval::eval_lp;
+use super::resolve_apply_eval::{eval_lp, format_lp_text};
 use super::resolve_current_color::single_color_current_color_template;
 use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
@@ -415,7 +416,7 @@ fn format_gradient_prelude(
                         }
                         _ => radii.push(lower),
                     }
-                } else if let Some((_, txt)) = eval_lp(item, ctx, true) {
+                } else if let Some(txt) = format_lp_text(item, ctx, true) {
                     radii.push(txt);
                 } else {
                     radii.push(serialize_css_value_raw(item).to_ascii_lowercase());
@@ -438,9 +439,9 @@ fn format_gradient_prelude(
         }
         if let Some(pos) = pos_part
             && let Some((x_val, y_val)) = normalize_position_strict(pos)
-            && let (Some((_, xt)), Some((_, yt))) = (
-                eval_single_bg_position_axis(&x_val, ctx, true),
-                eval_single_bg_position_axis(&y_val, ctx, false),
+            && let (Some(xt), Some(yt)) = (
+                format_single_bg_position_axis(&x_val, ctx, true),
+                format_single_bg_position_axis(&y_val, ctx, false),
             )
             && !(xt == "50%" && yt == "50%")
         {
@@ -478,7 +479,7 @@ fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -
             _ => None,
         }
     } else {
-        eval_lp(pos, ctx, false).map(|(_, txt)| txt)
+        format_lp_text(pos, ctx, false)
     }
 }
 
@@ -518,6 +519,72 @@ fn format_gradient_stop(
     let out = format!("{}{pos_suffix}", color.to_css_string());
     let tmpl = color_tmpl.map(|ct| format!("{ct}{pos_suffix}"));
     Some((out, tmpl, is_legacy))
+}
+
+/// 零驻留格式化单轴 `<position>` 分量（供渐变 `at`、`object-position`、`mask-position` 与 `clip-path` 复用）。
+pub(crate) fn format_single_bg_position_axis(
+    value: &CssValue,
+    ctx: &CalcContext,
+    is_x_axis: bool,
+) -> Option<String> {
+    let parts: &[CssValue] = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let (start_kw, end_kw) = if is_x_axis {
+        ("left", "right")
+    } else {
+        ("top", "bottom")
+    };
+    match parts {
+        [CssValue::Ident(s)] => {
+            let lower = s.to_ascii_lowercase();
+            let pct = if lower == start_kw {
+                0.0
+            } else if lower == "center" {
+                50.0
+            } else if lower == end_kw {
+                100.0
+            } else {
+                return None;
+            };
+            Some(format!("{}%", format_css_number(pct)))
+        }
+        [single] => format_lp_text(single, ctx, false),
+        [CssValue::Ident(edge), offset] => {
+            let lower = edge.to_ascii_lowercase();
+            if lower == start_kw {
+                format_lp_text(offset, ctx, false)
+            } else if lower == end_kw {
+                let is_calc = matches!(offset, CssValue::Calc(_));
+                match eval_css_qty(offset, ctx)? {
+                    EvalQty::Px(v) => Some(format_px_percent_text(-v, 100.0, false)),
+                    EvalQty::Number(0.0) if !is_calc => Some("100%".to_owned()),
+                    EvalQty::Percent(p) => Some(format!(
+                        "{}%",
+                        format_css_number(clamp_css_percent(100.0 - p, false))
+                    )),
+                    EvalQty::PxPercent { px, pct } => {
+                        Some(format_px_percent_text(-px, 100.0 - pct, false))
+                    }
+                    EvalQty::DeferredMath(inner) => Some(
+                        DeferredMathNode::Sub(
+                            Box::new(DeferredMathNode::Percent(FixedPercent::HUNDRED)),
+                            Box::new(inner),
+                        )
+                        .to_css_string(),
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn eval_single_bg_position_axis(
@@ -822,8 +889,8 @@ pub(crate) fn eval_object_position_value(
         other => std::slice::from_ref(other),
     };
     let (x_val, y_val) = normalize_position_strict(items)?;
-    let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx, true)?;
-    let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx, false)?;
+    let xt = format_single_bg_position_axis(&x_val, calc_ctx, true)?;
+    let yt = format_single_bg_position_axis(&y_val, calc_ctx, false)?;
     Some(format!("{xt} {yt}"))
 }
 
@@ -1024,7 +1091,7 @@ pub(crate) fn eval_background_or_mask_size(
         if matches!(v, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
             Some("auto".to_owned())
         } else {
-            eval_lp(v, calc_ctx, true).map(|(_, txt)| txt)
+            format_lp_text(v, calc_ctx, true)
         }
     };
     let mut out = Vec::with_capacity(layers.len());
@@ -1138,8 +1205,8 @@ pub(crate) fn eval_mask_position(value: &CssValue, calc_ctx: &CalcContext) -> Op
     for layer in layers {
         let items = space_items(layer)?;
         let (x_val, y_val) = normalize_position_strict(items)?;
-        let (_, xt) = eval_single_bg_position_axis(&x_val, calc_ctx, true)?;
-        let (_, yt) = eval_single_bg_position_axis(&y_val, calc_ctx, false)?;
+        let xt = format_single_bg_position_axis(&x_val, calc_ctx, true)?;
+        let yt = format_single_bg_position_axis(&y_val, calc_ctx, false)?;
         out.push(format!("{xt} {yt}"));
     }
     Some(out.join(", "))

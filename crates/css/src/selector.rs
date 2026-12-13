@@ -86,11 +86,8 @@ impl SelectorList {
         self.collect_class_hooks_into(out, &mut seen);
     }
 
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
+    /// 复用调用方去重集合将列表中所有类选择器声明的 class hook 追加至 `out`（按首次出现去重）。
+    pub fn collect_class_hooks_into(&self, out: &mut Vec<String>, seen: &mut HashSet<String>) {
         for selector in &self.selectors {
             selector.collect_class_hooks_into(out, seen);
         }
