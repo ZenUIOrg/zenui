@@ -11,8 +11,10 @@ use crate::at_rule::{
     MediaQueryList, PropertyRule, SupportsCondition, parse_container_query, parse_keyframes_block,
     parse_media_query_list, parse_supports_condition,
 };
+use crate::at_rule_media::parse_media_query_tokens_full_cascade;
 use crate::lexer::{
-    CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
+    CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize,
+    tokenize_tolerant, tokens_to_css,
 };
 pub use crate::parser_decls::is_hard_resource_limit_error;
 use crate::parser_decls::{
@@ -297,7 +299,7 @@ pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseEr
 ///
 /// 词法非法、未闭合括号/字符串或嵌套超限时返回 [`ParseError`]。
 pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
-    let tokens = tokenize(input)?;
+    let tokens = tokenize_tolerant(input);
     parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
 }
 
@@ -311,7 +313,11 @@ pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclarat
 ///
 /// 遇到语法错误、未闭合块或不被当前 `profile` 接受的选择器/at-rule 时返回 [`ParseError`]。
 pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedSheet, ParseError> {
-    let tokens = tokenize(input)?;
+    let tokens = if profile == SelectorProfile::FullCascade {
+        tokenize_tolerant(input)
+    } else {
+        tokenize(input)?
+    };
     let mut builder = SheetBuilder::default();
     let mut pos = 0;
     let mut anon_layer_seq = 0usize;
@@ -362,7 +368,19 @@ fn parse_rule_list(
         ));
     }
     while *pos < tokens.len() {
-        crate::at_rule_tokens::skip_ws(tokens, pos);
+        if profile == SelectorProfile::FullCascade && depth == 0 {
+            while matches!(
+                tokens.get(*pos),
+                Some(SpannedToken {
+                    token: CssToken::Whitespace | CssToken::Cdo | CssToken::Cdc,
+                    ..
+                })
+            ) {
+                *pos += 1;
+            }
+        } else {
+            crate::at_rule_tokens::skip_ws(tokens, pos);
+        }
         if *pos >= tokens.len() {
             break;
         }
@@ -394,10 +412,13 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let mq = match parse_media_query_list(prelude.trim_ascii(), profile) {
-                        Ok(mq) => mq,
-                        Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
-                        Err(err) => return Err(err),
+                    let mq = if tolerant {
+                        match parse_media_query_tokens_full_cascade(prelude_tokens)? {
+                            Some(mq) => mq,
+                            None => continue,
+                        }
+                    } else {
+                        parse_media_query_list(prelude.trim_ascii(), profile)?
                     };
                     let next = conditions.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
@@ -897,14 +918,10 @@ fn parse_style_block_with_nesting(
                 continue;
             };
             let cond = match lower.as_str() {
-                "media" => {
-                    match parse_media_query_list(prelude.trim_ascii(), SelectorProfile::FullCascade)
-                    {
-                        Ok(mq) => RuleCondition::Media(mq),
-                        Err(err) if !is_hard_budget_error(&err) => continue,
-                        Err(err) => return Err(err),
-                    }
-                }
+                "media" => match parse_media_query_tokens_full_cascade(pt)? {
+                    Some(mq) => RuleCondition::Media(mq),
+                    None => continue,
+                },
                 "container" => {
                     match parse_container_query(prelude.trim_ascii(), SelectorProfile::FullCascade)
                     {
@@ -1240,10 +1257,24 @@ pub(crate) fn take_prelude_and_block<'a>(
                     }
                     stack.push(DelimKind::Bracket);
                 }
+                // CSS Syntax 3：嵌套在 `()`/`[]` 内部的 `{ ... }` 简单块同样必须配对追踪，
+                // 防止 `( { ) ; #leak { ... } } )` 提前闭合外层 `(` 从而走私前奏内规则。
+                CssToken::LeftBrace => {
+                    if stack.len() >= crate::value::MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS prelude nesting exceeds maximum depth",
+                            tokens[*pos].span.offset,
+                        ));
+                    }
+                    stack.push(DelimKind::Brace);
+                }
                 CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
                     stack.pop();
                 }
                 CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                    stack.pop();
+                }
+                CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
                     stack.pop();
                 }
                 _ => {}

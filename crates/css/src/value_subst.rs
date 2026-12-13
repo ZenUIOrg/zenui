@@ -390,6 +390,18 @@ pub(crate) fn validate_declaration_value_tokens(
         }
         if !push_delim_bounded(&mut stack, tok, initial_depth)? {
             match tok.token {
+                CssToken::BadString => {
+                    return Err(ParseError::new(
+                        "invalid CSS string token in declaration value",
+                        tok.span.offset,
+                    ));
+                }
+                CssToken::BadUrl => {
+                    return Err(ParseError::new(
+                        "invalid CSS `url()` token in declaration value",
+                        tok.span.offset,
+                    ));
+                }
                 CssToken::Semicolon if stack.is_empty() => {
                     return Err(ParseError::new(
                         if initial_depth > 0 {

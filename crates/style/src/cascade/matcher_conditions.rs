@@ -427,13 +427,16 @@ fn eval_container_query(
         let vw = env.viewport_width.to_f64_px();
         let vh = env.viewport_height.to_f64_px();
         let style_ctx = if let Some(target_name) = query.name.as_deref() {
-            let Some(snap) = inherited.ancestor_style_containers.as_ref().and_then(|s| {
-                s.iter().rev().find(|e| {
+            let Some(snap) = inherited
+                .ancestor_style_containers
+                .iter()
+                .take(MAX_NAMED_CONTAINER_HOPS)
+                .find(|e| {
                     e.names
                         .as_deref()
                         .is_some_and(|n| container_name_entry_matches(n, target_name))
                 })
-            }) else {
+            else {
                 return false;
             };
             let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
@@ -507,12 +510,9 @@ fn eval_container_query(
             } else {
                 inherited
                     .ancestor_style_containers
-                    .as_ref()
-                    .and_then(|s| {
-                        s.iter()
-                            .rev()
-                            .find(|e| container_style_snapshot_matches(e, filter))
-                    })
+                    .iter()
+                    .take(MAX_NAMED_CONTAINER_HOPS)
+                    .find(|e| container_style_snapshot_matches(e, filter))
                     .map(|snap| {
                         StyleContainerContext::from_snapshot(
                             snap,
@@ -647,11 +647,11 @@ fn resolve_container_font_metrics(
             computed_line_height_px(inherited.line_height, inherited.line_height_exact, fs_px);
         return (fs_px, lh_px);
     }
-    if let Some(stack) = inherited.container_fonts.as_ref()
-        && let Some(entry) = stack
-            .iter()
-            .rev()
-            .find(|e| container_font_entry_matches(e, filter))
+    if let Some(entry) = inherited
+        .container_fonts
+        .iter()
+        .take(MAX_NAMED_CONTAINER_HOPS)
+        .find(|e| container_font_entry_matches(e, filter))
     {
         return (entry.font_size.to_f64_px(), entry.line_height_px.to_f64());
     }

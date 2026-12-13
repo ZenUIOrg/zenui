@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use zenui_css::at_rule::{
     MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, parse_container_query,
-    parse_media_query_list, parse_supports_condition,
+    parse_media_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedRule, ParsedSheet, RuleCondition,
@@ -64,22 +64,32 @@ impl SheetBuilder {
             let trimmed_params = raw_params.trim_ascii();
             match trimmed_name.as_str() {
                 "@media" => {
-                    if !is_current && trimmed_params.is_empty() {
-                        continue;
-                    }
-                    let mq = match parse_media_query_list(trimmed_params, self.selector_profile) {
-                        Ok(mq) => mq,
-                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
-                            return Err(SheetParseError::Parse(err.to_string()));
+                    let mq = if is_current {
+                        match parse_media_query_list(trimmed_params, self.selector_profile) {
+                            Ok(mq) => mq,
+                            Err(err) => return Err(SheetParseError::Parse(err.to_string())),
                         }
-                        Err(_) => {
-                            self.record_pending_layers(pending_layer_decls)?;
-                            return Ok(Vec::new());
+                    } else {
+                        match parse_media_query_list_full_cascade(trimmed_params) {
+                            Ok(Some(mq)) => mq,
+                            Ok(None) => {
+                                self.record_pending_layers(pending_layer_decls)?;
+                                return Ok(Vec::new());
+                            }
+                            Err(err) if is_hard_resource_limit_error(&err) => {
+                                return Err(SheetParseError::Parse(err.to_string()));
+                            }
+                            Err(_) => {
+                                self.record_pending_layers(pending_layer_decls)?;
+                                return Ok(Vec::new());
+                            }
                         }
                     };
-                    let cond = Arc::new(RuleCondition::Media(mq));
-                    all_conds.push(Arc::clone(&cond));
-                    doc_conds.push(cond);
+                    if !mq.queries.is_empty() {
+                        let cond = Arc::new(RuleCondition::Media(mq));
+                        all_conds.push(Arc::clone(&cond));
+                        doc_conds.push(cond);
+                    }
                 }
                 "@supports" => {
                     if !is_current && trimmed_params.is_empty() {

@@ -50,22 +50,26 @@ pub(crate) fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool 
             CssToken::Ident(_)
                 | CssToken::Function(_)
                 | CssToken::Url(_)
+                | CssToken::Cdc
                 | CssToken::Number { .. }
                 | CssToken::Percentage { .. }
                 | CssToken::Dimension { .. }
         ) || matches!(tok, CssToken::Delim(c) if *c == '-' || *c == '\\' || c.is_ascii_alphanumeric() || *c == '_' || !c.is_ascii())
     };
     match prev {
-        CssToken::Ident(_)
-        | CssToken::AtKeyword(_)
-        | CssToken::Hash { .. }
-        | CssToken::Dimension { .. } => {
+        CssToken::Ident(s) => {
+            is_ident_like_start(next)
+                || matches!(next, CssToken::LeftParen)
+                || (s == "--" && matches!(next, CssToken::Delim('>')))
+        }
+        CssToken::AtKeyword(_) | CssToken::Hash { .. } | CssToken::Dimension { .. } => {
             is_ident_like_start(next) || matches!(next, CssToken::LeftParen)
         }
         CssToken::Number { .. } => {
             is_ident_like_start(next) || matches!(next, CssToken::Delim('%' | '.'))
         }
         CssToken::Delim('/') => matches!(next, CssToken::Delim('*')),
+        CssToken::Delim('<') => matches!(next, CssToken::Delim('!')),
         CssToken::Delim('#' | '@') => is_ident_like_start(next),
         CssToken::Delim('-') => is_ident_like_start(next) || matches!(next, CssToken::Delim('.')),
         CssToken::Delim('+') => matches!(
@@ -147,6 +151,39 @@ pub(crate) fn split_commas(tokens: &[SpannedToken]) -> Result<Vec<&[SpannedToken
     }
     parts.push(&tokens[start..]);
     Ok(parts)
+}
+
+/// 按 CSS Media Queries 4 / Syntax 3 容错规则在顶层逗号处切分 `@media` 前奏：
+/// 仅在栈顶配对时弹出 `()`/`[]`/`{}`，使孤立闭括号（如 `@media (min-width: 1px), )`）
+/// 仅污染对应单条查询而不破坏同列表其余合法分支。
+pub(crate) fn split_commas_tolerant(tokens: &[SpannedToken]) -> Vec<&[SpannedToken]> {
+    let mut parts = Vec::new();
+    let mut stack: Vec<DelimKind> = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.token, CssToken::Comma) && stack.is_empty() {
+            parts.push(&tokens[start..idx]);
+            start = idx + 1;
+            continue;
+        }
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) => stack.push(DelimKind::Paren),
+            CssToken::LeftBracket => stack.push(DelimKind::Bracket),
+            CssToken::LeftBrace => stack.push(DelimKind::Brace),
+            CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                stack.pop();
+            }
+            CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                stack.pop();
+            }
+            CssToken::RightBrace if stack.last() == Some(&DelimKind::Brace) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
 }
 
 /// 检查记号流在顶层（括号深度为 0）是否包含范围比较符 `<` / `>` / `=`。
@@ -429,6 +466,10 @@ fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
             CssToken::RightBracket => out.push(']'),
             CssToken::LeftBrace => out.push('{'),
             CssToken::RightBrace => out.push('}'),
+            CssToken::Cdo => out.push_str("<!--"),
+            CssToken::Cdc => out.push_str("-->"),
+            CssToken::BadString => out.push_str("\"\n"),
+            CssToken::BadUrl => out.push_str("url(bad url)"),
         }
         prev = Some(&tok.token);
     }

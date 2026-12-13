@@ -437,10 +437,22 @@ fn parse_single_declaration(
             }
         }
     }
-    // CSS Syntax Level 3 `<declaration-value>` 禁止在尾部 `!important` 之外出现顶层 `!`。
+    // CSS Syntax Level 3 `<declaration-value>` 禁止任意深度的 `bad-string`/`bad-url` 与尾部 `!important` 之外的顶层 `!`。
     let mut bang_depth = 0usize;
     for tok in value_tokens {
         match tok.token {
+            CssToken::BadString => {
+                return Err(ParseError::new(
+                    "invalid CSS string token in declaration value",
+                    tok.span.offset,
+                ));
+            }
+            CssToken::BadUrl => {
+                return Err(ParseError::new(
+                    "invalid CSS `url()` token in declaration value",
+                    tok.span.offset,
+                ));
+            }
             CssToken::LeftParen
             | CssToken::Function(_)
             | CssToken::LeftBracket
@@ -464,7 +476,8 @@ fn parse_single_declaration(
         ));
     }
     // 自定义属性中 `--x: ;`（含空白且未携带 `!important`）是合法单空格记号，
-    // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分。
+    // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分；
+    // 若容错词法器在 EOF 自动收口了未闭合字符串或 `url(`，经 `render_tokens_raw` 规范化补齐闭合符。
     let raw_value = if property.starts_with("--")
         && !important
         && value_tokens.is_empty()
@@ -473,6 +486,8 @@ fn parse_single_declaration(
             .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
     {
         " ".to_owned()
+    } else if has_eof_unclosed_trailing_leaf(src, value_tokens) {
+        crate::at_rule::render_tokens_raw(value_tokens)
     } else {
         slice_source(src, value_tokens)
     };
@@ -530,6 +545,35 @@ fn parse_single_declaration(
         value,
         important,
     })
+}
+
+fn has_eof_unclosed_trailing_leaf(src: &str, tokens: &[SpannedToken]) -> bool {
+    let Some(last) = tokens.last() else {
+        return false;
+    };
+    let slice = src
+        .get(last.span.offset..last.span.offset + last.span.len)
+        .unwrap_or("");
+    let ends_with_unescaped = |s: &str, ch: char| -> bool {
+        s.ends_with(ch)
+            && s[..s.len() - ch.len_utf8()]
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count()
+                % 2
+                == 0
+    };
+    match &last.token {
+        CssToken::String(_) => {
+            let Some(quote) = slice.chars().next() else {
+                return true;
+            };
+            slice.len() < 2 || !ends_with_unescaped(slice, quote)
+        }
+        CssToken::Url(_) => !ends_with_unescaped(slice, ')'),
+        _ => false,
+    }
 }
 
 pub(crate) fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {

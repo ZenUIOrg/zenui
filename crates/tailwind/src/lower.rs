@@ -14,14 +14,16 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
 };
 
 use crate::compile_util::ThemeLookup;
+use crate::lower_at_rules::{
+    HoistedProperty, NormalizedAtRules, collect_hoisted_at_root, has_layer_at_rule,
+    normalize_or_prune_at_rules, record_outer_layers, record_pruned_outer_layers,
+};
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
@@ -258,7 +260,7 @@ impl Drop for LowerNode {
 }
 
 /// 单次下沉允许处理的最大 AST 嵌套深度（纵深防御）。
-const MAX_LOWER_AST_DEPTH: usize = 64;
+pub(crate) const MAX_LOWER_AST_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 struct FlattenedCssRule {
@@ -266,6 +268,16 @@ struct FlattenedCssRule {
     selector_pattern: String,
     at_rules: Vec<(String, String)>,
     decls: Vec<(String, String, bool)>,
+}
+
+enum LoweredEmissionItem {
+    Rule(FlattenedCssRule),
+    PrunedLayers(Vec<(String, String)>),
+}
+
+enum CandidateLoweringOutcome {
+    Rejected,
+    Emitted(Vec<LoweredEmissionItem>),
 }
 
 /// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
@@ -285,11 +297,12 @@ fn lower_ordered_emissions(
     for (emission_idx, emission) in ordered.iter().enumerate() {
         let injected_content = injected_flags.get(emission_idx).copied().unwrap_or(false);
         let mut strip_once = injected_content;
-        let base_nodes = convert_ast_nodes(&emission.nodes, &mut strip_once, &mut builder, 0)?;
+        let mut pending_props: Vec<HoistedProperty> = Vec::new();
+        let base_nodes =
+            convert_ast_nodes(&emission.nodes, &mut strip_once, &mut pending_props, 0)?;
         let snap = thresholds.get(&emission.raw);
         let base_selector = format!(".{}", css_escape_ident(&emission.raw));
-        let mut pruned_layer_at_rules: Vec<Vec<(String, String)>> = Vec::new();
-        let flat_rules = lower_candidate_top_down(
+        let CandidateLoweringOutcome::Emitted(items) = lower_candidate_top_down(
             &emission.raw,
             base_nodes,
             &emission.variants,
@@ -297,16 +310,26 @@ fn lower_ordered_emissions(
             snap,
             registry,
             theme,
-            &mut pruned_layer_at_rules,
-        )?;
-        for at_rules in pruned_layer_at_rules {
-            record_pruned_outer_layers(&mut builder, at_rules)?;
-        }
-        if flat_rules.is_empty() {
+        )?
+        else {
+            // Tailwind 在变体应用阶段直接拒绝整个候选时，绝不提交提升的 `@property` 或外层 `@layer`。
             continue;
+        };
+
+        // 候选未被拒绝（即便所有规则均因浏览器非法选择器或无效 at-rule 被剪枝），仍按 Tailwind 4.3.5
+        // 语义提交该候选依赖的 `@property` 定义（流式校验，非法重复定义绝不擦除已注册项）。
+        for (prop_name, descriptors) in pending_props {
+            builder.push_lowered_property(&prop_name, &descriptors)?;
         }
 
-        for mut rule in flat_rules {
+        for item in items {
+            let mut rule = match item {
+                LoweredEmissionItem::PrunedLayers(at_rules) => {
+                    record_pruned_outer_layers(&mut builder, at_rules)?;
+                    continue;
+                }
+                LoweredEmissionItem::Rule(rule) => rule,
+            };
             if rule.decls.is_empty() {
                 record_pruned_outer_layers(&mut builder, rule.at_rules)?;
                 continue;
@@ -367,7 +390,7 @@ fn lower_ordered_emissions(
 fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
-    builder: &mut SheetBuilder,
+    pending_props: &mut Vec<HoistedProperty>,
     depth: usize,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
@@ -403,15 +426,19 @@ fn convert_ast_nodes(
             AstNode::Declaration { value: None, .. } => {}
             AstNode::AtRoot { nodes: root_nodes } => {
                 for rn in root_nodes {
-                    collect_hoisted_at_root(rn, builder, depth + 1)?;
+                    collect_hoisted_at_root(rn, pending_props, depth + 1)?;
                 }
             }
             AstNode::Rule {
                 selector,
                 nodes: nested_nodes,
             } => {
-                let children =
-                    convert_ast_nodes(nested_nodes, strip_injected_content, builder, depth + 1)?;
+                let children = convert_ast_nodes(
+                    nested_nodes,
+                    strip_injected_content,
+                    pending_props,
+                    depth + 1,
+                )?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
                     children,
@@ -422,8 +449,12 @@ fn convert_ast_nodes(
                 params,
                 nodes: nested_nodes,
             } => {
-                let children =
-                    convert_ast_nodes(nested_nodes, strip_injected_content, builder, depth + 1)?;
+                let children = convert_ast_nodes(
+                    nested_nodes,
+                    strip_injected_content,
+                    pending_props,
+                    depth + 1,
+                )?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),
                     params: params.clone(),
@@ -444,16 +475,11 @@ struct LoweringState {
     selector_pattern: String,
     at_rules: Vec<(String, String)>,
     in_css_nesting: bool,
+    dead_selector: bool,
 }
 
-fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
-    at_rules
-        .iter()
-        .any(|(name, _)| name.trim_ascii().eq_ignore_ascii_case("@layer"))
-}
-
-fn push_pruned_layer_at_rules(
-    pruned: &mut Vec<Vec<(String, String)>>,
+fn push_pruned_layer_item(
+    items: &mut Vec<LoweredEmissionItem>,
     base: &[(String, String)],
     extra: &[(String, String)],
 ) {
@@ -462,9 +488,35 @@ fn push_pruned_layer_at_rules(
     }
     let mut combined = base.to_vec();
     combined.extend_from_slice(extra);
-    if !pruned.iter().any(|existing| existing == &combined) {
-        pruned.push(combined);
+    if !matches!(items.last(), Some(LoweredEmissionItem::PrunedLayers(prev)) if prev == &combined) {
+        items.push(LoweredEmissionItem::PrunedLayers(combined));
     }
+}
+
+fn push_dead_selector_state(
+    next_states: &mut Vec<LoweringState>,
+    at_rules: Vec<(String, String)>,
+    raw_candidate: &str,
+) -> Result<(), SheetParseError> {
+    if next_states
+        .iter()
+        .any(|s| s.dead_selector && s.at_rules == at_rules)
+    {
+        return Ok(());
+    }
+    if next_states.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+        return Err(SheetParseError::Parse(format!(
+            "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
+        )));
+    }
+    next_states.push(LoweringState {
+        selector: String::new(),
+        selector_pattern: String::new(),
+        at_rules,
+        in_css_nesting: false,
+        dead_selector: true,
+    });
+    Ok(())
 }
 
 fn remaining_variants_reject(
@@ -483,30 +535,11 @@ fn remaining_variants_reject(
     Ok(false)
 }
 
-fn record_outer_layers(
-    builder: &mut SheetBuilder,
-    at_rules: &[(String, String)],
-) -> Result<(), SheetParseError> {
-    if has_layer_at_rule(at_rules) {
-        let _ = builder.push_lowered_rule(0, "*", at_rules, &[], None)?;
-    }
-    Ok(())
-}
-
-fn record_pruned_outer_layers(
-    builder: &mut SheetBuilder,
-    at_rules: Vec<(String, String)>,
-) -> Result<(), SheetParseError> {
-    let prefix = match normalize_or_prune_at_rules(at_rules) {
-        NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
-    };
-    record_outer_layers(builder, &prefix)
-}
-
 /// 自顶向下（最外层变体到最内层变体）下沉候选变体栈：
-/// 每层立即裁剪产生非法 CSS 选择器的死分支（如 `::marker::marker`、`::before:hover`），
-/// 并在存活分支数超 [`MAX_LOWERED_BRANCHES_PER_CANDIDATE`] 或选择器长度超 [`MAX_LOWERED_SELECTOR_BYTES`]
-/// 时显式返回 [`SheetParseError`]，避免静默丢失或 OOM。
+/// 在非 CSS 嵌套层保留失效选择器状态以继续收集外层提升的 at-rule（如 `@layer`/`@media`/`@supports`），
+/// 一旦进入 `before:`/`after:` 嵌套则按 CSS Nesting 容错就地剪枝并在 AST 源码顺序内发出层序标记；
+/// 存活分支数超 [`MAX_LOWERED_BRANCHES_PER_CANDIDATE`] 或选择器长度超 [`MAX_LOWERED_SELECTOR_BYTES`]
+/// 时显式返回 [`SheetParseError`]。
 #[allow(clippy::too_many_arguments)]
 fn lower_candidate_top_down(
     raw_candidate: &str,
@@ -516,8 +549,7 @@ fn lower_candidate_top_down(
     snap: Option<&ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
-    pruned_layer_at_rules: &mut Vec<Vec<(String, String)>>,
-) -> Result<Vec<FlattenedCssRule>, SheetParseError> {
+) -> Result<CandidateLoweringOutcome, SheetParseError> {
     if base_selector.len() > MAX_LOWERED_SELECTOR_BYTES {
         return Err(SheetParseError::Parse(format!(
             "lowered selector for `{raw_candidate}` exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
@@ -528,8 +560,10 @@ fn lower_candidate_top_down(
         selector_pattern: "&".to_owned(),
         at_rules: Vec::new(),
         in_css_nesting: false,
+        dead_selector: false,
     }];
-    let mut out_rules: Vec<FlattenedCssRule> = Vec::new();
+    let mut items: Vec<LoweredEmissionItem> = Vec::new();
+    let mut emitted_rules = 0usize;
 
     for (idx, variant) in variants.iter().enumerate() {
         let is_last = idx + 1 == variants.len();
@@ -544,41 +578,49 @@ fn lower_candidate_top_down(
             };
             let mut next_states = Vec::with_capacity(states.len());
             for st in states {
+                if st.dead_selector {
+                    // 进入 `before:`/`after:` 规则块后，`content: var(--tw-content)` 阻止后续嵌套 `@layer`
+                    // 提升出失效样式规则，故此处立即提交此前累积的外层 `@layer` 并丢弃该死状态。
+                    push_pruned_layer_item(&mut items, &st.at_rules, &[]);
+                    continue;
+                }
                 let (next_sel, next_pat) = if st.in_css_nesting {
                     let parent = desugar_nested_parent_for_amp(&st.selector);
                     let sel = substitute_amp_checked(tpl, &parent)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
-                        push_pruned_layer_at_rules(pruned_layer_at_rules, &st.at_rules, &[]);
+                        push_pruned_layer_item(&mut items, &st.at_rules, &[]);
                         continue;
                     }
                     (sel.clone(), sel)
                 } else {
                     let sel = substitute_amp_checked(tpl, &st.selector)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
-                        push_pruned_layer_at_rules(pruned_layer_at_rules, &st.at_rules, &[]);
+                        push_pruned_layer_item(&mut items, &st.at_rules, &[]);
                         continue;
                     }
                     let pat = substitute_amp_checked(tpl, &st.selector_pattern)?;
                     (sel, pat)
                 };
                 if !is_last {
-                    if out_rules.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+                    if emitted_rules >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                         return Err(SheetParseError::Parse(format!(
                             "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
                         )));
                     }
-                    out_rules.push(FlattenedCssRule {
+                    emitted_rules += 1;
+                    items.push(LoweredEmissionItem::Rule(FlattenedCssRule {
                         selector: next_sel.clone(),
                         selector_pattern: next_pat.clone(),
                         at_rules: st.at_rules.clone(),
                         decls: vec![("content".to_owned(), "var(--tw-content)".to_owned(), false)],
-                    });
+                    }));
                 }
                 next_states.push(LoweringState {
                     selector: next_sel,
                     selector_pattern: next_pat,
                     at_rules: st.at_rules,
                     in_css_nesting: true,
+                    dead_selector: false,
                 });
             }
             if is_last && !next_states.is_empty() {
@@ -594,10 +636,9 @@ fn lower_candidate_top_down(
             states = next_states;
             if states.is_empty() {
                 if remaining_variants_reject(&variants[idx + 1..], snap, registry, theme)? {
-                    pruned_layer_at_rules.clear();
-                    return Ok(Vec::new());
+                    return Ok(CandidateLoweringOutcome::Rejected);
                 }
-                return Ok(out_rules);
+                return Ok(CandidateLoweringOutcome::Emitted(items));
             }
             continue;
         }
@@ -605,13 +646,18 @@ fn lower_candidate_top_down(
         let wrappers =
             apply_single_variant(RuleWrapper::identity(), variant, snap, registry, theme)?;
         if wrappers.is_empty() {
-            pruned_layer_at_rules.clear();
-            return Ok(Vec::new());
+            return Ok(CandidateLoweringOutcome::Rejected);
         }
 
         let mut next_states = Vec::new();
         for st in &states {
             for w in &wrappers {
+                if st.dead_selector {
+                    let mut at_rules = st.at_rules.clone();
+                    at_rules.extend(w.at_rules.iter().cloned());
+                    push_dead_selector_state(&mut next_states, at_rules, raw_candidate)?;
+                    continue;
+                }
                 let (next_sel, next_pat, next_nesting) = if !w.is_style_rule && !w.wraps_in_amp_rule
                 {
                     (
@@ -626,22 +672,18 @@ fn lower_candidate_top_down(
                     let parent = desugar_nested_parent_for_amp(&st.selector);
                     let desugared = combine_nested_selector(&parent, &w.selector)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
-                        push_pruned_layer_at_rules(
-                            pruned_layer_at_rules,
-                            &st.at_rules,
-                            &w.at_rules,
-                        );
+                        push_pruned_layer_item(&mut items, &st.at_rules, &w.at_rules);
                         continue;
                     }
                     (desugared.clone(), desugared, true)
                 } else {
                     let sel = combine_nested_selector(&st.selector, &w.selector)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
-                        push_pruned_layer_at_rules(
-                            pruned_layer_at_rules,
-                            &st.at_rules,
-                            &w.at_rules,
-                        );
+                        // 非 CSS 嵌套态下，后续变体引入的 `@layer`/`@media`/`@supports` 仍会被 Tailwind
+                        // 提升到失效选择器之外，故转入去重后的 `dead_selector` 状态继续累积外层 at-rule。
+                        let mut at_rules = st.at_rules.clone();
+                        at_rules.extend(w.at_rules.iter().cloned());
+                        push_dead_selector_state(&mut next_states, at_rules, raw_candidate)?;
                         continue;
                     }
                     let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
@@ -659,20 +701,24 @@ fn lower_candidate_top_down(
                     selector_pattern: next_pat,
                     at_rules,
                     in_css_nesting: next_nesting,
+                    dead_selector: false,
                 });
             }
         }
         states = next_states;
         if states.is_empty() {
             if remaining_variants_reject(&variants[idx + 1..], snap, registry, theme)? {
-                pruned_layer_at_rules.clear();
-                return Ok(Vec::new());
+                return Ok(CandidateLoweringOutcome::Rejected);
             }
-            return Ok(out_rules);
+            return Ok(CandidateLoweringOutcome::Emitted(items));
         }
     }
 
     for st in states {
+        if st.dead_selector {
+            flatten_dead_selector_nodes(raw_candidate, &base_nodes, &st.at_rules, 0, &mut items)?;
+            continue;
+        }
         flatten_lower_nodes(
             raw_candidate,
             &base_nodes,
@@ -681,11 +727,55 @@ fn lower_candidate_top_down(
             &st.at_rules,
             st.in_css_nesting,
             0,
-            &mut out_rules,
-            pruned_layer_at_rules,
+            &mut items,
+            &mut emitted_rules,
         )?;
     }
-    Ok(out_rules)
+    Ok(CandidateLoweringOutcome::Emitted(items))
+}
+
+fn flatten_dead_selector_nodes(
+    raw_candidate: &str,
+    nodes: &[LowerNode],
+    at_rules: &[(String, String)],
+    depth: usize,
+    items: &mut Vec<LoweredEmissionItem>,
+) -> Result<(), SheetParseError> {
+    if depth > MAX_LOWER_AST_DEPTH {
+        return Err(SheetParseError::Parse(format!(
+            "candidate `{raw_candidate}` exceeds maximum AST nesting depth ({MAX_LOWER_AST_DEPTH})"
+        )));
+    }
+    // 仅当当前块不含直接声明时，Tailwind 4.3.5 才会把块内顶层 at-rule 提升出失效选择器；
+    // 一旦存在直接声明（如 `color: red; @layer afterdecl { ... }`），嵌套 `@layer` 滞留在失效规则块内不得注册。
+    if nodes.iter().any(|n| matches!(n, LowerNode::Decl { .. })) {
+        push_pruned_layer_item(items, at_rules, &[]);
+        return Ok(());
+    }
+    let mut descended = false;
+    for node in nodes {
+        match node {
+            LowerNode::AtRule {
+                name,
+                params,
+                children,
+            } => {
+                descended = true;
+                let mut child_at = at_rules.to_vec();
+                child_at.push((name.clone(), params.clone()));
+                flatten_dead_selector_nodes(raw_candidate, children, &child_at, depth + 1, items)?;
+            }
+            LowerNode::Rule { children, .. } => {
+                descended = true;
+                flatten_dead_selector_nodes(raw_candidate, children, at_rules, depth + 1, items)?;
+            }
+            LowerNode::Decl { .. } => {}
+        }
+    }
+    if !descended {
+        push_pruned_layer_item(items, at_rules, &[]);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,8 +787,8 @@ fn flatten_lower_nodes(
     at_rules: &[(String, String)],
     in_css_nesting: bool,
     depth: usize,
-    out_rules: &mut Vec<FlattenedCssRule>,
-    pruned_layer_at_rules: &mut Vec<Vec<(String, String)>>,
+    items: &mut Vec<LoweredEmissionItem>,
+    emitted_rules: &mut usize,
 ) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -707,20 +797,22 @@ fn flatten_lower_nodes(
     }
     let mut pending_decls: Vec<(String, String, bool)> = Vec::new();
     let flush_pending = |pending: &mut Vec<(String, String, bool)>,
-                         out: &mut Vec<FlattenedCssRule>|
+                         items: &mut Vec<LoweredEmissionItem>,
+                         emitted: &mut usize|
      -> Result<(), SheetParseError> {
         if !pending.is_empty() {
-            if out.len() >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
+            if *emitted >= MAX_LOWERED_BRANCHES_PER_CANDIDATE {
                 return Err(SheetParseError::Parse(format!(
                     "candidate `{raw_candidate}` exceeds maximum lowered branch limit ({MAX_LOWERED_BRANCHES_PER_CANDIDATE})"
                 )));
             }
-            out.push(FlattenedCssRule {
+            *emitted += 1;
+            items.push(LoweredEmissionItem::Rule(FlattenedCssRule {
                 selector: selector.to_owned(),
                 selector_pattern: selector_pattern.to_owned(),
                 at_rules: at_rules.to_vec(),
                 decls: std::mem::take(pending),
-            });
+            }));
         }
         Ok(())
     };
@@ -738,20 +830,28 @@ fn flatten_lower_nodes(
                 selector: nested_sel,
                 children,
             } => {
-                flush_pending(&mut pending_decls, out_rules)?;
+                flush_pending(&mut pending_decls, items, emitted_rules)?;
                 let (combined_sel, combined_pat) = if in_css_nesting {
                     let parent = desugar_nested_parent_for_amp(selector);
                     let desugared = combine_nested_selector(&parent, nested_sel)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
-                        push_pruned_layer_at_rules(pruned_layer_at_rules, at_rules, &[]);
+                        push_pruned_layer_item(items, at_rules, &[]);
                         continue;
                     }
                     (desugared.clone(), desugared)
                 } else {
-                    (
-                        combine_nested_selector(selector, nested_sel)?,
-                        combine_nested_selector(selector_pattern, nested_sel)?,
-                    )
+                    let sel = combine_nested_selector(selector, nested_sel)?;
+                    if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        flatten_dead_selector_nodes(
+                            raw_candidate,
+                            children,
+                            at_rules,
+                            depth + 1,
+                            items,
+                        )?;
+                        continue;
+                    }
+                    (sel, combine_nested_selector(selector_pattern, nested_sel)?)
                 };
                 flatten_lower_nodes(
                     raw_candidate,
@@ -761,8 +861,8 @@ fn flatten_lower_nodes(
                     at_rules,
                     in_css_nesting,
                     depth + 1,
-                    out_rules,
-                    pruned_layer_at_rules,
+                    items,
+                    emitted_rules,
                 )?;
             }
             LowerNode::AtRule {
@@ -770,7 +870,7 @@ fn flatten_lower_nodes(
                 params,
                 children,
             } => {
-                flush_pending(&mut pending_decls, out_rules)?;
+                flush_pending(&mut pending_decls, items, emitted_rules)?;
                 let mut child_at = at_rules.to_vec();
                 child_at.push((name.clone(), params.clone()));
                 flatten_lower_nodes(
@@ -781,13 +881,13 @@ fn flatten_lower_nodes(
                     &child_at,
                     in_css_nesting,
                     depth + 1,
-                    out_rules,
-                    pruned_layer_at_rules,
+                    items,
+                    emitted_rules,
                 )?;
             }
         }
     }
-    flush_pending(&mut pending_decls, out_rules)?;
+    flush_pending(&mut pending_decls, items, emitted_rules)?;
     Ok(())
 }
 
@@ -1245,243 +1345,6 @@ fn apply_not_compound(
         });
     }
     Ok(out)
-}
-
-fn collect_hoisted_at_root(
-    node: &AstNode,
-    builder: &mut SheetBuilder,
-    depth: usize,
-) -> Result<(), SheetParseError> {
-    if depth > MAX_LOWER_AST_DEPTH {
-        return Err(SheetParseError::Parse(format!(
-            "hoisted `@property` AST exceeds maximum nesting depth ({MAX_LOWER_AST_DEPTH})"
-        )));
-    }
-    match node {
-        AstNode::AtRule {
-            name,
-            params,
-            nodes,
-        } if name.eq_ignore_ascii_case("@property") => {
-            let prop_name = params.trim_ascii();
-            let mut descriptors: Vec<(String, String)> = Vec::new();
-            for decl in nodes {
-                if let AstNode::Declaration {
-                    property,
-                    value: Some(val),
-                    important: false,
-                } = decl
-                {
-                    descriptors.push((property.clone(), val.clone()));
-                }
-            }
-            // 流式送入 `SheetBuilder::push_lowered_property`，确保先完成语义与初始值校验再决定是否覆盖，
-            // 从而使后续非法重复 `@property` 绝不擦除先前已注册的有效自定义属性。
-            builder.push_lowered_property(prop_name, &descriptors)?;
-        }
-        AstNode::AtRoot { nodes } => {
-            for child in nodes {
-                collect_hoisted_at_root(child, builder, depth + 1)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn is_valid_single_layer_name(tokens: &[zenui_css::lexer::SpannedToken]) -> bool {
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    let trimmed = &tokens[start..end];
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut expect_ident = true;
-    for tok in trimmed {
-        match &tok.token {
-            CssToken::Ident(_) if expect_ident => expect_ident = false,
-            CssToken::Delim('.') if !expect_ident => expect_ident = true,
-            _ => return false,
-        }
-    }
-    !expect_ident
-}
-
-fn prelude_tokens_safe_and_balanced(tokens: &[zenui_css::lexer::SpannedToken]) -> bool {
-    let mut stack: Vec<u8> = Vec::new();
-    for tok in tokens {
-        if stack.is_empty()
-            && matches!(
-                tok.token,
-                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
-            )
-        {
-            return false;
-        }
-        match &tok.token {
-            CssToken::LeftParen | CssToken::Function(_) => stack.push(b')'),
-            CssToken::LeftBracket => stack.push(b']'),
-            CssToken::LeftBrace => stack.push(b'}'),
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                let expected = match &tok.token {
-                    CssToken::RightParen => b')',
-                    CssToken::RightBracket => b']',
-                    CssToken::RightBrace => b'}',
-                    _ => unreachable!(),
-                };
-                if stack.pop() != Some(expected) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    stack.is_empty()
-}
-
-fn split_media_prelude_top_level<'a>(
-    trimmed: &'a str,
-    tokens: &[zenui_css::lexer::SpannedToken],
-) -> Option<Vec<&'a str>> {
-    let mut stack: Vec<u8> = Vec::new();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    for tok in tokens {
-        if stack.is_empty()
-            && matches!(
-                tok.token,
-                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
-            )
-        {
-            return None;
-        }
-        match &tok.token {
-            CssToken::Comma if stack.is_empty() => {
-                parts.push(&trimmed[start..tok.span.offset]);
-                start = tok.span.offset + tok.span.len;
-            }
-            CssToken::LeftParen | CssToken::Function(_) => stack.push(b')'),
-            CssToken::LeftBracket => stack.push(b']'),
-            CssToken::LeftBrace => stack.push(b'}'),
-            CssToken::RightParen if stack.last() == Some(&b')') => {
-                stack.pop();
-            }
-            CssToken::RightBracket if stack.last() == Some(&b']') => {
-                stack.pop();
-            }
-            CssToken::RightBrace if stack.last() == Some(&b'}') => {
-                stack.pop();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&trimmed[start..]);
-    Some(parts)
-}
-
-/// 校验并规范化下沉规则的 at-rule 包装栈：
-/// 匹配 Chrome 158 容错语义，将非法/未知 at-rule（如 `not-[@media_only_screen]:`、`[@unknown_foo]:`）
-/// 裁剪为死分支，省略空 `@media` 无条件包装，并对逗号分隔 `@media` 列表保留合法分支。
-enum NormalizedAtRules {
-    Live(Vec<(String, String)>),
-    Pruned(Vec<(String, String)>),
-}
-
-fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> NormalizedAtRules {
-    let mut out = Vec::with_capacity(at_rules.len());
-    for (raw_name, raw_params) in at_rules {
-        let Ok(tokens) = tokenize(raw_name.trim_ascii()) else {
-            return NormalizedAtRules::Pruned(out);
-        };
-        let mut non_ws = tokens
-            .iter()
-            .filter(|t| !matches!(t.token, CssToken::Whitespace));
-        let Some(SpannedToken {
-            token: CssToken::AtKeyword(kw),
-            ..
-        }) = non_ws.next()
-        else {
-            return NormalizedAtRules::Pruned(out);
-        };
-        if non_ws.next().is_some() {
-            return NormalizedAtRules::Pruned(out);
-        }
-        let lower = kw.to_ascii_lowercase();
-        let trimmed = raw_params.trim_ascii();
-        let Ok(param_tokens) = tokenize(trimmed) else {
-            return NormalizedAtRules::Pruned(out);
-        };
-        let has_non_ws_params = param_tokens
-            .iter()
-            .any(|t| !matches!(t.token, CssToken::Whitespace));
-        match lower.as_str() {
-            "media" => {
-                if !has_non_ws_params {
-                    continue;
-                }
-                let Some(segments) = split_media_prelude_top_level(trimmed, &param_tokens) else {
-                    return NormalizedAtRules::Pruned(out);
-                };
-                let mut valid_queries = Vec::new();
-                for seg in segments {
-                    let q = seg.trim_ascii();
-                    if q.is_empty() {
-                        continue;
-                    }
-                    if let Ok(q_tokens) = tokenize(q)
-                        && prelude_tokens_safe_and_balanced(&q_tokens)
-                        && parse_media_query_list(q, SelectorProfile::FullCascade).is_ok()
-                    {
-                        valid_queries.push(q);
-                    }
-                }
-                if valid_queries.is_empty() {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@media".to_owned(), valid_queries.join(", ")));
-            }
-            "supports" => {
-                if !has_non_ws_params
-                    || !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || parse_supports_condition(trimmed, SelectorProfile::FullCascade).is_err()
-                {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@supports".to_owned(), trimmed.to_owned()));
-            }
-            "container" => {
-                if !has_non_ws_params
-                    || !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || parse_container_query(trimmed, SelectorProfile::FullCascade).is_err()
-                {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@container".to_owned(), trimmed.to_owned()));
-            }
-            "starting-style" => {
-                if has_non_ws_params {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@starting-style".to_owned(), String::new()));
-            }
-            "layer" => {
-                if !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || (has_non_ws_params && !is_valid_single_layer_name(&param_tokens))
-                {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@layer".to_owned(), trimmed.to_owned()));
-            }
-            _ => return NormalizedAtRules::Pruned(out),
-        }
-    }
-    NormalizedAtRules::Live(out)
 }
 
 #[cfg(test)]

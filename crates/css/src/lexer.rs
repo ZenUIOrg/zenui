@@ -147,6 +147,14 @@ pub enum CssToken {
     LeftBrace,
     /// `}`
     RightBrace,
+    /// 非法引号字符串（如未转义换行终止的字符串，供 `FullCascade` 单条声明/规则容错）。
+    BadString,
+    /// 非法未引号 `url(...)`（如含未转义空白、引号或左括号，供 `FullCascade` 单条声明/规则容错）。
+    BadUrl,
+    /// HTML 注释开始标记 `<!--`（CSS Syntax Level 3 CDO，仅在 `FullCascade` 顶层规则列表跳过）。
+    Cdo,
+    /// HTML 注释结束标记 `-->`（CSS Syntax Level 3 CDC，仅在 `FullCascade` 顶层规则列表跳过）。
+    Cdc,
 }
 
 /// 带位置区间的 CSS 词法单元。
@@ -166,6 +174,22 @@ pub struct SpannedToken {
 pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, ParseError> {
     let mut lexer = Lexer::new(input);
     lexer.tokenize_all()
+}
+
+/// 按 CSS Syntax Level 3 容错词法规则切分 CSS 文本（供 `FullCascade` 样式表与 inline 样式解析）：
+/// 未闭合注释忽略至 EOF，未转义换行字符串产出 [`CssToken::BadString`]，畸形未引号 `url(...)`
+/// 消耗残余至未转义 `)` 并产出 [`CssToken::BadUrl`]，EOF 处未闭合字符串与 `url(` 按规范自动收口。
+#[must_use]
+pub fn tokenize_tolerant(input: &str) -> Vec<SpannedToken> {
+    tokenize_tolerant_checked(input).0
+}
+
+/// 同 [`tokenize_tolerant`]，并额外报告是否在 EOF 处遇到未闭合的注释、字符串或 `url(`，
+/// 供孤立前奏解析判断在真实样式表中该前奏是否会吞掉后续 `{ … }` 块。
+pub(crate) fn tokenize_tolerant_checked(input: &str) -> (Vec<SpannedToken>, bool) {
+    let mut lexer = Lexer::new_tolerant(input);
+    let tokens = lexer.tokenize_all().unwrap_or_default();
+    (tokens, lexer.eof_unclosed)
 }
 
 /// 按 CSS Values 5 `attr(<name> number | <unit>)` 语义消费首个 CSS 记号：
@@ -711,6 +735,8 @@ struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    strict: bool,
+    eof_unclosed: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -719,6 +745,18 @@ impl<'a> Lexer<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            strict: true,
+            eof_unclosed: false,
+        }
+    }
+
+    fn new_tolerant(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            strict: false,
+            eof_unclosed: false,
         }
     }
 
@@ -768,10 +806,30 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if ch == '"' || ch == '\'' {
-                let text = self.consume_string(ch, start)?;
+                let token = self.consume_string(ch, start)?;
                 out.push(SpannedToken {
-                    token: CssToken::String(text),
+                    token,
                     span: Span::new(start, self.pos - start),
+                });
+                continue;
+            }
+            if ch == '<'
+                && self.peek_at(1) == Some('!')
+                && self.peek_at(2) == Some('-')
+                && self.peek_at(3) == Some('-')
+            {
+                self.pos += 4;
+                out.push(SpannedToken {
+                    token: CssToken::Cdo,
+                    span: Span::new(start, 4),
+                });
+                continue;
+            }
+            if ch == '-' && self.peek_at(1) == Some('-') && self.peek_at(2) == Some('>') {
+                self.pos += 3;
+                out.push(SpannedToken {
+                    token: CssToken::Cdc,
+                    span: Span::new(start, 3),
                 });
                 continue;
             }
@@ -828,7 +886,7 @@ impl<'a> Lexer<'a> {
                         if matches!(self.bytes.get(look), Some(b'"' | b'\'')) {
                             CssToken::Function(name)
                         } else {
-                            CssToken::Url(self.consume_url(start)?)
+                            self.consume_url(start)?
                         }
                     } else {
                         CssToken::Function(name)
@@ -872,17 +930,34 @@ impl<'a> Lexer<'a> {
             }
             self.pos += 1;
         }
-        Err(ParseError::new("unterminated CSS comment", start))
+        if self.strict {
+            return Err(ParseError::new("unterminated CSS comment", start));
+        }
+        self.eof_unclosed = true;
+        self.pos = self.bytes.len();
+        Ok(())
     }
 
-    fn consume_url(&mut self, start: usize) -> Result<String, ParseError> {
+    fn consume_bad_url_remnants(&mut self) {
+        while let Some(ch) = self.bump() {
+            if ch == ')' {
+                return;
+            }
+            if ch == '\\' && !matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
+                let _ = self.consume_escape();
+            }
+        }
+        self.eof_unclosed = true;
+    }
+
+    fn consume_url(&mut self, start: usize) -> Result<CssToken, ParseError> {
         while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
             self.bump();
         }
         let mut out = String::new();
         while let Some(ch) = self.bump() {
             if ch == ')' {
-                return Ok(out);
+                return Ok(CssToken::Url(out));
             }
             if ch.is_ascii_whitespace() {
                 while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
@@ -890,12 +965,23 @@ impl<'a> Lexer<'a> {
                 }
                 if self.peek() == Some(')') {
                     self.bump();
-                    return Ok(out);
+                    return Ok(CssToken::Url(out));
                 }
-                return Err(ParseError::new(
-                    "invalid unquoted `url()` token (quote the URL if it contains spaces)",
-                    start,
-                ));
+                if self.peek().is_none() {
+                    if self.strict {
+                        return Err(ParseError::new("unterminated `url()`", start));
+                    }
+                    self.eof_unclosed = true;
+                    return Ok(CssToken::Url(out));
+                }
+                if self.strict {
+                    return Err(ParseError::new(
+                        "invalid unquoted `url()` token (quote the URL if it contains spaces)",
+                        start,
+                    ));
+                }
+                self.consume_bad_url_remnants();
+                return Ok(CssToken::BadUrl);
             }
             if matches!(ch, '"' | '\'' | '(')
                 || ch <= '\x08'
@@ -903,33 +989,52 @@ impl<'a> Lexer<'a> {
                 || ('\x0E'..='\x1F').contains(&ch)
                 || ch == '\x7F'
             {
-                return Err(ParseError::new(
-                    "invalid character in unquoted `url()` (quote the URL instead)",
-                    start,
-                ));
+                if self.strict {
+                    return Err(ParseError::new(
+                        "invalid character in unquoted `url()` (quote the URL instead)",
+                        start,
+                    ));
+                }
+                self.consume_bad_url_remnants();
+                return Ok(CssToken::BadUrl);
             }
             if ch == '\\' {
                 if matches!(self.peek(), None | Some('\n' | '\r' | '\x0C')) {
-                    return Err(ParseError::new("invalid escape in unquoted `url()`", start));
+                    if self.strict {
+                        return Err(ParseError::new("invalid escape in unquoted `url()`", start));
+                    }
+                    self.consume_bad_url_remnants();
+                    return Ok(CssToken::BadUrl);
                 }
                 out.push(self.consume_escape()?);
             } else {
                 out.push(ch);
             }
         }
-        Err(ParseError::new("unterminated `url()`", start))
+        if self.strict {
+            Err(ParseError::new("unterminated `url()`", start))
+        } else {
+            self.eof_unclosed = true;
+            Ok(CssToken::Url(out))
+        }
     }
 
-    fn consume_string(&mut self, quote: char, start: usize) -> Result<String, ParseError> {
+    fn consume_string(&mut self, quote: char, start: usize) -> Result<CssToken, ParseError> {
         self.bump();
         let mut out = String::new();
-        while let Some(ch) = self.bump() {
+        while let Some(ch) = self.peek() {
             if ch == quote {
-                return Ok(out);
+                self.bump();
+                return Ok(CssToken::String(out));
             }
             if matches!(ch, '\n' | '\r' | '\x0C') {
-                return Err(ParseError::new("unterminated CSS string literal", start));
+                if self.strict {
+                    return Err(ParseError::new("unterminated CSS string literal", start));
+                }
+                // CSS Syntax 3：未转义换行终止字符串为 `bad-string` 且不消费该换行符，使其作为后续空白被重新词法化。
+                return Ok(CssToken::BadString);
             }
+            self.bump();
             if ch == '\\' {
                 if matches!(self.peek(), Some('\n' | '\x0C')) {
                     self.bump();
@@ -945,7 +1050,12 @@ impl<'a> Lexer<'a> {
                 out.push(ch);
             }
         }
-        Err(ParseError::new("unterminated CSS string literal", start))
+        if self.strict {
+            Err(ParseError::new("unterminated CSS string literal", start))
+        } else {
+            self.eof_unclosed = true;
+            Ok(CssToken::String(out))
+        }
     }
 
     fn consume_escape(&mut self) -> Result<char, ParseError> {

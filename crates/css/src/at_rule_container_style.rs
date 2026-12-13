@@ -410,6 +410,14 @@ fn parse_style_feature(src: &str, trimmed: &[SpannedToken]) -> Result<StyleFeatu
     })
 }
 
+fn push_sanitized_slice(out: &mut String, slice: &str) {
+    if slice.contains('\0') {
+        out.push_str(&slice.replace('\0', "\u{FFFD}"));
+    } else {
+        out.push_str(slice);
+    }
+}
+
 fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
     let trimmed = trim_ws(tokens);
     if trimmed.is_empty() {
@@ -420,7 +428,10 @@ fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
     for tok in trimmed {
         if matches!(tok.token, CssToken::Whitespace) {
             if !matches!(prev, Some(CssToken::Whitespace)) {
-                out.push_str(&src[tok.span.offset..tok.span.offset + tok.span.len]);
+                push_sanitized_slice(
+                    &mut out,
+                    &src[tok.span.offset..tok.span.offset + tok.span.len],
+                );
             }
             prev = Some(&tok.token);
         } else {
@@ -429,7 +440,10 @@ fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
             {
                 out.push_str("/**/");
             }
-            out.push_str(&src[tok.span.offset..tok.span.offset + tok.span.len]);
+            push_sanitized_slice(
+                &mut out,
+                &src[tok.span.offset..tok.span.offset + tok.span.len],
+            );
             prev = Some(&tok.token);
         }
     }

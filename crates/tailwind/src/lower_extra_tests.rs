@@ -1108,3 +1108,271 @@ fn lowered_candidates_preserve_outer_layer_order_when_inner_selector_or_at_rule_
             .is_err()
     );
 }
+
+#[test]
+fn lowered_candidates_defer_hoisted_properties_on_rejected_variants_only() {
+    let env = Environment::full_cascade();
+    let probe = Facts::standalone(NodeFacts::new("div"));
+
+    // 1. Tailwind 在变体阶段直接拒绝的候选不得向样式表提升任何 `@property`（`--tw-content` / `--tw-shadow*`）。
+    for rejected in [
+        "before:not-[&::before]:p-4",
+        "not-[&::before]:shadow-md",
+        "[@layer_early]:not-[&::before]:shadow-md",
+        "group-not-dark:shadow-md",
+        "[@layer_early]:[&::before::after]:not-[&::before]:shadow-md",
+    ] {
+        let mut ds = DesignSystem::new();
+        let lowered = ds.lower_candidates(&[rejected]).unwrap();
+        assert_eq!(
+            lowered.sheet.property_count(),
+            0,
+            "rejected candidate `{rejected}` must not hoist @property"
+        );
+        let tr = resolve_lowered(&[rejected], &probe, &env);
+        assert_eq!(tr.computed_value("--tw-content"), "");
+        assert_eq!(tr.computed_value("--tw-shadow"), "");
+    }
+
+    // 2. 未被 Tailwind 拒绝、仅在浏览器解析期被剪枝的候选须按 Tailwind 4.3.5 语义继续提升 `@property`。
+    for pruned_but_emitted in [
+        "[@layer_early]:[&::before::after]:shadow-md",
+        "not-[@media_only_screen]:shadow-md",
+        "[&::before::after]:shadow-md",
+        "[@container_bogus]:shadow-md",
+        "[@supports_bogus]:shadow-md",
+    ] {
+        let mut ds = DesignSystem::new();
+        let lowered = ds.lower_candidates(&[pruned_but_emitted]).unwrap();
+        assert!(
+            lowered.sheet.property_count() > 0,
+            "emitted-then-pruned candidate `{pruned_but_emitted}` must hoist @property"
+        );
+        let tr = resolve_lowered(&[pruned_but_emitted], &probe, &env);
+        assert_eq!(tr.computed_value("--tw-shadow"), "0 0 #0000");
+    }
+    let tr_before_pruned = resolve_lowered(&["[&::before::after]:before:p-4"], &probe, &env);
+    assert_eq!(tr_before_pruned.computed_value("--tw-content"), "\"\"");
+}
+
+#[test]
+fn lowered_candidates_hoist_layers_after_dead_selectors_and_preserve_ast_source_order() {
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let eval_padding_top = |ds: &mut DesignSystem, candidates: &[&str]| -> String {
+        let mut node = NodeFacts::new("div");
+        for &c in candidates {
+            node = node.with_class(c);
+        }
+        let lowered = ds.lower_candidates(candidates).unwrap();
+        let layers = StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        };
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(node),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+        .computed_value("padding-top")
+    };
+
+    // 1. 非嵌套态失效选择器后接 `@layer` / `@media` 变体，外层提升的 `@layer` 仍按 Tailwind 4.3.5 顺序注册。
+    for (label, hoisted_candidate) in [
+        ("dead then layer", "[&::before::after]:[@layer_early]:p-1"),
+        (
+            "dead then true media then layer",
+            "[&::before::after]:[@media_(min-width:1px)]:[@layer_early]:p-1",
+        ),
+        (
+            "dead then layer then before",
+            "[&::before::after]:[@layer_early]:before:p-1",
+        ),
+    ] {
+        let mut ds = DesignSystem::new();
+        let got = eval_padding_top(
+            &mut ds,
+            &[
+                hoisted_candidate,
+                "[@layer_late]:[div&]:p-2",
+                "[@layer_early]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(got, "8px", "expected `early < late` for {label}");
+    }
+    // `[&::before::after]:[@layer_early]:before:p-1` 同时提升 `--tw-content`。
+    {
+        let mut ds = DesignSystem::new();
+        let lowered = ds
+            .lower_candidates(&["[&::before::after]:[@layer_early]:before:p-1"])
+            .unwrap();
+        assert!(lowered.sheet.property_count() > 0);
+    }
+
+    // 2. 跨失效选择器的嵌套层 `a` -> `a.b` 均须注册，使 `a.b < a.c`。
+    {
+        let mut ds = DesignSystem::new();
+        let got = eval_padding_top(
+            &mut ds,
+            &[
+                "[@layer_a]:[&::before::after]:[@layer_b]:p-1",
+                "[@layer_a.c]:[div&]:p-2",
+                "[@layer_a.b]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(got, "8px", "nested `@layer a.b` across dead selector");
+    }
+
+    // 3. 失效选择器后的假 `@media`、非法 `@supports` 或进入 `before:` 嵌套后的 `@layer` 不得激活。
+    for (label, suppressed_candidate) in [
+        (
+            "dead then false media then layer",
+            "[&::before::after]:[@media_(max-width:0px)]:[@layer_early]:p-1",
+        ),
+        (
+            "dead then invalid supports then layer",
+            "[&::before::after]:[@supports_bogus]:[@layer_early]:p-1",
+        ),
+        (
+            "dead then before then layer",
+            "[&::before::after]:before:[@layer_early]:p-1",
+        ),
+        (
+            "before then dead then layer",
+            "before:[&::before::after]:[@layer_early]:p-1",
+        ),
+        (
+            "single pseudo then before then layer",
+            "[&::before]:before:[@layer_early]:p-1",
+        ),
+    ] {
+        let mut ds = DesignSystem::new();
+        let got = eval_padding_top(
+            &mut ds,
+            &[
+                suppressed_candidate,
+                "[@layer_late]:[div&]:p-2",
+                "[@layer_early]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(
+            got, "12px",
+            "expected suppressed `early` (so `late < early`) for {label}"
+        );
+    }
+
+    // 4. `[@layer_a]` 在非法 `@supports` 或嵌套死选择器之前仍正常注册 `a`，而其后的 `[@layer_b]` 不得注册 `a.b`。
+    for (label, partial_candidate) in [
+        (
+            "dead + layer_a + invalid supports + layer_b",
+            "[&::before::after]:[@layer_a]:[@supports_bogus]:[@layer_b]:p-1",
+        ),
+        (
+            "before + layer_a + dead + layer_b",
+            "before:[@layer_a]:[&::before::after]:[@layer_b]:p-1",
+        ),
+    ] {
+        let mut ds = DesignSystem::new();
+        let got_a = eval_padding_top(
+            &mut ds,
+            &[
+                partial_candidate,
+                "[@layer_z]:[div&]:p-2",
+                "[@layer_a]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(got_a, "8px", "expected `a < z` for {label}");
+
+        let mut ds_b = DesignSystem::new();
+        let got_ab = eval_padding_top(
+            &mut ds_b,
+            &[
+                partial_candidate,
+                "[@layer_a.c]:[div&]:p-2",
+                "[@layer_a.b]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(got_ab, "12px", "expected `a.b` NOT registered for {label}");
+    }
+
+    // 5. 自定义工具：无直接声明时 `[&::before::after]:my-layered` 提升 `@layer uinner`；
+    //    有直接声明时 `[&::before::after]:u-decl-then-layer` 滞留于失效规则内，不得注册 `afterdecl`。
+    {
+        let mut ds = DesignSystem::new();
+        ds.register_static_utility(
+            "my-layered",
+            vec![AstNode::at_rule(
+                "@layer",
+                "uinner",
+                vec![AstNode::decl("padding-top", "4px")],
+            )],
+        );
+        ds.register_static_utility(
+            "u-decl-then-layer",
+            vec![
+                AstNode::decl("color", "red"),
+                AstNode::at_rule(
+                    "@layer",
+                    "afterdecl",
+                    vec![AstNode::decl("padding-top", "4px")],
+                ),
+            ],
+        );
+        let got_hoisted = eval_padding_top(
+            &mut ds,
+            &[
+                "[&::before::after]:my-layered",
+                "[@layer_late]:[div&]:p-2",
+                "[@layer_uinner]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(got_hoisted, "8px", "utility-internal @layer must hoist");
+
+        let got_nested = eval_padding_top(
+            &mut ds,
+            &[
+                "[&::before::after]:u-decl-then-layer",
+                "[@layer_late]:[div&]:p-2",
+                "[@layer_afterdecl]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(
+            got_nested, "12px",
+            "utility @layer after direct decl must not hoist"
+        );
+    }
+
+    // 6. AST 源码顺序保真：`before:my-ordered` 中存活规则 `@layer first` 先于被剪枝的 `@layer second`，
+    //    因而层序严格为 `first < second`（绝不可因剪枝标记提前冲刷而反转为 `second < first`）。
+    {
+        let mut ds = DesignSystem::new();
+        ds.register_static_utility(
+            "my-ordered",
+            vec![
+                AstNode::at_rule("@layer", "first", vec![AstNode::decl("padding-top", "4px")]),
+                AstNode::at_rule(
+                    "@layer",
+                    "second",
+                    vec![AstNode::rule(
+                        "&::before::after",
+                        vec![AstNode::decl("padding-top", "8px")],
+                    )],
+                ),
+            ],
+        );
+        let got = eval_padding_top(
+            &mut ds,
+            &[
+                "before:my-ordered",
+                "[@layer_second]:[div&]:p-2",
+                "[@layer_first]:[div:where(*)&]:p-3",
+            ],
+        );
+        assert_eq!(
+            got, "8px",
+            "exact AST order must register `first < second` so `second` (8px) beats `first` (12px)"
+        );
+    }
+}

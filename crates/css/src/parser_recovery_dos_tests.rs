@@ -810,4 +810,153 @@ fn style_query_feature_strips_trailing_important_and_marks_malformed_values_unsu
         err.message().contains("maximum depth"),
         "unexpected error: {err}"
     );
+
+    // CSS Syntax 3 输入流预处理：`style(--x: a\0b)` 必须把 NUL 规范化为 U+FFFD，与声明侧保持一致。
+    assert_eq!(
+        parse_single_style("style(--x: foo\0bar)"),
+        StyleFeature::CustomProp {
+            name: "--x".to_owned(),
+            value: Some("foo\u{FFFD}bar".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn full_cascade_recovers_bad_url_bad_string_unterminated_comments_and_cdo_cdc() {
+    // 1. bad-url（含转义 `\)`）、自定义属性/回退 bad-url、未闭合注释与未转义换行 bad-string 均按单声明/单规则恢复。
+    let css = r#"
+        .a { color: rgb(1, 2, 3); }
+        .b { background-image: url(bad url); --x: url(a b\)c); order: var(--m, url(bad url)); color: rgb(4, 5, 6); }
+        .c { content: "abc
+; z-index: 45; }
+        .d { color: rgb(7, 8, 9); } /* unterminated trailing comment"#;
+    let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).expect("FullCascade bad-url");
+    assert_eq!(sheet.rules.len(), 4);
+    let props_at = |idx: usize| -> Vec<&str> {
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[idx] else {
+            panic!("expected style rule at {idx}");
+        };
+        declarations.iter().map(|d| d.property.as_str()).collect()
+    };
+    assert_eq!(props_at(0), vec!["color"]);
+    assert_eq!(props_at(1), vec!["color"]);
+    assert_eq!(props_at(2), vec!["z-index"]);
+    assert_eq!(props_at(3), vec!["color"]);
+
+    // 2. inline `style` 容错路径：EOF 处未闭合字符串与 `url(` 自动收口且补齐规范闭合符，未闭合注释忽略至 EOF。
+    let inline =
+        parse_inline_style_full_cascade("z-index: 53; --s: \"abc").expect("inline eof str");
+    assert_eq!(inline.len(), 2);
+    assert_eq!(inline[1].property, "--s");
+    assert_eq!(inline[1].raw_value, "\"abc\"");
+    let inline_url =
+        parse_inline_style_full_cascade("z-index: 54; --u: url(a   ").expect("inline eof url");
+    assert_eq!(inline_url.len(), 2);
+    assert_eq!(inline_url[1].raw_value, "url(\"a\")");
+    let inline_cmt =
+        parse_inline_style_full_cascade("z-index: 34; /* unterminated").expect("inline eof cmt");
+    assert_eq!(inline_cmt.len(), 1);
+    assert_eq!(inline_cmt[0].property, "z-index");
+
+    // 3. CDO/CDC (`<!--` / `-->`) 仅在 `FullCascade` 顶层规则列表跳过，嵌套分组、样式块与 `@keyframes` 均不跳过，
+    //    且自定义属性值中 `--y: <!--;` / `--x: -->;` / `--w: --->;` 均合法。
+    let cdo_top = parse_stylesheet(
+        "<!-- .a { z-index: 1; } --> .b { z-index: 2; } <!-- @layer l1; -->",
+        SelectorProfile::FullCascade,
+    )
+    .expect("top-level CDO/CDC");
+    assert_eq!(cdo_top.rules.len(), 2);
+    assert_eq!(cdo_top.layer_decls.len(), 1);
+    let cdo_nested = parse_stylesheet(
+        "@media all { <!-- .a { z-index: 1; } .b { z-index: 2; } } \
+         #p { <!-- z-index: 1; --> padding-top: 5px; --x: -->; --y: <!--; --w: --->; } \
+         @keyframes k { <!-- from { opacity: 0; } 50% { opacity: 0.5; } --> to { opacity: 1; } }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("nested CDO/CDC");
+    assert_eq!(cdo_nested.rules.len(), 3);
+    let ParsedRule::Style { declarations, .. } = &cdo_nested.rules[1] else {
+        panic!("expected #p rule");
+    };
+    let p_props: Vec<(&str, &str)> = declarations
+        .iter()
+        .map(|d| (d.property.as_str(), d.raw_value.as_str()))
+        .collect();
+    assert_eq!(
+        p_props,
+        vec![("--x", "-->"), ("--y", "<!--"), ("--w", "--->")]
+    );
+    let ParsedRule::Keyframes { rule: kf, .. } = &cdo_nested.rules[2] else {
+        panic!("expected keyframes");
+    };
+    assert_eq!(kf.stops.len(), 1);
+    assert_eq!(kf.stops[0].offsets, vec![50.0]);
+
+    // Restricted 档保持严格报错。
+    for bad in [
+        ".b { background-image: url(bad url); }",
+        ".d { color: red; } /* unterminated",
+        "<!-- .a { color: red; } -->",
+    ] {
+        assert!(
+            parse_stylesheet(bad, SelectorProfile::Restricted).is_err(),
+            "Restricted must reject `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn full_cascade_prelude_tracks_nested_braces_and_degrades_media_query_lists_per_branch() {
+    // 1. `take_prelude_and_block` 在 `()`/`[]` 内配对追踪 `{ ... }`，防止前奏内走私规则。
+    let smuggle_css = r#"
+        @media ( { ) ; #leak1 { z-index: 3; } } ) { #in1 { z-index: 4; } } #after1 { z-index: 5; }
+        @unknown ( { ) ; #leak2 { z-index: 3; } } ) ; #after2 { z-index: 5; }
+        [ { ] ; #leak3 { z-index: 3; } } ] { #in3 { z-index: 4; } } #after3 { z-index: 5; }
+        #nest4 { .bad ( { ) ; & { z-index: 3; } } ) { z-index: 4; } z-index: 7; }
+        @keyframes k { ( { ) ; from { opacity: 0; } } ) { opacity: 0.2; } to { opacity: 1; } }
+    "#;
+    let sheet = parse_stylesheet(smuggle_css, SelectorProfile::FullCascade).expect("smuggle");
+    // 存活规则仅应为 #after1、#after2、#after3、#nest4 (z-index: 7) 与 @keyframes k (仅 100%)。
+    assert_eq!(sheet.rules.len(), 5);
+    let ParsedRule::Style { declarations, .. } = &sheet.rules[3] else {
+        panic!("expected #nest4");
+    };
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations[0].property, "z-index");
+    assert_eq!(declarations[0].raw_value, "7");
+    let ParsedRule::Keyframes { rule: kf, .. } = &sheet.rules[4] else {
+        panic!("expected keyframes");
+    };
+    assert_eq!(kf.stops.len(), 1);
+    assert_eq!(kf.stops[0].offsets, vec![100.0]);
+
+    // 2. W3C Media Queries 4：空 `@media { ... }` 合法恒真；逗号列表逐分支降级 `not all`；全无效非空列表跳过整块。
+    let mq_css = r#"
+        @media { #m1 { z-index: 1; } }
+        @media (min-width: 1px), (invalid $$$) { #m2 { z-index: 2; } }
+        @media (invalid $$$), (min-width: 1px) { #m3 { z-index: 3; } }
+        @media (min-width: 1px), only (min-width: 1px) { #m4 { z-index: 4; } }
+        @media (min-width: 1px), { #m5 { z-index: 5; } }
+        @media (min-width: 1px), ) { #m6 { z-index: 6; } }
+        @media (min-width: 1px), url(bad url) { #m7 { z-index: 7; } }
+        @media , { #dead1 { z-index: 99; } }
+        @media (invalid $$$) { @layer dead-layer; #dead2 { z-index: 99; } }
+        #m8 { @media { z-index: 8; } @media (min-width: 1px), (invalid $$$) { order: 8; } }
+    "#;
+    let mq_sheet = parse_stylesheet(mq_css, SelectorProfile::FullCascade).expect("mq4 recovery");
+    // m1..m7 (7 条) + #m8 内两条嵌套规则 (2 条) = 9 条；dead1/dead2 与 dead-layer 均不产出。
+    assert_eq!(mq_sheet.rules.len(), 9);
+    assert!(mq_sheet.layer_decls.is_empty());
+
+    // Restricted 仍拒绝空 `@media` 与非法逗号分支。
+    assert!(
+        parse_stylesheet("@media { .a { color: red; } }", SelectorProfile::Restricted).is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@media (min-width: 1px), (invalid $$$) { .a { color: red; } }",
+            SelectorProfile::Restricted
+        )
+        .is_err()
+    );
 }

@@ -1,5 +1,6 @@
 //! 记号级 `var()` / `attr()` 词法扫描、安全代换、复解析与 `direction` 优先求值辅助。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
@@ -473,6 +474,24 @@ pub(crate) struct TokenSafeWriter {
     overflowed: bool,
 }
 
+/// 按 CSS Syntax Level 3 预处理将 NUL（`\0`）替换为 U+FFFD；无 `\0` 时零分配借用原切片。
+pub(crate) fn sanitize_css_nul(input: &str) -> Cow<'_, str> {
+    if input.contains('\0') {
+        Cow::Owned(input.replace('\0', "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+/// 计算 `\0 -> \u{FFFD}` 替换后的 UTF-8 字节长度（不分配堆内存，用于在分配前校验展开预算）。
+pub(crate) fn sanitized_css_nul_len(input: &str) -> usize {
+    if !input.as_bytes().contains(&0) {
+        return input.len();
+    }
+    let nul_count = input.as_bytes().iter().filter(|&&b| b == 0).count();
+    input.len().saturating_add(nul_count.saturating_mul(2))
+}
+
 impl TokenSafeWriter {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
@@ -515,20 +534,22 @@ impl TokenSafeWriter {
                 .as_ref()
                 .is_some_and(|prev| needs_css_comment_separator(prev, tok)),
         ) * 4;
+        let clean_len = sanitized_css_nul_len(slice);
         if self
             .out
             .len()
             .saturating_add(sep_len)
-            .saturating_add(slice.len())
+            .saturating_add(clean_len)
             > MAX_VAR_EXPANDED_BYTES
         {
             self.overflowed = true;
             return;
         }
+        let clean = sanitize_css_nul(slice);
         if sep_len > 0 {
             self.out.push_str("/**/");
         }
-        self.out.push_str(slice);
+        self.out.push_str(&clean);
         self.last_emitted = Some(tok.clone());
     }
 
@@ -585,15 +606,16 @@ impl TokenSafeWriter {
     }
 
     fn push_substituted_inner(&mut self, replacement: &str, tainted: bool) {
-        if self.overflowed
-            || self.out.len().saturating_add(replacement.len()) > MAX_VAR_EXPANDED_BYTES
-        {
+        let clean_len = sanitized_css_nul_len(replacement);
+        if self.overflowed || self.out.len().saturating_add(clean_len) > MAX_VAR_EXPANDED_BYTES {
             self.overflowed = true;
             return;
         }
-        let Ok(ts) = tokenize(replacement) else {
+        let clean = sanitize_css_nul(replacement);
+        let text = clean.as_ref();
+        let Ok(ts) = tokenize(text) else {
             let start = self.out.len();
-            self.out.push_str(replacement);
+            self.out.push_str(text);
             if tainted && self.out.len() > start {
                 self.tainted_spans.push((start, self.out.len()));
             }
@@ -609,12 +631,7 @@ impl TokenSafeWriter {
             .as_ref()
             .is_some_and(|prev| needs_css_comment_separator(prev, &ts[0].token));
         if needs_sep
-            && self
-                .out
-                .len()
-                .saturating_add(4)
-                .saturating_add(replacement.len())
-                > MAX_VAR_EXPANDED_BYTES
+            && self.out.len().saturating_add(4).saturating_add(text.len()) > MAX_VAR_EXPANDED_BYTES
         {
             self.overflowed = true;
             return;
@@ -623,7 +640,7 @@ impl TokenSafeWriter {
             self.out.push_str("/**/");
         }
         let start = self.out.len();
-        self.out.push_str(replacement);
+        self.out.push_str(text);
         if tainted && self.out.len() > start {
             self.tainted_spans.push((start, self.out.len()));
         }
@@ -653,6 +670,7 @@ pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> 
         CssToken::Ident(_)
             | CssToken::Function(_)
             | CssToken::Url(_)
+            | CssToken::Cdc
             | CssToken::Number { .. }
             | CssToken::Dimension { .. }
             | CssToken::Percentage { .. }
@@ -664,18 +682,26 @@ pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> 
     }
     matches!(
         (left, right),
+        (CssToken::Ident(s), CssToken::Delim('>')) if s == "--"
+    ) || matches!(
+        (left, right),
         (
             CssToken::Delim('#'),
             CssToken::Ident(_)
                 | CssToken::Function(_)
                 | CssToken::Url(_)
+                | CssToken::Cdc
                 | CssToken::Number { .. }
                 | CssToken::Dimension { .. }
                 | CssToken::Percentage { .. }
                 | CssToken::Delim('-'),
         ) | (
             CssToken::Delim('@'),
-            CssToken::Ident(_) | CssToken::Function(_) | CssToken::Url(_) | CssToken::Delim('-'),
+            CssToken::Ident(_)
+                | CssToken::Function(_)
+                | CssToken::Url(_)
+                | CssToken::Cdc
+                | CssToken::Delim('-'),
         ) | (CssToken::Delim('/'), CssToken::Delim('*'))
             | (CssToken::Delim('<'), CssToken::Delim('!'))
             | (
@@ -683,6 +709,7 @@ pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> 
                 CssToken::Ident(_)
                     | CssToken::Function(_)
                     | CssToken::Url(_)
+                    | CssToken::Cdc
                     | CssToken::Number { .. }
                     | CssToken::Dimension { .. }
                     | CssToken::Percentage { .. }
@@ -715,20 +742,22 @@ pub(crate) fn needs_css_comment_separator(left: &CssToken, right: &CssToken) -> 
 /// 将已含系统 `text_scale` 的自定义属性代换文本中的 `px` 维度除回 `text_scale`，
 /// 避免 `font-size` 求值阶段对其施加二次缩放。
 pub(crate) fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
+    let clean = sanitize_css_nul(input);
+    let src = clean.as_ref();
     if !text_scale.is_finite() || (text_scale - 1.0).abs() < 1e-9 || text_scale <= 0.0 {
-        return input.to_owned();
+        return src.to_owned();
     }
-    let Ok(tokens) = tokenize(input) else {
-        return input.to_owned();
+    let Ok(tokens) = tokenize(src) else {
+        return src.to_owned();
     };
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(src.len());
     for tok in &tokens {
         if let CssToken::Dimension { value, unit, .. } = &tok.token
             && unit.eq_ignore_ascii_case("px")
         {
             out.push_str(&format_css_px(*value / text_scale));
         } else {
-            out.push_str(&input[tok.span.offset..tok.span.offset + tok.span.len]);
+            out.push_str(&src[tok.span.offset..tok.span.offset + tok.span.len]);
         }
     }
     out
@@ -1050,8 +1079,13 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
         });
     }
     if !has_real_var_or_attr_token(input) {
+        if sanitized_css_nul_len(input) > MAX_VAR_EXPANDED_BYTES {
+            return Err(ResolveError::EvalDepthExceeded {
+                property: input.chars().take(64).collect(),
+            });
+        }
         return Ok(StandardSubOutcome::Value(SubstitutedText {
-            text: input.to_owned(),
+            text: sanitize_css_nul(input).into_owned(),
             tainted_spans: Vec::new(),
         }));
     }

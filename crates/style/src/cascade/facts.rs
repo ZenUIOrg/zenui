@@ -815,7 +815,11 @@ impl ThemeVars {
         let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
-        self.vars.insert(id, value.into());
+        let mut val = value.into();
+        if val.contains('\0') {
+            val = val.replace('\0', "\u{FFFD}");
+        }
+        self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
         Ok(())
     }

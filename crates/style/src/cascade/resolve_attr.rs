@@ -13,7 +13,8 @@ use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver};
 use super::resolve_var::{
     SubstitutedText, TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token,
-    split_var_args, substitute_resolved_vars_with_attrs, try_escape_css_string_literal_bounded,
+    sanitize_css_nul, sanitized_css_nul_len, split_var_args, substitute_resolved_vars_with_attrs,
+    try_escape_css_string_literal_bounded,
 };
 use super::sheet::PropertySyntax;
 
@@ -308,7 +309,8 @@ pub(crate) fn finish_attr_type_syntax(
     substituted: &str,
     syntax: Option<&PropertySyntax>,
 ) -> Option<String> {
-    let trimmed = substituted.trim_ascii();
+    let clean = sanitize_css_nul(substituted);
+    let trimmed = clean.trim_ascii();
     validate_declaration_value_str(trimmed, false, false).ok()?;
     if is_single_css_wide_keyword(trimmed) {
         // CSS Values 5 `attr(... type(<syntax>))`（含 `type(*)`）在嵌套替换后拒绝 CSS-wide 关键字，
@@ -405,7 +407,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
                 return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
             }
             let trimmed = attr_val.trim_ascii();
-            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+            if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),
                 });
@@ -878,7 +880,7 @@ fn eval_attr_in_custom_step_inner(
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
             let trimmed = attr_val.trim_ascii();
-            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+            if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),
                 });

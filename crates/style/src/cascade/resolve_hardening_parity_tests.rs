@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::computed::{AlignVal, TextAlignVal};
+use super::computed::{AlignVal, ComputedStyle, ContainerTypeVal, TextAlignVal, ZIndexVal};
 use super::facts::{Environment, Facts, NodeFacts, PseudoStateFlags, ResolveError, ThemeVars};
 use super::property::{CustomPropId, MAX_INTERNED_NAME_BYTES, PropertyId, is_custom_interned};
 use super::resolve::ResolveTrace;
 use super::sheet::{CompiledSheet, StyleLayers};
 use super::types::{
-    CascadeDirection, ColorSchemePref, FixedPx, FontFamilyId, MAX_INTERNED_FONT_FAMILY_BYTES,
+    CascadeDirection, ColorSchemePref, FixedPx, FontFamilyId, LengthPercentage,
+    MAX_INTERNED_FONT_FAMILY_BYTES,
 };
 use super::value::{Decl, MAX_INTERNED_VALUE_BYTES};
 use super::{CapabilityMatrix, Inherited, Resolve};
@@ -1120,4 +1121,222 @@ fn angle_clamping_matches_blink_across_property_gradients_and_generic_values() {
         tr_conic_nan.computed_value("background-image"),
         "conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
     );
+}
+
+#[test]
+fn deep_ancestor_container_chain_builds_compares_bounds_lookup_and_drops_without_stack_overflow() {
+    let env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        r"
+        .named-far { container-type: inline-size; container-name: far; --tok: far; }
+        .named-near { container-type: inline-size; container-name: near; --tok: near; }
+        @container far style(--tok: far) { .leaf { order: 11; } }
+        @container near style(--tok: near) { .leaf { z-index: 22; } }
+        ",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 构造 10,000 层嵌套容器链（含远端 `far` 与近端 `near`），验证线性构造、比较、调试格式化与迭代释放不栈溢出。
+    let mut cur_inherited = Inherited::root(&env);
+    let far_facts = Facts::standalone(NodeFacts::new("div").with_class("named-far"));
+    let far_style =
+        Resolve::resolve_layers(&layers, &far_facts, &cur_inherited, None, &env).unwrap();
+    cur_inherited = Inherited::from_parent(&far_style);
+
+    let mut leaf_style = far_style;
+    for depth in 0..5_000usize {
+        if depth == 4_950 {
+            let near_facts = Facts::standalone(NodeFacts::new("div").with_class("named-near"));
+            leaf_style =
+                Resolve::resolve_layers(&layers, &near_facts, &cur_inherited, None, &env).unwrap();
+        } else {
+            leaf_style = ComputedStyle::initial();
+            leaf_style.props.container_type = ContainerTypeVal::InlineSize;
+            leaf_style.props.container_name = Some(Arc::from("mid"));
+            leaf_style.ancestor_container_fonts = cur_inherited.container_fonts.clone();
+            leaf_style.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+        }
+        cur_inherited = Inherited::from_parent(&leaf_style);
+    }
+
+    // 同父共享前缀 `PartialEq` 走 `Arc::ptr_eq` O(1) 短路，且深度为 5,000+ 时无栈溢出。
+    let sibling_a = Inherited::from_parent(&leaf_style);
+    let sibling_b = Inherited::from_parent(&leaf_style);
+    assert_eq!(sibling_a, sibling_b);
+
+    // 距离 50 跳的 `near` 命中，超过 `MAX_NAMED_CONTAINER_HOPS`（4,096）的 `far` 被安全截断。
+    let leaf_facts = Facts::standalone(NodeFacts::new("div").with_class("leaf"));
+    let leaf = Resolve::resolve_layers(&layers, &leaf_facts, &cur_inherited, None, &env).unwrap();
+    assert_eq!(leaf.layout.z_index, ZIndexVal::Integer(22));
+    assert_eq!(leaf.layout.order, 0);
+
+    // 继续扩展至 10,000 层后显式 drop，确保迭代 `Drop` 与 `Debug` 均无栈溢出。
+    for _ in 0..5_000usize {
+        let mut step = ComputedStyle::initial();
+        step.props.container_type = ContainerTypeVal::InlineSize;
+        step.ancestor_container_fonts = cur_inherited.container_fonts.clone();
+        step.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+        cur_inherited = Inherited::from_parent(&step);
+    }
+    let dbg = format!("{:?}", cur_inherited.container_fonts);
+    assert!(dbg.starts_with('['));
+    drop(cur_inherited);
+}
+
+#[test]
+fn full_cascade_media_layer_gating_and_lowered_comma_media_lists() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_id("t"));
+    let inherited = Inherited::root(&env);
+
+    // 1. 样式表路径：全非法或 `,` 空前奏不注册内部 `@layer`，空前奏与含合法分支的逗号列表正常注册。
+    let css = r"
+        @media (invalid $$$) { @layer bad-media; }
+        @media , { @layer comma-only; }
+        @media (min-width: 1px), (invalid $$$) { @layer good-media; }
+        @media { @layer empty-media; }
+        @layer later;
+        @layer bad-media { #t { order: 10; } }
+        @layer comma-only { #t { z-index: 10; } }
+        @layer good-media { #t { padding-top: 10px; } }
+        @layer empty-media { #t { padding-bottom: 10px; } }
+        @layer later { #t { order: 20; z-index: 20; padding-top: 20px; padding-bottom: 20px; } }
+    ";
+    let tr = resolve_css(css, &facts, &inherited, None, &env);
+    // `bad-media` 与 `comma-only` 未在 `@media` 内激活，因而在 `later` 之后才首次声明 -> 覆盖 `later`（10 胜出）。
+    assert_eq!(tr.computed_value("order"), "10");
+    assert_eq!(tr.computed_value("z-index"), "10");
+    // `good-media` 与 `empty-media` 在 `later` 之前激活 -> `later` 胜出（20px 胜出）。
+    assert_eq!(tr.computed_value("padding-top"), "20px");
+    assert_eq!(tr.computed_value("padding-bottom"), "20px");
+
+    // 2. 结构化下沉路径 `push_lowered_rule`：支持空 `@media` 与混合合法/非法逗号列表，拒绝未闭合注释或括号。
+    let mut builder = super::SheetBuilder::for_lowered_rules();
+    assert_eq!(
+        builder
+            .push_lowered_rule(
+                0,
+                "#t",
+                &[("@media".to_owned(), String::new())],
+                &[("order".to_owned(), "7".to_owned(), false)],
+                None,
+            )
+            .unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        builder
+            .push_lowered_rule(
+                1,
+                "#t",
+                &[(
+                    "@media".to_owned(),
+                    "(min-width: 1px), (invalid $$$)".to_owned(),
+                )],
+                &[("z-index".to_owned(), "9".to_owned(), false)],
+                None,
+            )
+            .unwrap(),
+        vec![0]
+    );
+    for dead_media in [
+        "/*unterminated",
+        "(min-width: 1px), /*unterminated",
+        "(min-width: 1px), (invalid [",
+        "(min-width: 1px), \"unterminated",
+        ",",
+    ] {
+        assert!(
+            builder
+                .push_lowered_rule(
+                    2,
+                    "#t",
+                    &[
+                        ("@media".to_owned(), dead_media.to_owned()),
+                        ("@layer".to_owned(), "should-not-register".to_owned()),
+                    ],
+                    &[("padding-left".to_owned(), "5px".to_owned(), false)],
+                    None,
+                )
+                .unwrap()
+                .is_empty(),
+            "dead lowered `@media {dead_media}` must not emit rules"
+        );
+    }
+    let lowered_sheet = builder.build();
+    let lowered_layers = StyleLayers {
+        utilities: &[&lowered_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let res = Resolve::resolve_layers(&lowered_layers, &facts, &inherited, None, &env).unwrap();
+    assert_eq!(res.layout.order, 7);
+    assert_eq!(res.layout.z_index, ZIndexVal::Integer(9));
+    assert_eq!(res.layout.padding.left, LengthPercentage::Px(FixedPx::ZERO));
+}
+
+#[test]
+fn css_nul_preprocessing_normalizes_style_query_attr_type_star_and_theme_vars() {
+    let mut env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        concat!(
+            ".p { --x: a\0b; }\n",
+            "@container style(--x: a\0b) { .c { order: 31; } }\n",
+            "@container style(--x: a\u{FFFD}b) { .c { z-index: 32; } }\n",
+            ".a { --from-attr: attr(data-v type(*)); --from-theme: var(--t); }\n",
+        ),
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let mut theme = ThemeVars::new();
+    theme.insert("--t", "x\0y").unwrap();
+    env.theme_vars = Arc::new(theme);
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let parent_facts = Facts::standalone(NodeFacts::new("div").with_class("p"));
+    let parent =
+        Resolve::resolve_layers(&layers, &parent_facts, &Inherited::root(&env), None, &env)
+            .unwrap();
+    let child_inherited = Inherited::from_parent(&parent);
+    let child_facts = Facts::standalone(NodeFacts::new("div").with_class("c"));
+    let child =
+        Resolve::resolve_layers(&layers, &child_facts, &child_inherited, None, &env).unwrap();
+    assert_eq!(child.layout.order, 31);
+    assert_eq!(child.layout.z_index, ZIndexVal::Integer(32));
+
+    let attr_facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("a")
+            .with_attr("data-v", "p\0q"),
+    );
+    let attr_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &attr_facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(attr_tr.computed_value("--from-attr"), "p\u{FFFD}q");
+    assert_eq!(attr_tr.computed_value("--from-theme"), "x\u{FFFD}y");
+
+    // 校验 `\0 -> \u{FFFD}` 3× UTF-8 膨胀不会绕过 `MAX_VAR_EXPANDED_BYTES` 预算。
+    let huge_nul = "\0".repeat(30_000);
+    let dos_facts = Facts::standalone(
+        NodeFacts::new("div")
+            .with_class("a")
+            .with_attr("data-v", huge_nul),
+    );
+    let err = Resolve::resolve_layers(&layers, &dos_facts, &Inherited::root(&env), None, &env)
+        .expect_err(
+            "30,000 NULs expand to 90,000 UTF-8 bytes and must trip MAX_VAR_EXPANDED_BYTES",
+        );
+    assert!(matches!(err, ResolveError::EvalDepthExceeded { .. }));
 }

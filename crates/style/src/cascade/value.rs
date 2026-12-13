@@ -1034,8 +1034,10 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     if raw_value.is_empty() {
         return String::new();
     }
-    let Ok(tokens) = zenui_css::lexer::tokenize(raw_value) else {
-        return raw_value.trim_ascii().to_owned();
+    let clean = super::resolve_var::sanitize_css_nul(raw_value);
+    let raw = clean.as_ref();
+    let Ok(tokens) = zenui_css::lexer::tokenize(raw) else {
+        return raw.trim_ascii().to_owned();
     };
     if tokens.is_empty() {
         return String::new();
@@ -1050,12 +1052,12 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
         .iter()
         .rposition(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))
         .unwrap_or(first);
-    let mut out = String::with_capacity(raw_value.len());
+    let mut out = String::with_capacity(raw.len());
     let mut prev_tok: Option<&zenui_css::lexer::CssToken> = None;
     for tok in &tokens[first..=last] {
         if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
             if !matches!(prev_tok, Some(zenui_css::lexer::CssToken::Whitespace)) {
-                out.push_str(&raw_value[tok.span.offset..tok.span.offset + tok.span.len]);
+                out.push_str(&raw[tok.span.offset..tok.span.offset + tok.span.len]);
             }
             prev_tok = Some(&tok.token);
         } else {
@@ -1064,7 +1066,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
             {
                 out.push_str("/**/");
             }
-            out.push_str(&raw_value[tok.span.offset..tok.span.offset + tok.span.len]);
+            out.push_str(&raw[tok.span.offset..tok.span.offset + tok.span.len]);
             prev_tok = Some(&tok.token);
         }
     }
