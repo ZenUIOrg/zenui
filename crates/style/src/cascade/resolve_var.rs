@@ -848,12 +848,12 @@ pub(crate) fn resolve_direction(
     custom: &CustomResolver<'_>,
     facts: &Facts,
     inherited: &Inherited,
-    has_parent_style: bool,
+    has_parent: bool,
     env: &Environment,
     record_trace: bool,
 ) -> Result<(CascadeDirection, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
-        resolve_facts_direction_hint(facts, !has_parent_style).unwrap_or(inherited.direction);
+        resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
 

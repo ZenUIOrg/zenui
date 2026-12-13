@@ -114,9 +114,16 @@ fn relative_color_math_accepts_nested_dimensional_calc_and_unknown_media_types()
     let sheet = parse_stylesheet(valid_colors, SelectorProfile::FullCascade).unwrap();
     assert_eq!(sheet.rules.len(), 1);
 
-    // 最终量纲非 `<number>`/`<percentage>`/`<angle>` 的相对色表达式仍必须拒绝。
+    // 最终量纲非 `<number>`/`<percentage>`/`<angle>` 的相对色表达式在 `Restricted` 下拒绝、
+    // 在 `FullCascade` 下按 CSS Syntax 3 仅丢弃该条声明而不中止同规则其他声明。
     let bad = ".a { color: rgb(from red calc(r + calc(10px)) g b); }";
-    assert!(parse_stylesheet(bad, SelectorProfile::FullCascade).is_err());
+    assert!(parse_stylesheet(bad, SelectorProfile::Restricted).is_err());
+    let bad_full = parse_stylesheet(bad, SelectorProfile::FullCascade).unwrap();
+    assert!(
+        bad_full.rules.iter().all(
+            |r| matches!(r, ParsedRule::Style { declarations, .. } if declarations.is_empty())
+        )
+    );
 
     // `FullCascade` 接受标准未知媒体类型（如 `speech`）与 `not speech`；`Restricted` 仍严格拒绝。
     let mq = parse_media_query_list("speech, screen", SelectorProfile::FullCascade).unwrap();

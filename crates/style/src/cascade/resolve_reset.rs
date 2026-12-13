@@ -514,6 +514,8 @@ pub(crate) fn reset_property_to_initial(
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).animation_duration = Default::default();
             }
+            style.animation_duration_explicit = false;
+            style.animation_duration_unresolved = None;
         }
         P::AnimationTimingFunction => {
             if let Some(ref mut e) = style.effects {
@@ -1098,6 +1100,62 @@ pub(crate) fn apply_overflow_normalization(
         style.clear_text_override(StandardProperty::OverflowY);
         if record_trace && let Some(tr) = traces.get_mut("overflow-y") {
             tr.value = "auto".to_owned();
+        }
+    }
+}
+
+/// 按 CSS Animations 2 结合最终 `animation-timeline` 规范化 `animation-duration` 中的 `auto`：
+/// 仅当 `animation-timeline` 为单一关键字 `auto` 时，`auto` 折叠为 `0s`；
+/// 其余时间线（`scroll()`、`view()`、`none`、`--*` 或多图层如 `auto, auto`）均保留 `auto`，
+/// 而显式声明的 `0s` 永不反转为 `auto`。
+pub(crate) fn apply_animation_duration_resolution(
+    style: &mut ComputedStyle,
+    traces: &mut BTreeMap<String, PropertyTrace>,
+    record_trace: bool,
+) {
+    let timeline_is_single_auto = style
+        .computed_text_overrides
+        .as_ref()
+        .and_then(|m| m.get(&StandardProperty::AnimationTimeline))
+        .is_none_or(|v| v.as_ref() == "auto");
+    if !style.animation_duration_explicit {
+        if timeline_is_single_auto {
+            style.clear_text_override(StandardProperty::AnimationDuration);
+            if record_trace && let Some(tr) = traces.get_mut("animation-duration") {
+                tr.value = "0s".to_owned();
+            }
+        } else {
+            style.set_text_override(StandardProperty::AnimationDuration, Arc::from("auto"));
+            if record_trace && let Some(tr) = traces.get_mut("animation-duration") {
+                tr.value = "auto".to_owned();
+            }
+        }
+        return;
+    }
+    if let Some(raw) = style.animation_duration_unresolved.clone() {
+        let resolved = if timeline_is_single_auto {
+            raw.split(", ")
+                .map(|part| if part == "auto" { "0s" } else { part })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            raw.to_string()
+        };
+        let typed = super::resolve_format::format_computed_property_typed(
+            StandardProperty::AnimationDuration,
+            style,
+            None,
+        );
+        if resolved == typed {
+            style.clear_text_override(StandardProperty::AnimationDuration);
+        } else {
+            style.set_text_override(
+                StandardProperty::AnimationDuration,
+                Arc::from(resolved.as_str()),
+            );
+        }
+        if record_trace && let Some(tr) = traces.get_mut("animation-duration") {
+            tr.value = resolved;
         }
     }
 }

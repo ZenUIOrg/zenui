@@ -741,9 +741,6 @@ pub(crate) fn expand_animation_shorthand(
     let mut dirs = Vec::with_capacity(layers.len());
     let mut fills = Vec::with_capacity(layers.len());
     let mut plays = Vec::with_capacity(layers.len());
-    let mut timelines = Vec::with_capacity(layers.len());
-    let mut r_starts = Vec::with_capacity(layers.len());
-    let mut r_ends = Vec::with_capacity(layers.len());
     for layer in layers {
         let p = parse_single_animation(&space_items(layer))?;
         names.push(p.0);
@@ -754,10 +751,9 @@ pub(crate) fn expand_animation_shorthand(
         dirs.push(p.5);
         fills.push(p.6);
         plays.push(p.7);
-        timelines.push(CssValue::Ident("auto".to_owned()));
-        r_starts.push(CssValue::Ident("normal".to_owned()));
-        r_ends.push(CssValue::Ident("normal".to_owned()));
     }
+    // CSS Animations 2：reset-only 长手 `animation-timeline` 与 `animation-range-*`
+    // 总是重置为单一初始值（`auto` / `normal`），不随图层数重复。
     Some(vec![
         (P::AnimationName, wrap_comma_layers(names)),
         (P::AnimationDuration, wrap_comma_layers(durs)),
@@ -767,9 +763,9 @@ pub(crate) fn expand_animation_shorthand(
         (P::AnimationDirection, wrap_comma_layers(dirs)),
         (P::AnimationFillMode, wrap_comma_layers(fills)),
         (P::AnimationPlayState, wrap_comma_layers(plays)),
-        (P::AnimationTimeline, wrap_comma_layers(timelines)),
-        (P::AnimationRangeStart, wrap_comma_layers(r_starts)),
-        (P::AnimationRangeEnd, wrap_comma_layers(r_ends)),
+        (P::AnimationTimeline, CssValue::Ident("auto".to_owned())),
+        (P::AnimationRangeStart, CssValue::Ident("normal".to_owned())),
+        (P::AnimationRangeEnd, CssValue::Ident("normal".to_owned())),
     ])
 }
 
@@ -790,10 +786,7 @@ fn parse_single_animation(
         return None;
     }
     let mut name = CssValue::Ident("none".to_owned());
-    let mut dur = CssValue::Dimension {
-        value: 0.0,
-        unit: Unit::S,
-    };
+    let mut dur = CssValue::Ident("auto".to_owned());
     let mut delay = CssValue::Dimension {
         value: 0.0,
         unit: Unit::S,

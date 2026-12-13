@@ -32,7 +32,7 @@ impl DeclListMode {
     const fn is_tolerant_block(self) -> bool {
         matches!(
             self,
-            Self::KeyframesFullCascade | Self::PropertyRuleFullCascade
+            Self::StyleFullCascade | Self::KeyframesFullCascade | Self::PropertyRuleFullCascade
         )
     }
 }
@@ -41,6 +41,7 @@ impl DeclListMode {
 pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
     let msg = err.message();
     msg.contains("exceeds maximum")
+        || msg.contains("maximum node budget")
         || msg.contains("unterminated")
         || msg.contains("nested rules are not allowed")
 }

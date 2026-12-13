@@ -24,7 +24,6 @@ use super::capability_images::{is_full_cascade_image_value, is_image_value, is_u
 use super::capability_values::as_custom_ident_lower;
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::property::PropertyId;
-use super::resolve_apply_eval::canonical_transform_fn_name;
 use super::resolve_current_color::{
     collapse_light_dark_ast, css_value_contains_current_color,
     format_color_preserving_current_color,
@@ -1120,54 +1119,6 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     )
 }
 
-fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Option<String> {
-    let funcs: &[CssValue] = match val {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut parts = Vec::with_capacity(funcs.len());
-    for f in funcs {
-        let CssValue::Function { name, args } = f else {
-            return None;
-        };
-        let raw_args: Vec<&CssValue> = match args.as_slice() {
-            [
-                CssValue::List {
-                    separator: ListSeparator::Comma,
-                    items,
-                },
-            ] => items.iter().collect(),
-            other => other.iter().collect(),
-        };
-        let mut fmt_args = Vec::with_capacity(raw_args.len());
-        for arg in raw_args {
-            let formatted = match arg {
-                CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(arg, calc) {
-                    Some(EvalQty::Px(px)) => format_css_px(px),
-                    Some(EvalQty::Deg(d)) => {
-                        format!("{}deg", format_css_number(clamp_css_angle_deg(d)))
-                    }
-                    Some(EvalQty::Percent(p)) => {
-                        format!("{}%", format_css_number(clamp_css_percent(p, false)))
-                    }
-                    Some(EvalQty::PxPercent { px, pct }) => format_px_percent_text(px, pct, false),
-                    Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
-                    Some(EvalQty::Number(n)) => format_css_number(n),
-                    _ => serialize_css_value_raw(arg),
-                },
-                other => serialize_css_value_raw(other),
-            };
-            fmt_args.push(formatted);
-        }
-        let canon = canonical_transform_fn_name(name);
-        parts.push(format!("{canon}({})", fmt_args.join(", ")));
-    }
-    Some(parts.join(" "))
-}
-
 /// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
 pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
@@ -1335,7 +1286,7 @@ fn format_validated_leaf_syntax(
             _ => None,
         },
         PropertySyntax::TransformFunction | PropertySyntax::TransformList => {
-            format_transform_value_with_lengths(val, calc).or_else(|| Some(raw.trim().to_owned()))
+            Some(super::resolve_format_fx::format_transform_list(val, calc))
         }
         PropertySyntax::Resolution => {
             let dppx = eval_css_qty(val, calc)?.to_dppx()?;

@@ -778,12 +778,19 @@ pub(crate) fn copy_property_from_parent(
             |e| e.animation_name.clone(),
             |e, v| e.animation_name = v,
         ),
-        P::AnimationDuration => copy_eff_val(
-            style,
-            parent,
-            |e| e.animation_duration,
-            |e, v| e.animation_duration = v,
-        ),
+        P::AnimationDuration => {
+            copy_eff_val(
+                style,
+                parent,
+                |e| e.animation_duration,
+                |e, v| e.animation_duration = v,
+            );
+            style.animation_duration_explicit = parent.animation_duration_explicit;
+            style.animation_duration_unresolved = parent.animation_duration_unresolved.clone();
+            if let Some(raw) = &parent.animation_duration_unresolved {
+                style.set_text_override(P::AnimationDuration, Arc::clone(raw));
+            }
+        }
         P::AnimationTimingFunction => copy_eff_opt(
             style,
             parent,

@@ -837,3 +837,182 @@ fn container_query_units_in_media_and_container_queries_match_chrome_158() {
     assert_eq!(tr_axis.computed_value("min-height"), "33px");
     assert_eq!(tr_axis.computed_value("min-width"), "44px");
 }
+
+#[test]
+fn named_container_matches_cssom_escaped_and_decoded_names_without_false_positives() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .c { container-type: inline-size; container-name: foo\.bar Foo\ Bar; }
+        @container foo\.bar (min-width: 50px) { .x { color: rgb(255, 0, 0); } }
+        @container Foo\ Bar (min-width: 50px) { .x { background-color: rgb(0, 128, 0); } }
+        @container foo\\\.bar (min-width: 50px) { .x { padding-top: 99px; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 从 `.c` 的 CSSOM 序列化输出拆分并填入 `NodeFacts::container_names`，验证带转义名精确命中且无误命中。
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("c")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let computed_names = c_tr.computed_value("container-name");
+    assert_eq!(computed_names, r"foo\.bar Foo\ Bar");
+
+    let mut tree = ElementTree::new();
+    let c_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("div").with_class("c").with_container(
+                ContainerTypeFact::InlineSize,
+                vec![computed_names],
+                Some((px(100), px(0))),
+            ),
+        )
+        .unwrap();
+    let x_id = tree
+        .add_node(Some(c_id), NodeFacts::new("div").with_class("x"))
+        .unwrap();
+    let tree = Arc::new(tree);
+    let tr_x = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, x_id),
+        &Inherited::from_parent(&c_tr.style),
+        Some(&c_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_x.computed_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(tr_x.computed_value("background-color"), "rgb(0, 128, 0)");
+    assert_eq!(tr_x.computed_value("padding-top"), "0px");
+}
+
+#[test]
+fn container_query_root_relative_font_units_and_aspect_ratio_use_root_computed_metrics() {
+    let env = Environment {
+        viewport_width: px(758),
+        viewport_height: px(600),
+        ..Environment::full_cascade()
+    };
+    let css = r#"
+        :root { font-size: 40px; line-height: 80px; }
+        .c { container-type: size; font-size: 20px; line-height: 30px; }
+        @container (min-width: 10rem) { .x { color: rgb(255, 0, 0); } }
+        @container (min-width: 5rem) { .x { background-color: rgb(0, 128, 0); } }
+        @container (min-width: 2.5rlh) { .x { padding-top: 11px; } }
+        @container (min-width: 3rlh) { .x { padding-bottom: 99px; } }
+        @container (aspect-ratio >= calc(200px / 2.5rem)) { .x { margin-top: 7px; } }
+        @container (aspect-ratio >= calc(200px / 2rem)) { .x { margin-bottom: 99px; } }
+        @media (min-width: 30rem) { .x { padding-left: 13px; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let root_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("html").with_states(super::PseudoStateFlags::ROOT),
+        )
+        .unwrap();
+    let c_id = tree
+        .add_node(
+            Some(root_id),
+            NodeFacts::new("div").with_class("c").with_container(
+                ContainerTypeFact::Size,
+                Vec::new(),
+                Some((px(200), px(100))),
+            ),
+        )
+        .unwrap();
+    let x_id = tree
+        .add_node(Some(c_id), NodeFacts::new("div").with_class("x"))
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let root_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), root_id),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), c_id),
+        &Inherited::from_parent(&root_tr.style),
+        Some(&root_tr.style),
+        &env,
+    )
+    .unwrap();
+    let x_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree, x_id),
+        &Inherited::from_parent(&c_tr.style),
+        Some(&c_tr.style),
+        &env,
+    )
+    .unwrap();
+
+    // `@container` 中 `1rem == 40px`、`1rlh == 80px`：`10rem = 400px > 200px` 不命中，`5rem = 200px` 命中；
+    // `2.5rlh = 200px` 命中，`3rlh = 240px` 不命中；`200px / 2.5rem = 2` 命中、`200px / 2rem = 2.5` 不命中；
+    // 而 `@media (min-width: 30rem)` 按初始根字号 `16px` 折算为 `480px <= 758px` 命中。
+    assert_eq!(x_tr.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(x_tr.computed_value("background-color"), "rgb(0, 128, 0)");
+    assert_eq!(x_tr.computed_value("padding-top"), "11px");
+    assert_eq!(x_tr.computed_value("padding-bottom"), "0px");
+    assert_eq!(x_tr.computed_value("margin-top"), "7px");
+    assert_eq!(x_tr.computed_value("margin-bottom"), "0px");
+    assert_eq!(x_tr.computed_value("padding-left"), "13px");
+}
+
+#[test]
+fn tree_child_inherits_parent_direction_without_parent_style() {
+    let env = Environment::full_cascade();
+    let mut tree = ElementTree::new();
+    let mut root_facts = NodeFacts::new("html");
+    root_facts.direction = Some(super::CascadeDirection::Ltr);
+    let root = tree.add_node(None, root_facts).unwrap();
+    let parent = tree.add_node(Some(root), NodeFacts::new("div")).unwrap();
+    let child = tree.add_node(Some(parent), NodeFacts::new("div")).unwrap();
+    let mut child_ltr_facts = NodeFacts::new("div");
+    child_ltr_facts.direction = Some(super::CascadeDirection::Ltr);
+    let child_with_dir = tree.add_node(Some(parent), child_ltr_facts).unwrap();
+    let tree = Arc::new(tree);
+
+    let mut parent_style = super::ComputedStyle::initial();
+    parent_style.props.direction = super::CascadeDirection::Rtl;
+    let inherited = Inherited::from_parent(&parent_style);
+
+    // 省略可选 `parent_style` 时，仍遵循 `Inherited::from_parent` 的父级 `rtl`，不被祖先 `dir="ltr"` 覆盖。
+    let got = Resolve::resolve_layers(
+        &StyleLayers::EMPTY,
+        &Facts::in_tree(Arc::clone(&tree), child),
+        &inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(got.props.direction, super::CascadeDirection::Rtl);
+
+    // 子节点自身显式 `dir="ltr"` 表现提示仍优先于父级继承的 `rtl`。
+    let got_own = Resolve::resolve_layers(
+        &StyleLayers::EMPTY,
+        &Facts::in_tree(tree, child_with_dir),
+        &inherited,
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(got_own.props.direction, super::CascadeDirection::Ltr);
+}

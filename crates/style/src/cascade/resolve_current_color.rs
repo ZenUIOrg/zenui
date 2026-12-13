@@ -233,12 +233,30 @@ pub(crate) fn format_color_preserving_current_color(
                 && flat.len() >= 2
                 && matches!(flat[0], CssValue::Ident(s) if s.eq_ignore_ascii_case("from"))
             {
+                let canon_fn = match lower.as_str() {
+                    "rgba" => "rgb",
+                    "hsla" => "hsl",
+                    other => other,
+                };
                 let origin = format_color_preserving_current_color(flat[1], color_ctx)?;
                 let mut rest = Vec::with_capacity(flat.len().saturating_sub(2));
-                for item in &flat[2..] {
-                    rest.push(format_rel_channel_locking_lengths(item, &color_ctx.calc));
+                for (idx, item) in flat[2..].iter().enumerate() {
+                    if idx == 0
+                        && canon_fn == "color"
+                        && let CssValue::Ident(sp) = item
+                    {
+                        let sp_lower = sp.to_ascii_lowercase();
+                        let canon_sp = if sp_lower == "xyz" {
+                            "xyz-d65".to_owned()
+                        } else {
+                            sp_lower
+                        };
+                        rest.push(canon_sp);
+                    } else {
+                        rest.push(format_rel_channel_locking_lengths(item, &color_ctx.calc));
+                    }
                 }
-                return Some(format!("{lower}(from {origin} {})", rest.join(" ")));
+                return Some(format!("{canon_fn}(from {origin} {})", rest.join(" ")));
             }
             Some(serialize_css_value_raw(val))
         }
@@ -398,10 +416,10 @@ fn format_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> String {
                 .iter()
                 .map(|arg| match arg {
                     CalcMathArg::Expr(e) => format_calc_locking_lengths(e, calc),
-                    CalcMathArg::Keyword(k) => k.clone(),
+                    CalcMathArg::Keyword(k) => k.to_ascii_lowercase(),
                 })
                 .collect();
-            format!("{name}({})", parts.join(", "))
+            format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
         }
         CalcExpr::Var { .. } => String::new(),
     }
@@ -440,7 +458,7 @@ fn format_rel_channel_locking_lengths(v: &CssValue, calc: &CalcContext) -> Strin
             format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
         }
         CssValue::Delim(ch) => ch.to_string(),
-        CssValue::Ident(s) => s.clone(),
+        CssValue::Ident(s) => s.to_ascii_lowercase(),
         CssValue::Number(n) => format_exact_f64_for_calc(*n),
         CssValue::Percentage(p) => {
             if p.is_finite() {

@@ -1143,3 +1143,176 @@ fn ascii_case_insensitive_attr_substring_matches_pathological_needles_linearly()
     );
     assert_eq!(tr_utf8.computed_value("color"), "rgb(0, 128, 0)");
 }
+
+#[test]
+fn clip_path_shape_rect_and_xywh_canonical_serialization_matches_chrome_158() {
+    let cases = [
+        (
+            "shape(nonzero from top left, line to right bottom)",
+            "shape(from 0% 0%, line to 100% 100%)",
+        ),
+        (
+            "shape(EVENODD from left 10px top 20px, line to right 10px bottom 20px)",
+            "shape(evenodd from 10px 20px, line to calc(100% - 10px) calc(100% - 20px))",
+        ),
+        (
+            "shape(from 10px 20px, hline to right, vline to bottom, hline to x-start, vline to y-end, hline to center, vline to center, close)",
+            "shape(from 10px 20px, hline to 100%, vline to 100%, hline to 0%, vline to 100%, hline to 50%, vline to 50%, close)",
+        ),
+        (
+            "shape(from 10px 20px, arc to 50px 50px of 10px 20px ccw small rotate 0deg)",
+            "shape(from 10px 20px, arc to 50px 50px of 10px 20px)",
+        ),
+        (
+            "shape(from 10px 20px, arc to 50px 50px of 10px 10px rotate 45deg large cw)",
+            "shape(from 10px 20px, arc to 50px 50px of 10px 10px cw large rotate 45deg)",
+        ),
+        (
+            "shape(from 0 0, arc to 50% 50% of 0% 0px rotate calc(NaN * 1deg), close)",
+            "shape(from 0px 0px, arc to 50% 50% of 0px, close)",
+        ),
+        (
+            "shape(from 10px 20px, curve to right bottom with top left / center)",
+            "shape(from 10px 20px, curve to 100% 100% with 0% 0% / 50% 50%)",
+        ),
+        (
+            "shape(from 0 0, curve to 10px 20px with 5px 5px from origin / 8px 8px from start, close)",
+            "shape(from 0px 0px, curve to 10px 20px with 5px 5px / 8px 8px from start, close)",
+        ),
+        (
+            "shape(from 0 0, curve by 10px 20px with 5px 5px from start / 8px 8px from origin, close)",
+            "shape(from 0px 0px, curve by 10px 20px with 5px 5px / 8px 8px from origin, close)",
+        ),
+        (
+            "rect(auto min(20px, 50%) auto 10px)",
+            "inset(0% calc(100% - min(20px, 50%)) 0% 10px)",
+        ),
+        (
+            "xywh(10px 20px min(20px, 50%) 40px)",
+            "inset(20px calc(100% - 10px - min(20px, 50%)) calc(100% - 60px) 10px)",
+        ),
+    ];
+    for (input, expected) in cases {
+        let tr = resolve_one(
+            &format!(".box {{ clip-path: {input}; }}"),
+            NodeFacts::new("div").with_class("box"),
+        );
+        assert_eq!(
+            tr.computed_value("clip-path"),
+            expected,
+            "clip-path canonical parity mismatch for `{input}`"
+        );
+    }
+}
+
+#[test]
+fn animation_duration_auto_and_shorthand_interaction_with_animation_timeline() {
+    let cases = [
+        ("animation-duration: auto; animation-timeline: auto;", "0s"),
+        (
+            "animation-duration: auto; animation-timeline: scroll();",
+            "auto",
+        ),
+        (
+            "animation-duration: auto; animation-timeline: view();",
+            "auto",
+        ),
+        (
+            "animation-duration: auto; animation-timeline: none;",
+            "auto",
+        ),
+        (
+            "animation-duration: auto; animation-timeline: --my-tl;",
+            "auto",
+        ),
+        ("animation-timeline: scroll();", "auto"),
+        ("animation-timeline: auto, auto;", "auto"),
+        (
+            "animation-duration: auto, 2s; animation-timeline: auto;",
+            "0s, 2s",
+        ),
+        (
+            "animation-duration: auto, 2s; animation-timeline: scroll();",
+            "auto, 2s",
+        ),
+        (
+            "animation-duration: auto, auto; animation-timeline: scroll(), auto;",
+            "auto, auto",
+        ),
+        (
+            "animation-duration: 0s; animation-timeline: scroll();",
+            "0s",
+        ),
+        ("animation: fade; animation-timeline: scroll();", "auto"),
+        ("animation: fade 0s; animation-timeline: scroll();", "0s"),
+        ("animation: none, spin 1s;", "0s, 1s"),
+        (
+            "animation: none, spin 1s; animation-timeline: scroll();",
+            "auto, 1s",
+        ),
+    ];
+    for (decls, expected) in cases {
+        let tr = resolve_one(
+            &format!(".box {{ {decls} }}"),
+            NodeFacts::new("div").with_class("box"),
+        );
+        assert_eq!(
+            tr.computed_value("animation-duration"),
+            expected,
+            "animation-duration mismatch for `{decls}`"
+        );
+    }
+
+    // 继承链验证：`parent` 在 `animation-timeline: auto` 下计算为 `0s`，但携带未折叠 `auto`，
+    // 子元素声明 `animation-duration: inherit; animation-timeline: scroll();` 按 Chrome 158 计算为 `auto`。
+    let env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        ".p { animation-duration: auto; animation-timeline: auto; }
+         .c-scroll { animation-duration: inherit; animation-timeline: scroll(); }
+         .p-scroll { animation-duration: auto; animation-timeline: scroll(); }
+         .c-auto { animation-duration: inherit; animation-timeline: auto; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("p")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("animation-duration"), "0s");
+    let c_scroll = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("c-scroll")),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_scroll.computed_value("animation-duration"), "auto");
+
+    let p_scroll = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("p-scroll")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_scroll.computed_value("animation-duration"), "auto");
+    let c_auto = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("c-auto")),
+        &Inherited::from_parent(&p_scroll.style),
+        Some(&p_scroll.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_auto.computed_value("animation-duration"), "0s");
+}

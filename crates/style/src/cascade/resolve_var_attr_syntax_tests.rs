@@ -885,3 +885,153 @@ fn isolated_lowered_rule_and_property_recover_unterminated_delimiters_while_keep
         "expected hard nesting depth error, got {err}"
     );
 }
+
+#[test]
+fn property_transform_list_and_function_canonicalize_zero_units_case_and_scale_percentages() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --tr { syntax: "<transform-list>"; inherits: false; initial-value: translate(0px); }
+        @property --tf { syntax: "<transform-function>"; inherits: false; initial-value: translate(0px); }
+        @property --t0 { syntax: "<transform-list>"; inherits: false; initial-value: translateX(0); }
+        @property --tr-calc { syntax: "<transform-list>"; inherits: false; initial-value: scale(1); }
+        .a {
+            --tr: TRANSLATE(0, 10px) ROTATE(0) rotate3d(1, 0, 0, 0) skew(0, 0) PERSPECTIVE(0) PERSPECTIVE(NONE) SCALE(50%) scale3d(50%, 100%, 200%) MATRIX(1, 0, 0, 1, 0, 0);
+            --tf: SCALE(50%, 125%);
+            --tr-calc: scale(calc(50% + 25%));
+            transform: SCALE(50%) scaleX(200%) scale(calc(50% + 25%));
+        }
+    "#;
+    let tr = resolve_full(css, NodeFacts::new("div").with_class("a"), &env);
+    assert_eq!(
+        tr.computed_value("--tr"),
+        "translate(0px, 10px) rotate(0deg) rotate3d(1, 0, 0, 0deg) skew(0deg, 0deg) perspective(0px) perspective(none) scale(0.5) scale3d(0.5, 1, 2) matrix(1, 0, 0, 1, 0, 0)"
+    );
+    assert_eq!(tr.computed_value("--tf"), "scale(0.5, 1.25)");
+    assert_eq!(tr.computed_value("--t0"), "translateX(0px)");
+    assert_eq!(tr.computed_value("--tr-calc"), "scale(75%)");
+    assert_eq!(
+        tr.computed_value("transform"),
+        "scale(0.5) scaleX(2) scale(75%)"
+    );
+}
+
+#[test]
+fn preserved_current_color_relative_colors_canonicalize_aliases_xyz_and_case() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --c1 { syntax: "<color>"; inherits: false; initial-value: black; }
+        @property --c2 { syntax: "<color>"; inherits: false; initial-value: black; }
+        @property --c3 { syntax: "<color>"; inherits: false; initial-value: black; }
+        @property --c4 { syntax: "<color>"; inherits: false; initial-value: black; }
+        @property --c5 { syntax: "<color>"; inherits: false; initial-value: black; }
+        .a {
+            --c1: rgba(from currentColor r g b / 0.5);
+            --c2: hsla(from currentColor h s l / 50%);
+            --c3: RGB(FROM CURRENTCOLOR R G B / ALPHA);
+            --c4: COLOR(FROM CURRENTCOLOR XYZ X Y Z / NONE);
+            --c5: OKLCH(FROM CURRENTCOLOR calc(L * 1) C H);
+        }
+    "#;
+    let tr = resolve_full(css, NodeFacts::new("div").with_class("a"), &env);
+    assert_eq!(
+        tr.computed_value("--c1"),
+        "rgb(from currentcolor r g b / 0.5)"
+    );
+    assert_eq!(
+        tr.computed_value("--c2"),
+        "hsl(from currentcolor h s l / 50%)"
+    );
+    assert_eq!(
+        tr.computed_value("--c3"),
+        "rgb(from currentcolor r g b / alpha)"
+    );
+    assert_eq!(
+        tr.computed_value("--c4"),
+        "color(from currentcolor xyz-d65 x y z / none)"
+    );
+    assert_eq!(
+        tr.computed_value("--c5"),
+        "oklch(from currentcolor calc(l * 1) c h)"
+    );
+}
+
+#[test]
+fn push_lowered_rule_desugars_top_level_nesting_and_records_layers() {
+    let env = Environment::full_cascade();
+    let mut builder = super::SheetBuilder::for_lowered_rules();
+    // 1. 顶层 `&` 必须脱糖为 `:where(:scope)`（匹配 `:scope` 且特异度 0,0,0），`:not(&)` 不得误匹配根/作用域。
+    let k1 = builder
+        .push_lowered_rule(
+            0,
+            "&",
+            &[],
+            &[("color".to_owned(), "rgb(1, 2, 3)".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let k2 = builder
+        .push_lowered_rule(
+            1,
+            ":not(&)",
+            &[],
+            &[("padding-top".to_owned(), "99px".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    // 2. 即使选择器在 `FullCascade` 下非法，外层 `@layer` 声明顺序仍先记录。
+    let k_bad = builder
+        .push_lowered_rule(
+            2,
+            ".bad)",
+            &[("@layer".to_owned(), "early".to_owned())],
+            &[("margin-top".to_owned(), "1px".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let k_late = builder
+        .push_lowered_rule(
+            3,
+            ".x",
+            &[("@layer".to_owned(), "late".to_owned())],
+            &[("margin-top".to_owned(), "20px".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let k_early = builder
+        .push_lowered_rule(
+            4,
+            ".x",
+            &[("@layer".to_owned(), "early".to_owned())],
+            &[("margin-top".to_owned(), "10px".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    assert_eq!(k1, vec![0]);
+    assert_eq!(k2, vec![0]);
+    assert!(k_bad.is_empty());
+    assert_eq!(k_late, vec![0]);
+    assert_eq!(k_early, vec![0]);
+
+    let sheet = builder.build();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let root_facts = Facts::standalone(
+        NodeFacts::new("html")
+            .with_class("x")
+            .with_states(super::PseudoStateFlags::ROOT),
+    );
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &root_facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr.computed_value("color"), "rgb(1, 2, 3)");
+    assert_eq!(tr.computed_value("padding-top"), "0px");
+    // `early` 在坏选择器规则上已先登记，故 `late` 层级高于 `early`，`20px` 胜出。
+    assert_eq!(tr.computed_value("margin-top"), "20px");
+}

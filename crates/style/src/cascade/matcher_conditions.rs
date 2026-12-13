@@ -20,8 +20,8 @@ use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::{ContainerTypeFact, Environment, Facts, FactsInner, PseudoStateFlags};
 use super::property::{PropertyId, StandardProperty};
 use super::types::{
-    CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, PointerPref,
-    ReducedMotionPref,
+    CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, MathF64,
+    PointerPref, ReducedMotionPref,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,9 +243,13 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
             let base_rem = env.initial_root_font_size.to_f64_px();
             let vw = env.viewport_width.to_f64_px();
             let vh = env.viewport_height.to_f64_px();
-            let Some((num, den)) =
-                eval_aspect_ratio_value(value, base_rem, base_rem * 1.2, (vw, vh), env)
-            else {
+            let Some((num, den)) = eval_aspect_ratio_value(
+                value,
+                (base_rem, base_rem * 1.2),
+                (base_rem, base_rem * 1.2),
+                (vw, vh),
+                env,
+            ) else {
                 return TriBool::Unknown;
             };
             TriBool::from_bool(compare_aspect_ratio(vw, vh, *op, num, den))
@@ -379,8 +383,29 @@ struct ResolvedContainer {
     height_px: f64,
     font_size_px: f64,
     line_height_px: f64,
+    root_font_size_px: f64,
+    root_line_height_px: f64,
     outer_cq_w_px: f64,
     outer_cq_h_px: f64,
+}
+
+fn container_name_entry_matches(entry: &str, target: &str) -> bool {
+    if entry.contains('\\') {
+        if let Ok(toks) = zenui_css::lexer::tokenize(entry)
+            && toks.iter().all(|t| {
+                matches!(
+                    t.token,
+                    zenui_css::lexer::CssToken::Ident(_) | zenui_css::lexer::CssToken::Whitespace
+                )
+            })
+        {
+            return toks
+                .iter()
+                .any(|t| matches!(&t.token, zenui_css::lexer::CssToken::Ident(n) if n == target));
+        }
+        return entry == target;
+    }
+    entry == target || entry.split_ascii_whitespace().any(|n| n == target)
 }
 
 fn match_container_node(
@@ -401,7 +426,10 @@ fn match_container_node(
     };
     let name_ok = match target_name {
         None => true,
-        Some(name) => node.container_names.iter().any(|n| n == name),
+        Some(name) => node
+            .container_names
+            .iter()
+            .any(|entry| container_name_entry_matches(entry, name)),
     };
     (axis_ok && name_ok).then(|| {
         node.container_size
@@ -429,17 +457,10 @@ fn container_font_entry_matches(entry: &ContainerFontMetrics, filter: ContainerF
     };
     let name_ok = match filter.target_name {
         None => true,
-        Some(target) => entry.names.as_deref().is_some_and(|s| {
-            if s.contains('\\') {
-                zenui_css::lexer::tokenize(s).is_ok_and(|toks| {
-                    toks.iter().any(
-                        |t| matches!(&t.token, zenui_css::lexer::CssToken::Ident(n) if n == target),
-                    )
-                })
-            } else {
-                s.split_ascii_whitespace().any(|n| n == target)
-            }
-        }),
+        Some(target) => entry
+            .names
+            .as_deref()
+            .is_some_and(|s| container_name_entry_matches(s, target)),
     };
     axis_ok && name_ok
 }
@@ -530,6 +551,21 @@ fn find_nearest_container(
         needs_inline,
         needs_block,
     };
+    let (root_font_size_px, root_line_height_px) =
+        if env.capability.profile() == CapabilityProfile::Current {
+            // ADR-0075：`CURRENT` 档下媒体与容器查询的根相对单位均取未乘 `text_scale` 的初始根字号。
+            let base = env.initial_root_font_size.to_f64_px();
+            (base, base * 1.2)
+        } else {
+            // CSS Containment 3：`FULL_CASCADE` 档下 `@container` 根相对单位取 `:root` 计算字号与行高。
+            let fs = inherited
+                .root_font_size_px
+                .map_or_else(|| env.scaled_root_font_size().to_f64_px(), MathF64::to_f64);
+            let lh = inherited
+                .root_line_height_px
+                .map_or(fs * 1.2, MathF64::to_f64);
+            (fs, lh)
+        };
     // CSS Containment 3：伪元素的宿主元素位于其容器祖先链之首；若宿主不满足轴或容器名，继续沿祖先链向上回退。
     if facts.pseudo_element.is_some()
         && let Some(subject) = facts.subject()
@@ -548,6 +584,8 @@ fn find_nearest_container(
             height_px,
             font_size_px,
             line_height_px,
+            root_font_size_px,
+            root_line_height_px,
             outer_cq_w_px,
             outer_cq_h_px,
         });
@@ -602,6 +640,8 @@ fn find_nearest_container(
         height_px,
         font_size_px,
         line_height_px,
+        root_font_size_px,
+        root_line_height_px,
         outer_cq_w_px,
         outer_cq_h_px,
     })
@@ -678,8 +718,8 @@ fn eval_container_feature(
         ContainerFeature::AspectRatio { op, value } => {
             let Some((num, den)) = eval_aspect_ratio_value(
                 value,
-                container.font_size_px,
-                container.line_height_px,
+                (container.root_font_size_px, container.root_line_height_px),
+                (container.font_size_px, container.line_height_px),
                 (container.outer_cq_w_px, container.outer_cq_h_px),
                 env,
             ) else {
@@ -788,19 +828,18 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
     super::calc_eval::eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
 
-/// `@container` 查询中的长度换算：`rem`/`rlh` 按未乘 `text_scale` 的初始根字号计算（ADR-0075），
-/// `em`/`ex`/`ch`/`cap`/`ic`/`lh` 按命中的查询容器自身计算字号与行高换算，
+/// `@container` 查询中的长度换算：根相对字体单位（`rem`/`rlh`/`rex`/`rch`/`rcap`/`ric`）按
+/// 根元素计算字号与行高换算，`em`/`ex`/`ch`/`cap`/`ic`/`lh` 按命中的查询容器自身计算字号与行高换算，
 /// `cqw`..`cqmax` 按该查询容器的外层查询容器（缺失轴各自回退至小视口）换算。
 fn eval_container_length_px(
     value: &CssValue,
     container: ResolvedContainer,
     env: &Environment,
 ) -> Option<f64> {
-    let base_rem = env.initial_root_font_size.to_f64_px();
     let ctx = super::calc_eval::CalcContext {
-        root_font_size_px: base_rem,
+        root_font_size_px: container.root_font_size_px,
         elem_font_size_px: container.font_size_px,
-        root_line_height_px: base_rem * 1.2,
+        root_line_height_px: container.root_line_height_px,
         elem_line_height_px: container.line_height_px,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
@@ -815,17 +854,16 @@ fn eval_container_length_px(
 
 fn eval_aspect_ratio_value(
     value: &CssValue,
-    elem_font_size_px: f64,
-    elem_line_height_px: f64,
+    root_font_metrics: (f64, f64),
+    elem_font_metrics: (f64, f64),
     cq_basis_px: (f64, f64),
     env: &Environment,
 ) -> Option<(f64, f64)> {
-    let base_rem = env.initial_root_font_size.to_f64_px();
     let ctx = super::calc_eval::CalcContext {
-        root_font_size_px: base_rem,
-        elem_font_size_px,
-        root_line_height_px: base_rem * 1.2,
-        elem_line_height_px,
+        root_font_size_px: root_font_metrics.0,
+        elem_font_size_px: elem_font_metrics.0,
+        root_line_height_px: root_font_metrics.1,
+        elem_line_height_px: elem_font_metrics.1,
         viewport_width_px: env.viewport_width.to_f64_px(),
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_basis_px.0),

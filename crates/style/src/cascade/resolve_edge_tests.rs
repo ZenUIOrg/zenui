@@ -368,11 +368,17 @@ fn var_token_pasting_important_injection_attr_property_and_strict_tokens() {
     assert_eq!(paste.computed_value("padding-top"), "0px");
     assert!(paste.properties["padding-top"].invalid_at_computed_value_time);
 
-    // CSS Syntax 3 禁止声明值顶层 `!`；当外部主题或继承自定义属性注入 `!` / `!important`
-    // 时，`var()` 代换在长手、简写与 `direction` 上均触发 IACVT。
+    // CSS Syntax 3 禁止声明值顶层 `!`：`CURRENT` 与单声明校验拒绝，`FULL_CASCADE` 丢弃坏声明并保留同规则其他声明；
+    // 当外部主题或继承自定义属性注入 `!` / `!important` 时，`var()` 代换在长手、简写与 `direction` 上均触发 IACVT。
+    assert!(CompiledSheet::parse_css(".box { --bang: !; }", CapabilityMatrix::CURRENT).is_err());
     assert!(
-        CompiledSheet::parse_css(".box { --bang: !; }", CapabilityMatrix::FULL_CASCADE).is_err()
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("--bang", "!")
+            .is_err()
     );
+    let bang_sheet =
+        CompiledSheet::parse_css(".box { --bang: !; }", CapabilityMatrix::FULL_CASCADE).unwrap();
+    assert_eq!(bang_sheet.rule_count(), 0);
     let imp_sheet = CompiledSheet::parse_css(
         ".box { padding-top: 9px; padding-top: 20px var(--bang)var(--imp);
                 margin: 5px; margin: 12px var(--bang)var(--imp);
@@ -964,20 +970,39 @@ fn css_color_4_5_hsl_hwb_none_light_dark_relative_and_wide_gamut() {
         rel.computed_value("border-left-color"),
         "color(srgb 0.5 0 0)"
     );
-    // 非相对色上下文中的 `calc(h + 10px)` 与相对色量纲冲突 `calc(h + 120deg)` 均拒绝解析。
+    // 非相对色上下文中的 `calc(h + 10px)` 与相对色量纲冲突 `calc(h + 120deg)` 在 `CURRENT` / 单声明校验下拒绝，
+    // 在 `FULL_CASCADE` 样式表中按 CSS Syntax 3 单声明丢弃而不影响同规则其余声明。
     assert!(
+        CompiledSheet::parse_css(".box { width: calc(h + 10px); }", CapabilityMatrix::CURRENT)
+            .is_err()
+    );
+    assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("width", "calc(h + 10px)")
+            .is_err()
+    );
+    assert_eq!(
         CompiledSheet::parse_css(
             ".box { width: calc(h + 10px); }",
             CapabilityMatrix::FULL_CASCADE
         )
-        .is_err()
+        .unwrap()
+        .rule_count(),
+        0
     );
     assert!(
+        CapabilityMatrix::FULL_CASCADE
+            .check_declaration_css("color", "hsl(from red calc(h + 120deg) s l)")
+            .is_err()
+    );
+    assert_eq!(
         CompiledSheet::parse_css(
             ".box { color: hsl(from red calc(h + 120deg) s l); }",
             CapabilityMatrix::FULL_CASCADE
         )
-        .is_err()
+        .unwrap()
+        .rule_count(),
+        0
     );
 }
 

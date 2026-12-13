@@ -20,6 +20,7 @@ use crate::parser_decls::{
     parse_property_block, parse_property_descriptors_full_cascade as parse_property_descs_impl,
     parse_single_lowered_declaration as parse_single_lowered_decl_impl, slice_source_ref,
 };
+pub use crate::parser_nesting::desugar_top_level_selector;
 use crate::parser_nesting::{
     MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
     desugar_nested_selector_list, desugar_top_level_nesting, live_selector_list,
@@ -287,13 +288,13 @@ pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseEr
     parse_declaration_list(input, &tokens, DeclListMode::Style)
 }
 
-/// 按 `FullCascade` 参考容错语义解析 inline `style="…"` 声明列表：
-/// 单条含畸形 `var()` / `attr()` 替换语法的声明按 CSS 规范丢弃而不中止整条列表，
-/// 结构性语法错误（未闭合括号、嵌套超限、顶层 `!` 等）仍显式返回错误。
+/// 按 `FullCascade` CSS Syntax 3 单声明容错语义解析 inline `style="…"` 声明列表：
+/// 畸形声明、孤立闭括号与非法块值仅丢弃当前声明而不中止其余合法声明，
+/// 硬资源/深度上限与未闭合块仍显式返回错误。
 ///
 /// # Errors
 ///
-/// 词法非法、缺少 `:`、未闭合括号、嵌套超限或出现非法块结构时返回 [`ParseError`]。
+/// 词法非法、未闭合括号/字符串或嵌套超限时返回 [`ParseError`]。
 pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
     let tokens = tokenize(input)?;
     parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
@@ -367,18 +368,30 @@ fn parse_rule_list(
         if let CssToken::AtKeyword(name) = &tokens[*pos].token {
             let at_offset = tokens[*pos].span.offset;
             let lower = name.to_ascii_lowercase();
+            let tolerant = profile == SelectorProfile::FullCascade;
             *pos += 1;
             let (prelude_tokens, prelude, block) =
-                take_prelude_and_block(src, tokens, pos, at_offset)?;
+                match take_prelude_and_block(src, tokens, pos, at_offset, tolerant) {
+                    Ok(parsed) => parsed,
+                    Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
+                    Err(err) => return Err(err),
+                };
             match lower.as_str() {
                 "media" => {
                     let Some(block) = block else {
+                        if tolerant {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@media` must have a `{ … }` block",
                             at_offset,
                         ));
                     };
-                    let mq = parse_media_query_list(prelude.trim_ascii(), profile)?;
+                    let mq = match parse_media_query_list(prelude.trim_ascii(), profile) {
+                        Ok(mq) => mq,
+                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
                     let next = conditions.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
                     parse_rule_list(
@@ -395,12 +408,19 @@ fn parse_rule_list(
                 }
                 "container" => {
                     let Some(block) = block else {
+                        if tolerant {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@container` must have a `{ … }` block",
                             at_offset,
                         ));
                     };
-                    let cq = parse_container_query(prelude.trim_ascii(), profile)?;
+                    let cq = match parse_container_query(prelude.trim_ascii(), profile) {
+                        Ok(cq) => cq,
+                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
                     let next = conditions.push(RuleCondition::Container(cq));
                     let mut sub_pos = 0;
                     parse_rule_list(
@@ -417,12 +437,19 @@ fn parse_rule_list(
                 }
                 "supports" => {
                     let Some(block) = block else {
+                        if tolerant {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@supports` must have a `{ … }` block",
                             at_offset,
                         ));
                     };
-                    let sup = parse_supports_condition(prelude.trim_ascii(), profile)?;
+                    let sup = match parse_supports_condition(prelude.trim_ascii(), profile) {
+                        Ok(sup) => sup,
+                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
                     let next = conditions.push(RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
                     parse_rule_list(
@@ -663,9 +690,17 @@ fn parse_rule_list(
         }
 
         let rule_start = tokens[*pos].span.offset;
+        let tolerant = profile == SelectorProfile::FullCascade;
         let (_sel_tokens, selector_text, block) =
-            take_prelude_and_block(src, tokens, pos, rule_start)?;
+            match take_prelude_and_block(src, tokens, pos, rule_start, tolerant) {
+                Ok(parsed) => parsed,
+                Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
+                Err(err) => return Err(err),
+            };
         let Some(block) = block else {
+            if tolerant {
+                continue;
+            }
             return Err(ParseError::new(
                 "expected `{ … }` declaration block after selector",
                 rule_start,
@@ -779,7 +814,8 @@ fn parse_style_block_with_nesting(
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
-            let (pt, prelude, at_block) = take_prelude_and_block(src, block, &mut pos, at_offset)?;
+            let (pt, prelude, at_block) =
+                take_prelude_and_block(src, block, &mut pos, at_offset, true)?;
             if lower == "layer" {
                 let Some(at_block) = at_block else {
                     // CSS Nesting 1：样式规则体内的声明式 `@layer a, b;` 语句不是嵌套分组规则，按规范忽略。
@@ -887,12 +923,14 @@ fn parse_style_block_with_nesting(
         }
         let item_start = pos;
         let is_custom_decl = is_raw_decl_start(&block[item_start..], DeclListMode::Style);
+        let is_colon_decl = is_decl_colon_syntax(&block[item_start..]);
         let mut delim_stack: Vec<DelimKind> = Vec::new();
         let mut saw_brace = false;
         while pos < block.len() {
             if matches!(block[pos].token, CssToken::LeftBrace)
                 && delim_stack.is_empty()
                 && !is_custom_decl
+                && !is_colon_decl
             {
                 saw_brace = true;
                 break;
@@ -901,9 +939,23 @@ fn parse_style_block_with_nesting(
                 pos += 1;
                 break;
             }
-            // 对常规声明流与自定义属性统一使用配对栈（含 `var(--x, {color:red;})` 中的内嵌 `{}`），
-            // 避免未配对括号干扰语句边界判断。
-            let _ = step_delim(&mut delim_stack, &block[pos].token);
+            // 按 CSS Syntax 3 简单块匹配维护配对栈（仅栈顶匹配时弹出），避免 `( } )` 等
+            // 不匹配闭括号提前清空外层括号栈而截断语句边界。
+            match block[pos].token {
+                CssToken::LeftParen | CssToken::Function(_) => delim_stack.push(DelimKind::Paren),
+                CssToken::LeftBracket => delim_stack.push(DelimKind::Bracket),
+                CssToken::LeftBrace => delim_stack.push(DelimKind::Brace),
+                CssToken::RightParen if delim_stack.last() == Some(&DelimKind::Paren) => {
+                    delim_stack.pop();
+                }
+                CssToken::RightBracket if delim_stack.last() == Some(&DelimKind::Bracket) => {
+                    delim_stack.pop();
+                }
+                CssToken::RightBrace if delim_stack.last() == Some(&DelimKind::Brace) => {
+                    delim_stack.pop();
+                }
+                _ => {}
+            }
             pos += 1;
         }
         if saw_brace {
@@ -911,7 +963,7 @@ fn parse_style_block_with_nesting(
             let mut nested_pos = item_start;
             let nested_offset = block[item_start].span.offset;
             let (_pt, nested_sel_text, nested_block) =
-                take_prelude_and_block(src, block, &mut nested_pos, nested_offset)?;
+                take_prelude_and_block(src, block, &mut nested_pos, nested_offset, true)?;
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
                 let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
@@ -1025,6 +1077,55 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
     Ok(names)
 }
 
+/// 判断语句前缀是否为明确的声明语法（`ident : <ws|{>`），以区分 `foo: { bar: 1; };` 与嵌套规则选择器。
+fn is_decl_colon_syntax(tokens: &[SpannedToken]) -> bool {
+    let mut idx = 0usize;
+    while matches!(
+        tokens.get(idx),
+        Some(SpannedToken {
+            token: CssToken::Whitespace,
+            ..
+        })
+    ) {
+        idx += 1;
+    }
+    if !matches!(
+        tokens.get(idx),
+        Some(SpannedToken {
+            token: CssToken::Ident(_),
+            ..
+        })
+    ) {
+        return false;
+    }
+    idx += 1;
+    while matches!(
+        tokens.get(idx),
+        Some(SpannedToken {
+            token: CssToken::Whitespace,
+            ..
+        })
+    ) {
+        idx += 1;
+    }
+    if !matches!(
+        tokens.get(idx),
+        Some(SpannedToken {
+            token: CssToken::Colon,
+            ..
+        })
+    ) {
+        return false;
+    }
+    matches!(
+        tokens.get(idx + 1),
+        Some(SpannedToken {
+            token: CssToken::Whitespace | CssToken::LeftBrace,
+            ..
+        })
+    )
+}
+
 type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);
 
 pub(crate) fn take_prelude_and_block<'a>(
@@ -1032,9 +1133,11 @@ pub(crate) fn take_prelude_and_block<'a>(
     tokens: &'a [SpannedToken],
     pos: &mut usize,
     start_offset: usize,
+    tolerant: bool,
 ) -> Result<PreludeAndBlock<'a>, ParseError> {
     let prelude_start = *pos;
     let mut stack = Vec::new();
+    let max_block_delims = MAX_BLOCK_DEPTH + crate::value::MAX_VALUE_DEPTH;
     while *pos < tokens.len() {
         if stack.is_empty() {
             match tokens[*pos].token {
@@ -1050,13 +1153,53 @@ pub(crate) fn take_prelude_and_block<'a>(
                     let brace_offset = tokens[*pos].span.offset;
                     *pos += 1;
                     let body_start = *pos;
-                    let mut brace_depth = 1usize;
+                    // 按 CSS Syntax 3 简单块规则追踪 `{}`/`()`/`[]` 栈，使 `( } )` 或 `[ } ]`
+                    // 内部的 `}` 不会误关闭外层 `{ ... }` 块，同时施加总深度上限防 DoS。
+                    let mut block_stack = vec![DelimKind::Brace];
                     while *pos < tokens.len() {
                         match tokens[*pos].token {
-                            CssToken::LeftBrace => brace_depth += 1,
-                            CssToken::RightBrace => {
-                                brace_depth -= 1;
-                                if brace_depth == 0 {
+                            CssToken::LeftBrace => {
+                                if block_stack.len() >= max_block_delims {
+                                    return Err(ParseError::new(
+                                        "CSS block nesting exceeds maximum depth",
+                                        tokens[*pos].span.offset,
+                                    ));
+                                }
+                                block_stack.push(DelimKind::Brace);
+                            }
+                            CssToken::LeftParen | CssToken::Function(_) => {
+                                if block_stack.len() >= max_block_delims {
+                                    return Err(ParseError::new(
+                                        "CSS block nesting exceeds maximum depth",
+                                        tokens[*pos].span.offset,
+                                    ));
+                                }
+                                block_stack.push(DelimKind::Paren);
+                            }
+                            CssToken::LeftBracket => {
+                                if block_stack.len() >= max_block_delims {
+                                    return Err(ParseError::new(
+                                        "CSS block nesting exceeds maximum depth",
+                                        tokens[*pos].span.offset,
+                                    ));
+                                }
+                                block_stack.push(DelimKind::Bracket);
+                            }
+                            CssToken::RightParen
+                                if block_stack.last() == Some(&DelimKind::Paren) =>
+                            {
+                                block_stack.pop();
+                            }
+                            CssToken::RightBracket
+                                if block_stack.last() == Some(&DelimKind::Bracket) =>
+                            {
+                                block_stack.pop();
+                            }
+                            CssToken::RightBrace
+                                if block_stack.last() == Some(&DelimKind::Brace) =>
+                            {
+                                block_stack.pop();
+                                if block_stack.is_empty() {
                                     let block = &tokens[body_start..*pos];
                                     *pos += 1;
                                     return Ok((prelude_tokens, prelude, Some(block)));
@@ -1071,8 +1214,38 @@ pub(crate) fn take_prelude_and_block<'a>(
                 _ => {}
             }
         }
-        step_delim(&mut stack, &tokens[*pos].token)
-            .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        if tolerant {
+            match tokens[*pos].token {
+                CssToken::LeftParen | CssToken::Function(_) => {
+                    if stack.len() >= crate::value::MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS prelude nesting exceeds maximum depth",
+                            tokens[*pos].span.offset,
+                        ));
+                    }
+                    stack.push(DelimKind::Paren);
+                }
+                CssToken::LeftBracket => {
+                    if stack.len() >= crate::value::MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS prelude nesting exceeds maximum depth",
+                            tokens[*pos].span.offset,
+                        ));
+                    }
+                    stack.push(DelimKind::Bracket);
+                }
+                CssToken::RightParen if stack.last() == Some(&DelimKind::Paren) => {
+                    stack.pop();
+                }
+                CssToken::RightBracket if stack.last() == Some(&DelimKind::Bracket) => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        } else {
+            step_delim(&mut stack, &tokens[*pos].token)
+                .map_err(|msg| ParseError::new(msg, tokens[*pos].span.offset))?;
+        }
         *pos += 1;
     }
     Err(ParseError::new(

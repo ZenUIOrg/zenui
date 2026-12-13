@@ -33,9 +33,9 @@ use super::resolve_custom::{
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_inherit::reapply_current_color_expr;
 use super::resolve_reset::{
-    apply_border_style_width_zeroing, apply_forced_colors, apply_overflow_normalization,
-    compute_used_color_scheme, copy_property_from_parent, evaluated_color_from_parts,
-    parent_evaluated_color, reset_property_to_initial,
+    apply_animation_duration_resolution, apply_border_style_width_zeroing, apply_forced_colors,
+    apply_overflow_normalization, compute_used_color_scheme, copy_property_from_parent,
+    evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
@@ -255,7 +255,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         &custom_state,
         facts,
         inherited,
-        parent_style.is_some(),
+        inherited.from_parent || parent_style.is_some(),
         env,
         record_trace,
     )?;
@@ -797,9 +797,10 @@ pub(crate) fn resolve_layers_with_trace_inner(
         )?;
     }
 
-    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化 + `forced-colors` 强制系统色）。
+    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛 + `forced-colors` 强制系统色）。
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
+    apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
     apply_forced_colors(
         &mut style,
         inherited,

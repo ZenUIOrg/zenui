@@ -11,10 +11,11 @@ use zenui_css::at_rule::{
 };
 use zenui_css::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedRule, ParsedSheet, RuleCondition,
-    is_hard_resource_limit_error, parse_property_descriptors_full_cascade, parse_single_layer_name,
+    desugar_top_level_selector, is_hard_resource_limit_error,
+    parse_property_descriptors_full_cascade, parse_single_layer_name,
     parse_single_lowered_declaration,
 };
-use zenui_css::selector::parse_selector_list;
+use zenui_css::selector::{SelectorProfile, parse_selector_list};
 
 use super::super::CapabilityStatus;
 use super::{
@@ -44,16 +45,6 @@ impl SheetBuilder {
         label: Option<&str>,
     ) -> Result<Vec<usize>, SheetParseError> {
         let is_current = self.matrix.profile() == CapabilityProfile::Current;
-        let parsed_sel = match parse_selector_list(selector, self.selector_profile) {
-            Ok(sel) => sel,
-            Err(err) if is_current || is_hard_resource_limit_error(&err) => {
-                return Err(SheetParseError::Parse(err.to_string()));
-            }
-            Err(_) => return Ok(Vec::new()),
-        };
-        if parsed_sel.selectors.is_empty() {
-            return Ok(Vec::new());
-        }
         if at_rules.len() > MAX_BLOCK_DEPTH {
             return Err(SheetParseError::Parse(format!(
                 "CSS at-rule nesting exceeds maximum depth ({MAX_BLOCK_DEPTH})"
@@ -182,6 +173,58 @@ impl SheetBuilder {
             }
         }
 
+        let record_layers = |this: &mut Self,
+                             pending: Vec<LayerOrderDecl>|
+         -> Result<(), SheetParseError> {
+            for decl in pending {
+                let seen = this.layer_order_seen.entry(decl.name.clone()).or_default();
+                if seen.unconditional {
+                    continue;
+                }
+                if decl.conditions.is_empty() {
+                    seen.unconditional = true;
+                } else {
+                    let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                    if !seen.cond_slice_ptrs.insert(ptr) {
+                        continue;
+                    }
+                }
+                if this.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
+                    return Err(SheetParseError::Parse(format!(
+                        "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
+                    )));
+                }
+                this.layer_order.push(decl);
+            }
+            Ok(())
+        };
+
+        let raw_sel = match parse_selector_list(selector, self.selector_profile) {
+            Ok(sel) => sel,
+            Err(err) if is_current || is_hard_resource_limit_error(&err) => {
+                return Err(SheetParseError::Parse(err.to_string()));
+            }
+            Err(_) => {
+                record_layers(self, pending_layer_decls)?;
+                return Ok(Vec::new());
+            }
+        };
+        let parsed_sel = if self.selector_profile == SelectorProfile::FullCascade {
+            match desugar_top_level_selector(raw_sel) {
+                Ok(Some(live)) => live,
+                Ok(None) => {
+                    record_layers(self, pending_layer_decls)?;
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(SheetParseError::Parse(err.to_string())),
+            }
+        } else {
+            if raw_sel.selectors.is_empty() {
+                return Ok(Vec::new());
+            }
+            raw_sel
+        };
+
         let mut parsed_decls = Vec::with_capacity(decls.len());
         let mut parsed_indices = Vec::with_capacity(decls.len());
         for (idx, (prop, val, important)) in decls.iter().enumerate() {
@@ -221,26 +264,7 @@ impl SheetBuilder {
             }
         }
 
-        for decl in pending_layer_decls {
-            let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
-            if seen.unconditional {
-                continue;
-            }
-            if decl.conditions.is_empty() {
-                seen.unconditional = true;
-            } else {
-                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
-                if !seen.cond_slice_ptrs.insert(ptr) {
-                    continue;
-                }
-            }
-            if self.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
-                return Err(SheetParseError::Parse(format!(
-                    "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
-                )));
-            }
-            self.layer_order.push(decl);
-        }
+        record_layers(self, pending_layer_decls)?;
 
         if accepted_decls.is_empty() {
             return Ok(Vec::new());

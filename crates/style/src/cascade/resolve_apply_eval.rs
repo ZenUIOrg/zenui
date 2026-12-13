@@ -903,7 +903,7 @@ pub(crate) fn eval_time_seconds(
             if first_ms.is_none() {
                 first_ms = Some(FixedMs::ZERO);
             }
-            parts.push("0s".to_owned());
+            parts.push("auto".to_owned());
             continue;
         }
         let is_calc = matches!(layer, CssValue::Calc(_));
@@ -1297,20 +1297,23 @@ pub(crate) fn eval_animation_iteration_count(
     Some(parts.join(", "))
 }
 
-pub(crate) fn canonical_transform_fn_name(name: &str) -> &str {
-    match name.to_ascii_lowercase().as_str() {
-        "translatex" => "translateX",
-        "translatey" => "translateY",
-        "translatez" => "translateZ",
-        "scalex" => "scaleX",
-        "scaley" => "scaleY",
-        "scalez" => "scaleZ",
-        "rotatex" => "rotateX",
-        "rotatey" => "rotateY",
-        "rotatez" => "rotateZ",
-        "skewx" => "skewX",
-        "skewy" => "skewY",
-        _ => name,
+pub(crate) fn canonical_transform_fn_name(name: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "translatex" => Cow::Borrowed("translateX"),
+        "translatey" => Cow::Borrowed("translateY"),
+        "translatez" => Cow::Borrowed("translateZ"),
+        "scalex" => Cow::Borrowed("scaleX"),
+        "scaley" => Cow::Borrowed("scaleY"),
+        "scalez" => Cow::Borrowed("scaleZ"),
+        "rotatex" => Cow::Borrowed("rotateX"),
+        "rotatey" => Cow::Borrowed("rotateY"),
+        "rotatez" => Cow::Borrowed("rotateZ"),
+        "skewx" => Cow::Borrowed("skewX"),
+        "skewy" => Cow::Borrowed("skewY"),
+        _ if name == lower => Cow::Borrowed(name),
+        _ => Cow::Owned(lower),
     }
 }
 

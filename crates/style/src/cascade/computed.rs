@@ -560,6 +560,10 @@ pub struct ComputedStyle {
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
+    /// `animation-duration` 是否被显式声明或继承（用于区分未声明初始 `auto` 与显式 `0s`）。
+    pub(crate) animation_duration_explicit: bool,
+    /// `animation-duration` 中尚未随 `animation-timeline` 折叠的含 `auto` 原值串（供跨属性阶段与子元素 `inherit` 复用）。
+    pub(crate) animation_duration_unresolved: Option<Arc<str>>,
 }
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。

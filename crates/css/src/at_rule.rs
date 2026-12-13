@@ -294,14 +294,19 @@ pub(crate) fn parse_keyframes_block(
         }
         seen_stops += 1;
         let stop_offset = block[pos].span.offset;
-        let (stop_tokens, _sel_text, stop_block) =
-            match crate::parser::take_prelude_and_block(src, block, &mut pos, stop_offset) {
-                Ok(parsed) => parsed,
-                Err(err) if tolerant && !crate::parser_decls::is_hard_parse_limit_error(&err) => {
-                    break;
-                }
-                Err(err) => return Err(err),
-            };
+        let (stop_tokens, _sel_text, stop_block) = match crate::parser::take_prelude_and_block(
+            src,
+            block,
+            &mut pos,
+            stop_offset,
+            tolerant,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) if tolerant && !crate::parser_decls::is_hard_parse_limit_error(&err) => {
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         let Some(stop_block) = stop_block else {
             if tolerant {
                 continue;

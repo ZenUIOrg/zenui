@@ -793,12 +793,18 @@ pub(crate) fn apply_typography_and_effects(
             let Some((ms, txt)) = eval_time_seconds(value, calc_ctx, non_neg, allow_auto) else {
                 return Ok(None);
             };
-            let eff = effects_mut(style);
             match prop {
-                P::TransitionDuration => eff.transition_duration = ms,
-                P::TransitionDelay => eff.transition_delay = ms,
-                P::AnimationDuration => eff.animation_duration = ms,
-                P::AnimationDelay => eff.animation_delay = ms,
+                P::TransitionDuration => effects_mut(style).transition_duration = ms,
+                P::TransitionDelay => effects_mut(style).transition_delay = ms,
+                P::AnimationDuration => {
+                    effects_mut(style).animation_duration = ms;
+                    style.animation_duration_explicit = true;
+                    style.animation_duration_unresolved = txt
+                        .split(", ")
+                        .any(|part| part == "auto")
+                        .then(|| Arc::from(txt.as_str()));
+                }
+                P::AnimationDelay => effects_mut(style).animation_delay = ms,
                 _ => {}
             }
             AppliedOutcome {

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use crate::at_rule::{
     MAX_KEYFRAME_STOPS, MAX_MEDIA_QUERIES_PER_LIST, parse_container_query, parse_media_query_list,
 };
-use crate::parser::{ParsedRule, parse_inline_style, parse_stylesheet};
+use crate::parser::{
+    ParsedRule, parse_inline_style, parse_inline_style_full_cascade, parse_stylesheet,
+};
 use crate::selector::SelectorProfile;
 
 #[test]
@@ -400,4 +402,102 @@ fn full_cascade_recovers_malformed_keyframes_headers_and_trailing_garbage() {
     };
     assert_eq!(kf5.stops.len(), 1);
     assert!(matches!(sheet.rules[2], ParsedRule::Style { .. }));
+}
+
+#[test]
+fn full_cascade_recovers_braces_in_parens_and_stray_delims_in_keyframes_property_media_and_style() {
+    // 1. `@keyframes` 停点前奏含孤立 `)`/`]` 仅跳过坏停点，保留后续 `to`。
+    for css in [
+        "@keyframes kf { from { opacity: 0; } bad) { opacity: 0.5; } to { opacity: 1; } }",
+        "@keyframes kf { from { opacity: 0; } bad] { opacity: 0.5; } to { opacity: 1; } }",
+        "@keyframes kf { from { opacity: 0; } ) { opacity: 0.5; } to { opacity: 1; } }",
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        assert_eq!(sheet.rules.len(), 1);
+        let ParsedRule::Keyframes { rule, .. } = &sheet.rules[0] else {
+            panic!("expected keyframes");
+        };
+        assert_eq!(
+            rule.stops.len(),
+            2,
+            "must retain both from and to for `{css}`"
+        );
+        assert_eq!(rule.stops[0].offsets, vec![0.0]);
+        assert_eq!(rule.stops[1].offsets, vec![100.0]);
+    }
+
+    // 2. `(...)`/`[...]` 内嵌的 `}` 不得提前关闭外层 `{ ... }` 块（CSS Syntax 3 简单块匹配）。
+    let kf_inner = parse_stylesheet(
+        "@keyframes kf { from { opacity: 0; --x: ( } ); } to { opacity: 1; } }",
+        SelectorProfile::FullCascade,
+    )
+    .expect("brace inside parens must not close keyframe block");
+    let ParsedRule::Keyframes { rule: kf_r, .. } = &kf_inner.rules[0] else {
+        panic!("expected keyframes");
+    };
+    assert_eq!(kf_r.stops.len(), 2);
+    assert_eq!(kf_r.stops[0].declarations.len(), 1);
+    assert_eq!(kf_r.stops[0].declarations[0].0, "opacity");
+
+    // 3. `@keyframes`/`@property`/`@media` 畸形前奏（含孤立 `)`）仅丢弃该规则，保留后续规则。
+    for css in [
+        "@keyframes bad) { from { opacity: 0; } } #r1 { color: rgb(1, 2, 3); }",
+        r#"@property --bad) { syntax: "<color>"; inherits: false; initial-value: red; } #r1 { color: rgb(1, 2, 3); }"#,
+        "@media (min-width: 1px)) { #m1 { color: red; } } #r1 { color: rgb(1, 2, 3); }",
+        "@media ) { #m1 { color: red; } } #r1 { color: rgb(1, 2, 3); }",
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade should recover `{css}`: {e}"));
+        assert_eq!(sheet.rules.len(), 1, "only #r1 should survive for `{css}`");
+        assert!(matches!(sheet.rules[0], ParsedRule::Style { .. }));
+    }
+
+    // 4. `StyleFullCascade` 样式块与内联样式对孤立闭括号、`( } )`、`foo: { bar: 1; };` 及顶层尾部垃圾逐条恢复。
+    let style_sheet = parse_stylesheet(
+        "#d1 { color: rgb(1, 2, 3); width: 1px); height: 20px; }
+         #d2 { --x: ( } ); color: rgb(4, 5, 6); }
+         #d3 { color: rgb(7, 8, 9); foo: { bar: 1; }; padding-top: 9px; }
+         trailing garbage",
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade style block and trailing garbage recovery");
+    assert_eq!(style_sheet.rules.len(), 3);
+    let props_of = |idx: usize| -> Vec<&str> {
+        let ParsedRule::Style { declarations, .. } = &style_sheet.rules[idx] else {
+            panic!("expected style rule {idx}");
+        };
+        declarations.iter().map(|d| d.property.as_str()).collect()
+    };
+    assert_eq!(props_of(0), vec!["color", "height"]);
+    assert_eq!(props_of(1), vec!["color"]);
+    assert_eq!(props_of(2), vec!["color", "padding-top"]);
+
+    let inline_decls = parse_inline_style_full_cascade(
+        "color: rgb(1, 2, 3); width: ); foo: { bar: 1; }; padding-top: 7px;",
+    )
+    .expect("FullCascade inline recovery");
+    let inline_props: Vec<&str> = inline_decls.iter().map(|d| d.property.as_str()).collect();
+    assert_eq!(inline_props, vec!["color", "padding-top"]);
+
+    // 5. `Restricted` 与未闭合 `{` / 深度硬上限仍严格返回 `Err`。
+    assert!(
+        parse_stylesheet(
+            ".a { color: red; width: 1px); height: 2px; }",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            ".a { color: red; } trailing garbage",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(".a { color: red;", SelectorProfile::FullCascade)
+            .unwrap_err()
+            .message()
+            .contains("unterminated")
+    );
 }

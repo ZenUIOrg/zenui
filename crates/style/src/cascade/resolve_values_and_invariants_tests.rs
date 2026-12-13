@@ -38,10 +38,20 @@ fn values4_strict_typing_round_infinity_deferred_math_and_full_cascade_unificati
     assert!(
         CompiledSheet::parse_css(
             ".box { padding-left: round(10px); }",
-            CapabilityMatrix::FULL_CASCADE,
+            CapabilityMatrix::CURRENT
         )
-        .is_err(),
-        "direct `round(10px)` without step must be rejected at parse time"
+        .is_err()
+            && CapabilityMatrix::FULL_CASCADE
+                .check_declaration_css("padding-left", "round(10px)")
+                .is_err()
+            && CompiledSheet::parse_css(
+                ".box { padding-left: round(10px); }",
+                CapabilityMatrix::FULL_CASCADE,
+            )
+            .unwrap()
+            .rule_count()
+                == 0,
+        "direct `round(10px)` without step must be rejected"
     );
     let tr_reject = resolve_box(
         ".box {
@@ -599,30 +609,30 @@ fn color4_5_comma_rejection_hwb_wide_gamut_mix_clamping_and_forced_colors() {
     let env = Environment::full_cascade();
 
     // 1. 空格语法颜色函数拒绝逗号分隔参数；`color-mix()` 字面超界拒绝而 `calc()` 钳制；`infinity` 相对颜色正常求值。
-    assert!(
-        CompiledSheet::parse_css(
-            ".box { color: rgb(from red, r, g, b); }",
-            CapabilityMatrix::FULL_CASCADE,
-        )
-        .is_err(),
-        "comma-separated relative `rgb(from ...)` must be rejected"
-    );
-    assert!(
-        CompiledSheet::parse_css(
-            ".box { color: color-mix(in srgb, red -10%, blue); }",
-            CapabilityMatrix::FULL_CASCADE,
-        )
-        .is_err(),
-        "literal negative percentage in `color-mix()` must be rejected"
-    );
-    assert!(
-        CompiledSheet::parse_css(
-            ".box { color: color-mix(in srgb, red 120%, blue); }",
-            CapabilityMatrix::FULL_CASCADE,
-        )
-        .is_err(),
-        "literal >100% percentage in `color-mix()` must be rejected"
-    );
+    for bad_color in [
+        "rgb(from red, r, g, b)",
+        "color-mix(in srgb, red -10%, blue)",
+        "color-mix(in srgb, red 120%, blue)",
+    ] {
+        assert!(
+            CompiledSheet::parse_css(
+                &format!(".box {{ color: {bad_color}; }}"),
+                CapabilityMatrix::CURRENT
+            )
+            .is_err()
+                && CapabilityMatrix::FULL_CASCADE
+                    .check_declaration_css("color", bad_color)
+                    .is_err()
+                && CompiledSheet::parse_css(
+                    &format!(".box {{ color: {bad_color}; }}"),
+                    CapabilityMatrix::FULL_CASCADE,
+                )
+                .unwrap()
+                .rule_count()
+                    == 0,
+            "invalid color `{bad_color}` must be rejected"
+        );
+    }
     let tr = resolve_box(
         ".box {
            color: rgb(1, 2, 3);

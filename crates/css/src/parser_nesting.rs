@@ -278,6 +278,18 @@ pub(crate) fn desugar_top_level_nesting(
     Ok(SelectorList { selectors })
 }
 
+/// 对独立下沉的单条顶层选择器执行 CSS Nesting Level 1 脱糖与死分支裁剪：
+/// 将顶层 `&` 展开为 `:where(:scope)`（特异性 `(0, 0, 0)`），并过滤全部不可匹配的空 `:is()` 分支。
+///
+/// # Errors
+///
+/// 展开节点数超出 `MAX_DESUGARED_SELECTOR_NODES` 预算时返回 [`ParseError`]。
+pub fn desugar_top_level_selector(list: SelectorList) -> Result<Option<SelectorList>, ParseError> {
+    let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
+    let desugared = desugar_top_level_nesting(list, &mut remaining, 0)?;
+    Ok(live_selector_list(&desugared))
+}
+
 /// 按 CSS Nesting Level 1 把嵌套相对选择器列表相对父选择器展开：
 /// - 按 `:is()` 宽容列表语义过滤掉含伪元素的父选择器（伪元素不能出现在 `:is(...)` 中）；
 /// - 即使所有父选择器均含伪元素（`effective_parent` 为空列表 `:is()`），仍保留展开后的
