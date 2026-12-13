@@ -7,9 +7,9 @@ use zenui_css::value::{parse_value, validate_declaration_value_str};
 
 use super::calc_eval::format_css_number;
 use super::facts::{Facts, ResolveError};
-use super::property::{CustomPropId, PropertyId};
+use super::property::CustomPropId;
 use super::property_syntax::matches_public_syntax_runtime;
-use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
+use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_custom::{CustomLookup, CustomResolver};
 use super::resolve_var::{
     SubstitutedText, TokenSafeWriter, escape_css_string_literal, find_matching_paren,
@@ -51,21 +51,39 @@ pub(crate) enum StandardAttrOutcome<'a> {
 }
 
 /// 自定义属性固定点归约路径中单个 `attr(...)` 调用的求值结果。
-pub(crate) enum CustomAttrOutcome<'a> {
-    /// 属性值包含尚未就绪的 `Pending` 自定义属性依赖，本步保持 `attr(...)` 原样等待/建图。
-    Pending,
-    /// 属性值命中并转换成功。
-    Present(String),
-    /// 传统 `attr(name)` 缺失且无回退，产出 `""`。
-    EmptyString,
-    /// 触发回退，替换为空串。
-    EmptyFallback,
-    /// 触发回退，替换为回退原串（保留其中 `var()`/`attr()` 供后续固定点步骤归约）。
-    Fallback(&'a str),
+pub(crate) enum CustomAttrOutcome {
+    /// 属性值或回退分支包含尚未就绪的 `Pending` 自定义属性依赖（携带具体阻塞目标 ID 供精确建图与进度守卫）。
+    Pending(Vec<CustomPropId>),
+    /// 求值完成，产出替换文本及是否附加 `attr()` 污点（遵循空回退不染污语义）。
+    Resolved { value: String, attr_tainted: bool },
     /// 无回退且内部缺失主题令牌（记录根因名供 `strict_theme_tokens` 透传）。
     MissingTheme(String),
     /// 语法非法或转换失败且无回退。
     Invalid,
+}
+
+/// 活跃依赖探测阶段对 `attr(... type(<syntax>))` 属性值求值结果的分类。
+pub(crate) enum AttrActiveProbe {
+    /// 属性值成功通过内部代换与语法校验，应收集属性值内的活跃变量。
+    Succeeded,
+    /// 属性值失败或在本 `attr()` 处触发回退，应收集回退分支内的活跃变量。
+    Fallback,
+    /// 命中外层 `attr()` 环，跳过本层回退并交由外层 `attr()` 处理。
+    BubbleCycle,
+}
+
+/// 消耗 1 步共享代换预算；归零时返回 [`ResolveError::EvalDepthExceeded`]。
+pub(crate) fn consume_subst_step(
+    remaining_steps: &mut usize,
+    property: &str,
+) -> Result<(), ResolveError> {
+    if *remaining_steps == 0 {
+        return Err(ResolveError::EvalDepthExceeded {
+            property: property.chars().take(64).collect(),
+        });
+    }
+    *remaining_steps -= 1;
+    Ok(())
 }
 
 fn is_known_attr_unit(lower: &str) -> bool {
@@ -194,12 +212,25 @@ pub(crate) fn parse_attr_header<'a>(
         if !matches!(inner[i].token, CssToken::Comma) {
             return None;
         }
-        let after_comma = inner[i].span.offset + inner[i].span.len;
-        let end = inner
-            .last()
-            .map(|t| t.span.offset + t.span.len)
-            .unwrap_or(after_comma);
-        Some(src[after_comma..end].trim())
+        // 跳过逗号后紧跟的前导空白记号，但若后续存在真实记号则保留其后的尾部空白记号
+        //（如 `attr(data-m type(*), var(--empty) )` 展开后留存的单个空白记号仍视作非空回退）。
+        let mut fb_start_idx = i + 1;
+        while fb_start_idx < inner.len()
+            && matches!(inner[fb_start_idx].token, CssToken::Whitespace)
+        {
+            fb_start_idx += 1;
+        }
+        let fb_slice = if fb_start_idx < inner.len() {
+            let start = inner[fb_start_idx].span.offset;
+            let end = inner
+                .last()
+                .map(|t| t.span.offset + t.span.len)
+                .unwrap_or(start);
+            &src[start..end]
+        } else {
+            ""
+        };
+        Some(fb_slice)
     } else {
         None
     };
@@ -207,18 +238,10 @@ pub(crate) fn parse_attr_header<'a>(
 }
 
 /// 按 CSS Values 5 记号流规则解析 `attr(name <attr-unit> | number)` 数值：
-/// 注释剥离后首个记号必须紧接就是有限 `<number-token>`（拒绝 `/*c*/ 10`、` 10` 等前导空白记号），
-/// 尾部仅允许零或多个空白记号（接受 `/*c*/10`、`10 /*c*/`）。
+/// 仅跳过前导 `/*…*/` 注释，紧接首个记号须为有限 `<number-token>`（拒绝前导空白、
+/// 带单位维度或百分比），且立即停止消费并忽略其后所有文本（与 Chrome 158 单记号解析一致）。
 fn parse_attr_finite_number(attr_val: &str) -> Option<f64> {
-    let tokens = tokenize(attr_val).ok()?;
-    let (first, rest) = tokens.split_first()?;
-    let CssToken::Number { value, .. } = first.token else {
-        return None;
-    };
-    if !rest.iter().all(|t| matches!(t.token, CssToken::Whitespace)) {
-        return None;
-    }
-    value.is_finite().then_some(value)
+    zenui_css::lexer::consume_first_attr_number(attr_val)
 }
 
 pub(crate) fn eval_attr_number_value(attr_val: &str) -> Option<String> {
@@ -281,7 +304,10 @@ pub(crate) fn parse_allowed_attr_syntax(syntax_str: &str) -> Option<Option<Prope
     Some(Some(syntax))
 }
 
-fn finish_attr_type_syntax(substituted: &str, syntax: Option<&PropertySyntax>) -> Option<String> {
+pub(crate) fn finish_attr_type_syntax(
+    substituted: &str,
+    syntax: Option<&PropertySyntax>,
+) -> Option<String> {
     let trimmed = substituted.trim();
     validate_declaration_value_str(trimmed, false, false).ok()?;
     if is_single_css_wide_keyword(trimmed) {
@@ -308,7 +334,9 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
     for_font_size: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) -> Result<StandardAttrOutcome<'a>, ResolveError> {
+    consume_subst_step(remaining_steps, "attr()")?;
     let Some((attr_name, kind, fallback_raw)) = parse_attr_header(src, inner) else {
         return Ok(StandardAttrOutcome::Invalid);
     };
@@ -385,6 +413,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
                     for_font_size,
                     active_attrs,
                     depth + 1,
+                    remaining_steps,
                 );
                 active_attrs.pop();
                 match res? {
@@ -417,11 +446,21 @@ pub(crate) enum StandardSubOutcome {
 }
 
 enum CustomInnerSub {
-    Pending,
-    Value(String),
+    Pending(Vec<CustomPropId>),
+    Value {
+        text: String,
+        attr_tainted: bool,
+        emitted_literal: bool,
+    },
     MissingTheme(String),
     Invalid,
     Cycle(String),
+}
+
+fn push_unique_dep(deps: &mut Vec<CustomPropId>, cid: CustomPropId) {
+    if !deps.contains(&cid) {
+        deps.push(cid);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -433,6 +472,7 @@ fn substitute_inside_attr_custom(
     from_theme: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) -> Result<CustomInnerSub, ResolveError> {
     if depth > MAX_VAR_DEPTH {
         return Err(ResolveError::EvalDepthExceeded {
@@ -440,55 +480,100 @@ fn substitute_inside_attr_custom(
         });
     }
     if !has_real_var_or_attr_token(input) {
-        return Ok(CustomInnerSub::Value(input.to_owned()));
+        return Ok(CustomInnerSub::Value {
+            emitted_literal: !input.trim().is_empty(),
+            text: input.to_owned(),
+            attr_tainted: false,
+        });
     }
     let Ok(tokens) = tokenize(input) else {
         return Ok(CustomInnerSub::Invalid);
     };
     let mut writer = TokenSafeWriter::with_capacity(input.len());
+    let mut pending_deps: Vec<CustomPropId> = Vec::new();
+    let mut saw_tainted = false;
+    let mut emitted_literal = false;
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
         if let CssToken::Function(name) = &tok.token
             && name.eq_ignore_ascii_case("var")
         {
+            consume_subst_step(remaining_steps, "var()")?;
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return Ok(CustomInnerSub::Invalid);
+                return Ok(if !pending_deps.is_empty() {
+                    CustomInnerSub::Pending(pending_deps)
+                } else {
+                    CustomInnerSub::Invalid
+                });
             };
             let inner = &tokens[i + 1..close_idx];
             let Some((var_name, fb)) = split_var_args(input, inner) else {
-                return Ok(CustomInnerSub::Invalid);
+                return Ok(if !pending_deps.is_empty() {
+                    CustomInnerSub::Pending(pending_deps)
+                } else {
+                    CustomInnerSub::Invalid
+                });
             };
             match lookup_var(&var_name) {
-                CustomLookup::Pending => return Ok(CustomInnerSub::Pending),
-                CustomLookup::Valid { value, .. } => writer.push_substituted(&value),
+                CustomLookup::Pending => {
+                    if let Some(cid) = CustomPropId::lookup_existing(&var_name) {
+                        push_unique_dep(&mut pending_deps, cid);
+                    }
+                }
+                CustomLookup::Valid {
+                    value,
+                    attr_tainted,
+                } => {
+                    saw_tainted |= attr_tainted;
+                    if pending_deps.is_empty() {
+                        writer.push_substituted(&value);
+                    }
+                }
                 lookup_fail @ (CustomLookup::GuaranteedInvalid | CustomLookup::Missing(_)) => {
                     if let Some(fb_raw) = fb {
                         match substitute_inside_attr_custom(
                             fb_raw,
                             facts,
                             lookup_var,
-                            strict_missing,
+                            strict_missing && pending_deps.is_empty(),
                             from_theme,
                             active_attrs,
                             depth + 1,
+                            remaining_steps,
                         )? {
-                            CustomInnerSub::Value(s) => {
-                                if !s.is_empty() {
-                                    writer.push_substituted(&s);
+                            CustomInnerSub::Pending(deps) => {
+                                for cid in deps {
+                                    push_unique_dep(&mut pending_deps, cid);
                                 }
                             }
-                            other => return Ok(other),
+                            CustomInnerSub::Value {
+                                text,
+                                attr_tainted,
+                                emitted_literal: sub_lit,
+                            } => {
+                                saw_tainted |= attr_tainted;
+                                emitted_literal |= sub_lit;
+                                if pending_deps.is_empty() && !text.is_empty() {
+                                    writer.push_substituted(&text);
+                                }
+                            }
+                            other => {
+                                if pending_deps.is_empty() {
+                                    return Ok(other);
+                                }
+                            }
                         }
-                    } else if let CustomLookup::Missing(missing_name) = lookup_fail {
-                        if from_theme {
-                            return Ok(CustomInnerSub::MissingTheme(missing_name));
+                    } else if pending_deps.is_empty() {
+                        if let CustomLookup::Missing(missing_name) = lookup_fail {
+                            if from_theme {
+                                return Ok(CustomInnerSub::MissingTheme(missing_name));
+                            }
+                            if strict_missing {
+                                return Err(ResolveError::MissingThemeToken { name: missing_name });
+                            }
+                            return Ok(CustomInnerSub::Invalid);
                         }
-                        if strict_missing {
-                            return Err(ResolveError::MissingThemeToken { name: missing_name });
-                        }
-                        return Ok(CustomInnerSub::Invalid);
-                    } else {
                         return Ok(CustomInnerSub::Invalid);
                     }
                 }
@@ -503,7 +588,11 @@ fn substitute_inside_attr_custom(
             && name.eq_ignore_ascii_case("attr")
         {
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return Ok(CustomInnerSub::Invalid);
+                return Ok(if !pending_deps.is_empty() {
+                    CustomInnerSub::Pending(pending_deps)
+                } else {
+                    CustomInnerSub::Invalid
+                });
             };
             let inner = &tokens[i + 1..close_idx];
             match eval_attr_in_custom_step_inner(
@@ -511,36 +600,41 @@ fn substitute_inside_attr_custom(
                 inner,
                 facts,
                 lookup_var,
-                strict_missing,
+                strict_missing && pending_deps.is_empty(),
                 from_theme,
                 active_attrs,
                 depth + 1,
+                remaining_steps,
             )? {
-                CustomInnerAttr::Pending => return Ok(CustomInnerSub::Pending),
-                CustomInnerAttr::Present(rep) => writer.push_substituted(&rep),
-                CustomInnerAttr::EmptyString => writer.push_substituted("\"\""),
-                CustomInnerAttr::EmptyFallback => {}
-                CustomInnerAttr::Fallback(fb_raw) => {
-                    match substitute_inside_attr_custom(
-                        fb_raw,
-                        facts,
-                        lookup_var,
-                        strict_missing,
-                        from_theme,
-                        active_attrs,
-                        depth + 1,
-                    )? {
-                        CustomInnerSub::Value(s) => {
-                            if !s.is_empty() {
-                                writer.push_substituted(&s);
-                            }
-                        }
-                        other => return Ok(other),
+                CustomInnerAttr::Pending(deps) => {
+                    for cid in deps {
+                        push_unique_dep(&mut pending_deps, cid);
                     }
                 }
-                CustomInnerAttr::MissingTheme(m) => return Ok(CustomInnerSub::MissingTheme(m)),
-                CustomInnerAttr::Invalid => return Ok(CustomInnerSub::Invalid),
-                CustomInnerAttr::Cycle(entry) => return Ok(CustomInnerSub::Cycle(entry)),
+                CustomInnerAttr::Resolved {
+                    value,
+                    attr_tainted,
+                } => {
+                    saw_tainted |= attr_tainted;
+                    if pending_deps.is_empty() && !value.is_empty() {
+                        writer.push_substituted(&value);
+                    }
+                }
+                CustomInnerAttr::MissingTheme(m) => {
+                    if pending_deps.is_empty() {
+                        return Ok(CustomInnerSub::MissingTheme(m));
+                    }
+                }
+                CustomInnerAttr::Invalid => {
+                    if pending_deps.is_empty() {
+                        return Ok(CustomInnerSub::Invalid);
+                    }
+                }
+                CustomInnerAttr::Cycle(entry) => {
+                    if pending_deps.is_empty() {
+                        return Ok(CustomInnerSub::Cycle(entry));
+                    }
+                }
             }
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
@@ -550,42 +644,98 @@ fn substitute_inside_attr_custom(
             i = close_idx + 1;
             continue;
         }
-        writer.push_literal(
-            &tok.token,
-            &input[tok.span.offset..tok.span.offset + tok.span.len],
-        );
-        if writer.len() > MAX_VAR_EXPANDED_BYTES {
-            return Err(ResolveError::EvalDepthExceeded {
-                property: "attr()".to_owned(),
-            });
+        if pending_deps.is_empty() {
+            emitted_literal = true;
+            writer.push_literal(
+                &tok.token,
+                &input[tok.span.offset..tok.span.offset + tok.span.len],
+            );
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return Err(ResolveError::EvalDepthExceeded {
+                    property: "attr()".to_owned(),
+                });
+            }
         }
         i += 1;
     }
-    Ok(CustomInnerSub::Value(writer.into_string()))
+    if !pending_deps.is_empty() {
+        return Ok(CustomInnerSub::Pending(pending_deps));
+    }
+    Ok(CustomInnerSub::Value {
+        text: writer.into_string(),
+        attr_tainted: saw_tainted,
+        emitted_literal,
+    })
 }
 
-enum CustomInnerAttr<'a> {
-    Pending,
-    Present(String),
-    EmptyString,
-    EmptyFallback,
-    Fallback(&'a str),
+enum CustomInnerAttr {
+    Pending(Vec<CustomPropId>),
+    Resolved { value: String, attr_tainted: bool },
     MissingTheme(String),
     Invalid,
     Cycle(String),
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_attr_in_custom_step_inner<'a>(
-    src: &'a str,
-    inner: &'a [SpannedToken],
+fn eval_custom_attr_fallback(
+    fallback_raw: Option<&str>,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
-) -> Result<CustomInnerAttr<'a>, ResolveError> {
+    remaining_steps: &mut usize,
+) -> Result<CustomInnerAttr, ResolveError> {
+    let Some(fb_raw) = fallback_raw else {
+        return Ok(CustomInnerAttr::Invalid);
+    };
+    if fb_raw.is_empty() {
+        return Ok(CustomInnerAttr::Resolved {
+            value: String::new(),
+            attr_tainted: false,
+        });
+    }
+    match substitute_inside_attr_custom(
+        fb_raw,
+        facts,
+        lookup_var,
+        strict_missing,
+        from_theme,
+        active_attrs,
+        depth + 1,
+        remaining_steps,
+    )? {
+        CustomInnerSub::Pending(deps) => Ok(CustomInnerAttr::Pending(deps)),
+        CustomInnerSub::Value {
+            text,
+            attr_tainted,
+            emitted_literal,
+        } => Ok(CustomInnerAttr::Resolved {
+            // W3C / Chrome 158 规则：回退仅展开出空白/空串（如 `var(--empty)`）且回退自身无字面记号、
+            // 未继承污点时不施加 `attr()` 污点；若回退含字面记号（含尾部/中间空白）或非空记号则施加污点。
+            attr_tainted: !text.trim().is_empty() || emitted_literal || attr_tainted,
+            value: text,
+        }),
+        CustomInnerSub::MissingTheme(m) => Ok(CustomInnerAttr::MissingTheme(m)),
+        CustomInnerSub::Invalid => Ok(CustomInnerAttr::Invalid),
+        CustomInnerSub::Cycle(entry) => Ok(CustomInnerAttr::Cycle(entry)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_attr_in_custom_step_inner(
+    src: &str,
+    inner: &[SpannedToken],
+    facts: &Facts,
+    lookup_var: &impl Fn(&str) -> CustomLookup,
+    strict_missing: bool,
+    from_theme: bool,
+    active_attrs: &mut Vec<String>,
+    depth: usize,
+    remaining_steps: &mut usize,
+) -> Result<CustomInnerAttr, ResolveError> {
+    consume_subst_step(remaining_steps, "attr()")?;
     let Some((attr_name, kind, fallback_raw)) = parse_attr_header(src, inner) else {
         return Ok(CustomInnerAttr::Invalid);
     };
@@ -594,62 +744,130 @@ fn eval_attr_in_custom_step_inner<'a>(
     {
         return Ok(CustomInnerAttr::Invalid);
     }
-    let take_fallback = |fb: Option<&'a str>| match fb {
-        Some("") => CustomInnerAttr::EmptyFallback,
-        Some(f) => CustomInnerAttr::Fallback(f),
-        None => CustomInnerAttr::Invalid,
-    };
     let present = facts.subject().and_then(|n| n.attr(attr_name));
     match kind {
         AttrKind::Legacy => {
             if let Some(attr_val) = present {
-                return Ok(CustomInnerAttr::Present(escape_css_string_literal(
-                    attr_val,
-                )));
+                return Ok(CustomInnerAttr::Resolved {
+                    value: escape_css_string_literal(attr_val),
+                    attr_tainted: true,
+                });
             }
-            Ok(match fallback_raw {
-                Some("") => CustomInnerAttr::EmptyFallback,
-                Some(fb) => CustomInnerAttr::Fallback(fb),
-                None => CustomInnerAttr::EmptyString,
-            })
+            if fallback_raw.is_none() {
+                return Ok(CustomInnerAttr::Resolved {
+                    value: "\"\"".to_owned(),
+                    attr_tainted: true,
+                });
+            }
+            eval_custom_attr_fallback(
+                fallback_raw,
+                facts,
+                lookup_var,
+                strict_missing,
+                from_theme,
+                active_attrs,
+                depth,
+                remaining_steps,
+            )
         }
         AttrKind::RawString => {
             if let Some(attr_val) = present {
-                return Ok(CustomInnerAttr::Present(escape_css_string_literal(
-                    attr_val,
-                )));
+                return Ok(CustomInnerAttr::Resolved {
+                    value: escape_css_string_literal(attr_val),
+                    attr_tainted: true,
+                });
             }
-            Ok(take_fallback(fallback_raw))
+            eval_custom_attr_fallback(
+                fallback_raw,
+                facts,
+                lookup_var,
+                strict_missing,
+                from_theme,
+                active_attrs,
+                depth,
+                remaining_steps,
+            )
         }
         AttrKind::Number => {
             if let Some(attr_val) = present
                 && let Some(converted) = eval_attr_number_value(attr_val)
             {
-                return Ok(CustomInnerAttr::Present(converted));
+                return Ok(CustomInnerAttr::Resolved {
+                    value: converted,
+                    attr_tainted: true,
+                });
             }
-            Ok(take_fallback(fallback_raw))
+            eval_custom_attr_fallback(
+                fallback_raw,
+                facts,
+                lookup_var,
+                strict_missing,
+                from_theme,
+                active_attrs,
+                depth,
+                remaining_steps,
+            )
         }
         AttrKind::Unit(unit) => {
             if let Some(attr_val) = present
                 && let Some(converted) = eval_attr_unit_value(attr_val, unit)
             {
-                return Ok(CustomInnerAttr::Present(converted));
+                return Ok(CustomInnerAttr::Resolved {
+                    value: converted,
+                    attr_tainted: true,
+                });
             }
-            Ok(take_fallback(fallback_raw))
+            eval_custom_attr_fallback(
+                fallback_raw,
+                facts,
+                lookup_var,
+                strict_missing,
+                from_theme,
+                active_attrs,
+                depth,
+                remaining_steps,
+            )
         }
         AttrKind::TypeSyntax(syntax_str) => {
             let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return Ok(take_fallback(fallback_raw));
+                return eval_custom_attr_fallback(
+                    fallback_raw,
+                    facts,
+                    lookup_var,
+                    strict_missing,
+                    from_theme,
+                    active_attrs,
+                    depth,
+                    remaining_steps,
+                );
             };
             let Some(attr_val) = present else {
-                return Ok(take_fallback(fallback_raw));
+                return eval_custom_attr_fallback(
+                    fallback_raw,
+                    facts,
+                    lookup_var,
+                    strict_missing,
+                    from_theme,
+                    active_attrs,
+                    depth,
+                    remaining_steps,
+                );
             };
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
             let trimmed = attr_val.trim();
             if validate_declaration_value_str(trimmed, false, true).is_err() {
-                return Ok(take_fallback(fallback_raw));
+                return eval_custom_attr_fallback(
+                    fallback_raw,
+                    facts,
+                    lookup_var,
+                    strict_missing,
+                    from_theme,
+                    active_attrs,
+                    depth,
+                    remaining_steps,
+                );
             }
             let sub_text = if has_real_var_or_attr_token(trimmed) {
                 active_attrs.push(attr_name.to_owned());
@@ -662,21 +880,51 @@ fn eval_attr_in_custom_step_inner<'a>(
                     from_theme,
                     active_attrs,
                     depth + 1,
+                    remaining_steps,
                 );
                 active_attrs.pop();
                 match res? {
-                    CustomInnerSub::Pending => return Ok(CustomInnerAttr::Pending),
-                    CustomInnerSub::Value(text) => text,
+                    CustomInnerSub::Pending(deps) => return Ok(CustomInnerAttr::Pending(deps)),
+                    CustomInnerSub::Value { text, .. } => text,
                     CustomInnerSub::MissingTheme(m) => {
                         if fallback_raw.is_some() {
-                            return Ok(take_fallback(fallback_raw));
+                            return eval_custom_attr_fallback(
+                                fallback_raw,
+                                facts,
+                                lookup_var,
+                                strict_missing,
+                                from_theme,
+                                active_attrs,
+                                depth,
+                                remaining_steps,
+                            );
                         }
                         return Ok(CustomInnerAttr::MissingTheme(m));
                     }
-                    CustomInnerSub::Invalid => return Ok(take_fallback(fallback_raw)),
+                    CustomInnerSub::Invalid => {
+                        return eval_custom_attr_fallback(
+                            fallback_raw,
+                            facts,
+                            lookup_var,
+                            strict_missing,
+                            from_theme,
+                            active_attrs,
+                            depth,
+                            remaining_steps,
+                        );
+                    }
                     CustomInnerSub::Cycle(entry) => {
                         if entry == attr_name {
-                            return Ok(take_fallback(fallback_raw));
+                            return eval_custom_attr_fallback(
+                                fallback_raw,
+                                facts,
+                                lookup_var,
+                                strict_missing,
+                                from_theme,
+                                active_attrs,
+                                depth,
+                                remaining_steps,
+                            );
                         }
                         return Ok(CustomInnerAttr::Cycle(entry));
                     }
@@ -685,25 +933,47 @@ fn eval_attr_in_custom_step_inner<'a>(
                 trimmed.to_owned()
             };
             match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
-                Some(converted) => Ok(CustomInnerAttr::Present(converted)),
-                None => Ok(take_fallback(fallback_raw)),
+                Some(converted) => Ok(CustomInnerAttr::Resolved {
+                    value: converted,
+                    attr_tainted: true,
+                }),
+                None => eval_custom_attr_fallback(
+                    fallback_raw,
+                    facts,
+                    lookup_var,
+                    strict_missing,
+                    from_theme,
+                    active_attrs,
+                    depth,
+                    remaining_steps,
+                ),
             }
         }
-        AttrKind::UnknownUnit => Ok(take_fallback(fallback_raw)),
+        AttrKind::UnknownUnit => eval_custom_attr_fallback(
+            fallback_raw,
+            facts,
+            lookup_var,
+            strict_missing,
+            from_theme,
+            active_attrs,
+            depth,
+            remaining_steps,
+        ),
     }
 }
 
 /// 在自定义属性固定点归约单步中求值顶层 `attr(...)` 调用。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_attr_in_custom_step<'a>(
-    src: &'a str,
-    inner: &'a [SpannedToken],
+pub(crate) fn eval_attr_in_custom_step(
+    src: &str,
+    inner: &[SpannedToken],
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
     strict_missing: bool,
     from_theme: bool,
     steps: usize,
-) -> Result<CustomAttrOutcome<'a>, ResolveError> {
+    remaining_steps: &mut usize,
+) -> Result<CustomAttrOutcome, ResolveError> {
     let mut active_attrs = Vec::new();
     match eval_attr_in_custom_step_inner(
         src,
@@ -714,19 +984,73 @@ pub(crate) fn eval_attr_in_custom_step<'a>(
         from_theme,
         &mut active_attrs,
         steps,
+        remaining_steps,
     )? {
-        CustomInnerAttr::Pending => Ok(CustomAttrOutcome::Pending),
-        CustomInnerAttr::Present(s) => Ok(CustomAttrOutcome::Present(s)),
-        CustomInnerAttr::EmptyString => Ok(CustomAttrOutcome::EmptyString),
-        CustomInnerAttr::EmptyFallback => Ok(CustomAttrOutcome::EmptyFallback),
-        CustomInnerAttr::Fallback(fb) => Ok(CustomAttrOutcome::Fallback(fb)),
+        CustomInnerAttr::Pending(deps) => Ok(CustomAttrOutcome::Pending(deps)),
+        CustomInnerAttr::Resolved {
+            value,
+            attr_tainted,
+        } => Ok(CustomAttrOutcome::Resolved {
+            value,
+            attr_tainted,
+        }),
         CustomInnerAttr::MissingTheme(m) => Ok(CustomAttrOutcome::MissingTheme(m)),
         CustomInnerAttr::Invalid | CustomInnerAttr::Cycle(_) => Ok(CustomAttrOutcome::Invalid),
     }
 }
 
-/// 提取 `raw` 中当前处于活跃求值路径的 `Pending` 自定义属性目标（同时穿透 `var()` 与 `attr(... type(...))`），
-/// 使跨 `attr()` 的自定义属性循环（如 `--a: attr(data-x type(*), 50px)` + `data-x="var(--a)"`）纳入 Tarjan SCC。
+/// 在活跃依赖探测阶段验证 `attr(... type(<syntax>))` 属性值是否能通过内部替换与语法校验，
+/// 保证 `font-size` / `line-height` 延迟循环检测与求值器走完全一致的主路径/回退分支判定。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_attr_type_syntax_active(
+    attr_name: &str,
+    trimmed: &str,
+    parsed_syntax: Option<&PropertySyntax>,
+    facts: &Facts,
+    lookup_var: &impl Fn(&str) -> CustomLookup,
+    active_attrs: &mut Vec<String>,
+    depth: usize,
+    remaining_steps: &mut usize,
+) -> AttrActiveProbe {
+    let sub_text = if has_real_var_or_attr_token(trimmed) {
+        active_attrs.push(attr_name.to_owned());
+        let res = substitute_inside_attr_custom(
+            trimmed,
+            facts,
+            lookup_var,
+            false,
+            false,
+            active_attrs,
+            depth + 1,
+            remaining_steps,
+        );
+        active_attrs.pop();
+        match res {
+            Ok(CustomInnerSub::Value { text, .. }) => text,
+            Ok(CustomInnerSub::Invalid | CustomInnerSub::MissingTheme(_)) => {
+                return AttrActiveProbe::Fallback;
+            }
+            Ok(CustomInnerSub::Cycle(entry)) => {
+                return if entry == attr_name {
+                    AttrActiveProbe::Fallback
+                } else {
+                    AttrActiveProbe::BubbleCycle
+                };
+            }
+            Ok(CustomInnerSub::Pending(_)) | Err(_) => return AttrActiveProbe::Succeeded,
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    if finish_attr_type_syntax(&sub_text, parsed_syntax).is_some() {
+        AttrActiveProbe::Succeeded
+    } else {
+        AttrActiveProbe::Fallback
+    }
+}
+
+/// 提取 `raw` 中当前处于活跃求值路径的 `Pending` 自定义属性目标（同时穿透 `var()` 与 `attr(...)` 及其回退），
+/// 直接复用与求值器同源的 `eval_attr_in_custom_step_inner`，杜绝依赖收集与求值器分支漂移。
 pub(crate) fn extract_active_pending_targets(
     raw: &str,
     facts: &Facts,
@@ -735,6 +1059,7 @@ pub(crate) fn extract_active_pending_targets(
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
     let mut active_attrs: Vec<String> = Vec::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
     collect_pending_targets(
         raw,
         facts,
@@ -743,10 +1068,12 @@ pub(crate) fn extract_active_pending_targets(
         &mut out,
         &mut seen,
         0,
+        &mut remaining_steps,
     );
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_pending_targets(
     raw: &str,
     facts: &Facts,
@@ -755,25 +1082,26 @@ fn collect_pending_targets(
     out: &mut Vec<CustomPropId>,
     seen: &mut HashSet<CustomPropId>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) {
-    if depth > MAX_VAR_DEPTH || !has_real_var_or_attr_token(raw) {
+    if depth > MAX_VAR_DEPTH || *remaining_steps == 0 || !has_real_var_or_attr_token(raw) {
         return;
     }
     let Ok(tokens) = tokenize(raw) else {
         return;
     };
     let mut i = 0;
-    while i < tokens.len() {
+    while i < tokens.len() && *remaining_steps > 0 {
         if let CssToken::Function(name) = &tokens[i].token
             && name.eq_ignore_ascii_case("var")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
+            *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
             if let Some((var_name, fb)) = split_var_args(raw, inner) {
                 match lookup_var(&var_name) {
                     CustomLookup::Pending => {
-                        if let Ok(PropertyId::Custom(cid)) =
-                            PropertyId::try_from_css_name(&var_name)
+                        if let Some(cid) = CustomPropId::lookup_existing(&var_name)
                             && seen.insert(cid)
                         {
                             out.push(cid);
@@ -790,6 +1118,7 @@ fn collect_pending_targets(
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
@@ -803,35 +1132,21 @@ fn collect_pending_targets(
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
             let inner = &tokens[i + 1..close_idx];
-            if let Some((attr_name, kind, fb_raw)) = parse_attr_header(raw, inner)
-                && let AttrKind::TypeSyntax(syntax_str) = kind
-                && parse_allowed_attr_syntax(syntax_str).is_some()
-                && let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name))
-                && !active_attrs.iter().any(|a| a == attr_name)
-            {
-                let trimmed = attr_val.trim();
-                if validate_declaration_value_str(trimmed, false, true).is_ok() {
-                    active_attrs.push(attr_name.to_owned());
-                    collect_pending_targets(
-                        trimmed,
-                        facts,
-                        lookup_var,
-                        active_attrs,
-                        out,
-                        seen,
-                        depth + 1,
-                    );
-                    active_attrs.pop();
-                } else if let Some(fb) = fb_raw {
-                    collect_pending_targets(
-                        fb,
-                        facts,
-                        lookup_var,
-                        active_attrs,
-                        out,
-                        seen,
-                        depth + 1,
-                    );
+            if let Ok(CustomInnerAttr::Pending(deps)) = eval_attr_in_custom_step_inner(
+                raw,
+                inner,
+                facts,
+                lookup_var,
+                false,
+                false,
+                active_attrs,
+                depth,
+                remaining_steps,
+            ) {
+                for cid in deps {
+                    if seen.insert(cid) {
+                        out.push(cid);
+                    }
                 }
             }
             i = close_idx + 1;

@@ -129,7 +129,10 @@ pub(crate) fn format_computed_property_typed(
         P::AlignItems => style.layout.align_items.as_css_str().to_owned(),
         P::AlignSelf => style.layout.align_self.as_css_str().to_owned(),
         P::JustifyContent => style.layout.justify_content.as_css_str().to_owned(),
-        P::JustifyItems => style.layout.justify_items.as_css_str().to_owned(),
+        P::JustifyItems => style.legacy_justify_items.map_or_else(
+            || style.layout.justify_items.as_css_str().to_owned(),
+            |leg| leg.as_css_str().to_owned(),
+        ),
         P::JustifySelf => style.layout.justify_self.as_css_str().to_owned(),
         P::RowGap => fmt_gap(style.layout.row_gap),
         P::ColumnGap => fmt_gap(style.layout.column_gap),

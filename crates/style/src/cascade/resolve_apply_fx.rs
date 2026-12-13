@@ -579,3 +579,54 @@ pub(crate) fn eval_font_variation_settings(
     }
     Some(Some(Arc::from(rendered.join(", ").as_str())))
 }
+
+/// 校验并规范化 CSS Counter Styles 3 `symbols()` 函数（匹配 Chrome 158 规则）：
+/// 仅接受 `<symbols-type>? <string>+`（拒绝 `<image>`）；`alphabetic`/`numeric` 至少需要 2 个字符串，
+/// 其余类型至少需要 1 个字符串；规范序列化小写函数名与类型并省略默认 `symbolic`。
+pub(crate) fn format_canonical_symbols_fn(v: &CssValue) -> Option<String> {
+    let CssValue::Function { name, args } = v else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("symbols") {
+        return None;
+    }
+    let [only] = args.as_slice() else {
+        return None;
+    };
+    let items: &[CssValue] = match only {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        CssValue::List { .. } => return None,
+        other => std::slice::from_ref(other),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let (sym_type, min_syms, syms) = if let CssValue::Ident(sys) = &items[0] {
+        let lower = sys.to_ascii_lowercase();
+        match lower.as_str() {
+            "cyclic" | "fixed" => (Some(lower), 1usize, &items[1..]),
+            "symbolic" => (None, 1usize, &items[1..]),
+            "numeric" | "alphabetic" => (Some(lower), 2usize, &items[1..]),
+            _ => return None,
+        }
+    } else {
+        (None, 1usize, items)
+    };
+    if syms.len() < min_syms {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(syms.len() + usize::from(sym_type.is_some()));
+    if let Some(ty) = sym_type {
+        parts.push(ty);
+    }
+    for item in syms {
+        let CssValue::String(s) = item else {
+            return None;
+        };
+        parts.push(escape_css_string_literal(s));
+    }
+    Some(format!("symbols({})", parts.join(" ")))
+}

@@ -10,7 +10,7 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::computed::{
-    ComputedStyle, ContainerTypeVal, FontSmoothingVal, HyphensVal, ImageRenderingVal,
+    ComputedStyle, ContainerTypeVal, FontSmoothingVal, HyphensVal, ImageRenderingVal, Inherited,
     ListStylePositionVal, ObjectFitVal, OverflowWrapVal, PointerEventsVal, ResizeVal,
     ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal, TextDecorationStyleVal,
     TextOverflowVal, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, UserSelectVal,
@@ -44,8 +44,8 @@ use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, LengthPercentage,
-    LengthPercentageOrAuto, MathF64,
+    CascadeDirection, FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
+    LengthPercentage, LengthPercentageOrAuto, MathF64,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -56,8 +56,8 @@ pub(crate) fn apply_typography_and_effects(
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     facts: &Facts,
+    inherited: &Inherited,
     env: &Environment,
-    parent_font_weight: f64,
     current_color_template: &mut Option<String>,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
@@ -102,6 +102,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontWeight => {
+            let parent_font_weight = inherited
+                .font_weight_exact
+                .map_or(f64::from(inherited.font_weight), MathF64::to_f64);
             let Some(w) = eval_font_weight(value, calc_ctx, parent_font_weight) else {
                 return Ok(None);
             };
@@ -238,12 +241,26 @@ pub(crate) fn apply_typography_and_effects(
                 "right" => TextAlignVal::Right,
                 "center" => TextAlignVal::Center,
                 "justify" => TextAlignVal::Justify,
-                "match-parent" => TextAlignVal::Start,
+                // CSS Text 3 `match-parent`（Chrome 158 未实现）：根元素计算为 `start`，
+                // 非根元素将父级 `start`/`end` 按父级 `direction` 解析为物理 `left`/`right`，绝不序列化 `"match-parent"`。
+                "match-parent" => {
+                    if !inherited.from_parent && facts.is_root() {
+                        TextAlignVal::Start
+                    } else {
+                        match (inherited.text_align, inherited.direction) {
+                            (TextAlignVal::Start, CascadeDirection::Ltr)
+                            | (TextAlignVal::End, CascadeDirection::Rtl) => TextAlignVal::Left,
+                            (TextAlignVal::Start, CascadeDirection::Rtl)
+                            | (TextAlignVal::End, CascadeDirection::Ltr) => TextAlignVal::Right,
+                            (other, _) => other,
+                        }
+                    }
+                }
                 _ => return Ok(None),
             };
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: style.text.text_align.as_css_str().to_owned(),
             }
         }
         P::TextIndent => {
@@ -967,17 +984,20 @@ pub(crate) fn apply_typography_and_effects(
         P::ListStyleType => {
             let txt = match value {
                 CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
-                other => match super::value::extract_ident_text(other) {
-                    Some(s) => {
+                other => {
+                    if let Some(sym) = super::resolve_apply_fx::format_canonical_symbols_fn(other) {
+                        sym
+                    } else if let Some(s) = super::value::extract_ident_text(other) {
                         let lower = s.to_ascii_lowercase();
                         if is_predefined_list_style_keyword(&lower) {
                             lower
                         } else {
                             zenui_css::at_rule::escape_css_ident(&s)
                         }
+                    } else {
+                        serialize_css_value_raw(other)
                     }
-                    None => serialize_css_value_raw(other),
-                },
+                }
             };
             style.props.list_style_type = Some(Arc::from(txt.as_str()));
             AppliedOutcome {

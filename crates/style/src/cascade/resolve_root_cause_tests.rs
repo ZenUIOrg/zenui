@@ -220,7 +220,8 @@ fn post_var_iacvt_and_unified_grammar_validation() {
             .contains("radial-gradient")
     );
     assert_eq!(tr_eval.computed_value("text-decoration-line"), "blink");
-    assert_eq!(tr_eval.computed_value("text-align"), "match-parent");
+    // CSS Text 3 `text-align: match-parent` 在非根元素上按父级方向与 `text-align: start` 解析为物理 `left`。
+    assert_eq!(tr_eval.computed_value("text-align"), "left");
     assert_eq!(tr_eval.computed_value("text-transform"), "full-width");
     assert_eq!(tr_eval.computed_value("word-break"), "break-word");
     assert_eq!(tr_eval.computed_value("resize"), "inline");
@@ -628,8 +629,10 @@ fn multi_layer_shorthands_alignment_grid_and_calc_dispatch() {
     assert_eq!(tr.computed_value("animation-duration"), "1s, 2s");
     assert_eq!(tr.style.layout.align_content, AlignVal::Center);
     assert_eq!(tr.style.layout.justify_content, AlignVal::Start);
-    assert_eq!(tr.style.layout.align_items, AlignVal::FirstBaseline);
-    assert_eq!(tr.style.layout.justify_items, AlignVal::FirstBaseline);
+    assert_eq!(tr.style.layout.align_items, AlignVal::Baseline);
+    assert_eq!(tr.style.layout.justify_items, AlignVal::Baseline);
+    assert_eq!(tr.computed_value("align-items"), "baseline");
+    assert_eq!(tr.computed_value("justify-items"), "baseline");
     assert_eq!(tr.computed_value("grid-column-start"), "foo");
     assert_eq!(tr.computed_value("grid-column-end"), "foo");
     assert_eq!(tr.style.text.font_weight, 700);

@@ -55,6 +55,12 @@ pub(crate) const MAX_VAR_DEPTH: usize = 64;
 /// 单次 `var()` 展开结果的最大字节上限（防止自定义属性指数级膨胀）。
 pub(crate) const MAX_VAR_EXPANDED_BYTES: usize = 65_536;
 
+/// 单次 `var()` / `attr()` 替换或依赖遍历允许的最大展开步数（防止零输出指数级二元 DAG DoS）。
+pub(crate) const MAX_SUBST_STEPS: usize = 4_096;
+
+/// 单元素自定义属性槽位累计最大字节数（1 MiB，防止大批量 64 KB 自定义属性放大单元素内存）。
+pub(crate) const MAX_ELEMENT_CUSTOM_PROP_BYTES: usize = 1_048_576;
+
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyTrace {
@@ -88,8 +94,8 @@ impl ResolveTrace {
         if let Some(entry) = self.properties.get(property) {
             return entry.value.clone();
         }
-        match PropertyId::try_from_css_name(property) {
-            Ok(PropertyId::Standard(std_prop)) => {
+        match PropertyId::lookup_existing(property) {
+            Some(PropertyId::Standard(std_prop)) => {
                 let target = if std_prop.is_logical() {
                     logical_to_physical(std_prop, self.style.props.direction)
                 } else {
@@ -102,7 +108,7 @@ impl ResolveTrace {
                 }
                 format_computed_property_default(target, &self.style, None)
             }
-            Ok(PropertyId::Custom(cid)) => {
+            Some(PropertyId::Custom(cid)) => {
                 if let Some(ref slots) = self.style.slots
                     && let Some(val) = slots.values.get(&cid)
                 {
@@ -115,7 +121,7 @@ impl ResolveTrace {
                 }
                 String::new()
             }
-            Err(_) => String::new(),
+            None => String::new(),
         }
     }
 }
@@ -1172,6 +1178,7 @@ fn eval_physical_slot(
             reset_property_to_initial(
                 prop,
                 style,
+                inherited,
                 env,
                 color_ctx.current_color,
                 exact_colors,
@@ -1220,6 +1227,7 @@ fn eval_physical_slot(
                 reset_property_to_initial(
                     prop,
                     style,
+                    inherited,
                     env,
                     color_ctx.current_color,
                     exact_colors,
@@ -1241,16 +1249,7 @@ fn eval_physical_slot(
                     iacvt = true;
                 }
             } else if let Some(outcome) = apply_standard_longhand(
-                prop,
-                &val,
-                style,
-                calc_ctx,
-                color_ctx,
-                facts,
-                env,
-                inherited
-                    .font_weight_exact
-                    .map_or(f64::from(inherited.font_weight), MathF64::to_f64),
+                prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
             )? {
                 if prop == StandardProperty::Color {
                     let is_direct_current_color = matches!(
@@ -1322,6 +1321,7 @@ fn eval_physical_slot(
             reset_property_to_initial(
                 prop,
                 style,
+                inherited,
                 env,
                 color_ctx.current_color,
                 exact_colors,
@@ -1405,5 +1405,9 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.props.list_style_position = inherited.list_style_position;
     style.props.font_feature_settings = inherited.font_feature_settings.clone();
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
+    if let Some(leg) = inherited.legacy_justify_items {
+        style.layout.justify_items = leg.to_align_val();
+        style.legacy_justify_items = Some(leg);
+    }
     style
 }

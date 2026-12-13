@@ -231,6 +231,21 @@ pub struct PropertyRule {
     pub initial_value: Option<String>,
 }
 
+/// 单个 `@keyframes` 规则允许的最大关键帧停点数量。
+pub const MAX_KEYFRAME_STOPS: usize = 512;
+
+/// 单个关键帧停点选择器列表允许的最大偏移数量（如 `0%, 1%, ...`）。
+pub const MAX_KEYFRAME_OFFSETS_PER_STOP: usize = 64;
+
+/// 单个 `@keyframes` 规则累计允许的最大声明条数。
+pub const MAX_KEYFRAME_DECLS_PER_RULE: usize = 4_096;
+
+/// 单个限定 `@layer` 名称允许的最大字节长度（含嵌套 `.` 前缀）。
+pub const MAX_LAYER_NAME_BYTES: usize = 1_024;
+
+/// 单张样式表允许的最大顶层/展开后规则条数。
+pub const MAX_PARSED_RULES_PER_SHEET: usize = 65_536;
+
 /// `@keyframes` 中的单个关键帧停点。
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyframeStop {
@@ -247,6 +262,112 @@ pub struct KeyframesRule {
     pub name: String,
     /// 关键帧停点列表。
     pub stops: Vec<KeyframeStop>,
+}
+
+/// 解析 `@keyframes` 规则体并施加停点数、单停点偏移数与总声明数上限，防止多偏移声明放大 OOM。
+pub(crate) fn parse_keyframes_block(
+    src: &str,
+    name: &str,
+    block: &[SpannedToken],
+    at_offset: usize,
+    parse_stop_decls: &impl Fn(&[SpannedToken]) -> Result<Vec<(String, String, CssValue)>, ParseError>,
+) -> Result<KeyframesRule, ParseError> {
+    let mut stops = Vec::new();
+    let mut total_decls = 0usize;
+    let mut pos = 0;
+    while pos < block.len() {
+        crate::parser::skip_ws_and_semis(block, &mut pos);
+        if pos >= block.len() {
+            break;
+        }
+        if stops.len() >= MAX_KEYFRAME_STOPS {
+            return Err(ParseError::new(
+                format!("`@keyframes` exceeds maximum stop count ({MAX_KEYFRAME_STOPS})"),
+                block[pos].span.offset,
+            ));
+        }
+        let stop_offset = block[pos].span.offset;
+        let (stop_tokens, _sel_text, stop_block) =
+            crate::parser::take_prelude_and_block(src, block, &mut pos, stop_offset)?;
+        let Some(stop_block) = stop_block else {
+            return Err(ParseError::new(
+                "expected `{ … }` block after keyframe stop selector",
+                stop_offset,
+            ));
+        };
+        let offsets = parse_keyframe_offsets(stop_tokens, stop_offset)?;
+        if offsets.is_empty() {
+            return Err(ParseError::new("empty keyframe stop", at_offset));
+        }
+        let declarations = parse_stop_decls(stop_block)?;
+        total_decls = total_decls.saturating_add(declarations.len());
+        if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+            return Err(ParseError::new(
+                format!(
+                    "`@keyframes` exceeds maximum total declaration count ({MAX_KEYFRAME_DECLS_PER_RULE})"
+                ),
+                stop_offset,
+            ));
+        }
+        stops.push(KeyframeStop {
+            offsets,
+            declarations,
+        });
+    }
+    Ok(KeyframesRule {
+        name: name.to_owned(),
+        stops,
+    })
+}
+
+fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<f64>, ParseError> {
+    let mut offsets = Vec::new();
+    for segment in tokens.split(|t| matches!(t.token, CssToken::Comma)) {
+        if offsets.len() >= MAX_KEYFRAME_OFFSETS_PER_STOP {
+            return Err(ParseError::new(
+                format!(
+                    "keyframe stop exceeds maximum offset count ({MAX_KEYFRAME_OFFSETS_PER_STOP})"
+                ),
+                offset,
+            ));
+        }
+        let trimmed = crate::parser::trim_ws(segment);
+        match trimmed {
+            [
+                SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                },
+            ] if kw.eq_ignore_ascii_case("from") => offsets.push(0.0),
+            [
+                SpannedToken {
+                    token: CssToken::Ident(kw),
+                    ..
+                },
+            ] if kw.eq_ignore_ascii_case("to") => offsets.push(100.0),
+            [
+                SpannedToken {
+                    token: CssToken::Percentage { value, .. },
+                    span,
+                },
+            ] => {
+                if !value.is_finite() || !(0.0..=100.0).contains(value) {
+                    return Err(ParseError::new(
+                        format!("keyframe stop `{value}%` must be within `0%..=100%`"),
+                        span.offset,
+                    ));
+                }
+                offsets.push(*value);
+            }
+            _ => {
+                return Err(ParseError::new(
+                    "invalid keyframe stop: expected `from`, `to`, or a `0%..=100%` percentage",
+                    trimmed.first().map_or(offset, |t| t.span.offset),
+                ));
+            }
+        }
+    }
+    Ok(offsets)
 }
 
 /// 解析 `@media` 前奏。
@@ -1223,7 +1344,7 @@ mod tests {
         let ParsedRule::Style { conditions, .. } = &sheet.rules[2] else {
             panic!("expected style rule under @supports");
         };
-        let [RuleCondition::Supports(condition)] = conditions.as_slice() else {
+        let [RuleCondition::Supports(condition)] = conditions.as_ref() else {
             panic!("expected single @supports condition");
         };
         assert_eq!(
@@ -1249,7 +1370,7 @@ mod tests {
         let ParsedRule::Style { conditions, .. } = &sheet.rules[3] else {
             panic!("expected style rule under @container");
         };
-        let [RuleCondition::Container(query)] = conditions.as_slice() else {
+        let [RuleCondition::Container(query)] = conditions.as_ref() else {
             panic!("expected single @container condition");
         };
         assert_eq!(

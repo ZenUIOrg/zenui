@@ -82,25 +82,26 @@ pub use facts::{
     PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
 pub use property::{
-    CustomPropId, InternCapacityError, PropertyId, PropertyInternError, StandardProperty,
+    CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
+    StandardProperty,
 };
 pub use resolve::{PropertyTrace, ResolveTrace};
 pub use sheet::{
-    CascadeKey, CascadeSpecificity, CompiledSheet, KeyframesDef, MAX_INTERNED_CLASS_SHEETS,
-    MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
-    SheetInternError, SheetParseError, SheetRef, StyleLayers,
+    CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
+    MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty,
+    Sheet, SheetBuilder, SheetInternError, SheetParseError, SheetRef, StyleLayers,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
     CascadePseudoElement, ColorRgba, ColorSchemePref, ContrastPref, DEFAULT_FONT_SANS, FixedDeg,
     FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust, ForcedColorsPref,
     GapVal, HoverPref, LengthPercentage, LengthPercentageOrAuto, MAX_CSS_PX_VALUE,
-    MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
-    ReducedMotionPref, SizeValue,
+    MAX_INTERNED_FONT_FAMILIES, MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS,
+    MathLengthId, PointerPref, ReducedMotionPref, SizeValue,
 };
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
-    DeclParseError, F32Bits, NamedColorId, Value, ValuePoolId,
+    DeclParseError, F32Bits, MAX_INTERNED_VALUE_BYTES, NamedColorId, Value, ValuePoolId,
 };
 
 use std::collections::HashMap;
@@ -897,6 +898,8 @@ mod resolve_attr_cssom_cq_tests;
 mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
+#[cfg(test)]
+mod resolve_hardening_parity_tests;
 #[cfg(test)]
 mod resolve_ident_attr_revert_tests;
 #[cfg(test)]

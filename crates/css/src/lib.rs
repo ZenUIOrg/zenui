@@ -19,6 +19,8 @@ mod at_rule_supports;
 mod at_rule_tokens;
 mod named_colors;
 #[cfg(test)]
+mod parser_dos_keyframes_tests;
+#[cfg(test)]
 mod parser_extra_tests;
 mod parser_nesting;
 #[cfg(test)]

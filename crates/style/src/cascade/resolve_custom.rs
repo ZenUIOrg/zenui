@@ -1,21 +1,23 @@
 //! 自定义属性（`--*`）求值、确定性活跃依赖图 + Tarjan SCC 循环检测、`var()`/`attr()` 代换与 `direction` 优先求值。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
-use super::computed::{ComputedStyle, CustomPropValue, CustomProps, Inherited, RegisteredProps};
+use super::computed::{ComputedStyle, CustomPropValue, Inherited};
 use super::facts::{Environment, Facts, ResolveError};
-use super::property::{CustomPropId, PropertyId};
+use super::property::CustomPropId;
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     contains_root_font_relative_unit, validate_syntax_value,
 };
-use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
+use super::resolve::{
+    MAX_ELEMENT_CUSTOM_PROP_BYTES, MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES,
+    RawCandidate,
+};
 use super::resolve_attr::{
     CustomAttrOutcome, eval_attr_in_custom_step, extract_active_pending_targets,
 };
@@ -51,6 +53,13 @@ pub(super) enum SlotState {
     Done(CustomPropValue),
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct WinningSource {
+    pub(super) raw: String,
+    pub(super) from_theme: bool,
+    pub(super) base_attr_tainted: bool,
+}
+
 pub(crate) struct CustomResolver<'a> {
     pub(super) prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
     raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
@@ -59,11 +68,12 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
+    total_state_bytes: usize,
     pub(super) winners: BTreeMap<CustomPropId, (Option<String>, Vec<String>, bool)>,
     winner_layers: BTreeMap<CustomPropId, u32>,
     theme_revert_depth: BTreeMap<CustomPropId, usize>,
-    /// 每个参与求值的自定义属性当前的原始胜出源文本 `(raw, from_theme)`（回退为空/关键字/破环时移除）。
-    pub(super) winning_source_raw: BTreeMap<CustomPropId, (String, bool)>,
+    /// 每个参与求值的自定义属性当前的原始胜出源文本与来源/污点元数据（回退为空/关键字/破环时移除）。
+    pub(super) winning_source_raw: BTreeMap<CustomPropId, WinningSource>,
     /// 已在 Tarjan SCC 或 Pass 5 延迟循环检测中永久失效的属性集合，后续脏集重算不得复活。
     pub(super) cycle_broken: BTreeSet<CustomPropId>,
     /// 源自纯主题层且已破环的属性集合，刷新 `resolved_theme` 时保持失效不复活。
@@ -106,6 +116,7 @@ impl<'a> CustomResolver<'a> {
             parent_style,
             env,
             states: BTreeMap::new(),
+            total_state_bytes: 0,
             winners: BTreeMap::new(),
             winner_layers: BTreeMap::new(),
             theme_revert_depth: BTreeMap::new(),
@@ -122,6 +133,49 @@ impl<'a> CustomResolver<'a> {
             line_height_finalized: false,
             resolved_theme: None,
         }
+    }
+
+    fn slot_byte_len(state: &SlotState) -> usize {
+        match state {
+            SlotState::Pending { raw, .. } => raw.len(),
+            SlotState::Done(CustomPropValue::Valid(s)) => s.len(),
+            SlotState::Done(CustomPropValue::GuaranteedInvalid) => 0,
+        }
+    }
+
+    /// 写入槽位并按单元素累计字节上限检查内存预算，防止大量 64 KB 自定义属性叠加放大内存。
+    pub(super) fn insert_state(
+        &mut self,
+        id: CustomPropId,
+        state: SlotState,
+    ) -> Result<(), ResolveError> {
+        let added = Self::slot_byte_len(&state);
+        let removed = self
+            .states
+            .insert(id, state)
+            .map_or(0, |old| Self::slot_byte_len(&old));
+        self.total_state_bytes = self
+            .total_state_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
+        if self.total_state_bytes > MAX_ELEMENT_CUSTOM_PROP_BYTES {
+            return Err(ResolveError::EvalDepthExceeded {
+                property: id.as_str().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert_state_unchecked(&mut self, id: CustomPropId, state: SlotState) {
+        let added = Self::slot_byte_len(&state);
+        let removed = self
+            .states
+            .insert(id, state)
+            .map_or(0, |old| Self::slot_byte_len(&old));
+        self.total_state_bytes = self
+            .total_state_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
     }
 
     pub(super) fn needs_text_scale_track(&self) -> bool {
@@ -202,15 +256,29 @@ impl<'a> CustomResolver<'a> {
                     continue;
                 };
                 match self.reduce_one_step(id, &raw, steps, from_theme, attr_tainted)? {
-                    StepOutcome::StillWaiting => {
-                        self.enqueue_or_wait_pending(
-                            id,
-                            &pending_set,
-                            &mut waiters,
-                            &mut remaining_wait,
-                            &mut ready,
-                            &mut in_queue,
-                        );
+                    StepOutcome::StillWaiting(blocking_deps) => {
+                        let mut pending_deps = 0usize;
+                        for target_id in blocking_deps {
+                            if pending_set.contains(&target_id) {
+                                waiters.entry(target_id).or_default().push(id);
+                                pending_deps += 1;
+                            }
+                        }
+                        if pending_deps == 0 {
+                            // 进度守卫：若本步未产生任何进展且已无剩余活跃 Pending 依赖，直接置为 IACVT 并唤醒下游，彻底杜绝自旋。
+                            self.missing_theme_causes.remove(&id);
+                            self.mark_pending_iacvt(id, from_theme, override_calc, override_color);
+                            self.wake_completed_pending(
+                                id,
+                                &mut pending_set,
+                                &mut waiters,
+                                &mut remaining_wait,
+                                &mut ready,
+                                &mut in_queue,
+                            );
+                        } else {
+                            remaining_wait.insert(id, pending_deps);
+                        }
                     }
                     StepOutcome::DoneRaw {
                         raw: final_raw,
@@ -240,7 +308,7 @@ impl<'a> CustomResolver<'a> {
                         attr_tainted: next_tainted,
                     } => {
                         if has_real_var_or_attr_token(&next_raw) {
-                            self.states.insert(
+                            self.insert_state(
                                 id,
                                 SlotState::Pending {
                                     raw: next_raw,
@@ -249,7 +317,7 @@ impl<'a> CustomResolver<'a> {
                                     from_theme,
                                     attr_tainted: next_tainted,
                                 },
-                            );
+                            )?;
                             self.enqueue_or_wait_pending(
                                 id,
                                 &pending_set,
@@ -541,8 +609,14 @@ impl<'a> CustomResolver<'a> {
                         };
                         SlotState::Done(val)
                     } else {
-                        self.winning_source_raw
-                            .insert(id, (orig_raw.clone(), false));
+                        self.winning_source_raw.insert(
+                            id,
+                            WinningSource {
+                                raw: orig_raw.clone(),
+                                from_theme: false,
+                                base_attr_tainted: false,
+                            },
+                        );
                         if has_real_var_or_attr_token(&orig_raw) {
                             SlotState::Pending {
                                 raw: orig_raw,
@@ -578,7 +652,7 @@ impl<'a> CustomResolver<'a> {
                     def.clone(),
                     override_calc,
                     override_color,
-                );
+                )?;
                 return Ok(());
             }
             self.winning_source_raw.remove(&id);
@@ -595,8 +669,7 @@ impl<'a> CustomResolver<'a> {
         if iacvt && let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
         }
-        self.states.insert(id, state);
-        Ok(())
+        self.insert_state(id, state)
     }
 
     fn seed_theme_raw(
@@ -606,7 +679,7 @@ impl<'a> CustomResolver<'a> {
         def: Option<RegisteredProperty>,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
-    ) {
+    ) -> Result<(), ResolveError> {
         loop {
             if validate_declaration_value_str(&cur_raw, false, true).is_err() {
                 self.winning_source_raw.remove(&id);
@@ -618,8 +691,7 @@ impl<'a> CustomResolver<'a> {
                 } else {
                     self.resolve_initial_value(id, def.as_ref())
                 };
-                self.states.insert(id, SlotState::Done(val));
-                return;
+                return self.insert_state(id, SlotState::Done(val));
             }
             if let Some(kw) = parse_single_wide_keyword(&cur_raw) {
                 if kw == CssWideKeyword::RevertLayer {
@@ -633,10 +705,16 @@ impl<'a> CustomResolver<'a> {
                 self.winning_source_raw.remove(&id);
                 self.set_winner_trace(id, None, false);
                 let val = self.resolve_initial_value(id, def.as_ref());
-                self.states.insert(id, SlotState::Done(val));
-                return;
+                return self.insert_state(id, SlotState::Done(val));
             }
-            self.winning_source_raw.insert(id, (cur_raw.clone(), true));
+            self.winning_source_raw.insert(
+                id,
+                WinningSource {
+                    raw: cur_raw.clone(),
+                    from_theme: true,
+                    base_attr_tainted: false,
+                },
+            );
             let state = if has_real_var_or_attr_token(&cur_raw) {
                 SlotState::Pending {
                     raw: cur_raw,
@@ -660,8 +738,7 @@ impl<'a> CustomResolver<'a> {
                 }
                 SlotState::Done(val)
             };
-            self.states.insert(id, state);
-            return;
+            return self.insert_state(id, state);
         }
     }
 
@@ -683,20 +760,20 @@ impl<'a> CustomResolver<'a> {
                 CssWideKeyword::Initial => {
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_initial_value(id, def);
-                    self.states.insert(id, SlotState::Done(val));
+                    self.insert_state(id, SlotState::Done(val))?;
                     return Ok(false);
                 }
                 CssWideKeyword::Inherit => {
                     self.winning_source_raw.remove(&id);
                     let val =
                         self.resolve_inherit_value(id, def, true, override_calc, override_color);
-                    self.states.insert(id, SlotState::Done(val));
+                    self.insert_state(id, SlotState::Done(val))?;
                     return Ok(false);
                 }
                 CssWideKeyword::Unset => {
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
-                    self.states.insert(id, SlotState::Done(val));
+                    self.insert_state(id, SlotState::Done(val))?;
                     return Ok(false);
                 }
                 CssWideKeyword::RevertLayer => {
@@ -718,7 +795,7 @@ impl<'a> CustomResolver<'a> {
                                 def.cloned(),
                                 override_calc,
                                 override_color,
-                            );
+                            )?;
                             return Ok(false);
                         }
                     }
@@ -726,7 +803,7 @@ impl<'a> CustomResolver<'a> {
                     self.set_winner_trace(id, None, false);
                     self.winning_source_raw.remove(&id);
                     let val = self.resolve_unset_value(id, def, override_calc, override_color);
-                    self.states.insert(id, SlotState::Done(val));
+                    self.insert_state(id, SlotState::Done(val))?;
                     return Ok(false);
                 }
                 CssWideKeyword::Revert => {
@@ -739,7 +816,7 @@ impl<'a> CustomResolver<'a> {
                     } else {
                         self.resolve_unset_value(id, def, override_calc, override_color)
                     };
-                    self.states.insert(id, SlotState::Done(val));
+                    self.insert_state(id, SlotState::Done(val))?;
                     return Ok(false);
                 }
             }
@@ -756,7 +833,7 @@ impl<'a> CustomResolver<'a> {
         if failed && let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
         }
-        self.states.insert(id, SlotState::Done(val));
+        self.insert_state(id, SlotState::Done(val))?;
         Ok(failed)
     }
 
@@ -781,6 +858,8 @@ impl<'a> CustomResolver<'a> {
         let mut writer = TokenSafeWriter::with_capacity(raw.len());
         let mut changed = false;
         let mut max_steps = steps;
+        let mut blocking_deps: Vec<CustomPropId> = Vec::new();
+        let mut remaining_steps = MAX_SUBST_STEPS;
         let mut i = 0;
 
         while i < tokens.len() {
@@ -798,6 +877,11 @@ impl<'a> CustomResolver<'a> {
                 let target_lookup = lookup_fn(&var_name);
                 match target_lookup {
                     CustomLookup::Pending => {
+                        if let Some(cid) = CustomPropId::lookup_existing(&var_name)
+                            && !blocking_deps.contains(&cid)
+                        {
+                            blocking_deps.push(cid);
+                        }
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
                         i = close_idx + 1;
@@ -873,9 +957,15 @@ impl<'a> CustomResolver<'a> {
                     self.env.strict_theme_tokens,
                     from_theme,
                     steps,
+                    &mut remaining_steps,
                 )?;
-                let rep = match outcome {
-                    CustomAttrOutcome::Pending => {
+                let (rep, attr_adds_taint) = match outcome {
+                    CustomAttrOutcome::Pending(deps) => {
+                        for cid in deps {
+                            if !blocking_deps.contains(&cid) {
+                                blocking_deps.push(cid);
+                            }
+                        }
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
                         i = close_idx + 1;
@@ -885,10 +975,10 @@ impl<'a> CustomResolver<'a> {
                         return Ok(StepOutcome::MissingTheme(m));
                     }
                     CustomAttrOutcome::Invalid => return Ok(StepOutcome::Invalid),
-                    CustomAttrOutcome::Present(s) => Some(s),
-                    CustomAttrOutcome::EmptyString => Some("\"\"".to_owned()),
-                    CustomAttrOutcome::EmptyFallback => None,
-                    CustomAttrOutcome::Fallback(fb) => (!fb.is_empty()).then(|| fb.to_owned()),
+                    CustomAttrOutcome::Resolved {
+                        value,
+                        attr_tainted: adds_taint,
+                    } => (value, adds_taint),
                 };
                 let next_step = steps.saturating_add(1);
                 if next_step > MAX_VAR_DEPTH {
@@ -897,9 +987,9 @@ impl<'a> CustomResolver<'a> {
                     });
                 }
                 max_steps = max_steps.max(next_step);
-                attr_tainted = true;
-                if let Some(s) = rep {
-                    writer.push_substituted(&s);
+                attr_tainted |= attr_adds_taint;
+                if !rep.is_empty() {
+                    writer.push_substituted(&rep);
                 }
                 if writer.len() > MAX_VAR_EXPANDED_BYTES {
                     return Err(ResolveError::EvalDepthExceeded {
@@ -928,7 +1018,7 @@ impl<'a> CustomResolver<'a> {
                 attr_tainted,
             })
         } else {
-            Ok(StepOutcome::StillWaiting)
+            Ok(StepOutcome::StillWaiting(blocking_deps))
         }
     }
 
@@ -993,7 +1083,7 @@ impl<'a> CustomResolver<'a> {
         if let Some(entry) = self.winners.get_mut(&id) {
             entry.2 = true;
         }
-        self.states.insert(id, SlotState::Done(fallback));
+        self.insert_state_unchecked(id, SlotState::Done(fallback));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1078,7 +1168,7 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(super) fn lookup_custom_state(&self, name: &str) -> CustomLookup {
-        let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(name) else {
+        let Some(cid) = CustomPropId::lookup_existing(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
         if self.env.strict_theme_tokens
@@ -1100,7 +1190,7 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(super) fn lookup_isolated_theme_state(&self, name: &str) -> CustomLookup {
-        let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(name) else {
+        let Some(cid) = CustomPropId::lookup_existing(name) else {
             return CustomLookup::Missing(name.to_owned());
         };
         // 非根虚拟主题别名不得读取本元素作者覆盖：若目标在本元素被作者覆写（`from_theme == false`），
@@ -1108,7 +1198,7 @@ impl<'a> CustomResolver<'a> {
         let locally_overridden = self
             .winning_source_raw
             .get(&cid)
-            .is_some_and(|(_, ft)| !*ft)
+            .is_some_and(|s| !s.from_theme)
             || self.winners.contains_key(&cid);
         if locally_overridden
             && let Some(entry) = self.resolved_theme.as_ref().and_then(|m| m.get(&cid))
@@ -1284,15 +1374,13 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(crate) fn lookup_font_size_unscaled(&self, name: &str) -> Option<&str> {
-        let Ok(PropertyId::Custom(id)) = PropertyId::try_from_css_name(name) else {
-            return None;
-        };
+        let id = CustomPropId::lookup_existing(name)?;
         self.font_size_custom_unscaled.get(&id).map(String::as_str)
     }
 
     /// 供标准属性 `var()` 代换查表：区分已定义合法值、已定义但 GI 与完全缺失（含嵌套缺失主题令牌）。
     pub(crate) fn lookup_for_var(&self, name: &str) -> VarLookup {
-        let Ok(PropertyId::Custom(id)) = PropertyId::try_from_css_name(name) else {
+        let Some(id) = CustomPropId::lookup_existing(name) else {
             return VarLookup::Missing(name.to_owned());
         };
         if self.env.strict_theme_tokens
@@ -1308,61 +1396,6 @@ impl<'a> CustomResolver<'a> {
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
             | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
             None => VarLookup::Missing(name.to_owned()),
-        }
-    }
-
-    pub(crate) fn commit_into_style(
-        &self,
-        style: &mut ComputedStyle,
-        traces: &mut BTreeMap<String, PropertyTrace>,
-        record_trace: bool,
-    ) {
-        let mut reg_map = BTreeMap::new();
-        let mut inherited_reg_map = BTreeMap::new();
-        let mut custom_map = BTreeMap::new();
-        let mut tainted_set = BTreeSet::new();
-        for (&id, state) in &self.states {
-            let SlotState::Done(val) = state else {
-                continue;
-            };
-            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
-                tainted_set.insert(id);
-            }
-            if let Some(def) = self.prop_defs.get(&id) {
-                reg_map.insert(id, val.clone());
-                if def.inherits {
-                    inherited_reg_map.insert(id, val.clone());
-                }
-            } else {
-                custom_map.insert(id, val.clone());
-            }
-            if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
-                traces.insert(
-                    id.as_str().to_owned(),
-                    PropertyTrace {
-                        value: val.as_valid().unwrap_or("").trim().to_owned(),
-                        winner: winner.clone(),
-                        matched: matched.clone(),
-                        invalid_at_computed_value_time: *iacvt,
-                    },
-                );
-            }
-        }
-        if !reg_map.is_empty() {
-            style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
-        }
-        if !inherited_reg_map.is_empty() {
-            style.inherited_registered = Some(Arc::new(inherited_reg_map));
-        }
-        if !custom_map.is_empty() {
-            style.custom = Some(Arc::new(CustomProps { values: custom_map }));
-        }
-        if !self.font_size_custom_unscaled.is_empty() {
-            style.font_size_custom_unscaled =
-                Some(Arc::new(self.font_size_custom_unscaled.clone()));
-        }
-        if !tainted_set.is_empty() {
-            style.attr_tainted_custom = Some(Arc::new(tainted_set));
         }
     }
 }
@@ -1392,7 +1425,7 @@ fn select_custom_winner_index(items: &[RawCandidate]) -> (Option<usize>, bool) {
 }
 
 enum StepOutcome {
-    StillWaiting,
+    StillWaiting(Vec<CustomPropId>),
     DoneRaw {
         raw: String,
         attr_tainted: bool,

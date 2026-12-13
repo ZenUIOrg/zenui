@@ -25,6 +25,9 @@ use super::property::{
 /// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
 pub const MAX_INTERNED_VALUES: usize = 131_072;
 
+/// 复杂值驻留池单条原始值的最大字节数（与变量展开上限对齐）。
+pub const MAX_INTERNED_VALUE_BYTES: usize = 65_536;
+
 /// 驻留 [`Decl`] 或 [`Value`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -950,12 +953,24 @@ fn intern_css_value(
     value: &CssValue,
     raw_value: Option<&str>,
 ) -> Result<ValuePoolId, DeclInternError> {
+    if raw_value.is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES) {
+        return Err(DeclInternError::ValueCapacity);
+    }
     let mut key = String::new();
     encode_css_value(value, &mut key)?;
     let canon_raw = raw_value.map(|r| canonicalize_raw_tokens(r).unwrap_or_else(|_| r.to_owned()));
+    if canon_raw
+        .as_ref()
+        .is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES)
+    {
+        return Err(DeclInternError::ValueCapacity);
+    }
     if let Some(ref raw) = canon_raw {
         use std::fmt::Write;
         let _ = write!(key, "|VRAW:{}:{raw}", raw.len());
+    }
+    if key.len() > MAX_INTERNED_VALUE_BYTES * 4 {
+        return Err(DeclInternError::ValueCapacity);
     }
     let mut pool = value_pool();
     if let Some(&id) = pool.by_key.get(&key) {
@@ -975,11 +990,20 @@ fn intern_css_value(
 
 fn intern_custom_value(value: &CssValue, raw_value: &str) -> Result<ValuePoolId, DeclInternError> {
     use std::fmt::Write;
+    if raw_value.len() > MAX_INTERNED_VALUE_BYTES {
+        return Err(DeclInternError::ValueCapacity);
+    }
     // 先编码 AST 校验非 `calc()` 数值的有限性，确保含非法非有限字面量的自定义属性与标准属性同样被拒绝且不污染驻留表。
     let mut css_key = String::new();
     encode_css_value(value, &mut css_key)?;
     let canonical_raw = canonicalize_raw_tokens(raw_value).unwrap_or_else(|_| raw_value.to_owned());
     let author_raw = preserve_custom_author_raw(raw_value);
+    if canonical_raw.len() > MAX_INTERNED_VALUE_BYTES
+        || author_raw.len() > MAX_INTERNED_VALUE_BYTES
+        || css_key.len() > MAX_INTERNED_VALUE_BYTES * 4
+    {
+        return Err(DeclInternError::ValueCapacity);
+    }
     let mut key =
         String::with_capacity(canonical_raw.len() + author_raw.len() + css_key.len() + 24);
     let _ = write!(
@@ -1068,6 +1092,9 @@ fn write_calc_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
 
 fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), DeclInternError> {
     use std::fmt::Write;
+    if out.len() > MAX_INTERNED_VALUE_BYTES * 4 {
+        return Err(DeclInternError::ValueCapacity);
+    }
     match val {
         CssValue::Empty => out.push_str("E;"),
         CssValue::Wide(w) => {

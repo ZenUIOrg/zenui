@@ -168,6 +168,26 @@ pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, ParseError> {
     lexer.tokenize_all()
 }
 
+/// 按 CSS Values 5 `attr(<name> number | <unit>)` 语义消费首个 CSS 记号：
+/// 仅跳过前导 `/*…*/` 注释（绝不跳过前导空白），紧接首个记号须为有限 `<number-token>`
+/// （拒绝 `<dimension-token>` 与 `<percentage-token>`），并立即停止解析而不校验后续任意文本。
+#[must_use]
+pub fn consume_first_attr_number(input: &str) -> Option<f64> {
+    let mut lex = Lexer::new(input);
+    while lex.peek() == Some('/') && lex.peek_at(1) == Some('*') {
+        let start = lex.pos;
+        lex.consume_comment(start).ok()?;
+    }
+    if !lex.starts_number() {
+        return None;
+    }
+    let start = lex.pos;
+    match lex.consume_numeric(start).ok()? {
+        CssToken::Number { value, .. } if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
 /// 检测一段原始 CSS 值文本在顶层（非括号/方括号/大括号内部）是否包含 `;` 或词法错误。
 ///
 /// 供能力矩阵与前端共享，防止尾部或内嵌 `;` 在单声明校验路径被静默切分。

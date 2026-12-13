@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 use zenui_style::cascade::{
-    AlignVal, CapabilityMatrix, CascadeDirection, CascadeMediaType, CascadePseudoElement,
-    ColorSchemePref, CompiledSheet, ComputedStyle, ContainerTypeFact, ContrastPref, ElementTree,
-    Environment, Facts, FixedPx, ForcedColorsPref, HoverPref, Inherited, InlineDecl,
-    LengthPercentage, NodeFacts, NodeId, PointerPref, PseudoStateFlags, ReducedMotionPref, Resolve,
-    ResolveTrace, SizeValue, StyleLayers,
+    CapabilityMatrix, CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorSchemePref,
+    CompiledSheet, ComputedStyle, ContainerTypeFact, ContrastPref, ElementTree, Environment, Facts,
+    FixedPx, ForcedColorsPref, HoverPref, Inherited, InlineDecl, LengthPercentage, NodeFacts,
+    NodeId, PointerPref, PseudoStateFlags, ReducedMotionPref, Resolve, ResolveTrace, SizeValue,
+    StyleLayers,
 };
 
 use crate::utility::DesignSystem;
@@ -917,15 +917,6 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 && expected_val == "none"
                 && matches!(id, "compose-skew" | "compose-transform-gpu");
 
-            // Chrome 158（Blink）在非弹性容器上把 `align-self: flex-start` / `align-content: flex-start`
-            // 序列化为 `flow-start`；引擎严格保留 CSS Box Alignment 规范计算值 `flex-start`（`AlignVal::FlexStart`），
-            // 此处双断言 `actual_val == "flex-start"` 与对应强类型字段 `AlignVal::FlexStart`。
-            let is_chrome_158_flex_start_alias = expected_val == "flow-start"
-                && matches!(
-                    (id, prop.as_str()),
-                    ("flex-self-start", "align-self") | ("grid-content-start", "align-content")
-                );
-
             if is_chrome_display_none_transform_quirk {
                 let expected_real = if id == "compose-skew" {
                     "skewX(12deg)"
@@ -935,17 +926,6 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                 if !actual_val.contains(expected_real) {
                     failures.push(format!(
                         "{id} [transform] (real transform check): expected to contain `{expected_real}`, got `{actual_val}`"
-                    ));
-                }
-            } else if is_chrome_158_flex_start_alias {
-                let typed_ok = if prop == "align-self" {
-                    trace.style.layout.align_self == AlignVal::FlexStart
-                } else {
-                    trace.style.layout.align_content == AlignVal::FlexStart
-                };
-                if actual_val != "flex-start" || !typed_ok {
-                    failures.push(format!(
-                        "{id} [{prop}] (flex-start spec check): expected `flex-start`/AlignVal::FlexStart, got `{actual_val}`"
                     ));
                 }
             } else if !values_match(expected_val, &actual_val) {

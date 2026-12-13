@@ -1290,34 +1290,7 @@ pub(crate) fn is_valid_physical_longhand(
 }
 
 fn is_valid_symbols_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    if !name.eq_ignore_ascii_case("symbols") {
-        return false;
-    }
-    let [only] = args.as_slice() else {
-        return false;
-    };
-    let Some(items) = space_items(only) else {
-        return false;
-    };
-    if items.is_empty() {
-        return false;
-    }
-    let (min_syms, syms) = if let Some(sys) = as_ident_lower(&items[0]) {
-        match sys.as_str() {
-            "cyclic" | "symbolic" | "fixed" => (1usize, &items[1..]),
-            "numeric" | "alphabetic" => (2usize, &items[1..]),
-            _ => return false,
-        }
-    } else {
-        (1usize, items)
-    };
-    syms.len() >= min_syms
-        && syms
-            .iter()
-            .all(|s| matches!(s, CssValue::String(_)) || is_full_cascade_image_value(s))
+    super::resolve_apply_fx::format_canonical_symbols_fn(v).is_some()
 }
 
 fn is_valid_counter_style(v: &CssValue) -> bool {

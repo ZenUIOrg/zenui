@@ -10,8 +10,9 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::computed::{
-    ClearVal, ComputedStyle, DisplayVal, FlexDirectionVal, FlexWrapVal, FloatVal, GridAutoFlowVal,
-    GridTracks, IsolationVal, OverflowVal, OverscrollVal, PositionVal, VisibilityVal, ZIndexVal,
+    AlignVal, ClearVal, ComputedStyle, DisplayVal, FlexDirectionVal, FlexWrapVal, FloatVal,
+    GridAutoFlowVal, GridTracks, Inherited, IsolationVal, LegacyJustifyItems, OverflowVal,
+    OverscrollVal, PositionVal, VisibilityVal, ZIndexVal,
 };
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
@@ -54,8 +55,8 @@ pub(crate) fn apply_standard_longhand(
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     facts: &Facts,
+    inherited: &Inherited,
     env: &Environment,
-    parent_font_weight: f64,
 ) -> Result<Option<AppliedLonghand>, ResolveError> {
     use StandardProperty as P;
     let mut current_color_template: Option<String> = None;
@@ -486,7 +487,7 @@ pub(crate) fn apply_standard_longhand(
         | P::JustifyContent
         | P::JustifyItems
         | P::JustifySelf => {
-            let Some((al, txt)) = eval_align_for_prop(prop, value) else {
+            let Some((al, mut txt)) = eval_align_for_prop(prop, value) else {
                 return Ok(None);
             };
             match prop {
@@ -494,7 +495,38 @@ pub(crate) fn apply_standard_longhand(
                 P::AlignItems => style.layout.align_items = al,
                 P::AlignSelf => style.layout.align_self = al,
                 P::JustifyContent => style.layout.justify_content = al,
-                P::JustifyItems => style.layout.justify_items = al,
+                P::JustifyItems => {
+                    // CSS Box Alignment 3：`justify-items: legacy` 若父级是 `legacy <dir>` 则沿用，否则计算为 `normal`。
+                    match txt.as_str() {
+                        "legacy" => {
+                            if let Some(leg) = inherited.legacy_justify_items {
+                                style.layout.justify_items = leg.to_align_val();
+                                style.legacy_justify_items = Some(leg);
+                                txt = leg.as_css_str().to_owned();
+                            } else {
+                                style.layout.justify_items = AlignVal::Normal;
+                                style.legacy_justify_items = None;
+                                txt = "normal".to_owned();
+                            }
+                        }
+                        "legacy left" => {
+                            style.layout.justify_items = AlignVal::Left;
+                            style.legacy_justify_items = Some(LegacyJustifyItems::Left);
+                        }
+                        "legacy center" => {
+                            style.layout.justify_items = AlignVal::Center;
+                            style.legacy_justify_items = Some(LegacyJustifyItems::Center);
+                        }
+                        "legacy right" => {
+                            style.layout.justify_items = AlignVal::Right;
+                            style.legacy_justify_items = Some(LegacyJustifyItems::Right);
+                        }
+                        _ => {
+                            style.layout.justify_items = al;
+                            style.legacy_justify_items = None;
+                        }
+                    }
+                }
                 P::JustifySelf => style.layout.justify_self = al,
                 _ => {}
             }
@@ -804,8 +836,8 @@ pub(crate) fn apply_standard_longhand(
                 calc_ctx,
                 color_ctx,
                 facts,
+                inherited,
                 env,
-                parent_font_weight,
                 &mut current_color_template,
             )?
             else {

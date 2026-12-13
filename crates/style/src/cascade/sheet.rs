@@ -242,23 +242,33 @@ pub struct RegisteredProperty {
     pub initial_value: Option<String>,
 }
 
+/// `@keyframes` 中的单个关键帧停点（多偏移共享同一份声明切片，无损保留小数百分比）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyframeStopDef {
+    /// 停点百分比列表，以万分之一百分点（`0..=1_000_000`，即 `0.0001%` 步进）存储，
+    /// 可无损保留 `0.5%`（`5_000`）、`33.333%`（`333_330`）、`99.5%`（`995_000`）与 `100%`（`1_000_000`）。
+    pub offsets_bp: Vec<u32>,
+    /// 该停点上全部偏移共享的声明切片（`Arc<[Decl]>`，零克隆放大）。
+    pub decls: Arc<[Decl]>,
+}
+
 /// `@keyframes` 定义的 Tier-1 摘要表示（不暴露 `zenui-css` 类型）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyframesDef {
     /// 关键帧动画名。
     pub name: String,
-    /// 关键帧停靠点（百分比 0..=100 与对应声明列表）。
-    pub stops: Vec<(u16, Vec<Decl>)>,
+    /// 关键帧停点列表。
+    pub stops: Vec<KeyframeStopDef>,
 }
 
 /// 已解析的一条样式规则（内部保存完整选择器与条件 AST，对外仅暴露 Tier-1 视图）。
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRule {
     pub(crate) selector: SelectorList,
-    pub(crate) conditions: Vec<RuleCondition>,
+    pub(crate) conditions: Arc<[RuleCondition]>,
     pub(crate) decls: Arc<[Decl]>,
     pub(crate) rule_order: u32,
-    pub(crate) layer: Option<String>,
+    pub(crate) layer: Option<Arc<str>>,
     pub(crate) label: Option<String>,
     /// 仅 `ParseInput::StyleText` 构造的规则为 `true`，直接命中当前被解析主体节点。
     pub(crate) match_subject_directly: bool,
@@ -268,8 +278,8 @@ pub(crate) struct CompiledRule {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPropertyRule {
     pub(crate) prop: RegisteredProperty,
-    pub(crate) conditions: Vec<RuleCondition>,
-    pub(crate) layer: Option<String>,
+    pub(crate) conditions: Arc<[RuleCondition]>,
+    pub(crate) layer: Option<Arc<str>>,
 }
 
 /// 层次化 `@layer` 名次表（按 CSS Cascade 5 嵌套子层先于父层的后序遍历计算）。
@@ -626,7 +636,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             .map_err(|e| SheetParseError::Parse(e.to_string()))?;
         rules.push(CompiledRule {
             selector,
-            conditions: Vec::new(),
+            conditions: Arc::from([]),
             decls: Arc::from(decls),
             rule_order: 0,
             layer: None,
@@ -766,6 +776,18 @@ impl SheetBuilder {
                 self.hooks.push(hook);
             }
         }
+        let mut qual_layer_cache: HashMap<String, Arc<str>> = HashMap::new();
+        let mut qualify_shared_layer = |layer: Arc<str>| -> Arc<str> {
+            if !layer.contains("(anonymous#") {
+                return layer;
+            }
+            if let Some(cached) = qual_layer_cache.get(layer.as_ref()) {
+                return Arc::clone(cached);
+            }
+            let qualified: Arc<str> = Arc::from(qualify_builder_anon_layer(&layer, batch_id));
+            qual_layer_cache.insert(layer.to_string(), Arc::clone(&qualified));
+            qualified
+        };
         for rule in parsed.rules {
             match rule {
                 ParsedRule::Style {
@@ -799,7 +821,7 @@ impl SheetBuilder {
                             conditions,
                             decls: Arc::from(decls),
                             rule_order: primary_order,
-                            layer: layer.map(|l| qualify_builder_anon_layer(&l, batch_id)),
+                            layer: layer.map(&mut qualify_shared_layer),
                             label: label.map(str::to_owned),
                             match_subject_directly: false,
                         },
@@ -816,12 +838,13 @@ impl SheetBuilder {
                         self.properties.push(CompiledPropertyRule {
                             prop,
                             conditions,
-                            layer: layer.map(|l| qualify_builder_anon_layer(&l, batch_id)),
+                            layer: layer.map(&mut qualify_shared_layer),
                         });
                     }
                 }
                 ParsedRule::Keyframes { rule, .. } => {
                     let mut stops = Vec::with_capacity(rule.stops.len());
+                    let mut total_kf_decls = 0usize;
                     for stop in &rule.stops {
                         let parsed_decls: Vec<ParsedDeclaration> = stop
                             .declarations
@@ -834,10 +857,24 @@ impl SheetBuilder {
                             })
                             .collect();
                         let decls = self.convert_declarations(&parsed_decls)?;
-                        for &offset in &stop.offsets {
-                            let pct = offset.round().clamp(0.0, 100.0) as u16;
-                            stops.push((pct, decls.clone()));
+                        total_kf_decls = total_kf_decls.saturating_add(decls.len());
+                        if total_kf_decls > zenui_css::at_rule::MAX_KEYFRAME_DECLS_PER_RULE {
+                            return Err(SheetParseError::Parse(format!(
+                                "`@keyframes` exceeds maximum total declaration count ({})",
+                                zenui_css::at_rule::MAX_KEYFRAME_DECLS_PER_RULE
+                            )));
                         }
+                        let offsets_bp: Vec<u32> = stop
+                            .offsets
+                            .iter()
+                            .map(|&offset| {
+                                (offset * 10_000.0).round().clamp(0.0, 1_000_000.0) as u32
+                            })
+                            .collect();
+                        stops.push(KeyframeStopDef {
+                            offsets_bp,
+                            decls: Arc::from(decls),
+                        });
                     }
                     self.keyframes.push(KeyframesDef {
                         name: rule.name,

@@ -445,7 +445,8 @@ fn var_token_pasting_important_injection_attr_property_and_strict_tokens() {
         "",
         &env,
     );
-    assert_eq!(prop_trace.computed_value("--good-str"), "'ok'");
+    // `@property` `<string>` 计算值按 CSSOM 规范统一序列化为双引号字面量。
+    assert_eq!(prop_trace.computed_value("--good-str"), "\"ok\"");
     assert_eq!(prop_trace.computed_value("--good-union"), "40px");
     assert_eq!(prop_trace.computed_value("padding-top"), "40px");
 

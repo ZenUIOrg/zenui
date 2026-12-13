@@ -11,7 +11,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// 自定义属性驻留表的容量上限，避免动态输入导致无界内存增长。
 pub const MAX_INTERNED_PROPERTIES: usize = 65_536;
 
-/// 驻留表达到上限时返回的错误。
+/// 单个自定义属性名的最大字节数，避免超长名称永久占用全局驻留表内存。
+pub const MAX_INTERNED_NAME_BYTES: usize = 1_024;
+
+/// 驻留表达到条目数或单条字节长度上限时返回的错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InternCapacityError;
 
@@ -19,7 +22,7 @@ impl fmt::Display for InternCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "property interner reached its capacity limit ({MAX_INTERNED_PROPERTIES})"
+            "interner reached its capacity or entry byte-length limit ({MAX_INTERNED_PROPERTIES} entries / {MAX_INTERNED_NAME_BYTES} bytes)"
         )
     }
 }
@@ -60,6 +63,9 @@ pub struct CustomPropId(u32);
 impl CustomPropId {
     /// 尝试驻留一个自定义属性名（仅 crate 内经 `PropertyId` 校验 `--` 前缀后调用）。
     pub(crate) fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
+        if name.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(InternCapacityError);
+        }
         let mut table = prop_interner();
         if let Some(&id) = table.by_name.get(name) {
             return Ok(Self(id));
@@ -76,12 +82,25 @@ impl CustomPropId {
 
     /// 检查当前驻留表是否可接纳 `name`（不写入驻留表），供两阶段事务性转换使用。
     pub(crate) fn check_capacity_for(name: &str) -> Result<(), InternCapacityError> {
+        if name.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(InternCapacityError);
+        }
         let table = prop_interner();
         if table.by_name.contains_key(name) || table.names.len() < MAX_INTERNED_PROPERTIES {
             Ok(())
         } else {
             Err(InternCapacityError)
         }
+    }
+
+    /// 只读查询已驻留的自定义属性句柄；未曾驻留或超出单条字节上限时返回 `None`，绝不向全局表写入。
+    #[must_use]
+    pub fn lookup_existing(name: &str) -> Option<Self> {
+        if name.len() > MAX_INTERNED_NAME_BYTES || !PropertyId::is_valid_custom_name(name) {
+            return None;
+        }
+        let table = prop_interner();
+        table.by_name.get(name).copied().map(Self)
     }
 
     /// 驻留后的原始名称（自定义属性保留原大小写）。
@@ -597,6 +616,20 @@ impl PropertyId {
         StandardProperty::from_css_name(lower.as_ref())
             .map(Self::Standard)
             .ok_or_else(|| PropertyInternError::UnknownProperty(name.to_owned()))
+    }
+
+    /// 只读查询 CSS 属性标识；对于自定义属性（`--*`）仅返回已驻留句柄，绝不向全局驻留表写入。
+    #[must_use]
+    pub fn lookup_existing(name: &str) -> Option<Self> {
+        if Self::is_valid_custom_name(name) {
+            return CustomPropId::lookup_existing(name).map(Self::Custom);
+        }
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        StandardProperty::from_css_name(lower.as_ref()).map(Self::Standard)
     }
 
     /// 对应的 CSS 属性名。

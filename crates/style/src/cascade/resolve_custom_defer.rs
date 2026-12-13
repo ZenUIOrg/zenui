@@ -1,27 +1,30 @@
 //! 自定义属性延迟求值（`color-scheme`/`font-size`/`line-height`）、间接循环消解、脏集重算与主题回退展开。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::CssWideKeyword;
+use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
-use super::computed::CustomPropValue;
+use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
 use super::facts::ResolveError;
-use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::property::{CustomPropId, StandardProperty};
 use super::property_syntax::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     contains_root_font_relative_unit, validate_syntax_value,
 };
-use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
+use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
 use super::resolve_attr::{
     AttrKind, eval_attr_number_value, eval_attr_unit_value, extract_active_pending_targets,
-    parse_allowed_attr_syntax, parse_attr_header,
+    finish_attr_type_syntax, parse_allowed_attr_syntax, parse_attr_header,
 };
-use super::resolve_custom::{CustomLookup, CustomResolver, SlotState, is_typed_registration};
+use super::resolve_custom::{
+    CustomLookup, CustomResolver, SlotState, WinningSource, is_typed_registration,
+};
 use super::resolve_theme::{
-    DEFER_COLOR_SCHEME, DEFER_FONT_REL, DEFER_LH_REL, ThemeResolved, ThemeSlot,
+    DEFER_COLOR_SCHEME, DEFER_FONT_REL, DEFER_LH_REL, ThemeResolved, ThemeSlot, ThemeStepOutcome,
     lookup_theme_slot_for_attr, reduce_theme_slot_once,
 };
 use super::resolve_var::{
@@ -338,7 +341,7 @@ impl<'a> CustomResolver<'a> {
                     self.prop_defs,
                     self,
                 ) {
-                    Some(next_pending @ ThemeSlot::Pending { .. }) => {
+                    ThemeStepOutcome::Next(next_pending @ ThemeSlot::Pending { .. }) => {
                         slots.insert(id, next_pending);
                         enqueue_or_wait(
                             id,
@@ -350,7 +353,7 @@ impl<'a> CustomResolver<'a> {
                             &mut in_queue,
                         );
                     }
-                    Some(ThemeSlot::Done(ThemeResolved::Valid {
+                    ThemeStepOutcome::Next(ThemeSlot::Done(ThemeResolved::Valid {
                         value: next_raw,
                         deferred_raw: next_def_raw,
                         deferred_flags: next_dep_flags,
@@ -447,7 +450,7 @@ impl<'a> CustomResolver<'a> {
                             &mut in_queue,
                         );
                     }
-                    Some(ThemeSlot::Done(failed)) => {
+                    ThemeStepOutcome::Next(ThemeSlot::Done(failed)) => {
                         let done = self.finalize_theme_failure(id, failed);
                         slots.insert(id, ThemeSlot::Done(done));
                         wake_completed(
@@ -459,16 +462,29 @@ impl<'a> CustomResolver<'a> {
                             &mut in_queue,
                         );
                     }
-                    None => {
-                        enqueue_or_wait(
-                            id,
-                            &slots,
-                            &pending_set,
-                            &mut waiters,
-                            &mut remaining_wait,
-                            &mut ready,
-                            &mut in_queue,
-                        );
+                    ThemeStepOutcome::NoChange(blocking_deps) => {
+                        let mut pending_deps = 0usize;
+                        for target_id in blocking_deps {
+                            if pending_set.contains(&target_id) {
+                                waiters.entry(target_id).or_default().push(id);
+                                pending_deps += 1;
+                            }
+                        }
+                        if pending_deps == 0 {
+                            // 进度守卫：纯主题归约若无进展且无任何活跃 Pending 依赖，立即收敛失效并唤醒下游。
+                            let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
+                            slots.insert(id, ThemeSlot::Done(done));
+                            wake_completed(
+                                id,
+                                &mut pending_set,
+                                &mut waiters,
+                                &mut remaining_wait,
+                                &mut ready,
+                                &mut in_queue,
+                            );
+                        } else {
+                            remaining_wait.insert(id, pending_deps);
+                        }
                     }
                 }
             }
@@ -535,9 +551,11 @@ impl<'a> CustomResolver<'a> {
         color_ctx: &ColorEvalCtx,
     ) {
         if self.resolved_theme.is_some()
-            && roots
-                .iter()
-                .any(|id| self.winning_source_raw.get(id).is_some_and(|(_, ft)| *ft))
+            && roots.iter().any(|id| {
+                self.winning_source_raw
+                    .get(id)
+                    .is_some_and(|s| s.from_theme)
+            })
         {
             self.resolved_theme = Some(self.compute_resolved_theme(Some(calc), Some(color_ctx)));
         }
@@ -587,8 +605,14 @@ impl<'a> CustomResolver<'a> {
                     } else if (deferred_flags & DEFER_FONT_REL) != 0 && !self.font_size_finalized {
                         self.deferred_font_rel.insert(root_id);
                     }
-                    self.winning_source_raw
-                        .insert(root_id, (deferred_raw, true));
+                    self.winning_source_raw.insert(
+                        root_id,
+                        WinningSource {
+                            raw: deferred_raw,
+                            from_theme: true,
+                            base_attr_tainted: attr_tainted,
+                        },
+                    );
                     return CustomPropValue::Valid(value);
                 }
                 let (val, failed) = self.finalize_raw_value(
@@ -605,8 +629,14 @@ impl<'a> CustomResolver<'a> {
                         || self.deferred_font_rel.contains(&root_id)
                         || self.deferred_lh_rel.contains(&root_id))
                 {
-                    self.winning_source_raw
-                        .insert(root_id, (deferred_raw, true));
+                    self.winning_source_raw.insert(
+                        root_id,
+                        WinningSource {
+                            raw: deferred_raw,
+                            from_theme: true,
+                            base_attr_tainted: attr_tainted,
+                        },
+                    );
                 }
                 val
             }
@@ -657,8 +687,18 @@ impl<'a> CustomResolver<'a> {
     ) -> (String, Vec<CustomPropId>) {
         let include_font_rel = target_prop == StandardProperty::FontSize;
         let mut spans: Vec<(CustomPropId, usize, usize)> = Vec::new();
+        let mut active_attrs: Vec<String> = Vec::new();
+        let mut remaining_steps = MAX_SUBST_STEPS;
         let expanded = self
-            .expand_non_deferred_for_font(raw, include_font_rel, 0, false, &mut spans)
+            .expand_non_deferred_for_font(
+                raw,
+                include_font_rel,
+                0,
+                false,
+                &mut active_attrs,
+                &mut remaining_steps,
+                &mut spans,
+            )
             .map_or_else(|| raw.to_owned(), |(s, _)| s);
         let Ok(tokens) = tokenize(&expanded) else {
             return (expanded, Vec::new());
@@ -693,15 +733,18 @@ impl<'a> CustomResolver<'a> {
         (slice, wrappers)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_non_deferred_for_font(
         &self,
         raw: &str,
         include_font_rel: bool,
         depth: usize,
         from_theme_ctx: bool,
+        active_attrs: &mut Vec<String>,
+        remaining_steps: &mut usize,
         spans: &mut Vec<(CustomPropId, usize, usize)>,
     ) -> Option<(String, bool)> {
-        if depth > MAX_VAR_DEPTH {
+        if depth > MAX_VAR_DEPTH || *remaining_steps == 0 {
             return None;
         }
         let tokens = tokenize(raw).ok()?;
@@ -714,14 +757,13 @@ impl<'a> CustomResolver<'a> {
                 && name.eq_ignore_ascii_case("var")
                 && let Some(close_idx) = find_matching_paren(&tokens, i)
             {
+                if *remaining_steps == 0 {
+                    return None;
+                }
+                *remaining_steps -= 1;
                 let inner = &tokens[i + 1..close_idx];
                 if let Some((var_name, fb)) = split_var_args(raw, inner) {
-                    let cid = PropertyId::try_from_css_name(&var_name)
-                        .ok()
-                        .and_then(|p| match p {
-                            PropertyId::Custom(id) => Some(id),
-                            PropertyId::Standard(_) => None,
-                        });
+                    let cid = CustomPropId::lookup_existing(&var_name);
                     let is_direct_deferred = cid.is_some_and(|id| {
                         self.deferred_lh_rel.contains(&id)
                             || (include_font_rel && self.deferred_font_rel.contains(&id))
@@ -741,13 +783,12 @@ impl<'a> CustomResolver<'a> {
                     let start_off = writer.len();
                     match lookup {
                         CustomLookup::Valid { value: val, .. } => {
-                            let src_info =
-                                cid.and_then(|id| {
-                                    self.winning_source_raw.get(&id).and_then(|(src, ft)| {
-                                        (!from_theme_ctx || self.facts.is_root() || *ft)
-                                            .then_some((id, src.as_str(), *ft))
-                                    })
-                                });
+                            let src_info = cid.and_then(|id| {
+                                self.winning_source_raw.get(&id).and_then(|src| {
+                                    (!from_theme_ctx || self.facts.is_root() || src.from_theme)
+                                        .then_some((id, src.raw.as_str(), src.from_theme))
+                                })
+                            });
                             if let Some((id, src, next_ft)) = src_info
                                 && has_real_var_or_attr_token(src)
                             {
@@ -758,6 +799,8 @@ impl<'a> CustomResolver<'a> {
                                         include_font_rel,
                                         depth + 1,
                                         next_ft,
+                                        active_attrs,
+                                        remaining_steps,
                                         &mut nested_spans,
                                     )?;
                                 writer.push_substituted(&sub);
@@ -782,6 +825,8 @@ impl<'a> CustomResolver<'a> {
                                 include_font_rel,
                                 depth + 1,
                                 from_theme_ctx,
+                                active_attrs,
+                                remaining_steps,
                                 &mut nested_spans,
                             )?;
                             writer.push_substituted(&sub);
@@ -805,8 +850,17 @@ impl<'a> CustomResolver<'a> {
                 && name.eq_ignore_ascii_case("attr")
                 && let Some(close_idx) = find_matching_paren(&tokens, i)
             {
+                if *remaining_steps == 0 {
+                    return None;
+                }
+                *remaining_steps -= 1;
                 let inner = &tokens[i + 1..close_idx];
                 let (attr_name, kind, fb_raw) = parse_attr_header(raw, inner)?;
+                if let Some(fb) = fb_raw
+                    && validate_declaration_value_str(fb, false, true).is_err()
+                {
+                    return None;
+                }
                 let present = self.facts.subject().and_then(|n| n.attr(attr_name));
                 let direct_rep = match (kind, present) {
                     (AttrKind::Legacy | AttrKind::RawString, Some(v)) => {
@@ -820,33 +874,67 @@ impl<'a> CustomResolver<'a> {
                 if let Some(rep) = direct_rep {
                     writer.push_substituted(&rep);
                 } else {
-                    let expand_src = if let AttrKind::TypeSyntax(s) = kind
-                        && parse_allowed_attr_syntax(s).is_some()
+                    let mut use_fallback = true;
+                    if let AttrKind::TypeSyntax(s) = kind
+                        && let Some(parsed_syntax) = parse_allowed_attr_syntax(s)
                         && let Some(v) = present
+                        && !active_attrs.iter().any(|a| a == attr_name)
                     {
-                        Some(v.trim())
-                    } else {
-                        fb_raw
-                    };
-                    if let Some(src) = expand_src
-                        && !src.is_empty()
-                    {
-                        let mut nested_spans = Vec::new();
-                        let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
-                            src,
-                            include_font_rel,
-                            depth + 1,
-                            from_theme_ctx,
-                            &mut nested_spans,
-                        )?;
-                        if !sub.is_empty() {
-                            writer.push_substituted(&sub);
+                        let trimmed = v.trim();
+                        if validate_declaration_value_str(trimmed, false, true).is_ok() {
+                            let mut nested_spans = Vec::new();
+                            active_attrs.push(attr_name.to_owned());
+                            let expanded_opt = self.expand_non_deferred_for_font(
+                                trimmed,
+                                include_font_rel,
+                                depth + 1,
+                                from_theme_ctx,
+                                active_attrs,
+                                remaining_steps,
+                                &mut nested_spans,
+                            );
+                            active_attrs.pop();
+                            if let Some((sub, nested_hit_deferred)) = expanded_opt
+                                && (nested_hit_deferred
+                                    || finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
+                                        .is_some())
+                            {
+                                use_fallback = false;
+                                if !sub.is_empty() {
+                                    writer.push_substituted(&sub);
+                                }
+                                if nested_hit_deferred {
+                                    hit_deferred = true;
+                                    let shift = writer.len().saturating_sub(sub.len());
+                                    for (nid, a, b) in nested_spans {
+                                        spans.push((nid, a + shift, b + shift));
+                                    }
+                                }
+                            }
                         }
-                        if nested_hit_deferred {
-                            hit_deferred = true;
-                            let shift = writer.len().saturating_sub(sub.len());
-                            for (nid, a, b) in nested_spans {
-                                spans.push((nid, a + shift, b + shift));
+                    }
+                    if use_fallback {
+                        let fb = fb_raw?;
+                        if !fb.is_empty() {
+                            let mut nested_spans = Vec::new();
+                            let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
+                                fb,
+                                include_font_rel,
+                                depth + 1,
+                                from_theme_ctx,
+                                active_attrs,
+                                remaining_steps,
+                                &mut nested_spans,
+                            )?;
+                            if !sub.is_empty() {
+                                writer.push_substituted(&sub);
+                            }
+                            if nested_hit_deferred {
+                                hit_deferred = true;
+                                let shift = writer.len().saturating_sub(sub.len());
+                                for (nid, a, b) in nested_spans {
+                                    spans.push((nid, a + shift, b + shift));
+                                }
                             }
                         }
                     }
@@ -897,11 +985,10 @@ impl<'a> CustomResolver<'a> {
         if !has_targets || !has_real_var_or_attr_token(raw) {
             return false;
         }
-        let is_valid =
-            |name: &str| matches!(self.lookup_custom_state(name), CustomLookup::Valid { .. });
+        let lookup = |name: &str| self.lookup_custom_state(name);
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut queue: Vec<CustomPropId> =
-            extract_active_referenced_custom_ids(raw, self.facts, &is_valid);
+            extract_active_referenced_custom_ids(raw, self.facts, &lookup);
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
                 continue;
@@ -911,15 +998,21 @@ impl<'a> CustomResolver<'a> {
             {
                 return true;
             }
-            if let Some((src, src_from_theme)) = self.winning_source_raw.get(&id) {
-                let nexts = extract_active_referenced_custom_ids(src, self.facts, &is_valid);
+            if let Some(src) = self.winning_source_raw.get(&id) {
+                let nexts = extract_active_referenced_custom_ids(&src.raw, self.facts, &|name| {
+                    if src.from_theme && !self.facts.is_root() {
+                        self.lookup_isolated_theme_state(name)
+                    } else {
+                        self.lookup_custom_state(name)
+                    }
+                });
                 for target in nexts {
-                    if *src_from_theme
+                    if src.from_theme
                         && !self.facts.is_root()
                         && !self
                             .winning_source_raw
                             .get(&target)
-                            .is_some_and(|(_, ft)| *ft)
+                            .is_some_and(|s| s.from_theme)
                     {
                         continue;
                     }
@@ -945,12 +1038,11 @@ impl<'a> CustomResolver<'a> {
         if !has_targets || !has_real_var_or_attr_token(prop_raw) {
             return Ok(false);
         }
-        let is_valid =
-            |name: &str| matches!(self.lookup_custom_state(name), CustomLookup::Valid { .. });
+        let lookup = |name: &str| self.lookup_custom_state(name);
         let mut visited: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut fwd_edges: BTreeMap<CustomPropId, Vec<CustomPropId>> = BTreeMap::new();
         let mut queue: Vec<CustomPropId> =
-            extract_active_referenced_custom_ids(prop_raw, self.facts, &is_valid);
+            extract_active_referenced_custom_ids(prop_raw, self.facts, &lookup);
         let mut hit_targets = BTreeSet::new();
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
@@ -961,18 +1053,24 @@ impl<'a> CustomResolver<'a> {
             {
                 hit_targets.insert(id);
             }
-            if let Some((raw, src_from_theme)) = self.winning_source_raw.get(&id) {
+            if let Some(src) = self.winning_source_raw.get(&id) {
                 let nexts: Vec<CustomPropId> =
-                    extract_active_referenced_custom_ids(raw, self.facts, &is_valid)
-                        .into_iter()
-                        .filter(|target| {
-                            !(*src_from_theme && !self.facts.is_root())
-                                || self
-                                    .winning_source_raw
-                                    .get(target)
-                                    .is_some_and(|(_, ft)| *ft)
-                        })
-                        .collect();
+                    extract_active_referenced_custom_ids(&src.raw, self.facts, &|name| {
+                        if src.from_theme && !self.facts.is_root() {
+                            self.lookup_isolated_theme_state(name)
+                        } else {
+                            self.lookup_custom_state(name)
+                        }
+                    })
+                    .into_iter()
+                    .filter(|target| {
+                        !(src.from_theme && !self.facts.is_root())
+                            || self
+                                .winning_source_raw
+                                .get(target)
+                                .is_some_and(|s| s.from_theme)
+                    })
+                    .collect();
                 queue.extend(nexts.iter().copied());
                 fwd_edges.insert(id, nexts);
             }
@@ -1000,7 +1098,10 @@ impl<'a> CustomResolver<'a> {
             }
         }
         for &id in &cycle_members {
-            let from_theme = self.winning_source_raw.get(&id).is_some_and(|(_, ft)| *ft);
+            let from_theme = self
+                .winning_source_raw
+                .get(&id)
+                .is_some_and(|s| s.from_theme);
             self.cycle_broken.insert(id);
             if from_theme {
                 self.theme_cycle_broken.insert(id);
@@ -1022,7 +1123,7 @@ impl<'a> CustomResolver<'a> {
             } else {
                 self.resolve_unset_value(id, def.as_ref(), Some(calc), Some(color_ctx))
             };
-            self.states.insert(id, SlotState::Done(fb));
+            self.insert_state_unchecked(id, SlotState::Done(fb));
         }
         self.re_reduce_dirty_set(&cycle_members, calc, color_ctx, false)?;
         Ok(true)
@@ -1073,17 +1174,17 @@ impl<'a> CustomResolver<'a> {
         }
         // 单遍扫描构建反向依赖邻接表并以 BFS 收集传递脏集（O(V + E)）；永久跳过 `cycle_broken`。
         let mut rev_deps: BTreeMap<CustomPropId, Vec<CustomPropId>> = BTreeMap::new();
-        for (&id, (raw, id_from_theme)) in &self.winning_source_raw {
+        for (&id, src) in &self.winning_source_raw {
             if self.cycle_broken.contains(&id) || (!include_roots && roots.contains(&id)) {
                 continue;
             }
-            for target in extract_referenced_custom_ids(raw, self.facts) {
-                if *id_from_theme
+            for target in extract_referenced_custom_ids(&src.raw, self.facts) {
+                if src.from_theme
                     && !self.facts.is_root()
                     && !self
                         .winning_source_raw
                         .get(&target)
-                        .is_some_and(|(_, ft)| *ft)
+                        .is_some_and(|s| s.from_theme)
                 {
                     continue;
                 }
@@ -1124,30 +1225,30 @@ impl<'a> CustomResolver<'a> {
             if let Some(entry) = self.winners.get_mut(&id) {
                 entry.2 = false;
             }
-            let Some((raw, from_theme)) = self.winning_source_raw.get(&id).cloned() else {
+            let Some(src) = self.winning_source_raw.get(&id).cloned() else {
                 continue;
             };
             let def = self.prop_defs.get(&id).cloned();
-            if has_real_var_or_attr_token(&raw) {
-                self.states.insert(
+            if has_real_var_or_attr_token(&src.raw) {
+                self.insert_state(
                     id,
                     SlotState::Pending {
-                        raw,
+                        raw: src.raw,
                         def,
                         steps: 0,
-                        from_theme,
-                        attr_tainted: false,
+                        from_theme: src.from_theme,
+                        attr_tainted: src.base_attr_tainted,
                     },
-                );
+                )?;
             } else {
                 self.finish_substituted_custom(
                     id,
-                    &raw,
+                    &src.raw,
                     def.as_ref(),
                     Some(calc),
                     Some(color_ctx),
-                    from_theme,
-                    false,
+                    src.from_theme,
+                    src.base_attr_tainted,
                 )?;
             }
         }
@@ -1169,7 +1270,7 @@ impl<'a> CustomResolver<'a> {
         let src_raw = self
             .winning_source_raw
             .get(&id)
-            .map_or(fallback_raw, |(r, _)| r.as_str())
+            .map_or(fallback_raw, |s| s.raw.as_str())
             .to_owned();
         let fs_expanded =
             substitute_resolved_vars_for_font_size(&src_raw, self, self.facts, false, 0)
@@ -1232,6 +1333,61 @@ impl<'a> CustomResolver<'a> {
             self.font_size_custom_unscaled.insert(id, val);
         } else {
             self.font_size_custom_unscaled.remove(&id);
+        }
+    }
+
+    pub(crate) fn commit_into_style(
+        &self,
+        style: &mut ComputedStyle,
+        traces: &mut BTreeMap<String, PropertyTrace>,
+        record_trace: bool,
+    ) {
+        let mut reg_map = BTreeMap::new();
+        let mut inherited_reg_map = BTreeMap::new();
+        let mut custom_map = BTreeMap::new();
+        let mut tainted_set = BTreeSet::new();
+        for (&id, state) in &self.states {
+            let SlotState::Done(val) = state else {
+                continue;
+            };
+            if matches!(val, CustomPropValue::Valid(_)) && self.attr_tainted.contains(&id) {
+                tainted_set.insert(id);
+            }
+            if let Some(def) = self.prop_defs.get(&id) {
+                reg_map.insert(id, val.clone());
+                if def.inherits {
+                    inherited_reg_map.insert(id, val.clone());
+                }
+            } else {
+                custom_map.insert(id, val.clone());
+            }
+            if record_trace && let Some((winner, matched, iacvt)) = self.winners.get(&id) {
+                traces.insert(
+                    id.as_str().to_owned(),
+                    PropertyTrace {
+                        value: val.as_valid().unwrap_or("").trim().to_owned(),
+                        winner: winner.clone(),
+                        matched: matched.clone(),
+                        invalid_at_computed_value_time: *iacvt,
+                    },
+                );
+            }
+        }
+        if !reg_map.is_empty() {
+            style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
+        }
+        if !inherited_reg_map.is_empty() {
+            style.inherited_registered = Some(Arc::new(inherited_reg_map));
+        }
+        if !custom_map.is_empty() {
+            style.custom = Some(Arc::new(CustomProps { values: custom_map }));
+        }
+        if !self.font_size_custom_unscaled.is_empty() {
+            style.font_size_custom_unscaled =
+                Some(Arc::new(self.font_size_custom_unscaled.clone()));
+        }
+        if !tainted_set.is_empty() {
+            style.attr_tainted_custom = Some(Arc::new(tainted_set));
         }
     }
 }

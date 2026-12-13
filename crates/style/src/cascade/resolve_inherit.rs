@@ -14,7 +14,7 @@ use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
-use super::types::{ForcedColorAdjust, ForcedColorsPref, MathF64};
+use super::types::{ForcedColorAdjust, ForcedColorsPref};
 
 /// 按当前元素的 `color` 重新求值从父级继承的符号 `currentColor` 模板，并保持模板向后代继续传播。
 #[allow(clippy::too_many_arguments)]
@@ -33,11 +33,8 @@ pub(crate) fn reapply_current_color_expr(
     let Some(val) = reparse_property_value(prop, expr) else {
         return false;
     };
-    let parent_fw = inherited
-        .font_weight_exact
-        .map_or(f64::from(inherited.font_weight), MathF64::to_f64);
     let Ok(Some(outcome)) = apply_standard_longhand(
-        prop, &val, style, calc_ctx, color_ctx, facts, env, parent_fw,
+        prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
     ) else {
         return false;
     };
@@ -413,6 +410,7 @@ pub(crate) fn copy_property_from_parent(
         reset_property_to_initial(
             prop,
             style,
+            inherited,
             env,
             current_color,
             exact_colors,
@@ -469,7 +467,10 @@ pub(crate) fn copy_property_from_parent(
         P::AlignItems => style.layout.align_items = parent.layout.align_items,
         P::AlignSelf => style.layout.align_self = parent.layout.align_self,
         P::JustifyContent => style.layout.justify_content = parent.layout.justify_content,
-        P::JustifyItems => style.layout.justify_items = parent.layout.justify_items,
+        P::JustifyItems => {
+            style.layout.justify_items = parent.layout.justify_items;
+            style.legacy_justify_items = parent.legacy_justify_items;
+        }
         P::JustifySelf => style.layout.justify_self = parent.layout.justify_self,
         P::RowGap => style.layout.row_gap = parent.layout.row_gap,
         P::ColumnGap => style.layout.column_gap = parent.layout.column_gap,

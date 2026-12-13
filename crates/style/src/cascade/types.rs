@@ -23,6 +23,9 @@ pub const MAX_CSS_PX_VALUE: i32 = 33_554_432;
 /// 字体族列表驻留表的容量上限，避免动态字体族输入导致无界内存增长。
 pub const MAX_INTERNED_FONT_FAMILIES: usize = 4_096;
 
+/// 单条驻留字体族链的最大字节数，避免超长字体列表永久占用全局表内存。
+pub const MAX_INTERNED_FONT_FAMILY_BYTES: usize = 1_024;
+
 /// 混合长度/百分比数学表达式驻留表容量上限。
 pub const MAX_INTERNED_MATH_LENGTHS: usize = 16_384;
 
@@ -274,8 +277,11 @@ impl FontFamilyId {
     /// 默认 sans 字体族槽位（固定为 0）。
     pub const DEFAULT_SANS: Self = Self(0);
 
-    /// 驻留一条字体族链字符串；超容量时返回 [`InternCapacityError`]。
+    /// 驻留一条字体族链字符串；超容量或超出字节上限时返回 [`InternCapacityError`]。
     pub fn try_intern(family: &str) -> Result<Self, InternCapacityError> {
+        if family.len() > MAX_INTERNED_FONT_FAMILY_BYTES {
+            return Err(InternCapacityError);
+        }
         let mut table = font_family_table();
         if let Some(&id) = table.by_name.get(family) {
             return Ok(Self(id));

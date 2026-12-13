@@ -120,9 +120,11 @@ pub(crate) fn parent_evaluated_color(
 }
 
 /// 将指定物理长手重置为 CSS 规范初始值（穷举匹配，零通配兜底）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reset_property_to_initial(
     prop: StandardProperty,
     style: &mut ComputedStyle,
+    inherited: &Inherited,
     env: &Environment,
     current_color: EvaluatedColor,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
@@ -187,7 +189,15 @@ pub(crate) fn reset_property_to_initial(
         P::AlignItems => style.layout.align_items = init.layout.align_items,
         P::AlignSelf => style.layout.align_self = init.layout.align_self,
         P::JustifyContent => style.layout.justify_content = init.layout.justify_content,
-        P::JustifyItems => style.layout.justify_items = init.layout.justify_items,
+        P::JustifyItems => {
+            if let Some(leg) = inherited.legacy_justify_items {
+                style.layout.justify_items = leg.to_align_val();
+                style.legacy_justify_items = Some(leg);
+            } else {
+                style.layout.justify_items = init.layout.justify_items;
+                style.legacy_justify_items = None;
+            }
+        }
         P::JustifySelf => style.layout.justify_self = init.layout.justify_self,
         P::RowGap => style.layout.row_gap = init.layout.row_gap,
         P::ColumnGap => style.layout.column_gap = init.layout.column_gap,

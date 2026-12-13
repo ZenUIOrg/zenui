@@ -11,13 +11,16 @@ use super::computed::Inherited;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher::resolve_facts_direction_hint;
 use super::property::{CustomPropId, PropertyId};
-use super::resolve::{MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate};
-use super::resolve_attr::{
-    AttrKind, StandardAttrOutcome, StandardSubOutcome, contains_attr_call_ascii,
-    eval_attr_in_standard_prop, eval_attr_number_value, eval_attr_unit_value,
-    parse_allowed_attr_syntax, parse_attr_header,
+use super::resolve::{
+    MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate,
 };
-use super::resolve_custom::{CustomResolver, VarLookup};
+use super::resolve_attr::{
+    AttrActiveProbe, AttrKind, StandardAttrOutcome, StandardSubOutcome, consume_subst_step,
+    contains_attr_call_ascii, eval_attr_in_standard_prop, eval_attr_number_value,
+    eval_attr_unit_value, parse_allowed_attr_syntax, parse_attr_header,
+    probe_attr_type_syntax_active,
+};
+use super::resolve_custom::{CustomLookup, CustomResolver, VarLookup};
 use super::shorthand::serialize_css_value_raw;
 use super::types::CascadeDirection;
 use super::value::{Value, css_value_contains_attr, css_value_contains_var};
@@ -93,20 +96,31 @@ pub(crate) fn parse_single_wide_keyword(raw: &str) -> Option<CssWideKeyword> {
 pub(crate) fn extract_referenced_custom_ids(raw: &str, facts: &Facts) -> Vec<CustomPropId> {
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
-    let mut active_attrs: Vec<String> = Vec::new();
-    collect_all_var_ids(raw, facts, &mut active_attrs, &mut out, &mut seen, 0);
+    let mut visited_attrs: HashSet<String> = HashSet::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
+    collect_all_var_ids(
+        raw,
+        facts,
+        &mut visited_attrs,
+        &mut out,
+        &mut seen,
+        0,
+        &mut remaining_steps,
+    );
     out
 }
 
 fn collect_all_var_ids(
     raw: &str,
     facts: &Facts,
-    active_attrs: &mut Vec<String>,
+    visited_attrs: &mut HashSet<String>,
     out: &mut Vec<CustomPropId>,
     seen: &mut HashSet<CustomPropId>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) {
     if depth > MAX_VAR_DEPTH
+        || *remaining_steps == 0
         || (!raw.contains('\\') && !contains_var_call_ascii(raw) && !contains_attr_call_ascii(raw))
     {
         return;
@@ -115,20 +129,29 @@ fn collect_all_var_ids(
         return;
     };
     let mut i = 0;
-    while i < tokens.len() {
+    while i < tokens.len() && *remaining_steps > 0 {
         if let CssToken::Function(name) = &tokens[i].token
             && name.eq_ignore_ascii_case("var")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
+            *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
             if let Some((var_name, fb)) = split_var_args(raw, inner) {
-                if let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(&var_name)
+                if let Some(cid) = CustomPropId::lookup_existing(&var_name)
                     && seen.insert(cid)
                 {
                     out.push(cid);
                 }
                 if let Some(fb_raw) = fb {
-                    collect_all_var_ids(fb_raw, facts, active_attrs, out, seen, depth + 1);
+                    collect_all_var_ids(
+                        fb_raw,
+                        facts,
+                        visited_attrs,
+                        out,
+                        seen,
+                        depth + 1,
+                        remaining_steps,
+                    );
                 }
             }
             i = close_idx + 1;
@@ -138,19 +161,34 @@ fn collect_all_var_ids(
             && name.eq_ignore_ascii_case("attr")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
+            *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
             if let Some((attr_name, kind, fb)) = parse_attr_header(raw, inner) {
                 if let AttrKind::TypeSyntax(syntax_str) = kind
                     && parse_allowed_attr_syntax(syntax_str).is_some()
                     && let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name))
-                    && !active_attrs.iter().any(|a| a == attr_name)
+                    && visited_attrs.insert(attr_name.to_owned())
                 {
-                    active_attrs.push(attr_name.to_owned());
-                    collect_all_var_ids(attr_val, facts, active_attrs, out, seen, depth + 1);
-                    active_attrs.pop();
+                    collect_all_var_ids(
+                        attr_val,
+                        facts,
+                        visited_attrs,
+                        out,
+                        seen,
+                        depth + 1,
+                        remaining_steps,
+                    );
                 }
                 if let Some(fb_raw) = fb {
-                    collect_all_var_ids(fb_raw, facts, active_attrs, out, seen, depth + 1);
+                    collect_all_var_ids(
+                        fb_raw,
+                        facts,
+                        visited_attrs,
+                        out,
+                        seen,
+                        depth + 1,
+                        remaining_steps,
+                    );
                 }
             }
             i = close_idx + 1;
@@ -165,33 +203,38 @@ fn collect_all_var_ids(
 pub(crate) fn extract_active_referenced_custom_ids(
     raw: &str,
     facts: &Facts,
-    is_valid_now: &impl Fn(&str) -> bool,
+    lookup_var: &impl Fn(&str) -> CustomLookup,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
     let mut active_attrs: Vec<String> = Vec::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
     collect_active_var_ids(
         raw,
         facts,
-        is_valid_now,
+        lookup_var,
         &mut active_attrs,
         &mut out,
         &mut seen,
         0,
+        &mut remaining_steps,
     );
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_active_var_ids(
     raw: &str,
     facts: &Facts,
-    is_valid_now: &impl Fn(&str) -> bool,
+    lookup_var: &impl Fn(&str) -> CustomLookup,
     active_attrs: &mut Vec<String>,
     out: &mut Vec<CustomPropId>,
     seen: &mut HashSet<CustomPropId>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) {
     if depth > MAX_VAR_DEPTH
+        || *remaining_steps == 0
         || (!raw.contains('\\') && !contains_var_call_ascii(raw) && !contains_attr_call_ascii(raw))
     {
         return;
@@ -200,29 +243,31 @@ fn collect_active_var_ids(
         return;
     };
     let mut i = 0;
-    while i < tokens.len() {
+    while i < tokens.len() && *remaining_steps > 0 {
         if let CssToken::Function(name) = &tokens[i].token
             && name.eq_ignore_ascii_case("var")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
+            *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
             if let Some((var_name, fb)) = split_var_args(raw, inner) {
-                if let Ok(PropertyId::Custom(cid)) = PropertyId::try_from_css_name(&var_name)
+                if let Some(cid) = CustomPropId::lookup_existing(&var_name)
                     && seen.insert(cid)
                 {
                     out.push(cid);
                 }
-                if !is_valid_now(&var_name)
+                if !matches!(lookup_var(&var_name), CustomLookup::Valid { .. })
                     && let Some(fb_raw) = fb
                 {
                     collect_active_var_ids(
                         fb_raw,
                         facts,
-                        is_valid_now,
+                        lookup_var,
                         active_attrs,
                         out,
                         seen,
                         depth + 1,
+                        remaining_steps,
                     );
                 }
             }
@@ -233,6 +278,7 @@ fn collect_active_var_ids(
             && name.eq_ignore_ascii_case("attr")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
         {
+            *remaining_steps = remaining_steps.saturating_sub(1);
             let inner = &tokens[i + 1..close_idx];
             if let Some((attr_name, kind, fb_raw)) = parse_attr_header(raw, inner) {
                 let present = facts.subject().and_then(|n| n.attr(attr_name));
@@ -244,11 +290,12 @@ fn collect_active_var_ids(
                             collect_active_var_ids(
                                 fb,
                                 facts,
-                                is_valid_now,
+                                lookup_var,
                                 active_attrs,
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
@@ -259,11 +306,12 @@ fn collect_active_var_ids(
                             collect_active_var_ids(
                                 fb,
                                 facts,
-                                is_valid_now,
+                                lookup_var,
                                 active_attrs,
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
@@ -274,52 +322,86 @@ fn collect_active_var_ids(
                             collect_active_var_ids(
                                 fb,
                                 facts,
-                                is_valid_now,
+                                lookup_var,
                                 active_attrs,
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
                     AttrKind::TypeSyntax(syntax_str) => {
-                        if parse_allowed_attr_syntax(syntax_str).is_some()
+                        if let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str)
                             && let Some(attr_val) = present
                             && !active_attrs.iter().any(|a| a == attr_name)
                         {
                             let trimmed = attr_val.trim();
                             if validate_declaration_value_str(trimmed, false, true).is_ok() {
-                                active_attrs.push(attr_name.to_owned());
-                                collect_active_var_ids(
+                                match probe_attr_type_syntax_active(
+                                    attr_name,
                                     trimmed,
+                                    parsed_syntax.as_ref(),
                                     facts,
-                                    is_valid_now,
+                                    lookup_var,
                                     active_attrs,
-                                    out,
-                                    seen,
-                                    depth + 1,
-                                );
-                                active_attrs.pop();
+                                    depth,
+                                    remaining_steps,
+                                ) {
+                                    AttrActiveProbe::Succeeded => {
+                                        active_attrs.push(attr_name.to_owned());
+                                        collect_active_var_ids(
+                                            trimmed,
+                                            facts,
+                                            lookup_var,
+                                            active_attrs,
+                                            out,
+                                            seen,
+                                            depth + 1,
+                                            remaining_steps,
+                                        );
+                                        active_attrs.pop();
+                                    }
+                                    AttrActiveProbe::Fallback => {
+                                        if let Some(fb) = fb_raw {
+                                            collect_active_var_ids(
+                                                fb,
+                                                facts,
+                                                lookup_var,
+                                                active_attrs,
+                                                out,
+                                                seen,
+                                                depth + 1,
+                                                remaining_steps,
+                                            );
+                                        }
+                                    }
+                                    AttrActiveProbe::BubbleCycle => {}
+                                }
                             } else if let Some(fb) = fb_raw {
                                 collect_active_var_ids(
                                     fb,
                                     facts,
-                                    is_valid_now,
+                                    lookup_var,
                                     active_attrs,
                                     out,
                                     seen,
                                     depth + 1,
+                                    remaining_steps,
                                 );
                             }
-                        } else if let Some(fb) = fb_raw {
+                        } else if !active_attrs.iter().any(|a| a == attr_name)
+                            && let Some(fb) = fb_raw
+                        {
                             collect_active_var_ids(
                                 fb,
                                 facts,
-                                is_valid_now,
+                                lookup_var,
                                 active_attrs,
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
@@ -328,11 +410,12 @@ fn collect_active_var_ids(
                             collect_active_var_ids(
                                 fb,
                                 facts,
-                                is_valid_now,
+                                lookup_var,
                                 active_attrs,
                                 out,
                                 seen,
                                 depth + 1,
+                                remaining_steps,
                             );
                         }
                     }
@@ -793,6 +876,7 @@ pub(crate) fn substitute_resolved_vars_checked(
     depth: usize,
 ) -> Result<Option<SubstitutedText>, ResolveError> {
     let mut active_attrs = Vec::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
     match substitute_resolved_vars_with_attrs(
         input,
         custom,
@@ -801,6 +885,7 @@ pub(crate) fn substitute_resolved_vars_checked(
         false,
         &mut active_attrs,
         depth,
+        &mut remaining_steps,
     )? {
         StandardSubOutcome::Value(sub) => Ok(Some(sub)),
         StandardSubOutcome::Invalid | StandardSubOutcome::Cycle(_) => Ok(None),
@@ -817,6 +902,7 @@ pub(crate) fn substitute_resolved_vars_for_font_size(
     depth: usize,
 ) -> Result<Option<SubstitutedText>, ResolveError> {
     let mut active_attrs = Vec::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
     match substitute_resolved_vars_with_attrs(
         input,
         custom,
@@ -825,12 +911,14 @@ pub(crate) fn substitute_resolved_vars_for_font_size(
         true,
         &mut active_attrs,
         depth,
+        &mut remaining_steps,
     )? {
         StandardSubOutcome::Value(sub) => Ok(Some(sub)),
         StandardSubOutcome::Invalid | StandardSubOutcome::Cycle(_) => Ok(None),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn substitute_resolved_vars_with_attrs(
     input: &str,
     custom: &CustomResolver<'_>,
@@ -839,6 +927,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
     for_font_size: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
+    remaining_steps: &mut usize,
 ) -> Result<StandardSubOutcome, ResolveError> {
     if depth > MAX_VAR_DEPTH {
         return Err(ResolveError::EvalDepthExceeded {
@@ -871,6 +960,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
         if let CssToken::Function(name) = &tok.token
             && name.eq_ignore_ascii_case("var")
         {
+            consume_subst_step(remaining_steps, input)?;
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
                 return Ok(StandardSubOutcome::Invalid);
             };
@@ -906,6 +996,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                             for_font_size,
                             active_attrs,
                             depth + 1,
+                            remaining_steps,
                         )? {
                             StandardSubOutcome::Value(sub) => {
                                 writer.push_substituted_with_spans(&sub);
@@ -926,6 +1017,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                             for_font_size,
                             active_attrs,
                             depth + 1,
+                            remaining_steps,
                         )? {
                             StandardSubOutcome::Value(sub) => {
                                 writer.push_substituted_with_spans(&sub);
@@ -962,12 +1054,13 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                 for_font_size,
                 active_attrs,
                 depth,
+                remaining_steps,
             )? {
                 StandardAttrOutcome::Present(rep) => writer.push_substituted_tainted(&rep),
                 StandardAttrOutcome::EmptyString => writer.push_substituted_tainted("\"\""),
                 StandardAttrOutcome::EmptyFallback => {}
                 StandardAttrOutcome::Fallback(fb_raw) => {
-                    // W3C CSS Values 5：`attr()` 整体产出（含其回退分支）均带有 `attr()` 污点。
+                    // W3C CSS Values 5：`attr()` 非空回退产出带有 `attr()` 污点；展开为空则不染污。
                     match substitute_resolved_vars_with_attrs(
                         fb_raw,
                         custom,
@@ -976,6 +1069,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                         for_font_size,
                         active_attrs,
                         depth + 1,
+                        remaining_steps,
                     )? {
                         StandardSubOutcome::Value(sub_fb) => {
                             if !sub_fb.text.is_empty() {

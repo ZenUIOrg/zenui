@@ -163,25 +163,52 @@ pub(crate) fn format_color_preserving_current_color(
                 Some(HueInterpolationMethod::Increasing) => " increasing hue",
                 Some(HueInterpolationMethod::Decreasing) => " decreasing hue",
             };
-            let format_stop = |stop: &ColorMixStop| -> Option<String> {
-                let c = format_color_preserving_current_color(&stop.color, color_ctx)?;
-                if let Some(ref pct) = stop.percentage {
-                    let pct_str = match eval_css_qty(pct, &color_ctx.calc) {
-                        Some(EvalQty::Percent(p)) if p.is_finite() => {
-                            format!("{}%", format_css_number(p))
-                        }
-                        Some(EvalQty::Percent(p)) => {
-                            format!("calc({} * 1%)", format_calc_number(p))
-                        }
-                        _ => serialize_css_value_raw(pct),
-                    };
-                    Some(format!("{c} {pct_str}"))
+            let eval_clamped_pct = |pct: &CssValue| -> Option<f64> {
+                let p = match eval_css_qty(pct, &color_ctx.calc)? {
+                    EvalQty::Percent(v) => v,
+                    _ => return None,
+                };
+                if p.is_nan() || p <= 0.0 {
+                    Some(0.0)
+                } else if p >= 100.0 {
+                    Some(100.0)
                 } else {
-                    Some(c)
+                    Some(p)
                 }
             };
-            let l_str = format_stop(left)?;
-            let r_str = format_stop(right)?;
+            let l_color = format_color_preserving_current_color(&left.color, color_ctx)?;
+            let r_color = format_color_preserving_current_color(&right.color, color_ctx)?;
+            let p1 = match left.percentage.as_ref() {
+                Some(pct) => Some(eval_clamped_pct(pct)?),
+                None => None,
+            };
+            let p2 = match right.percentage.as_ref() {
+                Some(pct) => Some(eval_clamped_pct(pct)?),
+                None => None,
+            };
+            let norm_pcts: Option<(f64, f64)> = match (p1, p2) {
+                (None, None) => None,
+                (Some(a), None) => Some((a, (100.0 - a).clamp(0.0, 100.0))),
+                (None, Some(b)) => Some(((100.0 - b).clamp(0.0, 100.0), b)),
+                (Some(a), Some(b)) => {
+                    let sum = a + b;
+                    if sum > 100.0 {
+                        Some((a * 100.0 / sum, b * 100.0 / sum))
+                    } else {
+                        Some((a, b))
+                    }
+                }
+            };
+            let (l_str, r_str) = match norm_pcts {
+                Some((a, b)) if (a - 50.0).abs() < 1e-9 && (b - 50.0).abs() < 1e-9 => {
+                    (l_color, r_color)
+                }
+                Some((a, b)) => (
+                    format!("{l_color} {}%", format_css_number(a)),
+                    format!("{r_color} {}%", format_css_number(b)),
+                ),
+                None => (l_color, r_color),
+            };
             Some(format!(
                 "color-mix(in {space_name}{hue_suffix}, {l_str}, {r_str})"
             ))

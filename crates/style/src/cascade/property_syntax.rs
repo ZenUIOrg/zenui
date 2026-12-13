@@ -1231,7 +1231,8 @@ fn format_validated_syntax_value(
                 };
                 let joiner = if *sep == '#' { ", " } else { " " };
                 if let PropertySyntax::Ident(expected) = inner.as_ref() {
-                    return Some(vec![expected.as_str(); items.len()].join(joiner));
+                    let escaped = zenui_css::at_rule::escape_css_ident(expected);
+                    return Some(vec![escaped.as_str(); items.len()].join(joiner));
                 }
                 let mut formatted = Vec::with_capacity(items.len());
                 let mut ok = true;
@@ -1347,9 +1348,11 @@ fn format_validated_leaf_syntax(
                 |s| zenui_css::at_rule::escape_css_ident(&s),
             ))
         }
-        PropertySyntax::StringVal | PropertySyntax::Url | PropertySyntax::Image => {
-            Some(raw.trim().to_owned())
-        }
+        PropertySyntax::StringVal => Some(match val {
+            CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+            _ => raw.trim().to_owned(),
+        }),
+        PropertySyntax::Url | PropertySyntax::Image => Some(raw.trim().to_owned()),
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }
 }

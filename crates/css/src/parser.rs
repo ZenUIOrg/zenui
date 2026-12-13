@@ -4,10 +4,12 @@
 //! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::at_rule::{
-    ContainerQuery, KeyframeStop, KeyframesRule, MediaQueryList, PropertyRule, SupportsCondition,
-    parse_container_query, parse_media_query_list, parse_supports_condition,
+    ContainerQuery, KeyframesRule, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
+    MediaQueryList, PropertyRule, SupportsCondition, parse_container_query, parse_keyframes_block,
+    parse_media_query_list, parse_supports_condition,
 };
 use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
@@ -72,27 +74,27 @@ pub enum ParsedRule {
         selector: SelectorList,
         /// 声明列表，按源码顺序。
         declarations: Vec<ParsedDeclaration>,
-        /// 包围本规则的条件链（由外到内）。
-        conditions: Vec<RuleCondition>,
-        /// 若规则位于 `@layer` 块中（仅 `FullCascade`），记录限定层名；
+        /// 包围本规则的条件链（由外到内，块内规则共享 `Arc` 切片零克隆放大）。
+        conditions: Arc<[RuleCondition]>,
+        /// 若规则位于 `@layer` 块中（仅 `FullCascade`），记录限定层名（块内规则共享 `Arc<str>`）；
         /// 匿名 `@layer { … }` 分配互不冲突的合成段 `(anonymous#N)`，与外层父层及无层规则区分。
-        layer: Option<String>,
+        layer: Option<Arc<str>>,
     },
     /// `@keyframes` 关键帧定义（保留包围它的条件链，供展开期 `@supports` 静态裁剪）。
     Keyframes {
         /// 关键帧规则体。
         rule: KeyframesRule,
         /// 包围本定义的条件链（由外到内）。
-        conditions: Vec<RuleCondition>,
+        conditions: Arc<[RuleCondition]>,
     },
     /// `@property` 自定义属性登记（保留包围它的条件链与可选 `@layer` 层名）。
     Property {
         /// 自定义属性规则体。
         rule: PropertyRule,
         /// 包围本登记的条件链（由外到内）。
-        conditions: Vec<RuleCondition>,
+        conditions: Arc<[RuleCondition]>,
         /// 若登记位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
-        layer: Option<String>,
+        layer: Option<Arc<str>>,
     },
 }
 
@@ -159,9 +161,33 @@ impl SheetBuilder {
         selector.collect_class_hooks_into(&mut self.sheet.hooks, &mut self.seen_hooks);
     }
 
-    fn record_layer(&mut self, name: String, conditions: &[RuleCondition]) {
-        if self.seen_layers.insert(name.clone()) {
-            self.sheet.layer_order.push(name.clone());
+    fn push_rule(&mut self, rule: ParsedRule, offset: usize) -> Result<(), ParseError> {
+        if self.sheet.rules.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(ParseError::new(
+                format!("stylesheet exceeds maximum rule count ({MAX_PARSED_RULES_PER_SHEET})"),
+                offset,
+            ));
+        }
+        self.sheet.rules.push(rule);
+        Ok(())
+    }
+
+    fn record_layer(
+        &mut self,
+        name: &str,
+        conditions: &[RuleCondition],
+        offset: usize,
+    ) -> Result<(), ParseError> {
+        if self.seen_layers.insert(name.to_owned()) {
+            if self.sheet.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
+                return Err(ParseError::new(
+                    format!(
+                        "stylesheet exceeds maximum `@layer` count ({MAX_PARSED_RULES_PER_SHEET})"
+                    ),
+                    offset,
+                ));
+            }
+            self.sheet.layer_order.push(name.to_owned());
         }
         let doc_conditions: Vec<RuleCondition> = conditions
             .iter()
@@ -172,13 +198,49 @@ impl SheetBuilder {
             existing.name == name
                 && (existing.conditions.is_empty() || existing.conditions == doc_conditions)
         }) {
-            return;
+            return Ok(());
+        }
+        if self.sheet.layer_decls.len() >= MAX_PARSED_RULES_PER_SHEET {
+            return Err(ParseError::new(
+                format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
+                ),
+                offset,
+            ));
         }
         self.sheet.layer_decls.push(LayerOrderDecl {
-            name,
+            name: name.to_owned(),
             conditions: doc_conditions,
         });
+        Ok(())
     }
+}
+
+fn qualify_layer_name(
+    parent: Option<&Arc<str>>,
+    child: &str,
+    offset: usize,
+) -> Result<Arc<str>, ParseError> {
+    let total_len = parent.map_or(child.len(), |p| {
+        p.len().saturating_add(1).saturating_add(child.len())
+    });
+    if total_len > MAX_LAYER_NAME_BYTES {
+        return Err(ParseError::new(
+            format!("`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"),
+            offset,
+        ));
+    }
+    Ok(match parent {
+        Some(p) => Arc::from(format!("{p}.{child}")),
+        None => Arc::from(child),
+    })
+}
+
+fn extend_conditions(base: &Arc<[RuleCondition]>, cond: RuleCondition) -> Arc<[RuleCondition]> {
+    let mut next = Vec::with_capacity(base.len() + 1);
+    next.extend(base.iter().cloned());
+    next.push(cond);
+    Arc::from(next)
 }
 
 /// 解析 inline `style="…"` 声明列表。
@@ -217,12 +279,13 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
     let mut builder = SheetBuilder::default();
     let mut pos = 0;
     let mut anon_layer_seq = 0usize;
+    let empty_conditions: Arc<[RuleCondition]> = Arc::from([]);
     parse_rule_list(
         input,
         &tokens,
         &mut pos,
         profile,
-        &[],
+        &empty_conditions,
         None,
         0,
         &mut anon_layer_seq,
@@ -250,8 +313,8 @@ fn parse_rule_list(
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
-    conditions: &[RuleCondition],
-    layer: Option<&str>,
+    conditions: &Arc<[RuleCondition]>,
+    layer: Option<&Arc<str>>,
     depth: usize,
     anon_layer_seq: &mut usize,
     out: &mut SheetBuilder,
@@ -282,8 +345,7 @@ fn parse_rule_list(
                         ));
                     };
                     let mq = parse_media_query_list(prelude.trim_ascii(), profile)?;
-                    let mut next = conditions.to_vec();
-                    next.push(RuleCondition::Media(mq));
+                    let next = extend_conditions(conditions, RuleCondition::Media(mq));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -305,8 +367,7 @@ fn parse_rule_list(
                         ));
                     };
                     let cq = parse_container_query(prelude.trim_ascii(), profile)?;
-                    let mut next = conditions.to_vec();
-                    next.push(RuleCondition::Container(cq));
+                    let next = extend_conditions(conditions, RuleCondition::Container(cq));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -328,8 +389,7 @@ fn parse_rule_list(
                         ));
                     };
                     let sup = parse_supports_condition(prelude.trim_ascii(), profile)?;
-                    let mut next = conditions.to_vec();
-                    next.push(RuleCondition::Supports(sup));
+                    let next = extend_conditions(conditions, RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -356,8 +416,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     }
-                    let mut next = conditions.to_vec();
-                    next.push(RuleCondition::StartingStyle);
+                    let next = extend_conditions(conditions, RuleCondition::StartingStyle);
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -417,11 +476,23 @@ fn parse_rule_list(
                             ));
                         }
                     };
-                    let kf = parse_keyframes_block(src, kf_name, block, at_offset)?;
-                    out.sheet.rules.push(ParsedRule::Keyframes {
-                        rule: kf,
-                        conditions: conditions.to_vec(),
-                    });
+                    let kf =
+                        parse_keyframes_block(src, kf_name, block, at_offset, &|stop_block| {
+                            // ADR-0074：`@keyframes` 内声明不标 `!important`。
+                            let decls =
+                                parse_declaration_list(src, stop_block, DeclListMode::Keyframes)?;
+                            Ok(decls
+                                .into_iter()
+                                .map(|d| (d.property, d.raw_value, d.value))
+                                .collect())
+                        })?;
+                    out.push_rule(
+                        ParsedRule::Keyframes {
+                            rule: kf,
+                            conditions: Arc::clone(conditions),
+                        },
+                        at_offset,
+                    )?;
                 }
                 "property" => {
                     let Some(block) = block else {
@@ -452,11 +523,14 @@ fn parse_rule_list(
                     };
                     match parse_property_block(src, prop_name, block, at_offset, profile) {
                         Ok(rule) => {
-                            out.sheet.rules.push(ParsedRule::Property {
-                                rule,
-                                conditions: conditions.to_vec(),
-                                layer: layer.map(str::to_owned),
-                            });
+                            out.push_rule(
+                                ParsedRule::Property {
+                                    rule,
+                                    conditions: Arc::clone(conditions),
+                                    layer: layer.cloned(),
+                                },
+                                at_offset,
+                            )?;
                         }
                         Err(_) if profile == SelectorProfile::FullCascade => {
                             // CSS Properties & Values 1：非法 `@property` 仅忽略该规则，不中止样式表。
@@ -482,11 +556,8 @@ fn parse_rule_list(
                             }
                             parsed.into_iter().next().expect("checked length 1")
                         };
-                        let qualified = match layer {
-                            Some(parent) => format!("{parent}.{child}"),
-                            None => child,
-                        };
-                        out.record_layer(qualified.clone(), conditions);
+                        let qualified = qualify_layer_name(layer, &child, at_offset)?;
+                        out.record_layer(&qualified, conditions, at_offset)?;
                         let mut sub_pos = 0;
                         parse_rule_list(
                             src,
@@ -494,7 +565,7 @@ fn parse_rule_list(
                             &mut sub_pos,
                             profile,
                             conditions,
-                            Some(qualified.as_str()),
+                            Some(&qualified),
                             depth + 1,
                             anon_layer_seq,
                             out,
@@ -508,11 +579,8 @@ fn parse_rule_list(
                         }
                         let names = parse_layer_names(trimmed_prelude, at_offset)?;
                         for child in names {
-                            let ln = match layer {
-                                Some(parent) => format!("{parent}.{child}"),
-                                None => child,
-                            };
-                            out.record_layer(ln, conditions);
+                            let ln = qualify_layer_name(layer, &child, at_offset)?;
+                            out.record_layer(&ln, conditions, at_offset)?;
                         }
                     }
                 }
@@ -569,12 +637,15 @@ fn parse_rule_list(
         } else {
             out.record_hooks(&selector);
             let declarations = parse_declaration_list(src, block, DeclListMode::Style)?;
-            out.sheet.rules.push(ParsedRule::Style {
-                selector,
-                declarations,
-                conditions: conditions.to_vec(),
-                layer: layer.map(str::to_owned),
-            });
+            out.push_rule(
+                ParsedRule::Style {
+                    selector,
+                    declarations,
+                    conditions: Arc::clone(conditions),
+                    layer: layer.cloned(),
+                },
+                rule_start,
+            )?;
         }
     }
     Ok(())
@@ -589,8 +660,8 @@ fn parse_style_block_with_nesting(
     src: &str,
     block: &[SpannedToken],
     selector: Option<SelectorList>,
-    conditions: &[RuleCondition],
-    layer: Option<&str>,
+    conditions: &Arc<[RuleCondition]>,
+    layer: Option<&Arc<str>>,
     depth: usize,
     anon_layer_seq: &mut usize,
     out: &mut SheetBuilder,
@@ -625,12 +696,15 @@ fn parse_style_block_with_nesting(
                     decl_offset,
                 )?;
             }
-            builder.sheet.rules.push(ParsedRule::Style {
-                selector: sel.clone(),
-                declarations,
-                conditions: conditions.to_vec(),
-                layer: layer.map(str::to_owned),
-            });
+            builder.push_rule(
+                ParsedRule::Style {
+                    selector: sel.clone(),
+                    declarations,
+                    conditions: Arc::clone(conditions),
+                    layer: layer.cloned(),
+                },
+                decl_offset,
+            )?;
             *emitted = true;
         }
         Ok(())
@@ -668,11 +742,8 @@ fn parse_style_block_with_nesting(
                     }
                     parsed.into_iter().next().expect("checked length 1")
                 };
-                let qualified = match layer {
-                    Some(parent) => format!("{parent}.{child}"),
-                    None => child,
-                };
-                out.record_layer(qualified.clone(), conditions);
+                let qualified = qualify_layer_name(layer, &child, at_offset)?;
+                out.record_layer(&qualified, conditions, at_offset)?;
                 if selector.is_some() {
                     spend_sheet_nesting_budget(
                         &mut out.remaining_nesting_nodes,
@@ -686,7 +757,7 @@ fn parse_style_block_with_nesting(
                     at_block,
                     selector.clone(),
                     conditions,
-                    Some(qualified.as_str()),
+                    Some(&qualified),
                     depth + 1,
                     anon_layer_seq,
                     out,
@@ -737,8 +808,7 @@ fn parse_style_block_with_nesting(
                     ));
                 }
             };
-            let mut next = conditions.to_vec();
-            next.push(cond);
+            let next = extend_conditions(conditions, cond);
             if selector.is_some() {
                 spend_sheet_nesting_budget(&mut out.remaining_nesting_nodes, sel_cost, at_offset)?;
             }
@@ -835,12 +905,16 @@ fn parse_style_block_with_nesting(
     }
     flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
     if !emitted_any && let Some(sel) = emittable {
-        out.sheet.rules.push(ParsedRule::Style {
-            selector: sel,
-            declarations: Vec::new(),
-            conditions: conditions.to_vec(),
-            layer: layer.map(str::to_owned),
-        });
+        let rule_offset = block.first().map_or(0, |t| t.span.offset);
+        out.push_rule(
+            ParsedRule::Style {
+                selector: sel,
+                declarations: Vec::new(),
+                conditions: Arc::clone(conditions),
+                layer: layer.cloned(),
+            },
+            rule_offset,
+        )?;
     }
     Ok(())
 }
@@ -928,91 +1002,6 @@ fn parse_property_block(
     Ok(rule)
 }
 
-fn parse_keyframes_block(
-    src: &str,
-    name: &str,
-    block: &[SpannedToken],
-    at_offset: usize,
-) -> Result<KeyframesRule, ParseError> {
-    let mut stops = Vec::new();
-    let mut pos = 0;
-    while pos < block.len() {
-        skip_ws_and_semis(block, &mut pos);
-        if pos >= block.len() {
-            break;
-        }
-        let stop_offset = block[pos].span.offset;
-        let (stop_tokens, _sel_text, stop_block) =
-            take_prelude_and_block(src, block, &mut pos, stop_offset)?;
-        let Some(stop_block) = stop_block else {
-            return Err(ParseError::new(
-                "expected `{ … }` block after keyframe stop selector",
-                stop_offset,
-            ));
-        };
-        let offsets = parse_keyframe_offsets(stop_tokens, stop_offset)?;
-        if offsets.is_empty() {
-            return Err(ParseError::new("empty keyframe stop", at_offset));
-        }
-        // ADR-0074：`@keyframes` 内声明不标 `!important`。
-        let decls = parse_declaration_list(src, stop_block, DeclListMode::Keyframes)?;
-        let declarations = decls
-            .into_iter()
-            .map(|d| (d.property, d.raw_value, d.value))
-            .collect();
-        stops.push(KeyframeStop {
-            offsets,
-            declarations,
-        });
-    }
-    Ok(KeyframesRule {
-        name: name.to_owned(),
-        stops,
-    })
-}
-
-fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<f64>, ParseError> {
-    let mut offsets = Vec::new();
-    for segment in tokens.split(|t| matches!(t.token, CssToken::Comma)) {
-        let trimmed = trim_ws(segment);
-        match trimmed {
-            [
-                SpannedToken {
-                    token: CssToken::Ident(kw),
-                    ..
-                },
-            ] if kw.eq_ignore_ascii_case("from") => offsets.push(0.0),
-            [
-                SpannedToken {
-                    token: CssToken::Ident(kw),
-                    ..
-                },
-            ] if kw.eq_ignore_ascii_case("to") => offsets.push(100.0),
-            [
-                SpannedToken {
-                    token: CssToken::Percentage { value, .. },
-                    span,
-                },
-            ] => {
-                if !value.is_finite() || !(0.0..=100.0).contains(value) {
-                    return Err(ParseError::new(
-                        format!("keyframe stop `{value}%` must be within `0%..=100%`"),
-                        span.offset,
-                    ));
-                }
-                offsets.push(*value);
-            }
-            _ => {
-                return Err(ParseError::new(
-                    "invalid keyframe stop: expected `from`, `to`, or a `0%..=100%` percentage",
-                    trimmed.first().map_or(offset, |t| t.span.offset),
-                ));
-            }
-        }
-    }
-    Ok(offsets)
-}
-
 /// 按 CSS Cascade Level 5 严格解析 `@layer` 名称列表（`<ident> [ '.' <ident> ]*`，禁止点号周围空白与杂散记号）。
 fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<String>, ParseError> {
     let mut names = Vec::new();
@@ -1032,6 +1021,14 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
                     ));
                 };
                 name.push_str(&crate::at_rule::escape_css_ident(s));
+                if name.len() > MAX_LAYER_NAME_BYTES {
+                    return Err(ParseError::new(
+                        format!(
+                            "`@layer` qualified name exceeds maximum byte length ({MAX_LAYER_NAME_BYTES})"
+                        ),
+                        tok.span.offset,
+                    ));
+                }
                 expect_ident = false;
             } else if matches!(tok.token, CssToken::Delim('.')) {
                 name.push('.');
@@ -1339,7 +1336,7 @@ fn parse_single_declaration(
 
 type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);
 
-fn take_prelude_and_block<'a>(
+pub(crate) fn take_prelude_and_block<'a>(
     src: &'a str,
     tokens: &'a [SpannedToken],
     pos: &mut usize,
@@ -1411,7 +1408,7 @@ fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {
     src.get(start..end).unwrap_or("")
 }
 
-fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
+pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
     let start = tokens
         .iter()
         .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -1423,7 +1420,7 @@ fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
     &tokens[start..end]
 }
 
-fn skip_ws_and_semis(tokens: &[SpannedToken], pos: &mut usize) {
+pub(crate) fn skip_ws_and_semis(tokens: &[SpannedToken], pos: &mut usize) {
     while matches!(
         tokens.get(*pos),
         Some(SpannedToken {

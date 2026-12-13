@@ -558,6 +558,34 @@ pub struct ComputedStyle {
     pub(crate) ancestor_container_fonts: Option<Arc<[ContainerFontMetrics]>>,
     /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
+    /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
+    pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
+}
+
+/// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LegacyJustifyItems {
+    Left,
+    Center,
+    Right,
+}
+
+impl LegacyJustifyItems {
+    pub(crate) const fn to_align_val(self) -> AlignVal {
+        match self {
+            Self::Left => AlignVal::Left,
+            Self::Center => AlignVal::Center,
+            Self::Right => AlignVal::Right,
+        }
+    }
+
+    pub(crate) const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Left => "legacy left",
+            Self::Center => "legacy center",
+            Self::Right => "legacy right",
+        }
+    }
 }
 
 /// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
@@ -850,6 +878,8 @@ pub struct Inherited {
     pub(crate) container_fonts: Option<Arc<[ContainerFontMetrics]>>,
     /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
+    /// 父级 `justify-items` 若为 `legacy <left|center|right>`，沿继承链传播给后代的 `legacy` / 初始值。
+    pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
     pub(crate) from_parent: bool,
 }
@@ -923,6 +953,7 @@ impl Inherited {
             inherited_current_color_exprs: None,
             container_fonts: None,
             attr_tainted_custom: None,
+            legacy_justify_items: None,
             from_parent: false,
         }
     }
@@ -1072,6 +1103,7 @@ impl Inherited {
             inherited_current_color_exprs,
             container_fonts,
             attr_tainted_custom,
+            legacy_justify_items: parent.legacy_justify_items,
             from_parent: true,
         }
     }

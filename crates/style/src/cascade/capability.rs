@@ -762,7 +762,7 @@ impl CapabilityMatrix {
                 conditions,
                 ..
             } => {
-                for cond in conditions {
+                for cond in conditions.iter() {
                     check_rule_condition(cond)?;
                 }
                 self.check_selector_list(selector)?;
@@ -791,7 +791,7 @@ impl CapabilityMatrix {
                 rule: kf,
                 conditions,
             } => {
-                for cond in conditions {
+                for cond in conditions.iter() {
                     check_rule_condition(cond)?;
                 }
                 Err(CapabilityError::new(
@@ -806,7 +806,7 @@ impl CapabilityMatrix {
             ParsedRule::Property {
                 rule, conditions, ..
             } => {
-                for cond in conditions {
+                for cond in conditions.iter() {
                     check_rule_condition(cond)?;
                 }
                 check_property_rule(rule)

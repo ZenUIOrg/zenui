@@ -1337,11 +1337,24 @@ fn dos_hardening_deep_layer_and_long_custom_prop_chains() {
     let env = Environment::full_cascade();
     let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
     let inherited = Inherited::root(&env);
-    // 1. 50,000 层嵌套点分 `@layer` 迭代构表不发生栈溢出或二次内存膨胀。
-    let deep_layer = std::iter::repeat_n("a", 50_000)
+    // 1. 迭代 `@layer` 排名表处理 50,000 段点分层不栈溢出，同时解析器在超过字节上限时显式拒绝，
+    // 而上限以内的深层点分 `@layer`（500 段，999 字节）正常解析求值。
+    let deep_50k_layer = std::iter::repeat_n("a", 50_000)
         .collect::<Vec<_>>()
         .join(".");
-    let css_layer = format!("@layer {deep_layer} {{ .box {{ width: 12px; }} }}");
+    let rank_table =
+        super::sheet::LayerRankTable::from_layer_order(std::slice::from_ref(&deep_50k_layer));
+    assert_eq!(
+        rank_table.rank_for(Some(&deep_50k_layer), super::Importance::Normal),
+        0
+    );
+    let oversized_css = format!("@layer {deep_50k_layer} {{ .box {{ width: 12px; }} }}");
+    assert!(
+        CompiledSheet::parse_css(&oversized_css, env.capability).is_err(),
+        "layer qualified name above MAX_LAYER_NAME_BYTES must be rejected at parse time"
+    );
+    let bounded_deep_layer = std::iter::repeat_n("a", 500).collect::<Vec<_>>().join(".");
+    let css_layer = format!("@layer {bounded_deep_layer} {{ .box {{ width: 12px; }} }}");
     let tr_layer = resolve_doc(&css_layer, &facts, &inherited, None, &env);
     assert_eq!(
         tr_layer.style.layout.width,

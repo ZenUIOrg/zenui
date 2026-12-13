@@ -258,16 +258,24 @@ pub(crate) fn eval_align_for_prop(
     value: &CssValue,
 ) -> Option<(AlignVal, String)> {
     use StandardProperty as P;
-    let (allow_auto, allow_self_pos, allow_space, allow_lr, allow_legacy, allow_baseline) =
-        match prop {
-            P::AlignContent => (false, false, true, false, false, true),
-            P::JustifyContent => (false, false, true, true, false, false),
-            P::AlignItems => (false, true, false, false, false, true),
-            P::JustifyItems => (false, true, false, true, true, true),
-            P::AlignSelf => (true, true, false, false, false, true),
-            P::JustifySelf => (true, true, false, true, false, true),
-            _ => return None,
-        };
+    let (
+        allow_auto,
+        allow_self_pos,
+        allow_space,
+        allow_lr,
+        allow_legacy,
+        allow_baseline,
+        allow_last_baseline,
+    ) = match prop {
+        // Chrome 158（Blink）在 `align-content` 上不接受 `last baseline`，其余 4 个支持基线对齐的属性均接受。
+        P::AlignContent => (false, false, true, false, false, true, false),
+        P::JustifyContent => (false, false, true, true, false, false, false),
+        P::AlignItems => (false, true, false, false, false, true, true),
+        P::JustifyItems => (false, true, false, true, true, true, true),
+        P::AlignSelf => (true, true, false, false, false, true, true),
+        P::JustifySelf => (true, true, false, true, false, true, true),
+        _ => return None,
+    };
     let items: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -302,7 +310,6 @@ pub(crate) fn eval_align_for_prop(
             _ => {}
         }
     }
-    let raw = refs.join(" ");
     let mut has_overflow_mod = false;
     let tail: &[&str] = if matches!(refs.first(), Some(&"safe" | &"unsafe")) {
         if refs.len() != 2 {
@@ -322,19 +329,25 @@ pub(crate) fn eval_align_for_prop(
         ["end"] => AlignVal::End,
         ["self-start"] if allow_self_pos => AlignVal::SelfStart,
         ["self-end"] if allow_self_pos => AlignVal::SelfEnd,
-        ["flex-start"] => AlignVal::FlexStart,
-        ["flex-end"] => AlignVal::FlexEnd,
+        ["flex-start" | "flow-start"] => AlignVal::FlexStart,
+        ["flex-end" | "flow-end"] => AlignVal::FlexEnd,
         ["left"] if allow_lr => AlignVal::Left,
         ["right"] if allow_lr => AlignVal::Right,
-        ["baseline"] if allow_baseline && !has_overflow_mod => AlignVal::Baseline,
-        ["first", "baseline"] if allow_baseline && !has_overflow_mod => AlignVal::FirstBaseline,
-        ["last", "baseline"] if allow_baseline && !has_overflow_mod => AlignVal::LastBaseline,
+        ["baseline"] | ["first", "baseline"] if allow_baseline && !has_overflow_mod => {
+            AlignVal::Baseline
+        }
+        ["last", "baseline"] if allow_last_baseline && !has_overflow_mod => AlignVal::LastBaseline,
         ["space-between"] if allow_space && !has_overflow_mod => AlignVal::SpaceBetween,
         ["space-around"] if allow_space && !has_overflow_mod => AlignVal::SpaceAround,
         ["space-evenly"] if allow_space && !has_overflow_mod => AlignVal::SpaceEvenly,
         _ => return None,
     };
-    Some((val, raw))
+    let canonical = if has_overflow_mod {
+        format!("{} {}", refs[0], val.as_css_str())
+    } else {
+        val.as_css_str().to_owned()
+    };
+    Some((val, canonical))
 }
 
 pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(FixedPx, String)> {
@@ -1012,11 +1025,14 @@ pub(crate) fn eval_content_value(
     } else {
         (items, None)
     };
-    let format_content_seq = |seq: &[CssValue]| -> Option<(String, Option<String>)> {
-        let all_string_or_attr = seq.iter().all(|item| {
-            matches!(item, CssValue::String(_))
-                || matches!(item, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("attr"))
-        });
+    let format_content_seq = |seq: &[CssValue],
+                              merge_all_strings: bool|
+     -> Option<(String, Option<String>)> {
+        let all_string_or_attr = merge_all_strings
+                && seq.iter().all(|item| {
+                    matches!(item, CssValue::String(_))
+                        || matches!(item, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("attr"))
+                });
         if all_string_or_attr {
             let mut combined = String::new();
             let mut produced_any = false;
@@ -1092,9 +1108,9 @@ pub(crate) fn eval_content_value(
         }
         Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
     };
-    let (main_txt, main_tmpl) = format_content_seq(main_items)?;
+    let (main_txt, main_tmpl) = format_content_seq(main_items, true)?;
     if let Some(alt_seq) = alt_items {
-        let (alt_txt, alt_tmpl) = format_content_seq(alt_seq)?;
+        let (alt_txt, alt_tmpl) = format_content_seq(alt_seq, false)?;
         let tmpl = if main_tmpl.is_some() || alt_tmpl.is_some() {
             Some(format!(
                 "{} / {}",
@@ -1135,19 +1151,30 @@ fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
     let style_idx = if fn_lower == "counters" { 2 } else { 1 };
     let mut parts = Vec::with_capacity(args.len());
     for (idx, arg) in args.iter().enumerate() {
-        if idx == style_idx
-            && let Some(s) = super::value::extract_ident_text(arg)
+        if idx == 1
+            && fn_lower == "counters"
+            && let CssValue::String(sep) = arg
         {
-            let lower = s.to_ascii_lowercase();
-            if lower == "decimal" {
+            parts.push(escape_css_string_literal(sep));
+            continue;
+        }
+        if idx == style_idx {
+            if let Some(sym) = super::resolve_apply_fx::format_canonical_symbols_fn(arg) {
+                parts.push(sym);
                 continue;
             }
-            if super::resolve_apply_fx::is_predefined_list_style_keyword(&lower) {
-                parts.push(lower);
-            } else {
-                parts.push(zenui_css::at_rule::escape_css_ident(&s));
+            if let Some(s) = super::value::extract_ident_text(arg) {
+                let lower = s.to_ascii_lowercase();
+                if lower == "decimal" {
+                    continue;
+                }
+                if super::resolve_apply_fx::is_predefined_list_style_keyword(&lower) {
+                    parts.push(lower);
+                } else {
+                    parts.push(zenui_css::at_rule::escape_css_ident(&s));
+                }
+                continue;
             }
-            continue;
         }
         parts.push(serialize_css_value_raw(arg));
     }
