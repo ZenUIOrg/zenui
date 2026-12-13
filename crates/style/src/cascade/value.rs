@@ -1036,9 +1036,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     }
     let clean = super::resolve_var::sanitize_css_nul(raw_value);
     let raw = clean.as_ref();
-    let Ok(tokens) = zenui_css::lexer::tokenize(raw) else {
-        return raw.trim_ascii().to_owned();
-    };
+    let tokens = zenui_css::lexer::tokenize_tolerant(raw);
     if tokens.is_empty() {
         return String::new();
     }
@@ -1052,25 +1050,9 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
         .iter()
         .rposition(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))
         .unwrap_or(first);
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_tok: Option<&zenui_css::lexer::CssToken> = None;
-    for tok in &tokens[first..=last] {
-        if matches!(tok.token, zenui_css::lexer::CssToken::Whitespace) {
-            if !matches!(prev_tok, Some(zenui_css::lexer::CssToken::Whitespace)) {
-                out.push_str(&raw[tok.span.offset..tok.span.offset + tok.span.len]);
-            }
-            prev_tok = Some(&tok.token);
-        } else {
-            if let Some(prev) = prev_tok
-                && super::resolve_var::needs_css_comment_separator(prev, &tok.token)
-            {
-                out.push_str("/**/");
-            }
-            out.push_str(&raw[tok.span.offset..tok.span.offset + tok.span.len]);
-            prev_tok = Some(&tok.token);
-        }
-    }
-    out
+    let s = tokens[first].span.offset;
+    let e = tokens[last].span.offset + tokens[last].span.len;
+    raw[s..e].to_owned()
 }
 
 /// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。

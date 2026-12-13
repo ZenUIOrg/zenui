@@ -1180,7 +1180,7 @@ fn division_precision_grid_lines_timing_fns_clip_path_and_parity_wins() {
     );
     assert_eq!(tr_fc.style.paint.background_image, None);
     assert_eq!(tr_fc.computed_value("--comment-only"), "");
-    assert_eq!(tr_fc.computed_value("--comment-mid"), "1 2");
+    assert_eq!(tr_fc.computed_value("--comment-mid"), "1 /*c*/ 2");
     assert_eq!(
         tr_fc.style.props.font_feature_settings.as_deref(),
         Some("\"a\\\"bc\"")
@@ -1426,5 +1426,5 @@ fn calc_percent_resolution_frequency_infinity_grid_line_deferred_and_strict_them
     assert_eq!(tr_cyc.computed_value("width"), "24px");
     assert_eq!(tr_cyc.computed_value("--ws"), "a   b");
     assert_eq!(tr_cyc.computed_value("--tab"), "a\t\tb");
-    assert_eq!(tr_cyc.computed_value("--comment-mid"), "1 2");
+    assert_eq!(tr_cyc.computed_value("--comment-mid"), "1 /*c*/ 2");
 }

@@ -186,6 +186,37 @@ pub(crate) fn split_commas_tolerant(tokens: &[SpannedToken]) -> Vec<&[SpannedTok
     parts
 }
 
+/// 校验 `<general-enclosed>` 内部记号流：括号/方括号/大括号须严格配对且不超嵌套深度，
+/// 且不允许出现 `<bad-string>` 或 `<bad-url>`（允许 `;` 与平衡 `{}`/`[]`/`()`）。
+pub(crate) fn validate_general_enclosed_tokens(
+    tokens: &[SpannedToken],
+    max_depth: usize,
+) -> Result<(), ParseError> {
+    let mut stack: Vec<DelimKind> = Vec::new();
+    for tok in tokens {
+        if matches!(tok.token, CssToken::BadString | CssToken::BadUrl) {
+            return Err(ParseError::new(
+                "invalid `<bad-string>` or `<bad-url>` inside `<general-enclosed>`",
+                tok.span.offset,
+            ));
+        }
+        step_delim(&mut stack, &tok.token).map_err(|msg| ParseError::new(msg, tok.span.offset))?;
+        if stack.len() > max_depth {
+            return Err(ParseError::new(
+                format!("`<general-enclosed>` exceeds maximum nesting depth ({max_depth})"),
+                tok.span.offset,
+            ));
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ParseError::new(
+            "unterminated delimiter in `<general-enclosed>`",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
+    Ok(())
+}
+
 /// 检查记号流在顶层（括号深度为 0）是否包含范围比较符 `<` / `>` / `=`。
 pub(crate) fn has_top_level_range_op(tokens: &[SpannedToken]) -> bool {
     let mut stack = Vec::new();

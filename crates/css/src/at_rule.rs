@@ -11,13 +11,14 @@ pub use crate::at_rule_container_style::{StyleCondition, StyleFeature};
 pub use crate::at_rule_media::{parse_media_query_list, parse_media_query_list_full_cascade};
 use crate::at_rule_supports::parse_supports_root;
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
+use crate::parser_decls::is_hard_budget_error;
 use crate::selector::SelectorProfile;
-use crate::value::{CssValue, parse_value_tokens};
+use crate::value::{CssValue, ListSeparator, Unit, parse_value_tokens};
 
 pub use crate::at_rule_tokens::escape_css_ident;
 pub(crate) use crate::at_rule_tokens::{
     find_top_level_colon, has_top_level_range_op, parse_range_feature, render_tokens_raw, skip_ws,
-    take_paren, trim_ws,
+    split_commas, take_paren, trim_ws, validate_general_enclosed_tokens,
 };
 
 /// 范围比较运算符（供 `@media` / `@container` 范围查询）。
@@ -104,6 +105,8 @@ pub enum MediaFeature {
 pub enum MediaCondition {
     /// 单个媒体特性（`width >= 48rem`、`prefers-color-scheme: dark` 等）。
     Feature(MediaFeature),
+    /// CSS Media Queries Level 4 `<general-enclosed>`（仅 `FullCascade` 产生，Kleene 三值逻辑求值为 `Unknown`）。
+    GeneralEnclosed,
     /// `not <cond>`。
     Not(Box<MediaCondition>),
     /// 同一层级由 `and` 连接的合取条件。
@@ -427,21 +430,93 @@ fn parse_keyframe_offsets(tokens: &[SpannedToken], offset: usize) -> Result<Vec<
     Ok(offsets)
 }
 
-/// 解析 `@container` 前奏。
+/// 单条 `@container` 规则允许的最大逗号查询分支数。
+pub const MAX_CONTAINER_QUERIES_PER_LIST: usize = 64;
+
+/// 逗号分隔的 `@container` 查询列表（任一分支命中即生效，对齐 CSS Conditional 5 `<container-query>#`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerQueryList {
+    /// 逗号分隔的容器查询分支列表（至少包含一条查询）。
+    pub queries: Vec<ContainerQuery>,
+}
+
+/// 解析逗号分隔的 `@container` 查询列表（`FullCascade` 支持多分支 `<container-query>#`，
+/// `Restricted` 仅接受单条查询）。
+///
+/// 按 CSS Conditional 5，容器查询列表是非容错文法：任一分支为空、含非法名称或非法顶层语法
+/// 时整条 `@container` 规则均解析失败；单个合法分支内部可包含 `<general-enclosed>`（仅使该分支
+/// 求值为不匹配而不破坏同行其余合法分支）。
 ///
 /// # Errors
 ///
-/// 查询语法非法或缺少条件括号时返回 [`ParseError`]。
-pub fn parse_container_query(
+/// 查询列表为空、分支数超上限、语法非法或受限档位包含逗号列表时返回 [`ParseError`]。
+pub fn parse_container_query_list(
     prelude: &str,
     profile: SelectorProfile,
-) -> Result<ContainerQuery, ParseError> {
+) -> Result<ContainerQueryList, ParseError> {
     let tokens = tokenize(prelude)?;
     let trimmed = trim_ws(&tokens);
     if trimmed.is_empty() {
         return Err(ParseError::new(
             "`@container` requires a query condition",
             0,
+        ));
+    }
+    let groups = split_commas(trimmed)?;
+    if profile == SelectorProfile::Restricted && groups.len() > 1 {
+        return Err(ParseError::new(
+            "comma-separated `@container` query lists are not supported in restricted profile",
+            trimmed[0].span.offset,
+        ));
+    }
+    if groups.len() > MAX_CONTAINER_QUERIES_PER_LIST {
+        return Err(ParseError::new(
+            format!(
+                "`@container` query list exceeds maximum item count ({MAX_CONTAINER_QUERIES_PER_LIST})"
+            ),
+            trimmed[0].span.offset,
+        ));
+    }
+    let mut queries = Vec::with_capacity(groups.len());
+    let mut ops = 0usize;
+    for group in groups {
+        queries.push(parse_single_container_query(
+            prelude, group, profile, &mut ops,
+        )?);
+    }
+    Ok(ContainerQueryList { queries })
+}
+
+/// 解析单条 `@container` 前奏（不允许顶层逗号分隔多分支）。
+///
+/// # Errors
+///
+/// 查询语法非法、包含多条逗号分支或缺少条件括号时返回 [`ParseError`]。
+pub fn parse_container_query(
+    prelude: &str,
+    profile: SelectorProfile,
+) -> Result<ContainerQuery, ParseError> {
+    let mut list = parse_container_query_list(prelude, profile)?;
+    if list.queries.len() != 1 {
+        return Err(ParseError::new(
+            "expected a single `@container` query without `,`",
+            0,
+        ));
+    }
+    Ok(list.queries.pop().expect("checked length 1"))
+}
+
+fn parse_single_container_query(
+    prelude: &str,
+    tokens: &[SpannedToken],
+    profile: SelectorProfile,
+    ops: &mut usize,
+) -> Result<ContainerQuery, ParseError> {
+    let trimmed = trim_ws(tokens);
+    if trimmed.is_empty() {
+        return Err(ParseError::new(
+            "`@container` requires a query condition",
+            tokens.first().map_or(0, |t| t.span.offset),
         ));
     }
     let mut pos = 0;
@@ -488,7 +563,6 @@ pub fn parse_container_query(
         }
     }
     let mut features = Vec::new();
-    let mut ops = 0usize;
     skip_ws(trimmed, &mut pos);
     let cond = if negated {
         if pos >= trimmed.len() {
@@ -497,15 +571,8 @@ pub fn parse_container_query(
                 0,
             ));
         }
-        let inner_cond = parse_container_in_parens(
-            prelude,
-            trimmed,
-            &mut pos,
-            profile,
-            &mut features,
-            0,
-            &mut ops,
-        )?;
+        let inner_cond =
+            parse_container_in_parens(prelude, trimmed, &mut pos, profile, &mut features, 0, ops)?;
         skip_ws(trimmed, &mut pos);
         if let Some(extra) = trimmed.get(pos) {
             return Err(ParseError::new(
@@ -530,7 +597,7 @@ pub fn parse_container_query(
             profile,
             &mut features,
             0,
-            &mut ops,
+            ops,
         )?)
     };
     if cond.is_some() && features.is_empty() {
@@ -597,7 +664,25 @@ fn parse_container_in_parens(
         let open = trimmed[*pos].span.offset;
         *pos += 1;
         let inner = take_paren(trimmed, pos, open)?;
-        parse_container_paren_depth(src, inner, profile, features, depth, ops)
+        let feat_len = features.len();
+        match parse_container_paren_depth(src, inner, profile, features, depth, ops) {
+            Ok(cond) => Ok(cond),
+            Err(err) if is_hard_budget_error(&err) => Err(err),
+            Err(_) if profile == SelectorProfile::FullCascade => {
+                if depth > MAX_QUERY_DEPTH {
+                    return Err(ParseError::new(
+                        "`@container` condition nesting exceeds maximum depth",
+                        open,
+                    ));
+                }
+                validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
+                features.truncate(feat_len);
+                let feat = ContainerFeature::Other("general-enclosed".to_owned());
+                features.push(feat.clone());
+                Ok(ContainerCondition::Feature(feat))
+            }
+            Err(err) => Err(err),
+        }
     } else if let CssToken::Function(fn_name) = &trimmed[*pos].token {
         let open = trimmed[*pos].span.offset;
         let fn_name = fn_name.clone();
@@ -610,9 +695,16 @@ fn parse_container_in_parens(
             )
             .with_suggestion("use inline-size range conditions such as `(width >= 30rem)`"));
         }
+        if depth > MAX_QUERY_DEPTH {
+            return Err(ParseError::new(
+                "`@container` condition nesting exceeds maximum depth",
+                open,
+            ));
+        }
         let feat = if fn_name.eq_ignore_ascii_case("style") {
             ContainerFeature::Style(parse_style_query_condition(src, inner, depth + 1, ops)?)
         } else {
+            validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
             ContainerFeature::Other(fn_name.to_ascii_lowercase())
         };
         features.push(feat.clone());
@@ -780,46 +872,74 @@ fn parse_container_paren_depth(
         }
         let val = parse_value_tokens(right)?;
         let feat = match name.to_ascii_lowercase().as_str() {
-            "min-width" | "min-inline-size" => ContainerFeature::InlineSize {
-                op: RangeOp::Ge,
-                value: val,
-            },
-            "max-width" | "max-inline-size" => ContainerFeature::InlineSize {
-                op: RangeOp::Le,
-                value: val,
-            },
-            "width" | "inline-size" => ContainerFeature::InlineSize {
-                op: RangeOp::Eq,
-                value: val,
-            },
-            "min-height" | "min-block-size" => ContainerFeature::BlockSize {
-                op: RangeOp::Ge,
-                value: val,
-            },
-            "max-height" | "max-block-size" => ContainerFeature::BlockSize {
-                op: RangeOp::Le,
-                value: val,
-            },
-            "height" | "block-size" => ContainerFeature::BlockSize {
-                op: RangeOp::Eq,
-                value: val,
-            },
+            "min-width" | "min-inline-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::InlineSize {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-width" | "max-inline-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::InlineSize {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
+            "width" | "inline-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::InlineSize {
+                    op: RangeOp::Eq,
+                    value: val,
+                }
+            }
+            "min-height" | "min-block-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::BlockSize {
+                    op: RangeOp::Ge,
+                    value: val,
+                }
+            }
+            "max-height" | "max-block-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::BlockSize {
+                    op: RangeOp::Le,
+                    value: val,
+                }
+            }
+            "height" | "block-size" => {
+                validate_container_length_value(&val, span.offset)?;
+                ContainerFeature::BlockSize {
+                    op: RangeOp::Eq,
+                    value: val,
+                }
+            }
             "orientation" if profile == SelectorProfile::FullCascade => {
-                ContainerFeature::Orientation(expect_ident_value(&val, span.offset)?)
+                let orient = expect_ident_value(&val, span.offset)?;
+                if !matches!(orient.as_str(), "portrait" | "landscape") {
+                    return Err(ParseError::new(
+                        format!("invalid `@container` orientation `{orient}`"),
+                        span.offset,
+                    ));
+                }
+                ContainerFeature::Orientation(orient)
             }
             "min-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                validate_container_ratio_value(&val, span.offset)?;
                 ContainerFeature::AspectRatio {
                     op: RangeOp::Ge,
                     value: val,
                 }
             }
             "max-aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                validate_container_ratio_value(&val, span.offset)?;
                 ContainerFeature::AspectRatio {
                     op: RangeOp::Le,
                     value: val,
                 }
             }
             "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                validate_container_ratio_value(&val, span.offset)?;
                 ContainerFeature::AspectRatio {
                     op: RangeOp::Eq,
                     value: val,
@@ -853,9 +973,16 @@ fn parse_container_paren_depth(
     let mut range_conds = Vec::new();
     parse_range_feature(trimmed, |axis, op, value, offset| {
         let feat = match axis {
-            "width" | "inline-size" => ContainerFeature::InlineSize { op, value },
-            "height" | "block-size" => ContainerFeature::BlockSize { op, value },
+            "width" | "inline-size" => {
+                validate_container_length_value(&value, offset)?;
+                ContainerFeature::InlineSize { op, value }
+            }
+            "height" | "block-size" => {
+                validate_container_length_value(&value, offset)?;
+                ContainerFeature::BlockSize { op, value }
+            }
             "aspect-ratio" if profile == SelectorProfile::FullCascade => {
+                validate_container_ratio_value(&value, offset)?;
                 ContainerFeature::AspectRatio { op, value }
             }
             other => {
@@ -873,6 +1000,137 @@ fn parse_container_paren_depth(
         Ok(range_conds.pop().unwrap())
     } else {
         Ok(ContainerCondition::And(range_conds))
+    }
+}
+
+fn is_css_length_unit(unit: &Unit) -> bool {
+    match unit {
+        Unit::Px
+        | Unit::Pt
+        | Unit::Rem
+        | Unit::Em
+        | Unit::Vw
+        | Unit::Vh
+        | Unit::Dvw
+        | Unit::Dvh
+        | Unit::Svw
+        | Unit::Svh
+        | Unit::Lvw
+        | Unit::Lvh
+        | Unit::Ch
+        | Unit::Ex
+        | Unit::Cap
+        | Unit::Ic
+        | Unit::Lh
+        | Unit::Rlh
+        | Unit::Cqw
+        | Unit::Cqh
+        | Unit::Cqi
+        | Unit::Cqb
+        | Unit::Cqmin
+        | Unit::Cqmax => true,
+        Unit::Other(s) => matches!(
+            s.as_str(),
+            "cm" | "mm"
+                | "q"
+                | "in"
+                | "pc"
+                | "rex"
+                | "rch"
+                | "rcap"
+                | "ric"
+                | "vi"
+                | "vb"
+                | "vmin"
+                | "vmax"
+                | "svi"
+                | "svb"
+                | "svmin"
+                | "svmax"
+                | "lvi"
+                | "lvb"
+                | "lvmin"
+                | "lvmax"
+                | "dvi"
+                | "dvb"
+                | "dvmin"
+                | "dvmax"
+        ),
+        _ => false,
+    }
+}
+
+fn is_css_math_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc"
+            | "min"
+            | "max"
+            | "clamp"
+            | "abs"
+            | "round"
+            | "mod"
+            | "rem"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "pow"
+            | "sqrt"
+            | "hypot"
+            | "log"
+            | "exp"
+            | "sign"
+    )
+}
+
+fn validate_container_length_value(val: &CssValue, offset: usize) -> Result<(), ParseError> {
+    match val {
+        CssValue::Dimension { unit, .. } if is_css_length_unit(unit) => Ok(()),
+        CssValue::Number(n) if *n == 0.0 => Ok(()),
+        CssValue::Calc(_) => Ok(()),
+        CssValue::Function { name, .. } if is_css_math_function(name) => Ok(()),
+        _ => Err(ParseError::new(
+            "invalid length value in `@container` size feature",
+            offset,
+        )),
+    }
+}
+
+fn is_container_ratio_term(val: &CssValue) -> bool {
+    match val {
+        CssValue::Number(n) => *n >= 0.0,
+        CssValue::Calc(_) => true,
+        CssValue::Function { name, .. } => is_css_math_function(name),
+        _ => false,
+    }
+}
+
+fn validate_container_ratio_value(val: &CssValue, offset: usize) -> Result<(), ParseError> {
+    match val {
+        CssValue::Ratio {
+            numerator,
+            denominator,
+        } if *numerator >= 0.0 && *denominator >= 0.0 => Ok(()),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } if matches!(
+            items.as_slice(),
+            [a, CssValue::Delim('/'), b]
+                if is_container_ratio_term(a) && is_container_ratio_term(b)
+        ) =>
+        {
+            Ok(())
+        }
+        other if is_container_ratio_term(other) => Ok(()),
+        _ => Err(ParseError::new(
+            "invalid ratio value in `@container` aspect-ratio feature",
+            offset,
+        )),
     }
 }
 
@@ -948,11 +1206,12 @@ mod tests {
         let [cond] = conditions.as_ref() else {
             panic!("expected single @container condition");
         };
-        let RuleCondition::Container(query) = cond.as_ref() else {
+        let RuleCondition::Container(list) = cond.as_ref() else {
             panic!("expected single @container condition");
         };
+        assert_eq!(list.queries.len(), 1);
         assert_eq!(
-            query.condition,
+            list.queries[0].condition,
             Some(ContainerCondition::Feature(ContainerFeature::Style(
                 StyleCondition::Feature(StyleFeature::CustomProp {
                     name: "--a".to_owned(),

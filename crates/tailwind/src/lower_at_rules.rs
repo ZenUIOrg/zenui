@@ -3,7 +3,9 @@
 //! 独立封装 `@root` `@property` 延迟收集与 `normalize_or_prune_at_rules`，使 `lower.rs`
 //! 聚焦于自顶向下变体展开与 AST 扁平化，同时避免被 Tailwind 拒绝的候选提前污染样式表。
 
-use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
+use zenui_css::at_rule::{
+    parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
+};
 use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{SheetBuilder, SheetParseError};
@@ -137,50 +139,11 @@ fn prelude_tokens_safe_and_balanced(tokens: &[SpannedToken]) -> bool {
     stack.is_empty()
 }
 
-fn split_media_prelude_top_level<'a>(
-    trimmed: &'a str,
-    tokens: &[SpannedToken],
-) -> Option<Vec<&'a str>> {
-    let mut stack: Vec<u8> = Vec::new();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    for tok in tokens {
-        if stack.is_empty()
-            && matches!(
-                tok.token,
-                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
-            )
-        {
-            return None;
-        }
-        match &tok.token {
-            CssToken::Comma if stack.is_empty() => {
-                parts.push(&trimmed[start..tok.span.offset]);
-                start = tok.span.offset + tok.span.len;
-            }
-            CssToken::LeftParen | CssToken::Function(_) => stack.push(b')'),
-            CssToken::LeftBracket => stack.push(b']'),
-            CssToken::LeftBrace => stack.push(b'}'),
-            CssToken::RightParen if stack.last() == Some(&b')') => {
-                stack.pop();
-            }
-            CssToken::RightBracket if stack.last() == Some(&b']') => {
-                stack.pop();
-            }
-            CssToken::RightBrace if stack.last() == Some(&b'}') => {
-                stack.pop();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&trimmed[start..]);
-    Some(parts)
-}
-
 /// 校验并规范化下沉规则的 at-rule 包装栈：
 /// 匹配浏览器容错语义，将非法/未知 at-rule（如 `not-[@media_only_screen]:`、`[@unknown_foo]:`）
 /// 裁剪为死分支并返回其外层已合法前缀以保留 `@layer` 声明顺序，省略空 `@media` 无条件包装，
-/// 并对逗号分隔 `@media` 列表保留合法分支。
+/// 并直接复用 `zenui-css` 的 `FullCascade` 解析器处理 `@media` 容错逗号列表、`<general-enclosed>`
+/// 与 `@container` 逗号查询列表。
 pub(crate) enum NormalizedAtRules {
     Live(Vec<(String, String)>),
     Pruned(Vec<(String, String)>),
@@ -207,6 +170,20 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
         }
         let lower = kw.to_ascii_lowercase();
         let trimmed = raw_params.trim_ascii();
+        // `@media` 直接委托 `zenui-css` 的 `FullCascade` 容错前奏解析器（先于严格词法切分），
+        // 确保含 `<bad-url>`/`<bad-string>` 的混合列表仅降级坏分支为 `not all`，
+        // 同时拒绝未闭合分隔符、未闭合词法单元以及顶层 `;`/`{`/`}`。
+        if lower == "media" {
+            match parse_media_query_list_full_cascade(trimmed) {
+                Ok(Some(list)) => {
+                    if !list.queries.is_empty() {
+                        out.push(("@media".to_owned(), trimmed.to_owned()));
+                    }
+                    continue;
+                }
+                Ok(None) | Err(_) => return NormalizedAtRules::Pruned(out),
+            }
+        }
         let Ok(param_tokens) = tokenize(trimmed) else {
             return NormalizedAtRules::Pruned(out);
         };
@@ -214,31 +191,6 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
             .iter()
             .any(|t| !matches!(t.token, CssToken::Whitespace));
         match lower.as_str() {
-            "media" => {
-                if !has_non_ws_params {
-                    continue;
-                }
-                let Some(segments) = split_media_prelude_top_level(trimmed, &param_tokens) else {
-                    return NormalizedAtRules::Pruned(out);
-                };
-                let mut valid_queries = Vec::new();
-                for seg in segments {
-                    let q = seg.trim_ascii();
-                    if q.is_empty() {
-                        continue;
-                    }
-                    if let Ok(q_tokens) = tokenize(q)
-                        && prelude_tokens_safe_and_balanced(&q_tokens)
-                        && parse_media_query_list(q, SelectorProfile::FullCascade).is_ok()
-                    {
-                        valid_queries.push(q);
-                    }
-                }
-                if valid_queries.is_empty() {
-                    return NormalizedAtRules::Pruned(out);
-                }
-                out.push(("@media".to_owned(), valid_queries.join(", ")));
-            }
             "supports" => {
                 if !has_non_ws_params
                     || !prelude_tokens_safe_and_balanced(&param_tokens)
@@ -251,7 +203,7 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
             "container" => {
                 if !has_non_ws_params
                     || !prelude_tokens_safe_and_balanced(&param_tokens)
-                    || parse_container_query(trimmed, SelectorProfile::FullCascade).is_err()
+                    || parse_container_query_list(trimmed, SelectorProfile::FullCascade).is_err()
                 {
                     return NormalizedAtRules::Pruned(out);
                 }

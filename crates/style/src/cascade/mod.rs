@@ -919,6 +919,8 @@ mod resolve_parity_deep_tests;
 #[cfg(test)]
 mod resolve_parity_extra_tests;
 #[cfg(test)]
+mod resolve_query_comment_parity_tests;
+#[cfg(test)]
 mod resolve_root_cause_tests;
 #[cfg(test)]
 mod resolve_tests;

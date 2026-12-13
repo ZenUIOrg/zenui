@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
-    MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, parse_container_query,
+    MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, parse_container_query_list,
     parse_media_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
 };
 use zenui_css::parser::{
@@ -116,7 +116,8 @@ impl SheetBuilder {
                         self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
-                    let cq = match parse_container_query(trimmed_params, self.selector_profile) {
+                    let cq = match parse_container_query_list(trimmed_params, self.selector_profile)
+                    {
                         Ok(cq) => cq,
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));

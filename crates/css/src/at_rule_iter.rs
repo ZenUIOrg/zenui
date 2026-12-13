@@ -12,7 +12,7 @@ impl Drop for MediaCondition {
     fn drop(&mut self) {
         let mut stack = Vec::new();
         match self {
-            Self::Feature(_) => return,
+            Self::Feature(_) | Self::GeneralEnclosed => return,
             Self::Not(inner) => {
                 let dummy = Self::And(Vec::new());
                 stack.push(std::mem::replace(inner.as_mut(), dummy));
@@ -21,7 +21,7 @@ impl Drop for MediaCondition {
         }
         while let Some(mut node) = stack.pop() {
             match &mut node {
-                Self::Feature(_) => {}
+                Self::Feature(_) | Self::GeneralEnclosed => {}
                 Self::Not(inner) => {
                     let dummy = Self::And(Vec::new());
                     stack.push(std::mem::replace(inner.as_mut(), dummy));
@@ -46,6 +46,7 @@ impl Clone for MediaCondition {
             match frame {
                 Frame::Visit(node) => match node {
                     Self::Feature(f) => values.push(Self::Feature(f.clone())),
+                    Self::GeneralEnclosed => values.push(Self::GeneralEnclosed),
                     Self::Not(inner) => {
                         frames.push(Frame::Not);
                         frames.push(Frame::Visit(inner));
@@ -93,6 +94,7 @@ impl PartialEq for MediaCondition {
                         return false;
                     }
                 }
+                (Self::GeneralEnclosed, Self::GeneralEnclosed) => {}
                 (Self::Not(ia), Self::Not(ib)) => stack.push((ia, ib)),
                 (Self::And(va), Self::And(vb)) | (Self::Or(va), Self::Or(vb)) => {
                     if va.len() != vb.len() {
@@ -121,6 +123,7 @@ impl fmt::Debug for MediaCondition {
                 Op::Text(s) => f.write_str(s)?,
                 Op::Node(node) => match node {
                     Self::Feature(feat) => write!(f, "Feature({feat:?})")?,
+                    Self::GeneralEnclosed => f.write_str("GeneralEnclosed")?,
                     Self::Not(inner) => {
                         f.write_str("Not(")?;
                         stack.push(Op::Text(")"));

@@ -8,7 +8,9 @@
 use std::collections::HashSet;
 use std::ops::Add;
 
-use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
+use crate::lexer::{
+    CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize, tokenize_tolerant_checked,
+};
 
 /// CSS 特异性 `(a, b, c)`：ID、类/属性/伪类、元素/伪元素。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -391,8 +393,28 @@ pub fn parse_selector_list(
     input: &str,
     profile: SelectorProfile,
 ) -> Result<SelectorList, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = SelectorParser::new(&tokens, profile, false, 0);
+    let tokens = if profile == SelectorProfile::FullCascade {
+        let (toks, eof_unclosed) = tokenize_tolerant_checked(input);
+        if eof_unclosed {
+            return Err(ParseError::new("unterminated CSS token in selector", 0));
+        }
+        toks
+    } else {
+        tokenize(input)?
+    };
+    parse_selector_list_tokens(&tokens, profile)
+}
+
+/// 从已切分的记号流解析逗号分隔的选择器列表（供 `FullCascade` 样式表复用容错词法流）。
+///
+/// # Errors
+///
+/// 语法非法、嵌套超限或命中当前 [`SelectorProfile`] 拒绝的选择器形式时返回 [`ParseError`]。
+pub fn parse_selector_list_tokens(
+    tokens: &[SpannedToken],
+    profile: SelectorProfile,
+) -> Result<SelectorList, ParseError> {
+    let mut parser = SelectorParser::new(tokens, profile, false, 0);
     let list = parser.parse_list()?;
     parser.skip_ws();
     if let Some(tok) = parser.peek() {
@@ -471,10 +493,21 @@ pub fn parse_complex_selector(
     Ok(list.selectors.into_iter().next().expect("checked length 1"))
 }
 
-/// 在 `FullCascade` 下解析 CSS Nesting Level 1 相对选择器列表（允许前导 `>` / `+` / `~` 及伪元素）。
+/// 在 `FullCascade` 下解析 CSS Nesting Level 1 相对选择器列表（供测试直接调用）。
+#[cfg(test)]
 pub(crate) fn parse_nested_selector_list(input: &str) -> Result<Vec<RelativeSelector>, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = SelectorParser::new(&tokens, SelectorProfile::FullCascade, false, 0);
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return Err(ParseError::new("unterminated CSS token in selector", 0));
+    }
+    parse_nested_selector_list_tokens(&tokens)
+}
+
+/// 在 `FullCascade` 下从容错词法流解析 CSS Nesting Level 1 相对选择器列表（允许前导 `>` / `+` / `~` 及伪元素）。
+pub(crate) fn parse_nested_selector_list_tokens(
+    tokens: &[SpannedToken],
+) -> Result<Vec<RelativeSelector>, ParseError> {
+    let mut parser = SelectorParser::new(tokens, SelectorProfile::FullCascade, false, 0);
     let mut out = Vec::new();
     loop {
         parser.skip_ws();

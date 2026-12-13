@@ -8,9 +8,7 @@
 use std::fmt;
 
 use crate::at_rule::{MAX_CONDITION_OPS, MAX_QUERY_DEPTH};
-use crate::at_rule_tokens::{
-    find_top_level_colon, needs_comment_separator, skip_ws, take_paren, trim_ws,
-};
+use crate::at_rule_tokens::{find_top_level_colon, skip_ws, take_paren, trim_ws};
 use crate::lexer::{CssToken, ParseError, SpannedToken};
 
 /// `@container style(...)` 单条样式查询特征。
@@ -410,42 +408,15 @@ fn parse_style_feature(src: &str, trimmed: &[SpannedToken]) -> Result<StyleFeatu
     })
 }
 
-fn push_sanitized_slice(out: &mut String, slice: &str) {
-    if slice.contains('\0') {
-        out.push_str(&slice.replace('\0', "\u{FFFD}"));
-    } else {
-        out.push_str(slice);
-    }
-}
-
 fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
     let trimmed = trim_ws(tokens);
-    if trimmed.is_empty() {
+    let (Some(first), Some(last)) = (trimmed.first(), trimmed.last()) else {
         return String::new();
+    };
+    let slice = &src[first.span.offset..last.span.offset + last.span.len];
+    if slice.contains('\0') {
+        slice.replace('\0', "\u{FFFD}")
+    } else {
+        slice.to_owned()
     }
-    let mut out = String::new();
-    let mut prev: Option<&CssToken> = None;
-    for tok in trimmed {
-        if matches!(tok.token, CssToken::Whitespace) {
-            if !matches!(prev, Some(CssToken::Whitespace)) {
-                push_sanitized_slice(
-                    &mut out,
-                    &src[tok.span.offset..tok.span.offset + tok.span.len],
-                );
-            }
-            prev = Some(&tok.token);
-        } else {
-            if let Some(p) = prev
-                && needs_comment_separator(p, &tok.token)
-            {
-                out.push_str("/**/");
-            }
-            push_sanitized_slice(
-                &mut out,
-                &src[tok.span.offset..tok.span.offset + tok.span.len],
-            );
-            prev = Some(&tok.token);
-        }
-    }
-    out
 }

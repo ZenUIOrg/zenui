@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::at_rule::{
-    ContainerQuery, KeyframesRule, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
-    MediaQueryList, PropertyRule, SupportsCondition, parse_container_query, parse_keyframes_block,
-    parse_media_query_list, parse_supports_condition,
+    ContainerQueryList, KeyframesRule, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
+    MediaQueryList, PropertyRule, SupportsCondition, parse_container_query_list,
+    parse_keyframes_block, parse_media_query_list, parse_supports_condition,
 };
 use crate::at_rule_media::parse_media_query_tokens_full_cascade;
 use crate::lexer::{
@@ -30,7 +30,8 @@ use crate::parser_nesting::{
     spend_sheet_nesting_budget,
 };
 use crate::selector::{
-    SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
+    SelectorList, SelectorProfile, parse_nested_selector_list_tokens, parse_selector_list,
+    parse_selector_list_tokens,
 };
 use crate::value::CssValue;
 
@@ -43,7 +44,7 @@ pub enum RuleCondition {
     /// `@media …`
     Media(MediaQueryList),
     /// `@container …`
-    Container(ContainerQuery),
+    Container(ContainerQueryList),
     /// `@supports …`
     Supports(SupportsCondition),
     /// `@starting-style`
@@ -444,7 +445,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let cq = match parse_container_query(prelude.trim_ascii(), profile) {
+                    let cq = match parse_container_query_list(prelude.trim_ascii(), profile) {
                         Ok(cq) => cq,
                         Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
@@ -723,7 +724,7 @@ fn parse_rule_list(
 
         let rule_start = tokens[*pos].span.offset;
         let tolerant = profile == SelectorProfile::FullCascade;
-        let (_sel_tokens, selector_text, block) = match take_prelude_and_block(
+        let (sel_tokens, selector_text, block) = match take_prelude_and_block(
             src,
             tokens,
             pos,
@@ -744,10 +745,14 @@ fn parse_rule_list(
                 rule_start,
             ));
         };
-        let raw_selector = match parse_selector_list(selector_text.trim_ascii(), profile) {
-            Ok(sel) => sel,
-            Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
-            Err(err) => return Err(err),
+        let raw_selector = if tolerant {
+            match parse_selector_list_tokens(sel_tokens, profile) {
+                Ok(sel) => sel,
+                Err(err) if !is_hard_budget_error(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        } else {
+            parse_selector_list(selector_text.trim_ascii(), profile)?
         };
         let selector = if profile == SelectorProfile::FullCascade {
             desugar_top_level_nesting(raw_selector, &mut out.remaining_nesting_nodes, rule_start)?
@@ -923,8 +928,10 @@ fn parse_style_block_with_nesting(
                     None => continue,
                 },
                 "container" => {
-                    match parse_container_query(prelude.trim_ascii(), SelectorProfile::FullCascade)
-                    {
+                    match parse_container_query_list(
+                        prelude.trim_ascii(),
+                        SelectorProfile::FullCascade,
+                    ) {
                         Ok(cq) => RuleCondition::Container(cq),
                         Err(err) if !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
@@ -1008,7 +1015,7 @@ fn parse_style_block_with_nesting(
         if saw_brace {
             let mut nested_pos = item_start;
             let nested_offset = block[item_start].span.offset;
-            let (_pt, nested_sel_text, nested_block) = match take_prelude_and_block(
+            let (pt, _nested_sel_text, nested_block) = match take_prelude_and_block(
                 src,
                 block,
                 &mut nested_pos,
@@ -1022,8 +1029,7 @@ fn parse_style_block_with_nesting(
             };
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
-                let raw_nested_sel = match parse_nested_selector_list(nested_sel_text.trim_ascii())
-                {
+                let raw_nested_sel = match parse_nested_selector_list_tokens(pt) {
                     Ok(sel) => sel,
                     Err(err) if !is_hard_budget_error(&err) => continue,
                     Err(err) => return Err(err),

@@ -236,6 +236,42 @@ pub fn has_top_level_semicolon(input: &str) -> bool {
     false
 }
 
+/// 容错检测一段原始 CSS 文本在顶层（非括号/方括号/大括号内部）是否包含 `;`、顶层 `{`/`}` 或 EOF 未闭合词法单元。
+///
+/// 与 [`has_top_level_semicolon`] 不同，本函数允许已闭合的 `<bad-url>` / `<bad-string>` 留待下游
+/// `FullCascade` 容错选择器（`:is()`/`:where()`）或 `@media` 逗号列表按逐分支降级规则处理，
+/// 同时阻止未闭合注释/字符串/URL 及顶层分号/花括号注入。
+pub fn has_top_level_semicolon_or_unclosed(input: &str) -> bool {
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return true;
+    }
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen | CssToken::Function(_) | CssToken::LeftBracket => depth += 1,
+            CssToken::LeftBrace => {
+                if depth == 0 {
+                    return true;
+                }
+                depth += 1;
+            }
+            CssToken::RightParen | CssToken::RightBracket => {
+                depth = depth.saturating_sub(1);
+            }
+            CssToken::RightBrace => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            CssToken::Semicolon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 保留前导源码空白边界的 `css!` 过程宏词法单元。
 ///
 /// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对

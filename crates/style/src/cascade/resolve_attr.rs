@@ -398,7 +398,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
         }
         AttrKind::TypeSyntax(syntax_str) => {
             let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return Ok(take_fallback(fallback_raw));
+                return Ok(StandardAttrOutcome::Invalid);
             };
             let Some(attr_val) = present else {
                 return Ok(take_fallback(fallback_raw));
@@ -503,6 +503,7 @@ fn substitute_inside_attr_custom(
         return Ok(CustomInnerSub::Invalid);
     };
     let mut writer = TokenSafeWriter::with_capacity(input.len());
+    let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
     let mut pending_deps: Vec<CustomPropId> = Vec::new();
     let mut saw_tainted = false;
     let mut emitted_literal = false;
@@ -594,6 +595,7 @@ fn substitute_inside_attr_custom(
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded { property: var_name });
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
@@ -654,14 +656,17 @@ fn substitute_inside_attr_custom(
                     property: "attr()".to_owned(),
                 });
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
+        let tok_end = tok.span.offset + tok.span.len;
         if pending_deps.is_empty() {
             emitted_literal = true;
-            writer.push_literal(
+            writer.push_literal_with_gap(
                 &tok.token,
-                &input[tok.span.offset..tok.span.offset + tok.span.len],
+                &input[prev_end..tok.span.offset],
+                &input[tok.span.offset..tok_end],
             );
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
@@ -669,6 +674,7 @@ fn substitute_inside_attr_custom(
                 });
             }
         }
+        prev_end = tok_end;
         i += 1;
     }
     if !pending_deps.is_empty() {
@@ -853,16 +859,7 @@ fn eval_attr_in_custom_step_inner(
         }
         AttrKind::TypeSyntax(syntax_str) => {
             let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return eval_custom_attr_fallback(
-                    fallback_raw,
-                    facts,
-                    lookup_var,
-                    strict_missing,
-                    from_theme,
-                    active_attrs,
-                    depth,
-                    remaining_steps,
-                );
+                return Ok(CustomInnerAttr::Invalid);
             };
             let Some(attr_val) = present else {
                 return eval_custom_attr_fallback(

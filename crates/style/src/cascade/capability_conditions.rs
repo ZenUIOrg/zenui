@@ -2,7 +2,7 @@
 //!
 //! `@property` 语法解析与注册校验已统一沉入 [`super::property_syntax`]。
 
-use zenui_css::at_rule::{ContainerFeature, MediaFeature};
+use zenui_css::at_rule::{ContainerFeature, MediaCondition, MediaFeature};
 use zenui_css::parser::RuleCondition;
 
 use super::capability::{CapabilityError, CapabilityStatus};
@@ -21,6 +21,19 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
         )),
         RuleCondition::Media(list) => {
             for query in &list.queries {
+                if query
+                    .condition
+                    .as_ref()
+                    .is_some_and(media_condition_has_general_enclosed)
+                {
+                    return Err(CapabilityError::new(
+                        "@media",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@media` `<general-enclosed>` expressions are not enabled in S01 CURRENT profile",
+                            suggestion: "use supported width/height, orientation, color-scheme, or pointer queries",
+                        },
+                    ));
+                }
                 for feat in &query.features {
                     match feat {
                         MediaFeature::Width { value, .. } | MediaFeature::Height { value, .. } => {
@@ -147,7 +160,17 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
             }
             Ok(())
         }
-        RuleCondition::Container(cq) => {
+        RuleCondition::Container(list) => {
+            if list.queries.len() != 1 {
+                return Err(CapabilityError::new(
+                    "@container",
+                    CapabilityStatus::Unsupported {
+                        reason: "comma-separated `@container` query lists are not enabled in S01 CURRENT profile",
+                        suggestion: "use a single `@container` query or switch to `CapabilityMatrix::FULL_CASCADE`",
+                    },
+                ));
+            }
+            let cq = &list.queries[0];
             if let Some(name) = &cq.name
                 && matches!(
                     name.to_ascii_lowercase().as_str(),
@@ -245,4 +268,17 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
         }
         RuleCondition::Supports(_) => Ok(()),
     }
+}
+
+fn media_condition_has_general_enclosed(cond: &MediaCondition) -> bool {
+    let mut stack = vec![cond];
+    while let Some(node) = stack.pop() {
+        match node {
+            MediaCondition::GeneralEnclosed => return true,
+            MediaCondition::Feature(_) => {}
+            MediaCondition::Not(inner) => stack.push(inner),
+            MediaCondition::And(items) | MediaCondition::Or(items) => stack.extend(items.iter()),
+        }
+    }
+    false
 }

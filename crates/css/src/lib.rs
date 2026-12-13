@@ -29,6 +29,8 @@ mod parser_nesting;
 #[cfg(test)]
 mod parser_nesting_tests;
 #[cfg(test)]
+mod parser_query_forgiving_tests;
+#[cfg(test)]
 mod parser_recovery_dos_tests;
 mod selector_an_plus_b;
 mod selector_iter;

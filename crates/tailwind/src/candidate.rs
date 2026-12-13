@@ -629,7 +629,7 @@ where
         if trim_js(&decoded).is_empty()
             || (decoded.starts_with('@') && decoded.contains('&'))
             || has_top_level_braces(&decoded)
-            || zenui_css::lexer::has_top_level_semicolon(&decoded)
+            || zenui_css::lexer::has_top_level_semicolon_or_unclosed(&decoded)
         {
             return None;
         }

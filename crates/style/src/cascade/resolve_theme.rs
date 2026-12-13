@@ -162,6 +162,7 @@ fn reduce_theme_stream(
     let mut max_steps = steps;
     let mut blocking_deps: Vec<CustomPropId> = Vec::new();
     let mut remaining_steps = MAX_SUBST_STEPS;
+    let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -186,6 +187,7 @@ fn reduce_theme_stream(
                     }
                     let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                     writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                    prev_end = end_off;
                     i = close_idx + 1;
                     continue;
                 }
@@ -215,6 +217,7 @@ fn reduce_theme_stream(
                             let end_off =
                                 tokens[close_idx].span.offset + tokens[close_idx].span.len;
                             writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                            prev_end = end_off;
                             i = close_idx + 1;
                             continue;
                         }
@@ -237,6 +240,7 @@ fn reduce_theme_stream(
                         return StreamOutcome::Failed(ThemeResolved::Invalid);
                     }
                     changed = true;
+                    prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                     i = close_idx + 1;
                     continue;
                 }
@@ -260,6 +264,7 @@ fn reduce_theme_stream(
                             return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         changed = true;
+                        prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         i = close_idx + 1;
                         continue;
                     }
@@ -269,13 +274,12 @@ fn reduce_theme_stream(
                             return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         max_steps = max_steps.max(next_step);
-                        if !fb_raw.is_empty() {
-                            writer.push_substituted(fb_raw);
-                        }
+                        writer.push_substituted(fb_raw);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
                             return StreamOutcome::Failed(ThemeResolved::Invalid);
                         }
                         changed = true;
+                        prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         i = close_idx + 1;
                         continue;
                     }
@@ -318,6 +322,7 @@ fn reduce_theme_stream(
                     }
                     let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                     writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                    prev_end = end_off;
                     i = close_idx + 1;
                     continue;
                 }
@@ -338,20 +343,22 @@ fn reduce_theme_stream(
             }
             max_steps = max_steps.max(next_step);
             saw_tainted |= attr_adds_taint;
-            if !rep.is_empty() {
-                writer.push_substituted(&rep);
-            }
+            writer.push_substituted(&rep);
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return StreamOutcome::Failed(ThemeResolved::Invalid);
             }
             changed = true;
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
-        writer.push_literal(
+        let tok_end = tok.span.offset + tok.span.len;
+        writer.push_literal_with_gap(
             &tok.token,
-            &raw[tok.span.offset..tok.span.offset + tok.span.len],
+            &raw[prev_end..tok.span.offset],
+            &raw[tok.span.offset..tok_end],
         );
+        prev_end = tok_end;
         i += 1;
     }
     if changed {

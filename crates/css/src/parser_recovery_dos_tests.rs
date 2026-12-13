@@ -940,7 +940,7 @@ fn full_cascade_prelude_tracks_nested_braces_and_degrades_media_query_lists_per_
         @media (min-width: 1px), ) { #m6 { z-index: 6; } }
         @media (min-width: 1px), url(bad url) { #m7 { z-index: 7; } }
         @media , { #dead1 { z-index: 99; } }
-        @media (invalid $$$) { @layer dead-layer; #dead2 { z-index: 99; } }
+        @media invalid $$$ { @layer dead-layer; #dead2 { z-index: 99; } }
         #m8 { @media { z-index: 8; } @media (min-width: 1px), (invalid $$$) { order: 8; } }
     "#;
     let mq_sheet = parse_stylesheet(mq_css, SelectorProfile::FullCascade).expect("mq4 recovery");

@@ -10,8 +10,8 @@ use crate::at_rule::{
     MediaQuery, MediaQueryList, MediaType, RangeOp, expect_ident_value,
 };
 use crate::at_rule_tokens::{
-    find_top_level_colon, parse_range_feature, skip_ws, split_commas, split_commas_tolerant,
-    take_paren, trim_ws,
+    find_top_level_colon, has_top_level_range_op, parse_range_feature, skip_ws, split_commas,
+    split_commas_tolerant, take_paren, trim_ws, validate_general_enclosed_tokens,
 };
 use crate::lexer::{
     CssToken, DelimKind, ParseError, SpannedToken, tokenize, tokenize_tolerant_checked,
@@ -47,7 +47,7 @@ pub fn parse_media_query_list(
     }
     let mut queries = Vec::with_capacity(groups.len());
     for group in groups {
-        queries.push(parse_single_media_query(group, profile)?);
+        queries.push(parse_single_media_query(group, profile, false)?);
     }
     Ok(MediaQueryList { queries })
 }
@@ -69,6 +69,14 @@ pub fn parse_media_query_list_full_cascade(
     }
     let mut stack: Vec<DelimKind> = Vec::new();
     for tok in &tokens {
+        if stack.is_empty()
+            && matches!(
+                tok.token,
+                CssToken::Semicolon | CssToken::LeftBrace | CssToken::RightBrace
+            )
+        {
+            return Ok(None);
+        }
         match &tok.token {
             CssToken::LeftParen | CssToken::Function(_) => {
                 if stack.len() >= MAX_VALUE_DEPTH {
@@ -150,7 +158,7 @@ pub(crate) fn parse_media_query_tokens_full_cascade(
             queries.push(not_all());
             continue;
         }
-        match parse_single_media_query(group, SelectorProfile::FullCascade) {
+        match parse_single_media_query(group, SelectorProfile::FullCascade, true) {
             Ok(q) => {
                 any_valid = true;
                 queries.push(q);
@@ -168,6 +176,7 @@ pub(crate) fn parse_media_query_tokens_full_cascade(
 fn parse_single_media_query(
     tokens: &[SpannedToken],
     profile: SelectorProfile,
+    allow_general_enclosed: bool,
 ) -> Result<MediaQuery, ParseError> {
     let trimmed = trim_ws(tokens);
     if trimmed.is_empty() {
@@ -265,24 +274,22 @@ fn parse_single_media_query(
             {
                 pos += 1;
                 skip_ws(trimmed, &mut pos);
-                let Some(tok) = trimmed.get(pos) else {
+                if pos >= trimmed.len() {
                     return Err(ParseError::new(
                         "expected `(...)` feature after `not` in `@media`",
                         trimmed.last().map_or(0, |t| t.span.offset),
                     ));
-                };
-                if !matches!(tok.token, CssToken::LeftParen) {
-                    return Err(ParseError::new(
-                        "expected `(...)` feature in `@media`",
-                        tok.span.offset,
-                    ));
                 }
-                let open = tok.span.offset;
-                pos += 1;
-                let inner = take_paren(trimmed, &mut pos, open)?;
                 let mut ops = 0usize;
-                let inner_cond =
-                    parse_media_paren_depth(inner, profile, &mut features, 0, &mut ops)?;
+                let inner_cond = parse_media_in_parens(
+                    trimmed,
+                    &mut pos,
+                    profile,
+                    allow_general_enclosed,
+                    &mut features,
+                    0,
+                    &mut ops,
+                )?;
                 skip_ws(trimmed, &mut pos);
                 if let Some(extra) = trimmed.get(pos) {
                     return Err(ParseError::new(
@@ -296,6 +303,7 @@ fn parse_single_media_query(
                 Some(parse_media_condition_chain(
                     &trimmed[pos..],
                     profile,
+                    allow_general_enclosed,
                     &mut features,
                     false,
                     0,
@@ -309,23 +317,22 @@ fn parse_single_media_query(
             ));
         }
     } else if negated {
-        let Some(tok) = trimmed.get(pos) else {
+        if pos >= trimmed.len() {
             return Err(ParseError::new(
                 "incomplete `@media` query: expected a media type or `(...)` condition",
                 trimmed.first().map_or(0, |t| t.span.offset),
             ));
-        };
-        if !matches!(tok.token, CssToken::LeftParen) {
-            return Err(ParseError::new(
-                "expected `(...)` feature in `@media`",
-                tok.span.offset,
-            ));
         }
-        let open = tok.span.offset;
-        pos += 1;
-        let inner = take_paren(trimmed, &mut pos, open)?;
         let mut ops = 0usize;
-        let inner_cond = parse_media_paren_depth(inner, profile, &mut features, 0, &mut ops)?;
+        let inner_cond = parse_media_in_parens(
+            trimmed,
+            &mut pos,
+            profile,
+            allow_general_enclosed,
+            &mut features,
+            0,
+            &mut ops,
+        )?;
         skip_ws(trimmed, &mut pos);
         if let Some(extra) = trimmed.get(pos) {
             return Err(ParseError::new(
@@ -345,6 +352,7 @@ fn parse_single_media_query(
         Some(parse_media_condition_chain(
             &trimmed[pos..],
             profile,
+            allow_general_enclosed,
             &mut features,
             true,
             0,
@@ -352,7 +360,7 @@ fn parse_single_media_query(
         )?)
     };
 
-    if media_type.is_none() && features.is_empty() {
+    if media_type.is_none() && condition.is_none() {
         return Err(ParseError::new(
             "incomplete `@media` query: expected a media type or `(...)` condition",
             trimmed.first().map_or(0, |t| t.span.offset),
@@ -367,9 +375,61 @@ fn parse_single_media_query(
     })
 }
 
+fn parse_media_in_parens(
+    trimmed: &[SpannedToken],
+    pos: &mut usize,
+    profile: SelectorProfile,
+    allow_general_enclosed: bool,
+    features: &mut Vec<MediaFeature>,
+    depth: usize,
+    ops: &mut usize,
+) -> Result<MediaCondition, ParseError> {
+    if matches!(trimmed[*pos].token, CssToken::LeftParen) {
+        let open = trimmed[*pos].span.offset;
+        *pos += 1;
+        let inner = take_paren(trimmed, pos, open)?;
+        let feat_len = features.len();
+        match parse_media_paren_depth(inner, profile, allow_general_enclosed, features, depth, ops)
+        {
+            Ok(cond) => Ok(cond),
+            Err(err) if is_hard_budget_error(&err) => Err(err),
+            Err(_) if allow_general_enclosed => {
+                if depth > MAX_QUERY_DEPTH {
+                    return Err(ParseError::new(
+                        "`@media` condition nesting exceeds maximum depth",
+                        open,
+                    ));
+                }
+                validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
+                features.truncate(feat_len);
+                Ok(MediaCondition::GeneralEnclosed)
+            }
+            Err(err) => Err(err),
+        }
+    } else if allow_general_enclosed && matches!(trimmed[*pos].token, CssToken::Function(_)) {
+        if depth > MAX_QUERY_DEPTH {
+            return Err(ParseError::new(
+                "`@media` condition nesting exceeds maximum depth",
+                trimmed[*pos].span.offset,
+            ));
+        }
+        let open = trimmed[*pos].span.offset;
+        *pos += 1;
+        let inner = take_paren(trimmed, pos, open)?;
+        validate_general_enclosed_tokens(inner, MAX_QUERY_DEPTH.saturating_sub(depth))?;
+        Ok(MediaCondition::GeneralEnclosed)
+    } else {
+        Err(ParseError::new(
+            "expected `(...)` feature in `@media`",
+            trimmed[*pos].span.offset,
+        ))
+    }
+}
+
 fn parse_media_condition_chain(
     tokens: &[SpannedToken],
     profile: SelectorProfile,
+    allow_general_enclosed: bool,
     features: &mut Vec<MediaFeature>,
     allow_or: bool,
     depth: usize,
@@ -437,19 +497,15 @@ fn parse_media_condition_chain(
                 ));
             }
         }
-        if matches!(trimmed[pos].token, CssToken::LeftParen) {
-            let open = trimmed[pos].span.offset;
-            pos += 1;
-            let inner = take_paren(trimmed, &mut pos, open)?;
-            items.push(parse_media_paren_depth(
-                inner, profile, features, depth, ops,
-            )?);
-        } else {
-            return Err(ParseError::new(
-                "expected `(...)` feature in `@media`",
-                trimmed[pos].span.offset,
-            ));
-        }
+        items.push(parse_media_in_parens(
+            trimmed,
+            &mut pos,
+            profile,
+            allow_general_enclosed,
+            features,
+            depth,
+            ops,
+        )?);
     }
 
     if items.is_empty() {
@@ -470,6 +526,7 @@ fn parse_media_condition_chain(
 fn parse_media_paren_depth(
     inner: &[SpannedToken],
     profile: SelectorProfile,
+    allow_general_enclosed: bool,
     out: &mut Vec<MediaFeature>,
     depth: usize,
     ops: &mut usize,
@@ -484,7 +541,7 @@ fn parse_media_paren_depth(
     if trimmed.is_empty() {
         return Err(ParseError::new("empty `()` in `@media`", 0));
     }
-    // 支持括号内 `(not (...))` 取反条件。
+    // 支持括号内 `(not (...))` 与 `(not fn(...))` 取反条件。
     if let Some(SpannedToken {
         token: CssToken::Ident(kw),
         ..
@@ -494,14 +551,24 @@ fn parse_media_paren_depth(
     {
         let mut pos = 1;
         skip_ws(trimmed, &mut pos);
-        if matches!(
+        let starts_media_in_parens = matches!(
             trimmed.get(pos).map(|t| &t.token),
             Some(CssToken::LeftParen)
-        ) {
-            let open = trimmed[pos].span.offset;
-            pos += 1;
-            let sub = take_paren(trimmed, &mut pos, open)?;
-            let inner_cond = parse_media_paren_depth(sub, profile, out, depth + 1, ops)?;
+        ) || (allow_general_enclosed
+            && matches!(
+                trimmed.get(pos).map(|t| &t.token),
+                Some(CssToken::Function(_))
+            ));
+        if starts_media_in_parens {
+            let inner_cond = parse_media_in_parens(
+                trimmed,
+                &mut pos,
+                profile,
+                allow_general_enclosed,
+                out,
+                depth + 1,
+                ops,
+            )?;
             skip_ws(trimmed, &mut pos);
             if let Some(extra) = trimmed.get(pos) {
                 return Err(ParseError::new(
@@ -512,9 +579,21 @@ fn parse_media_paren_depth(
             return Ok(MediaCondition::Not(Box::new(inner_cond)));
         }
     }
-    // 支持嵌套 `((width >= 40rem) and (width < 64rem))` / `((width > 100px) or (height > 200px))`
-    if matches!(trimmed[0].token, CssToken::LeftParen) {
-        return parse_media_condition_chain(trimmed, profile, out, true, depth + 1, ops);
+    // 支持嵌套 `((width >= 40rem) and (width < 64rem))` / `(unknown-fn(1) or (min-width: 1px))`
+    if matches!(trimmed[0].token, CssToken::LeftParen)
+        || (allow_general_enclosed
+            && matches!(trimmed[0].token, CssToken::Function(_))
+            && !has_top_level_range_op(trimmed))
+    {
+        return parse_media_condition_chain(
+            trimmed,
+            profile,
+            allow_general_enclosed,
+            out,
+            true,
+            depth + 1,
+            ops,
+        );
     }
 
     // 传统 `feature: value` 语法

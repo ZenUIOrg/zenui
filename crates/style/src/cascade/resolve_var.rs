@@ -472,6 +472,7 @@ pub(crate) struct TokenSafeWriter {
     last_emitted: Option<CssToken>,
     tainted_spans: Vec<(usize, usize)>,
     overflowed: bool,
+    last_was_subst: bool,
 }
 
 /// 按 CSS Syntax Level 3 预处理将 NUL（`\0`）替换为 U+FFFD；无 `\0` 时零分配借用原切片。
@@ -499,6 +500,7 @@ impl TokenSafeWriter {
             last_emitted: None,
             tainted_spans: Vec::new(),
             overflowed: false,
+            last_was_subst: false,
         }
     }
 
@@ -525,32 +527,40 @@ impl TokenSafeWriter {
         }
     }
 
-    pub(crate) fn push_literal(&mut self, tok: &CssToken, slice: &str) {
+    pub(crate) fn push_literal_with_gap(&mut self, tok: &CssToken, gap: &str, slice: &str) {
         if self.overflowed {
             return;
         }
-        let sep_len = usize::from(
-            self.last_emitted
+        // 字面量间原本存在源注释间隙 `gap` 时已天然分隔，无需重复插入 `/**/`；
+        // 紧接 `var()`/`attr()` 代换之后若首尾记号会黏连，则按 Blink 语义先插 `/**/` 再保留源注释 `gap`。
+        let need_sep = (self.last_was_subst || gap.is_empty())
+            && self
+                .last_emitted
                 .as_ref()
-                .is_some_and(|prev| needs_css_comment_separator(prev, tok)),
-        ) * 4;
+                .is_some_and(|prev| needs_css_comment_separator(prev, tok));
+        let sep_len = usize::from(need_sep) * 4;
+        let gap_len = sanitized_css_nul_len(gap);
         let clean_len = sanitized_css_nul_len(slice);
         if self
             .out
             .len()
             .saturating_add(sep_len)
+            .saturating_add(gap_len)
             .saturating_add(clean_len)
             > MAX_VAR_EXPANDED_BYTES
         {
             self.overflowed = true;
             return;
         }
-        let clean = sanitize_css_nul(slice);
-        if sep_len > 0 {
+        if need_sep {
             self.out.push_str("/**/");
         }
-        self.out.push_str(&clean);
+        if !gap.is_empty() {
+            self.out.push_str(&sanitize_css_nul(gap));
+        }
+        self.out.push_str(&sanitize_css_nul(slice));
         self.last_emitted = Some(tok.clone());
+        self.last_was_subst = false;
     }
 
     pub(crate) fn push_substituted(&mut self, replacement: &str) {
@@ -577,6 +587,7 @@ impl TokenSafeWriter {
             return;
         };
         if ts.is_empty() {
+            self.last_was_subst = true;
             return;
         }
         let needs_sep = self
@@ -603,6 +614,7 @@ impl TokenSafeWriter {
             self.tainted_spans.push((s + shift, e + shift));
         }
         self.last_emitted = Some(ts[ts.len() - 1].token.clone());
+        self.last_was_subst = true;
     }
 
     fn push_substituted_inner(&mut self, replacement: &str, tainted: bool) {
@@ -620,10 +632,12 @@ impl TokenSafeWriter {
                 self.tainted_spans.push((start, self.out.len()));
             }
             self.last_emitted = None;
+            self.last_was_subst = true;
             return;
         };
         if ts.is_empty() {
             // 空代换（如 `--e: ;`）绝不清空 `last_emitted`，确保两侧记号仍接受黏连检查。
+            self.last_was_subst = true;
             return;
         }
         let needs_sep = self
@@ -645,6 +659,7 @@ impl TokenSafeWriter {
             self.tainted_spans.push((start, self.out.len()));
         }
         self.last_emitted = Some(ts[ts.len() - 1].token.clone());
+        self.last_was_subst = true;
     }
 
     pub(crate) fn push_raw_tokens(&mut self, slice: &str) {
@@ -1103,6 +1118,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
         return Ok(StandardSubOutcome::Invalid);
     };
     let mut writer = TokenSafeWriter::with_capacity(input.len());
+    let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -1184,6 +1200,7 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded { property: var_name });
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
@@ -1240,13 +1257,14 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                     property: "attr()".to_owned(),
                 });
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
-        writer.push_literal(
-            &tok.token,
-            &input[tok.span.offset..tok.span.offset + tok.span.len],
-        );
+        let gap = &input[prev_end..tok.span.offset];
+        let tok_end = tok.span.offset + tok.span.len;
+        writer.push_literal_with_gap(&tok.token, gap, &input[tok.span.offset..tok_end]);
+        prev_end = tok_end;
         if writer.len() > MAX_VAR_EXPANDED_BYTES {
             return Err(ResolveError::EvalDepthExceeded {
                 property: input.chars().take(64).collect(),

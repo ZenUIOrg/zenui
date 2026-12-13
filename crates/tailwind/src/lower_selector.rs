@@ -19,15 +19,34 @@ pub(crate) fn combine_nested_selector(
 ) -> Result<String, SheetParseError> {
     let outer_has_comma = has_top_level_comma(outer);
     let raw_branches = crate::candidate::split_top_level(nested, ',');
+    if raw_branches.iter().all(|b| b.trim_ascii().is_empty()) {
+        return Ok(String::new());
+    }
     let mut combined_branches = Vec::with_capacity(raw_branches.len());
     let mut total_bytes = 0usize;
 
     for raw_branch in raw_branches {
         let branch = raw_branch.trim_ascii();
-        if branch.is_empty() {
-            continue;
-        }
-        let part = if crate::candidate::has_unquoted_amp(branch) {
+        let part = if branch.is_empty() {
+            // Tailwind 4.3.5 在展平非嵌套任意变体（如 `[&.a,]`、`[,&.a]`、`[&.a,,&.b]`）时，
+            // 空逗号分支等价于裸外层选择器（含逗号的外层按 `:is(outer)` 分组）。
+            if outer_has_comma {
+                let needed = outer.len() + 5;
+                if needed > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                format!(":is({outer})")
+            } else {
+                if outer.len() > MAX_LOWERED_SELECTOR_BYTES {
+                    return Err(SheetParseError::Parse(format!(
+                        "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
+                    )));
+                }
+                outer.to_owned()
+            }
+        } else if crate::candidate::has_unquoted_amp(branch) {
             substitute_amp_checked(branch, outer)?
         } else if outer_has_comma {
             let needed = outer.len() + branch.len() + 6;
@@ -80,15 +99,23 @@ fn compound_is_dead(comp: &CompoundSelector) -> bool {
     })
 }
 
+/// 判定选择器串在顶层逗号分隔列表中是否包含空白分支（如 `&.a,`、`,&.a`、`&.a,,&.b`）。
+///
+/// CSS Nesting Level 1 中原生嵌套选择器若含空逗号分支属于语法错误，整条嵌套规则必须被浏览器丢弃。
+pub(crate) fn has_empty_top_level_comma_branch(selector: &str) -> bool {
+    let branches = crate::candidate::split_top_level(selector, ',');
+    branches.len() > 1 && branches.iter().any(|b| b.trim_ascii().is_empty())
+}
+
 /// 逐顶层逗号分支校验并剪除因伪元素嵌套展开为空 `:is()` 而恒不匹配的死分支。
-/// 若全部分支非法或恒不匹配则返回 `None`；否则返回拼接后的合法活选择器串。
+/// 若含空逗号分支、全部分支非法或恒不匹配则返回 `None`；否则返回拼接后的合法活选择器串。
 pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
     let raw_branches = crate::candidate::split_top_level(selector, ',');
     let mut live_branches = Vec::with_capacity(raw_branches.len());
     for raw_branch in raw_branches {
         let branch = raw_branch.trim_ascii();
         if branch.is_empty() {
-            continue;
+            return None;
         }
         let Ok(parsed) = parse_selector_list(branch, SelectorProfile::FullCascade) else {
             return None;

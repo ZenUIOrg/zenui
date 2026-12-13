@@ -9,7 +9,7 @@
 use std::fmt;
 
 use zenui_css::at_rule::{
-    SupportsCondition, parse_container_query, parse_media_query_list, parse_supports_condition,
+    SupportsCondition, parse_container_query_list, parse_media_query_list, parse_supports_condition,
 };
 use zenui_css::parser::{
     ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
@@ -452,7 +452,7 @@ impl CapabilityMatrix {
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
     pub fn check_container_query_css(self, query: &str) -> Result<(), CapabilityError> {
-        let cq = parse_container_query(query, SelectorProfile::FullCascade).map_err(|_| {
+        let cq = parse_container_query_list(query, SelectorProfile::FullCascade).map_err(|_| {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {

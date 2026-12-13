@@ -78,9 +78,10 @@ pub(crate) fn conditions_active(
 ) -> bool {
     conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
-        RuleCondition::Container(query) => {
-            eval_container_query(query, facts, inherited, prop_defs, env)
-        }
+        RuleCondition::Container(list) => list
+            .queries
+            .iter()
+            .any(|query| eval_container_query(query, facts, inherited, prop_defs, env)),
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
         RuleCondition::StartingStyle => facts
             .subject()
@@ -188,6 +189,7 @@ fn eval_media_condition(cond: &MediaCondition, env: &Environment) -> TriBool {
         match frame {
             Frame::Eval(node) => match node {
                 MediaCondition::Feature(feat) => vals.push(eval_media_feature(feat, env)),
+                MediaCondition::GeneralEnclosed => vals.push(TriBool::Unknown),
                 MediaCondition::Not(inner) => {
                     frames.push(Frame::Not);
                     frames.push(Frame::Eval(inner));

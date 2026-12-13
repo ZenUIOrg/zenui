@@ -833,6 +833,7 @@ impl<'a> CustomResolver<'a> {
         }
         let tokens = tokenize(raw).ok()?;
         let mut writer = TokenSafeWriter::with_capacity(raw.len());
+        let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
         let mut hit_deferred = false;
         let mut i = 0;
         while i < tokens.len() {
@@ -856,6 +857,7 @@ impl<'a> CustomResolver<'a> {
                         hit_deferred = true;
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                        prev_end = end_off;
                         i = close_idx + 1;
                         continue;
                     }
@@ -926,6 +928,7 @@ impl<'a> CustomResolver<'a> {
                     if writer.len() > MAX_VAR_EXPANDED_BYTES {
                         return None;
                     }
+                    prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                     i = close_idx + 1;
                     continue;
                 }
@@ -1028,13 +1031,17 @@ impl<'a> CustomResolver<'a> {
                 if writer.len() > MAX_VAR_EXPANDED_BYTES {
                     return None;
                 }
+                prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                 i = close_idx + 1;
                 continue;
             }
-            writer.push_literal(
+            let tok_end = tok.span.offset + tok.span.len;
+            writer.push_literal_with_gap(
                 &tok.token,
-                &raw[tok.span.offset..tok.span.offset + tok.span.len],
+                &raw[prev_end..tok.span.offset],
+                &raw[tok.span.offset..tok_end],
             );
+            prev_end = tok_end;
             i += 1;
         }
         Some((writer.into_string(), hit_deferred))

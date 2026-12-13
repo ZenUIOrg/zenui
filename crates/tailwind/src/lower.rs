@@ -27,8 +27,9 @@ use crate::lower_at_rules::{
 use crate::lower_conflicts::{NormalizedConflictRule, detect_class_conflicts_from_rules};
 use crate::lower_selector::{
     MAX_LOWERED_SELECTOR_BYTES, combine_nested_selector, desugar_nested_parent_for_amp,
-    has_top_level_combinator, has_top_level_comma, has_unquoted_double_colon,
-    prune_dead_selector_branches, strip_amp_for_compound, substitute_amp_checked,
+    has_empty_top_level_comma_branch, has_top_level_combinator, has_top_level_comma,
+    has_unquoted_double_colon, prune_dead_selector_branches, strip_amp_for_compound,
+    substitute_amp_checked,
 };
 use crate::order::{
     AstNode, MAX_CUSTOM_UTILITY_AST_DEPTH, MAX_CUSTOM_UTILITY_AST_NODES, Variant, VariantRegistry,
@@ -668,7 +669,12 @@ fn lower_candidate_top_down(
                 } else if st.in_css_nesting {
                     // Tailwind 4.3.5 在 `before:`/`after:` 含外层 `content` 声明后，把其余所有样式规则变体
                     // 与工具内部嵌套规则持续置入 CSS 嵌套块内；每层按 CSS Nesting Level 1 剥离父级含伪元素分支
-                    //（全含伪元素时退化为 `:is()`），并保留中间死选择器供更深层 `:not(&)` 展开。
+                    //（全含伪元素时退化为 `:is()`），并保留中间死选择器供更深层 `:not(&)` 展开；
+                    // 若嵌套选择器自身含空顶层逗号分支（如 `&.a,`），浏览器整条丢弃该嵌套规则。
+                    if has_empty_top_level_comma_branch(&w.selector) {
+                        push_pruned_layer_item(&mut items, &st.at_rules, &w.at_rules);
+                        continue;
+                    }
                     let parent = desugar_nested_parent_for_amp(&st.selector);
                     let desugared = combine_nested_selector(&parent, &w.selector)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
@@ -832,6 +838,10 @@ fn flatten_lower_nodes(
             } => {
                 flush_pending(&mut pending_decls, items, emitted_rules)?;
                 let (combined_sel, combined_pat) = if in_css_nesting {
+                    if has_empty_top_level_comma_branch(nested_sel) {
+                        push_pruned_layer_item(items, at_rules, &[]);
+                        continue;
+                    }
                     let parent = desugar_nested_parent_for_amp(selector);
                     let desugared = combine_nested_selector(&parent, nested_sel)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {

@@ -871,6 +871,7 @@ impl<'a> CustomResolver<'a> {
         let mut max_steps = steps;
         let mut blocking_deps: Vec<CustomPropId> = Vec::new();
         let mut remaining_steps = MAX_SUBST_STEPS;
+        let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
         let mut i = 0;
 
         while i < tokens.len() {
@@ -895,6 +896,7 @@ impl<'a> CustomResolver<'a> {
                         }
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                        prev_end = end_off;
                         i = close_idx + 1;
                         continue;
                     }
@@ -917,6 +919,7 @@ impl<'a> CustomResolver<'a> {
                             });
                         }
                         changed = true;
+                        prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         i = close_idx + 1;
                         continue;
                     }
@@ -929,15 +932,14 @@ impl<'a> CustomResolver<'a> {
                                 });
                             }
                             max_steps = max_steps.max(next_step);
-                            if !fb_raw.is_empty() {
-                                writer.push_substituted(fb_raw);
-                            }
+                            writer.push_substituted(fb_raw);
                             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                                 return Err(ResolveError::EvalDepthExceeded {
                                     property: owner.as_str().to_owned(),
                                 });
                             }
                             changed = true;
+                            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                             i = close_idx + 1;
                             continue;
                         }
@@ -979,6 +981,7 @@ impl<'a> CustomResolver<'a> {
                         }
                         let end_off = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         writer.push_raw_tokens(&raw[tok.span.offset..end_off]);
+                        prev_end = end_off;
                         i = close_idx + 1;
                         continue;
                     }
@@ -999,20 +1002,21 @@ impl<'a> CustomResolver<'a> {
                 }
                 max_steps = max_steps.max(next_step);
                 attr_tainted |= attr_adds_taint;
-                if !rep.is_empty() {
-                    writer.push_substituted(&rep);
-                }
+                writer.push_substituted(&rep);
                 if writer.len() > MAX_VAR_EXPANDED_BYTES {
                     return Err(ResolveError::EvalDepthExceeded {
                         property: owner.as_str().to_owned(),
                     });
                 }
                 changed = true;
+                prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                 i = close_idx + 1;
                 continue;
             }
-            let slice = &raw[tok.span.offset..tok.span.offset + tok.span.len];
-            writer.push_literal(&tok.token, slice);
+            let gap = &raw[prev_end..tok.span.offset];
+            let tok_end = tok.span.offset + tok.span.len;
+            writer.push_literal_with_gap(&tok.token, gap, &raw[tok.span.offset..tok_end]);
+            prev_end = tok_end;
             i += 1;
         }
 

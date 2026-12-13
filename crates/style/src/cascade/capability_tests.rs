@@ -566,12 +566,40 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         Decl::try_from_parsed(&parse_inline_style("--x: 1px + 2px").unwrap()[0]).unwrap();
     let custom_empty = Decl::try_from_parsed(&parse_inline_style("--x:;").unwrap()[0]).unwrap();
     let custom_space = Decl::try_from_parsed(&parse_inline_style("--x: ;").unwrap()[0]).unwrap();
-    assert_eq!(custom_unspaced, custom_commented);
+    assert_ne!(custom_unspaced, custom_commented);
+    assert_ne!(custom_commented, custom_spaced);
     assert_ne!(custom_unspaced, custom_spaced);
     assert_ne!(custom_empty, custom_space);
     assert_eq!(
+        custom_commented.value.author_custom_text().as_deref(),
+        Some("1px/*c*/+2px")
+    );
+    assert_eq!(
+        custom_commented.value.raw_custom_text(),
+        custom_unspaced.value.raw_custom_text()
+    );
+    assert_eq!(
         custom_spaced.value.raw_custom_text().as_deref(),
         Some("1px + 2px")
+    );
+    assert_eq!(
+        zenui_css::lexer::tokenize(&custom_commented.value.raw_custom_text().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>(),
+        zenui_css::lexer::tokenize("1px+2px")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        parse_value(&format!(
+            "calc({})",
+            custom_commented.value.raw_custom_text().unwrap()
+        ))
+        .is_err()
     );
     assert_eq!(
         zenui_css::lexer::tokenize(&custom_unspaced.value.raw_custom_text().unwrap())

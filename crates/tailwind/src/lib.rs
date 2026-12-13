@@ -60,3 +60,6 @@ mod frontend_gate_tests;
 mod frontend_corpus_tests;
 #[cfg(test)]
 mod frontend_tests;
+
+#[cfg(test)]
+mod lower_query_conflict_tests;

@@ -461,6 +461,7 @@ fn substitute_container_vars_and_attrs(
         return StyleSubstOutcome::GuaranteedInvalid;
     };
     let mut writer = TokenSafeWriter::with_capacity(input.len());
+    let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -502,6 +503,7 @@ fn substitute_container_vars_and_attrs(
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return StyleSubstOutcome::BudgetExceeded;
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
@@ -533,11 +535,14 @@ fn substitute_container_vars_and_attrs(
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
                 return StyleSubstOutcome::BudgetExceeded;
             }
+            prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
             i = close_idx + 1;
             continue;
         }
-        let slice = &input[tok.span.offset..tok.span.offset + tok.span.len];
-        writer.push_literal(&tok.token, slice);
+        let gap = &input[prev_end..tok.span.offset];
+        let tok_end = tok.span.offset + tok.span.len;
+        writer.push_literal_with_gap(&tok.token, gap, &input[tok.span.offset..tok_end]);
+        prev_end = tok_end;
         if writer.len() > MAX_VAR_EXPANDED_BYTES {
             return StyleSubstOutcome::BudgetExceeded;
         }
