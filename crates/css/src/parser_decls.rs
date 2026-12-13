@@ -45,6 +45,16 @@ pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
         || msg.contains("nested rules are not allowed")
 }
 
+/// 识别必须在隔离单条目下沉入口中向上传播的资源/深度上限解析错误。
+///
+/// 隔离下沉入口（单条声明、单个选择器、单条 `@property` 注册）彼此有显式边界，
+/// 未闭合注释/字符串/括号只会污染当前候选并由该条目返回丢弃，不能把同批合法候选一并中止；
+/// 仅 `exceeds maximum` 类容量与嵌套深度上限继续作为硬错误返回。
+#[must_use]
+pub fn is_hard_resource_limit_error(err: &ParseError) -> bool {
+    err.message().contains("exceeds maximum")
+}
+
 /// 按 CSS Properties & Values API Level 1 校验 `@property` `syntax` 描述串是否合法。
 ///
 /// 在 `FullCascade` 下用于判定后续无效 `syntax` 描述符（如 `syntax: "<bogus>"`）应被忽略、
@@ -269,13 +279,18 @@ pub(crate) fn parse_declaration_list(
                 }
                 CssToken::LeftBrace => {
                     // 自定义属性、`@property initial-value` 与函数/括号内部（如 `var(--x, {color:red;})`）
-                    // 允许配对 `{ ... }` 块；仅当标准属性在顶层出现 `{` 时按非法嵌套规则拒绝。
-                    if stmt_is_raw || !stack.is_empty() {
+                    // 允许配对 `{ ... }` 块；`FullCascade` 容错块（`@property`/`@keyframes`）按
+                    // CSS Syntax 3 吞掉含顶层 `{ ... }` 的畸形语句并继续恢复其余声明；
+                    // 仅受限/样式块在顶层出现 `{` 时按非法嵌套规则拒绝。
+                    if stmt_is_raw || !stack.is_empty() || mode.is_tolerant_block() {
                         if stack.len() >= MAX_VALUE_DEPTH {
                             return Err(ParseError::new(
                                 "CSS declaration nesting exceeds maximum depth",
                                 tokens[idx].span.offset,
                             ));
+                        }
+                        if !stmt_is_raw && stack.is_empty() {
+                            stmt_malformed = true;
                         }
                         stack.push((DelimKind::Brace, tokens[idx].span.offset));
                     } else {
@@ -606,7 +621,7 @@ fn has_top_level_bang(tokens: &[SpannedToken]) -> bool {
 fn parse_single_ident(raw: &str) -> Result<Option<String>, ParseError> {
     let tokens = match tokenize(raw) {
         Ok(t) => t,
-        Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+        Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
         Err(_) => return Ok(None),
     };
     let trimmed = trim_ws(&tokens);
@@ -646,7 +661,7 @@ pub(crate) fn parse_single_lowered_declaration(
     };
     let val_tokens = match tokenize(value) {
         Ok(t) => t,
-        Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+        Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
         Err(_) => return Ok(None),
     };
     if !validate_isolated_value_tokens(&val_tokens, is_custom)? {
@@ -693,19 +708,19 @@ pub(crate) fn parse_single_lowered_declaration(
     if is_custom {
         match validate_declaration_value_tokens(value_tokens, 0, true) {
             Ok(()) => {}
-            Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+            Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
             Err(_) => return Ok(None),
         }
     }
     let has_full_cascade_subst = tokens_contain_var_or_attr(value_tokens);
     let mut parsed_value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
-        Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+        Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
         Err(_) if is_custom => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
         Err(_) if has_full_cascade_subst => {
             match validate_declaration_value_tokens(value_tokens, 0, true) {
                 Ok(()) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
-                Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+                Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
                 Err(_) => return Ok(None),
             }
         }
@@ -726,7 +741,7 @@ pub(crate) fn parse_single_lowered_declaration(
                     parsed_value =
                         CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens));
                 }
-                Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+                Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
                 Err(_) => return Ok(None),
             }
         } else {
@@ -765,7 +780,7 @@ pub(crate) fn parse_property_descriptors_full_cascade(
         let dp = raw_dp.to_ascii_lowercase();
         let val_tokens = match tokenize(desc_val) {
             Ok(t) => t,
-            Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+            Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
             Err(_) => continue,
         };
         if !validate_isolated_value_tokens(&val_tokens, dp == "initial-value")? {
@@ -776,25 +791,27 @@ pub(crate) fn parse_property_descriptors_full_cascade(
             continue;
         }
         match dp.as_str() {
-            "syntax" => {
-                if let Ok(CssValue::String(ref s)) = parse_value_tokens(trimmed)
-                    && is_valid_property_syntax_string(s)
-                {
+            "syntax" => match parse_value_tokens(trimmed) {
+                Ok(CssValue::String(ref s)) if is_valid_property_syntax_string(s) => {
                     rule.syntax = Some(s.clone());
                 }
-            }
-            "inherits" => {
-                if let Ok(CssValue::Ident(ref kw)) = parse_value_tokens(trimmed) {
+                Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
+                _ => {}
+            },
+            "inherits" => match parse_value_tokens(trimmed) {
+                Ok(CssValue::Ident(ref kw)) => {
                     if kw.eq_ignore_ascii_case("true") {
                         rule.inherits = Some(true);
                     } else if kw.eq_ignore_ascii_case("false") {
                         rule.inherits = Some(false);
                     }
                 }
-            }
+                Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
+                _ => {}
+            },
             "initial-value" => match validate_declaration_value_tokens(trimmed, 0, true) {
                 Ok(()) => rule.initial_value = Some(slice_source(desc_val, trimmed)),
-                Err(err) if is_hard_parse_limit_error(&err) => return Err(err),
+                Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
                 Err(_) => {}
             },
             _ => {}

@@ -1016,12 +1016,34 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
         return false;
     }
     let first = nb[0].to_ascii_lowercase();
-    let last_start = hb.len() - nb.len();
-    for start in 0..=last_start {
-        if hb[start].to_ascii_lowercase() == first
-            && hb[start..start + nb.len()].eq_ignore_ascii_case(nb)
-        {
-            return true;
+    if nb.len() == 1 {
+        return hb.iter().any(|b| b.to_ascii_lowercase() == first);
+    }
+    // 使用 KMP 前缀函数按 ASCII 小写化字节线性匹配，避免最坏 O(N·M) 退化；
+    // `to_ascii_lowercase` 仅映射 0x41..=0x5A，所有非 ASCII UTF-8 字节 (>= 0x80) 原样保留。
+    let mut lps = vec![0usize; nb.len()];
+    let mut len = 0usize;
+    for i in 1..nb.len() {
+        let cur = nb[i].to_ascii_lowercase();
+        while len > 0 && nb[len].to_ascii_lowercase() != cur {
+            len = lps[len - 1];
+        }
+        if nb[len].to_ascii_lowercase() == cur {
+            len += 1;
+            lps[i] = len;
+        }
+    }
+    let mut matched = 0usize;
+    for &b in hb {
+        let cur = b.to_ascii_lowercase();
+        while matched > 0 && nb[matched].to_ascii_lowercase() != cur {
+            matched = lps[matched - 1];
+        }
+        if nb[matched].to_ascii_lowercase() == cur {
+            matched += 1;
+            if matched == nb.len() {
+                return true;
+            }
         }
     }
     false

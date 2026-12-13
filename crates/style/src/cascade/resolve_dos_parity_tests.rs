@@ -1116,3 +1116,30 @@ fn formatting_large_calc_percentages_avoids_math_length_interning() {
         "text-only length-percentage formatting must not intern into global MATH_LENGTHS"
     );
 }
+
+#[test]
+fn ascii_case_insensitive_attr_substring_matches_pathological_needles_linearly() {
+    // 1. 对抗重复前缀 haystack × needle：验证 KMP 线性时间匹配且不误报/漏报。
+    let haystack_miss = "a".repeat(16_384);
+    let needle_miss = format!("{}B", "a".repeat(4_096));
+    let css_miss = format!(r#"[data-x*="{needle_miss}" i] {{ color: red; }}"#);
+    let tr_miss = resolve_one(
+        &css_miss,
+        NodeFacts::new("div").with_attr("data-x", haystack_miss),
+    );
+    assert_eq!(tr_miss.computed_value("color"), "rgb(0, 0, 0)");
+
+    let haystack_hit = format!("{}b", "A".repeat(16_384));
+    let tr_hit = resolve_one(
+        &css_miss,
+        NodeFacts::new("div").with_attr("data-x", haystack_hit),
+    );
+    assert_eq!(tr_hit.computed_value("color"), "rgb(255, 0, 0)");
+
+    // 2. 多字节 UTF-8 + ASCII 混合大小写精确边界匹配。
+    let tr_utf8 = resolve_one(
+        r#"[data-x*="文aBc" i] { color: green; }"#,
+        NodeFacts::new("div").with_attr("data-x", "前缀中文AbC后缀"),
+    );
+    assert_eq!(tr_utf8.computed_value("color"), "rgb(0, 128, 0)");
+}

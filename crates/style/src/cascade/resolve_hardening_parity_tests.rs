@@ -180,7 +180,7 @@ fn binary_attr_dag_dos_terminates_fast_while_small_dag_reuse_succeeds() {
     let facts = Facts::standalone(node);
     let inherited = Inherited::root(&env);
 
-    // 标准属性上的 40 层空叶二元 `attr()` DAG 命中步数上限立即报错，耗时 < 200ms。
+    // 标准属性上的 40 层空叶二元 `attr()` DAG 命中步数上限立即返回 `EvalDepthExceeded`。
     let t0 = Instant::now();
     let std_res = resolve_css_result(
         ".box { content: attr(data-d0 type(*)); }",
@@ -903,4 +903,221 @@ fn text_align_match_parent_transition_delay_alignment_legacy_and_attr_single_tok
             ))
         );
     }
+}
+
+#[test]
+fn multi_layer_transition_rejects_none_atomically_and_preserves_single_layer_and_siblings() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let inherited = Inherited::root(&env);
+
+    // 1. 多层 `transition` 简写任一层出现 `none` 均整体无效：`@supports` 为 false、
+    // 直接展开返回 `None`、级联中完整保留先前的合法 `transition`。
+    for invalid in [
+        "none, opacity 1s",
+        "opacity 1s, none",
+        "all 1s, none 2s",
+        "none, none",
+        "none, 1s",
+        "1s, none",
+    ] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE
+                .evaluate_supports_css(&format!("(transition: {invalid})")),
+            Ok(false),
+            "@supports must reject multi-layer transition `{invalid}`"
+        );
+        let parsed = zenui_css::value::parse_value(invalid).expect("value parses");
+        assert!(
+            super::shorthand::expand_concrete_shorthand(
+                super::property::StandardProperty::Transition,
+                &parsed,
+                CascadeDirection::Ltr,
+            )
+            .is_none(),
+            "expand_concrete_shorthand must atomically reject `{invalid}`"
+        );
+        let tr = resolve_css(
+            &format!(".box {{ transition: opacity 2s; transition: {invalid}; }}"),
+            &facts,
+            &inherited,
+            None,
+            &env,
+        );
+        assert_eq!(tr.computed_value("transition-property"), "opacity");
+        assert_eq!(tr.computed_value("transition-duration"), "2s");
+    }
+
+    // 2. 单层 `transition` 含 `none` 继续合法。
+    for (decl, expected_dur) in [("none", "0s"), ("none 1s", "1s"), ("1s none", "1s")] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(&format!("(transition: {decl})")),
+            Ok(true),
+            "@supports must accept single-layer transition `{decl}`"
+        );
+        let tr = resolve_css(
+            &format!(".box {{ transition: {decl}; }}"),
+            &facts,
+            &inherited,
+            None,
+            &env,
+        );
+        assert_eq!(tr.computed_value("transition-property"), "none");
+        assert_eq!(tr.computed_value("transition-duration"), expected_dur);
+    }
+
+    // 3. `var()` 代换出多层 `none` 触发全部 5 条长手原子 IACVT，不残留部分展开。
+    let tr_iacvt = resolve_css(
+        ".box { transition: opacity 2s 1s linear allow-discrete; --bad: none, opacity 1s; transition: var(--bad); }",
+        &facts,
+        &inherited,
+        None,
+        &env,
+    );
+    assert_eq!(tr_iacvt.computed_value("transition-property"), "all");
+    assert_eq!(tr_iacvt.computed_value("transition-duration"), "0s");
+    assert_eq!(tr_iacvt.computed_value("transition-delay"), "0s");
+    assert_eq!(
+        tr_iacvt.computed_value("transition-timing-function"),
+        "ease"
+    );
+    assert_eq!(tr_iacvt.computed_value("transition-behavior"), "normal");
+
+    // 4. 合法同族简写：多层 `animation: none, spin 1s` 与 `list-style: inside outside`。
+    let tr_sib = resolve_css(
+        ".box { animation: none, spin 1s; list-style: inside outside; }",
+        &facts,
+        &inherited,
+        None,
+        &env,
+    );
+    assert_eq!(tr_sib.computed_value("animation-name"), "none, spin");
+    assert_eq!(tr_sib.computed_value("animation-duration"), "0s, 1s");
+    assert_eq!(tr_sib.computed_value("list-style-position"), "inside");
+    assert_eq!(tr_sib.computed_value("list-style-type"), "outside");
+}
+
+#[test]
+fn clip_path_rect_auto_serializes_zero_percent_and_xywh_clamps_non_negative_calc_dimensions() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let inherited = Inherited::root(&env);
+
+    let cases = [
+        ("rect(auto auto auto auto)", "inset(0%)"),
+        (
+            "rect(auto 2px auto 4px)",
+            "inset(0% calc(100% - 2px) 0% 4px)",
+        ),
+        (
+            "rect(10px auto 30px auto)",
+            "inset(10px 0% calc(100% - 30px))",
+        ),
+        ("rect(auto 10% auto 20%)", "inset(0% 90% 0% 20%)"),
+        (
+            "rect(10px calc(NaN * 1px) 30px 40px)",
+            "inset(10px 100% calc(100% - 30px) 40px)",
+        ),
+        (
+            "xywh(10px 20px calc(-10px) 40px)",
+            "inset(20px calc(100% - 10px) calc(100% - 60px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(-10%) calc(-5px))",
+            "inset(20px calc(100% - 10px) calc(100% - 20px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(NaN * 1px) 40px)",
+            "inset(20px calc(100% - 10px) calc(100% - 60px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(-infinity * 1px) 40px)",
+            "inset(20px calc(100% - 10px) calc(100% - 60px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(infinity * 1px) 40px)",
+            "inset(20px calc(100% - 3.35544e+07px) calc(100% - 60px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(10px - 20%) 40px)",
+            "inset(20px calc(120% - 20px) calc(100% - 60px) 10px)",
+        ),
+        (
+            "xywh(10px 20px calc(-10px - 20%) 40px)",
+            "inset(20px 120% calc(100% - 60px) 10px)",
+        ),
+    ];
+    for (input, expected) in cases {
+        let tr = resolve_css(
+            &format!(".box {{ clip-path: {input}; }}"),
+            &facts,
+            &inherited,
+            None,
+            &env,
+        );
+        assert_eq!(
+            tr.computed_value("clip-path"),
+            expected,
+            "clip-path parity mismatch for `{input}`"
+        );
+    }
+}
+
+#[test]
+fn angle_clamping_matches_blink_across_property_gradients_and_generic_values() {
+    let env = Environment::full_cascade();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
+    let inherited = Inherited::root(&env);
+
+    let css = r#"
+        @property --ang-pos { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+        @property --ang-neg { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+        @property --ang-huge { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+        @property --ang-nan { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+        @property --tf { syntax: "<transform-function>"; inherits: false; initial-value: rotate(0deg); }
+        @property --tl { syntax: "<transform-list>"; inherits: false; initial-value: rotate(0deg); }
+        .box {
+            --ang-pos: calc(infinity * 1deg);
+            --ang-neg: calc(-infinity * 1deg);
+            --ang-huge: 1e20deg;
+            --ang-nan: calc(NaN * 1deg);
+            --tf: rotate(calc(infinity * 1deg));
+            --tl: rotate(calc(-infinity * 1deg)) skewX(1e20deg);
+            background-image: linear-gradient(calc(infinity * 1deg), red, blue);
+            mask-image: conic-gradient(from calc(infinity * 1deg), red calc(-infinity * 1deg), blue 1e20deg);
+            transform: rotate(calc(infinity * 1deg));
+        }
+    "#;
+    let tr = resolve_css(css, &facts, &inherited, None, &env);
+    assert_eq!(tr.computed_value("--ang-pos"), "2.86708e+15deg");
+    assert_eq!(tr.computed_value("--ang-neg"), "-2.86708e+15deg");
+    assert_eq!(tr.computed_value("--ang-huge"), "2.86708e+15deg");
+    assert_eq!(tr.computed_value("--ang-nan"), "0deg");
+    assert_eq!(tr.computed_value("--tf"), "rotate(2.86708e+15deg)");
+    assert_eq!(
+        tr.computed_value("--tl"),
+        "rotate(-2.86708e+15deg) skewX(2.86708e+15deg)"
+    );
+    assert_eq!(
+        tr.computed_value("background-image"),
+        "linear-gradient(2.86708e+15deg, rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        tr.computed_value("mask-image"),
+        "conic-gradient(from 2.86708e+15deg, rgb(255, 0, 0) -2.86708e+15deg, rgb(0, 0, 255) 2.86708e+15deg)"
+    );
+    assert_eq!(tr.computed_value("transform"), "rotate(2.86708e+15deg)");
+
+    // `conic-gradient(from calc(NaN * 1deg), ...)` 夹紧至 `0deg` 后应省略默认 `from 0deg`。
+    let tr_conic_nan = resolve_css(
+        ".box { background-image: conic-gradient(from calc(NaN * 1deg), red, blue); }",
+        &facts,
+        &inherited,
+        None,
+        &env,
+    );
+    assert_eq!(
+        tr_conic_nan.computed_value("background-image"),
+        "conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
 }

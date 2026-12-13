@@ -672,6 +672,7 @@ pub struct SheetBuilder {
     ignore_unknown_standard_props: bool,
     pending_rules: Vec<(u32, u32, CompiledRule)>,
     properties: Vec<CompiledPropertyRule>,
+    latest_unlayered_prop_slot: HashMap<CustomPropId, usize>,
     keyframes: Vec<KeyframesDef>,
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
@@ -696,6 +697,7 @@ impl SheetBuilder {
             ignore_unknown_standard_props: is_full,
             pending_rules: Vec::new(),
             properties: Vec::new(),
+            latest_unlayered_prop_slot: HashMap::new(),
             keyframes: Vec::new(),
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
@@ -863,6 +865,7 @@ impl SheetBuilder {
                     if let Some(prop) =
                         convert_property_rule(&rule, self.ignore_unknown_standard_props)?
                     {
+                        self.latest_unlayered_prop_slot.remove(&prop.name);
                         if self.properties.len() >= max_rules {
                             return Err(SheetParseError::Parse(format!(
                                 "stylesheet exceeds maximum `@property` count ({max_rules})"
@@ -1113,6 +1116,9 @@ impl Sheet {
     }
 
     /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
+    ///
+    /// 每次调用均在静态有界池中分配一个新槽位而不按内容去重；调用方应对同一份
+    /// [`CompiledSheet`] 只驻留一次并复用返回的 `&'static Sheet`。
     ///
     /// # Errors
     ///

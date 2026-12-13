@@ -519,24 +519,33 @@ impl fmt::Debug for AstNode {
 }
 
 impl AstNode {
-    /// 迭代校验 AST 列表的嵌套深度与总节点数是否在安全预算内（O(1) 调用栈）。
+    /// 迭代校验 AST 列表的嵌套深度与总节点数是否在安全预算内（O(1) 调用栈且辅助栈不超过 `max_nodes`）。
     pub(crate) fn within_bounds(nodes: &[Self], max_depth: usize, max_nodes: usize) -> bool {
+        if nodes.len() > max_nodes || (!nodes.is_empty() && max_depth == 0) {
+            return false;
+        }
         let mut stack: Vec<(&Self, usize)> = Vec::with_capacity(nodes.len().min(64));
         for node in nodes {
             stack.push((node, 1));
         }
         let mut visited = 0usize;
         while let Some((node, depth)) = stack.pop() {
-            if depth > max_depth {
-                return false;
-            }
             visited += 1;
-            if visited > max_nodes {
-                return false;
-            }
             match node {
                 Self::Declaration { .. } => {}
                 Self::Rule { nodes, .. } | Self::AtRule { nodes, .. } | Self::AtRoot { nodes } => {
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    if depth >= max_depth {
+                        return false;
+                    }
+                    let remaining = max_nodes
+                        .saturating_sub(visited)
+                        .saturating_sub(stack.len());
+                    if nodes.len() > remaining {
+                        return false;
+                    }
                     for child in nodes {
                         stack.push((child, depth + 1));
                     }

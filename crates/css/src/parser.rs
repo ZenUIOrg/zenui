@@ -14,6 +14,7 @@ use crate::at_rule::{
 use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
 };
+pub use crate::parser_decls::is_hard_resource_limit_error;
 use crate::parser_decls::{
     DeclListMode, is_hard_parse_limit_error, is_raw_decl_start, parse_declaration_list,
     parse_property_block, parse_property_descriptors_full_cascade as parse_property_descs_impl,
@@ -465,6 +466,9 @@ fn parse_rule_list(
                 }
                 "keyframes" => {
                     let Some(block) = block else {
+                        if profile == SelectorProfile::FullCascade {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@keyframes` must have a `{ … }` block",
                             at_offset,
@@ -487,6 +491,9 @@ fn parse_rule_list(
                                     | "revert"
                                     | "revert-layer"
                             ) {
+                                if profile == SelectorProfile::FullCascade {
+                                    continue;
+                                }
                                 return Err(ParseError::new(
                                     format!(
                                         "reserved keyword `{n}` cannot be used as an unquoted `@keyframes` name"
@@ -503,6 +510,9 @@ fn parse_rule_list(
                             },
                         ] if !n.is_empty() => n.as_str(),
                         _ => {
+                            if profile == SelectorProfile::FullCascade {
+                                continue;
+                            }
                             return Err(ParseError::new(
                                 "`@keyframes` requires a single identifier or string name",
                                 at_offset,

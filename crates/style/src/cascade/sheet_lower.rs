@@ -9,25 +9,18 @@ use zenui_css::at_rule::{
     MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, parse_container_query,
     parse_media_query_list, parse_supports_condition,
 };
-use zenui_css::lexer::ParseError;
 use zenui_css::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedRule, ParsedSheet, RuleCondition,
-    parse_property_descriptors_full_cascade, parse_single_layer_name,
+    is_hard_resource_limit_error, parse_property_descriptors_full_cascade, parse_single_layer_name,
     parse_single_lowered_declaration,
 };
 use zenui_css::selector::parse_selector_list;
 
+use super::super::CapabilityStatus;
 use super::{
-    CapabilityProfile, CompiledPropertyRule, CompiledRule, SheetBuilder, SheetParseError,
-    convert_property_rule,
+    CapabilityError, CapabilityProfile, CompiledPropertyRule, CompiledRule, SheetBuilder,
+    SheetParseError, convert_property_rule,
 };
-
-fn is_hard_parse_limit_error(err: &ParseError) -> bool {
-    let msg = err.message();
-    msg.contains("exceeds maximum")
-        || msg.contains("unterminated")
-        || msg.contains("nested rules are not allowed")
-}
 
 impl SheetBuilder {
     /// 结构化追加一条由前端下沉的样式规则，返回实际通过校验并写入样式表的声明索引列表。
@@ -50,9 +43,10 @@ impl SheetBuilder {
         decls: &[(String, String, bool)],
         label: Option<&str>,
     ) -> Result<Vec<usize>, SheetParseError> {
+        let is_current = self.matrix.profile() == CapabilityProfile::Current;
         let parsed_sel = match parse_selector_list(selector, self.selector_profile) {
             Ok(sel) => sel,
-            Err(err) if is_hard_parse_limit_error(&err) => {
+            Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                 return Err(SheetParseError::Parse(err.to_string()));
             }
             Err(_) => return Ok(Vec::new()),
@@ -79,12 +73,12 @@ impl SheetBuilder {
             let trimmed_params = raw_params.trim();
             match trimmed_name.as_str() {
                 "@media" => {
-                    if trimmed_params.is_empty() {
+                    if !is_current && trimmed_params.is_empty() {
                         continue;
                     }
                     let mq = match parse_media_query_list(trimmed_params, self.selector_profile) {
                         Ok(mq) => mq,
-                        Err(err) if is_hard_parse_limit_error(&err) => {
+                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
                         Err(_) => return Ok(Vec::new()),
@@ -94,13 +88,13 @@ impl SheetBuilder {
                     doc_conds.push(cond);
                 }
                 "@supports" => {
-                    if trimmed_params.is_empty() {
+                    if !is_current && trimmed_params.is_empty() {
                         return Ok(Vec::new());
                     }
                     let sup = match parse_supports_condition(trimmed_params, self.selector_profile)
                     {
                         Ok(sup) => sup,
-                        Err(err) if is_hard_parse_limit_error(&err) => {
+                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
                         Err(_) => return Ok(Vec::new()),
@@ -110,12 +104,12 @@ impl SheetBuilder {
                     doc_conds.push(cond);
                 }
                 "@container" => {
-                    if trimmed_params.is_empty() {
+                    if !is_current && trimmed_params.is_empty() {
                         return Ok(Vec::new());
                     }
                     let cq = match parse_container_query(trimmed_params, self.selector_profile) {
                         Ok(cq) => cq,
-                        Err(err) if is_hard_parse_limit_error(&err) => {
+                        Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
                         Err(_) => return Ok(Vec::new()),
@@ -124,18 +118,32 @@ impl SheetBuilder {
                 }
                 "@starting-style" => {
                     if !trimmed_params.is_empty() {
+                        if is_current {
+                            return Err(SheetParseError::Parse(
+                                "`@starting-style` does not take a prelude".to_owned(),
+                            ));
+                        }
                         return Ok(Vec::new());
                     }
                     all_conds.push(Arc::new(RuleCondition::StartingStyle));
                 }
                 "@layer" => {
+                    if is_current {
+                        return Err(SheetParseError::Capability(CapabilityError::new(
+                            "@layer",
+                            CapabilityStatus::Unsupported {
+                                reason: "`@layer` cascade layers require the full cascade profile",
+                                suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                            },
+                        )));
+                    }
                     let seg = match parse_single_layer_name(trimmed_params) {
                         Ok(Some(name)) => name,
                         Ok(None) => {
                             anon_seq += 1;
                             format!("(anonymous#b{batch_id}_{anon_seq})")
                         }
-                        Err(err) if is_hard_parse_limit_error(&err) => {
+                        Err(err) if is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
                         Err(_) => return Ok(Vec::new()),
@@ -159,7 +167,18 @@ impl SheetBuilder {
                     });
                     layer_path = Some(qualified);
                 }
-                _ => return Ok(Vec::new()),
+                _ => {
+                    if is_current {
+                        return Err(SheetParseError::Capability(CapabilityError::new(
+                            trimmed_name,
+                            CapabilityStatus::Unsupported {
+                                reason: "at-rule is not supported under `CapabilityMatrix::CURRENT`",
+                                suggestion: "use `@media`, `@container`, `@supports`, or `@starting-style` under `CapabilityMatrix::CURRENT`",
+                            },
+                        )));
+                    }
+                    return Ok(Vec::new());
+                }
             }
         }
 
@@ -284,16 +303,25 @@ impl SheetBuilder {
             }
         }
         if let Some(prop) = convert_property_rule(&rule, self.ignore_unknown_standard_props)? {
-            if self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
-                return Err(SheetParseError::Parse(format!(
-                    "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
-                )));
+            // 仅在语义与初始值校验全部通过后再按属性名就地更新无层槽位：
+            // 后续无效重复 `@property` 绝不覆盖先前有效注册，而合法重复注册保持 O(1) 槽位复用。
+            let prop_name = prop.name;
+            if let Some(&slot) = self.latest_unlayered_prop_slot.get(&prop_name) {
+                self.properties[slot].prop = prop;
+            } else {
+                if self.properties.len() >= MAX_PARSED_RULES_PER_SHEET {
+                    return Err(SheetParseError::Parse(format!(
+                        "stylesheet exceeds maximum `@property` count ({MAX_PARSED_RULES_PER_SHEET})"
+                    )));
+                }
+                let slot = self.properties.len();
+                self.properties.push(CompiledPropertyRule {
+                    prop,
+                    conditions: Arc::from([]),
+                    layer: None,
+                });
+                self.latest_unlayered_prop_slot.insert(prop_name, slot);
             }
-            self.properties.push(CompiledPropertyRule {
-                prop,
-                conditions: Arc::from([]),
-                layer: None,
-            });
         }
         Ok(self)
     }

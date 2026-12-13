@@ -262,3 +262,142 @@ fn property_full_cascade_preserves_substitution_descriptors_and_recovers_malform
         .is_err()
     );
 }
+
+#[test]
+fn full_cascade_recovers_balanced_braces_in_property_and_keyframes_and_bounds_depth() {
+    // 1. `@property` 内顶层配对 `{ ... }` 语句在 `FullCascade` 下按 `;` 边界丢弃，不中止整张样式表。
+    let sheet = parse_stylesheet(
+        r#"
+            @property --p1 { syntax: "<color>"; inherits: false; initial-value: red; foo: { bar: 1; }; }
+            @property --p2 { syntax: "<color>"; inherits: false; initial-value: red; .nested { color: blue; } }
+            @property --p5 { syntax: "<color>"; inherits: false; foo: { bar: 1; }; initial-value: green; }
+            @property --p6 { syntax: "<color>"; .nested { syntax: "<length>"; } inherits: false; initial-value: purple; }
+            @property --p8 { syntax: "<color>"; inherits: false; initial-value: red; foo: { bar: 1; } initial-value: yellow; }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade recovers balanced brace statements inside @property");
+    let props: Vec<(&str, Option<&str>)> = sheet
+        .rules
+        .iter()
+        .filter_map(|r| match r {
+            ParsedRule::Property { rule, .. } => {
+                Some((rule.name.as_str(), rule.initial_value.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+    // `--p6` 缺少 `}` 后的 `;`，`inherits: false;` 随 `.nested { ... }` 一并被吃掉导致注册失效；
+    // `--p8` 同理将 `initial-value: yellow;` 随 `foo: { ... }` 吃掉，保留先前有效 `red`。
+    assert_eq!(
+        props,
+        vec![
+            ("--p1", Some("red")),
+            ("--p2", Some("red")),
+            ("--p5", Some("green")),
+            ("--p8", Some("red")),
+        ]
+    );
+
+    // 2. `@keyframes` 停点块内的配对 `{ ... }` 语句同样按分号边界恢复。
+    let kf_sheet = parse_stylesheet(
+        r#"
+            @keyframes kf1 { from { opacity: 0; foo: { bar: 1; }; color: blue; } to { opacity: 1; } }
+            @keyframes kf2 { from { opacity: 0; .nested { color: red; } color: blue; } }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("FullCascade recovers balanced brace statements inside @keyframes");
+    assert_eq!(kf_sheet.rules.len(), 2);
+    let stop0_props = |idx: usize| -> Vec<&str> {
+        let ParsedRule::Keyframes { rule, .. } = &kf_sheet.rules[idx] else {
+            panic!("expected keyframes rule at {idx}");
+        };
+        rule.stops[0]
+            .declarations
+            .iter()
+            .map(|(p, _, _)| p.as_str())
+            .collect()
+    };
+    assert_eq!(stop0_props(0), vec!["opacity", "color"]);
+    assert_eq!(stop0_props(1), vec!["opacity"]);
+
+    // 3. 超过 `MAX_VALUE_DEPTH` 的深层 `{ ... }` 嵌套在容错块内仍触发硬深度上限报错。
+    let deep = format!(
+        r#"@property --deep {{ syntax: "<color>"; inherits: false; initial-value: red; foo: {}{}; }}"#,
+        "{".repeat(70),
+        "}".repeat(70)
+    );
+    let err = parse_stylesheet(&deep, SelectorProfile::FullCascade).unwrap_err();
+    assert!(
+        err.message().contains("exceeds maximum"),
+        "expected hard nesting depth error, got {err}"
+    );
+
+    // 4. `Restricted` 档仍严格拒绝声明块内的 `{ ... }`。
+    assert!(
+        parse_stylesheet(
+            r#"@property --p { syntax: "<color>"; inherits: false; initial-value: red; foo: { bar: 1; }; }"#,
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_stylesheet(
+            "@keyframes kf1 { from { opacity: 0; foo: { bar: 1; }; } }",
+            SelectorProfile::Restricted,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn full_cascade_recovers_malformed_keyframes_headers_and_trailing_garbage() {
+    let malformed = [
+        "@keyframes { from { opacity: 0; } }",
+        "@keyframes 123 { from { opacity: 0; } }",
+        "@keyframes a b { from { opacity: 0; } }",
+        "@keyframes none { from { opacity: 0; } }",
+        "@keyframes initial { from { opacity: 0; } }",
+        r#"@keyframes "" { from { opacity: 0; } }"#,
+        "@keyframes ;",
+        "@keyframes foo;",
+    ];
+    for header in malformed {
+        let css = format!("{header} .ok {{ color: green; }}");
+        let parsed = parse_stylesheet(&css, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade should recover past `{header}`: {e}"));
+        assert_eq!(
+            parsed.rules.len(),
+            1,
+            "malformed `{header}` should be dropped leaving only `.ok`"
+        );
+        assert!(matches!(parsed.rules[0], ParsedRule::Style { .. }));
+
+        assert!(
+            parse_stylesheet(&css, SelectorProfile::Restricted).is_err(),
+            "Restricted profile must still reject `{header}`"
+        );
+    }
+
+    // 带引号的 `"none"` 与带尾部垃圾的 `kf5` 均在 `FullCascade` 下保留合法停点及后续规则。
+    let sheet = parse_stylesheet(
+        r#"
+            @keyframes "none" { from { opacity: 0; } }
+            @keyframes kf5 { from { opacity: 0; } trailing garbage }
+            .ok { color: green; }
+        "#,
+        SelectorProfile::FullCascade,
+    )
+    .expect("quoted none keyframes and trailing garbage recovery");
+    assert_eq!(sheet.rules.len(), 3);
+    let ParsedRule::Keyframes { rule: quoted, .. } = &sheet.rules[0] else {
+        panic!("expected quoted keyframes");
+    };
+    assert_eq!(quoted.name, "none");
+    let ParsedRule::Keyframes { rule: kf5, .. } = &sheet.rules[1] else {
+        panic!("expected kf5 keyframes");
+    };
+    assert_eq!(kf5.stops.len(), 1);
+    assert!(matches!(sheet.rules[2], ParsedRule::Style { .. }));
+}

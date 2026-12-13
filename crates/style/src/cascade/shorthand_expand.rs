@@ -611,8 +611,9 @@ pub(crate) fn expand_transition_shorthand(
     let mut timings = Vec::with_capacity(layers.len());
     let mut delays = Vec::with_capacity(layers.len());
     let mut behaviors = Vec::with_capacity(layers.len());
+    let allow_none = layers.len() == 1;
     for layer in layers {
-        let (p, d, t, dl, b) = parse_single_transition(&space_items(layer))?;
+        let (p, d, t, dl, b) = parse_single_transition(&space_items(layer), allow_none)?;
         props.push(p);
         durs.push(d);
         timings.push(t);
@@ -630,6 +631,7 @@ pub(crate) fn expand_transition_shorthand(
 
 fn parse_single_transition(
     items: &[CssValue],
+    allow_none: bool,
 ) -> Option<(CssValue, CssValue, CssValue, CssValue, CssValue)> {
     if items.is_empty() {
         return None;
@@ -698,7 +700,12 @@ fn parse_single_transition(
                 seen_behavior = true;
                 behavior = item.clone();
             }
-            _ if super::value::extract_custom_ident_excluding(item, &[]).is_some() => {
+            _ if super::value::extract_custom_ident_excluding(
+                item,
+                if allow_none { &[] } else { &["none"] },
+            )
+            .is_some() =>
+            {
                 if seen_prop {
                     return None;
                 }
@@ -924,11 +931,9 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
     for item in items {
         match item {
             CssValue::Ident(s)
-                if s.eq_ignore_ascii_case("inside") || s.eq_ignore_ascii_case("outside") =>
+                if !seen_pos
+                    && (s.eq_ignore_ascii_case("inside") || s.eq_ignore_ascii_case("outside")) =>
             {
-                if seen_pos {
-                    return None;
-                }
                 seen_pos = true;
                 pos = item.clone();
             }

@@ -814,3 +814,169 @@ fn lowered_declarations_isolate_comment_hidden_braces_prevent_rule_injection_and
         lowered_conflict.conflicts
     );
 }
+
+#[test]
+fn lower_candidates_recovers_unterminated_theme_comment_preserves_valid_hoisted_property_and_bounds_ast_stack()
+ {
+    let env = tailwind_theme_env(Environment::full_cascade());
+
+    // 1. 含未闭合注释/字符串/url/括号的任意值或变体候选仅丢弃坏候选，同批合法 `p-4` 完整存活。
+    for bad in [
+        "[color:theme(x,/*a)_theme(--spacing,c(*/))]",
+        "[color:/*unterminated]",
+        "[color:\"unterminated]",
+        "[color:url(abc]",
+        "[color:rgb(1_2_3]",
+        "[@media_(min-width:/*)]:p-4",
+    ] {
+        let mut ds = DesignSystem::new();
+        let lowered = ds
+            .lower_candidates(&[bad, "p-4"])
+            .unwrap_or_else(|e| panic!("unterminated candidate `{bad}` must not abort batch: {e}"));
+        let layers = StyleLayers {
+            utilities: &[&lowered.sheet],
+            ..StyleLayers::EMPTY
+        };
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("p-4")),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            tr.computed_value("padding-top"),
+            "16px",
+            "p-4 must survive alongside malformed `{bad}`"
+        );
+    }
+
+    // 2. 提升 `@property` 先验后覆写：后续无效重复注册绝不擦除先前有效注册，有效重复注册 O(1) 原位更新。
+    let mut ds_prop = DesignSystem::new();
+    ds_prop.register_static_utility(
+        "prop-valid-then-invalid",
+        vec![
+            AstNode::at_root(vec![
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-color",
+                    vec![
+                        AstNode::decl("syntax", "\"<color>\""),
+                        AstNode::decl("inherits", "false"),
+                        AstNode::decl("initial-value", "rgb(255, 0, 0)"),
+                    ],
+                ),
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-color",
+                    vec![
+                        AstNode::decl("syntax", "\"<bogus>\""),
+                        AstNode::decl("inherits", "false"),
+                        AstNode::decl("initial-value", "rgb(0, 0, 255)"),
+                    ],
+                ),
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-color",
+                    vec![
+                        AstNode::decl("syntax", "\"<color>\""),
+                        AstNode::decl("initial-value", "rgb(0, 128, 0)"),
+                    ],
+                ),
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-color",
+                    vec![
+                        AstNode::decl("syntax", "\"<color>\""),
+                        AstNode::decl("inherits", "false"),
+                        AstNode::decl("initial-value", "not-a-color"),
+                    ],
+                ),
+            ]),
+            AstNode::decl("color", "var(--tw-probe-color)"),
+        ],
+    );
+    let lowered_keep = ds_prop
+        .lower_candidates(&["prop-valid-then-invalid"])
+        .expect("hoisted invalid duplicate must not abort");
+    assert_eq!(lowered_keep.sheet.property_count(), 1);
+    let tr_keep = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&lowered_keep.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("div").with_class("prop-valid-then-invalid")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_keep.computed_value("color"), "rgb(255, 0, 0)");
+
+    // 有效重复提升按最后一次有效注册覆盖，且不重复膨胀 `property_count()`。
+    let mut ds_override = DesignSystem::new();
+    ds_override.register_static_utility(
+        "prop-valid-twice",
+        vec![
+            AstNode::at_root(vec![
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-override",
+                    vec![
+                        AstNode::decl("syntax", "\"<color>\""),
+                        AstNode::decl("inherits", "false"),
+                        AstNode::decl("initial-value", "rgb(255, 0, 0)"),
+                    ],
+                ),
+                AstNode::at_rule(
+                    "@property",
+                    "--tw-probe-override",
+                    vec![
+                        AstNode::decl("syntax", "\"<color>\""),
+                        AstNode::decl("inherits", "false"),
+                        AstNode::decl("initial-value", "rgb(0, 0, 255)"),
+                    ],
+                ),
+            ]),
+            AstNode::decl("color", "var(--tw-probe-override)"),
+        ],
+    );
+    let lowered_over = ds_override.lower_candidates(&["prop-valid-twice"]).unwrap();
+    assert_eq!(lowered_over.sheet.property_count(), 1);
+    let tr_over = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&lowered_over.sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("div").with_class("prop-valid-twice")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_over.computed_value("color"), "rgb(0, 0, 255)");
+
+    // 3. `AstNode::within_bounds` 在压栈前即拦截超宽兄弟与超深子树，辅助栈不超预算。
+    let mut ds_wide = DesignSystem::new();
+    let wide_children: Vec<AstNode> = (0..5_000)
+        .map(|i| AstNode::decl(format!("--k{i}"), "1"))
+        .collect();
+    assert!(!AstNode::within_bounds(&wide_children, 64, 4_096));
+    assert!(!AstNode::within_bounds(
+        &[AstNode::rule("&", vec![AstNode::decl("color", "red")])],
+        1,
+        16,
+    ));
+    assert!(AstNode::within_bounds(
+        &[AstNode::rule("&", vec![AstNode::decl("color", "red")])],
+        2,
+        2,
+    ));
+    ds_wide.register_static_utility("wide-dos", vec![AstNode::rule("&", wide_children)]);
+    let err_wide = ds_wide.lower_candidates(&["wide-dos"]).unwrap_err();
+    assert!(
+        err_wide.to_string().contains("exceeds AST depth"),
+        "expected AST node budget error for wide-dos, got {err_wide}"
+    );
+}

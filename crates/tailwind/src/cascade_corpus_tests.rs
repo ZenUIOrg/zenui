@@ -593,7 +593,7 @@ fn normalize_ws(s: &str) -> String {
             }
             continue;
         }
-        if ch.is_whitespace() {
+        if ch.is_ascii_whitespace() {
             if !out.is_empty() {
                 pending_ws = true;
             }
@@ -1041,6 +1041,11 @@ fn all_614_tailwind_corpus_entries_match_chrome_158_and_are_permutation_invarian
                     .get(prop)
                     .map(|pt| pt.matched.iter().map(String::as_str).collect())
                     .unwrap_or_default();
+                if actual_matched_set != matched_set {
+                    failures.push(format!(
+                        "{id} [{prop}] multi-winner matched set mismatch: expected {matched_set:?}, got {actual_matched_set:?}"
+                    ));
+                }
                 let pivotal_writers: Vec<String> = pivotal
                     .into_iter()
                     .filter(|c| {

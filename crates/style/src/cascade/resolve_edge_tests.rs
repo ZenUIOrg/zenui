@@ -1114,7 +1114,7 @@ fn standalone_root_dir_full_cascade_supports_and_selector_dos_bounds() {
     )
     .unwrap();
     let start = Instant::now();
-    let _ = resolve_full_with_sheets(
+    let tr_root = resolve_full_with_sheets(
         &[],
         &[],
         &[&dos_sheet],
@@ -1124,7 +1124,7 @@ fn standalone_root_dir_full_cascade_supports_and_selector_dos_bounds() {
         None,
         &env,
     );
-    let _ = resolve_full_with_sheets(
+    let tr_leaf = resolve_full_with_sheets(
         &[],
         &[],
         &[&dos_sheet],
@@ -1134,6 +1134,9 @@ fn standalone_root_dir_full_cascade_supports_and_selector_dos_bounds() {
         None,
         &env,
     );
+    // 确定性 fail-closed 语义断言：树中无 `<span>`，预算内未误匹配；同时保底时间界限防止退化。
+    assert_eq!(tr_root.computed_value("color"), "rgb(0, 0, 0)");
+    assert_eq!(tr_leaf.computed_value("padding-top"), "0px");
     assert!(
         start.elapsed().as_secs() < 5,
         "pathological deep tree selector matching exceeded budget"

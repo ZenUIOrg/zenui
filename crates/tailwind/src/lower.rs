@@ -271,8 +271,6 @@ struct FlattenedCssRule {
 /// 单次下沉允许产出的 CSS 规则总上限（防止跨大量候选与变体分支线性放大耗尽内存）。
 const MAX_LOWERED_RULES_TOTAL: usize = 65_536;
 
-type HoistedPropertyList = Vec<(String, Vec<(String, String)>)>;
-
 fn lower_ordered_emissions(
     ordered: &[OrderedEmission],
     injected_flags: &[bool],
@@ -281,21 +279,13 @@ fn lower_ordered_emissions(
     theme: &ThemeLookup,
 ) -> Result<(CompiledSheet, Vec<NormalizedConflictRule>), SheetParseError> {
     let mut builder = SheetBuilder::for_lowered_rules();
-    let mut hoisted_properties: HoistedPropertyList = Vec::new();
-    let mut hoisted_positions: HashMap<String, usize> = HashMap::new();
     let mut conflict_rules: Vec<NormalizedConflictRule> = Vec::new();
     let mut next_rule_order = 0u32;
 
     for (emission_idx, emission) in ordered.iter().enumerate() {
         let injected_content = injected_flags.get(emission_idx).copied().unwrap_or(false);
         let mut strip_once = injected_content;
-        let base_nodes = convert_ast_nodes(
-            &emission.nodes,
-            &mut strip_once,
-            &mut hoisted_properties,
-            &mut hoisted_positions,
-            0,
-        )?;
+        let base_nodes = convert_ast_nodes(&emission.nodes, &mut strip_once, &mut builder, 0)?;
         let snap = thresholds.get(&emission.raw);
         let base_selector = format!(".{}", css_escape_ident(&emission.raw));
         let flat_rules = lower_candidate_top_down(
@@ -360,18 +350,13 @@ fn lower_ordered_emissions(
         }
     }
 
-    for (prop_name, descriptors) in hoisted_properties {
-        builder.push_lowered_property(&prop_name, &descriptors)?;
-    }
-
     Ok((builder.build(), conflict_rules))
 }
 
 fn convert_ast_nodes(
     nodes: &[AstNode],
     strip_injected_content: &mut bool,
-    hoisted_props: &mut HoistedPropertyList,
-    hoisted_positions: &mut HashMap<String, usize>,
+    builder: &mut SheetBuilder,
     depth: usize,
 ) -> Result<Vec<LowerNode>, SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
@@ -407,20 +392,15 @@ fn convert_ast_nodes(
             AstNode::Declaration { value: None, .. } => {}
             AstNode::AtRoot { nodes: root_nodes } => {
                 for rn in root_nodes {
-                    collect_hoisted_at_root(rn, hoisted_props, hoisted_positions, depth + 1)?;
+                    collect_hoisted_at_root(rn, builder, depth + 1)?;
                 }
             }
             AstNode::Rule {
                 selector,
                 nodes: nested_nodes,
             } => {
-                let children = convert_ast_nodes(
-                    nested_nodes,
-                    strip_injected_content,
-                    hoisted_props,
-                    hoisted_positions,
-                    depth + 1,
-                )?;
+                let children =
+                    convert_ast_nodes(nested_nodes, strip_injected_content, builder, depth + 1)?;
                 out.push(LowerNode::Rule {
                     selector: selector.clone(),
                     children,
@@ -431,13 +411,8 @@ fn convert_ast_nodes(
                 params,
                 nodes: nested_nodes,
             } => {
-                let children = convert_ast_nodes(
-                    nested_nodes,
-                    strip_injected_content,
-                    hoisted_props,
-                    hoisted_positions,
-                    depth + 1,
-                )?;
+                let children =
+                    convert_ast_nodes(nested_nodes, strip_injected_content, builder, depth + 1)?;
                 out.push(LowerNode::AtRule {
                     name: name.clone(),
                     params: params.clone(),
@@ -1178,8 +1153,7 @@ fn apply_not_compound(
 
 fn collect_hoisted_at_root(
     node: &AstNode,
-    hoisted_props: &mut HoistedPropertyList,
-    hoisted_positions: &mut HashMap<String, usize>,
+    builder: &mut SheetBuilder,
     depth: usize,
 ) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
@@ -1193,7 +1167,7 @@ fn collect_hoisted_at_root(
             params,
             nodes,
         } if name.eq_ignore_ascii_case("@property") => {
-            let prop_name = params.trim().to_owned();
+            let prop_name = params.trim();
             let mut descriptors: Vec<(String, String)> = Vec::new();
             for decl in nodes {
                 if let AstNode::Declaration {
@@ -1205,17 +1179,13 @@ fn collect_hoisted_at_root(
                     descriptors.push((property.clone(), val.clone()));
                 }
             }
-            if let Some(&idx) = hoisted_positions.get(&prop_name) {
-                hoisted_props[idx].1 = descriptors;
-            } else {
-                let idx = hoisted_props.len();
-                hoisted_positions.insert(prop_name.clone(), idx);
-                hoisted_props.push((prop_name, descriptors));
-            }
+            // 流式送入 `SheetBuilder::push_lowered_property`，确保先完成语义与初始值校验再决定是否覆盖，
+            // 从而使后续非法重复 `@property` 绝不擦除先前已注册的有效自定义属性。
+            builder.push_lowered_property(prop_name, &descriptors)?;
         }
         AstNode::AtRoot { nodes } => {
             for child in nodes {
-                collect_hoisted_at_root(child, hoisted_props, hoisted_positions, depth + 1)?;
+                collect_hoisted_at_root(child, builder, depth + 1)?;
             }
         }
         _ => {}

@@ -760,8 +760,17 @@ impl CapabilityMatrix {
                 selector,
                 declarations,
                 conditions,
-                ..
+                layer,
             } => {
+                if layer.is_some() {
+                    return Err(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    ));
+                }
                 for cond in conditions.iter() {
                     check_rule_condition(cond.as_ref())?;
                 }
@@ -804,8 +813,19 @@ impl CapabilityMatrix {
                 ))
             }
             ParsedRule::Property {
-                rule, conditions, ..
+                rule,
+                conditions,
+                layer,
             } => {
+                if layer.is_some() {
+                    return Err(CapabilityError::new(
+                        "@layer",
+                        CapabilityStatus::Unsupported {
+                            reason: "`@layer` cascade layers require the full cascade profile",
+                            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                        },
+                    ));
+                }
                 for cond in conditions.iter() {
                     check_rule_condition(cond)?;
                 }
@@ -843,6 +863,15 @@ impl CapabilityMatrix {
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
+        }
+        if !sheet.layer_decls.is_empty() || !sheet.layer_order.is_empty() {
+            return Err(CapabilityError::new(
+                "@layer",
+                CapabilityStatus::Unsupported {
+                    reason: "`@layer` cascade layers require the full cascade profile",
+                    suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+                },
+            ));
         }
         for rule in &sheet.rules {
             self.check_rule(rule)?;

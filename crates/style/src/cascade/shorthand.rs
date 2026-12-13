@@ -351,12 +351,6 @@ pub(crate) fn shorthand_targets(
 ) -> Vec<StandardProperty> {
     use StandardProperty as P;
     let is_rtl = dir == CascadeDirection::Rtl;
-    let inline_pair = if is_rtl {
-        [P::PaddingRight, P::PaddingLeft]
-    } else {
-        [P::PaddingLeft, P::PaddingRight]
-    };
-    let _ = inline_pair;
     match prop {
         P::All => StandardProperty::ALL
             .iter()

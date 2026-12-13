@@ -5,9 +5,9 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, clamp_css_percent, css_clamp_f64, eval_angle_percentage_qty,
-    eval_css_qty, eval_length_px, format_css_number, format_css_px, format_length_percentage,
-    format_px_percent_text,
+    CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
+    eval_angle_percentage_qty, eval_css_qty, eval_length_px, format_css_number, format_css_px,
+    format_length_percentage, format_px_percent_text,
 };
 use super::capability_calc::{is_resolution_unit, space_items};
 use super::capability_images::{
@@ -359,7 +359,9 @@ fn format_gradient_prelude(
                         CssValue::Number(n) if *n == 0.0 => "0deg".to_owned(),
                         CssValue::Dimension { .. } | CssValue::Calc(_) => {
                             match eval_css_qty(item, ctx) {
-                                Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+                                Some(EvalQty::Deg(d)) => {
+                                    format!("{}deg", format_css_number(clamp_css_angle_deg(d)))
+                                }
                                 Some(EvalQty::Px(px)) => format_css_px(px),
                                 Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
                                 _ => serialize_css_value_raw(item).to_ascii_lowercase(),
@@ -386,7 +388,7 @@ fn format_gradient_prelude(
                 let deg = match ang {
                     CssValue::Number(n) if *n == 0.0 => Some(0.0),
                     _ => match eval_css_qty(ang, ctx) {
-                        Some(EvalQty::Deg(d)) => Some(d),
+                        Some(EvalQty::Deg(d)) => Some(clamp_css_angle_deg(d)),
                         _ => None,
                     },
                 };
@@ -474,7 +476,7 @@ fn format_gradient_prelude(
 fn format_gradient_stop_pos(pos: &CssValue, ctx: &CalcContext, is_conic: bool) -> Option<String> {
     if is_conic {
         match eval_angle_percentage_qty(pos, ctx)? {
-            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
+            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(clamp_css_angle_deg(d)))),
             EvalQty::Percent(p) => Some(format!("{}%", format_css_number(p))),
             _ => None,
         }

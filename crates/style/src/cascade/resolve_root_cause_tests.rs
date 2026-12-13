@@ -438,7 +438,7 @@ fn two_phase_custom_props_chains_cycles_text_scale_and_light_dark() {
         "#,
         &env,
     );
-    assert_eq!(tr_tf.computed_value("--tf"), "translatex(40px)");
+    assert_eq!(tr_tf.computed_value("--tf"), "translateX(40px)");
 
     // 8. `ThemeVars` 回退同样遵守 `@property` 类型校验，且支持 `ThemeVars` 内部别名链。
     let mut theme = ThemeVars::new();

@@ -10,8 +10,8 @@ use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, clamp_css_percent, css_saturate_i32, eval_css_qty, eval_length_px,
-    format_css_number, format_css_px, format_px_percent_text,
+    CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_saturate_i32, eval_css_qty,
+    eval_length_px, format_css_number, format_css_px, format_px_percent_text,
 };
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
@@ -24,6 +24,7 @@ use super::capability_images::{is_full_cascade_image_value, is_image_value, is_u
 use super::capability_values::as_custom_ident_lower;
 use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::property::PropertyId;
+use super::resolve_apply_eval::canonical_transform_fn_name;
 use super::resolve_current_color::{
     collapse_light_dark_ast, css_value_contains_current_color,
     format_color_preserving_current_color,
@@ -1146,7 +1147,9 @@ fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Op
             let formatted = match arg {
                 CssValue::Dimension { .. } | CssValue::Calc(_) => match eval_css_qty(arg, calc) {
                     Some(EvalQty::Px(px)) => format_css_px(px),
-                    Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+                    Some(EvalQty::Deg(d)) => {
+                        format!("{}deg", format_css_number(clamp_css_angle_deg(d)))
+                    }
                     Some(EvalQty::Percent(p)) => {
                         format!("{}%", format_css_number(clamp_css_percent(p, false)))
                     }
@@ -1159,7 +1162,8 @@ fn format_transform_value_with_lengths(val: &CssValue, calc: &CalcContext) -> Op
             };
             fmt_args.push(formatted);
         }
-        parts.push(format!("{name}({})", fmt_args.join(", ")));
+        let canon = canonical_transform_fn_name(name);
+        parts.push(format!("{canon}({})", fmt_args.join(", ")));
     }
     Some(parts.join(" "))
 }
@@ -1323,7 +1327,7 @@ fn format_validated_leaf_syntax(
             _ => None,
         },
         PropertySyntax::Angle => match eval_css_qty(val, calc)? {
-            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(d))),
+            EvalQty::Deg(d) => Some(format!("{}deg", format_css_number(clamp_css_angle_deg(d)))),
             _ => None,
         },
         PropertySyntax::Time => match eval_css_qty(val, calc)? {

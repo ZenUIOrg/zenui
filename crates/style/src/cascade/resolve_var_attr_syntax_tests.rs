@@ -742,3 +742,146 @@ fn property_syntax_deep_trees_do_not_overflow_stack() {
     drop(union_clone);
     drop(union);
 }
+
+#[test]
+fn push_lowered_rule_enforces_current_capability_matrix_for_layer_at_rules_and_selectors() {
+    let color_red = vec![("color".to_owned(), "red".to_owned(), false)];
+
+    // 1. `CapabilityMatrix::CURRENT` 下 `@layer`（含匿名层与不成立 `@supports` 内的 `@layer`）必须返回 `Err`。
+    for at_rules in [
+        vec![("@layer".to_owned(), "foo".to_owned())],
+        vec![("@layer".to_owned(), String::new())],
+        vec![
+            (
+                "@supports".to_owned(),
+                "(backdrop-filter: blur(8px))".to_owned(),
+            ),
+            ("@layer".to_owned(), "foo".to_owned()),
+        ],
+        vec![("@scope".to_owned(), "(.card)".to_owned())],
+        vec![("@media".to_owned(), "(aspect-ratio > 1)".to_owned())],
+        vec![("@starting-style".to_owned(), "extra".to_owned())],
+    ] {
+        let mut cur = super::SheetBuilder::new(CapabilityMatrix::CURRENT);
+        assert!(
+            cur.push_lowered_rule(0, ".a", &at_rules, &color_red, None)
+                .is_err(),
+            "CURRENT capability matrix must reject at-rules {at_rules:?}"
+        );
+    }
+
+    // 2. 受限选择器（HTML 标签名、`:lang(en)`）在 `CURRENT` 下必须报错而非静默丢弃。
+    for sel in ["div", ":lang(en)"] {
+        let mut cur = super::SheetBuilder::new(CapabilityMatrix::CURRENT);
+        assert!(
+            cur.push_lowered_rule(0, sel, &[], &color_red, None)
+                .is_err(),
+            "CURRENT capability matrix must reject restricted selector `{sel}`"
+        );
+    }
+
+    // 3. `FULL_CASCADE` 正常接受 `@layer` 并静默剪枝未知 `@scope`。
+    let mut full = super::SheetBuilder::new(CapabilityMatrix::FULL_CASCADE);
+    let kept = full
+        .push_lowered_rule(
+            0,
+            ".a",
+            &[("@layer".to_owned(), "foo".to_owned())],
+            &color_red,
+            None,
+        )
+        .expect("FULL_CASCADE accepts @layer");
+    assert_eq!(kept, vec![0]);
+    let pruned = full
+        .push_lowered_rule(
+            1,
+            ".b",
+            &[("@scope".to_owned(), "(.card)".to_owned())],
+            &color_red,
+            None,
+        )
+        .expect("FULL_CASCADE prunes unsupported @scope");
+    assert!(pruned.is_empty());
+}
+
+#[test]
+fn isolated_lowered_rule_and_property_recover_unterminated_delimiters_while_keeping_depth_caps() {
+    let mut builder = super::SheetBuilder::for_lowered_rules();
+
+    // 1. 隔离规则中的未闭合注释/字符串/括号仅丢弃该条畸形声明，同条规则的合法声明继续存活。
+    let kept = builder
+        .push_lowered_rule(
+            0,
+            ".ok",
+            &[],
+            &[
+                ("color".to_owned(), "/*unterminated".to_owned(), false),
+                ("content".to_owned(), "\"unterminated".to_owned(), false),
+                ("background".to_owned(), "url(abc".to_owned(), false),
+                ("width".to_owned(), "calc(10px".to_owned(), false),
+                ("padding-top".to_owned(), "12px".to_owned(), false),
+            ],
+            None,
+        )
+        .expect("unterminated delimiters in isolated decls must not abort batch");
+    assert_eq!(kept, vec![4]);
+
+    // 2. 选择器与 at-rule 参数中的未闭合分隔符仅丢弃该规则。
+    assert!(
+        builder
+            .push_lowered_rule(
+                1,
+                ".a[data-x=\"unterminated",
+                &[],
+                &[("color".to_owned(), "red".to_owned(), false)],
+                None,
+            )
+            .expect("unterminated selector recovers")
+            .is_empty()
+    );
+    assert!(
+        builder
+            .push_lowered_rule(
+                2,
+                ".a",
+                &[("@media".to_owned(), "(min-width: /*".to_owned())],
+                &[("color".to_owned(), "red".to_owned(), false)],
+                None,
+            )
+            .expect("unterminated @media recovers")
+            .is_empty()
+    );
+
+    // 3. `@property` 描述符中的未闭合分隔符仅丢弃坏描述符，合法注册不受波及。
+    builder
+        .push_lowered_property(
+            "--good",
+            &[
+                ("syntax".to_owned(), "\"<color>\"".to_owned()),
+                ("inherits".to_owned(), "false".to_owned()),
+                ("initial-value".to_owned(), "red".to_owned()),
+                ("initial-value".to_owned(), "/*unterminated".to_owned()),
+            ],
+        )
+        .expect("unterminated @property descriptor recovers");
+    let sheet = builder.build();
+    assert_eq!(sheet.rule_count(), 1);
+    assert_eq!(sheet.property_count(), 1);
+
+    // 4. 真实资源/嵌套深度硬上限（> MAX_VALUE_DEPTH）仍返回 `Err`。
+    let mut deep_builder = super::SheetBuilder::for_lowered_rules();
+    let deep_val = format!("{}1px{}", "(".repeat(70), ")".repeat(70));
+    let err = deep_builder
+        .push_lowered_rule(
+            0,
+            ".ok",
+            &[],
+            &[("width".to_owned(), deep_val, false)],
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum"),
+        "expected hard nesting depth error, got {err}"
+    );
+}

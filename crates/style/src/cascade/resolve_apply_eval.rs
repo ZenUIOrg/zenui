@@ -5,10 +5,10 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, clamp_css_percent, css_clamp_f64, css_clamp_non_neg_unbounded,
-    css_saturate_i32, eval_angle_deg_f64, eval_css_qty, eval_length_px, eval_px_percent_lp,
-    format_css_number, format_css_px, format_length_percentage, format_px_percent_text,
-    make_percent_lp,
+    CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
+    css_clamp_non_neg_unbounded, css_saturate_i32, eval_angle_deg_f64, eval_css_qty,
+    eval_length_px, eval_px_percent_lp, format_css_number, format_css_px, format_length_percentage,
+    format_px_percent_text, make_percent_lp,
 };
 use super::color_eval::ColorEvalCtx;
 use super::computed::{
@@ -1297,7 +1297,7 @@ pub(crate) fn eval_animation_iteration_count(
     Some(parts.join(", "))
 }
 
-fn canonical_transform_fn_name(name: &str) -> &str {
+pub(crate) fn canonical_transform_fn_name(name: &str) -> &str {
     match name.to_ascii_lowercase().as_str() {
         "translatex" => "translateX",
         "translatey" => "translateY",
@@ -1321,7 +1321,7 @@ pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> 
             Some(EvalQty::Percent(p)) => format!("{}%", format_css_number(p)),
             Some(EvalQty::PxPercent { px, pct }) => format_px_percent_text(px, pct, false),
             Some(EvalQty::DeferredMath(node)) => node.to_css_string(),
-            Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(d)),
+            Some(EvalQty::Deg(d)) => format!("{}deg", format_css_number(clamp_css_angle_deg(d))),
             Some(EvalQty::Number(n)) => format_css_number(n),
             _ => serialize_css_value_raw(value),
         },

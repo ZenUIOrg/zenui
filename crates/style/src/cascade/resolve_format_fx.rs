@@ -8,7 +8,7 @@
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, eval_angle_deg_f64, eval_css_qty, format_css_number,
+    CalcContext, EvalQty, clamp_css_percent, eval_angle_deg_f64, eval_css_qty, format_css_number,
     format_px_percent_text,
 };
 use super::resolve_apply_bg::format_single_bg_position_axis;
@@ -308,13 +308,43 @@ fn format_round_clause(round_items: &[CssValue], ctx: &CalcContext) -> Option<St
     }
 }
 
-fn extract_linear_px_pct(value: &CssValue, ctx: &CalcContext) -> Option<(f64, f64)> {
+fn clamp_linear_px(px: f64, non_negative: bool) -> f64 {
+    let max_px = f64::from(super::types::MAX_CSS_PX_VALUE);
+    let clamped = if px.is_nan() {
+        0.0
+    } else if px.is_infinite() {
+        if px.is_sign_positive() {
+            max_px
+        } else {
+            -max_px
+        }
+    } else {
+        px.clamp(-max_px, max_px)
+    };
+    if non_negative {
+        clamped.max(0.0)
+    } else {
+        clamped
+    }
+}
+
+fn extract_linear_px_pct(
+    value: &CssValue,
+    ctx: &CalcContext,
+    non_negative: bool,
+) -> Option<(f64, f64)> {
     let is_calc = matches!(value, CssValue::Calc(_));
     match eval_css_qty(value, ctx)? {
-        EvalQty::Px(px) => Some((px, 0.0)),
+        EvalQty::Px(px) => Some((clamp_linear_px(px, non_negative), 0.0)),
         EvalQty::Number(0.0) if !is_calc => Some((0.0, 0.0)),
-        EvalQty::Percent(pct) => Some((0.0, pct)),
-        EvalQty::PxPercent { px, pct } => Some((px, pct)),
+        EvalQty::Percent(pct) => Some((0.0, clamp_css_percent(pct, non_negative))),
+        EvalQty::PxPercent { px, pct } => {
+            if px.is_nan() || pct.is_nan() {
+                return Some((0.0, 0.0));
+            }
+            // 混合 `px + %` 在计算值阶段保持未钳制的线性表达式，仅将各分量饱和至有限边界。
+            Some((clamp_linear_px(px, false), clamp_css_percent(pct, false)))
+        }
         _ => None,
     }
 }
@@ -374,11 +404,13 @@ fn format_basic_shape_fn(name: &str, args: &[CssValue], ctx: &CalcContext) -> St
             }
             let mut parts: Vec<String> = geom_vals
                 .iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(idx, v)| {
                     if let CssValue::Ident(s) = v {
                         s.to_ascii_lowercase()
                     } else {
-                        format_lp_text(v, ctx, false)
+                        let non_neg = lower == "xywh" && idx >= 2;
+                        format_lp_text(v, ctx, non_neg)
                             .unwrap_or_else(|| format_value_with_lengths(v, ctx))
                     }
                 })
@@ -531,10 +563,10 @@ fn compute_rect_or_xywh_to_inset(
     ctx: &CalcContext,
 ) -> Option<Vec<String>> {
     if kind == "xywh" {
-        let (x_px, x_pct) = extract_linear_px_pct(&geom[0], ctx)?;
-        let (y_px, y_pct) = extract_linear_px_pct(&geom[1], ctx)?;
-        let (w_px, w_pct) = extract_linear_px_pct(&geom[2], ctx)?;
-        let (h_px, h_pct) = extract_linear_px_pct(&geom[3], ctx)?;
+        let (x_px, x_pct) = extract_linear_px_pct(&geom[0], ctx, false)?;
+        let (y_px, y_pct) = extract_linear_px_pct(&geom[1], ctx, false)?;
+        let (w_px, w_pct) = extract_linear_px_pct(&geom[2], ctx, true)?;
+        let (h_px, h_pct) = extract_linear_px_pct(&geom[3], ctx, true)?;
         let top = format_lp_text(&geom[1], ctx, false)?;
         let right = format_px_percent_text(-(x_px + w_px), 100.0 - (x_pct + w_pct), false);
         let bottom = format_px_percent_text(-(y_px + h_px), 100.0 - (y_pct + h_pct), false);
@@ -544,24 +576,24 @@ fn compute_rect_or_xywh_to_inset(
         let is_auto =
             |v: &CssValue| matches!(v, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto"));
         let top = if is_auto(&geom[0]) {
-            "0px".to_owned()
+            "0%".to_owned()
         } else {
             format_lp_text(&geom[0], ctx, false)?
         };
         let right = if is_auto(&geom[1]) {
-            "0px".to_owned()
+            "0%".to_owned()
         } else {
-            let (r_px, r_pct) = extract_linear_px_pct(&geom[1], ctx)?;
+            let (r_px, r_pct) = extract_linear_px_pct(&geom[1], ctx, false)?;
             format_px_percent_text(-r_px, 100.0 - r_pct, false)
         };
         let bottom = if is_auto(&geom[2]) {
-            "0px".to_owned()
+            "0%".to_owned()
         } else {
-            let (b_px, b_pct) = extract_linear_px_pct(&geom[2], ctx)?;
+            let (b_px, b_pct) = extract_linear_px_pct(&geom[2], ctx, false)?;
             format_px_percent_text(-b_px, 100.0 - b_pct, false)
         };
         let left = if is_auto(&geom[3]) {
-            "0px".to_owned()
+            "0%".to_owned()
         } else {
             format_lp_text(&geom[3], ctx, false)?
         };
