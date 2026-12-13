@@ -86,7 +86,7 @@ fn is_valid_flex_basis(v: &CssValue, allow_unitless_zero: bool) -> bool {
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => allow_unitless_zero && *n == 0.0,
-        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.is_length_percentage()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
             "auto" | "content" | "min-content" | "max-content" | "fit-content"
@@ -108,7 +108,7 @@ pub(super) fn is_length_or_pct_val(v: &CssValue) -> bool {
         CssValue::Dimension { value, unit } => value.is_finite() && is_length_unit(unit),
         CssValue::Percentage(p) => p.is_finite(),
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.is_length_percentage()),
         _ => false,
     }
 }
@@ -120,7 +120,7 @@ pub(super) fn is_non_neg_length_or_pct_val(v: &CssValue) -> bool {
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.is_length_percentage()),
         _ => false,
     }
 }

@@ -200,6 +200,19 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let inline_ll = layer_table.inline_logical_layer();
     let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
     for (order, decl) in lowered_inline {
+        if let PropertyId::Standard(std_prop) = decl.property
+            && !matches!(decl.value, super::value::Value::Wide(_))
+        {
+            let css_val = decl.value.to_css_value();
+            let raw_opt = decl.value.raw_var_text();
+            if !super::decl_validate::is_valid_full_cascade_decl(
+                std_prop,
+                &css_val,
+                raw_opt.as_deref(),
+            ) {
+                continue;
+            }
+        }
         let importance = if decl.important {
             Importance::Important
         } else {

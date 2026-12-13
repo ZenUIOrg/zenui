@@ -5,7 +5,7 @@ use std::sync::Arc;
 use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_f64, eval_angle_deg, eval_css_qty, eval_length_px,
+    CalcContext, EvalQty, css_clamp_f64, eval_angle_deg_f64, eval_css_qty, eval_length_px,
     format_css_number, format_css_px,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
@@ -296,7 +296,7 @@ pub(crate) fn eval_filter_list(
                     "hue-rotate(0deg)".to_owned()
                 } else if args.len() == 1 {
                     let arg = &args[0];
-                    let deg = eval_angle_deg(arg, ctx, true)?.to_f64_deg();
+                    let deg = eval_angle_deg_f64(arg, ctx, true)?;
                     format!("hue-rotate({}deg)", format_css_number(deg))
                 } else {
                     return None;

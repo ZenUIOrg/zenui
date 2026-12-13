@@ -714,7 +714,7 @@ fn eval_custom_attr_fallback(
         } => Ok(CustomInnerAttr::Resolved {
             // W3C / Chrome 158 规则：回退仅展开出空白/空串（如 `var(--empty)`）且回退自身无字面记号、
             // 未继承污点时不施加 `attr()` 污点；若回退含字面记号（含尾部/中间空白）或非空记号则施加污点。
-            attr_tainted: !text.trim().is_empty() || emitted_literal || attr_tainted,
+            attr_tainted: !text.trim_ascii().is_empty() || emitted_literal || attr_tainted,
             value: text,
         }),
         CustomInnerSub::MissingTheme(m) => Ok(CustomInnerAttr::MissingTheme(m)),
@@ -1184,10 +1184,10 @@ pub(crate) fn has_attr_tainted_url(text: &str, tainted_spans: &[(usize, usize)])
                 if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") =>
             {
                 let end_idx = find_matching_paren(&tokens, i).unwrap_or(tokens.len() - 1);
-                if tokens[i..=end_idx]
-                    .iter()
-                    .any(|t| span_overlaps_any(t.span, tainted_spans))
-                {
+                if tokens[i..=end_idx].iter().any(|t| {
+                    !matches!(t.token, CssToken::Whitespace)
+                        && span_overlaps_any(t.span, tainted_spans)
+                }) {
                     return true;
                 }
             }

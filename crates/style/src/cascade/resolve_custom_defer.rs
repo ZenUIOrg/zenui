@@ -41,8 +41,8 @@ impl<'a> CustomResolver<'a> {
             Some(init) if def.syntax != PropertySyntax::Universal => {
                 match self.validate_typed_initial(&def.syntax, init) {
                     Some(norm) => ThemeResolved::Valid {
-                        value: norm.clone(),
-                        deferred_raw: norm,
+                        value: norm,
+                        deferred_raw: None,
                         deferred_flags: 0,
                         font_size_unscaled: None,
                         attr_tainted: false,
@@ -52,7 +52,7 @@ impl<'a> CustomResolver<'a> {
             }
             Some(init) => ThemeResolved::Valid {
                 value: init.clone(),
-                deferred_raw: init.clone(),
+                deferred_raw: None,
                 deferred_flags: 0,
                 font_size_unscaled: None,
                 attr_tainted: false,
@@ -88,7 +88,7 @@ impl<'a> CustomResolver<'a> {
         &self,
         id: CustomPropId,
         raw: String,
-        deferred_raw: String,
+        deferred_raw: Option<String>,
         fs_raw: Option<String>,
         dep_flags: u8,
         attr_tainted: bool,
@@ -128,15 +128,18 @@ impl<'a> CustomResolver<'a> {
                 Some(norm) => {
                     let font_size_unscaled =
                         self.compute_theme_font_size_unscaled(&norm, fs_raw, Some(d));
-                    let next_deferred_raw = if self_flags != 0 && dep_flags == 0 {
-                        expanded
+                    let total_flags = dep_flags | self_flags;
+                    let next_deferred_raw = if total_flags == 0 {
+                        None
+                    } else if self_flags != 0 && dep_flags == 0 {
+                        Some(expanded)
                     } else {
-                        deferred_raw
+                        deferred_raw.or(Some(expanded))
                     };
                     ThemeResolved::Valid {
                         value: norm,
                         deferred_raw: next_deferred_raw,
-                        deferred_flags: dep_flags | self_flags,
+                        deferred_flags: total_flags,
                         font_size_unscaled,
                         attr_tainted,
                     }
@@ -147,7 +150,7 @@ impl<'a> CustomResolver<'a> {
         let font_size_unscaled = self.compute_theme_font_size_unscaled(&expanded, fs_raw, None);
         ThemeResolved::Valid {
             value: expanded,
-            deferred_raw,
+            deferred_raw: if dep_flags == 0 { None } else { deferred_raw },
             deferred_flags: dep_flags,
             font_size_unscaled,
             attr_tainted,
@@ -169,21 +172,42 @@ impl<'a> CustomResolver<'a> {
         }
     }
 
-    fn ensure_theme_resolved(&mut self) {
+    fn ensure_theme_resolved(&mut self) -> Result<(), ResolveError> {
         if self.resolved_theme.is_some() {
-            return;
+            return Ok(());
         }
-        self.resolved_theme = Some(self.compute_resolved_theme(None, None));
+        self.resolved_theme = Some(self.compute_resolved_theme(None, None)?);
+        Ok(())
     }
 
     /// 一次性按 O(V + E) 拓扑就绪队列 + Tarjan SCC 求值纯主题层（仅读 `env.theme_vars` 与 `prop_defs`，
-    /// 绝不混入元素局部声明或非根祖先的 `inherited.custom_props`）。
+    /// 绝不混入元素局部声明或非根祖先的 `inherited.custom_props`），并强制受控于单元素自定义属性总字节预算。
     fn compute_resolved_theme(
         &self,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
-    ) -> BTreeMap<CustomPropId, ThemeResolved> {
+    ) -> Result<BTreeMap<CustomPropId, ThemeResolved>, ResolveError> {
         let mut slots: BTreeMap<CustomPropId, ThemeSlot> = BTreeMap::new();
+        let mut total_theme_bytes = 0usize;
+        let insert_theme_slot = |slots: &mut BTreeMap<CustomPropId, ThemeSlot>,
+                                 total_bytes: &mut usize,
+                                 id: CustomPropId,
+                                 slot: ThemeSlot|
+         -> Result<(), ResolveError> {
+            let new_bytes = slot.byte_len();
+            let old_bytes = slots.get(&id).map_or(0, ThemeSlot::byte_len);
+            let updated = total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            if updated > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES {
+                return Err(ResolveError::EvalDepthExceeded {
+                    property: id.as_str().to_owned(),
+                });
+            }
+            *total_bytes = updated;
+            slots.insert(id, slot);
+            Ok(())
+        };
         let mut pending_set: BTreeSet<CustomPropId> = BTreeSet::new();
         let mut theme_revert_depth: BTreeMap<CustomPropId, usize> = BTreeMap::new();
 
@@ -191,40 +215,59 @@ impl<'a> CustomResolver<'a> {
         for (id, raw) in self.env.theme_vars.iter() {
             if self.theme_cycle_broken.contains(&id) {
                 let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
-                slots.insert(id, ThemeSlot::Done(done));
+                insert_theme_slot(
+                    &mut slots,
+                    &mut total_theme_bytes,
+                    id,
+                    ThemeSlot::Done(done),
+                )?;
                 continue;
             }
             let Some(pre) = self.unwind_theme_attr_and_revert(id, raw, &mut theme_revert_depth)
             else {
                 let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
-                slots.insert(id, ThemeSlot::Done(done));
+                insert_theme_slot(
+                    &mut slots,
+                    &mut total_theme_bytes,
+                    id,
+                    ThemeSlot::Done(done),
+                )?;
                 continue;
             };
             if !has_real_var_or_attr_token(&pre) {
+                let fs_raw = track_fs.then(|| pre.clone());
                 let done = self.finalize_theme_slot_value(
                     id,
-                    pre.clone(),
-                    pre.clone(),
-                    track_fs.then_some(pre),
+                    pre,
+                    None,
+                    fs_raw,
                     0,
                     false,
                     override_calc,
                     override_color,
                 );
-                slots.insert(id, ThemeSlot::Done(done));
+                insert_theme_slot(
+                    &mut slots,
+                    &mut total_theme_bytes,
+                    id,
+                    ThemeSlot::Done(done),
+                )?;
             } else {
                 pending_set.insert(id);
-                slots.insert(
+                let fs_raw = track_fs.then(|| pre.clone());
+                insert_theme_slot(
+                    &mut slots,
+                    &mut total_theme_bytes,
                     id,
                     ThemeSlot::Pending {
-                        raw: pre.clone(),
-                        deferred_raw: pre.clone(),
-                        fs_raw: track_fs.then_some(pre),
+                        raw: pre,
+                        deferred_raw: None,
+                        fs_raw,
                         deferred_flags: 0,
                         steps: 0,
                         attr_tainted: false,
                     },
-                );
+                )?;
             }
         }
 
@@ -332,7 +375,7 @@ impl<'a> CustomResolver<'a> {
                 };
                 match reduce_theme_slot_once(
                     &raw,
-                    &deferred_raw,
+                    deferred_raw.as_deref(),
                     fs_raw.as_deref(),
                     deferred_flags,
                     steps,
@@ -342,7 +385,7 @@ impl<'a> CustomResolver<'a> {
                     self,
                 ) {
                     ThemeStepOutcome::Next(next_pending @ ThemeSlot::Pending { .. }) => {
-                        slots.insert(id, next_pending);
+                        insert_theme_slot(&mut slots, &mut total_theme_bytes, id, next_pending)?;
                         enqueue_or_wait(
                             id,
                             &slots,
@@ -374,7 +417,12 @@ impl<'a> CustomResolver<'a> {
                                 ) else {
                                     let done =
                                         self.finalize_theme_failure(id, ThemeResolved::Invalid);
-                                    slots.insert(id, ThemeSlot::Done(done));
+                                    insert_theme_slot(
+                                        &mut slots,
+                                        &mut total_theme_bytes,
+                                        id,
+                                        ThemeSlot::Done(done),
+                                    )?;
                                     wake_completed(
                                         id,
                                         &mut pending_set,
@@ -386,17 +434,20 @@ impl<'a> CustomResolver<'a> {
                                     continue;
                                 };
                                 if has_real_var_or_attr_token(&next_fb) {
-                                    slots.insert(
+                                    let fs_raw = track_fs.then(|| next_fb.clone());
+                                    insert_theme_slot(
+                                        &mut slots,
+                                        &mut total_theme_bytes,
                                         id,
                                         ThemeSlot::Pending {
-                                            raw: next_fb.clone(),
-                                            deferred_raw: next_fb.clone(),
-                                            fs_raw: track_fs.then_some(next_fb),
+                                            raw: next_fb,
+                                            deferred_raw: None,
+                                            fs_raw,
                                             deferred_flags: 0,
                                             steps: 0,
                                             attr_tainted: false,
                                         },
-                                    );
+                                    )?;
                                     enqueue_or_wait(
                                         id,
                                         &slots,
@@ -408,17 +459,23 @@ impl<'a> CustomResolver<'a> {
                                     );
                                     continue;
                                 }
+                                let fs_raw = track_fs.then(|| next_fb.clone());
                                 let done = self.finalize_theme_slot_value(
                                     id,
-                                    next_fb.clone(),
-                                    next_fb.clone(),
-                                    track_fs.then_some(next_fb),
+                                    next_fb,
+                                    None,
+                                    fs_raw,
                                     0,
                                     false,
                                     override_calc,
                                     override_color,
                                 );
-                                slots.insert(id, ThemeSlot::Done(done));
+                                insert_theme_slot(
+                                    &mut slots,
+                                    &mut total_theme_bytes,
+                                    id,
+                                    ThemeSlot::Done(done),
+                                )?;
                                 wake_completed(
                                     id,
                                     &mut pending_set,
@@ -440,7 +497,12 @@ impl<'a> CustomResolver<'a> {
                             override_calc,
                             override_color,
                         );
-                        slots.insert(id, ThemeSlot::Done(done));
+                        insert_theme_slot(
+                            &mut slots,
+                            &mut total_theme_bytes,
+                            id,
+                            ThemeSlot::Done(done),
+                        )?;
                         wake_completed(
                             id,
                             &mut pending_set,
@@ -452,7 +514,12 @@ impl<'a> CustomResolver<'a> {
                     }
                     ThemeStepOutcome::Next(ThemeSlot::Done(failed)) => {
                         let done = self.finalize_theme_failure(id, failed);
-                        slots.insert(id, ThemeSlot::Done(done));
+                        insert_theme_slot(
+                            &mut slots,
+                            &mut total_theme_bytes,
+                            id,
+                            ThemeSlot::Done(done),
+                        )?;
                         wake_completed(
                             id,
                             &mut pending_set,
@@ -473,7 +540,12 @@ impl<'a> CustomResolver<'a> {
                         if pending_deps == 0 {
                             // 进度守卫：纯主题归约若无进展且无任何活跃 Pending 依赖，立即收敛失效并唤醒下游。
                             let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
-                            slots.insert(id, ThemeSlot::Done(done));
+                            insert_theme_slot(
+                                &mut slots,
+                                &mut total_theme_bytes,
+                                id,
+                                ThemeSlot::Done(done),
+                            )?;
                             wake_completed(
                                 id,
                                 &mut pending_set,
@@ -515,7 +587,12 @@ impl<'a> CustomResolver<'a> {
             if cyclic.is_empty() {
                 for id in rem_pending {
                     let done = self.finalize_theme_failure(id, ThemeResolved::Invalid);
-                    slots.insert(id, ThemeSlot::Done(done));
+                    insert_theme_slot(
+                        &mut slots,
+                        &mut total_theme_bytes,
+                        id,
+                        ThemeSlot::Done(done),
+                    )?;
                     pending_set.remove(&id);
                 }
                 break;
@@ -523,7 +600,12 @@ impl<'a> CustomResolver<'a> {
             for node_idx in cyclic {
                 let cid = rem_pending[node_idx];
                 let done = self.finalize_theme_failure(cid, ThemeResolved::Invalid);
-                slots.insert(cid, ThemeSlot::Done(done));
+                insert_theme_slot(
+                    &mut slots,
+                    &mut total_theme_bytes,
+                    cid,
+                    ThemeSlot::Done(done),
+                )?;
                 wake_completed(
                     cid,
                     &mut pending_set,
@@ -535,13 +617,13 @@ impl<'a> CustomResolver<'a> {
             }
         }
 
-        slots
+        Ok(slots
             .into_iter()
             .filter_map(|(id, slot)| match slot {
                 ThemeSlot::Done(entry) => Some((id, entry)),
                 ThemeSlot::Pending { .. } => None,
             })
-            .collect()
+            .collect())
     }
 
     fn refresh_resolved_theme_if_needed(
@@ -549,7 +631,7 @@ impl<'a> CustomResolver<'a> {
         roots: &BTreeSet<CustomPropId>,
         calc: &CalcContext,
         color_ctx: &ColorEvalCtx,
-    ) {
+    ) -> Result<(), ResolveError> {
         if self.resolved_theme.is_some()
             && roots.iter().any(|id| {
                 self.winning_source_raw
@@ -557,8 +639,9 @@ impl<'a> CustomResolver<'a> {
                     .is_some_and(|s| s.from_theme)
             })
         {
-            self.resolved_theme = Some(self.compute_resolved_theme(Some(calc), Some(color_ctx)));
+            self.resolved_theme = Some(self.compute_resolved_theme(Some(calc), Some(color_ctx))?);
         }
+        Ok(())
     }
 
     /// 统一从纯主题层表读取 `ThemeVars` 条目并完成延迟队列（`light-dark()` / `em` / `lh` / 根 `rlh`）
@@ -569,15 +652,15 @@ impl<'a> CustomResolver<'a> {
         def: Option<&RegisteredProperty>,
         override_calc: Option<&CalcContext>,
         override_color: Option<&ColorEvalCtx>,
-    ) -> CustomPropValue {
+    ) -> Result<CustomPropValue, ResolveError> {
         self.clear_deferred(root_id);
-        self.ensure_theme_resolved();
+        self.ensure_theme_resolved()?;
         let entry = self
             .resolved_theme
             .as_ref()
             .and_then(|m| m.get(&root_id))
             .cloned();
-        match entry {
+        Ok(match entry {
             Some(ThemeResolved::Valid {
                 value,
                 deferred_raw,
@@ -594,8 +677,9 @@ impl<'a> CustomResolver<'a> {
                     self.font_size_custom_unscaled.remove(&root_id);
                 }
                 if deferred_flags == 0 {
-                    return CustomPropValue::Valid(value);
+                    return Ok(CustomPropValue::Valid(value));
                 }
+                let deferred_raw = deferred_raw.unwrap_or_else(|| value.clone());
                 if has_real_var_or_attr_token(&deferred_raw) {
                     if (deferred_flags & DEFER_COLOR_SCHEME) != 0 {
                         self.deferred_color_scheme.insert(root_id);
@@ -613,7 +697,7 @@ impl<'a> CustomResolver<'a> {
                             base_attr_tainted: attr_tainted,
                         },
                     );
-                    return CustomPropValue::Valid(value);
+                    return Ok(CustomPropValue::Valid(value));
                 }
                 let (val, failed) = self.finalize_raw_value(
                     root_id,
@@ -623,7 +707,7 @@ impl<'a> CustomResolver<'a> {
                     override_color,
                     true,
                     attr_tainted,
-                );
+                )?;
                 if !failed
                     && (self.deferred_color_scheme.contains(&root_id)
                         || self.deferred_font_rel.contains(&root_id)
@@ -660,7 +744,7 @@ impl<'a> CustomResolver<'a> {
                     CustomPropValue::GuaranteedInvalid
                 }
             }
-        }
+        })
     }
 
     /// Pass 5a 后按元素生效 `color-scheme` 最终求值含 `light-dark()` 的注册属性并重算全部下游链。
@@ -673,7 +757,7 @@ impl<'a> CustomResolver<'a> {
         if roots.is_empty() {
             return Ok(());
         }
-        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx);
+        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx)?;
         self.re_reduce_dirty_set(&roots, calc, color_ctx, true)
     }
 
@@ -1121,7 +1205,7 @@ impl<'a> CustomResolver<'a> {
             } else if from_theme {
                 self.resolve_initial_value(id, def.as_ref())
             } else {
-                self.resolve_unset_value(id, def.as_ref(), Some(calc), Some(color_ctx))
+                self.resolve_unset_value(id, def.as_ref(), Some(calc), Some(color_ctx))?
             };
             self.insert_state_unchecked(id, SlotState::Done(fb));
         }
@@ -1141,7 +1225,7 @@ impl<'a> CustomResolver<'a> {
         if roots.is_empty() {
             return Ok(());
         }
-        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx);
+        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx)?;
         self.re_reduce_dirty_set(&roots, calc, color_ctx, true)
     }
 
@@ -1156,7 +1240,7 @@ impl<'a> CustomResolver<'a> {
         if roots.is_empty() {
             return Ok(());
         }
-        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx);
+        self.refresh_resolved_theme_if_needed(&roots, calc, color_ctx)?;
         self.re_reduce_dirty_set(&roots, calc, color_ctx, true)
     }
 

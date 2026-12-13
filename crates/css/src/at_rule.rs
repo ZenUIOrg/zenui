@@ -264,15 +264,21 @@ pub struct KeyframesRule {
     pub stops: Vec<KeyframeStop>,
 }
 
+/// 单条 `@media` 逗号分隔查询列表允许的最大媒体查询条目数，防止超长 `@media` 前奏放大内存。
+pub const MAX_MEDIA_QUERIES_PER_LIST: usize = 64;
+
 /// 解析 `@keyframes` 规则体并施加停点数、单停点偏移数与总声明数上限，防止多偏移声明放大 OOM。
 pub(crate) fn parse_keyframes_block(
     src: &str,
     name: &str,
     block: &[SpannedToken],
     at_offset: usize,
+    profile: SelectorProfile,
     parse_stop_decls: &impl Fn(&[SpannedToken]) -> Result<Vec<(String, String, CssValue)>, ParseError>,
 ) -> Result<KeyframesRule, ParseError> {
+    let tolerant = profile == SelectorProfile::FullCascade;
     let mut stops = Vec::new();
+    let mut seen_stops = 0usize;
     let mut total_decls = 0usize;
     let mut pos = 0;
     while pos < block.len() {
@@ -280,25 +286,38 @@ pub(crate) fn parse_keyframes_block(
         if pos >= block.len() {
             break;
         }
-        if stops.len() >= MAX_KEYFRAME_STOPS {
+        if seen_stops >= MAX_KEYFRAME_STOPS {
             return Err(ParseError::new(
                 format!("`@keyframes` exceeds maximum stop count ({MAX_KEYFRAME_STOPS})"),
                 block[pos].span.offset,
             ));
         }
+        seen_stops += 1;
         let stop_offset = block[pos].span.offset;
         let (stop_tokens, _sel_text, stop_block) =
             crate::parser::take_prelude_and_block(src, block, &mut pos, stop_offset)?;
         let Some(stop_block) = stop_block else {
+            if tolerant {
+                continue;
+            }
             return Err(ParseError::new(
                 "expected `{ … }` block after keyframe stop selector",
                 stop_offset,
             ));
         };
-        let offsets = parse_keyframe_offsets(stop_tokens, stop_offset)?;
-        if offsets.is_empty() {
-            return Err(ParseError::new("empty keyframe stop", at_offset));
-        }
+        let offsets = match parse_keyframe_offsets(stop_tokens, stop_offset) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                if tolerant {
+                    continue;
+                }
+                return Err(ParseError::new("empty keyframe stop", at_offset));
+            }
+            Err(err) if tolerant && !crate::parser_decls::is_hard_parse_limit_error(&err) => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let declarations = parse_stop_decls(stop_block)?;
         total_decls = total_decls.saturating_add(declarations.len());
         if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
@@ -381,6 +400,14 @@ pub fn parse_media_query_list(
 ) -> Result<MediaQueryList, ParseError> {
     let tokens = tokenize(prelude)?;
     let groups = split_commas(&tokens)?;
+    if groups.len() > MAX_MEDIA_QUERIES_PER_LIST {
+        return Err(ParseError::new(
+            format!(
+                "`@media` query list exceeds maximum item count ({MAX_MEDIA_QUERIES_PER_LIST})"
+            ),
+            0,
+        ));
+    }
     let mut queries = Vec::with_capacity(groups.len());
     for group in groups {
         queries.push(parse_single_media_query(group, profile)?);
@@ -449,6 +476,7 @@ pub fn parse_container_query(
         }
     }
     let mut features = Vec::new();
+    let mut ops = 0usize;
     skip_ws(trimmed, &mut pos);
     let cond = if negated {
         if pos >= trimmed.len() {
@@ -457,7 +485,8 @@ pub fn parse_container_query(
                 0,
             ));
         }
-        let inner_cond = parse_container_in_parens(trimmed, &mut pos, profile, &mut features, 0)?;
+        let inner_cond =
+            parse_container_in_parens(trimmed, &mut pos, profile, &mut features, 0, &mut ops)?;
         skip_ws(trimmed, &mut pos);
         if let Some(extra) = trimmed.get(pos) {
             return Err(ParseError::new(
@@ -481,6 +510,7 @@ pub fn parse_container_query(
             profile,
             &mut features,
             0,
+            &mut ops,
         )?)
     };
     if cond.is_some() && features.is_empty() {
@@ -638,7 +668,9 @@ fn parse_single_media_query(
                 let open = tok.span.offset;
                 pos += 1;
                 let inner = take_paren(trimmed, &mut pos, open)?;
-                let inner_cond = parse_media_paren_depth(inner, profile, &mut features, 0)?;
+                let mut ops = 0usize;
+                let inner_cond =
+                    parse_media_paren_depth(inner, profile, &mut features, 0, &mut ops)?;
                 skip_ws(trimmed, &mut pos);
                 if let Some(extra) = trimmed.get(pos) {
                     return Err(ParseError::new(
@@ -648,12 +680,14 @@ fn parse_single_media_query(
                 }
                 Some(MediaCondition::Not(Box::new(inner_cond)))
             } else {
+                let mut ops = 0usize;
                 Some(parse_media_condition_chain(
                     &trimmed[pos..],
                     profile,
                     &mut features,
                     false,
                     0,
+                    &mut ops,
                 )?)
             }
         } else {
@@ -678,7 +712,8 @@ fn parse_single_media_query(
         let open = tok.span.offset;
         pos += 1;
         let inner = take_paren(trimmed, &mut pos, open)?;
-        let inner_cond = parse_media_paren_depth(inner, profile, &mut features, 0)?;
+        let mut ops = 0usize;
+        let inner_cond = parse_media_paren_depth(inner, profile, &mut features, 0, &mut ops)?;
         skip_ws(trimmed, &mut pos);
         if let Some(extra) = trimmed.get(pos) {
             return Err(ParseError::new(
@@ -694,12 +729,14 @@ fn parse_single_media_query(
                 trimmed.first().map_or(0, |t| t.span.offset),
             ));
         }
+        let mut ops = 0usize;
         Some(parse_media_condition_chain(
             &trimmed[pos..],
             profile,
             &mut features,
             true,
             0,
+            &mut ops,
         )?)
     };
 
@@ -735,12 +772,12 @@ fn parse_media_condition_chain(
     features: &mut Vec<MediaFeature>,
     allow_or: bool,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<MediaCondition, ParseError> {
     let trimmed = trim_ws(tokens);
     let mut pos = 0;
     let mut items = Vec::new();
     let mut combinator: Option<BoolCombinator> = None;
-    let mut ops = 0usize;
 
     while pos < trimmed.len() {
         skip_ws(trimmed, &mut pos);
@@ -783,8 +820,8 @@ fn parse_media_condition_chain(
                 ));
             }
             combinator = Some(next_op);
-            ops += 1;
-            if ops > MAX_CONDITION_OPS {
+            *ops += 1;
+            if *ops > MAX_CONDITION_OPS {
                 return Err(ParseError::new(
                     "`@media` condition exceeds maximum operator count",
                     span.offset,
@@ -803,7 +840,9 @@ fn parse_media_condition_chain(
             let open = trimmed[pos].span.offset;
             pos += 1;
             let inner = take_paren(trimmed, &mut pos, open)?;
-            items.push(parse_media_paren_depth(inner, profile, features, depth)?);
+            items.push(parse_media_paren_depth(
+                inner, profile, features, depth, ops,
+            )?);
         } else {
             return Err(ParseError::new(
                 "expected `(...)` feature in `@media`",
@@ -832,6 +871,7 @@ fn parse_media_paren_depth(
     profile: SelectorProfile,
     out: &mut Vec<MediaFeature>,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<MediaCondition, ParseError> {
     if depth > MAX_QUERY_DEPTH {
         return Err(ParseError::new(
@@ -860,7 +900,7 @@ fn parse_media_paren_depth(
             let open = trimmed[pos].span.offset;
             pos += 1;
             let sub = take_paren(trimmed, &mut pos, open)?;
-            let inner_cond = parse_media_paren_depth(sub, profile, out, depth + 1)?;
+            let inner_cond = parse_media_paren_depth(sub, profile, out, depth + 1, ops)?;
             skip_ws(trimmed, &mut pos);
             if let Some(extra) = trimmed.get(pos) {
                 return Err(ParseError::new(
@@ -873,7 +913,7 @@ fn parse_media_paren_depth(
     }
     // 支持嵌套 `((width >= 40rem) and (width < 64rem))` / `((width > 100px) or (height > 200px))`
     if matches!(trimmed[0].token, CssToken::LeftParen) {
-        return parse_media_condition_chain(trimmed, profile, out, true, depth + 1);
+        return parse_media_condition_chain(trimmed, profile, out, true, depth + 1, ops);
     }
 
     // 传统 `feature: value` 语法
@@ -1028,12 +1068,13 @@ fn parse_container_in_parens(
     profile: SelectorProfile,
     features: &mut Vec<ContainerFeature>,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<ContainerCondition, ParseError> {
     if matches!(trimmed[*pos].token, CssToken::LeftParen) {
         let open = trimmed[*pos].span.offset;
         *pos += 1;
         let inner = take_paren(trimmed, pos, open)?;
-        parse_container_paren_depth(inner, profile, features, depth)
+        parse_container_paren_depth(inner, profile, features, depth, ops)
     } else if let CssToken::Function(fn_name) = &trimmed[*pos].token {
         let open = trimmed[*pos].span.offset;
         let fn_name = fn_name.clone();
@@ -1062,12 +1103,12 @@ fn parse_container_condition_chain(
     profile: SelectorProfile,
     features: &mut Vec<ContainerFeature>,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<ContainerCondition, ParseError> {
     let trimmed = trim_ws(tokens);
     let mut pos = 0;
     let mut items = Vec::new();
     let mut combinator: Option<BoolCombinator> = None;
-    let mut ops = 0usize;
 
     while pos < trimmed.len() {
         skip_ws(trimmed, &mut pos);
@@ -1104,8 +1145,8 @@ fn parse_container_condition_chain(
                 ));
             }
             combinator = Some(next_op);
-            ops += 1;
-            if ops > MAX_CONDITION_OPS {
+            *ops += 1;
+            if *ops > MAX_CONDITION_OPS {
                 return Err(ParseError::new(
                     "`@container` condition exceeds maximum operator count",
                     span.offset,
@@ -1121,7 +1162,7 @@ fn parse_container_condition_chain(
             }
         }
         items.push(parse_container_in_parens(
-            trimmed, &mut pos, profile, features, depth,
+            trimmed, &mut pos, profile, features, depth, ops,
         )?);
     }
 
@@ -1145,6 +1186,7 @@ fn parse_container_paren_depth(
     profile: SelectorProfile,
     out: &mut Vec<ContainerFeature>,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<ContainerCondition, ParseError> {
     if depth > MAX_QUERY_DEPTH {
         return Err(ParseError::new(
@@ -1169,7 +1211,8 @@ fn parse_container_paren_depth(
             trimmed.get(pos).map(|t| &t.token),
             Some(CssToken::LeftParen | CssToken::Function(_))
         ) {
-            let inner_cond = parse_container_in_parens(trimmed, &mut pos, profile, out, depth + 1)?;
+            let inner_cond =
+                parse_container_in_parens(trimmed, &mut pos, profile, out, depth + 1, ops)?;
             skip_ws(trimmed, &mut pos);
             if let Some(extra) = trimmed.get(pos) {
                 return Err(ParseError::new(
@@ -1183,7 +1226,7 @@ fn parse_container_paren_depth(
     if matches!(trimmed[0].token, CssToken::LeftParen)
         || (matches!(trimmed[0].token, CssToken::Function(_)) && !has_top_level_range_op(trimmed))
     {
-        return parse_container_condition_chain(trimmed, profile, out, depth + 1);
+        return parse_container_condition_chain(trimmed, profile, out, depth + 1, ops);
     }
     if let Some(colon_idx) = find_top_level_colon(trimmed) {
         let left = trim_ws(&trimmed[..colon_idx]);
@@ -1344,7 +1387,10 @@ mod tests {
         let ParsedRule::Style { conditions, .. } = &sheet.rules[2] else {
             panic!("expected style rule under @supports");
         };
-        let [RuleCondition::Supports(condition)] = conditions.as_ref() else {
+        let [cond] = conditions.as_ref() else {
+            panic!("expected single @supports condition");
+        };
+        let RuleCondition::Supports(condition) = cond.as_ref() else {
             panic!("expected single @supports condition");
         };
         assert_eq!(
@@ -1370,7 +1416,10 @@ mod tests {
         let ParsedRule::Style { conditions, .. } = &sheet.rules[3] else {
             panic!("expected style rule under @container");
         };
-        let [RuleCondition::Container(query)] = conditions.as_ref() else {
+        let [cond] = conditions.as_ref() else {
+            panic!("expected single @container condition");
+        };
+        let RuleCondition::Container(query) = cond.as_ref() else {
             panic!("expected single @container condition");
         };
         assert_eq!(

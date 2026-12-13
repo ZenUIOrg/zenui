@@ -1072,8 +1072,10 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                         remaining_steps,
                     )? {
                         StandardSubOutcome::Value(sub_fb) => {
-                            if !sub_fb.text.is_empty() {
+                            if !sub_fb.text.trim_ascii().is_empty() {
                                 writer.push_substituted_tainted(&sub_fb.text);
+                            } else if !sub_fb.text.is_empty() {
+                                writer.push_substituted(&sub_fb.text);
                             }
                         }
                         other => return Ok(other),

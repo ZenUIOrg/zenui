@@ -522,7 +522,7 @@ fn is_font_size_token(v: &CssValue) -> bool {
         }
         CssValue::Percentage(p) => p.is_finite() && *p >= 0.0,
         CssValue::Number(n) => *n == 0.0,
-        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.to_length_percentage().is_some()),
+        CssValue::Calc(_) => calc_eval_kind(v).is_some_and(|q| q.is_length_percentage()),
         CssValue::Ident(s) => matches!(
             s.to_ascii_lowercase().as_str(),
             "xx-small"

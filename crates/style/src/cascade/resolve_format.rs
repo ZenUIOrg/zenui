@@ -74,7 +74,7 @@ pub(crate) fn format_computed_property_typed(
             ZIndexVal::Auto => "auto".to_owned(),
             ZIndexVal::Integer(n) => n.to_string(),
         },
-        P::Order => style.layout.order.to_string(),
+        P::Order => format_css_number(f64::from(style.layout.order)),
         P::Float => style.layout.float.as_css_str().to_owned(),
         P::Clear => style.layout.clear.as_css_str().to_owned(),
         P::Top => fmt_lp_auto(style.layout.insets.top),
@@ -338,7 +338,7 @@ pub(crate) fn format_computed_property_typed(
                 .to_css_string(),
         },
         P::CaretColor => match style.paint.caret_color {
-            None => "auto".to_owned(),
+            None => format_computed_property_typed(P::Color, style, None),
             Some(rgba) => exact_color
                 .unwrap_or_else(|| EvaluatedColor::from_rgba8(rgba))
                 .to_css_string(),
@@ -1152,14 +1152,15 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
             CssValue::Number(_) | CssValue::Calc(_) => {
                 let (val, s) = match eval_integer(item, ctx) {
                     Some(n) => {
+                        const MAX_GRID_LINE: i32 = 10_000_000;
                         let clamped = if has_span {
-                            n.max(1)
+                            n.clamp(1, MAX_GRID_LINE)
                         } else if n == 0 {
                             1
                         } else {
-                            n
+                            n.clamp(-MAX_GRID_LINE, MAX_GRID_LINE)
                         };
-                        (Some(clamped), clamped.to_string())
+                        (Some(clamped), format_css_number(f64::from(clamped)))
                     }
                     None => (None, format_value_with_lengths(item, ctx)),
                 };

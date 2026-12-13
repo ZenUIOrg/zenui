@@ -520,11 +520,11 @@ pub(crate) fn apply_typography_and_effects(
                 if n < 1 && !is_calc {
                     return Ok(None);
                 }
-                let clamped = n.clamp(1, i32::from(u16::MAX));
-                style.text.line_clamp = clamped as u16;
+                let clamped_u16 = n.clamp(1, i32::from(u16::MAX));
+                style.text.line_clamp = clamped_u16 as u16;
                 AppliedOutcome {
                     color: None,
-                    css_text: clamped.to_string(),
+                    css_text: format_css_number(f64::from(n.max(1))),
                 }
             } else {
                 return Ok(None);
@@ -724,6 +724,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Transform => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = eval_transform_text(value, calc_ctx);
             effects_mut(style).transform = (txt != "none").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -759,6 +762,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ClipPath => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = format_value_with_lengths(value, calc_ctx);
             effects_mut(style).clip_path = (txt != "none").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -767,6 +773,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::WillChange => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = format_will_change(value);
             effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -794,6 +803,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TransitionProperty => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = format_transition_property(value);
             effects_mut(style).transition_property = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -818,6 +830,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationName => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = format_animation_name(value);
             effects_mut(style).animation_name = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -836,6 +851,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationDirection => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
             effects_mut(style).animation_direction = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -844,6 +862,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationFillMode => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
             effects_mut(style).animation_fill_mode = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -852,6 +873,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::AnimationPlayState => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
             effects_mut(style).animation_play_state = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -958,6 +982,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollSnapType => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = eval_scroll_snap_type(value);
             style.props.scroll_snap_type = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -966,6 +993,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollSnapAlign => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
             style.props.scroll_snap_align = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -974,6 +1004,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::TouchAction => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
             style.props.touch_action = Some(Arc::from(txt.as_str()));
             AppliedOutcome {
@@ -982,6 +1015,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ListStyleType => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = match value {
                 CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
                 other => {
@@ -1021,7 +1057,7 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Content => {
-            let Some((txt, tmpl)) = eval_content_value(value, facts, calc_ctx, color_ctx) else {
+            let Some((txt, tmpl)) = eval_content_value(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
             *current_color_template = tmpl;
@@ -1287,6 +1323,9 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         _ => {
+            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+                return Ok(None);
+            }
             let txt = format_value_with_lengths(value, calc_ctx);
             AppliedOutcome {
                 color: None,

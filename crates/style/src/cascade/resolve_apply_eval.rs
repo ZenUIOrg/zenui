@@ -6,7 +6,7 @@ use zenui_css::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, css_clamp_non_neg_unbounded, css_saturate_i32,
-    eval_angle_deg, eval_css_qty, eval_length_px, eval_px_percent_lp, format_css_number,
+    eval_angle_deg_f64, eval_css_qty, eval_length_px, eval_px_percent_lp, format_css_number,
     format_css_px, format_length_percentage, make_percent_lp,
 };
 use super::color_eval::ColorEvalCtx;
@@ -14,9 +14,7 @@ use super::computed::{
     AlignVal, AspectRatioVal, BorderStyleVal, ComputedLineHeight, ComputedStyle, Effects,
     FontVariantNumericFlags, LineHeightExact, TextDecorationLineFlags,
 };
-use super::facts::Facts;
 use super::property::StandardProperty;
-pub(crate) use super::resolve::MAX_VAR_DEPTH;
 pub(crate) use super::resolve_apply_bg::{
     eval_background_attachment_list, eval_background_box_list, eval_background_image,
     eval_background_repeat_list, eval_bg_position_axis, eval_blend_mode_list, eval_font_style,
@@ -44,7 +42,7 @@ pub(crate) fn eval_integer(value: &CssValue, ctx: &CalcContext) -> Option<i32> {
             if !n.is_finite() || n.fract() != 0.0 {
                 return None;
             }
-            Some((*n).clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX)) as i32)
+            Some((*n).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
         }
         CssValue::Calc(_) => {
             let n = eval_css_qty(value, ctx)?.to_number()?;
@@ -734,10 +732,10 @@ pub(crate) fn eval_rotate(
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
         return Some((None, "none".to_owned()));
     }
-    if let Some(deg) = eval_angle_deg(value, ctx, false) {
+    if let Some(deg_f) = eval_angle_deg_f64(value, ctx, false) {
         return Some((
-            Some(deg),
-            format!("{}deg", format_css_number(deg.to_f64_deg())),
+            Some(FixedDeg::from_f64_deg(deg_f)),
+            format!("{}deg", format_css_number(deg_f)),
         ));
     }
     let CssValue::List {
@@ -752,13 +750,13 @@ pub(crate) fn eval_rotate(
         if !matches!(lower.as_str(), "x" | "y" | "z") {
             return None;
         }
-        let deg = eval_angle_deg(ang, ctx, false)?;
+        let deg_f = eval_angle_deg_f64(ang, ctx, false)?;
         let txt = if lower == "z" {
-            format!("{}deg", format_css_number(deg.to_f64_deg()))
+            format!("{}deg", format_css_number(deg_f))
         } else {
-            format!("{lower} {}deg", format_css_number(deg.to_f64_deg()))
+            format!("{lower} {}deg", format_css_number(deg_f))
         };
-        Some((Some(deg), txt))
+        Some((Some(FixedDeg::from_f64_deg(deg_f)), txt))
     };
     let format_vec_rot = |x: &CssValue,
                           y: &CssValue,
@@ -769,10 +767,9 @@ pub(crate) fn eval_rotate(
         let nx = norm_axis(eval_css_qty(x, ctx)?.to_number()?);
         let ny = norm_axis(eval_css_qty(y, ctx)?.to_number()?);
         let nz = norm_axis(eval_css_qty(z, ctx)?.to_number()?);
-        let deg = eval_angle_deg(ang, ctx, false)?;
-        let d = deg.to_f64_deg();
+        let d = eval_angle_deg_f64(ang, ctx, false)?;
         let neg_d = if d == 0.0 { 0.0 } else { -d };
-        let mut stored_deg = deg;
+        let mut stored_deg = FixedDeg::from_f64_deg(d);
         let txt = if ny == 0.0 && nz == 0.0 && nx != 0.0 {
             format!(
                 "x {}deg",
@@ -879,9 +876,7 @@ pub(crate) fn eval_time_seconds(
         if !is_calc && (!raw_ms.is_finite() || (non_negative && raw_ms < 0.0)) {
             return None;
         }
-        let ms_f = if non_negative {
-            css_clamp_non_neg_unbounded(raw_ms)
-        } else if raw_ms.is_nan() {
+        let ms_f = if raw_ms.is_nan() || (non_negative && raw_ms < 0.0) {
             0.0
         } else {
             raw_ms
@@ -890,101 +885,14 @@ pub(crate) fn eval_time_seconds(
         if first_ms.is_none() {
             first_ms = Some(ms);
         }
-        let secs = f64::from(ms.millis()) / 1000.0;
+        let secs = ms_f / 1000.0;
         parts.push(format!("{}s", format_css_number(secs)));
     }
     Some((first_ms?, parts.join(", ")))
 }
 
-enum AttrEval {
-    Text(String),
-    EmptyTokens,
-}
-
-fn eval_attr_fn_raw(args: &[CssValue], facts: &Facts, depth: usize) -> Option<AttrEval> {
-    if depth > MAX_VAR_DEPTH || args.is_empty() || args.len() > 2 {
-        return None;
-    }
-    enum DirectAttrKind {
-        Legacy,
-        RawString,
-        UnknownUnit,
-    }
-    let (attr_name, kind) = match &args[0] {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => match items.as_slice() {
-            [name_tok, ty_tok] => {
-                let name = super::value::extract_ident_text(name_tok)?;
-                let ty = super::value::extract_ident_text(ty_tok)?;
-                let kind = if ty.eq_ignore_ascii_case("raw-string") {
-                    DirectAttrKind::RawString
-                } else {
-                    DirectAttrKind::UnknownUnit
-                };
-                (name, kind)
-            }
-            _ => return None,
-        },
-        other => (
-            super::value::extract_ident_text(other)?,
-            DirectAttrKind::Legacy,
-        ),
-    };
-    if !matches!(kind, DirectAttrKind::UnknownUnit)
-        && let Some(val) = facts.subject().and_then(|n| n.attr(&attr_name))
-    {
-        return Some(AttrEval::Text(val.to_owned()));
-    }
-    if let Some(fb) = args.get(1) {
-        return match fb {
-            CssValue::String(s) => Some(AttrEval::Text(s.clone())),
-            CssValue::Empty => Some(AttrEval::EmptyTokens),
-            CssValue::Function { name, args: inner } if name.eq_ignore_ascii_case("attr") => {
-                eval_attr_fn_raw(inner, facts, depth + 1)
-            }
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } if !items.is_empty() => {
-                let mut combined = String::new();
-                let mut produced_any = false;
-                for item in items {
-                    match item {
-                        CssValue::String(s) => {
-                            combined.push_str(s);
-                            produced_any = true;
-                        }
-                        CssValue::Function { name, args: inner }
-                            if name.eq_ignore_ascii_case("attr") =>
-                        {
-                            if let AttrEval::Text(s) = eval_attr_fn_raw(inner, facts, depth + 1)? {
-                                combined.push_str(&s);
-                                produced_any = true;
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                if produced_any {
-                    Some(AttrEval::Text(combined))
-                } else {
-                    Some(AttrEval::EmptyTokens)
-                }
-            }
-            _ => None,
-        };
-    }
-    match kind {
-        DirectAttrKind::Legacy => Some(AttrEval::Text(String::new())),
-        DirectAttrKind::RawString | DirectAttrKind::UnknownUnit => None,
-    }
-}
-
 pub(crate) fn eval_content_value(
     value: &CssValue,
-    facts: &Facts,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
 ) -> Option<(String, Option<String>)> {
@@ -1025,34 +933,14 @@ pub(crate) fn eval_content_value(
     } else {
         (items, None)
     };
-    let format_content_seq = |seq: &[CssValue],
-                              merge_all_strings: bool|
-     -> Option<(String, Option<String>)> {
-        let all_string_or_attr = merge_all_strings
-                && seq.iter().all(|item| {
-                    matches!(item, CssValue::String(_))
-                        || matches!(item, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("attr"))
-                });
-        if all_string_or_attr {
+    let format_content_seq = |seq: &[CssValue], is_alt: bool| -> Option<(String, Option<String>)> {
+        if !is_alt && seq.iter().all(|item| matches!(item, CssValue::String(_))) {
             let mut combined = String::new();
-            let mut produced_any = false;
             for item in seq {
-                match item {
-                    CssValue::String(s) => {
-                        combined.push_str(s);
-                        produced_any = true;
-                    }
-                    CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                        if let AttrEval::Text(s) = eval_attr_fn_raw(args, facts, 0)? {
-                            combined.push_str(&s);
-                            produced_any = true;
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-            if !produced_any {
-                return None;
+                let CssValue::String(s) = item else {
+                    return None;
+                };
+                combined.push_str(s);
             }
             return Some((escape_css_string_literal(&combined), None));
         }
@@ -1067,30 +955,27 @@ pub(crate) fn eval_content_value(
                     parts.push(lit);
                 }
                 CssValue::Ident(s)
-                    if matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
-                    ) =>
+                    if !is_alt
+                        && matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+                        ) =>
                 {
                     let lower = s.to_ascii_lowercase();
                     tmpl_parts.push(lower.clone());
                     parts.push(lower);
                 }
-                CssValue::Function { name, args } if name.eq_ignore_ascii_case("attr") => {
-                    if let AttrEval::Text(s) = eval_attr_fn_raw(args, facts, 0)? {
-                        let lit = escape_css_string_literal(&s);
-                        tmpl_parts.push(lit.clone());
-                        parts.push(lit);
-                    }
-                }
                 CssValue::Function { name, args }
                     if matches!(name.to_ascii_lowercase().as_str(), "counter" | "counters") =>
                 {
+                    if !super::decl_validate::is_valid_counter_fn(item) {
+                        return None;
+                    }
                     let raw = format_counter_fn(name, args);
                     tmpl_parts.push(raw.clone());
                     parts.push(raw);
                 }
-                CssValue::Function { .. } => {
+                CssValue::Function { .. } if !is_alt => {
                     let (img, img_tmpl) = eval_single_image_fn(item, calc_ctx, color_ctx)?;
                     if let Some(t) = img_tmpl {
                         has_cc = true;
@@ -1108,18 +993,10 @@ pub(crate) fn eval_content_value(
         }
         Some((parts.join(" "), has_cc.then(|| tmpl_parts.join(" "))))
     };
-    let (main_txt, main_tmpl) = format_content_seq(main_items, true)?;
+    let (main_txt, main_tmpl) = format_content_seq(main_items, false)?;
     if let Some(alt_seq) = alt_items {
-        let (alt_txt, alt_tmpl) = format_content_seq(alt_seq, false)?;
-        let tmpl = if main_tmpl.is_some() || alt_tmpl.is_some() {
-            Some(format!(
-                "{} / {}",
-                main_tmpl.unwrap_or_else(|| main_txt.clone()),
-                alt_tmpl.unwrap_or_else(|| alt_txt.clone())
-            ))
-        } else {
-            None
-        };
+        let (alt_txt, _) = format_content_seq(alt_seq, true)?;
+        let tmpl = main_tmpl.map(|m| format!("{m} / {alt_txt}"));
         Some((format!("{main_txt} / {alt_txt}"), tmpl))
     } else {
         Some((main_txt, main_tmpl))

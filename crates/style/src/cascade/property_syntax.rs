@@ -617,7 +617,7 @@ fn matches_single_syntax_type(
                     if (allow_relative_lengths || !calc_has_relative_length_unit(expr))
                         && if full_cascade {
                             eval_css_qty(v, &super::decl_validate::dummy_calc_ctx())
-                                .is_some_and(|q| q.to_length_percentage().is_some())
+                                .is_some_and(|q| q.is_length_percentage())
                         } else {
                             check_calc_type(expr, CalcExpected::LengthPercentage, false)
                         }

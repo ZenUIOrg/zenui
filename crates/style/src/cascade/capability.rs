@@ -733,7 +733,7 @@ impl CapabilityMatrix {
             | ParsedRule::Keyframes { conditions, .. }
             | ParsedRule::Property { conditions, .. } => conditions,
         };
-        conditions.iter().all(|cond| match cond {
+        conditions.iter().all(|cond| match cond.as_ref() {
             RuleCondition::Supports(sup) => self.evaluate_supports(sup),
             _ => true,
         })
@@ -763,12 +763,12 @@ impl CapabilityMatrix {
                 ..
             } => {
                 for cond in conditions.iter() {
-                    check_rule_condition(cond)?;
+                    check_rule_condition(cond.as_ref())?;
                 }
                 self.check_selector_list(selector)?;
                 let has_dynamic_condition = conditions
                     .iter()
-                    .any(|c| !matches!(c, RuleCondition::Supports(_)))
+                    .any(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
                     || selector_has_dynamic_condition(selector);
                 for decl in declarations {
                     if has_dynamic_condition
@@ -792,7 +792,7 @@ impl CapabilityMatrix {
                 conditions,
             } => {
                 for cond in conditions.iter() {
-                    check_rule_condition(cond)?;
+                    check_rule_condition(cond.as_ref())?;
                 }
                 Err(CapabilityError::new(
                     format!("@keyframes {}", kf.name),

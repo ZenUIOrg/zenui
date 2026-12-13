@@ -265,7 +265,7 @@ pub struct KeyframesDef {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRule {
     pub(crate) selector: SelectorList,
-    pub(crate) conditions: Arc<[RuleCondition]>,
+    pub(crate) conditions: Arc<[Arc<RuleCondition>]>,
     pub(crate) decls: Arc<[Decl]>,
     pub(crate) rule_order: u32,
     pub(crate) layer: Option<Arc<str>>,
@@ -278,7 +278,7 @@ pub(crate) struct CompiledRule {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPropertyRule {
     pub(crate) prop: RegisteredProperty,
-    pub(crate) conditions: Arc<[RuleCondition]>,
+    pub(crate) conditions: Arc<[Arc<RuleCondition>]>,
     pub(crate) layer: Option<Arc<str>>,
 }
 
@@ -655,6 +655,12 @@ pub(crate) fn parse_inline_as_scope_sheet(
     })
 }
 
+#[derive(Debug, Default)]
+struct BuilderLayerSeen {
+    unconditional: bool,
+    cond_slice_ptrs: HashSet<usize>,
+}
+
 /// 面向 Tier-1 公共面与前端（如 `zenui-tailwind`）的样式表构造器，不暴露任何 `zenui-css` 类型。
 #[derive(Debug)]
 pub struct SheetBuilder {
@@ -667,6 +673,7 @@ pub struct SheetBuilder {
     hooks: Vec<String>,
     hooks_seen: HashSet<String>,
     layer_order: Vec<LayerOrderDecl>,
+    layer_order_seen: HashMap<String, BuilderLayerSeen>,
     next_auto_order: u32,
     next_insertion_seq: u32,
     anon_batch_seq: u32,
@@ -690,6 +697,7 @@ impl SheetBuilder {
             hooks: Vec::new(),
             hooks_seen: HashSet::new(),
             layer_order: Vec::new(),
+            layer_order_seen: HashMap::new(),
             next_auto_order: 0,
             next_insertion_seq: 0,
             anon_batch_seq: 0,
@@ -756,15 +764,27 @@ impl SheetBuilder {
         explicit_order: Option<u32>,
         label: Option<&str>,
     ) -> Result<(), SheetParseError> {
+        let max_rules = zenui_css::at_rule::MAX_PARSED_RULES_PER_SHEET;
         let batch_id = self.anon_batch_seq;
         self.anon_batch_seq = self.anon_batch_seq.saturating_add(1);
         for decl in parsed.layer_decls {
             let qualified = qualify_builder_anon_layer(&decl.name, batch_id);
-            if self.layer_order.iter().any(|existing| {
-                existing.name == qualified
-                    && (existing.conditions.is_empty() || existing.conditions == decl.conditions)
-            }) {
+            let seen = self.layer_order_seen.entry(qualified.clone()).or_default();
+            if seen.unconditional {
                 continue;
+            }
+            if decl.conditions.is_empty() {
+                seen.unconditional = true;
+            } else {
+                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                if !seen.cond_slice_ptrs.insert(ptr) {
+                    continue;
+                }
+            }
+            if self.layer_order.len() >= max_rules {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({max_rules})"
+                )));
             }
             self.layer_order.push(LayerOrderDecl {
                 name: qualified,
@@ -813,6 +833,11 @@ impl SheetBuilder {
                     };
                     let seq = self.next_insertion_seq;
                     self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
+                    if self.pending_rules.len() >= max_rules {
+                        return Err(SheetParseError::Parse(format!(
+                            "stylesheet exceeds maximum rule count ({max_rules})"
+                        )));
+                    }
                     self.pending_rules.push((
                         primary_order,
                         seq,
@@ -835,6 +860,11 @@ impl SheetBuilder {
                     if let Some(prop) =
                         convert_property_rule(&rule, self.ignore_unknown_standard_props)?
                     {
+                        if self.properties.len() >= max_rules {
+                            return Err(SheetParseError::Parse(format!(
+                                "stylesheet exceeds maximum `@property` count ({max_rules})"
+                            )));
+                        }
                         self.properties.push(CompiledPropertyRule {
                             prop,
                             conditions,
@@ -875,6 +905,11 @@ impl SheetBuilder {
                             offsets_bp,
                             decls: Arc::from(decls),
                         });
+                    }
+                    if self.keyframes.len() >= max_rules {
+                        return Err(SheetParseError::Parse(format!(
+                            "stylesheet exceeds maximum `@keyframes` count ({max_rules})"
+                        )));
                     }
                     self.keyframes.push(KeyframesDef {
                         name: rule.name,

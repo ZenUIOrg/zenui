@@ -160,7 +160,7 @@ pub(super) fn is_lp(v: &CssValue, non_negative: bool) -> bool {
     match v {
         CssValue::Calc(_) => {
             let ctx = dummy_calc_ctx();
-            eval_css_qty(v, &ctx).is_some_and(|q| q.to_length_percentage().is_some())
+            eval_css_qty(v, &ctx).is_some_and(|q| q.is_length_percentage())
         }
         CssValue::Percentage(p) => p.is_finite() && (!non_negative || *p >= 0.0),
         other => is_len(other, non_negative),
@@ -375,33 +375,7 @@ pub(crate) fn is_valid_physical_longhand(
             kw(v, &["auto"]) || is_lp(v, false)
         }
         P::BoxSizing => kw(v, &["content-box", "border-box"]),
-        P::Display => kw(
-            v,
-            &[
-                "block",
-                "inline",
-                "inline-block",
-                "flow-root",
-                "flex",
-                "inline-flex",
-                "grid",
-                "inline-grid",
-                "contents",
-                "none",
-                "table",
-                "inline-table",
-                "table-row",
-                "table-cell",
-                "table-row-group",
-                "table-header-group",
-                "table-footer-group",
-                "table-column",
-                "table-column-group",
-                "table-caption",
-                "list-item",
-                "-webkit-box",
-            ],
-        ),
+        P::Display => canonical_display_value(v).is_some(),
         P::FieldSizing => kw(v, &["fixed", "content"]),
         P::AspectRatio => {
             if kw(v, &["auto"]) {
@@ -1297,7 +1271,84 @@ fn is_valid_counter_style(v: &CssValue) -> bool {
     kw(v, &["none"]) || is_valid_custom_ident_excluding(v, &[]) || is_valid_symbols_fn(v)
 }
 
-fn is_valid_counter_fn(v: &CssValue) -> bool {
+/// 按 CSS Display 3 规范化单/多关键字 `display` 值，返回 `(DisplayVal, canonical_css)`。
+pub(crate) fn canonical_display_value(
+    v: &CssValue,
+) -> Option<(super::computed::DisplayVal, &'static str)> {
+    use super::computed::DisplayVal;
+    if let Some(single) = as_ident_lower(v) {
+        return Some(match single.as_str() {
+            "block" => (DisplayVal::Block, "block"),
+            "inline" => (DisplayVal::Inline, "inline"),
+            "inline-block" => (DisplayVal::InlineBlock, "inline-block"),
+            "flow-root" | "-webkit-box" => (DisplayVal::FlowRoot, "flow-root"),
+            "flex" => (DisplayVal::Flex, "flex"),
+            "inline-flex" => (DisplayVal::InlineFlex, "inline-flex"),
+            "grid" => (DisplayVal::Grid, "grid"),
+            "inline-grid" => (DisplayVal::InlineGrid, "inline-grid"),
+            "contents" => (DisplayVal::Contents, "contents"),
+            "none" => (DisplayVal::None, "none"),
+            "table" => (DisplayVal::Table, "table"),
+            "inline-table" => (DisplayVal::InlineTable, "inline-table"),
+            "table-row" => (DisplayVal::TableRow, "table-row"),
+            "table-cell" => (DisplayVal::TableCell, "table-cell"),
+            "table-row-group" => (DisplayVal::TableRowGroup, "table-row-group"),
+            "table-header-group" => (DisplayVal::TableHeaderGroup, "table-header-group"),
+            "table-footer-group" => (DisplayVal::TableFooterGroup, "table-footer-group"),
+            "table-column" => (DisplayVal::TableColumn, "table-column"),
+            "table-column-group" => (DisplayVal::TableColumnGroup, "table-column-group"),
+            "table-caption" => (DisplayVal::TableCaption, "table-caption"),
+            "list-item" => (DisplayVal::ListItem, "list-item"),
+            _ => return None,
+        });
+    }
+    let items = space_items(v)?;
+    let mut kws = Vec::with_capacity(items.len());
+    for item in items {
+        kws.push(as_ident_lower(item)?);
+    }
+    match kws.as_slice() {
+        [a, b] => match (a.as_str(), b.as_str()) {
+            ("block", "flow") | ("flow", "block") => Some((DisplayVal::Block, "block")),
+            ("inline", "flow") | ("flow", "inline") => Some((DisplayVal::Inline, "inline")),
+            ("block", "flow-root") | ("flow-root", "block") => {
+                Some((DisplayVal::FlowRoot, "flow-root"))
+            }
+            ("inline", "flow-root") | ("flow-root", "inline") => {
+                Some((DisplayVal::InlineBlock, "inline-block"))
+            }
+            ("block", "flex") | ("flex", "block") => Some((DisplayVal::Flex, "flex")),
+            ("inline", "flex") | ("flex", "inline") => {
+                Some((DisplayVal::InlineFlex, "inline-flex"))
+            }
+            ("block", "grid") | ("grid", "block") => Some((DisplayVal::Grid, "grid")),
+            ("inline", "grid") | ("grid", "inline") => {
+                Some((DisplayVal::InlineGrid, "inline-grid"))
+            }
+            ("block", "table") | ("table", "block") => Some((DisplayVal::Table, "table")),
+            ("inline", "table") | ("table", "inline") => {
+                Some((DisplayVal::InlineTable, "inline-table"))
+            }
+            ("block", "list-item")
+            | ("list-item", "block")
+            | ("flow", "list-item")
+            | ("list-item", "flow") => Some((DisplayVal::ListItem, "list-item")),
+            _ => None,
+        },
+        [a, b, c] => {
+            let mut set = [a.as_str(), b.as_str(), c.as_str()];
+            set.sort_unstable();
+            if set == ["block", "flow", "list-item"] {
+                Some((DisplayVal::ListItem, "list-item"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_valid_counter_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };

@@ -24,12 +24,18 @@ fn conditional_layer_decls_capture_document_conditions_and_ignore_container() {
         .collect();
     assert_eq!(highs.len(), 2);
     assert_eq!(highs[0].conditions.len(), 1);
-    assert!(matches!(highs[0].conditions[0], RuleCondition::Media(_)));
+    assert!(matches!(
+        highs[0].conditions[0].as_ref(),
+        RuleCondition::Media(_)
+    ));
     assert!(highs[1].conditions.is_empty());
 
     let mid = sheet.layer_decls.iter().find(|d| d.name == "mid").unwrap();
     assert_eq!(mid.conditions.len(), 1);
-    assert!(matches!(mid.conditions[0], RuleCondition::Supports(_)));
+    assert!(matches!(
+        mid.conditions[0].as_ref(),
+        RuleCondition::Supports(_)
+    ));
 
     // `@container` 属于元素级条件，不门控 `@layer` 声明顺序。
     let cq = sheet

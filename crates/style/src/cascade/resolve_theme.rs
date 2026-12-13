@@ -20,12 +20,12 @@ pub(super) const DEFER_LH_REL: u8 = 1 << 2;
 /// 纯主题层（`ThemeVars` + `@property`）一次性 O(V+E) 拓扑归约后的条目状态。
 #[derive(Clone, Debug)]
 pub(super) enum ThemeResolved {
-    /// 主题层求值有效：保留供 O(1) 读取的静态值、保留延迟依赖 `var()` 边的源文本、
+    /// 主题层求值有效：保留供 O(1) 读取的静态值、仅在存在延迟依赖时保留的源文本、
     /// 精确 3 桶延迟掩码（`color-scheme` / `font-size` / `line-height`）、
     /// `text_scale != 1.0` 时的预去缩放字体轨道串，以及 `attr()` 污点标记。
     Valid {
         value: String,
-        deferred_raw: String,
+        deferred_raw: Option<String>,
         deferred_flags: u8,
         font_size_unscaled: Option<String>,
         attr_tainted: bool,
@@ -36,16 +36,51 @@ pub(super) enum ThemeResolved {
     Invalid,
 }
 
+impl ThemeResolved {
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::Valid {
+                value,
+                deferred_raw,
+                font_size_unscaled,
+                ..
+            } => value
+                .len()
+                .saturating_add(deferred_raw.as_deref().map_or(0, str::len))
+                .saturating_add(font_size_unscaled.as_deref().map_or(0, str::len)),
+            Self::MissingTheme(m) => m.len(),
+            Self::Invalid => 0,
+        }
+    }
+}
+
 pub(super) enum ThemeSlot {
     Pending {
         raw: String,
-        deferred_raw: String,
+        deferred_raw: Option<String>,
         fs_raw: Option<String>,
         deferred_flags: u8,
         steps: usize,
         attr_tainted: bool,
     },
     Done(ThemeResolved),
+}
+
+impl ThemeSlot {
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::Pending {
+                raw,
+                deferred_raw,
+                fs_raw,
+                ..
+            } => raw
+                .len()
+                .saturating_add(deferred_raw.as_deref().map_or(0, str::len))
+                .saturating_add(fs_raw.as_deref().map_or(0, str::len)),
+            Self::Done(entry) => entry.byte_len(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,7 +371,7 @@ fn reduce_theme_stream(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reduce_theme_slot_once(
     raw: &str,
-    deferred_raw: &str,
+    deferred_raw: Option<&str>,
     fs_raw: Option<&str>,
     deferred_flags: u8,
     steps: usize,
@@ -355,8 +390,9 @@ pub(super) fn reduce_theme_slot_once(
     let next_dep_flags = deferred_flags | saw_def;
     let next_tainted = attr_tainted | saw_tainted;
     let next_deferred_raw = if next_dep_flags != 0 {
-        match reduce_theme_stream(
-            deferred_raw,
+        let def_src = deferred_raw.unwrap_or(raw);
+        let s = match reduce_theme_stream(
+            def_src,
             steps,
             ThemeSubMode::Deferred,
             slots,
@@ -364,11 +400,12 @@ pub(super) fn reduce_theme_slot_once(
             resolver,
         ) {
             StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
-            StreamOutcome::NoChange(_) => deferred_raw.to_owned(),
+            StreamOutcome::NoChange(_) => def_src.to_owned(),
             StreamOutcome::Failed(_) => next_raw.clone(),
-        }
+        };
+        Some(s)
     } else {
-        next_raw.clone()
+        None
     };
     let next_fs_raw = fs_raw.map(|fs_src| {
         if saw_fs || fs_src != raw {

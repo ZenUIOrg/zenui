@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
@@ -13,6 +13,7 @@ use zenui_css::value::CssWideKeyword;
 
 use super::Importance;
 use super::capability::CapabilityMatrix;
+use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
 use super::sheet::LayerRankTable;
@@ -294,6 +295,10 @@ impl NodeId {
     pub const fn index(self) -> usize {
         self.0
     }
+
+    pub(crate) const fn from_index(idx: usize) -> Self {
+        Self(idx)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,15 +306,42 @@ pub(crate) struct TreeNode {
     pub(crate) facts: NodeFacts,
     pub(crate) parent: Option<NodeId>,
     pub(crate) children: Vec<NodeId>,
+    pub(crate) child_index: usize,
     pub(crate) prev_sibling: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
 }
 
 /// 轻量 arena 元素树，支持全部 CSS 结构组合符、`:nth-*`、`:has()` 与最近容器查询。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct ElementTree {
     pub(crate) nodes: Vec<TreeNode>,
+    index: OnceLock<TreeIndex>,
 }
+
+impl Clone for ElementTree {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            index: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for ElementTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ElementTree")
+            .field("nodes", &self.nodes)
+            .finish()
+    }
+}
+
+impl PartialEq for ElementTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+    }
+}
+
+impl Eq for ElementTree {}
 
 /// [`ElementTree`] 构建错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,11 +397,19 @@ impl ElementTree {
             });
         }
         let id = NodeId(self.nodes.len());
-        let prev_sibling = parent.and_then(|p| self.nodes.get(p.0)?.children.last().copied());
+        let (prev_sibling, child_index) = match parent {
+            Some(p) => {
+                let siblings = &self.nodes[p.0].children;
+                (siblings.last().copied(), siblings.len())
+            }
+            None => (None, 0),
+        };
+        let _ = self.index.take();
         self.nodes.push(TreeNode {
             facts,
             parent,
             children: Vec::new(),
+            child_index,
             prev_sibling,
             next_sibling: None,
         });
@@ -393,6 +433,7 @@ impl ElementTree {
 
     /// 按 [`NodeId`] 可变修改节点事实（例如附加强制伪类或更新容器尺寸）。
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut NodeFacts> {
+        let _ = self.index.take();
         self.nodes.get_mut(id.0).map(|n| &mut n.facts)
     }
 
@@ -418,6 +459,10 @@ impl ElementTree {
 
     pub(crate) fn tree_node(&self, id: NodeId) -> Option<&TreeNode> {
         self.nodes.get(id.0)
+    }
+
+    pub(crate) fn tree_index(&self) -> &TreeIndex {
+        self.index.get_or_init(|| TreeIndex::build(&self.nodes))
     }
 }
 

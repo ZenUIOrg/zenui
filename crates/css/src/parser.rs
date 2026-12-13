@@ -3,7 +3,7 @@
 //! `style="…"` 文本、样式表文本以及 `css!` 块（经 [`crate::lexer::tokens_to_css`] 还原）
 //! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::at_rule::{
@@ -14,6 +14,10 @@ use crate::at_rule::{
 use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize, tokens_to_css,
 };
+use crate::parser_decls::{
+    DeclListMode, is_hard_parse_limit_error, is_raw_decl_start, parse_declaration_list,
+    parse_property_block, slice_source_ref,
+};
 use crate::parser_nesting::{
     MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
     desugar_nested_selector_list, desugar_top_level_nesting, live_selector_list,
@@ -22,22 +26,10 @@ use crate::parser_nesting::{
 use crate::selector::{
     SelectorList, SelectorProfile, parse_nested_selector_list, parse_selector_list,
 };
-use crate::value::{
-    CssValue, ListSeparator, MAX_VALUE_DEPTH, is_recoverable_subst_error, parse_value_tokens,
-    tokens_contain_var_or_attr, validate_declaration_value_tokens,
-};
+use crate::value::CssValue;
 
 /// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
 pub const MAX_BLOCK_DEPTH: usize = 32;
-
-/// 声明列表解析模式（控制 `!important`、`FullCascade` 容错与 `@property initial-value` 的记号流准入）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeclListMode {
-    Style,
-    StyleFullCascade,
-    Keyframes,
-    PropertyRule,
-}
 
 /// 附着在样式规则上的外层条件（`@media`、`@container`、`@supports`、`@starting-style`）。
 #[derive(Clone, Debug, PartialEq)]
@@ -74,8 +66,8 @@ pub enum ParsedRule {
         selector: SelectorList,
         /// 声明列表，按源码顺序。
         declarations: Vec<ParsedDeclaration>,
-        /// 包围本规则的条件链（由外到内，块内规则共享 `Arc` 切片零克隆放大）。
-        conditions: Arc<[RuleCondition]>,
+        /// 包围本规则的条件链（由外到内，块内规则与嵌套子块共享单节点 `Arc` 零深拷贝放大）。
+        conditions: Arc<[Arc<RuleCondition>]>,
         /// 若规则位于 `@layer` 块中（仅 `FullCascade`），记录限定层名（块内规则共享 `Arc<str>`）；
         /// 匿名 `@layer { … }` 分配互不冲突的合成段 `(anonymous#N)`，与外层父层及无层规则区分。
         layer: Option<Arc<str>>,
@@ -85,14 +77,14 @@ pub enum ParsedRule {
         /// 关键帧规则体。
         rule: KeyframesRule,
         /// 包围本定义的条件链（由外到内）。
-        conditions: Arc<[RuleCondition]>,
+        conditions: Arc<[Arc<RuleCondition>]>,
     },
     /// `@property` 自定义属性登记（保留包围它的条件链与可选 `@layer` 层名）。
     Property {
         /// 自定义属性规则体。
         rule: PropertyRule,
         /// 包围本登记的条件链（由外到内）。
-        conditions: Arc<[RuleCondition]>,
+        conditions: Arc<[Arc<RuleCondition>]>,
         /// 若登记位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
         layer: Option<Arc<str>>,
     },
@@ -106,8 +98,8 @@ pub enum ParsedRule {
 pub struct LayerOrderDecl {
     /// 限定层名（具名段经 CSS 标识符转义，匿名块为 `(anonymous#N)`）。
     pub name: String,
-    /// 包围本层声明的文档级条件链（仅保留 `Media` 与 `Supports`，由外到内）。
-    pub conditions: Vec<RuleCondition>,
+    /// 包围本层声明的文档级条件链（仅保留 `Media` 与 `Supports`，由外到内，共享 `Arc` 切片）。
+    pub conditions: Arc<[Arc<RuleCondition>]>,
 }
 
 /// 解析完成的一张样式表。
@@ -138,10 +130,17 @@ impl ParsedSheet {
     }
 }
 
+#[derive(Default)]
+struct LayerDeclSeen {
+    unconditional: bool,
+    cond_slice_ptrs: HashSet<usize>,
+}
+
 struct SheetBuilder {
     sheet: ParsedSheet,
     seen_hooks: HashSet<String>,
     seen_layers: HashSet<String>,
+    seen_layer_decls: HashMap<String, LayerDeclSeen>,
     remaining_nesting_nodes: usize,
 }
 
@@ -151,6 +150,7 @@ impl Default for SheetBuilder {
             sheet: ParsedSheet::default(),
             seen_hooks: HashSet::new(),
             seen_layers: HashSet::new(),
+            seen_layer_decls: HashMap::new(),
             remaining_nesting_nodes: MAX_STYLESHEET_DESUGARED_SELECTOR_NODES,
         }
     }
@@ -175,7 +175,7 @@ impl SheetBuilder {
     fn record_layer(
         &mut self,
         name: &str,
-        conditions: &[RuleCondition],
+        doc_conditions: &Arc<[Arc<RuleCondition>]>,
         offset: usize,
     ) -> Result<(), ParseError> {
         if self.seen_layers.insert(name.to_owned()) {
@@ -189,16 +189,17 @@ impl SheetBuilder {
             }
             self.sheet.layer_order.push(name.to_owned());
         }
-        let doc_conditions: Vec<RuleCondition> = conditions
-            .iter()
-            .filter(|c| matches!(c, RuleCondition::Media(_) | RuleCondition::Supports(_)))
-            .cloned()
-            .collect();
-        if self.sheet.layer_decls.iter().any(|existing| {
-            existing.name == name
-                && (existing.conditions.is_empty() || existing.conditions == doc_conditions)
-        }) {
+        let seen = self.seen_layer_decls.entry(name.to_owned()).or_default();
+        if seen.unconditional {
             return Ok(());
+        }
+        if doc_conditions.is_empty() {
+            seen.unconditional = true;
+        } else {
+            let ptr = Arc::as_ptr(doc_conditions) as *const () as usize;
+            if !seen.cond_slice_ptrs.insert(ptr) {
+                return Ok(());
+            }
         }
         if self.sheet.layer_decls.len() >= MAX_PARSED_RULES_PER_SHEET {
             return Err(ParseError::new(
@@ -210,7 +211,7 @@ impl SheetBuilder {
         }
         self.sheet.layer_decls.push(LayerOrderDecl {
             name: name.to_owned(),
-            conditions: doc_conditions,
+            conditions: Arc::clone(doc_conditions),
         });
         Ok(())
     }
@@ -236,11 +237,42 @@ fn qualify_layer_name(
     })
 }
 
-fn extend_conditions(base: &Arc<[RuleCondition]>, cond: RuleCondition) -> Arc<[RuleCondition]> {
+fn extend_conditions(
+    base: &Arc<[Arc<RuleCondition>]>,
+    cond: Arc<RuleCondition>,
+) -> Arc<[Arc<RuleCondition>]> {
     let mut next = Vec::with_capacity(base.len() + 1);
-    next.extend(base.iter().cloned());
+    next.extend(base.iter().map(Arc::clone));
     next.push(cond);
     Arc::from(next)
+}
+
+#[derive(Clone)]
+struct ConditionScope {
+    all: Arc<[Arc<RuleCondition>]>,
+    doc: Arc<[Arc<RuleCondition>]>,
+}
+
+impl ConditionScope {
+    fn empty() -> Self {
+        let empty: Arc<[Arc<RuleCondition>]> = Arc::from([]);
+        Self {
+            all: Arc::clone(&empty),
+            doc: empty,
+        }
+    }
+
+    fn push(&self, cond: RuleCondition) -> Self {
+        let is_doc = matches!(cond, RuleCondition::Media(_) | RuleCondition::Supports(_));
+        let shared = Arc::new(cond);
+        let all = extend_conditions(&self.all, Arc::clone(&shared));
+        let doc = if is_doc {
+            extend_conditions(&self.doc, shared)
+        } else {
+            Arc::clone(&self.doc)
+        };
+        Self { all, doc }
+    }
 }
 
 /// 解析 inline `style="…"` 声明列表。
@@ -279,7 +311,7 @@ pub fn parse_stylesheet(input: &str, profile: SelectorProfile) -> Result<ParsedS
     let mut builder = SheetBuilder::default();
     let mut pos = 0;
     let mut anon_layer_seq = 0usize;
-    let empty_conditions: Arc<[RuleCondition]> = Arc::from([]);
+    let empty_conditions = ConditionScope::empty();
     parse_rule_list(
         input,
         &tokens,
@@ -313,7 +345,7 @@ fn parse_rule_list(
     tokens: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
-    conditions: &Arc<[RuleCondition]>,
+    conditions: &ConditionScope,
     layer: Option<&Arc<str>>,
     depth: usize,
     anon_layer_seq: &mut usize,
@@ -345,7 +377,7 @@ fn parse_rule_list(
                         ));
                     };
                     let mq = parse_media_query_list(prelude.trim_ascii(), profile)?;
-                    let next = extend_conditions(conditions, RuleCondition::Media(mq));
+                    let next = conditions.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -367,7 +399,7 @@ fn parse_rule_list(
                         ));
                     };
                     let cq = parse_container_query(prelude.trim_ascii(), profile)?;
-                    let next = extend_conditions(conditions, RuleCondition::Container(cq));
+                    let next = conditions.push(RuleCondition::Container(cq));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -389,7 +421,7 @@ fn parse_rule_list(
                         ));
                     };
                     let sup = parse_supports_condition(prelude.trim_ascii(), profile)?;
-                    let next = extend_conditions(conditions, RuleCondition::Supports(sup));
+                    let next = conditions.push(RuleCondition::Supports(sup));
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -416,7 +448,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     }
-                    let next = extend_conditions(conditions, RuleCondition::StartingStyle);
+                    let next = conditions.push(RuleCondition::StartingStyle);
                     let mut sub_pos = 0;
                     parse_rule_list(
                         src,
@@ -476,20 +508,31 @@ fn parse_rule_list(
                             ));
                         }
                     };
-                    let kf =
-                        parse_keyframes_block(src, kf_name, block, at_offset, &|stop_block| {
-                            // ADR-0074：`@keyframes` 内声明不标 `!important`。
-                            let decls =
-                                parse_declaration_list(src, stop_block, DeclListMode::Keyframes)?;
+                    let kf_decl_mode = if profile == SelectorProfile::FullCascade {
+                        DeclListMode::KeyframesFullCascade
+                    } else {
+                        DeclListMode::Keyframes
+                    };
+                    let kf = parse_keyframes_block(
+                        src,
+                        kf_name,
+                        block,
+                        at_offset,
+                        profile,
+                        &|stop_block| {
+                            // ADR-0074：`@keyframes` 内声明不标 `!important`；
+                            // `FullCascade` 下单条非法/`!important` 声明按规范忽略而不中止整表。
+                            let decls = parse_declaration_list(src, stop_block, kf_decl_mode)?;
                             Ok(decls
                                 .into_iter()
                                 .map(|d| (d.property, d.raw_value, d.value))
                                 .collect())
-                        })?;
+                        },
+                    )?;
                     out.push_rule(
                         ParsedRule::Keyframes {
                             rule: kf,
-                            conditions: Arc::clone(conditions),
+                            conditions: Arc::clone(&conditions.all),
                         },
                         at_offset,
                     )?;
@@ -526,13 +569,16 @@ fn parse_rule_list(
                             out.push_rule(
                                 ParsedRule::Property {
                                     rule,
-                                    conditions: Arc::clone(conditions),
+                                    conditions: Arc::clone(&conditions.all),
                                     layer: layer.cloned(),
                                 },
                                 at_offset,
                             )?;
                         }
-                        Err(_) if profile == SelectorProfile::FullCascade => {
+                        Err(err)
+                            if profile == SelectorProfile::FullCascade
+                                && !is_hard_parse_limit_error(&err) =>
+                        {
                             // CSS Properties & Values 1：非法 `@property` 仅忽略该规则，不中止样式表。
                         }
                         Err(err) => return Err(err),
@@ -557,7 +603,7 @@ fn parse_rule_list(
                             parsed.into_iter().next().expect("checked length 1")
                         };
                         let qualified = qualify_layer_name(layer, &child, at_offset)?;
-                        out.record_layer(&qualified, conditions, at_offset)?;
+                        out.record_layer(&qualified, &conditions.doc, at_offset)?;
                         let mut sub_pos = 0;
                         parse_rule_list(
                             src,
@@ -580,7 +626,7 @@ fn parse_rule_list(
                         let names = parse_layer_names(trimmed_prelude, at_offset)?;
                         for child in names {
                             let ln = qualify_layer_name(layer, &child, at_offset)?;
-                            out.record_layer(&ln, conditions, at_offset)?;
+                            out.record_layer(&ln, &conditions.doc, at_offset)?;
                         }
                     }
                 }
@@ -641,7 +687,7 @@ fn parse_rule_list(
                 ParsedRule::Style {
                     selector,
                     declarations,
-                    conditions: Arc::clone(conditions),
+                    conditions: Arc::clone(&conditions.all),
                     layer: layer.cloned(),
                 },
                 rule_start,
@@ -660,7 +706,7 @@ fn parse_style_block_with_nesting(
     src: &str,
     block: &[SpannedToken],
     selector: Option<SelectorList>,
-    conditions: &Arc<[RuleCondition]>,
+    conditions: &ConditionScope,
     layer: Option<&Arc<str>>,
     depth: usize,
     anon_layer_seq: &mut usize,
@@ -700,7 +746,7 @@ fn parse_style_block_with_nesting(
                 ParsedRule::Style {
                     selector: sel.clone(),
                     declarations,
-                    conditions: Arc::clone(conditions),
+                    conditions: Arc::clone(&conditions.all),
                     layer: layer.cloned(),
                 },
                 decl_offset,
@@ -743,7 +789,7 @@ fn parse_style_block_with_nesting(
                     parsed.into_iter().next().expect("checked length 1")
                 };
                 let qualified = qualify_layer_name(layer, &child, at_offset)?;
-                out.record_layer(&qualified, conditions, at_offset)?;
+                out.record_layer(&qualified, &conditions.doc, at_offset)?;
                 if selector.is_some() {
                     spend_sheet_nesting_budget(
                         &mut out.remaining_nesting_nodes,
@@ -808,7 +854,7 @@ fn parse_style_block_with_nesting(
                     ));
                 }
             };
-            let next = extend_conditions(conditions, cond);
+            let next = conditions.push(cond);
             if selector.is_some() {
                 spend_sheet_nesting_budget(&mut out.remaining_nesting_nodes, sel_cost, at_offset)?;
             }
@@ -910,96 +956,13 @@ fn parse_style_block_with_nesting(
             ParsedRule::Style {
                 selector: sel,
                 declarations: Vec::new(),
-                conditions: Arc::clone(conditions),
+                conditions: Arc::clone(&conditions.all),
                 layer: layer.cloned(),
             },
             rule_offset,
         )?;
     }
     Ok(())
-}
-
-fn parse_property_block(
-    src: &str,
-    name: &str,
-    block: &[SpannedToken],
-    offset: usize,
-    profile: SelectorProfile,
-) -> Result<PropertyRule, ParseError> {
-    let decls = parse_declaration_list(src, block, DeclListMode::PropertyRule)?;
-    let mut rule = PropertyRule {
-        name: name.to_owned(),
-        syntax: None,
-        inherits: None,
-        initial_value: None,
-    };
-    let tolerant = profile == SelectorProfile::FullCascade;
-    for decl in decls {
-        match decl.property.as_str() {
-            "syntax" => match &decl.value {
-                CssValue::String(s) => rule.syntax = Some(s.clone()),
-                _ if tolerant => {}
-                _ => {
-                    return Err(ParseError::new(
-                        "`@property` `syntax` descriptor must be a string",
-                        offset,
-                    ));
-                }
-            },
-            "inherits" => match decl.value {
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("true") => {
-                    rule.inherits = Some(true);
-                }
-                CssValue::Ident(ref kw) if kw.eq_ignore_ascii_case("false") => {
-                    rule.inherits = Some(false);
-                }
-                _ if tolerant => {}
-                _ => {
-                    return Err(ParseError::new(
-                        "`@property` `inherits` descriptor must be `true` or `false`",
-                        offset,
-                    ));
-                }
-            },
-            "initial-value" => rule.initial_value = Some(decl.raw_value),
-            _ if tolerant => {}
-            other => {
-                return Err(ParseError::new(
-                    format!("unknown `@property` descriptor `{other}`"),
-                    offset,
-                ));
-            }
-        }
-    }
-    if rule.syntax.is_none() || rule.inherits.is_none() {
-        return Err(ParseError::new(
-            "`@property` requires both `syntax` and `inherits` descriptors",
-            offset,
-        ));
-    }
-    // CSS Properties & Values Level 1：非通用语法（`syntax != "*"`）必须提供非空 `initial-value`。
-    if let Some(ref syntax) = rule.syntax {
-        let trimmed_syntax = syntax.trim_ascii();
-        if trimmed_syntax.is_empty() {
-            return Err(ParseError::new(
-                "`@property` `syntax` descriptor cannot be empty",
-                offset,
-            ));
-        }
-        if trimmed_syntax != "*" {
-            let missing_or_empty = rule
-                .initial_value
-                .as_deref()
-                .is_none_or(|v| v.trim_ascii().is_empty());
-            if missing_or_empty {
-                return Err(ParseError::new(
-                    "`@property` with non-universal `syntax` requires a non-empty `initial-value`",
-                    offset,
-                ));
-            }
-        }
-    }
-    Ok(rule)
 }
 
 /// 按 CSS Cascade Level 5 严格解析 `@layer` 名称列表（`<ident> [ '.' <ident> ]*`，禁止点号周围空白与杂散记号）。
@@ -1049,289 +1012,6 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
         names.push(name);
     }
     Ok(names)
-}
-
-/// 判断词法切片是否以可承载任意 `<declaration-value>`（含顶层 `{ ... }`）的声明头部开头：
-/// 自定义属性 `--ident :` 或 `@property` 规则内的 `initial-value :`。
-fn is_raw_decl_start(tokens: &[SpannedToken], mode: DeclListMode) -> bool {
-    let mut iter = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, CssToken::Whitespace));
-    let Some(SpannedToken {
-        token: CssToken::Ident(name),
-        ..
-    }) = iter.next()
-    else {
-        return false;
-    };
-    let allows_raw = (name.starts_with("--") && name.len() > 2)
-        || (mode == DeclListMode::PropertyRule && name.eq_ignore_ascii_case("initial-value"));
-    if !allows_raw {
-        return false;
-    }
-    matches!(
-        iter.next(),
-        Some(SpannedToken {
-            token: CssToken::Colon,
-            ..
-        })
-    )
-}
-
-fn parse_declaration_list(
-    src: &str,
-    tokens: &[SpannedToken],
-    mode: DeclListMode,
-) -> Result<Vec<ParsedDeclaration>, ParseError> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut stmt_is_raw = is_raw_decl_start(tokens, mode);
-    let mut stack: Vec<(DelimKind, usize)> = Vec::new();
-    for idx in 0..=tokens.len() {
-        let is_end = idx == tokens.len();
-        let is_semi =
-            !is_end && stack.is_empty() && matches!(tokens[idx].token, CssToken::Semicolon);
-        if !is_end && !is_semi {
-            match tokens[idx].token {
-                CssToken::LeftParen | CssToken::Function(_) => {
-                    if stack.len() >= MAX_VALUE_DEPTH {
-                        return Err(ParseError::new(
-                            "CSS declaration nesting exceeds maximum depth",
-                            tokens[idx].span.offset,
-                        ));
-                    }
-                    stack.push((DelimKind::Paren, tokens[idx].span.offset));
-                }
-                CssToken::LeftBracket => {
-                    if stack.len() >= MAX_VALUE_DEPTH {
-                        return Err(ParseError::new(
-                            "CSS declaration nesting exceeds maximum depth",
-                            tokens[idx].span.offset,
-                        ));
-                    }
-                    stack.push((DelimKind::Bracket, tokens[idx].span.offset));
-                }
-                CssToken::LeftBrace => {
-                    // 自定义属性、`@property initial-value` 与函数/括号内部（如 `var(--x, {color:red;})`）
-                    // 允许配对 `{ ... }` 块；仅当标准属性在顶层出现 `{` 时按非法嵌套规则拒绝。
-                    if stmt_is_raw || !stack.is_empty() {
-                        if stack.len() >= MAX_VALUE_DEPTH {
-                            return Err(ParseError::new(
-                                "CSS declaration nesting exceeds maximum depth",
-                                tokens[idx].span.offset,
-                            ));
-                        }
-                        stack.push((DelimKind::Brace, tokens[idx].span.offset));
-                    } else {
-                        return Err(ParseError::new(
-                            "nested rules are not allowed inside a declaration block",
-                            tokens[idx].span.offset,
-                        ));
-                    }
-                }
-                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    let (expected, ch) = match tokens[idx].token {
-                        CssToken::RightParen => (DelimKind::Paren, ')'),
-                        CssToken::RightBracket => (DelimKind::Bracket, ']'),
-                        CssToken::RightBrace => (DelimKind::Brace, '}'),
-                        _ => unreachable!(),
-                    };
-                    if stack.pop().map(|(k, _)| k) != Some(expected) {
-                        return Err(ParseError::new(
-                            format!("unexpected `{ch}` in declaration value"),
-                            tokens[idx].span.offset,
-                        ));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if let Some((_, open_offset)) = stack.last() {
-            return Err(ParseError::new(
-                "unterminated delimiter in declaration value",
-                *open_offset,
-            ));
-        }
-        let raw_slice = &tokens[start..idx];
-        start = idx + 1;
-        stmt_is_raw = is_raw_decl_start(tokens.get(start..).unwrap_or(&[]), mode);
-        let Some(first_non_ws) = raw_slice
-            .iter()
-            .position(|t| !matches!(t.token, CssToken::Whitespace))
-        else {
-            continue;
-        };
-        // 保留尾部空白供自定义属性区分 `--x:;`（空）与 `--x: ;`（单空格记号）。
-        match parse_single_declaration(src, &raw_slice[first_non_ws..], mode) {
-            Ok(decl) => out.push(decl),
-            Err(err)
-                if mode == DeclListMode::StyleFullCascade && is_recoverable_subst_error(&err) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(out)
-}
-
-fn parse_single_declaration(
-    src: &str,
-    tokens: &[SpannedToken],
-    mode: DeclListMode,
-) -> Result<ParsedDeclaration, ParseError> {
-    let allow_important = matches!(mode, DeclListMode::Style | DeclListMode::StyleFullCascade);
-    let Some(SpannedToken {
-        token: CssToken::Ident(prop),
-        span: prop_span,
-    }) = tokens.first()
-    else {
-        return Err(ParseError::new(
-            "expected property name at start of declaration",
-            tokens.first().map_or(0, |t| t.span.offset),
-        ));
-    };
-    let property = if prop.starts_with("--") {
-        if prop.len() == 2 {
-            return Err(ParseError::new(
-                "custom property name must contain at least one character after `--`",
-                prop_span.offset,
-            ));
-        }
-        prop.clone()
-    } else {
-        prop.to_ascii_lowercase()
-    };
-    let allow_raw_value = property.starts_with("--")
-        || (mode == DeclListMode::PropertyRule && property == "initial-value");
-    let after_prop = &tokens[1..];
-    let Some(colon_rel) = after_prop
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-    else {
-        return Err(ParseError::new(
-            format!("expected `:` after property `{property}`"),
-            prop_span.offset,
-        ));
-    };
-    if !matches!(after_prop[colon_rel].token, CssToken::Colon) {
-        return Err(ParseError::new(
-            format!("expected `:` after property `{property}`"),
-            prop_span.offset,
-        ));
-    }
-    let raw_after_colon = &after_prop[colon_rel + 1..];
-    let mut value_tokens = trim_ws(raw_after_colon);
-    let mut important = false;
-    if value_tokens.len() >= 2 {
-        let len = value_tokens.len();
-        if let CssToken::Ident(kw) = &value_tokens[len - 1].token
-            && kw.eq_ignore_ascii_case("important")
-        {
-            // `!` 与 `important` 之间允许空白。
-            let mut bang_idx = len - 2;
-            while bang_idx > 0 && matches!(value_tokens[bang_idx].token, CssToken::Whitespace) {
-                bang_idx -= 1;
-            }
-            if matches!(value_tokens[bang_idx].token, CssToken::Delim('!')) {
-                if !allow_important {
-                    return Err(ParseError::new(
-                        "`!important` is not allowed in `@property` or `@keyframes`",
-                        value_tokens[bang_idx].span.offset,
-                    ));
-                }
-                important = true;
-                value_tokens = trim_ws(&value_tokens[..bang_idx]);
-            }
-        }
-    }
-    // CSS Syntax Level 3 `<declaration-value>` 禁止在尾部 `!important` 之外出现顶层 `!`。
-    let mut bang_depth = 0usize;
-    for tok in value_tokens {
-        match tok.token {
-            CssToken::LeftParen
-            | CssToken::Function(_)
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => bang_depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                bang_depth = bang_depth.saturating_sub(1);
-            }
-            CssToken::Delim('!') if bang_depth == 0 => {
-                return Err(ParseError::new(
-                    "unexpected top-level `!` in declaration value",
-                    tok.span.offset,
-                ));
-            }
-            _ => {}
-        }
-    }
-    if value_tokens.is_empty() && !allow_raw_value {
-        return Err(ParseError::new(
-            format!("missing value for property `{property}`"),
-            prop_span.offset,
-        ));
-    }
-    // 自定义属性中 `--x: ;`（含空白且未携带 `!important`）是合法单空格记号，
-    // 与完全空的 `--x:;` 及剥离 `!important` 后为空的 `--x: !important` 区分。
-    let raw_value = if property.starts_with("--")
-        && !important
-        && value_tokens.is_empty()
-        && raw_after_colon
-            .first()
-            .is_some_and(|t| matches!(t.token, CssToken::Whitespace))
-    {
-        " ".to_owned()
-    } else {
-        slice_source(src, value_tokens)
-    };
-    let is_property_initial_value =
-        mode == DeclListMode::PropertyRule && property == "initial-value";
-    if is_property_initial_value {
-        // CSS Properties & Values Level 1：`@property` 的 `initial-value` 必须计算独立，禁止包含 `var()`/`attr()`，
-        // 同时允许合法任意 `<declaration-value>` 记号流。
-        validate_declaration_value_tokens(value_tokens, 0, false)?;
-    } else if allow_raw_value {
-        // 自定义属性始终按 `<declaration-value>` 递归校验嵌套 `var()` 与 `attr()` 语法。
-        validate_declaration_value_tokens(value_tokens, 0, true)?;
-    }
-    let has_full_cascade_subst =
-        mode == DeclListMode::StyleFullCascade && tokens_contain_var_or_attr(value_tokens);
-    let mut value = match parse_value_tokens(value_tokens) {
-        Ok(v) => v,
-        Err(_) if allow_raw_value => {
-            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
-        }
-        Err(_) if has_full_cascade_subst => {
-            // CSS Variables 1 / Values 5：含合法 `var()`/`attr()` 的标准属性在解析期保留原始记号流，
-            // 推迟至替换完成后再执行完整属性语法校验。
-            validate_declaration_value_tokens(value_tokens, 0, true)?;
-            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
-        }
-        Err(err) => return Err(err),
-    };
-    if !allow_raw_value
-        && matches!(
-            &value,
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                items,
-            } if items.iter().any(|item| matches!(item, CssValue::Empty))
-        )
-    {
-        if has_full_cascade_subst {
-            validate_declaration_value_tokens(value_tokens, 0, true)?;
-            value = CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens));
-        } else {
-            return Err(ParseError::new(
-                format!("empty comma-separated item in `{property}` value"),
-                prop_span.offset,
-            ));
-        }
-    }
-    Ok(ParsedDeclaration {
-        property,
-        raw_value,
-        value,
-        important,
-    })
 }
 
 type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);
@@ -1388,24 +1068,6 @@ pub(crate) fn take_prelude_and_block<'a>(
         "unexpected end of CSS input before `{` or `;`",
         start_offset,
     ))
-}
-
-fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
-    let slice = slice_source_ref(src, tokens).trim_ascii();
-    if slice.contains('\0') {
-        slice.replace('\0', "\u{FFFD}")
-    } else {
-        slice.to_owned()
-    }
-}
-
-fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {
-    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
-        return "";
-    };
-    let start = first.span.offset;
-    let end = last.span.offset + last.span.len;
-    src.get(start..end).unwrap_or("")
 }
 
 pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {

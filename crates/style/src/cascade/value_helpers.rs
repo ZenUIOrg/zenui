@@ -109,50 +109,79 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
 }
 
 fn calc_expr_contains_var(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var { .. } => true,
-        CalcExpr::Neg(a) => calc_expr_contains_var(a),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_expr_contains_var(a) || calc_expr_contains_var(b)
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            CalcExpr::Var { .. } => return true,
+            CalcExpr::Neg(a) => stack.push(a),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => stack.extend(xs.iter()),
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args {
+                    if let CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
+            _ => {}
         }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_expr_contains_var),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_expr_contains_var(a) || calc_expr_contains_var(b) || calc_expr_contains_var(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|a| match a {
-            CalcMathArg::Expr(e) => calc_expr_contains_var(e),
-            CalcMathArg::Keyword(_) => false,
-        }),
-        _ => false,
     }
+    false
 }
 
 fn calc_expr_contains_attr(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Var {
-            fallback,
-            fallback_raw,
-            ..
-        } => {
-            fallback.as_deref().is_some_and(css_value_contains_attr)
-                || fallback_raw
-                    .as_deref()
-                    .is_some_and(super::resolve_var::has_real_attr_token)
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            CalcExpr::Var {
+                fallback,
+                fallback_raw,
+                ..
+            } => {
+                if fallback.as_deref().is_some_and(css_value_contains_attr)
+                    || fallback_raw
+                        .as_deref()
+                        .is_some_and(super::resolve_var::has_real_attr_token)
+                {
+                    return true;
+                }
+            }
+            CalcExpr::Neg(a) => stack.push(a),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => stack.extend(xs.iter()),
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args {
+                    if let CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
+            _ => {}
         }
-        CalcExpr::Neg(a) => calc_expr_contains_attr(a),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_expr_contains_attr(a) || calc_expr_contains_attr(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_expr_contains_attr),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_expr_contains_attr(a) || calc_expr_contains_attr(b) || calc_expr_contains_attr(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
-            CalcMathArg::Expr(e) => calc_expr_contains_attr(e),
-            CalcMathArg::Keyword(_) => false,
-        }),
-        _ => false,
     }
+    false
 }
 
 /// 从属性无关值解析器产出的 [`CssValue`] 提取保留原始 ASCII 大小写的标识符文本（还原被提前归类为命名色、

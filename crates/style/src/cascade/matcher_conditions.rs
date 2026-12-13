@@ -4,6 +4,8 @@
 //! 使缺失查询容器或未知媒体特性在 `not (...)` 取反下保持 `Unknown` 并在顶层坍缩为 `false`；
 //! `FULL_CASCADE @supports` 与预级联过滤共用 [`super::decl_validate::is_valid_full_cascade_decl`]。
 
+use std::sync::Arc;
+
 use zenui_css::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
     MediaQueryList, MediaType, RangeOp, SupportsCondition,
@@ -65,12 +67,12 @@ impl TriBool {
 
 /// 判断规则的全部外层条件（`@media`、`@container`、`@supports`、`@starting-style`）是否同时成立。
 pub(crate) fn conditions_active(
-    conditions: &[RuleCondition],
+    conditions: &[Arc<RuleCondition>],
     facts: &Facts,
     inherited: &Inherited,
     env: &Environment,
 ) -> bool {
-    conditions.iter().all(|cond| match cond {
+    conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
         RuleCondition::Container(query) => eval_container_query(query, facts, inherited, env),
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
@@ -82,8 +84,11 @@ pub(crate) fn conditions_active(
 
 /// 仅求值文档级条件（`@media` 与 `@supports`），用于门控 `@layer` 声明顺序与 `@property` 登记。
 /// 按 CSS Cascade 5 与 Properties & Values 1，元素级 `@container` 与 `@starting-style` 不门控这两类文档级规则。
-pub(crate) fn document_conditions_active(conditions: &[RuleCondition], env: &Environment) -> bool {
-    conditions.iter().all(|cond| match cond {
+pub(crate) fn document_conditions_active(
+    conditions: &[Arc<RuleCondition>],
+    env: &Environment,
+) -> bool {
+    conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
         RuleCondition::Container(_) | RuleCondition::StartingStyle => true,
@@ -432,7 +437,7 @@ fn container_font_entry_matches(entry: &ContainerFontMetrics, filter: ContainerF
                     )
                 })
             } else {
-                s.split_whitespace().any(|n| n == target)
+                s.split_ascii_whitespace().any(|n| n == target)
             }
         }),
     };
@@ -441,8 +446,7 @@ fn container_font_entry_matches(entry: &ContainerFontMetrics, filter: ContainerF
 
 fn resolve_container_font_metrics(
     matched_node: &super::facts::NodeFacts,
-    steps_up: usize,
-    facts: &Facts,
+    matched_is_inherited_parent: bool,
     inherited: &Inherited,
     filter: ContainerFilter<'_>,
     env: &Environment,
@@ -454,8 +458,6 @@ fn resolve_container_font_metrics(
             .map_or(fs_px * 1.2, |lh| lh.to_f64_px());
         return (fs_px, lh_px);
     }
-    let matched_is_inherited_parent = (facts.pseudo_element.is_some() && steps_up == 0)
-        || (facts.pseudo_element.is_none() && steps_up == 1);
     if matched_is_inherited_parent && inherited.from_parent {
         let fs_px = inherited.font_size.to_f64_px();
         let lh_px =
@@ -474,7 +476,7 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
-/// 为 `@container` 条件表达式中的 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 解析外层容器基数：
+/// 为 `@container` 条件表达式中的 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 解析外层容器基数（O(1) 索引查询）：
 /// 从被查询容器自身的父节点向上按轴独立查找（inline 轴取最近 `inline-size`/`size`，block 轴取最近 `size`），
 /// 缺失时各自回退为小视口宽高。
 fn find_outer_cq_basis(
@@ -484,35 +486,36 @@ fn find_outer_cq_basis(
 ) -> (f64, f64) {
     let vw = env.viewport_width.to_f64_px();
     let vh = env.viewport_height.to_f64_px();
-    let FactsInner::InTree { tree, .. } = &facts.inner else {
+    let (FactsInner::InTree { tree, .. }, Some(start_id)) = (&facts.inner, start_parent) else {
         return (vw, vh);
     };
-    let mut cq_w: Option<f64> = None;
-    let mut cq_h: Option<f64> = None;
-    let mut cursor = start_parent;
-    while let Some(ancestor_id) = cursor {
-        if cq_w.is_some() && cq_h.is_some() {
-            break;
-        }
-        let Some(ancestor) = tree.tree_node(ancestor_id) else {
-            break;
-        };
-        let nf = &ancestor.facts;
-        if cq_w.is_none()
-            && matches!(
-                nf.container_type,
-                ContainerTypeFact::InlineSize | ContainerTypeFact::Size
-            )
-        {
-            cq_w = Some(nf.container_size.map_or(vw, |(w, _)| w.to_f64_px()));
-        }
-        if cq_h.is_none() && nf.container_type == ContainerTypeFact::Size {
-            cq_h = Some(nf.container_size.map_or(vh, |(_, h)| h.to_f64_px()));
-        }
-        cursor = ancestor.parent;
-    }
-    (cq_w.unwrap_or(vw), cq_h.unwrap_or(vh))
+    let Some(start_node) = tree.tree_node(start_id) else {
+        return (vw, vh);
+    };
+    let idx = tree.tree_index();
+    let inline_id = if matches!(
+        start_node.facts.container_type,
+        ContainerTypeFact::InlineSize | ContainerTypeFact::Size
+    ) {
+        Some(start_id)
+    } else {
+        idx.nearest_inline_container(start_id)
+    };
+    let block_id = if start_node.facts.container_type == ContainerTypeFact::Size {
+        Some(start_id)
+    } else {
+        idx.nearest_block_container(start_id)
+    };
+    let cq_w = inline_id
+        .and_then(|id| tree.node(id)?.container_size)
+        .map_or(vw, |(w, _)| w.to_f64_px());
+    let cq_h = block_id
+        .and_then(|id| tree.node(id)?.container_size)
+        .map_or(vh, |(_, h)| h.to_f64_px());
+    (cq_w, cq_h)
 }
+
+const MAX_NAMED_CONTAINER_HOPS: usize = 4_096;
 
 fn find_nearest_container(
     facts: &Facts,
@@ -534,7 +537,7 @@ fn find_nearest_container(
     {
         let (width_px, height_px) = size?;
         let (font_size_px, line_height_px) =
-            resolve_container_font_metrics(subject, 0, facts, inherited, filter, env);
+            resolve_container_font_metrics(subject, true, inherited, filter, env);
         let start_parent = match &facts.inner {
             FactsInner::InTree { tree, node } => tree.parent(*node),
             FactsInner::Standalone(_) => None,
@@ -552,50 +555,98 @@ fn find_nearest_container(
     let FactsInner::InTree { tree, node } = &facts.inner else {
         return None;
     };
-    let mut cursor = tree.parent(*node);
-    let mut steps_up = 1usize;
-    while let Some(ancestor_id) = cursor {
-        let ancestor = tree.tree_node(ancestor_id)?;
-        if let Some(size) =
-            match_container_node(&ancestor.facts, target_name, needs_inline, needs_block)
-        {
-            let (width_px, height_px) = size?;
-            let (font_size_px, line_height_px) = resolve_container_font_metrics(
-                &ancestor.facts,
-                steps_up,
-                facts,
-                inherited,
-                filter,
-                env,
-            );
-            let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
-            return Some(ResolvedContainer {
-                width_px,
-                height_px,
-                font_size_px,
-                line_height_px,
-                outer_cq_w_px,
-                outer_cq_h_px,
-            });
+    let idx = tree.tree_index();
+    let matched_id = if target_name.is_none() {
+        if needs_block {
+            idx.nearest_block_container(*node)?
+        } else if needs_inline {
+            idx.nearest_inline_container(*node)?
+        } else {
+            idx.nearest_any_container(*node)?
         }
-        cursor = ancestor.parent;
-        steps_up += 1;
-    }
-    None
+    } else {
+        let mut cursor = idx.nearest_named_container(*node);
+        let mut hops = 0usize;
+        let mut found = None;
+        while let Some(ancestor_id) = cursor {
+            if hops >= MAX_NAMED_CONTAINER_HOPS {
+                break;
+            }
+            hops += 1;
+            let ancestor = tree.tree_node(ancestor_id)?;
+            if match_container_node(&ancestor.facts, target_name, needs_inline, needs_block)
+                .is_some()
+            {
+                found = Some(ancestor_id);
+                break;
+            }
+            cursor = idx.nearest_named_container(ancestor_id);
+        }
+        found?
+    };
+    let ancestor = tree.tree_node(matched_id)?;
+    let (w, h) = ancestor.facts.container_size?;
+    let (width_px, height_px) = (w.to_f64_px(), h.to_f64_px());
+    let is_inherited_parent =
+        facts.pseudo_element.is_none() && tree.parent(*node) == Some(matched_id);
+    let (font_size_px, line_height_px) = resolve_container_font_metrics(
+        &ancestor.facts,
+        is_inherited_parent,
+        inherited,
+        filter,
+        env,
+    );
+    let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
+    Some(ResolvedContainer {
+        width_px,
+        height_px,
+        font_size_px,
+        line_height_px,
+        outer_cq_w_px,
+        outer_cq_h_px,
+    })
 }
 
-/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
+/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（O(1) 索引查询，`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
 /// 找不到对应查询容器时回退为小视口宽高）。
 pub(crate) fn resolve_container_unit_basis(
     facts: &Facts,
-    inherited: &Inherited,
+    _inherited: &Inherited,
     env: &Environment,
 ) -> (f64, f64) {
-    let cq_w = find_nearest_container(facts, inherited, None, true, false, env)
-        .map_or_else(|| env.viewport_width.to_f64_px(), |c| c.width_px);
-    let cq_h = find_nearest_container(facts, inherited, None, false, true, env)
-        .map_or_else(|| env.viewport_height.to_f64_px(), |c| c.height_px);
-    (cq_w, cq_h)
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
+    let mut cq_w: Option<f64> = None;
+    let mut cq_h: Option<f64> = None;
+    if facts.pseudo_element.is_some()
+        && let Some(subject) = facts.subject()
+    {
+        if matches!(
+            subject.container_type,
+            ContainerTypeFact::InlineSize | ContainerTypeFact::Size
+        ) {
+            cq_w = Some(subject.container_size.map_or(vw, |(w, _)| w.to_f64_px()));
+        }
+        if subject.container_type == ContainerTypeFact::Size {
+            cq_h = Some(subject.container_size.map_or(vh, |(_, h)| h.to_f64_px()));
+        }
+    }
+    if let FactsInner::InTree { tree, node } = &facts.inner {
+        let idx = tree.tree_index();
+        if cq_w.is_none() {
+            cq_w = idx
+                .nearest_inline_container(*node)
+                .and_then(|id| tree.node(id)?.container_size)
+                .map(|(w, _)| w.to_f64_px());
+        }
+        if cq_h.is_none() {
+            cq_h = idx
+                .nearest_block_container(*node)
+                .and_then(|id| tree.node(id)?.container_size)
+                .map(|(_, h)| h.to_f64_px());
+        }
+    }
+    (cq_w.unwrap_or(vw), cq_h.unwrap_or(vh))
 }
 
 fn eval_container_feature(

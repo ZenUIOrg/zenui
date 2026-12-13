@@ -10,9 +10,9 @@ use super::calc_eval::{
 };
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::computed::{
-    AlignVal, ClearVal, ComputedStyle, DisplayVal, FlexDirectionVal, FlexWrapVal, FloatVal,
-    GridAutoFlowVal, GridTracks, Inherited, IsolationVal, LegacyJustifyItems, OverflowVal,
-    OverscrollVal, PositionVal, VisibilityVal, ZIndexVal,
+    AlignVal, ClearVal, ComputedStyle, FlexDirectionVal, FlexWrapVal, FloatVal, GridAutoFlowVal,
+    GridTracks, Inherited, IsolationVal, LegacyJustifyItems, OverflowVal, OverscrollVal,
+    PositionVal, VisibilityVal, ZIndexVal,
 };
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
@@ -63,43 +63,13 @@ pub(crate) fn apply_standard_longhand(
     let out = match prop {
         // --- 布局与盒模型 ---
         P::Display => {
-            let CssValue::Ident(s) = value else {
+            let Some((val, css_text)) = super::decl_validate::canonical_display_value(value) else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            let val = match lower.as_str() {
-                "block" => DisplayVal::Block,
-                "inline" => DisplayVal::Inline,
-                "inline-block" => DisplayVal::InlineBlock,
-                "flow-root" | "-webkit-box" => DisplayVal::FlowRoot,
-                "flex" => DisplayVal::Flex,
-                "inline-flex" => DisplayVal::InlineFlex,
-                "grid" => DisplayVal::Grid,
-                "inline-grid" => DisplayVal::InlineGrid,
-                "contents" => DisplayVal::Contents,
-                "table" => DisplayVal::Table,
-                "inline-table" => DisplayVal::InlineTable,
-                "table-row" => DisplayVal::TableRow,
-                "table-cell" => DisplayVal::TableCell,
-                "table-row-group" => DisplayVal::TableRowGroup,
-                "table-header-group" => DisplayVal::TableHeaderGroup,
-                "table-footer-group" => DisplayVal::TableFooterGroup,
-                "table-column" => DisplayVal::TableColumn,
-                "table-column-group" => DisplayVal::TableColumnGroup,
-                "table-caption" => DisplayVal::TableCaption,
-                "list-item" => DisplayVal::ListItem,
-                "none" => DisplayVal::None,
-                _ => return Ok(None),
-            };
             style.layout.display = val;
-            let css_text = if lower == "-webkit-box" {
-                "flow-root".to_owned()
-            } else {
-                lower
-            };
             AppliedOutcome {
                 color: None,
-                css_text,
+                css_text: css_text.to_owned(),
             }
         }
         P::Position => {
@@ -190,7 +160,7 @@ pub(crate) fn apply_standard_longhand(
             style.layout.order = n;
             AppliedOutcome {
                 color: None,
-                css_text: n.to_string(),
+                css_text: format_css_number(f64::from(n)),
             }
         }
         P::Float => {
@@ -737,7 +707,11 @@ pub(crate) fn apply_standard_longhand(
                 style.paint.caret_color = None;
                 AppliedOutcome {
                     color: None,
-                    css_text: "auto".to_owned(),
+                    css_text: super::resolve_format::format_computed_property_typed(
+                        P::Color,
+                        style,
+                        None,
+                    ),
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 current_color_template = single_color_current_color_template(value, color_ctx);
@@ -803,7 +777,7 @@ pub(crate) fn apply_standard_longhand(
                     }
                     let clamped = css_clamp_non_neg_unbounded(n);
                     let px = FixedPx::from_f64_px(clamped);
-                    (LengthPercentage::Px(px), format_css_px(px.to_f64_px()))
+                    (LengthPercentage::Px(px), format_css_px(clamped))
                 } else {
                     let Some(node) = q.to_deferred_node() else {
                         return Ok(None);

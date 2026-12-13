@@ -935,6 +935,12 @@ pub(crate) fn apply_forced_colors(
     ];
     for (prop, field_opt) in optional_color_slots {
         let Some(field) = field_opt.as_mut() else {
+            if prop == StandardProperty::CaretColor
+                && record_trace
+                && let Some(tr) = traces.get_mut(prop.css_name())
+            {
+                tr.value = final_fg_eval.to_css_string();
+            }
             continue;
         };
         if current_color_props.contains(&prop) {

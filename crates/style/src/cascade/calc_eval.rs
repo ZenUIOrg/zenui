@@ -14,8 +14,8 @@ use super::calc_eval_ops::{
 };
 use super::computed::{ComputedLineHeight, LineHeightExact};
 use super::types::{
-    DeferredMathNode, FixedDeg, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64,
-    MathLengthId, RoundStrategy,
+    DeferredMathNode, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64, MathLengthId,
+    RoundStrategy,
 };
 
 /// 计算元素当前用于 `lh` / `rlh` 单位换算的行高像素值（无字形度量时 `normal` 按 CSS Values 4 回退 `1.2em`）。
@@ -377,45 +377,12 @@ impl EvalQty {
         }
     }
 
-    pub(crate) fn to_length_percentage(&self) -> Option<LengthPercentage> {
-        match self {
-            Self::Px(px) => Some(LengthPercentage::Px(FixedPx::from_f64_px(*px))),
-            Self::Percent(pct) => {
-                if pct.abs() > 214_748.0 {
-                    MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(
-                        *pct,
-                    )))
-                    .map(LengthPercentage::Math)
-                } else {
-                    Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
-                        *pct,
-                    )))
-                }
-            }
-            Self::PxPercent { px, pct } => {
-                if !px.is_nan() && px.abs() < 1e-9 {
-                    if pct.abs() > 214_748.0 {
-                        MathLengthId::try_intern(DeferredMathNode::PercentExact(MathF64::from_f64(
-                            *pct,
-                        )))
-                        .map(LengthPercentage::Math)
-                    } else {
-                        Some(LengthPercentage::Percent(FixedPercent::from_f64_percent(
-                            *pct,
-                        )))
-                    }
-                } else {
-                    Some(LengthPercentage::Calc {
-                        percent: FixedPercent::from_f64_percent(*pct),
-                        px: FixedPx::from_f64_px(*px),
-                    })
-                }
-            }
-            Self::DeferredMath(node) => {
-                MathLengthId::try_intern(node.clone()).map(LengthPercentage::Math)
-            }
-            _ => None,
-        }
+    /// 无副作用判定当前规约结果是否为合法 `<length-percentage>`（绝不写入全局 `MATH_LENGTHS` 驻留池）。
+    pub(crate) const fn is_length_percentage(&self) -> bool {
+        matches!(
+            self,
+            Self::Px(_) | Self::Percent(_) | Self::PxPercent { .. } | Self::DeferredMath(_)
+        )
     }
 
     pub(crate) fn to_px(&self) -> Option<f64> {
@@ -432,9 +399,9 @@ impl EvalQty {
         }
     }
 
-    pub(crate) fn to_deg(&self) -> Option<FixedDeg> {
+    pub(crate) fn to_deg(&self) -> Option<f64> {
         match *self {
-            Self::Deg(d) => Some(FixedDeg::from_f64_deg(d)),
+            Self::Deg(d) => Some(d),
             _ => None,
         }
     }
@@ -496,16 +463,31 @@ pub(crate) fn eval_length_px(value: &CssValue, ctx: &CalcContext) -> Option<f64>
     eval_css_qty(value, ctx)?.to_px()
 }
 
-/// 将 `<angle>` 值求值为 [`FixedDeg`]（仅 `allow_unitless_zero` 为真时允许裸字面量 `0`，始终拒绝 `calc(0)`）。
-pub(crate) fn eval_angle_deg(
+/// CSS `<angle>` 计算值绝对度数上限（与 Blink `((1u64 << 53) as f64) / PI` 一致，格式化为 `2.86708e+15deg`）。
+pub(crate) const MAX_CSS_DEG_VALUE: f64 = ((1u64 << 53) as f64) / std::f64::consts::PI;
+
+/// 钳制 CSS `<angle>` 计算值为有限度数（`NaN -> 0.0`，`±infinity`/超大值夹紧至 `±MAX_CSS_DEG_VALUE`）。
+pub(crate) fn clamp_css_angle_deg(deg: f64) -> f64 {
+    if deg.is_nan() {
+        0.0
+    } else {
+        deg.clamp(-MAX_CSS_DEG_VALUE, MAX_CSS_DEG_VALUE)
+    }
+}
+
+/// 将 `<angle>` 值求值为全精度 `f64` 度数（供计算值文本序列化；仅 `allow_unitless_zero` 为真时允许裸字面量 `0`，始终拒绝 `calc(0)`）。
+pub(crate) fn eval_angle_deg_f64(
     value: &CssValue,
     ctx: &CalcContext,
     allow_unitless_zero: bool,
-) -> Option<FixedDeg> {
+) -> Option<f64> {
     if allow_unitless_zero && matches!(value, CssValue::Number(n) if *n == 0.0) {
-        return Some(FixedDeg::ZERO);
+        return Some(0.0);
     }
-    eval_css_qty(value, ctx)?.to_deg()
+    match eval_css_qty(value, ctx)? {
+        EvalQty::Deg(d) => Some(clamp_css_angle_deg(d)),
+        _ => None,
+    }
 }
 
 /// 将任意标量或 `calc()` [`CssValue`] 求值为 [`EvalQty`]。
@@ -514,7 +496,7 @@ pub(crate) fn eval_css_qty(value: &CssValue, ctx: &CalcContext) -> Option<EvalQt
         CssValue::Number(v) => Some(EvalQty::Number(*v)),
         CssValue::Percentage(p) => Some(eval_percentage(*p, ctx)),
         CssValue::Dimension { value: v, unit } => eval_dimension(*v, unit, ctx),
-        CssValue::Calc(expr) => normalize_final_qty(eval_calc_expr_inner(expr, ctx, false)?),
+        CssValue::Calc(expr) => normalize_final_qty(eval_calc_expr_inner(expr, ctx, false, 0)?),
         _ => None,
     }
 }
@@ -531,23 +513,30 @@ pub(crate) fn eval_angle_percentage_qty(value: &CssValue, ctx: &CalcContext) -> 
         return Some(q);
     }
     if let CssValue::Calc(expr) = value
-        && let Some(EvalQty::Deg(d)) = eval_calc_expr_inner(expr, ctx, true)
+        && let Some(EvalQty::Deg(d)) = eval_calc_expr_inner(expr, ctx, true, 0)
     {
         return Some(EvalQty::Deg(d));
     }
     None
 }
 
-/// 递归求值 CSS Values 4 数学表达式树。
+/// 递归求值 CSS Values 4 数学表达式树（带显式递归深度上限保护，防止极端表达式溢出调用栈）。
 pub(crate) fn eval_calc_expr(expr: &CalcExpr, ctx: &CalcContext) -> Option<EvalQty> {
-    normalize_final_qty(eval_calc_expr_inner(expr, ctx, false)?)
+    normalize_final_qty(eval_calc_expr_inner(expr, ctx, false, 0)?)
 }
+
+const MAX_CALC_EVAL_DEPTH: usize = 128;
 
 fn eval_calc_expr_inner(
     expr: &CalcExpr,
     ctx: &CalcContext,
     percent_as_deg: bool,
+    depth: usize,
 ) -> Option<EvalQty> {
+    if depth > MAX_CALC_EVAL_DEPTH {
+        return None;
+    }
+    let next_depth = depth + 1;
     match expr {
         CalcExpr::Number(v) => Some(EvalQty::Number(*v)),
         CalcExpr::Const(c) => Some(EvalQty::Number(c.value())),
@@ -560,32 +549,39 @@ fn eval_calc_expr_inner(
         }
         CalcExpr::Dimension { value, unit } => eval_dimension(*value, unit, ctx),
         CalcExpr::Var { .. } => None,
-        CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr_inner(inner, ctx, percent_as_deg)?)),
+        CalcExpr::Neg(inner) => Some(neg_qty(eval_calc_expr_inner(
+            inner,
+            ctx,
+            percent_as_deg,
+            next_depth,
+        )?)),
         CalcExpr::Add(a, b) => add_qty(
-            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
-            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?,
         ),
         CalcExpr::Sub(a, b) => add_qty(
-            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
-            neg_qty(eval_calc_expr_inner(b, ctx, percent_as_deg)?),
+            eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
+            neg_qty(eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?),
         ),
         CalcExpr::Mul(a, b) => mul_qty(
-            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
-            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?,
         ),
         CalcExpr::Div(a, b) => div_qty(
-            eval_calc_expr_inner(a, ctx, percent_as_deg)?,
-            eval_calc_expr_inner(b, ctx, percent_as_deg)?,
+            eval_calc_expr_inner(a, ctx, percent_as_deg, next_depth)?,
+            eval_calc_expr_inner(b, ctx, percent_as_deg, next_depth)?,
         ),
-        CalcExpr::Min(items) => eval_minmax(items, ctx, true, percent_as_deg),
-        CalcExpr::Max(items) => eval_minmax(items, ctx, false, percent_as_deg),
+        CalcExpr::Min(items) => eval_minmax(items, ctx, true, percent_as_deg, next_depth),
+        CalcExpr::Max(items) => eval_minmax(items, ctx, false, percent_as_deg, next_depth),
         CalcExpr::Clamp(min_e, pref_e, max_e) => {
-            let min_v = eval_calc_expr_inner(min_e, ctx, percent_as_deg)?;
-            let pref_v = eval_calc_expr_inner(pref_e, ctx, percent_as_deg)?;
-            let max_v = eval_calc_expr_inner(max_e, ctx, percent_as_deg)?;
+            let min_v = eval_calc_expr_inner(min_e, ctx, percent_as_deg, next_depth)?;
+            let pref_v = eval_calc_expr_inner(pref_e, ctx, percent_as_deg, next_depth)?;
+            let max_v = eval_calc_expr_inner(max_e, ctx, percent_as_deg, next_depth)?;
             clamp_qty(min_v, pref_v, max_v)
         }
-        CalcExpr::MathFn { name, args } => eval_math_fn(name, args, ctx, percent_as_deg),
+        CalcExpr::MathFn { name, args } => {
+            eval_math_fn(name, args, ctx, percent_as_deg, next_depth)
+        }
     }
 }
 
@@ -677,13 +673,14 @@ fn eval_minmax(
     ctx: &CalcContext,
     is_min: bool,
     percent_as_deg: bool,
+    depth: usize,
 ) -> Option<EvalQty> {
     if items.is_empty() {
         return None;
     }
     let mut vals = Vec::with_capacity(items.len());
     for item in items {
-        vals.push(eval_calc_expr_inner(item, ctx, percent_as_deg)?);
+        vals.push(eval_calc_expr_inner(item, ctx, percent_as_deg, depth)?);
     }
     // 若所有项属于同一标量维度，直接折叠求值。
     let first = &vals[0];
@@ -782,10 +779,11 @@ fn eval_math_fn(
     args: &[CalcMathArg],
     ctx: &CalcContext,
     percent_as_deg: bool,
+    depth: usize,
 ) -> Option<EvalQty> {
     let expr_arg = |idx: usize| -> Option<EvalQty> {
         match args.get(idx)? {
-            CalcMathArg::Expr(e) => eval_calc_expr_inner(e, ctx, percent_as_deg),
+            CalcMathArg::Expr(e) => eval_calc_expr_inner(e, ctx, percent_as_deg, depth),
             CalcMathArg::Keyword(_) => None,
         }
     };

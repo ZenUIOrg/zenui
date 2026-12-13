@@ -7,10 +7,25 @@ use crate::value::{
 };
 use crate::value_calc_type::{expr_contains_var, infer_calc_dim_type};
 
-pub(crate) fn parse_calc_expr_depth(
+/// 单次可变参数学函数（`min()`/`max()`/`hypot()`）允许的最大参数个数，防止超大 AST 放大内存与栈深度。
+pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
+
+fn bump_calc_op(ops: &mut usize, offset: usize) -> Result<(), ParseError> {
+    *ops += 1;
+    if *ops > MAX_CALC_OPS {
+        return Err(ParseError::new(
+            "CSS calc expression exceeds maximum operator count",
+            offset,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_calc_expr_with_ops(
     tokens: &[SpannedToken],
     offset: usize,
     depth: usize,
+    ops: &mut usize,
 ) -> Result<CalcExpr, ParseError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ParseError::new(
@@ -22,7 +37,7 @@ pub(crate) fn parse_calc_expr_depth(
         tokens,
         pos: 0,
         depth,
-        ops: 0,
+        ops,
     };
     let expr = parser.parse_sum(offset)?;
     parser.skip_ws();
@@ -35,23 +50,16 @@ pub(crate) fn parse_calc_expr_depth(
     Ok(expr)
 }
 
-struct CalcParser<'a> {
+struct CalcParser<'a, 'b> {
     tokens: &'a [SpannedToken],
     pos: usize,
     depth: usize,
-    ops: usize,
+    ops: &'b mut usize,
 }
 
-impl<'a> CalcParser<'a> {
+impl<'a> CalcParser<'a, '_> {
     fn bump_op(&mut self, offset: usize) -> Result<(), ParseError> {
-        self.ops += 1;
-        if self.ops > MAX_CALC_OPS {
-            return Err(ParseError::new(
-                "CSS calc expression exceeds maximum operator count",
-                offset,
-            ));
-        }
-        Ok(())
+        bump_calc_op(self.ops, offset)
     }
 
     fn peek(&self) -> Option<&'a SpannedToken> {
@@ -188,7 +196,7 @@ impl<'a> CalcParser<'a> {
             CssToken::LeftParen => {
                 self.pos += 1;
                 let inner = take_paren_slice(self.tokens, &mut self.pos, tok_offset)?;
-                parse_calc_expr_depth(inner, tok_offset, self.depth + 1)
+                parse_calc_expr_with_ops(inner, tok_offset, self.depth + 1, self.ops)
             }
             CssToken::Function(name) => {
                 let lower = name.to_ascii_lowercase();
@@ -209,7 +217,13 @@ impl<'a> CalcParser<'a> {
                         _ => unreachable!(),
                     };
                 }
-                match parse_math_function_depth(&lower, inner, tok_offset, self.depth + 1) {
+                match parse_math_function_with_ops(
+                    &lower,
+                    inner,
+                    tok_offset,
+                    self.depth + 1,
+                    self.ops,
+                ) {
                     Some(res) => res,
                     None => Err(ParseError::new(
                         format!("unsupported function `{lower}()` inside calc()"),
@@ -247,13 +261,31 @@ pub(crate) fn parse_math_function_depth(
     offset: usize,
     depth: usize,
 ) -> Option<Result<CalcExpr, ParseError>> {
+    let mut ops = 0usize;
+    parse_math_function_with_ops(lower, inner, offset, depth, &mut ops)
+}
+
+fn parse_math_function_with_ops(
+    lower: &str,
+    inner: &[SpannedToken],
+    offset: usize,
+    depth: usize,
+    ops: &mut usize,
+) -> Option<Result<CalcExpr, ParseError>> {
     let parsed = match lower {
-        "calc" => parse_calc_expr_depth(inner, offset, depth),
+        "calc" => parse_calc_expr_with_ops(inner, offset, depth, ops),
         "min" | "max" => (|| {
             let parts = split_top_level_commas(inner)?;
+            if parts.len() > MAX_MATH_FN_ARGS {
+                return Err(ParseError::new(
+                    format!("`{lower}()` exceeds maximum argument count ({MAX_MATH_FN_ARGS})"),
+                    offset,
+                ));
+            }
             let mut exprs = Vec::with_capacity(parts.len());
             for part in parts {
-                exprs.push(parse_calc_expr_depth(part, offset, depth)?);
+                bump_calc_op(ops, offset)?;
+                exprs.push(parse_calc_expr_with_ops(part, offset, depth, ops)?);
             }
             let expr = if lower == "min" {
                 CalcExpr::Min(exprs)
@@ -271,10 +303,11 @@ pub(crate) fn parse_math_function_depth(
         "clamp" => (|| {
             let parts = split_top_level_commas(inner)?;
             if parts.len() == 3 {
+                bump_calc_op(ops, offset)?;
                 let expr = CalcExpr::Clamp(
-                    Box::new(parse_calc_expr_depth(parts[0], offset, depth)?),
-                    Box::new(parse_calc_expr_depth(parts[1], offset, depth)?),
-                    Box::new(parse_calc_expr_depth(parts[2], offset, depth)?),
+                    Box::new(parse_calc_expr_with_ops(parts[0], offset, depth, ops)?),
+                    Box::new(parse_calc_expr_with_ops(parts[1], offset, depth, ops)?),
+                    Box::new(parse_calc_expr_with_ops(parts[2], offset, depth, ops)?),
                 );
                 if infer_calc_dim_type(&expr).is_none() {
                     return Err(ParseError::new(
@@ -285,10 +318,11 @@ pub(crate) fn parse_math_function_depth(
                 return Ok(expr);
             }
             if (1..3).contains(&parts.len()) {
+                bump_calc_op(ops, offset)?;
                 let mut args = Vec::with_capacity(parts.len());
                 let mut has_var = false;
                 for part in parts {
-                    let expr = parse_calc_expr_depth(part, offset, depth)?;
+                    let expr = parse_calc_expr_with_ops(part, offset, depth, ops)?;
                     has_var |= expr_contains_var(&expr);
                     args.push(CalcMathArg::Expr(expr));
                 }
@@ -306,18 +340,21 @@ pub(crate) fn parse_math_function_depth(
         })(),
         "round" => (|| {
             let parts = split_top_level_commas(inner)?;
+            bump_calc_op(ops, offset)?;
             let args = match parts.as_slice() {
-                [a] => vec![CalcMathArg::Expr(parse_calc_expr_depth(a, offset, depth)?)],
+                [a] => vec![CalcMathArg::Expr(parse_calc_expr_with_ops(
+                    a, offset, depth, ops,
+                )?)],
                 [a, b] => {
                     if let Some(kw) = parse_round_strategy(a) {
                         vec![
                             CalcMathArg::Keyword(kw),
-                            CalcMathArg::Expr(parse_calc_expr_depth(b, offset, depth)?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
                         ]
                     } else {
                         vec![
-                            CalcMathArg::Expr(parse_calc_expr_depth(a, offset, depth)?),
-                            CalcMathArg::Expr(parse_calc_expr_depth(b, offset, depth)?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(a, offset, depth, ops)?),
+                            CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
                         ]
                     }
                 }
@@ -325,7 +362,7 @@ pub(crate) fn parse_math_function_depth(
                     let first = if let Some(kw) = parse_round_strategy(a) {
                         CalcMathArg::Keyword(kw)
                     } else if let Ok(expr @ CalcExpr::Var { .. }) =
-                        parse_calc_expr_depth(a, offset, depth)
+                        parse_calc_expr_with_ops(a, offset, depth, ops)
                     {
                         CalcMathArg::Expr(expr)
                     } else {
@@ -336,8 +373,8 @@ pub(crate) fn parse_math_function_depth(
                     };
                     vec![
                         first,
-                        CalcMathArg::Expr(parse_calc_expr_depth(b, offset, depth)?),
-                        CalcMathArg::Expr(parse_calc_expr_depth(c, offset, depth)?),
+                        CalcMathArg::Expr(parse_calc_expr_with_ops(b, offset, depth, ops)?),
+                        CalcMathArg::Expr(parse_calc_expr_with_ops(c, offset, depth, ops)?),
                     ]
                 }
                 _ => {
@@ -365,7 +402,7 @@ pub(crate) fn parse_math_function_depth(
             let (min_arity, max_arity) = match lower {
                 "mod" | "rem" | "atan2" | "pow" => (2, 2),
                 "log" => (1, 2),
-                "hypot" => (1, usize::MAX),
+                "hypot" => (1, MAX_MATH_FN_ARGS),
                 _ => (1, 1),
             };
             let allow_var_short = parts.len() < min_arity && parts.len() == 1;
@@ -378,7 +415,8 @@ pub(crate) fn parse_math_function_depth(
             let mut args = Vec::with_capacity(parts.len());
             let mut has_var = false;
             for part in &parts {
-                let expr = parse_calc_expr_depth(part, offset, depth)?;
+                bump_calc_op(ops, offset)?;
+                let expr = parse_calc_expr_with_ops(part, offset, depth, ops)?;
                 has_var |= expr_contains_var(&expr);
                 args.push(CalcMathArg::Expr(expr));
             }

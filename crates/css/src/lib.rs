@@ -18,6 +18,7 @@ mod at_rule_iter;
 mod at_rule_supports;
 mod at_rule_tokens;
 mod named_colors;
+mod parser_decls;
 #[cfg(test)]
 mod parser_dos_keyframes_tests;
 #[cfg(test)]
@@ -25,6 +26,8 @@ mod parser_extra_tests;
 mod parser_nesting;
 #[cfg(test)]
 mod parser_nesting_tests;
+#[cfg(test)]
+mod parser_recovery_dos_tests;
 mod selector_an_plus_b;
 mod selector_iter;
 mod value_calc;

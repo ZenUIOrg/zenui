@@ -45,14 +45,19 @@ impl MatchBudget {
 }
 
 /// 匹配选择器列表，返回所有实际命中分支中的最高特异性（未命中返回 `None`）。
+///
+/// 全部逗号分支共享同一个 [`MatchBudget`]，防止超大分支数绕过单次匹配步数上限。
 pub(crate) fn match_selector_list(
     list: &SelectorList,
     facts: &Facts,
     env: &Environment,
 ) -> Option<CascadeSpecificity> {
     let mut best: Option<CascadeSpecificity> = None;
+    let mut budget = MatchBudget::new();
     for sel in &list.selectors {
-        let mut budget = MatchBudget::new();
+        if budget.exhausted {
+            break;
+        }
         if match_complex_for_subject(sel, facts, env, &mut budget) && !budget.exhausted {
             let spec = CascadeSpecificity::from_css(sel.specificity());
             best = Some(best.map_or(spec, |prev| prev.max(spec)));
@@ -314,6 +319,9 @@ fn match_simple_in_tree(
         SimpleSelector::Attribute(attr) => attr_matches(attr, node),
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Dir(dir) => {
+                if !budget.take_step() {
+                    return false;
+                }
                 let resolved = resolve_node_direction(tree, node_id, env.direction);
                 dir_matches(*dir, resolved)
             }
@@ -334,58 +342,81 @@ fn match_simple_in_tree(
                 .iter()
                 .any(|rel| match_relative_has(rel, tree, node_id, env, budget)),
             PseudoClass::Empty => t_node.children.is_empty() && !node.has_text_content,
-            PseudoClass::FirstChild => child_index_1based(tree, node_id) == Some(1),
+            PseudoClass::FirstChild => {
+                budget.take_step() && child_index_1based(tree, node_id) == Some(1)
+            }
             PseudoClass::LastChild => {
+                if !budget.take_step() {
+                    return false;
+                }
                 let Some((idx, total)) = child_position(tree, node_id) else {
                     return false;
                 };
                 idx == total
             }
             PseudoClass::OnlyChild => {
+                if !budget.take_step() {
+                    return false;
+                }
                 let Some((_, total)) = child_position(tree, node_id) else {
                     return false;
                 };
                 total == 1
             }
             PseudoClass::FirstOfType => {
-                type_position(tree, node_id).is_some_and(|(idx, _)| idx == 1)
+                budget.take_step() && type_position(tree, node_id).is_some_and(|(idx, _)| idx == 1)
             }
             PseudoClass::LastOfType => {
-                type_position(tree, node_id).is_some_and(|(idx, total)| idx == total)
+                budget.take_step()
+                    && type_position(tree, node_id).is_some_and(|(idx, total)| idx == total)
             }
             PseudoClass::OnlyOfType => {
-                type_position(tree, node_id).is_some_and(|(_, total)| total == 1)
+                budget.take_step()
+                    && type_position(tree, node_id).is_some_and(|(_, total)| total == 1)
             }
             PseudoClass::NthChild(ab) => {
-                child_index_1based(tree, node_id).is_some_and(|idx| ab.matches(idx))
+                budget.take_step()
+                    && child_index_1based(tree, node_id).is_some_and(|idx| ab.matches(idx))
             }
             PseudoClass::NthChildOf(ab, filter) => {
                 filtered_child_position(tree, node_id, filter, env, budget)
                     .is_some_and(|(idx, _)| ab.matches(idx))
             }
-            PseudoClass::NthLastChild(ab) => child_position(tree, node_id)
-                .is_some_and(|(idx, total)| ab.matches(total - idx + 1)),
+            PseudoClass::NthLastChild(ab) => {
+                budget.take_step()
+                    && child_position(tree, node_id)
+                        .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+            }
             PseudoClass::NthLastChildOf(ab, filter) => {
                 filtered_child_position(tree, node_id, filter, env, budget)
                     .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
             }
             PseudoClass::NthOfType(ab) => {
-                type_position(tree, node_id).is_some_and(|(idx, _)| ab.matches(idx))
+                budget.take_step()
+                    && type_position(tree, node_id).is_some_and(|(idx, _)| ab.matches(idx))
             }
             PseudoClass::NthLastOfType(ab) => {
-                type_position(tree, node_id).is_some_and(|(idx, total)| ab.matches(total - idx + 1))
+                budget.take_step()
+                    && type_position(tree, node_id)
+                        .is_some_and(|(idx, total)| ab.matches(total - idx + 1))
             }
             PseudoClass::Root => {
                 t_node.parent.is_none() || node.states.contains(PseudoStateFlags::ROOT)
             }
             PseudoClass::Scope => {
+                if !budget.take_step() {
+                    return false;
+                }
                 node.states.contains(PseudoStateFlags::SCOPE)
                     || (!ancestor_chain_has_scope(tree, node_id)
                         && (t_node.parent.is_none()
                             || node.states.contains(PseudoStateFlags::ROOT)))
             }
-            PseudoClass::Lang(ranges) => resolve_node_lang(tree, node_id)
-                .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
+            PseudoClass::Lang(ranges) => {
+                budget.take_step()
+                    && resolve_node_lang(tree, node_id)
+                        .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r)))
+            }
             PseudoClass::HostSelector(inner) => {
                 node.states.contains(PseudoStateFlags::HOST)
                     && match_compound_in_tree(inner, tree, node_id, env, budget)
@@ -728,17 +759,7 @@ fn is_related_to_anchor(
 }
 
 fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
-    let mut cursor = Some(node_id);
-    while let Some(id) = cursor {
-        let Some(node) = tree.tree_node(id) else {
-            break;
-        };
-        if node.facts.states.contains(PseudoStateFlags::SCOPE) {
-            return true;
-        }
-        cursor = node.parent;
-    }
-    false
+    tree.tree_index().has_scope_chain(node_id)
 }
 
 fn node_lang_attr(node: &NodeFacts) -> Option<&str> {
@@ -750,16 +771,8 @@ fn resolve_single_node_lang(node: &NodeFacts) -> Option<&str> {
 }
 
 fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&str> {
-    let mut cursor = Some(node_id);
-    while let Some(id) = cursor {
-        let node = tree.tree_node(id)?;
-        if let Some(val) = node_lang_attr(&node.facts) {
-            // HTML / Selectors 4: 显式空 `lang=""` 终止祖先语言继承，声明“语言未知”。
-            return (!val.is_empty()).then_some(val);
-        }
-        cursor = node.parent;
-    }
-    None
+    let lang_node = tree.tree_index().resolved_lang_node(node_id)?;
+    tree.node(lang_node).and_then(node_lang_attr)
 }
 
 /// 按 RFC 4647 扩展语言范围过滤算法匹配 `:lang(...)`（ASCII 大小写不敏感，支持 `*` 与子标签跳过，单字符子标签阻断跳过）。
@@ -813,17 +826,7 @@ pub(crate) fn resolve_facts_direction_hint(
                     .tree_node(*node)
                     .and_then(|t| resolve_single_node_direction(&t.facts));
             }
-            let mut cursor = Some(*node);
-            while let Some(id) = cursor {
-                let Some(t_node) = tree.tree_node(id) else {
-                    break;
-                };
-                if let Some(dir) = resolve_single_node_direction(&t_node.facts) {
-                    return Some(dir);
-                }
-                cursor = t_node.parent;
-            }
-            None
+            tree.tree_index().resolved_dir(*node)
         }
     }
 }
@@ -909,7 +912,8 @@ fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
             }
         }
         AttrMatcher::Includes(word) => {
-            if word.is_empty() || word.chars().any(char::is_whitespace) {
+            // CSS Selectors 4：空白分隔词仅按 5 个 ASCII 空白字节切分与判定，NBSP / U+3000 / U+000B 属合法词内字符。
+            if word.is_empty() || word.bytes().any(|b| b.is_ascii_whitespace()) {
                 return false;
             }
             actual.split_ascii_whitespace().any(|tok| {
@@ -999,17 +1003,9 @@ fn resolve_node_direction(
     node_id: NodeId,
     default_dir: CascadeDirection,
 ) -> CascadeDirection {
-    let mut cursor = Some(node_id);
-    while let Some(id) = cursor {
-        let Some(node) = tree.tree_node(id) else {
-            break;
-        };
-        if let Some(dir) = resolve_single_node_direction(&node.facts) {
-            return dir;
-        }
-        cursor = node.parent;
-    }
-    default_dir
+    tree.tree_index()
+        .resolved_dir(node_id)
+        .unwrap_or(default_dir)
 }
 
 fn child_index_1based(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
@@ -1017,12 +1013,11 @@ fn child_index_1based(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
 }
 
 fn child_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
-    let Some(parent) = tree.parent(node_id) else {
-        return tree.node(node_id).map(|_| (1, 1));
+    let tn = tree.tree_node(node_id)?;
+    let Some(parent) = tn.parent else {
+        return Some((1, 1));
     };
-    let siblings = tree.children(parent);
-    let idx = siblings.iter().position(|&id| id == node_id)?;
-    Some((idx + 1, siblings.len()))
+    Some((tn.child_index + 1, tree.children(parent).len()))
 }
 
 fn filtered_child_position(
@@ -1071,23 +1066,7 @@ fn filtered_child_position(
 }
 
 fn type_position(tree: &ElementTree, node_id: NodeId) -> Option<(usize, usize)> {
-    let my_tag = &tree.node(node_id)?.tag;
-    let Some(parent) = tree.parent(node_id) else {
-        return Some((1, 1));
-    };
-    let mut idx = 0usize;
-    let mut total = 0usize;
-    for &sib in tree.children(parent) {
-        if let Some(s) = tree.node(sib)
-            && s.tag.eq_ignore_ascii_case(my_tag)
-        {
-            total += 1;
-            if sib == node_id {
-                idx = total;
-            }
-        }
-    }
-    (idx > 0).then_some((idx, total))
+    tree.tree_index().type_position(node_id)
 }
 
 fn state_flag_for_pseudo(pc: &PseudoClass) -> Option<PseudoStateFlags> {

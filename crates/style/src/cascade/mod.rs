@@ -33,7 +33,9 @@ pub mod computed;
 mod computed_enums;
 mod decl_validate;
 mod decl_validate_fn;
+mod deferred_math;
 pub mod facts;
+mod facts_index;
 mod legacy_inline;
 mod matcher;
 mod matcher_conditions;
@@ -61,6 +63,7 @@ mod shorthand_bg_font;
 mod shorthand_expand;
 pub mod types;
 pub mod value;
+mod value_encode;
 mod value_helpers;
 
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
@@ -783,6 +786,9 @@ impl<'a> ResolveInput<'a> {
 impl Resolve {
     /// 按 [`StyleSet`] 借用内容执行 resolve 阶段（零 `StyleSetParts` 克隆）。
     ///
+    /// 仅参与级联的 [`CompiledSheet`] 会被求值；尚未编译为规则表的过渡态 [`Sheet`]
+    /// （如作用域令牌表与 class token 表）会被跳过。
+    ///
     /// # Errors
     ///
     /// 严格主题模式下缺失主题 token、未登记字体族或求值超限时返回 [`ResolveError`]。
@@ -894,6 +900,8 @@ impl<'a> AnimateInput<'a> {
 mod capability_tests;
 #[cfg(test)]
 mod resolve_attr_cssom_cq_tests;
+#[cfg(test)]
+mod resolve_dos_parity_tests;
 #[cfg(test)]
 mod resolve_edge_extra_tests;
 #[cfg(test)]
