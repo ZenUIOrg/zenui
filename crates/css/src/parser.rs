@@ -16,8 +16,9 @@ use crate::lexer::{
 };
 pub use crate::parser_decls::is_hard_resource_limit_error;
 use crate::parser_decls::{
-    DeclListMode, is_hard_parse_limit_error, is_raw_decl_start, parse_declaration_list,
-    parse_property_block, parse_property_descriptors_full_cascade as parse_property_descs_impl,
+    DeclListMode, is_hard_budget_error, is_hard_parse_limit_error, is_raw_decl_start,
+    parse_declaration_list, parse_property_block,
+    parse_property_descriptors_full_cascade as parse_property_descs_impl,
     parse_single_lowered_declaration as parse_single_lowered_decl_impl, slice_source_ref,
 };
 pub use crate::parser_nesting::desugar_top_level_selector;
@@ -389,7 +390,7 @@ fn parse_rule_list(
                     };
                     let mq = match parse_media_query_list(prelude.trim_ascii(), profile) {
                         Ok(mq) => mq,
-                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     let next = conditions.push(RuleCondition::Media(mq));
@@ -418,7 +419,7 @@ fn parse_rule_list(
                     };
                     let cq = match parse_container_query(prelude.trim_ascii(), profile) {
                         Ok(cq) => cq,
-                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     let next = conditions.push(RuleCondition::Container(cq));
@@ -447,7 +448,7 @@ fn parse_rule_list(
                     };
                     let sup = match parse_supports_condition(prelude.trim_ascii(), profile) {
                         Ok(sup) => sup,
-                        Err(err) if tolerant && !is_hard_parse_limit_error(&err) => continue,
+                        Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     let next = conditions.push(RuleCondition::Supports(sup));
@@ -466,12 +467,18 @@ fn parse_rule_list(
                 }
                 "starting-style" => {
                     let Some(block) = block else {
+                        if tolerant {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@starting-style` must have a `{ … }` block",
                             at_offset,
                         ));
                     };
                     if !trim_ws(prelude_tokens).is_empty() {
+                        if tolerant {
+                            continue;
+                        }
                         return Err(ParseError::new(
                             "`@starting-style` does not take a prelude",
                             at_offset,
@@ -615,7 +622,7 @@ fn parse_rule_list(
                         }
                         Err(err)
                             if profile == SelectorProfile::FullCascade
-                                && !is_hard_parse_limit_error(&err) =>
+                                && !is_hard_budget_error(&err) =>
                         {
                             // CSS Properties & Values 1：非法 `@property` 仅忽略该规则，不中止样式表。
                         }
@@ -631,12 +638,13 @@ fn parse_rule_list(
                             // 永不与任何具名 `@layer` 碰撞，同时保证匿名块独立于父层与无层规则。
                             format!("(anonymous#{})", *anon_layer_seq)
                         } else {
-                            let parsed = parse_layer_names(trimmed_prelude, at_offset)?;
+                            let parsed = match parse_layer_names(trimmed_prelude, at_offset) {
+                                Ok(parsed) => parsed,
+                                Err(err) if !is_hard_budget_error(&err) => continue,
+                                Err(err) => return Err(err),
+                            };
                             if parsed.len() != 1 {
-                                return Err(ParseError::new(
-                                    "`@layer` block accepts at most one layer name",
-                                    at_offset,
-                                ));
+                                continue;
                             }
                             parsed.into_iter().next().expect("checked length 1")
                         };
@@ -656,12 +664,13 @@ fn parse_rule_list(
                         )?;
                     } else {
                         if trimmed_prelude.is_empty() {
-                            return Err(ParseError::new(
-                                "`@layer` statement requires at least one layer name",
-                                at_offset,
-                            ));
+                            continue;
                         }
-                        let names = parse_layer_names(trimmed_prelude, at_offset)?;
+                        let names = match parse_layer_names(trimmed_prelude, at_offset) {
+                            Ok(names) => names,
+                            Err(err) if !is_hard_budget_error(&err) => continue,
+                            Err(err) => return Err(err),
+                        };
                         for child in names {
                             let ln = qualify_layer_name(layer, &child, at_offset)?;
                             out.record_layer(&ln, &conditions.doc, at_offset)?;
@@ -669,21 +678,17 @@ fn parse_rule_list(
                     }
                 }
                 other => {
-                    let suggestion = match profile {
-                        SelectorProfile::FullCascade => {
-                            "supported at-rules are `@media`, `@container`, `@supports`, \
-                             `@starting-style`, `@keyframes`, `@property`, and `@layer`"
-                        }
-                        SelectorProfile::Restricted => {
-                            "supported at-rules are `@media`, `@container`, `@supports`, \
-                             `@starting-style`, `@keyframes`, and `@property`"
-                        }
-                    };
+                    if tolerant {
+                        continue;
+                    }
                     return Err(ParseError::new(
                         format!("unsupported at-rule `@{other}`"),
                         at_offset,
                     )
-                    .with_suggestion(suggestion));
+                    .with_suggestion(
+                        "supported at-rules are `@media`, `@container`, `@supports`, \
+                         `@starting-style`, `@keyframes`, and `@property`",
+                    ));
                 }
             }
             continue;
@@ -706,7 +711,11 @@ fn parse_rule_list(
                 rule_start,
             ));
         };
-        let raw_selector = parse_selector_list(selector_text.trim_ascii(), profile)?;
+        let raw_selector = match parse_selector_list(selector_text.trim_ascii(), profile) {
+            Ok(sel) => sel,
+            Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
+            Err(err) => return Err(err),
+        };
         let selector = if profile == SelectorProfile::FullCascade {
             desugar_top_level_nesting(raw_selector, &mut out.remaining_nesting_nodes, rule_start)?
         } else {
@@ -808,14 +817,18 @@ fn parse_style_block_with_nesting(
             break;
         }
         // 嵌套分组 at-rule（`@media`/`@container`/`@supports`/`@starting-style`/`@layer`）：
-        // 继承外层选择器并叠加条件或层；先刷出之前累积的声明以保持严格源码顺序。
+        // 先校验 prelude 有效后再刷出之前累积的声明，确保非法/未知嵌套 at-rule 按 CSS Syntax 3
+        // 丢弃时不切碎宿主规则的声明块，也不会中止整张样式表。
         if let CssToken::AtKeyword(name) = &block[pos].token {
-            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
             let (pt, prelude, at_block) =
-                take_prelude_and_block(src, block, &mut pos, at_offset, true)?;
+                match take_prelude_and_block(src, block, &mut pos, at_offset, true) {
+                    Ok(parsed) => parsed,
+                    Err(err) if !is_hard_parse_limit_error(&err) => break,
+                    Err(err) => return Err(err),
+                };
             if lower == "layer" {
                 let Some(at_block) = at_block else {
                     // CSS Nesting 1：样式规则体内的声明式 `@layer a, b;` 语句不是嵌套分组规则，按规范忽略。
@@ -826,16 +839,18 @@ fn parse_style_block_with_nesting(
                     *anon_layer_seq += 1;
                     format!("(anonymous#{})", *anon_layer_seq)
                 } else {
-                    let parsed = parse_layer_names(trimmed_prelude, at_offset)?;
+                    let parsed = match parse_layer_names(trimmed_prelude, at_offset) {
+                        Ok(parsed) => parsed,
+                        Err(err) if !is_hard_budget_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
                     if parsed.len() != 1 {
-                        return Err(ParseError::new(
-                            "`@layer` block accepts at most one layer name",
-                            at_offset,
-                        ));
+                        continue;
                     }
                     parsed.into_iter().next().expect("checked length 1")
                 };
                 let qualified = qualify_layer_name(layer, &child, at_offset)?;
+                flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
                 out.record_layer(&qualified, &conditions.doc, at_offset)?;
                 if selector.is_some() {
                     spend_sheet_nesting_budget(
@@ -861,46 +876,42 @@ fn parse_style_block_with_nesting(
                 continue;
             }
             let Some(at_block) = at_block else {
-                return Err(ParseError::new(
-                    format!("unsupported nested at-rule `@{lower}` without a block"),
-                    at_offset,
-                )
-                .with_suggestion(
-                    "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, `@starting-style`, or `@layer` with a `{ … }` block",
-                ));
+                continue;
             };
             let cond = match lower.as_str() {
-                "media" => RuleCondition::Media(parse_media_query_list(
+                "media" => {
+                    match parse_media_query_list(prelude.trim_ascii(), SelectorProfile::FullCascade)
+                    {
+                        Ok(mq) => RuleCondition::Media(mq),
+                        Err(err) if !is_hard_budget_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                "container" => {
+                    match parse_container_query(prelude.trim_ascii(), SelectorProfile::FullCascade)
+                    {
+                        Ok(cq) => RuleCondition::Container(cq),
+                        Err(err) if !is_hard_budget_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                "supports" => match parse_supports_condition(
                     prelude.trim_ascii(),
                     SelectorProfile::FullCascade,
-                )?),
-                "container" => RuleCondition::Container(parse_container_query(
-                    prelude.trim_ascii(),
-                    SelectorProfile::FullCascade,
-                )?),
-                "supports" => RuleCondition::Supports(parse_supports_condition(
-                    prelude.trim_ascii(),
-                    SelectorProfile::FullCascade,
-                )?),
+                ) {
+                    Ok(sup) => RuleCondition::Supports(sup),
+                    Err(err) if !is_hard_budget_error(&err) => continue,
+                    Err(err) => return Err(err),
+                },
                 "starting-style" => {
                     if !trim_ws(pt).is_empty() {
-                        return Err(ParseError::new(
-                            "`@starting-style` does not take a prelude",
-                            at_offset,
-                        ));
+                        continue;
                     }
                     RuleCondition::StartingStyle
                 }
-                other => {
-                    return Err(ParseError::new(
-                        format!("unsupported nested at-rule `@{other}`"),
-                        at_offset,
-                    )
-                    .with_suggestion(
-                        "nested at-rules inside a style block must be `@media`, `@container`, `@supports`, `@starting-style`, or `@layer`",
-                    ));
-                }
+                _ => continue,
             };
+            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let next = conditions.push(cond);
             if selector.is_some() {
                 spend_sheet_nesting_budget(&mut out.remaining_nesting_nodes, sel_cost, at_offset)?;
@@ -923,14 +934,15 @@ fn parse_style_block_with_nesting(
         }
         let item_start = pos;
         let is_custom_decl = is_raw_decl_start(&block[item_start..], DeclListMode::Style);
-        let is_colon_decl = is_decl_colon_syntax(&block[item_start..]);
         let mut delim_stack: Vec<DelimKind> = Vec::new();
         let mut saw_brace = false;
         while pos < block.len() {
+            // CSS Syntax 3 / CSS Nesting 1：在样式规则体内，非自定义属性遇到顶层 `{` 即以
+            // `{ … }` 结束该条项（无需尾随 `;`）；合法嵌套选择器进入嵌套展开，畸形项（如
+            // `foo: { bar: 1; }`、`color:red { ... }`）在下方校验失败后整块丢弃并恢复后续声明。
             if matches!(block[pos].token, CssToken::LeftBrace)
                 && delim_stack.is_empty()
                 && !is_custom_decl
-                && !is_colon_decl
             {
                 saw_brace = true;
                 break;
@@ -959,14 +971,23 @@ fn parse_style_block_with_nesting(
             pos += 1;
         }
         if saw_brace {
-            flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
             let mut nested_pos = item_start;
             let nested_offset = block[item_start].span.offset;
             let (_pt, nested_sel_text, nested_block) =
-                take_prelude_and_block(src, block, &mut nested_pos, nested_offset, true)?;
+                match take_prelude_and_block(src, block, &mut nested_pos, nested_offset, true) {
+                    Ok(parsed) => parsed,
+                    Err(err) if !is_hard_parse_limit_error(&err) => break,
+                    Err(err) => return Err(err),
+                };
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
-                let raw_nested_sel = parse_nested_selector_list(nested_sel_text.trim_ascii())?;
+                let raw_nested_sel = match parse_nested_selector_list(nested_sel_text.trim_ascii())
+                {
+                    Ok(sel) => sel,
+                    Err(err) if !is_hard_budget_error(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                flush_own_decls(&mut own_decl_tokens, &mut emitted_any, out)?;
                 let empty_parent = SelectorList {
                     selectors: Vec::new(),
                 };
@@ -1075,55 +1096,6 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
         names.push(name);
     }
     Ok(names)
-}
-
-/// 判断语句前缀是否为明确的声明语法（`ident : <ws|{>`），以区分 `foo: { bar: 1; };` 与嵌套规则选择器。
-fn is_decl_colon_syntax(tokens: &[SpannedToken]) -> bool {
-    let mut idx = 0usize;
-    while matches!(
-        tokens.get(idx),
-        Some(SpannedToken {
-            token: CssToken::Whitespace,
-            ..
-        })
-    ) {
-        idx += 1;
-    }
-    if !matches!(
-        tokens.get(idx),
-        Some(SpannedToken {
-            token: CssToken::Ident(_),
-            ..
-        })
-    ) {
-        return false;
-    }
-    idx += 1;
-    while matches!(
-        tokens.get(idx),
-        Some(SpannedToken {
-            token: CssToken::Whitespace,
-            ..
-        })
-    ) {
-        idx += 1;
-    }
-    if !matches!(
-        tokens.get(idx),
-        Some(SpannedToken {
-            token: CssToken::Colon,
-            ..
-        })
-    ) {
-        return false;
-    }
-    matches!(
-        tokens.get(idx + 1),
-        Some(SpannedToken {
-            token: CssToken::Whitespace | CssToken::LeftBrace,
-            ..
-        })
-    )
 }
 
 type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);

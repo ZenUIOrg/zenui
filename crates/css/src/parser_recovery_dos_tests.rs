@@ -501,3 +501,130 @@ fn full_cascade_recovers_braces_in_parens_and_stray_delims_in_keyframes_property
             .contains("unterminated")
     );
 }
+
+#[test]
+fn full_cascade_recovers_style_block_braces_minified_colons_and_nested_at_rules() {
+    // 1. 样式块内非自定义属性遇到顶层 `{ ... }` 时按 CSS Syntax 3 在闭合 `}` 结束当前项（无需尾随 `;`），
+    //    不吞掉后续声明或嵌套规则；自定义属性与括号内 `{ ... }` 仍继续扫描至顶层 `;`。
+    let css = r#"
+        #r1 { color: rgb(1, 2, 3); foo: { bar: 1; } padding-top: 9px; }
+        #r2 { color: rgb(1, 2, 3); foo: 1px { bar: 1; } padding-top: 9px; }
+        #r3 { color: rgb(1, 2, 3); foo: { bar: 1; } .c { padding-top: 9px; } color: rgb(4, 5, 6); }
+        #c1 { color: rgb(1, 2, 3); --x: { bar: 1; } padding-top: 9px; }
+        #p1 { color: rgb(1, 2, 3); foo: ({ bar: 1; }) padding-top: 9px; }
+        #m1 { color: rgb(1, 2, 3); color:rgb(9,9,9) { bar: 1; }; padding-top: 9px; }
+        #m2 { color: rgb(1, 2, 3); foo:1px { bar: 1; } padding-top: 9px; }
+        #m3 { color: rgb(1, 2, 3); foo:#fff { bar: 1; } padding-top: 9px; }
+        #ok { color: rgb(1, 2, 3); span:first-child { padding-top: 9px; } margin-top: 7px; }
+    "#;
+    let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+        .expect("FullCascade style block brace and minified colon recovery");
+    let props_for_id = |target: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for r in &sheet.rules {
+            if let ParsedRule::Style {
+                selector,
+                declarations,
+                ..
+            } = r
+                && selector.selectors.iter().any(|c| {
+                    c.tail.is_empty()
+                        && c.head.simples.iter().any(|s| {
+                            matches!(s, crate::selector::SimpleSelector::Id(id) if id == target)
+                        })
+                })
+            {
+                for d in declarations {
+                    out.push(d.property.clone());
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(props_for_id("r1"), vec!["color", "padding-top"]);
+    assert_eq!(props_for_id("r2"), vec!["color", "padding-top"]);
+    assert_eq!(props_for_id("r3"), vec!["color", "color"]);
+    assert!(
+        sheet.rules.iter().any(|r| matches!(
+            r,
+            ParsedRule::Style { selector, declarations, .. }
+                if !selector.selectors[0].tail.is_empty()
+                    && declarations.iter().any(|d| d.property == "padding-top")
+        )),
+        "nested `.c` rule after `foo: {{ bar: 1; }}` must survive"
+    );
+    assert_eq!(props_for_id("c1"), vec!["color", "--x"]);
+    assert_eq!(props_for_id("p1"), vec!["color"]);
+    assert_eq!(props_for_id("m1"), vec!["color", "padding-top"]);
+    assert_eq!(props_for_id("m2"), vec!["color", "padding-top"]);
+    assert_eq!(props_for_id("m3"), vec!["color", "padding-top"]);
+    assert_eq!(props_for_id("ok"), vec!["color", "margin-top"]);
+
+    // 2. 样式块内嵌套 `@media`/`@container`/`@supports`/`@starting-style`/`@layer`/未知 at-rule 畸形或无块时单条恢复。
+    let nested_at_css = r#"
+        #n1 { color: rgb(1, 2, 3); @media ) { color: red; } height: 20px; }
+        #n2 { color: rgb(1, 2, 3); @media (min-width: 1px); height: 20px; }
+        #n3 { color: rgb(1, 2, 3); @container ) { color: red; } height: 20px; }
+        #n4 { color: rgb(1, 2, 3); @supports ) { color: red; } height: 20px; }
+        #n5 { color: rgb(1, 2, 3); @supports (foo ] bar) { color: red; } height: 20px; }
+        #n6 { color: rgb(1, 2, 3); padding-top: 5px; @media (min-width: 1px) }
+    "#;
+    let nested_sheet = parse_stylesheet(nested_at_css, SelectorProfile::FullCascade)
+        .expect("FullCascade nested at-rule recovery");
+    assert_eq!(nested_sheet.rules.len(), 6);
+    for (idx, expected) in [
+        (0, vec!["color", "height"]),
+        (1, vec!["color", "height"]),
+        (2, vec!["color", "height"]),
+        (3, vec!["color", "height"]),
+        (4, vec!["color", "height"]),
+        (5, vec!["color", "padding-top"]),
+    ] {
+        let ParsedRule::Style { declarations, .. } = &nested_sheet.rules[idx] else {
+            panic!("expected rule {idx}");
+        };
+        let got: Vec<&str> = declarations.iter().map(|d| d.property.as_str()).collect();
+        assert_eq!(got, expected, "nested at-rule case #{idx}");
+    }
+}
+
+#[test]
+fn full_cascade_recovers_top_level_invalid_selectors_and_unknown_at_rules() {
+    let css = r#"
+        bad) { color: red; }
+        ??? { color: red; }
+        .a, { color: red; }
+        @unknown-foo bar { .z { color: red; } }
+        @starting-style extra { .z { color: red; } }
+        @starting-style;
+        @supports (foo ] bar) { .z { color: red; } }
+        .ok { color: rgb(0, 128, 0); }
+    "#;
+    let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+        .expect("FullCascade drops invalid top-level selectors and unknown at-rules");
+    assert_eq!(sheet.rules.len(), 1);
+    let ParsedRule::Style {
+        selector,
+        declarations,
+        ..
+    } = &sheet.rules[0]
+    else {
+        panic!("expected surviving `.ok` rule");
+    };
+    assert_eq!(selector.selectors.len(), 1);
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations[0].property, "color");
+
+    // Restricted 档继续对非法选择器、未知 at-rule 与畸形 `@starting-style` 严格报错。
+    for bad in [
+        "bad) { color: red; } .ok { color: green; }",
+        "@unknown-foo bar { .ok { color: green; } }",
+        "@starting-style extra { .ok { color: green; } }",
+        "@starting-style; .ok { color: green; }",
+    ] {
+        assert!(
+            parse_stylesheet(bad, SelectorProfile::Restricted).is_err(),
+            "Restricted must reject `{bad}`"
+        );
+    }
+}

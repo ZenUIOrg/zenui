@@ -39,6 +39,7 @@ mod facts_index;
 mod legacy_inline;
 mod matcher;
 mod matcher_conditions;
+mod matcher_style_query;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;

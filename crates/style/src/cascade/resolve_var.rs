@@ -336,7 +336,7 @@ fn collect_active_var_ids(
                             && let Some(attr_val) = present
                             && !active_attrs.iter().any(|a| a == attr_name)
                         {
-                            let trimmed = attr_val.trim();
+                            let trimmed = attr_val.trim_ascii();
                             if validate_declaration_value_str(trimmed, false, true).is_ok() {
                                 match probe_attr_type_syntax_active(
                                     attr_name,

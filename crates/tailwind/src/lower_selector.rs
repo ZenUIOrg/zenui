@@ -23,7 +23,7 @@ pub(crate) fn combine_nested_selector(
     let mut total_bytes = 0usize;
 
     for raw_branch in raw_branches {
-        let branch = raw_branch.trim();
+        let branch = raw_branch.trim_ascii();
         if branch.is_empty() {
             continue;
         }
@@ -86,7 +86,7 @@ pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
     let raw_branches = crate::candidate::split_top_level(selector, ',');
     let mut live_branches = Vec::with_capacity(raw_branches.len());
     for raw_branch in raw_branches {
-        let branch = raw_branch.trim();
+        let branch = raw_branch.trim_ascii();
         if branch.is_empty() {
             continue;
         }
@@ -181,7 +181,7 @@ pub(crate) fn has_unquoted_double_colon(selector: &str) -> bool {
 
 /// 判定选择器串在顶层（括号、方括号与引号外）是否包含组合符（空白、`>`、`+`、`~`）。
 pub(crate) fn has_top_level_combinator(selector: &str) -> bool {
-    let trimmed = selector.trim();
+    let trimmed = selector.trim_ascii();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -229,7 +229,7 @@ pub(crate) fn substitute_amp_checked(
         }
         return Ok(template.to_owned());
     }
-    if template.trim() == "&" {
+    if template.trim_ascii() == "&" {
         if replacement.len() > MAX_LOWERED_SELECTOR_BYTES {
             return Err(SheetParseError::Parse(format!(
                 "lowered selector exceeds maximum length ({MAX_LOWERED_SELECTOR_BYTES} bytes)"
@@ -404,7 +404,7 @@ fn complex_has_pseudo_element(sel: &ComplexSelector) -> bool {
 pub(crate) fn desugar_nested_parent_for_amp(parent_selector: &str) -> String {
     let mut live = Vec::new();
     for raw in crate::candidate::split_top_level(parent_selector, ',') {
-        let branch = raw.trim();
+        let branch = raw.trim_ascii();
         if branch.is_empty() {
             continue;
         }

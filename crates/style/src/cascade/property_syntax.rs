@@ -1299,15 +1299,15 @@ fn format_validated_leaf_syntax(
         }
         PropertySyntax::CustomIdent | PropertySyntax::Ident(_) => {
             Some(super::value::extract_ident_text(val).map_or_else(
-                || raw.trim().to_owned(),
+                || raw.trim_ascii().to_owned(),
                 |s| zenui_css::at_rule::escape_css_ident(&s),
             ))
         }
         PropertySyntax::StringVal => Some(match val {
             CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
-            _ => raw.trim().to_owned(),
+            _ => raw.trim_ascii().to_owned(),
         }),
-        PropertySyntax::Url | PropertySyntax::Image => Some(raw.trim().to_owned()),
+        PropertySyntax::Url | PropertySyntax::Image => Some(raw.trim_ascii().to_owned()),
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }
 }

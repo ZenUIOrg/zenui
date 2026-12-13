@@ -556,6 +556,18 @@ pub struct ComputedStyle {
     pub(crate) current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器的字体度量栈（稀疏表，仅存在容器祖先时分配，供后代 `@container` 内 `em`/`lh` 求值）。
     pub(crate) ancestor_container_fonts: Option<Arc<[ContainerFontMetrics]>>,
+    /// 祖先容器样式查询快照栈（稀疏表，仅存在具名或非 `normal` 容器祖先时分配，供后代 `@container style(...)` 求值）。
+    pub(crate) ancestor_style_containers: Option<Arc<[ContainerStyleSnapshot]>>,
+    /// 当前节点父级的继承自定义属性快照（供子代 `@container style(--x: inherit)` 查询本节点时读取本节点的父值）。
+    pub(crate) parent_custom_props_snapshot: Option<Arc<CustomProps>>,
+    /// 当前节点父级的已注册 `@property` 槽位快照（供子代 `@container style(--x: inherit)` 读取非继承注册属性父值）。
+    pub(crate) parent_slots_snapshot: Option<Arc<RegisteredProps>>,
+    /// 当前节点是否拥有真实父元素（`:root` 为 `false`，供 `@container style(--x: inherit)` 判断）。
+    pub(crate) has_parent: bool,
+    /// `NodeFacts` 显式提供的容器类型回退（当 CSS 未声明 `container-type` 时补齐样式查询容器匹配）。
+    pub(crate) facts_container_type: ContainerTypeVal,
+    /// `NodeFacts` 显式提供的容器名回退（当 CSS 未声明 `container-name` 时补齐具名样式查询匹配）。
+    pub(crate) facts_container_names: Option<Arc<str>>,
     /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
@@ -646,6 +658,39 @@ pub(crate) struct ContainerFontMetrics {
     pub(crate) font_size: FixedPx,
     /// 容器无损计算行高像素值。
     pub(crate) line_height_px: MathF64,
+}
+
+/// 沿继承链传播的容器祖先样式查询快照（仅在祖先具备 `container-name` 或非 `normal` `container-type` 时分配）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContainerStyleSnapshot {
+    /// 容器包含轴类型。
+    pub(crate) container_type: ContainerTypeVal,
+    /// 可选空格分隔的 `container-name`。
+    pub(crate) names: Option<Arc<str>>,
+    /// 容器自身可继承自定义属性（未注册 + `inherits: true` 已注册）。
+    pub(crate) custom_props: Option<Arc<CustomProps>>,
+    /// 容器自身全部已注册 `@property` 槽位（含 `inherits: false`）。
+    pub(crate) slots: Option<Arc<RegisteredProps>>,
+    /// 容器父级的自定义属性（用于求值 `style(--x: inherit)`）。
+    pub(crate) parent_custom_props: Option<Arc<CustomProps>>,
+    /// 容器父级的已注册 `@property` 槽位（用于求值非继承属性 `style(--x: inherit)`）。
+    pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
+    /// 容器自身是否存在父元素（`:root` 为 `false`）。
+    pub(crate) has_parent: bool,
+    /// 容器计算字号（供 `style(--len: 2em)` 求值）。
+    pub(crate) font_size: FixedPx,
+    /// 容器无损计算行高像素值（供 `style(--len: 1lh)` 求值）。
+    pub(crate) line_height_px: MathF64,
+    /// 容器计算前景色（供 `style(--c: currentColor)` 求值）。
+    pub(crate) color: ColorRgba,
+    /// 容器非 sRGB `color` 文本。
+    pub(crate) color_css: Option<Arc<str>>,
+    /// 容器系统色身份。
+    pub(crate) color_system: Option<CascadeSystemColor>,
+    /// 容器无损精确色。
+    pub(crate) color_exact: Option<ExactColor>,
+    /// 容器计算 `color-scheme`（供 `style(--c: light-dark(...))` 求值）。
+    pub(crate) color_scheme: Option<Arc<str>>,
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -880,6 +925,16 @@ pub struct Inherited {
     pub(crate) inherited_current_color_exprs: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
     /// 祖先容器（含自身为容器的父级）的字体度量栈（供 `@container` 内 `em`/`lh` 求值）。
     pub(crate) container_fonts: Option<Arc<[ContainerFontMetrics]>>,
+    /// 直接父级全部已注册 `@property` 槽位（含 `inherits: false`，供未具名 `@container style(...)` 直接查询父级）。
+    pub(crate) parent_slots: Option<Arc<RegisteredProps>>,
+    /// 直接父级的自定义属性父值（即祖父级，供 `@container style(--x: inherit)` 查询直接父级）。
+    pub(crate) parent_parent_custom_props: Option<Arc<CustomProps>>,
+    /// 直接父级的已注册槽位父值（即祖父级，供非继承属性 `style(--x: inherit)`）。
+    pub(crate) parent_parent_slots: Option<Arc<RegisteredProps>>,
+    /// 直接父级是否拥有真实父元素（`:root` 的子节点为 `false`，孙节点及以上为 `true`）。
+    pub(crate) parent_has_grandparent: bool,
+    /// 祖先容器（含 `container-type: normal` 的具名容器）样式查询快照栈。
+    pub(crate) ancestor_style_containers: Option<Arc<[ContainerStyleSnapshot]>>,
     /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// 父级 `justify-items` 若为 `legacy <left|center|right>`，沿继承链传播给后代的 `legacy` / 初始值。
@@ -956,6 +1011,11 @@ impl Inherited {
             inherited_system_colors: None,
             inherited_current_color_exprs: None,
             container_fonts: None,
+            parent_slots: None,
+            parent_parent_custom_props: None,
+            parent_parent_slots: None,
+            parent_has_grandparent: false,
+            ancestor_style_containers: None,
             attr_tainted_custom: None,
             legacy_justify_items: None,
             from_parent: false,
@@ -1018,27 +1078,63 @@ impl Inherited {
                 .collect();
             (!kept.is_empty()).then(|| Arc::new(kept))
         });
-        let container_fonts = if parent.props.container_type != ContainerTypeVal::Normal {
-            let fs_px = parent.text.font_size.to_f64_px();
-            let lh_px = super::calc_eval::computed_line_height_px(
-                parent.text.line_height,
-                parent.line_height_exact,
-                fs_px,
-            );
+        let eff_container_type = if parent.props.container_type != ContainerTypeVal::Normal {
+            parent.props.container_type
+        } else {
+            parent.facts_container_type
+        };
+        let eff_container_names = parent
+            .props
+            .container_name
+            .clone()
+            .or_else(|| parent.facts_container_names.clone());
+        let parent_fs_px = parent.text.font_size.to_f64_px();
+        let parent_lh_px = super::calc_eval::computed_line_height_px(
+            parent.text.line_height,
+            parent.line_height_exact,
+            parent_fs_px,
+        );
+        let container_fonts = if eff_container_type != ContainerTypeVal::Normal {
             let mut entries = parent
                 .ancestor_container_fonts
                 .as_ref()
                 .map_or_else(Vec::new, |s| s.to_vec());
             entries.push(ContainerFontMetrics {
-                container_type: parent.props.container_type,
-                names: parent.props.container_name.clone(),
+                container_type: eff_container_type,
+                names: eff_container_names.clone(),
                 font_size: parent.text.font_size,
-                line_height_px: MathF64::from_f64(lh_px),
+                line_height_px: MathF64::from_f64(parent_lh_px),
             });
             Some(Arc::from(entries))
         } else {
             parent.ancestor_container_fonts.clone()
         };
+        let ancestor_style_containers =
+            if eff_container_type != ContainerTypeVal::Normal || eff_container_names.is_some() {
+                let mut entries = parent
+                    .ancestor_style_containers
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| s.to_vec());
+                entries.push(ContainerStyleSnapshot {
+                    container_type: eff_container_type,
+                    names: eff_container_names,
+                    custom_props: custom_props.clone(),
+                    slots: parent.slots.clone(),
+                    parent_custom_props: parent.parent_custom_props_snapshot.clone(),
+                    parent_slots: parent.parent_slots_snapshot.clone(),
+                    has_parent: parent.has_parent,
+                    font_size: parent.text.font_size,
+                    line_height_px: MathF64::from_f64(parent_lh_px),
+                    color: parent.text.color,
+                    color_css: parent.color_css.clone(),
+                    color_system: parent.color_system,
+                    color_exact: parent.color_exact,
+                    color_scheme: parent.props.color_scheme.clone(),
+                });
+                Some(Arc::from(entries))
+            } else {
+                parent.ancestor_style_containers.clone()
+            };
         let attr_tainted_custom = parent.attr_tainted_custom.as_ref().and_then(|set| {
             let kept: std::collections::BTreeSet<CustomPropId> = set
                 .iter()
@@ -1106,6 +1202,11 @@ impl Inherited {
             inherited_system_colors,
             inherited_current_color_exprs,
             container_fonts,
+            parent_slots: parent.slots.clone(),
+            parent_parent_custom_props: parent.parent_custom_props_snapshot.clone(),
+            parent_parent_slots: parent.parent_slots_snapshot.clone(),
+            parent_has_grandparent: parent.has_parent,
+            ancestor_style_containers,
             attr_tainted_custom,
             legacy_justify_items: parent.legacy_justify_items,
             from_parent: true,

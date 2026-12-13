@@ -4,6 +4,7 @@
 //! 使缺失查询容器或未知媒体特性在 `not (...)` 取反下保持 `Unknown` 并在顶层坍缩为 `false`；
 //! `FULL_CASCADE @supports` 与预级联过滤共用 [`super::decl_validate::is_valid_full_cascade_decl`]。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
@@ -15,28 +16,30 @@ use zenui_css::value::{CssValue, validate_declaration_value_str};
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::{CapabilityMatrix, CapabilityProfile};
-use super::computed::{ContainerFontMetrics, ContainerTypeVal, Inherited};
+use super::computed::{ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited};
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::{ContainerTypeFact, Environment, Facts, FactsInner, PseudoStateFlags};
-use super::property::{PropertyId, StandardProperty};
+use super::matcher_style_query::{StyleContainerContext, eval_style_condition};
+use super::property::{CustomPropId, PropertyId, StandardProperty};
+use super::sheet::RegisteredProperty;
 use super::types::{
     CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, MathF64,
     PointerPref, ReducedMotionPref,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TriBool {
+pub(crate) enum TriBool {
     True,
     False,
     Unknown,
 }
 
 impl TriBool {
-    const fn from_bool(b: bool) -> Self {
+    pub(crate) const fn from_bool(b: bool) -> Self {
         if b { Self::True } else { Self::False }
     }
 
-    const fn not(self) -> Self {
+    pub(crate) const fn not(self) -> Self {
         match self {
             Self::True => Self::False,
             Self::False => Self::True,
@@ -44,7 +47,7 @@ impl TriBool {
         }
     }
 
-    const fn and(self, other: Self) -> Self {
+    pub(crate) const fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::False, _) | (_, Self::False) => Self::False,
             (Self::True, Self::True) => Self::True,
@@ -52,7 +55,7 @@ impl TriBool {
         }
     }
 
-    const fn or(self, other: Self) -> Self {
+    pub(crate) const fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::True, _) | (_, Self::True) => Self::True,
             (Self::False, Self::False) => Self::False,
@@ -60,7 +63,7 @@ impl TriBool {
         }
     }
 
-    const fn is_true(self) -> bool {
+    pub(crate) const fn is_true(self) -> bool {
         matches!(self, Self::True)
     }
 }
@@ -70,11 +73,14 @@ pub(crate) fn conditions_active(
     conditions: &[Arc<RuleCondition>],
     facts: &Facts,
     inherited: &Inherited,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     env: &Environment,
 ) -> bool {
     conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
-        RuleCondition::Container(query) => eval_container_query(query, facts, inherited, env),
+        RuleCondition::Container(query) => {
+            eval_container_query(query, facts, inherited, prop_defs, env)
+        }
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
         RuleCondition::StartingStyle => facts
             .subject()
@@ -114,7 +120,7 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
 /// 标准属性仅对本引擎 `StandardProperty` 中已实现且能被接受的声明返回 `true`，
 /// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
 fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
-    let prop_trimmed = property.trim();
+    let prop_trimmed = property.trim_ascii();
     if prop_trimmed.is_empty() {
         return false;
     }
@@ -123,7 +129,7 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
     if PropertyId::is_valid_custom_name(prop_trimmed) {
         return validate_declaration_value_str(value, true, true).is_ok();
     }
-    let val_trimmed = value.trim();
+    let val_trimmed = value.trim_ascii();
     if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
         return false;
     }
@@ -331,12 +337,63 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
     }
 }
 
+fn container_root_metrics(inherited: &Inherited, env: &Environment) -> (f64, f64) {
+    if env.capability.profile() == CapabilityProfile::Current {
+        // ADR-0075：`CURRENT` 档下媒体与容器查询的根相对单位均取未乘 `text_scale` 的初始根字号。
+        let base = env.initial_root_font_size.to_f64_px();
+        (base, base * 1.2)
+    } else {
+        // CSS Containment 3：`FULL_CASCADE` 档下 `@container` 根相对单位取 `:root` 计算字号与行高。
+        let fs = inherited
+            .root_font_size_px
+            .map_or_else(|| env.scaled_root_font_size().to_f64_px(), MathF64::to_f64);
+        let lh = inherited
+            .root_line_height_px
+            .map_or(fs * 1.2, MathF64::to_f64);
+        (fs, lh)
+    }
+}
+
+fn container_style_snapshot_matches(
+    snap: &ContainerStyleSnapshot,
+    filter: ContainerFilter<'_>,
+) -> bool {
+    let axis_ok = if filter.needs_block {
+        snap.container_type == ContainerTypeVal::Size
+    } else if filter.needs_inline {
+        matches!(
+            snap.container_type,
+            ContainerTypeVal::InlineSize | ContainerTypeVal::Size
+        )
+    } else {
+        snap.container_type != ContainerTypeVal::Normal
+    };
+    let name_ok = match filter.target_name {
+        None => true,
+        Some(target) => snap
+            .names
+            .as_deref()
+            .is_some_and(|s| container_name_entry_matches(s, target)),
+    };
+    axis_ok && name_ok
+}
+
 fn eval_container_query(
     query: &ContainerQuery,
     facts: &Facts,
     inherited: &Inherited,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     env: &Environment,
 ) -> bool {
+    // 无头样式引擎不含滚动状态源（`scroll-state(...)` 等查询函数无可用容器，按 CSS Containment 3
+    // 多类型容器选择规则直接无匹配，不因 `or` 旁路退化为仅尺寸匹配）。
+    if query
+        .features
+        .iter()
+        .any(|f| matches!(f, ContainerFeature::Other(_)))
+    {
+        return false;
+    }
     let needs_block = query.features.iter().any(|f| {
         matches!(
             f,
@@ -359,18 +416,89 @@ fn eval_container_query(
                 ContainerFeature::Boolean(name) if matches!(name.as_str(), "width" | "inline-size")
             )
     });
-    let Some(container) = find_nearest_container(
-        facts,
-        inherited,
-        query.name.as_deref(),
-        needs_inline,
-        needs_block,
-        env,
-    ) else {
-        return false;
+    let has_size = needs_inline || needs_block;
+    let has_style = query
+        .features
+        .iter()
+        .any(|f| matches!(f, ContainerFeature::Style(_)));
+
+    let (size_container, style_ctx) = if !has_size && has_style {
+        let (root_fs, root_lh) = container_root_metrics(inherited, env);
+        let (outer_cq_w, outer_cq_h) = resolve_container_unit_basis(facts, inherited, env);
+        let style_ctx = if let Some(target_name) = query.name.as_deref() {
+            let Some(snap) = inherited.ancestor_style_containers.as_ref().and_then(|s| {
+                s.iter().rev().find(|e| {
+                    e.names
+                        .as_deref()
+                        .is_some_and(|n| container_name_entry_matches(n, target_name))
+                })
+            }) else {
+                return false;
+            };
+            StyleContainerContext::from_snapshot(snap, root_fs, root_lh, outer_cq_w, outer_cq_h)
+        } else {
+            if !inherited.from_parent {
+                return false;
+            }
+            StyleContainerContext::from_direct_parent(
+                inherited, root_fs, root_lh, outer_cq_w, outer_cq_h,
+            )
+        };
+        (None, Some(style_ctx))
+    } else {
+        let Some((container, matched_is_parent)) = find_nearest_container(
+            facts,
+            inherited,
+            query.name.as_deref(),
+            needs_inline,
+            needs_block,
+            env,
+        ) else {
+            return false;
+        };
+        let style_ctx = if has_style {
+            let filter = ContainerFilter {
+                target_name: query.name.as_deref(),
+                needs_inline,
+                needs_block,
+            };
+            if matched_is_parent && inherited.from_parent {
+                Some(StyleContainerContext::from_direct_parent(
+                    inherited,
+                    container.root_font_size_px,
+                    container.root_line_height_px,
+                    container.outer_cq_w_px,
+                    container.outer_cq_h_px,
+                ))
+            } else {
+                inherited
+                    .ancestor_style_containers
+                    .as_ref()
+                    .and_then(|s| {
+                        s.iter()
+                            .rev()
+                            .find(|e| container_style_snapshot_matches(e, filter))
+                    })
+                    .map(|snap| {
+                        StyleContainerContext::from_snapshot(
+                            snap,
+                            container.root_font_size_px,
+                            container.root_line_height_px,
+                            container.outer_cq_w_px,
+                            container.outer_cq_h_px,
+                        )
+                    })
+            }
+        } else {
+            None
+        };
+        (Some(container), style_ctx)
     };
+
     let result = match &query.condition {
-        Some(cond) => eval_container_condition(cond, container, env),
+        Some(cond) => {
+            eval_container_condition(cond, size_container, style_ctx, prop_defs, inherited, env)
+        }
         None => TriBool::True,
     };
     let final_tri = if query.negated { result.not() } else { result };
@@ -545,27 +673,13 @@ fn find_nearest_container(
     needs_inline: bool,
     needs_block: bool,
     env: &Environment,
-) -> Option<ResolvedContainer> {
+) -> Option<(ResolvedContainer, bool)> {
     let filter = ContainerFilter {
         target_name,
         needs_inline,
         needs_block,
     };
-    let (root_font_size_px, root_line_height_px) =
-        if env.capability.profile() == CapabilityProfile::Current {
-            // ADR-0075：`CURRENT` 档下媒体与容器查询的根相对单位均取未乘 `text_scale` 的初始根字号。
-            let base = env.initial_root_font_size.to_f64_px();
-            (base, base * 1.2)
-        } else {
-            // CSS Containment 3：`FULL_CASCADE` 档下 `@container` 根相对单位取 `:root` 计算字号与行高。
-            let fs = inherited
-                .root_font_size_px
-                .map_or_else(|| env.scaled_root_font_size().to_f64_px(), MathF64::to_f64);
-            let lh = inherited
-                .root_line_height_px
-                .map_or(fs * 1.2, MathF64::to_f64);
-            (fs, lh)
-        };
+    let (root_font_size_px, root_line_height_px) = container_root_metrics(inherited, env);
     // CSS Containment 3：伪元素的宿主元素位于其容器祖先链之首；若宿主不满足轴或容器名，继续沿祖先链向上回退。
     if facts.pseudo_element.is_some()
         && let Some(subject) = facts.subject()
@@ -579,16 +693,19 @@ fn find_nearest_container(
             FactsInner::Standalone { .. } => None,
         };
         let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, start_parent, env);
-        return Some(ResolvedContainer {
-            width_px,
-            height_px,
-            font_size_px,
-            line_height_px,
-            root_font_size_px,
-            root_line_height_px,
-            outer_cq_w_px,
-            outer_cq_h_px,
-        });
+        return Some((
+            ResolvedContainer {
+                width_px,
+                height_px,
+                font_size_px,
+                line_height_px,
+                root_font_size_px,
+                root_line_height_px,
+                outer_cq_w_px,
+                outer_cq_h_px,
+            },
+            true,
+        ));
     }
     let FactsInner::InTree { tree, node } = &facts.inner else {
         return None;
@@ -635,16 +752,19 @@ fn find_nearest_container(
         env,
     );
     let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
-    Some(ResolvedContainer {
-        width_px,
-        height_px,
-        font_size_px,
-        line_height_px,
-        root_font_size_px,
-        root_line_height_px,
-        outer_cq_w_px,
-        outer_cq_h_px,
-    })
+    Some((
+        ResolvedContainer {
+            width_px,
+            height_px,
+            font_size_px,
+            line_height_px,
+            root_font_size_px,
+            root_line_height_px,
+            outer_cq_w_px,
+            outer_cq_h_px,
+        },
+        is_inherited_parent,
+    ))
 }
 
 /// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（O(1) 索引查询，`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
@@ -691,62 +811,80 @@ pub(crate) fn resolve_container_unit_basis(
 
 fn eval_container_feature(
     feat: &ContainerFeature,
-    container: ResolvedContainer,
+    size_container: Option<ResolvedContainer>,
+    style_ctx: Option<StyleContainerContext<'_>>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    inherited: &Inherited,
     env: &Environment,
 ) -> TriBool {
     match feat {
-        ContainerFeature::InlineSize { op, value } => {
-            let Some(rhs) = eval_container_length_px(value, container, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(container.width_px, *op, rhs))
-        }
-        ContainerFeature::BlockSize { op, value } => {
-            let Some(rhs) = eval_container_length_px(value, container, env) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_range(container.height_px, *op, rhs))
-        }
-        ContainerFeature::Orientation(val) => {
-            let is_portrait = container.height_px >= container.width_px;
-            match val.to_ascii_lowercase().as_str() {
-                "portrait" => TriBool::from_bool(is_portrait),
-                "landscape" => TriBool::from_bool(!is_portrait),
-                _ => TriBool::Unknown,
-            }
-        }
-        ContainerFeature::AspectRatio { op, value } => {
-            let Some((num, den)) = eval_aspect_ratio_value(
-                value,
-                (container.root_font_size_px, container.root_line_height_px),
-                (container.font_size_px, container.line_height_px),
-                (container.outer_cq_w_px, container.outer_cq_h_px),
-                env,
-            ) else {
-                return TriBool::Unknown;
-            };
-            TriBool::from_bool(compare_aspect_ratio(
-                container.width_px,
-                container.height_px,
-                *op,
-                num,
-                den,
-            ))
-        }
-        ContainerFeature::Boolean(name) => match name.as_str() {
-            "width" | "inline-size" => TriBool::from_bool(container.width_px > 0.0),
-            "height" | "block-size" => TriBool::from_bool(container.height_px > 0.0),
-            // 仅在查询容器满足 `container-type: size`（`needs_block == true`）时可达此处。
-            "aspect-ratio" | "orientation" => TriBool::True,
-            _ => TriBool::Unknown,
+        ContainerFeature::Style(style_cond) => match style_ctx {
+            Some(ctx) => eval_style_condition(style_cond, &ctx, prop_defs, inherited, env),
+            None => TriBool::Unknown,
         },
         ContainerFeature::Other(_) => TriBool::Unknown,
+        other => {
+            let Some(container) = size_container else {
+                return TriBool::Unknown;
+            };
+            match other {
+                ContainerFeature::InlineSize { op, value } => {
+                    let Some(rhs) = eval_container_length_px(value, container, env) else {
+                        return TriBool::Unknown;
+                    };
+                    TriBool::from_bool(compare_range(container.width_px, *op, rhs))
+                }
+                ContainerFeature::BlockSize { op, value } => {
+                    let Some(rhs) = eval_container_length_px(value, container, env) else {
+                        return TriBool::Unknown;
+                    };
+                    TriBool::from_bool(compare_range(container.height_px, *op, rhs))
+                }
+                ContainerFeature::Orientation(val) => {
+                    let is_portrait = container.height_px >= container.width_px;
+                    match val.to_ascii_lowercase().as_str() {
+                        "portrait" => TriBool::from_bool(is_portrait),
+                        "landscape" => TriBool::from_bool(!is_portrait),
+                        _ => TriBool::Unknown,
+                    }
+                }
+                ContainerFeature::AspectRatio { op, value } => {
+                    let Some((num, den)) = eval_aspect_ratio_value(
+                        value,
+                        (container.root_font_size_px, container.root_line_height_px),
+                        (container.font_size_px, container.line_height_px),
+                        (container.outer_cq_w_px, container.outer_cq_h_px),
+                        env,
+                    ) else {
+                        return TriBool::Unknown;
+                    };
+                    TriBool::from_bool(compare_aspect_ratio(
+                        container.width_px,
+                        container.height_px,
+                        *op,
+                        num,
+                        den,
+                    ))
+                }
+                ContainerFeature::Boolean(name) => match name.as_str() {
+                    "width" | "inline-size" => TriBool::from_bool(container.width_px > 0.0),
+                    "height" | "block-size" => TriBool::from_bool(container.height_px > 0.0),
+                    // 仅在查询容器满足 `container-type: size`（`needs_block == true`）时可达此处。
+                    "aspect-ratio" | "orientation" => TriBool::True,
+                    _ => TriBool::Unknown,
+                },
+                ContainerFeature::Style(_) | ContainerFeature::Other(_) => TriBool::Unknown,
+            }
+        }
     }
 }
 
 fn eval_container_condition(
     cond: &ContainerCondition,
-    container: ResolvedContainer,
+    size_container: Option<ResolvedContainer>,
+    style_ctx: Option<StyleContainerContext<'_>>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    inherited: &Inherited,
     env: &Environment,
 ) -> TriBool {
     enum Frame<'a> {
@@ -761,7 +899,14 @@ fn eval_container_condition(
         match frame {
             Frame::Eval(node) => match node {
                 ContainerCondition::Feature(feat) => {
-                    vals.push(eval_container_feature(feat, container, env));
+                    vals.push(eval_container_feature(
+                        feat,
+                        size_container,
+                        style_ctx,
+                        prop_defs,
+                        inherited,
+                        env,
+                    ));
                 }
                 ContainerCondition::Not(inner) => {
                     frames.push(Frame::Not);

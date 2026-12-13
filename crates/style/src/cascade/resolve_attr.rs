@@ -199,7 +199,7 @@ pub(crate) fn parse_attr_header<'a>(
             let close_idx = find_matching_paren(inner, i)?;
             let start = inner[i].span.offset + inner[i].span.len;
             let end = inner[close_idx].span.offset;
-            let syntax_str = src.get(start..end)?.trim();
+            let syntax_str = src.get(start..end)?.trim_ascii();
             i = close_idx + 1;
             while i < inner.len() && matches!(inner[i].token, CssToken::Whitespace) {
                 i += 1;
@@ -308,7 +308,7 @@ pub(crate) fn finish_attr_type_syntax(
     substituted: &str,
     syntax: Option<&PropertySyntax>,
 ) -> Option<String> {
-    let trimmed = substituted.trim();
+    let trimmed = substituted.trim_ascii();
     validate_declaration_value_str(trimmed, false, false).ok()?;
     if is_single_css_wide_keyword(trimmed) {
         // CSS Values 5 `attr(... type(<syntax>))`（含 `type(*)`）在嵌套替换后拒绝 CSS-wide 关键字，
@@ -404,7 +404,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
             }
-            let trimmed = attr_val.trim();
+            let trimmed = attr_val.trim_ascii();
             if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),
@@ -492,7 +492,7 @@ fn substitute_inside_attr_custom(
     }
     if !has_real_var_or_attr_token(input) {
         return Ok(CustomInnerSub::Value {
-            emitted_literal: !input.trim().is_empty(),
+            emitted_literal: !input.trim_ascii().is_empty(),
             text: input.to_owned(),
             attr_tainted: false,
         });
@@ -877,7 +877,7 @@ fn eval_attr_in_custom_step_inner(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
-            let trimmed = attr_val.trim();
+            let trimmed = attr_val.trim_ascii();
             if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),

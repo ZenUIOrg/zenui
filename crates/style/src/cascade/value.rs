@@ -1035,7 +1035,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
         return String::new();
     }
     let Ok(tokens) = zenui_css::lexer::tokenize(raw_value) else {
-        return raw_value.trim().to_owned();
+        return raw_value.trim_ascii().to_owned();
     };
     if tokens.is_empty() {
         return String::new();

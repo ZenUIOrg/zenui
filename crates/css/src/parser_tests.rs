@@ -622,28 +622,28 @@ fn parse_css_tokens_raw_string_preserves_backslash_before_newline() {
 }
 
 #[test]
-fn full_cascade_rejects_unrecognized_nested_at_rules() {
-    assert!(
-        parse_stylesheet(
-            ".a { @unknown { color: red; } }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
-    assert!(
-        parse_stylesheet(
-            ".a { @charset \"utf-8\"; color: red; }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
-    assert!(
-        parse_stylesheet(
-            ".a { @starting-style foo { color: red; } }",
-            SelectorProfile::FullCascade
-        )
-        .is_err()
-    );
+fn full_cascade_recovers_unrecognized_nested_at_rules_while_restricted_rejects() {
+    for (css, expected_props) in [
+        (".a { @unknown { color: red; } }", &[][..]),
+        (".a { @charset \"utf-8\"; color: red; }", &["color"][..]),
+        (
+            ".a { @starting-style foo { color: red; } padding-top: 4px; }",
+            &["padding-top"][..],
+        ),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        let [ParsedRule::Style { declarations, .. }] = sheet.rules.as_slice() else {
+            panic!("expected host style rule for `{css}`");
+        };
+        let got: Vec<&str> = declarations.iter().map(|d| d.property.as_str()).collect();
+        assert_eq!(got, expected_props);
+    }
+    for bad in [
+        "@starting-style foo { .a { color: red; } }",
+        "@unknown { .a { color: red; } }",
+    ] {
+        assert!(parse_stylesheet(bad, SelectorProfile::Restricted).is_err());
+    }
     // 注释在嵌套 `@starting-style` 中与顶层一致允许存在。
     assert!(
         parse_stylesheet(
@@ -1074,9 +1074,25 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
         "@layer a . b;",
         "@layer a, b { .x { color: red; } }",
     ] {
+        let recovered = parse_stylesheet(
+            &format!("{bad_layer} .ok {{ color: green; }}"),
+            SelectorProfile::FullCascade,
+        )
+        .unwrap_or_else(|e| panic!("FullCascade must recover after `{bad_layer}`: {e}"));
         assert!(
-            parse_stylesheet(bad_layer, SelectorProfile::FullCascade).is_err(),
-            "`{bad_layer}` must fail to parse"
+            recovered.layer_order.is_empty(),
+            "malformed `{bad_layer}` must not register any layer"
+        );
+        assert_eq!(
+            recovered.rules.len(),
+            1,
+            "malformed `{bad_layer}` must be dropped while preserving `.ok`"
+        );
+    }
+    for bad_single in ["foo bar", "a, b", ".a", "a.", "a..b", "a . b"] {
+        assert!(
+            crate::parser::parse_single_layer_name(bad_single).is_err(),
+            "direct `parse_single_layer_name` must reject `{bad_single}`"
         );
     }
 
@@ -1303,14 +1319,25 @@ fn at_rule_media_container_supports_and_selector_grammar_regressions() {
             "unexpected specificity for `{css}`"
         );
     }
-    for bad_amp in [
-        ".card { ::before& { color: white; } }",
-        ".card { &div { color: white; } }",
+    for (bad_nested_sel, bad_amp) in [
+        (
+            "::before&",
+            ".card { ::before& { color: white; } padding-top: 5px; }",
+        ),
+        ("&div", ".card { &div { color: white; } padding-top: 5px; }"),
     ] {
         assert!(
-            parse_stylesheet(bad_amp, SelectorProfile::FullCascade).is_err(),
-            "`{bad_amp}` must fail to parse"
+            crate::selector::parse_nested_selector_list(bad_nested_sel).is_err(),
+            "direct `parse_nested_selector_list` must reject `{bad_nested_sel}`"
         );
+        let recovered = parse_stylesheet(bad_amp, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade must recover `{bad_amp}`: {e}"));
+        assert_eq!(recovered.rules.len(), 1);
+        let ParsedRule::Style { declarations, .. } = &recovered.rules[0] else {
+            panic!("expected host style rule");
+        };
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].property, "padding-top");
     }
     for bad_restricted_amp in [
         "&& { color: red; }",

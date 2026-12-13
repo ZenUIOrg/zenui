@@ -17,9 +17,9 @@ use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
-use super::computed::{ComputedStyle, Inherited};
+use super::computed::{ComputedStyle, ContainerTypeVal, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
-use super::facts::{Environment, Facts, ResolveError};
+use super::facts::{ContainerTypeFact, Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
 use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
@@ -112,12 +112,12 @@ impl ResolveTrace {
                 if let Some(ref slots) = self.style.slots
                     && let Some(val) = slots.values.get(&cid)
                 {
-                    return val.as_valid().unwrap_or("").trim().to_owned();
+                    return val.as_valid().unwrap_or("").trim_ascii().to_owned();
                 }
                 if let Some(ref custom) = self.style.custom
                     && let Some(val) = custom.values.get(&cid)
                 {
-                    return val.as_valid().unwrap_or("").trim().to_owned();
+                    return val.as_valid().unwrap_or("").trim_ascii().to_owned();
                 }
                 String::new()
             }
@@ -164,10 +164,24 @@ pub(crate) fn resolve_layers_with_trace_inner(
     env: &Environment,
     record_trace: bool,
 ) -> Result<ResolveTrace, ResolveError> {
-    // 阶段 1：跨样式表构造全原点层次化 `@layer` 顺序，收集活动 `@property` 与全部命中规则声明。
+    // 阶段 1a：跨全部原点预收集活动 `@property` 注册，确保 `@container style(--typed: ...)` 在规则匹配期
+    // 无论 `@property` 声明位于前后样式表都能按最终注册语法求值。
     let layer_table = OriginLayerTable::build(layers, env);
     let mut prop_defs_ranked: BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)> =
         BTreeMap::new();
+    for (origin, sheets) in [
+        (Origin::Base, layers.base),
+        (Origin::Components, layers.components),
+        (Origin::Utilities, layers.utilities),
+    ] {
+        collect_origin_properties(origin, sheets, &layer_table, env, &mut prop_defs_ranked);
+    }
+    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = prop_defs_ranked
+        .into_iter()
+        .map(|(k, (_, v))| (k, v))
+        .collect();
+
+    // 阶段 1b：跨样式表收集全部命中规则声明。
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
     let mut raw_standard: Vec<RawCandidate> = Vec::new();
     let mut matched_specificity: BTreeMap<String, CascadeSpecificity> = BTreeMap::new();
@@ -183,18 +197,14 @@ pub(crate) fn resolve_layers_with_trace_inner(
             &layer_table,
             facts,
             inherited,
+            &prop_defs,
             env,
-            &mut prop_defs_ranked,
             &mut raw_custom,
             &mut raw_standard,
             &mut matched_specificity,
             record_trace,
         );
     }
-    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = prop_defs_ranked
-        .into_iter()
-        .map(|(k, (_, v))| (k, v))
-        .collect();
 
     // Inline 声明（统一级联 `Decl` 与旧类型化 `InlineDecl::new` 均在同一规则模型中参与决胜）
     let inline_ll = layer_table.inline_logical_layer();
@@ -814,6 +824,18 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
     // 写入自定义属性槽位与追踪表
     custom_state.commit_into_style(&mut style, &mut prop_traces, record_trace);
+    if facts.pseudo_element.is_none()
+        && let Some(subject) = facts.subject()
+    {
+        style.facts_container_type = match subject.container_type {
+            ContainerTypeFact::Normal => ContainerTypeVal::Normal,
+            ContainerTypeFact::InlineSize => ContainerTypeVal::InlineSize,
+            ContainerTypeFact::Size => ContainerTypeVal::Size,
+        };
+        if !subject.container_names.is_empty() {
+            style.facts_container_names = Some(Arc::from(subject.container_names.join(" ")));
+        }
+    }
 
     Ok(ResolveTrace {
         style,
@@ -822,19 +844,12 @@ pub(crate) fn resolve_layers_with_trace_inner(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_origin_sheets(
+fn collect_origin_properties(
     origin: Origin,
     sheets: &[&CompiledSheet],
     layer_table: &OriginLayerTable,
-    facts: &Facts,
-    inherited: &Inherited,
     env: &Environment,
     prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
-    raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
-    raw_standard: &mut Vec<RawCandidate>,
-    matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
-    record_trace: bool,
 ) {
     for (sheet_idx, sheet) in sheets.iter().enumerate() {
         for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
@@ -854,8 +869,26 @@ fn collect_origin_sheets(
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_origin_sheets(
+    origin: Origin,
+    sheets: &[&CompiledSheet],
+    layer_table: &OriginLayerTable,
+    facts: &Facts,
+    inherited: &Inherited,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    env: &Environment,
+    raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
+    raw_standard: &mut Vec<RawCandidate>,
+    matched_specificity: &mut BTreeMap<String, CascadeSpecificity>,
+    record_trace: bool,
+) {
+    for (sheet_idx, sheet) in sheets.iter().enumerate() {
         for rule in &sheet.data.rules {
-            if !conditions_active(&rule.conditions, facts, inherited, env) {
+            if !conditions_active(&rule.conditions, facts, inherited, prop_defs, env) {
                 continue;
             }
             let Some(spec) = (if rule.match_subject_directly {
@@ -1382,6 +1415,10 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.computed_text_overrides = inherited.inherited_text_overrides.clone();
     style.system_color_props = inherited.inherited_system_colors.clone();
     style.ancestor_container_fonts = inherited.container_fonts.clone();
+    style.ancestor_style_containers = inherited.ancestor_style_containers.clone();
+    style.parent_custom_props_snapshot = inherited.custom_props.clone();
+    style.parent_slots_snapshot = inherited.parent_slots.clone();
+    style.has_parent = inherited.from_parent;
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

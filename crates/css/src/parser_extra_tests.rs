@@ -362,11 +362,14 @@ fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
     use std::hash::{Hash, Hasher};
 
     use crate::at_rule::{
-        ContainerCondition, ContainerFeature, MediaCondition, MediaFeature, SupportsCondition,
+        ContainerCondition, ContainerFeature, MediaCondition, MediaFeature, StyleCondition,
+        StyleFeature, SupportsCondition,
     };
     use crate::lexer::{MacroToken, MacroTokenKind};
+    use crate::parser::desugar_top_level_selector;
     use crate::selector::{
-        ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SimpleSelector, Specificity,
+        ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList,
+        SimpleSelector, Specificity,
     };
     use crate::syntax::{Delimiter, Spacing, Token, scan};
     use crate::value::{CalcExpr, CssColor, CssValue};
@@ -379,6 +382,10 @@ fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
         value: None,
     });
     let mut cc = ContainerCondition::Feature(ContainerFeature::Other("x".to_owned()));
+    let mut stc = StyleCondition::Feature(StyleFeature::CustomProp {
+        name: "--x".to_owned(),
+        value: Some("1".to_owned()),
+    });
     let mut sc = SupportsCondition::Declaration {
         property: "color".to_owned(),
         value: "red".to_owned(),
@@ -386,17 +393,21 @@ fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
     for _ in 0..DEPTH {
         mc = MediaCondition::Not(Box::new(mc));
         cc = ContainerCondition::Not(Box::new(cc));
+        stc = StyleCondition::Not(Box::new(stc));
         sc = SupportsCondition::Not(Box::new(sc));
     }
     assert_eq!(mc, mc.clone());
     assert_eq!(cc, cc.clone());
+    assert_eq!(stc, stc.clone());
     assert_eq!(sc, sc.clone());
     assert!(sc.evaluate(&|_, _| true, &|_| false));
     let _ = format!("{mc:?}");
     let _ = format!("{cc:?}");
+    let _ = format!("{stc:?}");
     let _ = format!("{sc:?}");
     drop(mc);
     drop(cc);
+    drop(stc);
     drop(sc);
 
     // 2. CssValue / CalcExpr / CssColor
@@ -453,8 +464,64 @@ fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
     sel.collect_class_hooks(&mut hooks);
     assert_eq!(hooks, vec!["leaf".to_owned()]);
     let _ = format!("{sel:?}");
-    drop(sel_clone);
+    let live_res = desugar_top_level_selector(SelectorList {
+        selectors: vec![sel_clone],
+    })
+    .expect("deep live selector without nesting survives desugar_top_level_selector");
+    assert!(live_res.is_some());
+    drop(live_res);
     drop(sel);
+
+    // 深层死分支与深层含 `&` 选择器调用公开 `desugar_top_level_selector` 均不得栈溢出。
+    let mut dead_sel = ComplexSelector {
+        head: CompoundSelector {
+            element: None,
+            simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(Vec::new()))],
+            pseudo_element: None,
+        },
+        tail: Vec::new(),
+    };
+    let mut amp_sel = ComplexSelector {
+        head: CompoundSelector {
+            element: None,
+            simples: vec![SimpleSelector::Nesting],
+            pseudo_element: None,
+        },
+        tail: Vec::new(),
+    };
+    for _ in 0..DEPTH {
+        dead_sel = ComplexSelector {
+            head: CompoundSelector {
+                element: None,
+                simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(vec![dead_sel]))],
+                pseudo_element: None,
+            },
+            tail: Vec::new(),
+        };
+        amp_sel = ComplexSelector {
+            head: CompoundSelector {
+                element: None,
+                simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(vec![amp_sel]))],
+                pseudo_element: None,
+            },
+            tail: Vec::new(),
+        };
+    }
+    assert!(
+        desugar_top_level_selector(SelectorList {
+            selectors: vec![dead_sel]
+        })
+        .expect("deep dead selector returns Ok(None)")
+        .is_none()
+    );
+    assert!(
+        desugar_top_level_selector(SelectorList {
+            selectors: vec![amp_sel]
+        })
+        .unwrap_err()
+        .message()
+        .contains("maximum node budget")
+    );
 
     let mut pe = PseudoElement::Before;
     for _ in 0..DEPTH {

@@ -964,7 +964,7 @@ impl<'a> CustomResolver<'a> {
                         && let Some(v) = present
                         && !active_attrs.iter().any(|a| a == attr_name)
                     {
-                        let trimmed = v.trim();
+                        let trimmed = v.trim_ascii();
                         if trimmed.len() <= MAX_VAR_EXPANDED_BYTES
                             && validate_declaration_value_str(trimmed, false, true).is_ok()
                         {
@@ -1451,7 +1451,7 @@ impl<'a> CustomResolver<'a> {
                 traces.insert(
                     id.as_str().to_owned(),
                     PropertyTrace {
-                        value: val.as_valid().unwrap_or("").trim().to_owned(),
+                        value: val.as_valid().unwrap_or("").trim_ascii().to_owned(),
                         winner: winner.clone(),
                         matched: matched.clone(),
                         invalid_at_computed_value_time: *iacvt,

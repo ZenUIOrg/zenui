@@ -221,6 +221,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             },
                         ));
                     }
+                    ContainerFeature::Style(_) => {
+                        return Err(CapabilityError::new(
+                            "@container style(…)",
+                            CapabilityStatus::Unsupported {
+                                reason: "`@container style(...)` style queries are not enabled in S01 CURRENT profile",
+                                suggestion: "use inline-size or block-size range conditions",
+                            },
+                        ));
+                    }
                     ContainerFeature::Other(name) => {
                         return Err(CapabilityError::new(
                             format!("@container {name}(…)"),

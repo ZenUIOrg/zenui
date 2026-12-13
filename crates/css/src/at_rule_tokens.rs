@@ -43,7 +43,7 @@ fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
     }
 }
 
-fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
+pub(crate) fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {
     let is_ident_like_start = |tok: &CssToken| {
         matches!(
             tok,

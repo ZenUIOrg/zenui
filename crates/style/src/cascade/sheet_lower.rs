@@ -60,8 +60,8 @@ impl SheetBuilder {
         let mut pending_layer_decls: Vec<LayerOrderDecl> = Vec::new();
 
         for (raw_name, raw_params) in at_rules {
-            let trimmed_name = raw_name.trim().to_ascii_lowercase();
-            let trimmed_params = raw_params.trim();
+            let trimmed_name = raw_name.trim_ascii().to_ascii_lowercase();
+            let trimmed_params = raw_params.trim_ascii();
             match trimmed_name.as_str() {
                 "@media" => {
                     if !is_current && trimmed_params.is_empty() {
@@ -72,7 +72,10 @@ impl SheetBuilder {
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
-                        Err(_) => return Ok(Vec::new()),
+                        Err(_) => {
+                            self.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
                     };
                     let cond = Arc::new(RuleCondition::Media(mq));
                     all_conds.push(Arc::clone(&cond));
@@ -80,6 +83,7 @@ impl SheetBuilder {
                 }
                 "@supports" => {
                     if !is_current && trimmed_params.is_empty() {
+                        self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
                     let sup = match parse_supports_condition(trimmed_params, self.selector_profile)
@@ -88,7 +92,10 @@ impl SheetBuilder {
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
-                        Err(_) => return Ok(Vec::new()),
+                        Err(_) => {
+                            self.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
                     };
                     let cond = Arc::new(RuleCondition::Supports(sup));
                     all_conds.push(Arc::clone(&cond));
@@ -96,6 +103,7 @@ impl SheetBuilder {
                 }
                 "@container" => {
                     if !is_current && trimmed_params.is_empty() {
+                        self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
                     let cq = match parse_container_query(trimmed_params, self.selector_profile) {
@@ -103,7 +111,10 @@ impl SheetBuilder {
                         Err(err) if is_current || is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
-                        Err(_) => return Ok(Vec::new()),
+                        Err(_) => {
+                            self.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
                     };
                     all_conds.push(Arc::new(RuleCondition::Container(cq)));
                 }
@@ -114,6 +125,7 @@ impl SheetBuilder {
                                 "`@starting-style` does not take a prelude".to_owned(),
                             ));
                         }
+                        self.record_pending_layers(pending_layer_decls)?;
                         return Ok(Vec::new());
                     }
                     all_conds.push(Arc::new(RuleCondition::StartingStyle));
@@ -137,7 +149,10 @@ impl SheetBuilder {
                         Err(err) if is_hard_resource_limit_error(&err) => {
                             return Err(SheetParseError::Parse(err.to_string()));
                         }
-                        Err(_) => return Ok(Vec::new()),
+                        Err(_) => {
+                            self.record_pending_layers(pending_layer_decls)?;
+                            return Ok(Vec::new());
+                        }
                     };
                     let qualified = match &layer_path {
                         Some(parent) => {
@@ -168,36 +183,11 @@ impl SheetBuilder {
                             },
                         )));
                     }
+                    self.record_pending_layers(pending_layer_decls)?;
                     return Ok(Vec::new());
                 }
             }
         }
-
-        let record_layers = |this: &mut Self,
-                             pending: Vec<LayerOrderDecl>|
-         -> Result<(), SheetParseError> {
-            for decl in pending {
-                let seen = this.layer_order_seen.entry(decl.name.clone()).or_default();
-                if seen.unconditional {
-                    continue;
-                }
-                if decl.conditions.is_empty() {
-                    seen.unconditional = true;
-                } else {
-                    let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
-                    if !seen.cond_slice_ptrs.insert(ptr) {
-                        continue;
-                    }
-                }
-                if this.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
-                    return Err(SheetParseError::Parse(format!(
-                        "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
-                    )));
-                }
-                this.layer_order.push(decl);
-            }
-            Ok(())
-        };
 
         let raw_sel = match parse_selector_list(selector, self.selector_profile) {
             Ok(sel) => sel,
@@ -205,7 +195,7 @@ impl SheetBuilder {
                 return Err(SheetParseError::Parse(err.to_string()));
             }
             Err(_) => {
-                record_layers(self, pending_layer_decls)?;
+                self.record_pending_layers(pending_layer_decls)?;
                 return Ok(Vec::new());
             }
         };
@@ -213,7 +203,7 @@ impl SheetBuilder {
             match desugar_top_level_selector(raw_sel) {
                 Ok(Some(live)) => live,
                 Ok(None) => {
-                    record_layers(self, pending_layer_decls)?;
+                    self.record_pending_layers(pending_layer_decls)?;
                     return Ok(Vec::new());
                 }
                 Err(err) => return Err(SheetParseError::Parse(err.to_string())),
@@ -264,7 +254,7 @@ impl SheetBuilder {
             }
         }
 
-        record_layers(self, pending_layer_decls)?;
+        self.record_pending_layers(pending_layer_decls)?;
 
         if accepted_decls.is_empty() {
             return Ok(Vec::new());
@@ -293,6 +283,33 @@ impl SheetBuilder {
             },
         ));
         Ok(surviving_indices)
+    }
+
+    fn record_pending_layers(
+        &mut self,
+        pending: Vec<LayerOrderDecl>,
+    ) -> Result<(), SheetParseError> {
+        for decl in pending {
+            let seen = self.layer_order_seen.entry(decl.name.clone()).or_default();
+            if seen.unconditional {
+                continue;
+            }
+            if decl.conditions.is_empty() {
+                seen.unconditional = true;
+            } else {
+                let ptr = Arc::as_ptr(&decl.conditions) as *const () as usize;
+                if !seen.cond_slice_ptrs.insert(ptr) {
+                    continue;
+                }
+            }
+            if self.layer_order.len() >= MAX_PARSED_RULES_PER_SHEET {
+                return Err(SheetParseError::Parse(format!(
+                    "stylesheet exceeds maximum `@layer` declaration count ({MAX_PARSED_RULES_PER_SHEET})"
+                )));
+            }
+            self.layer_order.push(decl);
+        }
+        Ok(())
     }
 
     /// 结构化追加一条由前端提升的 `@property` 自定义属性注册，隔离描述符边界防止块逃逸。

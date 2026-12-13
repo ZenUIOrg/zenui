@@ -6,6 +6,8 @@
 //! `@media` 与 `@container` 的查询条件保持符号值（含 `rem` 与单位），不读取主题
 //! 或环境；`@supports` 提供展开期静态求值入口。
 
+use crate::at_rule_container_style::parse_style_query_condition;
+pub use crate::at_rule_container_style::{StyleCondition, StyleFeature};
 use crate::at_rule_supports::parse_supports_root;
 use crate::lexer::{CssToken, ParseError, SpannedToken, tokenize};
 use crate::selector::SelectorProfile;
@@ -162,7 +164,9 @@ pub enum ContainerFeature {
     /// 布尔容器尺寸特征（如 `(width)`、`(inline-size)`、`(height)`、`(block-size)`、
     /// `(aspect-ratio)`、`(orientation)`，仅 `FullCascade` 接受）。
     Boolean(String),
-    /// 其它查询特征（如 `style(...)`）。
+    /// 自定义属性或布尔组合样式查询 `style(...)`（仅 `FullCascade` 接受）。
+    Style(StyleCondition),
+    /// 其它查询特征（如 `scroll-state(...)` 或未知函数；本引擎无滚动状态源，按 CSS Containment 3 求值为无匹配）。
     Other(String),
 }
 
@@ -496,8 +500,15 @@ pub fn parse_container_query(
                 0,
             ));
         }
-        let inner_cond =
-            parse_container_in_parens(trimmed, &mut pos, profile, &mut features, 0, &mut ops)?;
+        let inner_cond = parse_container_in_parens(
+            prelude,
+            trimmed,
+            &mut pos,
+            profile,
+            &mut features,
+            0,
+            &mut ops,
+        )?;
         skip_ws(trimmed, &mut pos);
         if let Some(extra) = trimmed.get(pos) {
             return Err(ParseError::new(
@@ -517,6 +528,7 @@ pub fn parse_container_query(
         }
     } else {
         Some(parse_container_condition_chain(
+            prelude,
             &trimmed[pos..],
             profile,
             &mut features,
@@ -769,7 +781,7 @@ fn parse_single_media_query(
 /// 条件查询（`@media`/`@container`/`@supports`）允许的最大递归嵌套深度。
 pub const MAX_QUERY_DEPTH: usize = 32;
 
-const MAX_CONDITION_OPS: usize = 64;
+pub(crate) const MAX_CONDITION_OPS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoolCombinator {
@@ -1074,6 +1086,7 @@ fn parse_media_paren_depth(
 }
 
 fn parse_container_in_parens(
+    src: &str,
     trimmed: &[SpannedToken],
     pos: &mut usize,
     profile: SelectorProfile,
@@ -1085,12 +1098,12 @@ fn parse_container_in_parens(
         let open = trimmed[*pos].span.offset;
         *pos += 1;
         let inner = take_paren(trimmed, pos, open)?;
-        parse_container_paren_depth(inner, profile, features, depth, ops)
+        parse_container_paren_depth(src, inner, profile, features, depth, ops)
     } else if let CssToken::Function(fn_name) = &trimmed[*pos].token {
         let open = trimmed[*pos].span.offset;
         let fn_name = fn_name.clone();
         *pos += 1;
-        let _inner = take_paren(trimmed, pos, open)?;
+        let inner = take_paren(trimmed, pos, open)?;
         if profile == SelectorProfile::Restricted {
             return Err(ParseError::new(
                 format!("unsupported `@container` function `{fn_name}(…)`"),
@@ -1098,7 +1111,11 @@ fn parse_container_in_parens(
             )
             .with_suggestion("use inline-size range conditions such as `(width >= 30rem)`"));
         }
-        let feat = ContainerFeature::Other(fn_name.to_ascii_lowercase());
+        let feat = if fn_name.eq_ignore_ascii_case("style") {
+            ContainerFeature::Style(parse_style_query_condition(src, inner, depth + 1, ops)?)
+        } else {
+            ContainerFeature::Other(fn_name.to_ascii_lowercase())
+        };
         features.push(feat.clone());
         Ok(ContainerCondition::Feature(feat))
     } else {
@@ -1110,6 +1127,7 @@ fn parse_container_in_parens(
 }
 
 fn parse_container_condition_chain(
+    src: &str,
     tokens: &[SpannedToken],
     profile: SelectorProfile,
     features: &mut Vec<ContainerFeature>,
@@ -1173,7 +1191,7 @@ fn parse_container_condition_chain(
             }
         }
         items.push(parse_container_in_parens(
-            trimmed, &mut pos, profile, features, depth, ops,
+            src, trimmed, &mut pos, profile, features, depth, ops,
         )?);
     }
 
@@ -1193,6 +1211,7 @@ fn parse_container_condition_chain(
 }
 
 fn parse_container_paren_depth(
+    src: &str,
     inner: &[SpannedToken],
     profile: SelectorProfile,
     out: &mut Vec<ContainerFeature>,
@@ -1223,7 +1242,7 @@ fn parse_container_paren_depth(
             Some(CssToken::LeftParen | CssToken::Function(_))
         ) {
             let inner_cond =
-                parse_container_in_parens(trimmed, &mut pos, profile, out, depth + 1, ops)?;
+                parse_container_in_parens(src, trimmed, &mut pos, profile, out, depth + 1, ops)?;
             skip_ws(trimmed, &mut pos);
             if let Some(extra) = trimmed.get(pos) {
                 return Err(ParseError::new(
@@ -1237,7 +1256,7 @@ fn parse_container_paren_depth(
     if matches!(trimmed[0].token, CssToken::LeftParen)
         || (matches!(trimmed[0].token, CssToken::Function(_)) && !has_top_level_range_op(trimmed))
     {
-        return parse_container_condition_chain(trimmed, profile, out, depth + 1, ops);
+        return parse_container_condition_chain(src, trimmed, profile, out, depth + 1, ops);
     }
     if let Some(colon_idx) = find_top_level_colon(trimmed) {
         let left = trim_ws(&trimmed[..colon_idx]);
@@ -1435,8 +1454,11 @@ mod tests {
         };
         assert_eq!(
             query.condition,
-            Some(ContainerCondition::Feature(ContainerFeature::Other(
-                "style".to_owned()
+            Some(ContainerCondition::Feature(ContainerFeature::Style(
+                StyleCondition::Feature(StyleFeature::CustomProp {
+                    name: "--a".to_owned(),
+                    value: Some("1".to_owned()),
+                })
             )))
         );
     }

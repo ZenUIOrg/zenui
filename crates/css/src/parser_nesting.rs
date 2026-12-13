@@ -2,34 +2,35 @@
 
 use crate::lexer::ParseError;
 use crate::selector::{
-    Combinator, ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, RelativeSelector,
-    SelectorList, SimpleSelector, selector_contains_pseudo_element,
+    AnPlusB, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
+    PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
+    selector_contains_pseudo_element,
 };
 
-fn pseudo_element_has_nesting(pe: &PseudoElement) -> bool {
-    match pe {
-        PseudoElement::Slotted(inner) => compound_has_nesting(inner),
-        PseudoElement::Chained(first, second) => {
-            pseudo_element_has_nesting(first) || pseudo_element_has_nesting(second)
-        }
-        PseudoElement::Before
-        | PseudoElement::After
-        | PseudoElement::Placeholder
-        | PseudoElement::Selection
-        | PseudoElement::Other(_) => false,
-    }
+enum WalkItem<'a> {
+    Complex(&'a ComplexSelector),
+    Compound(&'a CompoundSelector),
+    PseudoElem(&'a PseudoElement),
 }
 
-fn pseudo_class_has_nesting(pc: &PseudoClass) -> bool {
+fn push_pseudo_class_children<'a>(pc: &'a PseudoClass, stack: &mut Vec<WalkItem<'a>>) {
     match pc {
         PseudoClass::Is(list)
         | PseudoClass::Where(list)
         | PseudoClass::Not(list)
         | PseudoClass::NthChildOf(_, list)
-        | PseudoClass::NthLastChildOf(_, list) => list.iter().any(complex_has_nesting),
-        PseudoClass::Has(rels) => rels.iter().any(|r| complex_has_nesting(&r.selector)),
+        | PseudoClass::NthLastChildOf(_, list) => {
+            for c in list {
+                stack.push(WalkItem::Complex(c));
+            }
+        }
+        PseudoClass::Has(rels) => {
+            for r in rels {
+                stack.push(WalkItem::Complex(&r.selector));
+            }
+        }
         PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-            compound_has_nesting(inner)
+            stack.push(WalkItem::Compound(inner));
         }
         PseudoClass::Hover
         | PseudoClass::Focus
@@ -73,31 +74,52 @@ fn pseudo_class_has_nesting(pc: &PseudoClass) -> bool {
         | PseudoClass::NthOfType(_)
         | PseudoClass::NthLastOfType(_)
         | PseudoClass::Dir(_)
-        | PseudoClass::Lang(_) => false,
+        | PseudoClass::Lang(_) => {}
     }
 }
 
-fn compound_has_nesting(comp: &CompoundSelector) -> bool {
-    if comp
-        .pseudo_element
-        .as_ref()
-        .is_some_and(pseudo_element_has_nesting)
-    {
-        return true;
-    }
-    comp.simples.iter().any(|s| match s {
-        SimpleSelector::Nesting => true,
-        SimpleSelector::PseudoClass(pc) => pseudo_class_has_nesting(pc),
-        SimpleSelector::Class(_) | SimpleSelector::Id(_) | SimpleSelector::Attribute(_) => false,
-    })
-}
-
-fn complex_has_nesting(sel: &ComplexSelector) -> bool {
-    compound_has_nesting(&sel.head) || sel.tail.iter().any(|(_, c)| compound_has_nesting(c))
-}
-
+/// 迭代判断选择器列表是否含嵌套占位 `&`（公开入口可能接收深层手工构造 AST，必须保持 O(1) 调用栈）。
 pub(crate) fn list_has_nesting(list: &SelectorList) -> bool {
-    list.selectors.iter().any(complex_has_nesting)
+    let mut stack: Vec<WalkItem<'_>> = list.selectors.iter().map(WalkItem::Complex).collect();
+    while let Some(item) = stack.pop() {
+        match item {
+            WalkItem::Complex(sel) => {
+                stack.push(WalkItem::Compound(&sel.head));
+                for (_, comp) in &sel.tail {
+                    stack.push(WalkItem::Compound(comp));
+                }
+            }
+            WalkItem::Compound(comp) => {
+                if let Some(pe) = &comp.pseudo_element {
+                    stack.push(WalkItem::PseudoElem(pe));
+                }
+                for s in &comp.simples {
+                    match s {
+                        SimpleSelector::Nesting => return true,
+                        SimpleSelector::PseudoClass(pc) => {
+                            push_pseudo_class_children(pc, &mut stack)
+                        }
+                        SimpleSelector::Class(_)
+                        | SimpleSelector::Id(_)
+                        | SimpleSelector::Attribute(_) => {}
+                    }
+                }
+            }
+            WalkItem::PseudoElem(pe) => match pe {
+                PseudoElement::Slotted(inner) => stack.push(WalkItem::Compound(inner)),
+                PseudoElement::Chained(first, second) => {
+                    stack.push(WalkItem::PseudoElem(second));
+                    stack.push(WalkItem::PseudoElem(first));
+                }
+                PseudoElement::Before
+                | PseudoElement::After
+                | PseudoElement::Placeholder
+                | PseudoElement::Selection
+                | PseudoElement::Other(_) => {}
+            },
+        }
+    }
+    false
 }
 
 /// 单条嵌套选择器展开后允许的最大选择器节点预算（含复合选择器、元素选择器、简单选择器与伪元素），
@@ -117,10 +139,7 @@ pub(crate) fn spend_sheet_nesting_budget(
 }
 
 pub(crate) fn count_selector_list_nodes(list: &SelectorList) -> usize {
-    list.selectors
-        .iter()
-        .map(count_complex_nodes)
-        .fold(0usize, usize::saturating_add)
+    count_walk_items(list.selectors.iter().map(WalkItem::Complex).collect())
 }
 
 fn spend_budget(remaining: &mut usize, cost: usize, offset: usize) -> Result<(), ParseError> {
@@ -135,105 +154,54 @@ fn spend_budget(remaining: &mut usize, cost: usize, offset: usize) -> Result<(),
 }
 
 fn count_complex_nodes(sel: &ComplexSelector) -> usize {
-    let mut n = 1usize;
-    n = n.saturating_add(count_compound_nodes(&sel.head));
-    for (_, comp) in &sel.tail {
-        n = n.saturating_add(count_compound_nodes(comp));
-    }
-    n
+    count_walk_items(vec![WalkItem::Complex(sel)])
 }
 
-fn count_pseudo_element_nodes(pe: &PseudoElement) -> usize {
-    match pe {
-        PseudoElement::Slotted(inner) => 1usize.saturating_add(count_compound_nodes(inner)),
-        PseudoElement::Chained(first, second) => 1usize
-            .saturating_add(count_pseudo_element_nodes(first))
-            .saturating_add(count_pseudo_element_nodes(second)),
-        PseudoElement::Before
-        | PseudoElement::After
-        | PseudoElement::Placeholder
-        | PseudoElement::Selection
-        | PseudoElement::Other(_) => 1,
-    }
-}
-
-fn count_pseudo_class_nodes(pc: &PseudoClass) -> usize {
-    match pc {
-        PseudoClass::Is(list)
-        | PseudoClass::Where(list)
-        | PseudoClass::Not(list)
-        | PseudoClass::NthChildOf(_, list)
-        | PseudoClass::NthLastChildOf(_, list) => list
-            .iter()
-            .fold(0usize, |acc, c| acc.saturating_add(count_complex_nodes(c))),
-        PseudoClass::Has(rels) => rels.iter().fold(0usize, |acc, r| {
-            acc.saturating_add(count_complex_nodes(&r.selector))
-        }),
-        PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-            count_compound_nodes(inner)
-        }
-        PseudoClass::Hover
-        | PseudoClass::Focus
-        | PseudoClass::FocusVisible
-        | PseudoClass::FocusWithin
-        | PseudoClass::Active
-        | PseudoClass::Disabled
-        | PseudoClass::Enabled
-        | PseudoClass::Checked
-        | PseudoClass::Indeterminate
-        | PseudoClass::PlaceholderShown
-        | PseudoClass::Autofill
-        | PseudoClass::Optional
-        | PseudoClass::Required
-        | PseudoClass::Valid
-        | PseudoClass::Invalid
-        | PseudoClass::UserValid
-        | PseudoClass::UserInvalid
-        | PseudoClass::InRange
-        | PseudoClass::OutOfRange
-        | PseudoClass::ReadOnly
-        | PseudoClass::Empty
-        | PseudoClass::Target
-        | PseudoClass::Visited
-        | PseudoClass::Inert
-        | PseudoClass::Open
-        | PseudoClass::PopoverOpen
-        | PseudoClass::Vendor(_)
-        | PseudoClass::Default
-        | PseudoClass::Scope
-        | PseudoClass::Root
-        | PseudoClass::Host
-        | PseudoClass::FirstChild
-        | PseudoClass::LastChild
-        | PseudoClass::OnlyChild
-        | PseudoClass::FirstOfType
-        | PseudoClass::LastOfType
-        | PseudoClass::OnlyOfType
-        | PseudoClass::NthChild(_)
-        | PseudoClass::NthLastChild(_)
-        | PseudoClass::NthOfType(_)
-        | PseudoClass::NthLastOfType(_)
-        | PseudoClass::Dir(_)
-        | PseudoClass::Lang(_) => 0,
-    }
-}
-
-fn count_compound_nodes(comp: &CompoundSelector) -> usize {
-    let mut n = 1usize.saturating_add(usize::from(comp.element.is_some()));
-    for s in &comp.simples {
-        n = n.saturating_add(1);
-        match s {
-            SimpleSelector::PseudoClass(pc) => {
-                n = n.saturating_add(count_pseudo_class_nodes(pc));
+fn count_walk_items(mut stack: Vec<WalkItem<'_>>) -> usize {
+    let mut n = 0usize;
+    while let Some(item) = stack.pop() {
+        match item {
+            WalkItem::Complex(sel) => {
+                n = n.saturating_add(1);
+                stack.push(WalkItem::Compound(&sel.head));
+                for (_, comp) in &sel.tail {
+                    stack.push(WalkItem::Compound(comp));
+                }
             }
-            SimpleSelector::Nesting
-            | SimpleSelector::Class(_)
-            | SimpleSelector::Id(_)
-            | SimpleSelector::Attribute(_) => {}
+            WalkItem::Compound(comp) => {
+                n = n.saturating_add(1usize.saturating_add(usize::from(comp.element.is_some())));
+                if let Some(pe) = &comp.pseudo_element {
+                    stack.push(WalkItem::PseudoElem(pe));
+                }
+                for s in &comp.simples {
+                    n = n.saturating_add(1);
+                    match s {
+                        SimpleSelector::PseudoClass(pc) => {
+                            push_pseudo_class_children(pc, &mut stack);
+                        }
+                        SimpleSelector::Nesting
+                        | SimpleSelector::Class(_)
+                        | SimpleSelector::Id(_)
+                        | SimpleSelector::Attribute(_) => {}
+                    }
+                }
+            }
+            WalkItem::PseudoElem(pe) => {
+                n = n.saturating_add(1);
+                match pe {
+                    PseudoElement::Slotted(inner) => stack.push(WalkItem::Compound(inner)),
+                    PseudoElement::Chained(first, second) => {
+                        stack.push(WalkItem::PseudoElem(second));
+                        stack.push(WalkItem::PseudoElem(first));
+                    }
+                    PseudoElement::Before
+                    | PseudoElement::After
+                    | PseudoElement::Placeholder
+                    | PseudoElement::Selection
+                    | PseudoElement::Other(_) => {}
+                }
+            }
         }
-    }
-    if let Some(pe) = &comp.pseudo_element {
-        n = n.saturating_add(count_pseudo_element_nodes(pe));
     }
     n
 }
@@ -287,7 +255,7 @@ pub(crate) fn desugar_top_level_nesting(
 pub fn desugar_top_level_selector(list: SelectorList) -> Result<Option<SelectorList>, ParseError> {
     let mut remaining = MAX_DESUGARED_SELECTOR_NODES;
     let desugared = desugar_top_level_nesting(list, &mut remaining, 0)?;
-    Ok(live_selector_list(&desugared))
+    Ok(filter_live_selector_list(desugared))
 }
 
 /// 按 CSS Nesting Level 1 把嵌套相对选择器列表相对父选择器展开：
@@ -384,24 +352,112 @@ pub(crate) fn desugar_nested_selector_list(
 
 /// 判定单个复杂选择器是否因顶层含不可匹配的空 `:is()`/`:where()`（含嵌套空列表）而恒不匹配。
 ///
-/// `:not(:is() #id1)` 等处于否定内的空列表结果恒为活分支，返回 `false`。
+/// `:not(:is() #id1)` 等处于否定内的空列表结果恒为活分支，返回 `false`；
+/// 使用显式堆帧后序求值，保证深层手工构造 AST 不溢出调用栈。
 pub(crate) fn is_dead_complex_selector(sel: &ComplexSelector) -> bool {
-    compound_is_dead(&sel.head) || sel.tail.iter().any(|(_, c)| compound_is_dead(c))
+    enum DeadStep<'a> {
+        EvalComplex(&'a ComplexSelector),
+        EvalCompound(&'a CompoundSelector),
+        ReduceAny(usize),
+        ReduceAll(usize),
+    }
+
+    let mut steps = vec![DeadStep::EvalComplex(sel)];
+    let mut results: Vec<bool> = Vec::new();
+    while let Some(step) = steps.pop() {
+        match step {
+            DeadStep::EvalComplex(c) => {
+                steps.push(DeadStep::ReduceAny(1 + c.tail.len()));
+                steps.push(DeadStep::EvalCompound(&c.head));
+                for (_, comp) in &c.tail {
+                    steps.push(DeadStep::EvalCompound(comp));
+                }
+            }
+            DeadStep::EvalCompound(comp) => {
+                let mut empty_dead = false;
+                let mut group_count = 0usize;
+                for s in &comp.simples {
+                    match s {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list)
+                            | PseudoClass::Where(list)
+                            | PseudoClass::NthChildOf(_, list)
+                            | PseudoClass::NthLastChildOf(_, list),
+                        ) => {
+                            if list.is_empty() {
+                                empty_dead = true;
+                                break;
+                            }
+                            group_count += 1;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+                            if rels.is_empty() {
+                                empty_dead = true;
+                                break;
+                            }
+                            group_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if empty_dead {
+                    results.push(true);
+                    continue;
+                }
+                if group_count == 0 {
+                    results.push(false);
+                    continue;
+                }
+                steps.push(DeadStep::ReduceAny(group_count));
+                for s in &comp.simples {
+                    match s {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list)
+                            | PseudoClass::Where(list)
+                            | PseudoClass::NthChildOf(_, list)
+                            | PseudoClass::NthLastChildOf(_, list),
+                        ) => {
+                            steps.push(DeadStep::ReduceAll(list.len()));
+                            for sub in list {
+                                steps.push(DeadStep::EvalComplex(sub));
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+                            steps.push(DeadStep::ReduceAll(rels.len()));
+                            for rel in rels {
+                                steps.push(DeadStep::EvalComplex(&rel.selector));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DeadStep::ReduceAny(n) => {
+                let start = results.len() - n;
+                let val = results.drain(start..).any(|b| b);
+                results.push(val);
+            }
+            DeadStep::ReduceAll(n) => {
+                let start = results.len() - n;
+                let val = results.drain(start..).all(|b| b);
+                results.push(val);
+            }
+        }
+    }
+    results.pop().unwrap_or(false)
 }
 
-fn compound_is_dead(comp: &CompoundSelector) -> bool {
-    comp.simples.iter().any(|s| match s {
-        SimpleSelector::PseudoClass(
-            PseudoClass::Is(list)
-            | PseudoClass::Where(list)
-            | PseudoClass::NthChildOf(_, list)
-            | PseudoClass::NthLastChildOf(_, list),
-        ) => list.is_empty() || list.iter().all(is_dead_complex_selector),
-        SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
-            rels.is_empty() || rels.iter().all(|r| is_dead_complex_selector(&r.selector))
-        }
-        _ => false,
-    })
+fn filter_live_selector_list(list: SelectorList) -> Option<SelectorList> {
+    let selectors: Vec<ComplexSelector> = list
+        .selectors
+        .into_iter()
+        .filter(|sel| !is_dead_complex_selector(sel))
+        .collect();
+    if selectors.is_empty() {
+        None
+    } else {
+        Some(SelectorList { selectors })
+    }
 }
 
 /// 过滤掉选择器列表中因空 `:is()`/`:where()` 而恒不匹配的分支；若全为空则返回 `None`。
@@ -419,6 +475,42 @@ pub(crate) fn live_selector_list(list: &SelectorList) -> Option<SelectorList> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PseudoListKind {
+    Is,
+    Where,
+    Not,
+    NthChildOf(AnPlusB),
+    NthLastChildOf(AnPlusB),
+}
+
+enum ReplaceFrame<'a> {
+    EnterComplex(&'a ComplexSelector),
+    FinishComplex {
+        tail_combs: Vec<Combinator>,
+    },
+    EnterCompound(&'a CompoundSelector),
+    FinishCompound {
+        element: Option<ElementSelector>,
+        simple_count: usize,
+        has_pseudo_element: bool,
+    },
+    EnterSimple(&'a SimpleSelector),
+    FinishPseudoList {
+        kind: PseudoListKind,
+        len: usize,
+    },
+    FinishHas {
+        leadings: Vec<Option<Combinator>>,
+    },
+    FinishHost {
+        context: bool,
+    },
+    EnterPseudoElem(&'a PseudoElement),
+    FinishSlotted,
+    FinishChained,
+}
+
 fn replace_nesting_in_complex(
     sel: &ComplexSelector,
     parent: &SelectorList,
@@ -428,248 +520,200 @@ fn replace_nesting_in_complex(
     remaining: &mut usize,
     offset: usize,
 ) -> Result<ComplexSelector, ParseError> {
-    let head = replace_nesting_in_compound(
-        &sel.head,
-        parent,
-        parent_cost,
-        use_where,
-        replaced,
-        remaining,
-        offset,
-    )?;
-    let mut tail = Vec::with_capacity(sel.tail.len());
-    for (comb, comp) in &sel.tail {
-        tail.push((
-            *comb,
-            replace_nesting_in_compound(
-                comp,
-                parent,
-                parent_cost,
-                use_where,
-                replaced,
-                remaining,
-                offset,
-            )?,
-        ));
-    }
-    Ok(ComplexSelector { head, tail })
-}
+    let mut frames = vec![ReplaceFrame::EnterComplex(sel)];
+    let mut complex_vals: Vec<ComplexSelector> = Vec::new();
+    let mut compound_vals: Vec<CompoundSelector> = Vec::new();
+    let mut simple_vals: Vec<SimpleSelector> = Vec::new();
+    let mut pe_vals: Vec<PseudoElement> = Vec::new();
 
-fn replace_nesting_in_compound(
-    comp: &CompoundSelector,
-    parent: &SelectorList,
-    parent_cost: usize,
-    use_where: bool,
-    replaced: &mut bool,
-    remaining: &mut usize,
-    offset: usize,
-) -> Result<CompoundSelector, ParseError> {
-    spend_budget(
-        remaining,
-        1usize.saturating_add(usize::from(comp.element.is_some())),
-        offset,
-    )?;
-    let mut simples = Vec::with_capacity(comp.simples.len());
-    for s in &comp.simples {
-        if !matches!(s, SimpleSelector::Nesting) {
-            spend_budget(remaining, 1, offset)?;
-        }
-        let next = match s {
-            SimpleSelector::Nesting => {
-                spend_budget(remaining, parent_cost.max(1), offset)?;
-                *replaced = true;
-                if use_where {
-                    SimpleSelector::PseudoClass(PseudoClass::Where(parent.selectors.clone()))
+    while let Some(frame) = frames.pop() {
+        match frame {
+            ReplaceFrame::EnterComplex(c) => {
+                let tail_combs = c.tail.iter().map(|(comb, _)| *comb).collect();
+                frames.push(ReplaceFrame::FinishComplex { tail_combs });
+                for (_, comp) in c.tail.iter().rev() {
+                    frames.push(ReplaceFrame::EnterCompound(comp));
+                }
+                frames.push(ReplaceFrame::EnterCompound(&c.head));
+            }
+            ReplaceFrame::FinishComplex { tail_combs } => {
+                let start = compound_vals.len() - (1 + tail_combs.len());
+                let mut drained = compound_vals.drain(start..);
+                let head = drained.next().expect("complex head compound pushed");
+                let tail = tail_combs.into_iter().zip(drained).collect();
+                complex_vals.push(ComplexSelector { head, tail });
+            }
+            ReplaceFrame::EnterCompound(comp) => {
+                spend_budget(
+                    remaining,
+                    1usize.saturating_add(usize::from(comp.element.is_some())),
+                    offset,
+                )?;
+                frames.push(ReplaceFrame::FinishCompound {
+                    element: comp.element.clone(),
+                    simple_count: comp.simples.len(),
+                    has_pseudo_element: comp.pseudo_element.is_some(),
+                });
+                if let Some(pe) = &comp.pseudo_element {
+                    frames.push(ReplaceFrame::EnterPseudoElem(pe));
+                }
+                for s in comp.simples.iter().rev() {
+                    frames.push(ReplaceFrame::EnterSimple(s));
+                }
+            }
+            ReplaceFrame::FinishCompound {
+                element,
+                simple_count,
+                has_pseudo_element,
+            } => {
+                let start = simple_vals.len() - simple_count;
+                let simples = simple_vals.drain(start..).collect();
+                let pseudo_element = if has_pseudo_element {
+                    Some(pe_vals.pop().expect("compound pseudo-element pushed"))
                 } else {
-                    SimpleSelector::PseudoClass(PseudoClass::Is(parent.selectors.clone()))
+                    None
+                };
+                compound_vals.push(CompoundSelector {
+                    element,
+                    simples,
+                    pseudo_element,
+                });
+            }
+            ReplaceFrame::EnterSimple(s) => {
+                if !matches!(s, SimpleSelector::Nesting) {
+                    spend_budget(remaining, 1, offset)?;
+                }
+                match s {
+                    SimpleSelector::Nesting => {
+                        spend_budget(remaining, parent_cost.max(1), offset)?;
+                        *replaced = true;
+                        let pc = if use_where {
+                            PseudoClass::Where(parent.selectors.clone())
+                        } else {
+                            PseudoClass::Is(parent.selectors.clone())
+                        };
+                        simple_vals.push(SimpleSelector::PseudoClass(pc));
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::Is(list)) => {
+                        frames.push(ReplaceFrame::FinishPseudoList {
+                            kind: PseudoListKind::Is,
+                            len: list.len(),
+                        });
+                        for c in list.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(c));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::Where(list)) => {
+                        frames.push(ReplaceFrame::FinishPseudoList {
+                            kind: PseudoListKind::Where,
+                            len: list.len(),
+                        });
+                        for c in list.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(c));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
+                        frames.push(ReplaceFrame::FinishPseudoList {
+                            kind: PseudoListKind::Not,
+                            len: list.len(),
+                        });
+                        for c in list.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(c));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::NthChildOf(ab, list)) => {
+                        frames.push(ReplaceFrame::FinishPseudoList {
+                            kind: PseudoListKind::NthChildOf(*ab),
+                            len: list.len(),
+                        });
+                        for c in list.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(c));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::NthLastChildOf(ab, list)) => {
+                        frames.push(ReplaceFrame::FinishPseudoList {
+                            kind: PseudoListKind::NthLastChildOf(*ab),
+                            len: list.len(),
+                        });
+                        for c in list.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(c));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::Has(rels)) => {
+                        let leadings = rels.iter().map(|r| r.leading).collect();
+                        frames.push(ReplaceFrame::FinishHas { leadings });
+                        for rel in rels.iter().rev() {
+                            frames.push(ReplaceFrame::EnterComplex(&rel.selector));
+                        }
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                        frames.push(ReplaceFrame::FinishHost { context: false });
+                        frames.push(ReplaceFrame::EnterCompound(inner));
+                    }
+                    SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) => {
+                        frames.push(ReplaceFrame::FinishHost { context: true });
+                        frames.push(ReplaceFrame::EnterCompound(inner));
+                    }
+                    other => simple_vals.push(other.clone()),
                 }
             }
-            SimpleSelector::PseudoClass(PseudoClass::Is(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
+            ReplaceFrame::FinishPseudoList { kind, len } => {
+                let start = complex_vals.len() - len;
+                let list: Vec<ComplexSelector> = complex_vals.drain(start..).collect();
+                let pc = match kind {
+                    PseudoListKind::Is => PseudoClass::Is(list),
+                    PseudoListKind::Where => PseudoClass::Where(list),
+                    PseudoListKind::Not => PseudoClass::Not(list),
+                    PseudoListKind::NthChildOf(ab) => PseudoClass::NthChildOf(ab, list),
+                    PseudoListKind::NthLastChildOf(ab) => PseudoClass::NthLastChildOf(ab, list),
+                };
+                simple_vals.push(SimpleSelector::PseudoClass(pc));
+            }
+            ReplaceFrame::FinishHas { leadings } => {
+                let start = complex_vals.len() - leadings.len();
+                let rels = leadings
+                    .into_iter()
+                    .zip(complex_vals.drain(start..))
+                    .map(|(leading, selector)| RelativeSelector { leading, selector })
+                    .collect();
+                simple_vals.push(SimpleSelector::PseudoClass(PseudoClass::Has(rels)));
+            }
+            ReplaceFrame::FinishHost { context } => {
+                let inner = Box::new(compound_vals.pop().expect("host inner compound pushed"));
+                let pc = if context {
+                    PseudoClass::HostContext(inner)
+                } else {
+                    PseudoClass::HostSelector(inner)
+                };
+                simple_vals.push(SimpleSelector::PseudoClass(pc));
+            }
+            ReplaceFrame::EnterPseudoElem(pe) => {
+                spend_budget(remaining, 1, offset)?;
+                match pe {
+                    PseudoElement::Slotted(inner) => {
+                        frames.push(ReplaceFrame::FinishSlotted);
+                        frames.push(ReplaceFrame::EnterCompound(inner));
+                    }
+                    PseudoElement::Chained(first, second) => {
+                        frames.push(ReplaceFrame::FinishChained);
+                        frames.push(ReplaceFrame::EnterPseudoElem(second));
+                        frames.push(ReplaceFrame::EnterPseudoElem(first));
+                    }
+                    other => pe_vals.push(other.clone()),
                 }
-                SimpleSelector::PseudoClass(PseudoClass::Is(out))
             }
-            SimpleSelector::PseudoClass(PseudoClass::Where(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Where(out))
+            ReplaceFrame::FinishSlotted => {
+                let inner = Box::new(compound_vals.pop().expect("slotted inner compound pushed"));
+                pe_vals.push(PseudoElement::Slotted(inner));
             }
-            SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Not(out))
+            ReplaceFrame::FinishChained => {
+                let second = Box::new(pe_vals.pop().expect("chained second pseudo-element pushed"));
+                let first = Box::new(pe_vals.pop().expect("chained first pseudo-element pushed"));
+                pe_vals.push(PseudoElement::Chained(first, second));
             }
-            SimpleSelector::PseudoClass(PseudoClass::NthChildOf(ab, list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::NthChildOf(*ab, out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::NthLastChildOf(ab, list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for c in list {
-                    out.push(replace_nesting_in_complex(
-                        c,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?);
-                }
-                SimpleSelector::PseudoClass(PseudoClass::NthLastChildOf(*ab, out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
-                let mut out = Vec::with_capacity(list.len());
-                for rel in list {
-                    out.push(RelativeSelector {
-                        leading: rel.leading,
-                        selector: replace_nesting_in_complex(
-                            &rel.selector,
-                            parent,
-                            parent_cost,
-                            use_where,
-                            replaced,
-                            remaining,
-                            offset,
-                        )?,
-                    });
-                }
-                SimpleSelector::PseudoClass(PseudoClass::Has(out))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(
-                    replace_nesting_in_compound(
-                        inner,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?,
-                )))
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) => {
-                SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(
-                    replace_nesting_in_compound(
-                        inner,
-                        parent,
-                        parent_cost,
-                        use_where,
-                        replaced,
-                        remaining,
-                        offset,
-                    )?,
-                )))
-            }
-            other => other.clone(),
-        };
-        simples.push(next);
+        }
     }
-    let pseudo_element = match &comp.pseudo_element {
-        Some(pe) => Some(replace_nesting_in_pseudo_element(
-            pe,
-            parent,
-            parent_cost,
-            use_where,
-            replaced,
-            remaining,
-            offset,
-        )?),
-        None => None,
-    };
-    Ok(CompoundSelector {
-        element: comp.element.clone(),
-        simples,
-        pseudo_element,
-    })
-}
-
-fn replace_nesting_in_pseudo_element(
-    pe: &PseudoElement,
-    parent: &SelectorList,
-    parent_cost: usize,
-    use_where: bool,
-    replaced: &mut bool,
-    remaining: &mut usize,
-    offset: usize,
-) -> Result<PseudoElement, ParseError> {
-    spend_budget(remaining, 1, offset)?;
-    match pe {
-        PseudoElement::Slotted(inner) => Ok(PseudoElement::Slotted(Box::new(
-            replace_nesting_in_compound(
-                inner,
-                parent,
-                parent_cost,
-                use_where,
-                replaced,
-                remaining,
-                offset,
-            )?,
-        ))),
-        PseudoElement::Chained(first, second) => Ok(PseudoElement::Chained(
-            Box::new(replace_nesting_in_pseudo_element(
-                first,
-                parent,
-                parent_cost,
-                use_where,
-                replaced,
-                remaining,
-                offset,
-            )?),
-            Box::new(replace_nesting_in_pseudo_element(
-                second,
-                parent,
-                parent_cost,
-                use_where,
-                replaced,
-                remaining,
-                offset,
-            )?),
-        )),
-        other => Ok(other.clone()),
-    }
+    Ok(complex_vals.pop().expect("root complex selector produced"))
 }
 
 #[cfg(test)]

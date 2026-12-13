@@ -46,6 +46,16 @@ pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
         || msg.contains("nested rules are not allowed")
 }
 
+/// 识别必须在已定界规则的 prelude / 子解析器中向上传播的容量与预算上限错误。
+///
+/// 当外层 `take_prelude_and_block` 已完成 `{ … }` / `;` 边界切分后，prelude 内部出现未闭合
+/// 括号（如 `@supports (foo [bar) { … }`）在 `FullCascade` 下属于单条规则可恢复的语法错误，
+/// 仅 `exceeds maximum` 与 `maximum node budget` 类资源硬上限必须继续向上传播。
+pub(crate) fn is_hard_budget_error(err: &ParseError) -> bool {
+    let msg = err.message();
+    msg.contains("exceeds maximum") || msg.contains("maximum node budget")
+}
+
 /// 识别必须在隔离单条目下沉入口中向上传播的资源/深度上限解析错误。
 ///
 /// 隔离下沉入口（单条声明、单个选择器、单条 `@property` 注册）彼此有显式边界，

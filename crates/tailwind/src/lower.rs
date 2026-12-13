@@ -1167,7 +1167,7 @@ fn collect_hoisted_at_root(
             params,
             nodes,
         } if name.eq_ignore_ascii_case("@property") => {
-            let prop_name = params.trim();
+            let prop_name = params.trim_ascii();
             let mut descriptors: Vec<(String, String)> = Vec::new();
             for decl in nodes {
                 if let AstNode::Declaration {
@@ -1295,7 +1295,7 @@ fn split_media_prelude_top_level<'a>(
 fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(at_rules.len());
     for (raw_name, raw_params) in at_rules {
-        let tokens = tokenize(raw_name.trim()).ok()?;
+        let tokens = tokenize(raw_name.trim_ascii()).ok()?;
         let mut non_ws = tokens
             .iter()
             .filter(|t| !matches!(t.token, CssToken::Whitespace));
@@ -1306,7 +1306,7 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
             return None;
         }
         let lower = kw.to_ascii_lowercase();
-        let trimmed = raw_params.trim();
+        let trimmed = raw_params.trim_ascii();
         let param_tokens = tokenize(trimmed).ok()?;
         let has_non_ws_params = param_tokens
             .iter()
@@ -1319,7 +1319,7 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
                 let segments = split_media_prelude_top_level(trimmed, &param_tokens)?;
                 let mut valid_queries = Vec::new();
                 for seg in segments {
-                    let q = seg.trim();
+                    let q = seg.trim_ascii();
                     if q.is_empty() {
                         continue;
                     }

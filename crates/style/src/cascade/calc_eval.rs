@@ -624,6 +624,9 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             .container_width_px
             .zip(ctx.container_height_px)
             .map(|(w, h)| EvalQty::Px(value * w.max(h) / 100.0)),
+        // 无头纯 Rust 样式引擎不依赖字体光栅化与字形表；按 CSS Values & Units Level 4
+        // 字体度量不可用时的确定性回退比例求值（ch/ex = 0.5em、cap = 0.7em、ic = 1em），
+        // 保证跨平台确定性与零字体子系统耦合。
         Unit::Ch => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.5)),
         Unit::Ex => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.5)),
         Unit::Cap => Some(EvalQty::Px(value * ctx.elem_font_size_px * 0.7)),
