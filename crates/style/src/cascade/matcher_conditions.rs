@@ -23,7 +23,7 @@ use super::matcher_style_query::{StyleContainerContext, eval_style_condition};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::sheet::RegisteredProperty;
 use super::types::{
-    CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, MathF64,
+    CascadeMediaType, ColorSchemePref, ContrastPref, FixedPx, ForcedColorsPref, HoverPref, MathF64,
     PointerPref, ReducedMotionPref,
 };
 
@@ -424,7 +424,8 @@ fn eval_container_query(
 
     let (size_container, style_ctx) = if !has_size && has_style {
         let (root_fs, root_lh) = container_root_metrics(inherited, env);
-        let (outer_cq_w, outer_cq_h) = resolve_container_unit_basis(facts, inherited, env);
+        let vw = env.viewport_width.to_f64_px();
+        let vh = env.viewport_height.to_f64_px();
         let style_ctx = if let Some(target_name) = query.name.as_deref() {
             let Some(snap) = inherited.ancestor_style_containers.as_ref().and_then(|s| {
                 s.iter().rev().find(|e| {
@@ -435,13 +436,41 @@ fn eval_container_query(
             }) else {
                 return false;
             };
+            let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
+            let outer_cq_h = snap.outer_cq_h.map_or(vh, FixedPx::to_f64_px);
             StyleContainerContext::from_snapshot(snap, root_fs, root_lh, outer_cq_w, outer_cq_h)
         } else {
             if !inherited.from_parent {
                 return false;
             }
+            let (outer_cq_w, outer_cq_h) = match &facts.inner {
+                FactsInner::InTree { tree, node } => {
+                    let start_parent = if facts.pseudo_element.is_some() {
+                        tree.parent(*node)
+                    } else {
+                        tree.parent(*node).and_then(|p| tree.parent(p))
+                    };
+                    let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
+                    (
+                        tree_w
+                            .or(inherited.parent_outer_cq_w)
+                            .map_or(vw, FixedPx::to_f64_px),
+                        tree_h
+                            .or(inherited.parent_outer_cq_h)
+                            .map_or(vh, FixedPx::to_f64_px),
+                    )
+                }
+                FactsInner::Standalone { .. } => (
+                    inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
+                    inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+                ),
+            };
+            let attrs = inherited
+                .parent_attrs
+                .as_deref()
+                .or_else(|| direct_parent_facts_attrs(facts));
             StyleContainerContext::from_direct_parent(
-                inherited, root_fs, root_lh, outer_cq_w, outer_cq_h,
+                inherited, attrs, root_fs, root_lh, outer_cq_w, outer_cq_h,
             )
         };
         (None, Some(style_ctx))
@@ -463,8 +492,13 @@ fn eval_container_query(
                 needs_block,
             };
             if matched_is_parent && inherited.from_parent {
+                let attrs = inherited
+                    .parent_attrs
+                    .as_deref()
+                    .or_else(|| direct_parent_facts_attrs(facts));
                 Some(StyleContainerContext::from_direct_parent(
                     inherited,
+                    attrs,
                     container.root_font_size_px,
                     container.root_line_height_px,
                     container.outer_cq_w_px,
@@ -625,21 +659,32 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
-/// 为 `@container` 条件表达式中的 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 解析外层容器基数（O(1) 索引查询）：
-/// 从被查询容器自身的父节点向上按轴独立查找（inline 轴取最近 `inline-size`/`size`，block 轴取最近 `size`），
-/// 缺失时各自回退为小视口宽高。
-fn find_outer_cq_basis(
+fn direct_parent_facts_attrs(facts: &Facts) -> Option<&BTreeMap<String, String>> {
+    if facts.pseudo_element.is_some() {
+        return facts
+            .subject()
+            .filter(|n| !n.attrs.is_empty())
+            .map(|n| &n.attrs);
+    }
+    if let FactsInner::InTree { tree, node } = &facts.inner {
+        return tree
+            .parent(*node)
+            .and_then(|p| tree.node(p))
+            .filter(|n| !n.attrs.is_empty())
+            .map(|n| &n.attrs);
+    }
+    None
+}
+
+fn find_outer_cq_basis_opt(
     facts: &Facts,
     start_parent: Option<super::facts::NodeId>,
-    env: &Environment,
-) -> (f64, f64) {
-    let vw = env.viewport_width.to_f64_px();
-    let vh = env.viewport_height.to_f64_px();
+) -> (Option<FixedPx>, Option<FixedPx>) {
     let (FactsInner::InTree { tree, .. }, Some(start_id)) = (&facts.inner, start_parent) else {
-        return (vw, vh);
+        return (None, None);
     };
     let Some(start_node) = tree.tree_node(start_id) else {
-        return (vw, vh);
+        return (None, None);
     };
     let idx = tree.tree_index();
     let inline_id = if matches!(
@@ -657,11 +702,28 @@ fn find_outer_cq_basis(
     };
     let cq_w = inline_id
         .and_then(|id| tree.node(id)?.container_size)
-        .map_or(vw, |(w, _)| w.to_f64_px());
+        .map(|(w, _)| w);
     let cq_h = block_id
         .and_then(|id| tree.node(id)?.container_size)
-        .map_or(vh, |(_, h)| h.to_f64_px());
+        .map(|(_, h)| h);
     (cq_w, cq_h)
+}
+
+/// 为 `@container` 条件表达式中的 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 解析外层容器基数（O(1) 索引查询）：
+/// 从被查询容器自身的父节点向上按轴独立查找（inline 轴取最近 `inline-size`/`size`，block 轴取最近 `size`），
+/// 缺失时各自回退为小视口宽高。
+fn find_outer_cq_basis(
+    facts: &Facts,
+    start_parent: Option<super::facts::NodeId>,
+    env: &Environment,
+) -> (f64, f64) {
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
+    let (cq_w, cq_h) = find_outer_cq_basis_opt(facts, start_parent);
+    (
+        cq_w.map_or(vw, FixedPx::to_f64_px),
+        cq_h.map_or(vh, FixedPx::to_f64_px),
+    )
 }
 
 const MAX_NAMED_CONTAINER_HOPS: usize = 4_096;
@@ -767,17 +829,15 @@ fn find_nearest_container(
     ))
 }
 
-/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（O(1) 索引查询，`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
-/// 找不到对应查询容器时回退为小视口宽高）。
-pub(crate) fn resolve_container_unit_basis(
+/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（按轴返回可选定点像素，`None` 表示回退小视口）。
+pub(crate) fn resolve_container_unit_basis_opt(
     facts: &Facts,
-    _inherited: &Inherited,
-    env: &Environment,
-) -> (f64, f64) {
-    let vw = env.viewport_width.to_f64_px();
-    let vh = env.viewport_height.to_f64_px();
-    let mut cq_w: Option<f64> = None;
-    let mut cq_h: Option<f64> = None;
+    inherited: &Inherited,
+) -> (Option<FixedPx>, Option<FixedPx>) {
+    let mut cq_w: Option<FixedPx> = None;
+    let mut cq_h: Option<FixedPx> = None;
+    let mut inline_matched = false;
+    let mut block_matched = false;
     if facts.pseudo_element.is_some()
         && let Some(subject) = facts.subject()
     {
@@ -785,28 +845,56 @@ pub(crate) fn resolve_container_unit_basis(
             subject.container_type,
             ContainerTypeFact::InlineSize | ContainerTypeFact::Size
         ) {
-            cq_w = Some(subject.container_size.map_or(vw, |(w, _)| w.to_f64_px()));
+            cq_w = subject.container_size.map(|(w, _)| w);
+            inline_matched = true;
         }
         if subject.container_type == ContainerTypeFact::Size {
-            cq_h = Some(subject.container_size.map_or(vh, |(_, h)| h.to_f64_px()));
+            cq_h = subject.container_size.map(|(_, h)| h);
+            block_matched = true;
         }
     }
-    if let FactsInner::InTree { tree, node } = &facts.inner {
-        let idx = tree.tree_index();
-        if cq_w.is_none() {
-            cq_w = idx
-                .nearest_inline_container(*node)
-                .and_then(|id| tree.node(id)?.container_size)
-                .map(|(w, _)| w.to_f64_px());
+    match &facts.inner {
+        FactsInner::InTree { tree, node } => {
+            let idx = tree.tree_index();
+            if !inline_matched {
+                cq_w = idx
+                    .nearest_inline_container(*node)
+                    .and_then(|id| tree.node(id)?.container_size)
+                    .map(|(w, _)| w);
+            }
+            if !block_matched {
+                cq_h = idx
+                    .nearest_block_container(*node)
+                    .and_then(|id| tree.node(id)?.container_size)
+                    .map(|(_, h)| h);
+            }
         }
-        if cq_h.is_none() {
-            cq_h = idx
-                .nearest_block_container(*node)
-                .and_then(|id| tree.node(id)?.container_size)
-                .map(|(_, h)| h.to_f64_px());
+        FactsInner::Standalone { .. } => {
+            if !inline_matched {
+                cq_w = inherited.nearest_inline_cq_w;
+            }
+            if !block_matched {
+                cq_h = inherited.nearest_block_cq_h;
+            }
         }
     }
-    (cq_w.unwrap_or(vw), cq_h.unwrap_or(vh))
+    (cq_w, cq_h)
+}
+
+/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（O(1) 索引查询，`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
+/// 找不到对应查询容器时回退为小视口宽高）。
+pub(crate) fn resolve_container_unit_basis(
+    facts: &Facts,
+    inherited: &Inherited,
+    env: &Environment,
+) -> (f64, f64) {
+    let vw = env.viewport_width.to_f64_px();
+    let vh = env.viewport_height.to_f64_px();
+    let (cq_w, cq_h) = resolve_container_unit_basis_opt(facts, inherited);
+    (
+        cq_w.map_or(vw, FixedPx::to_f64_px),
+        cq_h.map_or(vh, FixedPx::to_f64_px),
+    )
 }
 
 fn eval_container_feature(

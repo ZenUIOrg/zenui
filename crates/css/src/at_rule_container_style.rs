@@ -213,7 +213,7 @@ pub(crate) fn parse_style_query_condition(
     }
     // 含顶层冒号时按 `<style-feature>` 声明语法解析（如 `style(--x: 1)` / `style(color: red)`）。
     if find_top_level_colon(trimmed).is_some() {
-        return Ok(StyleCondition::Feature(parse_style_feature(src, trimmed)));
+        return Ok(StyleCondition::Feature(parse_style_feature(src, trimmed)?));
     }
     // 单个标识符：自定义属性布尔查询 `style(--x)` 或不支持的标准属性布尔查询 `style(color)`。
     if let [
@@ -376,9 +376,9 @@ fn parse_style_in_parens(
     }
 }
 
-fn parse_style_feature(src: &str, trimmed: &[SpannedToken]) -> StyleFeature {
+fn parse_style_feature(src: &str, trimmed: &[SpannedToken]) -> Result<StyleFeature, ParseError> {
     let Some(colon_idx) = find_top_level_colon(trimmed) else {
-        return StyleFeature::Unsupported;
+        return Ok(StyleFeature::Unsupported);
     };
     let left = trim_ws(&trimmed[..colon_idx]);
     let [
@@ -388,51 +388,26 @@ fn parse_style_feature(src: &str, trimmed: &[SpannedToken]) -> StyleFeature {
         },
     ] = left
     else {
-        return StyleFeature::Unsupported;
+        return Ok(StyleFeature::Unsupported);
     };
     if !prop_name.starts_with("--") || prop_name.len() < 3 {
-        return StyleFeature::Unsupported;
+        return Ok(StyleFeature::Unsupported);
     }
-    let val_tokens = &trimmed[colon_idx + 1..];
-    // 样式查询声明不允许 `!important` 或顶层分号；按 `<general-enclosed>` 归为 `Unsupported`。
-    if has_top_level_semicolon(val_tokens) || ends_with_important(val_tokens) {
-        return StyleFeature::Unsupported;
+    // CSS Conditional 5 `<style-feature>` 按声明文法解析：先剥离至多一个尾部 `!important`，
+    // 再走统一 `<declaration-value>` 校验；语法非法项（如双 `!important`、`!foo`、顶层 `;` 或
+    // 畸形 `var()`/`attr()`）退化为 `<general-enclosed>` (`Unsupported` / `Unknown`)，超深嵌套仍报硬错。
+    let val_tokens = crate::value_subst::strip_trailing_important_tokens(&trimmed[colon_idx + 1..]);
+    if let Err(err) = crate::value_subst::validate_declaration_value_tokens(val_tokens, 0, true) {
+        if err.message().contains("maximum depth") {
+            return Err(err);
+        }
+        return Ok(StyleFeature::Unsupported);
     }
     let raw = preserve_style_value_raw(src, val_tokens);
-    StyleFeature::CustomProp {
+    Ok(StyleFeature::CustomProp {
         name: prop_name.clone(),
         value: Some(raw),
-    }
-}
-
-fn has_top_level_semicolon(tokens: &[SpannedToken]) -> bool {
-    let mut depth = 0usize;
-    for tok in tokens {
-        match tok.token {
-            CssToken::LeftParen
-            | CssToken::Function(_)
-            | CssToken::LeftBracket
-            | CssToken::LeftBrace => depth += 1,
-            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                depth = depth.saturating_sub(1);
-            }
-            CssToken::Semicolon if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn ends_with_important(tokens: &[SpannedToken]) -> bool {
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    matches!(
-        non_ws.as_slice(),
-        [.., CssToken::Delim('!'), CssToken::Ident(kw)] if kw.eq_ignore_ascii_case("important")
-    )
+    })
 }
 
 fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {

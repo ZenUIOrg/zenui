@@ -980,3 +980,131 @@ fn lower_candidates_recovers_unterminated_theme_comment_preserves_valid_hoisted_
         "expected AST node budget error for wide-dos, got {err_wide}"
     );
 }
+
+#[test]
+fn lowered_candidates_preserve_outer_layer_order_when_inner_selector_or_at_rule_pruned() {
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let eval_padding_top = |candidates: &[&str]| -> String {
+        let mut node = NodeFacts::new("div");
+        for &c in candidates {
+            node = node.with_class(c);
+        }
+        resolve_lowered(candidates, &Facts::standalone(node), &env).computed_value("padding-top")
+    };
+
+    // 死选择器与无效内层 at-rule 剪枝前均须保留外层合法 `@layer` 声明顺序：
+    // Tailwind 变体位序中全部 `@...` 任意变体均早于 `[div&]`，而 `[div:where(*)&]` 晚于 `[div&]`；
+    // 若剪枝候选正确登记了 `@layer early`，则层序为 `early < late`，故 `late` 的 `p-2 = 8px` 胜出。
+    for (label, pruned_first) in [
+        (
+            "dead double pseudo",
+            "[@layer_early]:[&::before::after]:p-1",
+        ),
+        (
+            "invalid inner container",
+            "[@layer_early]:[@container_bogus]:p-1",
+        ),
+        ("unknown inner at-rule", "[@layer_early]:[@unknown_foo]:p-1"),
+        (
+            "invalid inner supports",
+            "[@layer_early]:[@supports_bogus]:p-1",
+        ),
+        (
+            "invalid inner starting-style",
+            "[@layer_early]:[@starting-style_bogus]:p-1",
+        ),
+        (
+            "pruned negated media",
+            "[@layer_early]:not-[@media_only_screen]:p-1",
+        ),
+        ("empty :is() dead branch", "[@layer_early]:[&:is()]:p-1"),
+        (
+            "pseudo-element trailing hover",
+            "[@layer_early]:[&::before:hover]:p-1",
+        ),
+        (
+            "chained before after pseudo",
+            "[@layer_early]:[&::before]:before:p-1",
+        ),
+    ] {
+        let got = eval_padding_top(&[
+            pruned_first,
+            "[@layer_late]:[div&]:p-2",
+            "[@layer_early]:[div:where(*)&]:p-3",
+        ]);
+        assert_eq!(
+            got, "8px",
+            "outer `@layer early` must precede `late`: {label}"
+        );
+    }
+
+    // 嵌套层 `@layer a { @layer b { ... } }` 被内层死选择器剪枝时须同时登记 `a` 与 `a.b`，使 `a.c` 胜过 `a.b`。
+    let nested_layer = eval_padding_top(&[
+        "[@layer_a]:[@layer_b]:[&::before::after]:p-1",
+        "[@layer_a.c]:[div&]:p-2",
+        "[@layer_a.b]:[div:where(*)&]:p-3",
+    ]);
+    assert_eq!(
+        nested_layer, "8px",
+        "nested `@layer a.b` must precede `a.c`"
+    );
+
+    // 假 `@media` 门控外层 `@layer` 不得在当前环境激活 `gated`；非法外层 `@supports bogus` 不得泄漏内层 `@layer gated`。
+    for (label, gated_first) in [
+        (
+            "false media + invalid container",
+            "[@media_(max-width:0px)]:[@layer_gated]:[@container_bogus]:p-1",
+        ),
+        (
+            "false media + dead selector",
+            "[@media_(max-width:0px)]:[@layer_gated]:[&::before::after]:p-1",
+        ),
+        (
+            "invalid outer supports",
+            "[@supports_bogus]:[@layer_gated]:p-1",
+        ),
+    ] {
+        let got = eval_padding_top(&[
+            gated_first,
+            "[@media_(min-width:1px)]:[@layer_mid]:[div&]:p-2",
+            "[@media_(min-width:1px)]:[@layer_gated]:[div:where(*)&]:p-3",
+        ]);
+        assert_eq!(
+            got, "12px",
+            "gated/invalid outer prefix must not register `gated` before `mid`: {label}"
+        );
+    }
+
+    // 负向对照：Tailwind 自身在变体应用阶段直接拒绝 `not-[&::before]` 并产出零 CSS，绝不可登记 `@layer early`。
+    for (label, rejected) in [
+        (
+            "direct rejected variant",
+            "[@layer_early]:not-[&::before]:p-1",
+        ),
+        (
+            "dead selector before rejected variant",
+            "[@layer_early]:[&::before::after]:not-[&::before]:p-1",
+        ),
+    ] {
+        let got = eval_padding_top(&[
+            rejected,
+            "[@layer_late]:[div&]:p-2",
+            "[@layer_early]:[div:where(*)&]:p-3",
+        ]);
+        assert_eq!(
+            got, "12px",
+            "rejected candidate must not declare `@layer early`: {label}"
+        );
+    }
+
+    // `CapabilityMatrix::CURRENT` 仍严格拒绝含 `@layer` 的候选。
+    let mut ds_cur = DesignSystem::new();
+    assert!(
+        ds_cur
+            .lower_candidates_checked(
+                &["[@layer_early]:[&::before::after]:p-1"],
+                CapabilityMatrix::CURRENT,
+            )
+            .is_err()
+    );
+}

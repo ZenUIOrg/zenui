@@ -7,7 +7,7 @@ use super::facts::{ContainerTypeFact, ElementTree, Environment, Facts, NodeFacts
 use super::resolve::ResolveTrace;
 use super::sheet::{CompiledSheet, SheetBuilder};
 use super::types::{
-    CascadeDirection, CascadePseudoElement, ColorRgba, FixedPx, LengthPercentage,
+    CascadeDirection, CascadePseudoElement, ColorRgba, FixedFactor, FixedPx, LengthPercentage,
     LengthPercentageOrAuto,
 };
 use super::{CapabilityMatrix, Resolve, StyleLayers};
@@ -950,4 +950,496 @@ fn font_metric_relative_units_use_deterministic_fallback_ratios_and_exact_line_h
     assert_eq!(box_tr.computed_value("padding-right"), "100px");
     assert_eq!(box_tr.computed_value("padding-bottom"), "140px");
     assert_eq!(box_tr.computed_value("padding-left"), "200px");
+}
+
+#[test]
+fn container_style_query_resolves_cq_units_against_matched_container_outer_size_basis() {
+    let env = Environment {
+        capability: CapabilityMatrix::FULL_CASCADE,
+        viewport_width: FixedPx::from_px_i32(800),
+        viewport_height: FixedPx::from_px_i32(500),
+        ..Environment::default()
+    };
+    let css = r#"
+        @property --len { syntax: "<length>"; inherits: false; initial-value: 0px; }
+        @property --len-p { syntax: "<length>"; inherits: false; initial-value: 0px; }
+        @property --len-h { syntax: "<length>"; inherits: false; initial-value: 0px; }
+        @property --w-vp { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+        #p-size { --len: 100px; --len-p: 40px; --len-h: 60px; }
+        #p-norm { --len: 50px; --len-h: 30px; }
+        #outer { container-name: outer; container-type: inline-size; --len: 100px; --len-p: 20px; --len-h: 40px; }
+        #host { --len: 100px; --len-p: 30px; }
+        #only { --w-vp: 10vw; }
+
+        @container style(--len: 10cqw) { #c-size, #c-norm, #host::before { padding-top: 1px; } }
+        @container style(--len-p: 10cqw) { #c-size, #host::before { padding-right: 2px; } }
+        @container style(--len-h: 10cqh) { #c-size, #c-norm { padding-bottom: 3px; } }
+        @container style(--len-h: 30cqh) { #c-size { padding-left: 4px; } }
+        @container outer style(--len: 10cqw) { #c-named { margin-top: 11px; } }
+        @container outer style(--len-p: 10cqw) { #c-named { margin-right: 12px; } }
+        @container outer style(--len-h: 10cqh) { #c-named { margin-bottom: 13px; } }
+        @container style(--w-vp: 10cqw) { #c-only { padding-top: 21px; } }
+        @container style(--w-vp: 10cqh) { #c-only { padding-right: 22px; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let sz = |w, h| Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h)));
+    let size_box = |id: Option<&str>, w, h| {
+        let f = NodeFacts::new("div").with_container(ContainerTypeFact::Size, vec![], sz(w, h));
+        if let Some(id) = id { f.with_id(id) } else { f }
+    };
+
+    // 1. 树模式：直接尺寸父级、普通父级、隔代具名容器、伪元素宿主与无外层容器视口回退。
+    let mut tree = ElementTree::new();
+    let root = tree.add_node(None, NodeFacts::new("div")).unwrap();
+    let gp_size = tree
+        .add_node(Some(root), size_box(None, 1000, 600))
+        .unwrap();
+    let p_size = tree
+        .add_node(Some(gp_size), size_box(Some("p-size"), 400, 200))
+        .unwrap();
+    let c_size = tree
+        .add_node(Some(p_size), NodeFacts::new("div").with_id("c-size"))
+        .unwrap();
+
+    let gp_norm = tree.add_node(Some(root), size_box(None, 500, 300)).unwrap();
+    let p_norm = tree
+        .add_node(Some(gp_norm), NodeFacts::new("div").with_id("p-norm"))
+        .unwrap();
+    let c_norm = tree
+        .add_node(Some(p_norm), NodeFacts::new("div").with_id("c-norm"))
+        .unwrap();
+
+    let outermost = tree
+        .add_node(Some(root), size_box(None, 1000, 400))
+        .unwrap();
+    let outer = tree
+        .add_node(
+            Some(outermost),
+            NodeFacts::new("div").with_id("outer").with_container(
+                ContainerTypeFact::InlineSize,
+                vec!["outer".to_owned()],
+                sz(600, 200),
+            ),
+        )
+        .unwrap();
+    let mid = tree
+        .add_node(Some(outer), size_box(None, 200, 100))
+        .unwrap();
+    let c_named = tree
+        .add_node(Some(mid), NodeFacts::new("div").with_id("c-named"))
+        .unwrap();
+
+    let outer_pseudo = tree
+        .add_node(Some(root), size_box(None, 1000, 500))
+        .unwrap();
+    let host = tree
+        .add_node(Some(outer_pseudo), size_box(Some("host"), 300, 200))
+        .unwrap();
+
+    let only = tree
+        .add_node(Some(root), size_box(Some("only"), 200, 100))
+        .unwrap();
+    let c_only = tree
+        .add_node(Some(only), NodeFacts::new("div").with_id("c-only"))
+        .unwrap();
+
+    let tree = Arc::new(tree);
+    let resolve_node = |id, parent_style: Option<&super::computed::ComputedStyle>| {
+        let parent_inherited =
+            parent_style.map_or_else(|| Inherited::root(&env), Inherited::from_parent);
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree), id),
+            &parent_inherited,
+            parent_style,
+            &env,
+        )
+        .unwrap()
+    };
+
+    let root_tr = resolve_node(root, None);
+    let gp_size_tr = resolve_node(gp_size, Some(&root_tr.style));
+    let p_size_tr = resolve_node(p_size, Some(&gp_size_tr.style));
+    let c_size_tr = resolve_node(c_size, Some(&p_size_tr.style));
+    for (p, exp) in [
+        ("padding-top", "1px"),
+        ("padding-right", "0px"),
+        ("padding-bottom", "3px"),
+        ("padding-left", "0px"),
+    ] {
+        assert_eq!(c_size_tr.computed_value(p), exp, "size parent `{p}`");
+    }
+
+    let gp_norm_tr = resolve_node(gp_norm, Some(&root_tr.style));
+    let p_norm_tr = resolve_node(p_norm, Some(&gp_norm_tr.style));
+    let c_norm_tr = resolve_node(c_norm, Some(&p_norm_tr.style));
+    assert_eq!(c_norm_tr.computed_value("padding-top"), "1px");
+    assert_eq!(c_norm_tr.computed_value("padding-bottom"), "3px");
+
+    let outermost_tr = resolve_node(outermost, Some(&root_tr.style));
+    let outer_tr = resolve_node(outer, Some(&outermost_tr.style));
+    let mid_tr = resolve_node(mid, Some(&outer_tr.style));
+    let c_named_tr = resolve_node(c_named, Some(&mid_tr.style));
+    for (p, exp) in [
+        ("margin-top", "11px"),
+        ("margin-right", "0px"),
+        ("margin-bottom", "13px"),
+    ] {
+        assert_eq!(c_named_tr.computed_value(p), exp, "named ancestor `{p}`");
+    }
+
+    let outer_pseudo_tr = resolve_node(outer_pseudo, Some(&root_tr.style));
+    let host_tr = resolve_node(host, Some(&outer_pseudo_tr.style));
+    let before_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), host)
+            .with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &Inherited::from_parent(&host_tr.style),
+        Some(&host_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(before_tr.computed_value("padding-top"), "1px");
+    assert_eq!(before_tr.computed_value("padding-right"), "0px");
+
+    let only_tr = resolve_node(only, Some(&root_tr.style));
+    let c_only_tr = resolve_node(c_only, Some(&only_tr.style));
+    assert_eq!(c_only_tr.computed_value("padding-top"), "21px");
+    assert_eq!(c_only_tr.computed_value("padding-right"), "0px");
+
+    // 2. 独立节点 `Inherited::from_parent` 链同样保留外层尺寸容器基数。
+    let s_gp = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(size_box(None, 1000, 600)),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let s_p = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(size_box(Some("p-size"), 400, 200)),
+        &Inherited::from_parent(&s_gp.style),
+        Some(&s_gp.style),
+        &env,
+    )
+    .unwrap();
+    let s_c = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_id("c-size")),
+        &Inherited::from_parent(&s_p.style),
+        Some(&s_p.style),
+        &env,
+    )
+    .unwrap();
+    for (p, exp) in [
+        ("padding-top", "1px"),
+        ("padding-right", "0px"),
+        ("padding-bottom", "3px"),
+        ("padding-left", "0px"),
+    ] {
+        assert_eq!(s_c.computed_value(p), exp, "standalone `{p}`");
+    }
+}
+
+#[test]
+fn container_style_query_evaluates_revert_and_guaranteed_invalid_and_initial_color_scheme() {
+    let env = Environment {
+        capability: CapabilityMatrix::FULL_CASCADE,
+        text_scale: FixedFactor::from_f64(1.5),
+        ..Environment::default()
+    };
+    let big_val = "a".repeat(1024);
+    let big_vars = vec!["var(--big)"; 70].join(" ");
+    let css = format!(
+        r#"
+        @property --len {{ syntax: "<length>"; inherits: false; initial-value: 10px; }}
+        @property --u-noinit {{ syntax: "*"; inherits: false; }}
+        @property --u-init {{ syntax: "*"; inherits: false; initial-value: abc; }}
+        @property --u-init-gi {{ syntax: "*"; inherits: false; initial-value: abc; }}
+        @property --ld {{ syntax: "<color>"; inherits: false; initial-value: light-dark(red, blue); }}
+        @property --ld-set {{ syntax: "<color>"; inherits: false; initial-value: light-dark(red, blue); }}
+        @property --rc {{ syntax: "<color>"; inherits: false; initial-value: green; }}
+
+        @layer base {{ #p {{ --layered: 1; }} }}
+        #p {{
+            color-scheme: dark;
+            color: rgb(10, 20, 30);
+            --set: 1;
+            --empty: ;
+            --big: {big_val};
+            --gi: var(--nope);
+            --u-init-gi: var(--nope);
+            --ld-set: light-dark(red, blue);
+            --rc: currentColor;
+            --uc: currentColor;
+        }}
+        #c {{ border-style: solid; outline-style: solid; }}
+
+        @container style(--unset: revert) {{ #c {{ padding-top: 1px; }} }}
+        @container style(--set: revert) {{ #c {{ padding-right: 1px; }} }}
+        @container style(--layered: revert-layer) {{ #c {{ padding-bottom: 1px; }} }}
+        @container style(--len: revert) {{ #c {{ padding-left: 1px; }} }}
+        @container not style(--unset: revert) {{ #c {{ margin-top: 10px; }} }}
+        @container style(not (--unset: revert-layer)) {{ #c {{ margin-right: 11px; }} }}
+        @container not style(--len: revert-layer) {{ #c {{ margin-bottom: 12px; }} }}
+        @container not style(--unset: var(--missing, revert)) {{ #c {{ margin-left: 13px; }} }}
+
+        @container style(--unset: var(--missing)) {{ #c {{ border-top-width: 1px; }} }}
+        @container style(--gi: var(--missing)) {{ #c {{ border-right-width: 2px; }} }}
+        @container style(--unset: 1px var(--missing)) {{ #c {{ border-bottom-width: 3px; }} }}
+        @container style(--u-noinit: var(--missing)) {{ #c {{ border-left-width: 4px; }} }}
+        @container style(--u-init-gi: var(--missing)) {{ #c {{ top: 5px; }} }}
+        @container style(--set: var(--missing)) {{ #c {{ right: 99px; }} }}
+        @container style(--empty: var(--missing)) {{ #c {{ bottom: 99px; }} }}
+        @container style(--u-init: var(--missing)) {{ #c {{ left: 99px; }} }}
+        @container style(--len: var(--missing)) {{ #c {{ width: 99px; }} }}
+        @container style(--empty: var(--missing, )) {{ #c {{ min-width: 6px; }} }}
+        @container style(--unset: var(--missing, )) {{ #c {{ max-width: 99px; }} }}
+        @container style(--unset: attr(data-missing type(*))) {{ #c {{ height: 7px; }} }}
+        @container style(--unset: attr(data-missing)) {{ #c {{ min-height: 99px; }} }}
+        @container style(--unset: {big_vars}) {{ #c {{ max-height: 99px; }} }}
+        @container style(--unset: attr(data-dag0 type(*))) {{ #c {{ opacity: 0.25; }} }}
+
+        @container style(--set: 1 !important) {{ #c {{ outline-width: 8px; }} }}
+        @container style(--empty: !important) {{ #c {{ outline-offset: 9px; }} }}
+        @container not style(--set: 1 !important !important) {{ #c {{ column-gap: 99px; }} }}
+        @container not style(--set: 1 !foo) {{ #c {{ row-gap: 99px; }} }}
+        @container not style(--set: var()) {{ #c {{ letter-spacing: 99px; }} }}
+
+        @container style(--ld: red) and style(--ld: initial) and (not style(--ld)) {{
+            #c {{ text-indent: 14px; }}
+        }}
+        @container style(--ld-set: blue) and (not style(--ld-set: initial)) and style(--ld-set) {{
+            #c {{ word-spacing: 15px; }}
+        }}
+        @container style(--rc: currentColor) and style(--uc: currentColor) and style(--len: 10px) {{
+            #c {{ text-underline-offset: 16px; }}
+        }}
+    "#
+    );
+    let sheet = CompiledSheet::parse_css(&css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut p_node = NodeFacts::new("div").with_id("p");
+    for level in 0..14 {
+        p_node = p_node.with_attr(
+            format!("data-dag{level}"),
+            format!(
+                "attr(data-dag{} type(*)) attr(data-dag{} type(*))",
+                level + 1,
+                level + 1
+            ),
+        );
+    }
+    p_node = p_node.with_attr("data-dag14", "");
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(p_node),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_id("c")),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+
+    for (prop, expected) in [
+        ("padding-top", "0px"),
+        ("padding-right", "0px"),
+        ("padding-bottom", "0px"),
+        ("padding-left", "0px"),
+        ("margin-top", "10px"),
+        ("margin-right", "11px"),
+        ("margin-bottom", "12px"),
+        ("margin-left", "13px"),
+        ("border-top-width", "1px"),
+        ("border-right-width", "2px"),
+        ("border-bottom-width", "3px"),
+        ("border-left-width", "4px"),
+        ("top", "5px"),
+        ("right", "auto"),
+        ("bottom", "auto"),
+        ("left", "auto"),
+        ("width", "auto"),
+        ("min-width", "6px"),
+        ("max-width", "none"),
+        ("height", "7px"),
+        ("min-height", "auto"),
+        ("max-height", "none"),
+        ("opacity", "1"),
+        ("outline-width", "8px"),
+        ("outline-offset", "9px"),
+        ("column-gap", "normal"),
+        ("row-gap", "normal"),
+        ("letter-spacing", "normal"),
+        ("text-indent", "14px"),
+        ("word-spacing", "15px"),
+        ("text-underline-offset", "16px"),
+    ] {
+        assert_eq!(c_tr.computed_value(prop), expected, "property `{prop}`");
+    }
+}
+
+#[test]
+fn container_style_query_evaluates_attr_on_matched_container_with_mutual_var_and_cycle_handling() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --col { syntax: "<color>"; inherits: false; initial-value: black; }
+        @property --len { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+        #outer { container-name: card; container-type: inline-size; --col: red; }
+        #inner {
+            --s: "hello"; --n: 42; --px: 42px; --col: blue; --u-col: blue; --len: 10px;
+            --a: rgb(0, 128, 0); --from-var: rgb(0, 128, 0); --from-chain: 15px;
+            --from-cyc: rgb(255, 0, 0); --from-mcyc: rgb(0, 0, 255); --one: 1;
+        }
+
+        @container style(--s: attr(data-s)) { #child { padding-top: 1px; } }
+        @container style(--s: attr(data-s raw-string)) { #child { padding-right: 2px; } }
+        @container not style(--s: attr(data-s string)) { #child { padding-bottom: 3px; } }
+        @container style(--n: attr(data-n number)) and style(--px: attr(data-n px)) {
+            #child { padding-left: 4px; }
+        }
+        @container style(--col: attr(data-c type(<color>))) and style(--u-col: attr(data-c type(*))) {
+            #child { margin-top: 5px; }
+        }
+        @container style(--len: attr(data-missing type(<length>), 10px)) {
+            #child { margin-right: 6px; }
+        }
+        @container style(--from-var: attr(data-refvar type(*)))
+            and style(--from-chain: attr(data-chain1 type(*)))
+            and style(--from-var: attr(data-missing type(*), var(--a)))
+            and style(--from-chain: var(--missing, attr(data-chain2 type(*)))) {
+            #child { margin-bottom: 7px; }
+        }
+        @container style(--from-cyc: attr(data-selfcyc type(*), rgb(255, 0, 0)))
+            and style(--from-mcyc: attr(data-m1 type(*), rgb(0, 0, 255))) {
+            #child { margin-left: 8px; }
+        }
+        @container style(--one: attr(data-kw type(*), 1))
+            and style(--unset: attr(data-kw type(*))) {
+            #child { top: 9px; }
+        }
+        @container card style(--col: attr(data-c type(<color>))) { #child { left: 10px; } }
+        @container card (width >= 300px) and style(--col: attr(data-c type(<color>))) {
+            #child { right: 11px; }
+        }
+        @container style(--col: attr(data-c type(<color>))) { #inner::before { padding-top: 12px; } }
+        @container card style(--col: attr(data-c type(<color>))) { #inner::before { padding-right: 13px; } }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    let mut tree = ElementTree::new();
+    let outer = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_id("outer")
+                .with_attr("data-c", "red")
+                .with_container(
+                    ContainerTypeFact::InlineSize,
+                    vec!["card".to_owned()],
+                    Some((FixedPx::from_px_i32(400), FixedPx::from_px_i32(200))),
+                ),
+        )
+        .unwrap();
+    let inner = tree
+        .add_node(
+            Some(outer),
+            NodeFacts::new("div")
+                .with_id("inner")
+                .with_attr("data-s", "hello")
+                .with_attr("data-n", "42")
+                .with_attr("data-c", "blue")
+                .with_attr("data-refvar", "var(--a)")
+                .with_attr("data-chain1", "attr(data-chain2 type(*))")
+                .with_attr("data-chain2", "15px")
+                .with_attr("data-selfcyc", "attr(data-selfcyc type(*), rgb(0, 255, 0))")
+                .with_attr("data-m1", "attr(data-m2 type(*), green)")
+                .with_attr("data-m2", "attr(data-m1 type(*), yellow)")
+                .with_attr("data-kw", "initial"),
+        )
+        .unwrap();
+    let child = tree
+        .add_node(
+            Some(inner),
+            NodeFacts::new("div")
+                .with_id("child")
+                .with_attr("data-s", "world")
+                .with_attr("data-n", "99")
+                .with_attr("data-c", "green")
+                .with_attr("data-missing", "99px"),
+        )
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let outer_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), outer),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let inner_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), inner),
+        &Inherited::from_parent(&outer_tr.style),
+        Some(&outer_tr.style),
+        &env,
+    )
+    .unwrap();
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), child),
+        &Inherited::from_parent(&inner_tr.style),
+        Some(&inner_tr.style),
+        &env,
+    )
+    .unwrap();
+    let before_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), inner)
+            .with_pseudo_element(Some(CascadePseudoElement::Before)),
+        &Inherited::from_parent(&inner_tr.style),
+        Some(&inner_tr.style),
+        &env,
+    )
+    .unwrap();
+
+    for (prop, expected) in [
+        ("padding-top", "1px"),
+        ("padding-right", "2px"),
+        ("padding-bottom", "3px"),
+        ("padding-left", "4px"),
+        ("margin-top", "5px"),
+        ("margin-right", "6px"),
+        ("margin-bottom", "7px"),
+        ("margin-left", "8px"),
+        ("top", "9px"),
+        ("left", "10px"),
+        ("right", "11px"),
+    ] {
+        assert_eq!(child_tr.computed_value(prop), expected, "child `{prop}`");
+    }
+    assert_eq!(before_tr.computed_value("padding-top"), "12px");
+    assert_eq!(before_tr.computed_value("padding-right"), "13px");
 }

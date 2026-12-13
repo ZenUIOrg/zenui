@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::at_rule::{
-    MAX_KEYFRAME_STOPS, MAX_MEDIA_QUERIES_PER_LIST, parse_container_query, parse_media_query_list,
+    ContainerCondition, ContainerFeature, MAX_KEYFRAME_STOPS, MAX_MEDIA_QUERIES_PER_LIST,
+    StyleCondition, StyleFeature, parse_container_query, parse_media_query_list,
 };
 use crate::parser::{
     ParsedRule, parse_inline_style, parse_inline_style_full_cascade, parse_stylesheet,
@@ -627,4 +628,186 @@ fn full_cascade_recovers_top_level_invalid_selectors_and_unknown_at_rules() {
             "Restricted must reject `{bad}`"
         );
     }
+}
+
+#[test]
+fn full_cascade_qualified_rules_and_keyframes_treat_semicolons_as_prelude_tokens() {
+    // 1. 顶层与分组规则列表中的 `;` 不终止限定规则前奏，而会并入前奏直到 `{ ... }` 块结束。
+    let empty_cases = [
+        ".bad; .good { color: rgb(1, 2, 3); }",
+        "; .good { color: rgb(1, 2, 3); }",
+        "@media all { .bad; .good { color: rgb(20, 21, 22); } }",
+        "; @media all { .good { color: rgb(30, 31, 32); } }",
+        ".bad; @media all { .good { color: rgb(30, 31, 32); } }",
+        "; @layer a; .good { color: rgb(30, 31, 32); }",
+    ];
+    for css in empty_cases {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade parse `{css}`: {e}"));
+        assert!(
+            sheet.rules.is_empty(),
+            "expected no surviving rules for `{css}`, got {}",
+            sheet.rules.len()
+        );
+        assert!(
+            sheet.layer_decls.is_empty(),
+            "stray `;` prelude must not register `@layer` for `{css}`"
+        );
+    }
+
+    // 2. 紧跟 `}` 的杂散 `;` 吞掉下一条规则（含 `@media`），但后续规则在块闭合后正常恢复。
+    for (css, expected_rules) in [
+        (
+            ".a { color: rgb(4, 5, 6); }; .good { color: rgb(7, 8, 9); }",
+            1,
+        ),
+        (
+            ".a { color: rgb(4, 5, 6); }; @media all { .good { color: rgb(30, 31, 32); } }",
+            1,
+        ),
+        (
+            "; @media all { .x { color: rgb(1, 1, 1); } } .good { color: rgb(30, 31, 32); }",
+            1,
+        ),
+        (
+            ".bad; .good { color: rgb(1, 2, 3); } .after { color: rgb(9, 9, 9); }",
+            1,
+        ),
+        ("@layer a; .good { color: rgb(40, 41, 42); }", 1),
+        ("@unknown foo; .good { color: rgb(50, 51, 52); }", 1),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade parse `{css}`: {e}"));
+        assert_eq!(sheet.rules.len(), expected_rules, "case `{css}`");
+    }
+
+    // 3. `@keyframes` 停点列表中 `;` 归入停点前奏，而嵌套未知 at-rule 在其自身 `;` 处终止。
+    let kf_css = r#"
+        @keyframes k1 { bad; from { opacity: 0; } to { opacity: 1; } }
+        @keyframes k2 { ; from { opacity: 0; } to { opacity: 1; } }
+        @keyframes k3 { from { opacity: 0; }; to { opacity: 1; } }
+        @keyframes k4 { from { opacity: 0; }; @unknown foo; to { opacity: 1; } }
+        @keyframes k5 { @unknown foo; from { opacity: 0; } to { opacity: 1; } }
+    "#;
+    let kf_sheet =
+        parse_stylesheet(kf_css, SelectorProfile::FullCascade).expect("keyframes semicolon cases");
+    assert_eq!(kf_sheet.rules.len(), 5);
+    let stop_offsets: Vec<(&str, Vec<Vec<f64>>)> = kf_sheet
+        .rules
+        .iter()
+        .map(|r| match r {
+            ParsedRule::Keyframes { rule: kf, .. } => (
+                kf.name.as_str(),
+                kf.stops.iter().map(|s| s.offsets.clone()).collect(),
+            ),
+            other => panic!("expected keyframes rule, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        stop_offsets,
+        vec![
+            ("k1", vec![vec![100.0]]),
+            ("k2", vec![vec![100.0]]),
+            ("k3", vec![vec![0.0]]),
+            ("k4", vec![vec![0.0]]),
+            ("k5", vec![vec![0.0], vec![100.0]]),
+        ]
+    );
+
+    // 4. 样式规则块内部仍允许空声明 `;` 并隔离错误声明。
+    let nested_css = r#"
+        #p1 { .bad; .good { padding-top: 9px; } color: rgb(1, 2, 3); }
+        #p2 { ; color: rgb(1, 2, 3); }
+        #p3 { .a { padding-top: 5px; }; .good { padding-top: 9px; } }
+    "#;
+    let nested_sheet =
+        parse_stylesheet(nested_css, SelectorProfile::FullCascade).expect("style-block semicolons");
+    assert!(nested_sheet.rules.len() >= 4);
+
+    // 5. Restricted 档下顶层/关键帧杂散 `;` 与 `@keyframes` 内 at-rule 均严格拒绝。
+    for bad in [
+        "; .good { color: red; }",
+        ".a { color: red; }; .b { color: blue; }",
+        "@keyframes k { ; from { opacity: 0; } }",
+        "@keyframes k { @unknown foo; from { opacity: 0; } }",
+    ] {
+        assert!(
+            parse_stylesheet(bad, SelectorProfile::Restricted).is_err(),
+            "Restricted must reject `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn style_query_feature_strips_trailing_important_and_marks_malformed_values_unsupported() {
+    let parse_single_style = |query: &str| -> StyleFeature {
+        let cq = parse_container_query(query, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("expected `{query}` to parse, got {e}"));
+        match &cq.condition {
+            Some(ContainerCondition::Feature(ContainerFeature::Style(
+                StyleCondition::Feature(feat),
+            ))) => feat.clone(),
+            other => panic!("unexpected AST for `{query}`: {other:?}"),
+        }
+    };
+
+    // 单个尾部 `!important`（不区分大小写、允许空白与注释）按声明语法剥离。
+    for (query, expected_val) in [
+        ("style(--x: 1 !important)", "1"),
+        ("style(--x: 1 !IMPORTANT)", "1"),
+        ("style(--x: 1 ! important)", "1"),
+        ("style(--x: 1 /* comment */ !important)", "1"),
+        ("style(--unset: initial !important)", "initial"),
+        ("style(--empty: !important)", ""),
+        ("style(--empty:   !important)", ""),
+        ("style(--x: var(--a) !important)", "var(--a)"),
+    ] {
+        assert_eq!(
+            parse_single_style(query),
+            StyleFeature::CustomProp {
+                name: query
+                    .split("--")
+                    .nth(1)
+                    .and_then(|s| s.split(':').next())
+                    .map(|n| format!("--{n}"))
+                    .expect("prop name"),
+                value: Some(expected_val.to_owned()),
+            },
+            "query `{query}`"
+        );
+    }
+
+    // 非法 `<declaration-value>`（双 `!important`、杂散 `!`、顶层 `;`、畸形 `var()`/`attr()`、回退中含 `!`/`;`）
+    // 均退化为 `StyleFeature::Unsupported`（三值逻辑 `Unknown`），而非伪装成有效自定义属性值。
+    for malformed in [
+        "style(--x: 1 !important !important)",
+        "style(--x: 1 !foo)",
+        "style(--x: 1 !)",
+        "style(--x: 1; 2)",
+        "style(--x: var())",
+        "style(--x: var(foo))",
+        "style(--x: var(--a b))",
+        "style(--x: attr())",
+        "style(--x: attr(data-v foo bar))",
+        "style(--x: attr(data-v type(<bogus>)))",
+        "style(--x: attr(data-v type(<url>)))",
+        "style(--x: var(--missing, 1 !important))",
+        "style(--x: var(--missing, 1; 2))",
+    ] {
+        assert_eq!(
+            parse_single_style(malformed),
+            StyleFeature::Unsupported,
+            "malformed `<style-feature>` must become Unsupported: `{malformed}`"
+        );
+    }
+    assert!(parse_container_query("style(--x: [1))", SelectorProfile::FullCascade).is_err());
+
+    // 超深嵌套声明值在 `style()` 内仍触发硬深度限制错误（不可悄悄吞掉）。
+    let deep_val = format!("style(--x: {}1{})", "(".repeat(80), ")".repeat(80));
+    let err = parse_container_query(&deep_val, SelectorProfile::FullCascade)
+        .expect_err("deeply nested style feature value must fail hard depth bound");
+    assert!(
+        err.message().contains("maximum depth"),
+        "unexpected error: {err}"
+    );
 }

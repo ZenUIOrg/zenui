@@ -286,7 +286,7 @@ pub(crate) fn parse_keyframes_block(
     let mut total_decls = 0usize;
     let mut pos = 0;
     while pos < block.len() {
-        crate::parser::skip_ws_and_semis(block, &mut pos);
+        skip_ws(block, &mut pos);
         if pos >= block.len() {
             break;
         }
@@ -298,12 +298,34 @@ pub(crate) fn parse_keyframes_block(
         }
         seen_stops += 1;
         let stop_offset = block[pos].span.offset;
+        if matches!(block[pos].token, CssToken::AtKeyword(_)) {
+            if !tolerant {
+                return Err(ParseError::new(
+                    "at-rules are not allowed inside `@keyframes`",
+                    stop_offset,
+                ));
+            }
+            pos += 1;
+            match crate::parser::take_prelude_and_block(
+                src,
+                block,
+                &mut pos,
+                stop_offset,
+                true,
+                crate::parser::PreludeMode::AtRule,
+            ) {
+                Ok(_) => continue,
+                Err(err) if !crate::parser_decls::is_hard_parse_limit_error(&err) => break,
+                Err(err) => return Err(err),
+            }
+        }
         let (stop_tokens, _sel_text, stop_block) = match crate::parser::take_prelude_and_block(
             src,
             block,
             &mut pos,
             stop_offset,
             tolerant,
+            crate::parser::PreludeMode::QualifiedRule,
         ) {
             Ok(parsed) => parsed,
             Err(err) if tolerant && !crate::parser_decls::is_hard_parse_limit_error(&err) => {

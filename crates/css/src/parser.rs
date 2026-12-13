@@ -362,7 +362,7 @@ fn parse_rule_list(
         ));
     }
     while *pos < tokens.len() {
-        skip_ws_and_semis(tokens, pos);
+        crate::at_rule_tokens::skip_ws(tokens, pos);
         if *pos >= tokens.len() {
             break;
         }
@@ -371,12 +371,18 @@ fn parse_rule_list(
             let lower = name.to_ascii_lowercase();
             let tolerant = profile == SelectorProfile::FullCascade;
             *pos += 1;
-            let (prelude_tokens, prelude, block) =
-                match take_prelude_and_block(src, tokens, pos, at_offset, tolerant) {
-                    Ok(parsed) => parsed,
-                    Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
-                    Err(err) => return Err(err),
-                };
+            let (prelude_tokens, prelude, block) = match take_prelude_and_block(
+                src,
+                tokens,
+                pos,
+                at_offset,
+                tolerant,
+                PreludeMode::AtRule,
+            ) {
+                Ok(parsed) => parsed,
+                Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
+                Err(err) => return Err(err),
+            };
             match lower.as_str() {
                 "media" => {
                     let Some(block) = block else {
@@ -696,12 +702,18 @@ fn parse_rule_list(
 
         let rule_start = tokens[*pos].span.offset;
         let tolerant = profile == SelectorProfile::FullCascade;
-        let (_sel_tokens, selector_text, block) =
-            match take_prelude_and_block(src, tokens, pos, rule_start, tolerant) {
-                Ok(parsed) => parsed,
-                Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
-                Err(err) => return Err(err),
-            };
+        let (_sel_tokens, selector_text, block) = match take_prelude_and_block(
+            src,
+            tokens,
+            pos,
+            rule_start,
+            tolerant,
+            PreludeMode::QualifiedRule,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) if tolerant && !is_hard_parse_limit_error(&err) => break,
+            Err(err) => return Err(err),
+        };
         let Some(block) = block else {
             if tolerant {
                 continue;
@@ -823,12 +835,18 @@ fn parse_style_block_with_nesting(
             let at_offset = block[pos].span.offset;
             let lower = name.to_ascii_lowercase();
             pos += 1;
-            let (pt, prelude, at_block) =
-                match take_prelude_and_block(src, block, &mut pos, at_offset, true) {
-                    Ok(parsed) => parsed,
-                    Err(err) if !is_hard_parse_limit_error(&err) => break,
-                    Err(err) => return Err(err),
-                };
+            let (pt, prelude, at_block) = match take_prelude_and_block(
+                src,
+                block,
+                &mut pos,
+                at_offset,
+                true,
+                PreludeMode::AtRule,
+            ) {
+                Ok(parsed) => parsed,
+                Err(err) if !is_hard_parse_limit_error(&err) => break,
+                Err(err) => return Err(err),
+            };
             if lower == "layer" {
                 let Some(at_block) = at_block else {
                     // CSS Nesting 1：样式规则体内的声明式 `@layer a, b;` 语句不是嵌套分组规则，按规范忽略。
@@ -973,12 +991,18 @@ fn parse_style_block_with_nesting(
         if saw_brace {
             let mut nested_pos = item_start;
             let nested_offset = block[item_start].span.offset;
-            let (_pt, nested_sel_text, nested_block) =
-                match take_prelude_and_block(src, block, &mut nested_pos, nested_offset, true) {
-                    Ok(parsed) => parsed,
-                    Err(err) if !is_hard_parse_limit_error(&err) => break,
-                    Err(err) => return Err(err),
-                };
+            let (_pt, nested_sel_text, nested_block) = match take_prelude_and_block(
+                src,
+                block,
+                &mut nested_pos,
+                nested_offset,
+                true,
+                PreludeMode::QualifiedRule,
+            ) {
+                Ok(parsed) => parsed,
+                Err(err) if !is_hard_parse_limit_error(&err) => break,
+                Err(err) => return Err(err),
+            };
             pos = nested_pos;
             if let Some(nested_block) = nested_block {
                 let raw_nested_sel = match parse_nested_selector_list(nested_sel_text.trim_ascii())
@@ -1098,6 +1122,15 @@ fn parse_layer_names(tokens: &[SpannedToken], offset: usize) -> Result<Vec<Strin
     Ok(names)
 }
 
+/// 前奏扫描模式：CSS Syntax 3 仅允许 at-rule 以顶层 `;` 终止，限定规则与关键帧停点必须扫到 `{`。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreludeMode {
+    /// at-rule 前奏（遇顶层 `;` 或 `{` 结束）。
+    AtRule,
+    /// 限定规则 / 关键帧停点前奏（顶层 `;` 归入前奏，仅遇顶层 `{` 结束）。
+    QualifiedRule,
+}
+
 type PreludeAndBlock<'a> = (&'a [SpannedToken], &'a str, Option<&'a [SpannedToken]>);
 
 pub(crate) fn take_prelude_and_block<'a>(
@@ -1106,6 +1139,7 @@ pub(crate) fn take_prelude_and_block<'a>(
     pos: &mut usize,
     start_offset: usize,
     tolerant: bool,
+    mode: PreludeMode,
 ) -> Result<PreludeAndBlock<'a>, ParseError> {
     let prelude_start = *pos;
     let mut stack = Vec::new();
@@ -1113,7 +1147,7 @@ pub(crate) fn take_prelude_and_block<'a>(
     while *pos < tokens.len() {
         if stack.is_empty() {
             match tokens[*pos].token {
-                CssToken::Semicolon => {
+                CssToken::Semicolon if mode == PreludeMode::AtRule => {
                     let prelude_tokens = &tokens[prelude_start..*pos];
                     let prelude = slice_source_ref(src, prelude_tokens);
                     *pos += 1;

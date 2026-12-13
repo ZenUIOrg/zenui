@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use zenui_css::at_rule::{parse_container_query, parse_media_query_list, parse_supports_condition};
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::selector::{SelectorProfile, parse_selector_list};
 use zenui_style::cascade::{
     CapabilityError, CapabilityMatrix, CompiledSheet, SheetBuilder, SheetParseError,
@@ -288,6 +288,7 @@ fn lower_ordered_emissions(
         let base_nodes = convert_ast_nodes(&emission.nodes, &mut strip_once, &mut builder, 0)?;
         let snap = thresholds.get(&emission.raw);
         let base_selector = format!(".{}", css_escape_ident(&emission.raw));
+        let mut pruned_layer_at_rules: Vec<Vec<(String, String)>> = Vec::new();
         let flat_rules = lower_candidate_top_down(
             &emission.raw,
             base_nodes,
@@ -296,24 +297,34 @@ fn lower_ordered_emissions(
             snap,
             registry,
             theme,
+            &mut pruned_layer_at_rules,
         )?;
+        for at_rules in pruned_layer_at_rules {
+            record_pruned_outer_layers(&mut builder, at_rules)?;
+        }
         if flat_rules.is_empty() {
             continue;
         }
 
         for mut rule in flat_rules {
             if rule.decls.is_empty() {
+                record_pruned_outer_layers(&mut builder, rule.at_rules)?;
                 continue;
             }
             // 按浏览器 CSS Nesting 容错与死分支剪枝：过滤非法选择器（如 `::before:hover`）、
             // 空 `:is()` 死分支以及无效/未知 at-rule（如 `not-[@media_only_screen]:` 退化为 `not all`），
-            // 防止单条非法任意变体中断整批候选下沉，同时保持预算与能力门禁为硬错误。
+            // 同时在跳过规则前登记已合法的外层 `@layer` 前缀以保持层声明顺序，并保持预算与能力门禁为硬错误。
             let Some(live_selector) = prune_dead_selector_branches(&rule.selector) else {
+                record_pruned_outer_layers(&mut builder, rule.at_rules)?;
                 continue;
             };
             rule.selector = live_selector;
-            let Some(live_at_rules) = normalize_or_prune_at_rules(rule.at_rules) else {
-                continue;
+            let live_at_rules = match normalize_or_prune_at_rules(rule.at_rules) {
+                NormalizedAtRules::Live(at_rules) => at_rules,
+                NormalizedAtRules::Pruned(valid_prefix) => {
+                    record_outer_layers(&mut builder, &valid_prefix)?;
+                    continue;
+                }
             };
             rule.at_rules = live_at_rules;
             if next_rule_order as usize >= MAX_LOWERED_RULES_TOTAL {
@@ -435,10 +446,68 @@ struct LoweringState {
     in_css_nesting: bool,
 }
 
+fn has_layer_at_rule(at_rules: &[(String, String)]) -> bool {
+    at_rules
+        .iter()
+        .any(|(name, _)| name.trim_ascii().eq_ignore_ascii_case("@layer"))
+}
+
+fn push_pruned_layer_at_rules(
+    pruned: &mut Vec<Vec<(String, String)>>,
+    base: &[(String, String)],
+    extra: &[(String, String)],
+) {
+    if !has_layer_at_rule(base) && !has_layer_at_rule(extra) {
+        return;
+    }
+    let mut combined = base.to_vec();
+    combined.extend_from_slice(extra);
+    if !pruned.iter().any(|existing| existing == &combined) {
+        pruned.push(combined);
+    }
+}
+
+fn remaining_variants_reject(
+    rest: &[Variant],
+    snap: Option<&ResolvedVariantThresholds>,
+    registry: &VariantRegistry,
+    theme: &ThemeLookup,
+) -> Result<bool, SheetParseError> {
+    for rem in rest {
+        if !matches!(rem, Variant::Static { root } if (root == "before" || root == "after") && registry.is_builtin_static(root))
+            && apply_single_variant(RuleWrapper::identity(), rem, snap, registry, theme)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn record_outer_layers(
+    builder: &mut SheetBuilder,
+    at_rules: &[(String, String)],
+) -> Result<(), SheetParseError> {
+    if has_layer_at_rule(at_rules) {
+        let _ = builder.push_lowered_rule(0, "*", at_rules, &[], None)?;
+    }
+    Ok(())
+}
+
+fn record_pruned_outer_layers(
+    builder: &mut SheetBuilder,
+    at_rules: Vec<(String, String)>,
+) -> Result<(), SheetParseError> {
+    let prefix = match normalize_or_prune_at_rules(at_rules) {
+        NormalizedAtRules::Live(v) | NormalizedAtRules::Pruned(v) => v,
+    };
+    record_outer_layers(builder, &prefix)
+}
+
 /// 自顶向下（最外层变体到最内层变体）下沉候选变体栈：
 /// 每层立即裁剪产生非法 CSS 选择器的死分支（如 `::marker::marker`、`::before:hover`），
 /// 并在存活分支数超 [`MAX_LOWERED_BRANCHES_PER_CANDIDATE`] 或选择器长度超 [`MAX_LOWERED_SELECTOR_BYTES`]
 /// 时显式返回 [`SheetParseError`]，避免静默丢失或 OOM。
+#[allow(clippy::too_many_arguments)]
 fn lower_candidate_top_down(
     raw_candidate: &str,
     mut base_nodes: Vec<LowerNode>,
@@ -447,6 +516,7 @@ fn lower_candidate_top_down(
     snap: Option<&ResolvedVariantThresholds>,
     registry: &VariantRegistry,
     theme: &ThemeLookup,
+    pruned_layer_at_rules: &mut Vec<Vec<(String, String)>>,
 ) -> Result<Vec<FlattenedCssRule>, SheetParseError> {
     if base_selector.len() > MAX_LOWERED_SELECTOR_BYTES {
         return Err(SheetParseError::Parse(format!(
@@ -478,12 +548,14 @@ fn lower_candidate_top_down(
                     let parent = desugar_nested_parent_for_amp(&st.selector);
                     let sel = substitute_amp_checked(tpl, &parent)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        push_pruned_layer_at_rules(pruned_layer_at_rules, &st.at_rules, &[]);
                         continue;
                     }
                     (sel.clone(), sel)
                 } else {
                     let sel = substitute_amp_checked(tpl, &st.selector)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        push_pruned_layer_at_rules(pruned_layer_at_rules, &st.at_rules, &[]);
                         continue;
                     }
                     let pat = substitute_amp_checked(tpl, &st.selector_pattern)?;
@@ -521,6 +593,10 @@ fn lower_candidate_top_down(
             }
             states = next_states;
             if states.is_empty() {
+                if remaining_variants_reject(&variants[idx + 1..], snap, registry, theme)? {
+                    pruned_layer_at_rules.clear();
+                    return Ok(Vec::new());
+                }
                 return Ok(out_rules);
             }
             continue;
@@ -529,7 +605,8 @@ fn lower_candidate_top_down(
         let wrappers =
             apply_single_variant(RuleWrapper::identity(), variant, snap, registry, theme)?;
         if wrappers.is_empty() {
-            return Ok(out_rules);
+            pruned_layer_at_rules.clear();
+            return Ok(Vec::new());
         }
 
         let mut next_states = Vec::new();
@@ -549,12 +626,22 @@ fn lower_candidate_top_down(
                     let parent = desugar_nested_parent_for_amp(&st.selector);
                     let desugared = combine_nested_selector(&parent, &w.selector)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                        push_pruned_layer_at_rules(
+                            pruned_layer_at_rules,
+                            &st.at_rules,
+                            &w.at_rules,
+                        );
                         continue;
                     }
                     (desugared.clone(), desugared, true)
                 } else {
                     let sel = combine_nested_selector(&st.selector, &w.selector)?;
                     if parse_selector_list(&sel, SelectorProfile::FullCascade).is_err() {
+                        push_pruned_layer_at_rules(
+                            pruned_layer_at_rules,
+                            &st.at_rules,
+                            &w.at_rules,
+                        );
                         continue;
                     }
                     let pat = combine_nested_selector(&st.selector_pattern, &w.selector)?;
@@ -577,6 +664,10 @@ fn lower_candidate_top_down(
         }
         states = next_states;
         if states.is_empty() {
+            if remaining_variants_reject(&variants[idx + 1..], snap, registry, theme)? {
+                pruned_layer_at_rules.clear();
+                return Ok(Vec::new());
+            }
             return Ok(out_rules);
         }
     }
@@ -591,6 +682,7 @@ fn lower_candidate_top_down(
             st.in_css_nesting,
             0,
             &mut out_rules,
+            pruned_layer_at_rules,
         )?;
     }
     Ok(out_rules)
@@ -606,6 +698,7 @@ fn flatten_lower_nodes(
     in_css_nesting: bool,
     depth: usize,
     out_rules: &mut Vec<FlattenedCssRule>,
+    pruned_layer_at_rules: &mut Vec<Vec<(String, String)>>,
 ) -> Result<(), SheetParseError> {
     if depth > MAX_LOWER_AST_DEPTH {
         return Err(SheetParseError::Parse(format!(
@@ -650,6 +743,7 @@ fn flatten_lower_nodes(
                     let parent = desugar_nested_parent_for_amp(selector);
                     let desugared = combine_nested_selector(&parent, nested_sel)?;
                     if parse_selector_list(&desugared, SelectorProfile::FullCascade).is_err() {
+                        push_pruned_layer_at_rules(pruned_layer_at_rules, at_rules, &[]);
                         continue;
                     }
                     (desugared.clone(), desugared)
@@ -668,6 +762,7 @@ fn flatten_lower_nodes(
                     in_css_nesting,
                     depth + 1,
                     out_rules,
+                    pruned_layer_at_rules,
                 )?;
             }
             LowerNode::AtRule {
@@ -687,6 +782,7 @@ fn flatten_lower_nodes(
                     in_css_nesting,
                     depth + 1,
                     out_rules,
+                    pruned_layer_at_rules,
                 )?;
             }
         }
@@ -1292,22 +1388,35 @@ fn split_media_prelude_top_level<'a>(
 /// 校验并规范化下沉规则的 at-rule 包装栈：
 /// 匹配 Chrome 158 容错语义，将非法/未知 at-rule（如 `not-[@media_only_screen]:`、`[@unknown_foo]:`）
 /// 裁剪为死分支，省略空 `@media` 无条件包装，并对逗号分隔 `@media` 列表保留合法分支。
-fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+enum NormalizedAtRules {
+    Live(Vec<(String, String)>),
+    Pruned(Vec<(String, String)>),
+}
+
+fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> NormalizedAtRules {
     let mut out = Vec::with_capacity(at_rules.len());
     for (raw_name, raw_params) in at_rules {
-        let tokens = tokenize(raw_name.trim_ascii()).ok()?;
+        let Ok(tokens) = tokenize(raw_name.trim_ascii()) else {
+            return NormalizedAtRules::Pruned(out);
+        };
         let mut non_ws = tokens
             .iter()
             .filter(|t| !matches!(t.token, CssToken::Whitespace));
-        let CssToken::AtKeyword(kw) = &non_ws.next()?.token else {
-            return None;
+        let Some(SpannedToken {
+            token: CssToken::AtKeyword(kw),
+            ..
+        }) = non_ws.next()
+        else {
+            return NormalizedAtRules::Pruned(out);
         };
         if non_ws.next().is_some() {
-            return None;
+            return NormalizedAtRules::Pruned(out);
         }
         let lower = kw.to_ascii_lowercase();
         let trimmed = raw_params.trim_ascii();
-        let param_tokens = tokenize(trimmed).ok()?;
+        let Ok(param_tokens) = tokenize(trimmed) else {
+            return NormalizedAtRules::Pruned(out);
+        };
         let has_non_ws_params = param_tokens
             .iter()
             .any(|t| !matches!(t.token, CssToken::Whitespace));
@@ -1316,24 +1425,24 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
                 if !has_non_ws_params {
                     continue;
                 }
-                let segments = split_media_prelude_top_level(trimmed, &param_tokens)?;
+                let Some(segments) = split_media_prelude_top_level(trimmed, &param_tokens) else {
+                    return NormalizedAtRules::Pruned(out);
+                };
                 let mut valid_queries = Vec::new();
                 for seg in segments {
                     let q = seg.trim_ascii();
                     if q.is_empty() {
                         continue;
                     }
-                    let Ok(q_tokens) = tokenize(q) else {
-                        continue;
-                    };
-                    if prelude_tokens_safe_and_balanced(&q_tokens)
+                    if let Ok(q_tokens) = tokenize(q)
+                        && prelude_tokens_safe_and_balanced(&q_tokens)
                         && parse_media_query_list(q, SelectorProfile::FullCascade).is_ok()
                     {
                         valid_queries.push(q);
                     }
                 }
                 if valid_queries.is_empty() {
-                    return None;
+                    return NormalizedAtRules::Pruned(out);
                 }
                 out.push(("@media".to_owned(), valid_queries.join(", ")));
             }
@@ -1342,7 +1451,7 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
                     || !prelude_tokens_safe_and_balanced(&param_tokens)
                     || parse_supports_condition(trimmed, SelectorProfile::FullCascade).is_err()
                 {
-                    return None;
+                    return NormalizedAtRules::Pruned(out);
                 }
                 out.push(("@supports".to_owned(), trimmed.to_owned()));
             }
@@ -1351,13 +1460,13 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
                     || !prelude_tokens_safe_and_balanced(&param_tokens)
                     || parse_container_query(trimmed, SelectorProfile::FullCascade).is_err()
                 {
-                    return None;
+                    return NormalizedAtRules::Pruned(out);
                 }
                 out.push(("@container".to_owned(), trimmed.to_owned()));
             }
             "starting-style" => {
                 if has_non_ws_params {
-                    return None;
+                    return NormalizedAtRules::Pruned(out);
                 }
                 out.push(("@starting-style".to_owned(), String::new()));
             }
@@ -1365,14 +1474,14 @@ fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> Option<Vec<(S
                 if !prelude_tokens_safe_and_balanced(&param_tokens)
                     || (has_non_ws_params && !is_valid_single_layer_name(&param_tokens))
                 {
-                    return None;
+                    return NormalizedAtRules::Pruned(out);
                 }
                 out.push(("@layer".to_owned(), trimmed.to_owned()));
             }
-            _ => return None,
+            _ => return NormalizedAtRules::Pruned(out),
         }
     }
-    Some(out)
+    NormalizedAtRules::Live(out)
 }
 
 #[cfg(test)]

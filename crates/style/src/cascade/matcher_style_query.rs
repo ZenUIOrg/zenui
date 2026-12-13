@@ -1,6 +1,6 @@
 //! CSS Containment Level 3 `@container style(--custom...)` 样式查询求值器。
 //!
-//! 在 `CapabilityMatrix::FULL_CASCADE` 下对自定义属性样式查询执行容器作用域的 `var()`
+//! 在 `CapabilityMatrix::FULL_CASCADE` 下对自定义属性样式查询执行容器作用域的 `var()` / `attr()`
 //! 代换、CSS 全局关键字（`initial`/`inherit`/`unset`/`revert`/`revert-layer`）求值、
 //! 已注册 `@property` 类型化计算值比对与未注册自定义属性原始空白保真比对。
 
@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use zenui_css::at_rule::{StyleCondition, StyleFeature};
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::CssWideKeyword;
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::ColorEvalCtx;
@@ -20,13 +20,17 @@ use super::matcher_conditions::TriBool;
 use super::property::CustomPropId;
 use super::property_syntax::validate_syntax_value;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
+use super::resolve_attr::{
+    AttrKind, eval_attr_number_value, eval_attr_unit_value, finish_attr_type_syntax,
+    parse_allowed_attr_syntax, parse_attr_header,
+};
 use super::resolve_reset::{compute_used_color_scheme, evaluated_color_from_parts};
 use super::resolve_var::{
-    TokenSafeWriter, find_matching_paren, has_real_var_token, parse_single_wide_keyword,
-    split_var_args,
+    TokenSafeWriter, find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword,
+    split_var_args, try_escape_css_string_literal_bounded,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
-use super::types::ColorRgba;
+use super::types::{ColorRgba, ColorSchemePref};
 use super::value::CascadeSystemColor;
 
 /// 被选中查询容器的样式求值上下文（可来自直接父级 [`Inherited`] 或具名/尺寸祖先 [`ContainerStyleSnapshot`]）。
@@ -48,11 +52,13 @@ pub(crate) struct StyleContainerContext<'a> {
     pub(crate) color_system: Option<CascadeSystemColor>,
     pub(crate) color_exact: Option<ExactColor>,
     pub(crate) color_scheme: Option<&'a str>,
+    pub(crate) attrs: Option<&'a BTreeMap<String, String>>,
 }
 
 impl<'a> StyleContainerContext<'a> {
     pub(crate) fn from_direct_parent(
         inherited: &'a Inherited,
+        attrs: Option<&'a BTreeMap<String, String>>,
         root_font_size_px: f64,
         root_line_height_px: f64,
         outer_cq_w_px: f64,
@@ -81,6 +87,7 @@ impl<'a> StyleContainerContext<'a> {
             color_system: inherited.color_system,
             color_exact: inherited.color_exact,
             color_scheme: inherited.color_scheme.as_deref(),
+            attrs,
         }
     }
 
@@ -108,7 +115,17 @@ impl<'a> StyleContainerContext<'a> {
             color_system: snap.color_system,
             color_exact: snap.color_exact,
             color_scheme: snap.color_scheme.as_deref(),
+            attrs: snap.attrs.as_deref(),
         }
+    }
+
+    fn attr(&self, name: &str) -> Option<&'a str> {
+        let map = self.attrs?;
+        if let Some(v) = map.get(name) {
+            return Some(v.as_str());
+        }
+        let lower = name.to_ascii_lowercase();
+        map.get(&lower).map(String::as_str)
     }
 }
 
@@ -216,7 +233,13 @@ fn registered_initial_computed(
     if reg.syntax == PropertySyntax::Universal {
         return Some(iv.clone());
     }
-    validate_syntax_value(&reg.syntax, iv, calc, color_ctx)
+    // `@property` 的 `initial-value` 必须计算独立，`light-dark()` 固定在默认 `Light` 方案下求值，
+    // 与 `resolve_custom::validate_typed_initial` 保持一致，避免深色容器误判初始值。
+    let initial_color_ctx = ColorEvalCtx {
+        used_color_scheme: ColorSchemePref::Light,
+        ..*color_ctx
+    };
+    validate_syntax_value(&reg.syntax, iv, calc, &initial_color_ctx)
 }
 
 fn lookup_container_prop<'a>(
@@ -265,22 +288,178 @@ fn lookup_parent_prop<'a>(
     reg.and_then(|r| registered_initial_computed(r, calc, color_ctx).map(Cow::Owned))
 }
 
-fn substitute_container_vars(
+/// 容器作用域 `var()` / `attr()` 替换结果：严格区分合法值、guaranteed-invalid、
+/// `attr()` 环冒泡与预算耗尽（避免 DoS 截断被误判为 guaranteed-invalid 从而误匹配未设置属性）。
+enum StyleSubstOutcome {
+    Value(String),
+    GuaranteedInvalid,
+    Cycle(String),
+    BudgetExceeded,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_container_attr(
+    src: &str,
+    inner: &[SpannedToken],
+    ctx: &StyleContainerContext<'_>,
+    prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
+    calc: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+    active_attrs: &mut Vec<String>,
+    depth: usize,
+    remaining_steps: &mut usize,
+) -> StyleSubstOutcome {
+    let Some((attr_name, kind, fallback_raw)) = parse_attr_header(src, inner) else {
+        return StyleSubstOutcome::GuaranteedInvalid;
+    };
+    if let Some(fb) = fallback_raw
+        && let Err(err) = validate_declaration_value_str(fb, false, true)
+    {
+        return if err.message().contains("maximum depth") {
+            StyleSubstOutcome::BudgetExceeded
+        } else {
+            StyleSubstOutcome::GuaranteedInvalid
+        };
+    }
+    let eval_fallback =
+        |fb: Option<&str>, active: &mut Vec<String>, steps: &mut usize| -> StyleSubstOutcome {
+            match fb {
+                Some("") => StyleSubstOutcome::Value(String::new()),
+                Some(raw_fb) => substitute_container_vars_and_attrs(
+                    raw_fb,
+                    ctx,
+                    prop_defs,
+                    calc,
+                    color_ctx,
+                    active,
+                    depth + 1,
+                    steps,
+                ),
+                None => StyleSubstOutcome::GuaranteedInvalid,
+            }
+        };
+    let present = ctx.attr(attr_name);
+    match kind {
+        AttrKind::Legacy => {
+            if let Some(attr_val) = present {
+                return match try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                {
+                    Some(escaped) => StyleSubstOutcome::Value(escaped),
+                    None => StyleSubstOutcome::BudgetExceeded,
+                };
+            }
+            if fallback_raw.is_some() {
+                eval_fallback(fallback_raw, active_attrs, remaining_steps)
+            } else {
+                StyleSubstOutcome::Value("\"\"".to_owned())
+            }
+        }
+        AttrKind::RawString => {
+            if let Some(attr_val) = present {
+                return match try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
+                {
+                    Some(escaped) => StyleSubstOutcome::Value(escaped),
+                    None => StyleSubstOutcome::BudgetExceeded,
+                };
+            }
+            eval_fallback(fallback_raw, active_attrs, remaining_steps)
+        }
+        AttrKind::Number => {
+            if let Some(attr_val) = present
+                && let Some(converted) = eval_attr_number_value(attr_val)
+            {
+                return StyleSubstOutcome::Value(converted);
+            }
+            eval_fallback(fallback_raw, active_attrs, remaining_steps)
+        }
+        AttrKind::Unit(unit) => {
+            if let Some(attr_val) = present
+                && let Some(converted) = eval_attr_unit_value(attr_val, unit)
+            {
+                return StyleSubstOutcome::Value(converted);
+            }
+            eval_fallback(fallback_raw, active_attrs, remaining_steps)
+        }
+        AttrKind::TypeSyntax(syntax_str) => {
+            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
+                return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+            };
+            let Some(attr_val) = present else {
+                return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+            };
+            let attr_key = attr_name.to_ascii_lowercase();
+            if active_attrs.iter().any(|a| a == &attr_key) {
+                return StyleSubstOutcome::Cycle(attr_key);
+            }
+            let trimmed = attr_val.trim_ascii();
+            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
+                return StyleSubstOutcome::BudgetExceeded;
+            }
+            if let Err(err) = validate_declaration_value_str(trimmed, false, true) {
+                return if err.message().contains("maximum depth") {
+                    StyleSubstOutcome::BudgetExceeded
+                } else {
+                    eval_fallback(fallback_raw, active_attrs, remaining_steps)
+                };
+            }
+            let sub_text = if has_real_var_or_attr_token(trimmed) {
+                active_attrs.push(attr_key.clone());
+                let res = substitute_container_vars_and_attrs(
+                    trimmed,
+                    ctx,
+                    prop_defs,
+                    calc,
+                    color_ctx,
+                    active_attrs,
+                    depth + 1,
+                    remaining_steps,
+                );
+                active_attrs.pop();
+                match res {
+                    StyleSubstOutcome::Value(text) => text,
+                    StyleSubstOutcome::GuaranteedInvalid => {
+                        return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+                    }
+                    StyleSubstOutcome::Cycle(entry) => {
+                        if entry == attr_key {
+                            return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+                        }
+                        return StyleSubstOutcome::Cycle(entry);
+                    }
+                    StyleSubstOutcome::BudgetExceeded => return StyleSubstOutcome::BudgetExceeded,
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
+                Some(converted) => StyleSubstOutcome::Value(converted),
+                None => eval_fallback(fallback_raw, active_attrs, remaining_steps),
+            }
+        }
+        AttrKind::UnknownUnit => eval_fallback(fallback_raw, active_attrs, remaining_steps),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn substitute_container_vars_and_attrs(
     input: &str,
     ctx: &StyleContainerContext<'_>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     calc: &CalcContext,
     color_ctx: &ColorEvalCtx,
+    active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
-) -> Option<String> {
+) -> StyleSubstOutcome {
     if depth > MAX_VAR_DEPTH || input.len() > MAX_VAR_EXPANDED_BYTES {
-        return None;
+        return StyleSubstOutcome::BudgetExceeded;
     }
-    if !has_real_var_token(input) {
-        return Some(input.to_owned());
+    if !has_real_var_or_attr_token(input) {
+        return StyleSubstOutcome::Value(input.to_owned());
     }
-    let tokens = tokenize(input).ok()?;
+    let Ok(tokens) = tokenize(input) else {
+        return StyleSubstOutcome::GuaranteedInvalid;
+    };
     let mut writer = TokenSafeWriter::with_capacity(input.len());
     let mut i = 0;
     while i < tokens.len() {
@@ -289,31 +468,70 @@ fn substitute_container_vars(
             && name.eq_ignore_ascii_case("var")
         {
             if *remaining_steps == 0 {
-                return None;
+                return StyleSubstOutcome::BudgetExceeded;
             }
             *remaining_steps -= 1;
-            let close_idx = find_matching_paren(&tokens, i)?;
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return StyleSubstOutcome::GuaranteedInvalid;
+            };
             let inner = &tokens[i + 1..close_idx];
-            let (var_name, fallback_raw) = split_var_args(input, inner)?;
+            let Some((var_name, fallback_raw)) = split_var_args(input, inner) else {
+                return StyleSubstOutcome::GuaranteedInvalid;
+            };
             let cid = CustomPropId::lookup_existing(&var_name);
             let reg = cid.and_then(|id| prop_defs.get(&id));
             if let Some(val) = lookup_container_prop(cid, reg, ctx, calc, color_ctx) {
                 writer.push_substituted(&val);
-            } else {
-                let fb = fallback_raw?;
-                let expanded_fb = substitute_container_vars(
+            } else if let Some(fb) = fallback_raw {
+                match substitute_container_vars_and_attrs(
                     fb,
                     ctx,
                     prop_defs,
                     calc,
                     color_ctx,
+                    active_attrs,
                     depth + 1,
                     remaining_steps,
-                )?;
-                writer.push_substituted(&expanded_fb);
+                ) {
+                    StyleSubstOutcome::Value(expanded_fb) => writer.push_substituted(&expanded_fb),
+                    other => return other,
+                }
+            } else {
+                return StyleSubstOutcome::GuaranteedInvalid;
             }
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                return None;
+                return StyleSubstOutcome::BudgetExceeded;
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        if let CssToken::Function(name) = &tok.token
+            && name.eq_ignore_ascii_case("attr")
+        {
+            if *remaining_steps == 0 {
+                return StyleSubstOutcome::BudgetExceeded;
+            }
+            *remaining_steps -= 1;
+            let Some(close_idx) = find_matching_paren(&tokens, i) else {
+                return StyleSubstOutcome::GuaranteedInvalid;
+            };
+            let inner = &tokens[i + 1..close_idx];
+            match eval_container_attr(
+                input,
+                inner,
+                ctx,
+                prop_defs,
+                calc,
+                color_ctx,
+                active_attrs,
+                depth,
+                remaining_steps,
+            ) {
+                StyleSubstOutcome::Value(expanded) => writer.push_substituted(&expanded),
+                other => return other,
+            }
+            if writer.len() > MAX_VAR_EXPANDED_BYTES {
+                return StyleSubstOutcome::BudgetExceeded;
             }
             i = close_idx + 1;
             continue;
@@ -321,11 +539,11 @@ fn substitute_container_vars(
         let slice = &input[tok.span.offset..tok.span.offset + tok.span.len];
         writer.push_literal(&tok.token, slice);
         if writer.len() > MAX_VAR_EXPANDED_BYTES {
-            return None;
+            return StyleSubstOutcome::BudgetExceeded;
         }
         i += 1;
     }
-    Some(writer.into_string())
+    StyleSubstOutcome::Value(writer.into_string())
 }
 
 fn opt_trimmed_eq(a: Option<&str>, b: Option<&str>) -> bool {
@@ -352,8 +570,9 @@ fn eval_style_feature(
     let cur = lookup_container_prop(cid, reg, ctx, &calc, &color_ctx);
 
     let Some(rhs_raw) = value.as_deref() else {
-        // 布尔样式查询 `style(--x)`：已注册非通用或含初始值属性需与初始值不同；
-        // 未注册或无初始值的通用属性存在即匹配（含空值 `--empty: ;`）。
+        // W3C CSS Conditional 5 布尔样式查询 `style(--x)`：当容器上的计算值与该属性的初始值不同时为真。
+        // 已注册带初始值属性（含 `syntax: "*"`）遵循规范：等于初始值返回 `False`、覆写为其他值返回 `True`；
+        // 未注册或无初始值的通用属性，任意合法非 guaranteed-invalid 值（含空值 `--empty: ;`）均为真。
         if let Some(r) = reg {
             let init = registered_initial_computed(r, &calc, &color_ctx);
             if r.syntax == PropertySyntax::Universal && init.is_none() {
@@ -366,7 +585,10 @@ fn eval_style_feature(
 
     if let Some(kw) = parse_single_wide_keyword(rhs_raw) {
         let target: Option<Cow<'_, str>> = match kw {
-            CssWideKeyword::Initial | CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+            // `revert` / `revert-layer` 无法脱离原点/层上下文求值：按 CSS Conditional 5 与 Chrome 158，
+            // 始终求值为 `False`（使 `not style(--x: revert)` 为 `True`），绝不等同于 `initial`。
+            CssWideKeyword::Revert | CssWideKeyword::RevertLayer => return TriBool::False,
+            CssWideKeyword::Initial => {
                 reg.and_then(|r| registered_initial_computed(r, &calc, &color_ctx).map(Cow::Owned))
             }
             CssWideKeyword::Inherit => lookup_parent_prop(cid, reg, ctx, &calc, &color_ctx),
@@ -385,16 +607,22 @@ fn eval_style_feature(
     }
 
     let mut remaining_steps = MAX_SUBST_STEPS;
-    let Some(substituted) = substitute_container_vars(
+    let mut active_attrs = Vec::new();
+    let substituted = match substitute_container_vars_and_attrs(
         rhs_raw,
         ctx,
         prop_defs,
         &calc,
         &color_ctx,
+        &mut active_attrs,
         0,
         &mut remaining_steps,
-    ) else {
-        return TriBool::False;
+    ) {
+        StyleSubstOutcome::Value(text) => text,
+        // guaranteed-invalid 右值（如未定义 `var(--missing)` 或无回退失败的 `attr()`）
+        // 当且仅当容器当前属性同样为 guaranteed-invalid（`cur.is_none()`）时匹配。
+        StyleSubstOutcome::GuaranteedInvalid => return TriBool::from_bool(cur.is_none()),
+        StyleSubstOutcome::BudgetExceeded | StyleSubstOutcome::Cycle(_) => return TriBool::False,
     };
 
     if let Some(r) = reg

@@ -21,7 +21,7 @@ use super::computed::{ComputedStyle, ContainerTypeVal, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{ContainerTypeFact, Environment, Facts, ResolveError};
 use super::matcher::{conditions_active, match_selector_list};
-use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis};
+use super::matcher_conditions::{document_conditions_active, resolve_container_unit_basis_opt};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size;
@@ -45,7 +45,7 @@ use super::shorthand::{
     ExpandedDecl, expand_shorthand_after_var, expand_to_physical, logical_to_physical,
     serialize_css_value_raw,
 };
-use super::types::{CascadeDirection, ForcedColorAdjust, ForcedColorsPref, MathF64};
+use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::{Decl, css_value_contains_attr, css_value_contains_var};
 use super::{Importance, Origin};
 
@@ -322,7 +322,9 @@ pub(crate) fn resolve_layers_with_trace_inner(
         inherited.line_height_exact,
         inherited.font_size.to_f64_px(),
     );
-    let (cq_w_px, cq_h_px) = resolve_container_unit_basis(facts, inherited, env);
+    let (outer_cq_w, outer_cq_h) = resolve_container_unit_basis_opt(facts, inherited);
+    let cq_w_px = outer_cq_w.map_or(env.viewport_width.to_f64_px(), FixedPx::to_f64_px);
+    let cq_h_px = outer_cq_h.map_or(env.viewport_height.to_f64_px(), FixedPx::to_f64_px);
     let base_calc_ctx = CalcContext {
         root_font_size_px: initial_root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
@@ -834,6 +836,12 @@ pub(crate) fn resolve_layers_with_trace_inner(
         };
         if !subject.container_names.is_empty() {
             style.facts_container_names = Some(Arc::from(subject.container_names.join(" ")));
+        }
+        style.outer_cq_w = outer_cq_w;
+        style.outer_cq_h = outer_cq_h;
+        style.facts_container_size = subject.container_size;
+        if !subject.attrs.is_empty() {
+            style.container_attrs = Some(Arc::new(subject.attrs.clone()));
         }
     }
 

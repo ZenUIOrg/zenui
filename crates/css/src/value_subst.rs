@@ -424,21 +424,10 @@ pub(crate) fn validate_declaration_value_tokens(
     Ok(())
 }
 
-/// 校验原始 CSS `<declaration-value>` 文本（供 `@supports`、自定义属性与 `ThemeVars` 统一复用）。
-///
-/// 当 `allow_trailing_important` 为 `true` 时，按 CSS Syntax 3 剥离尾部 `!important` 后再检验。
-///
-/// # Errors
-///
-/// 词法非法、括号不匹配、嵌套超限、顶层出现 `;`/`!` 或包含畸形 `var()`/`attr()` 时返回 [`ParseError`]。
-pub fn validate_declaration_value_str(
-    raw: &str,
-    allow_trailing_important: bool,
-    allow_subst: bool,
-) -> Result<(), ParseError> {
-    let tokens = tokenize(raw)?;
-    let mut value_tokens = trim_ws(&tokens);
-    if allow_trailing_important && value_tokens.len() >= 2 {
+/// 按 CSS Syntax 3 剥离记号切片尾部至多一个 `!important`（允许 `!` 与 `important` 之间存在空白或注释）。
+pub(crate) fn strip_trailing_important_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
+    let mut value_tokens = trim_ws(tokens);
+    if value_tokens.len() >= 2 {
         let len = value_tokens.len();
         if let CssToken::Ident(kw) = &value_tokens[len - 1].token
             && kw.eq_ignore_ascii_case("important")
@@ -452,6 +441,27 @@ pub fn validate_declaration_value_str(
             }
         }
     }
+    value_tokens
+}
+
+/// 校验原始 CSS `<declaration-value>` 文本（供 `@supports`、自定义属性与 `ThemeVars` 统一复用）。
+///
+/// 当 `allow_trailing_important` 为 `true` 时，按 CSS Syntax 3 剥离尾部 `!important` 后再检验。
+///
+/// # Errors
+///
+/// 词法非法、括号不匹配、嵌套超限、顶层出现 `;`/`!` 或包含畸形 `var()`/`attr()` 时返回 [`ParseError`]。
+pub fn validate_declaration_value_str(
+    raw: &str,
+    allow_trailing_important: bool,
+    allow_subst: bool,
+) -> Result<(), ParseError> {
+    let tokens = tokenize(raw)?;
+    let value_tokens = if allow_trailing_important {
+        strip_trailing_important_tokens(&tokens)
+    } else {
+        trim_ws(&tokens)
+    };
     validate_declaration_value_tokens(value_tokens, 0, allow_subst)
 }
 

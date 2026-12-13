@@ -568,6 +568,14 @@ pub struct ComputedStyle {
     pub(crate) facts_container_type: ContainerTypeVal,
     /// `NodeFacts` 显式提供的容器名回退（当 CSS 未声明 `container-name` 时补齐具名样式查询匹配）。
     pub(crate) facts_container_names: Option<Arc<str>>,
+    /// 本元素自身的外层尺寸容器基数（`None` 表示对应轴回退至小视口，供后代纯 `@container style(...)` 解析 `cq*`）。
+    pub(crate) outer_cq_w: Option<FixedPx>,
+    /// 本元素自身的外层块轴尺寸容器基数（`None` 表示回退至小视口高度）。
+    pub(crate) outer_cq_h: Option<FixedPx>,
+    /// `NodeFacts` 提供的本元素容器实测尺寸（供独立 `Inherited::from_parent` 链路传播 `cq*`）。
+    pub(crate) facts_container_size: Option<(FixedPx, FixedPx)>,
+    /// 本元素属性快照（稀疏分配：仅属性表非空时写入，供后代 `@container style(... attr(...))` 读取容器属性）。
+    pub(crate) container_attrs: Option<Arc<BTreeMap<String, String>>>,
     /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
@@ -691,6 +699,12 @@ pub(crate) struct ContainerStyleSnapshot {
     pub(crate) color_exact: Option<ExactColor>,
     /// 容器计算 `color-scheme`（供 `style(--c: light-dark(...))` 求值）。
     pub(crate) color_scheme: Option<Arc<str>>,
+    /// 容器自身的外层内联尺寸容器基数（`None` 表示回退至小视口宽度）。
+    pub(crate) outer_cq_w: Option<FixedPx>,
+    /// 容器自身的外层块轴尺寸容器基数（`None` 表示回退至小视口高度）。
+    pub(crate) outer_cq_h: Option<FixedPx>,
+    /// 容器自身属性快照（稀疏分配，供具名/尺寸祖先 `@container style(... attr(...))` 求值）。
+    pub(crate) attrs: Option<Arc<BTreeMap<String, String>>>,
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -935,6 +949,16 @@ pub struct Inherited {
     pub(crate) parent_has_grandparent: bool,
     /// 祖先容器（含 `container-type: normal` 的具名容器）样式查询快照栈。
     pub(crate) ancestor_style_containers: Option<Arc<[ContainerStyleSnapshot]>>,
+    /// 直接父级自身的外层内联尺寸容器基数（供独立节点未具名 `@container style(...)` 求值 `cq*`）。
+    pub(crate) parent_outer_cq_w: Option<FixedPx>,
+    /// 直接父级自身的外层块轴尺寸容器基数。
+    pub(crate) parent_outer_cq_h: Option<FixedPx>,
+    /// 最近祖先内联尺寸容器宽度（供独立 `Inherited::from_parent` 链路计算 `cqw`/`cqi`）。
+    pub(crate) nearest_inline_cq_w: Option<FixedPx>,
+    /// 最近祖先块轴尺寸容器高度（供独立 `Inherited::from_parent` 链路计算 `cqh`/`cqb`）。
+    pub(crate) nearest_block_cq_h: Option<FixedPx>,
+    /// 直接父级属性快照（`Arc::clone` 零拷贝，供未具名 `@container style(... attr(...))` 读取容器属性）。
+    pub(crate) parent_attrs: Option<Arc<BTreeMap<String, String>>>,
     /// 沿树继承且携带 `attr()` 污点的自定义属性集合（仅含未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// 父级 `justify-items` 若为 `legacy <left|center|right>`，沿继承链传播给后代的 `legacy` / 初始值。
@@ -1016,6 +1040,11 @@ impl Inherited {
             parent_parent_slots: None,
             parent_has_grandparent: false,
             ancestor_style_containers: None,
+            parent_outer_cq_w: None,
+            parent_outer_cq_h: None,
+            nearest_inline_cq_w: None,
+            nearest_block_cq_h: None,
+            parent_attrs: None,
             attr_tainted_custom: None,
             legacy_justify_items: None,
             from_parent: false,
@@ -1130,11 +1159,27 @@ impl Inherited {
                     color_system: parent.color_system,
                     color_exact: parent.color_exact,
                     color_scheme: parent.props.color_scheme.clone(),
+                    outer_cq_w: parent.outer_cq_w,
+                    outer_cq_h: parent.outer_cq_h,
+                    attrs: parent.container_attrs.clone(),
                 });
                 Some(Arc::from(entries))
             } else {
                 parent.ancestor_style_containers.clone()
             };
+        let nearest_inline_cq_w = if matches!(
+            eff_container_type,
+            ContainerTypeVal::InlineSize | ContainerTypeVal::Size
+        ) {
+            parent.facts_container_size.map(|(w, _)| w)
+        } else {
+            parent.outer_cq_w
+        };
+        let nearest_block_cq_h = if eff_container_type == ContainerTypeVal::Size {
+            parent.facts_container_size.map(|(_, h)| h)
+        } else {
+            parent.outer_cq_h
+        };
         let attr_tainted_custom = parent.attr_tainted_custom.as_ref().and_then(|set| {
             let kept: std::collections::BTreeSet<CustomPropId> = set
                 .iter()
@@ -1207,6 +1252,11 @@ impl Inherited {
             parent_parent_slots: parent.parent_slots_snapshot.clone(),
             parent_has_grandparent: parent.has_parent,
             ancestor_style_containers,
+            parent_outer_cq_w: parent.outer_cq_w,
+            parent_outer_cq_h: parent.outer_cq_h,
+            nearest_inline_cq_w,
+            nearest_block_cq_h,
+            parent_attrs: parent.container_attrs.clone(),
             attr_tainted_custom,
             legacy_justify_items: parent.legacy_justify_items,
             from_parent: true,
