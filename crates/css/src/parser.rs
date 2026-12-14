@@ -33,8 +33,7 @@ use crate::parser_nesting::{
     spend_sheet_nesting_budget,
 };
 use crate::selector::{
-    SelectorList, SelectorProfile, parse_nested_selector_list_tokens, parse_selector_list,
-    parse_selector_list_tokens,
+    SelectorList, SelectorProfile, parse_nested_selector_list_tokens, parse_selector_list_tokens,
 };
 use crate::value::CssValue;
 
@@ -422,7 +421,7 @@ fn parse_rule_list(
                             None => continue,
                         }
                     } else {
-                        parse_media_query_list(prelude.trim_ascii(), profile)?
+                        parse_media_query_list(prelude, profile)?
                     };
                     let next = conditions.push(RuleCondition::Media(mq));
                     let mut sub_pos = 0;
@@ -448,7 +447,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let cq = match parse_container_query_list(prelude.trim_ascii(), profile) {
+                    let cq = match parse_container_query_list(prelude, profile) {
                         Ok(cq) => cq,
                         Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
@@ -477,7 +476,7 @@ fn parse_rule_list(
                             at_offset,
                         ));
                     };
-                    let sup = match parse_supports_condition(prelude.trim_ascii(), profile) {
+                    let sup = match parse_supports_condition(prelude, profile) {
                         Ok(sup) => sup,
                         Err(err) if tolerant && !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
@@ -755,7 +754,8 @@ fn parse_rule_list(
                 Err(err) => return Err(err),
             }
         } else {
-            parse_selector_list(selector_text.trim_ascii(), profile)?
+            let _ = selector_text;
+            parse_selector_list_tokens(sel_tokens, profile)?
         };
         let selector = if profile == SelectorProfile::FullCascade {
             desugar_top_level_nesting(raw_selector, &mut out.remaining_nesting_nodes, rule_start)?
@@ -931,19 +931,14 @@ fn parse_style_block_with_nesting(
                     None => continue,
                 },
                 "container" => {
-                    match parse_container_query_list(
-                        prelude.trim_ascii(),
-                        SelectorProfile::FullCascade,
-                    ) {
+                    match parse_container_query_list(prelude, SelectorProfile::FullCascade) {
                         Ok(cq) => RuleCondition::Container(cq),
                         Err(err) if !is_hard_budget_error(&err) => continue,
                         Err(err) => return Err(err),
                     }
                 }
-                "supports" => match parse_supports_condition(
-                    prelude.trim_ascii(),
-                    SelectorProfile::FullCascade,
-                ) {
+                "supports" => match parse_supports_condition(prelude, SelectorProfile::FullCascade)
+                {
                     Ok(sup) => RuleCondition::Supports(sup),
                     Err(err) if !is_hard_budget_error(&err) => continue,
                     Err(err) => return Err(err),
@@ -1384,6 +1379,13 @@ pub fn parse_property_descriptors_strict(
     descriptors: &[(String, String)],
 ) -> Result<PropertyRule, ParseError> {
     parse_property_descs_strict_impl(name, descriptors)
+}
+
+/// 按 CSS Syntax Level 3 EOF 恢复规则补齐孤立声明值中的未闭合字符串、未引号 `url(`、
+/// 注释与定界符（`(` / `[` / `{`），并将 NUL 与尾部悬空反斜杠转义归一为 `U+FFFD`。
+#[must_use]
+pub fn recover_declaration_value_eof(raw: &str) -> String {
+    crate::parser_decls::recover_declaration_value_eof(raw)
 }
 
 #[cfg(test)]

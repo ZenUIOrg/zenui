@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    CapabilityMatrix, CapabilityStatus, CompiledSheet, ElementTree, Environment, Facts,
-    FontVariantCapsVal, Inherited, NodeFacts, Resolve, SheetBuilder, StyleLayers,
+    CapabilityMatrix, CapabilityStatus, CompiledSheet, ContainerTypeFact, ElementTree, Environment,
+    Facts, FixedPx, FontVariantCapsVal, Inherited, NodeFacts, Resolve, SheetBuilder, StyleLayers,
+    ThemeVars, ZIndexVal,
 };
 
 fn resolve_css_trace(
@@ -1005,4 +1006,375 @@ fn eof_trailing_backslash_resolves_cleanly_across_vars_property_attr_and_theme()
     )
     .unwrap();
     assert_eq!(c_tr.style.layout.order, 7);
+}
+
+#[test]
+fn escaped_trailing_space_survives_custom_props_attr_supports_container_layer_and_fonts() {
+    let env = Environment::full_cascade();
+
+    // 1. 原始自定义属性、@property <custom-ident>（\20 / \a / \9 / \\ ）与 attr() / font-family / @supports / @container。
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        @property --cx { syntax: "<custom-ident>"; inherits: true; initial-value: none; }
+        @property --id1 { syntax: "<custom-ident>"; inherits: false; initial-value: fallback; }
+        @property --id2 { syntax: "<custom-ident>"; inherits: true; initial-value: foo\20 ; }
+        @property --id3 { syntax: "<custom-ident>"; inherits: true; initial-value: foo\a ; }
+        @property --id4 { syntax: "<custom-ident>"; inherits: true; initial-value: foo\9 ; }
+        @property --id5 { syntax: "<custom-ident>"; inherits: true; initial-value: foo\\ ; }
+        @property --id6 { syntax: "<custom-ident>"; inherits: true; initial-value: \ ; }
+        .p {
+            container-name: a\ ;
+            --cx: foo\20 ;
+            --raw-sp: foo\ ;
+            --id1: foo\20 ;
+            --t1: attr(data-s type(foo\ ), fallback);
+            --t2: attr(data-s type(<custom-ident>), fallback);
+            --t3: attr(data-sp type(<custom-ident>), fallback);
+            --t4: attr(data-pad type(<custom-ident>), fallback);
+            --t5: attr(data-bs2 type(<custom-ident>), fallback);
+            --t6: attr(data-bs3 type(<custom-ident>), fallback);
+            --t7: attr(data-y type(<custom-ident>), fallback);
+            --t8: attr(data-y type(foo\ ), fallback);
+            --t9: attr(data-missing type(*), foo\ );
+            animation-name: attr(data-y type(foo\ ));
+            font-family: attr(data-s type(<custom-ident>), fallback), serif;
+        }
+        @container a\  { .c { order: 11; } }
+        .c { @container a\  { z-index: 22; } }
+        @container style(--cx: attr(data-s type(<custom-ident>))) {
+            .c { min-width: 13px; }
+        }
+        @supports (--\ : 1) { .c { min-height: 14px; } }
+        @supports (--\20 : 1) { .c { max-width: 15px; } }
+        @supports (animation-name: foo\ ) { .c { max-height: 16px; } }
+        .f { font-family: "Inter ", serif; }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+
+    // 2. CapabilityMatrix::CURRENT 下转义尾空格 ID 选择器与结构化下沉 @container/@layer。
+    let restricted_sheet = CompiledSheet::parse_css(
+        r"#esc_id\  { padding-top: 42px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let mut lowered_builder = SheetBuilder::for_lowered_rules();
+    lowered_builder
+        .push_lowered_rule(
+            0,
+            ".c",
+            &[
+                ("@layer".to_owned(), r"lay\ ".to_owned()),
+                ("@container".to_owned(), r"a\ ".to_owned()),
+            ],
+            &[("padding-left".to_owned(), "9px".to_owned(), false)],
+            None,
+        )
+        .unwrap();
+    let lowered_sheet = lowered_builder.build();
+
+    let mut tree = ElementTree::new();
+    let p_id = tree
+        .add_node(
+            None,
+            NodeFacts::new("div")
+                .with_class("p")
+                .with_attr("data-s", r"foo\ ")
+                .with_attr("data-sp", r"\ ")
+                .with_attr("data-pad", r"  foo\   ")
+                .with_attr("data-bs2", r"foo\\ ")
+                .with_attr("data-bs3", r"foo\\\ ")
+                .with_attr("data-y", "var(--id2)"),
+        )
+        .unwrap();
+    let c_id = tree
+        .add_node(Some(p_id), NodeFacts::new("div").with_class("c"))
+        .unwrap();
+    let tree_arc = Arc::new(tree);
+
+    let layers = StyleLayers {
+        utilities: &[&sheet, &lowered_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree_arc), p_id),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("--raw-sp"), r"foo\ ");
+    assert_eq!(p_tr.properties["--raw-sp"].value, r"foo\ ");
+    assert_eq!(p_tr.computed_value("--id1"), r"foo\ ");
+    assert_eq!(p_tr.properties["--id1"].value, r"foo\ ");
+    assert_eq!(p_tr.computed_value("--id2"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--id3"), r"foo\a ");
+    assert_eq!(p_tr.computed_value("--id4"), r"foo\9 ");
+    assert_eq!(p_tr.computed_value("--id5"), r"foo\\");
+    assert_eq!(p_tr.computed_value("--id6"), r"\ ");
+    assert_eq!(p_tr.computed_value("--t1"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--t2"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--t3"), r"\ ");
+    assert_eq!(p_tr.computed_value("--t4"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--t5"), r"foo\\");
+    assert_eq!(p_tr.computed_value("--t6"), r"foo\\\ ");
+    assert_eq!(p_tr.computed_value("--t7"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--t8"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("--t9"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("animation-name"), r"foo\ ");
+    assert_eq!(p_tr.computed_value("font-family"), "\"foo \", serif");
+
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(tree_arc, c_id),
+        &Inherited::from_parent(&p_tr.style),
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.style.layout.order, 11);
+    assert_eq!(c_tr.style.layout.z_index, ZIndexVal::Integer(22));
+    assert_eq!(c_tr.computed_value("min-width"), "13px");
+    assert_eq!(c_tr.computed_value("min-height"), "14px");
+    assert_eq!(c_tr.computed_value("max-width"), "15px");
+    assert_eq!(c_tr.computed_value("max-height"), "16px");
+    assert_eq!(c_tr.computed_value("padding-left"), "9px");
+
+    let id_layers = StyleLayers {
+        utilities: &[&restricted_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let id_tr = Resolve::resolve_layers_with_trace(
+        &id_layers,
+        &Facts::standalone(NodeFacts::new("div").with_id("esc_id ")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(id_tr.computed_value("padding-top"), "42px");
+
+    let font_env_spaced = Environment {
+        registered_fonts: Some(Arc::from(["Inter ".to_owned()])),
+        ..Environment::full_cascade()
+    };
+    let font_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("f")),
+        &Inherited::root(&font_env_spaced),
+        None,
+        &font_env_spaced,
+    )
+    .unwrap();
+    assert_eq!(font_tr.computed_value("font-family"), "\"Inter \", serif");
+
+    // 已解码字体名 `"Inter "` 与 `"   "` 绝不可被 `.trim_ascii()` 混同于 `"Inter"` 或空串绕过白名单。
+    let font_env_plain = Environment {
+        registered_fonts: Some(Arc::from(["Inter".to_owned()])),
+        ..Environment::full_cascade()
+    };
+    assert!(
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("f")),
+            &Inherited::root(&font_env_plain),
+            None,
+            &font_env_plain,
+        )
+        .is_err()
+    );
+    let ws_font_sheet = CompiledSheet::parse_css(
+        r#".wsf { font-family: "   ", serif; }"#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let ws_layers = StyleLayers {
+        utilities: &[&ws_font_sheet],
+        ..StyleLayers::EMPTY
+    };
+    assert!(
+        Resolve::resolve_layers_with_trace(
+            &ws_layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("wsf")),
+            &Inherited::root(&font_env_plain),
+            None,
+            &font_env_plain,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn container_unknown_boolean_feature_poisons_or_branches_matching_chrome_158() {
+    let env = Environment::full_cascade();
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        .p-size { container-type: inline-size; --x: 1; }
+        .p-norm { --x: 1; }
+        @container (unknown-bool) or (width > 100px) { .c { order: 1; } }
+        @container (unknown-bool) or style(--x: 1) { .c { z-index: 2; } }
+        @container (min-width) or (width > 100px) { .c { min-width: 3px; } }
+        @container (color) or (width > 100px) { .c { min-height: 4px; } }
+        @container not (unknown-bool) { .c { max-width: 5px; } }
+        @container ((unknown-bool) or (width > 100px)) { .c { max-height: 6px; } }
+        @container (unknown-bool), (width > 100px) { .c { padding-top: 7px; } }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    for (cls, size_box, want_pad_top) in
+        [("p-size", Some((400, 200)), "7px"), ("p-norm", None, "0px")]
+    {
+        let mut tree = ElementTree::new();
+        let mut p_node = NodeFacts::new("div").with_class(cls);
+        if let Some((w, h)) = size_box {
+            p_node = p_node.with_container(
+                ContainerTypeFact::InlineSize,
+                Vec::new(),
+                Some((FixedPx::from_px_i32(w), FixedPx::from_px_i32(h))),
+            );
+        }
+        let p_id = tree.add_node(None, p_node).unwrap();
+        let c_id = tree
+            .add_node(Some(p_id), NodeFacts::new("div").with_class("c"))
+            .unwrap();
+        let tree_arc = Arc::new(tree);
+        let p_tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(Arc::clone(&tree_arc), p_id),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        let c_tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::in_tree(tree_arc, c_id),
+            &Inherited::from_parent(&p_tr.style),
+            Some(&p_tr.style),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(c_tr.style.layout.order, 0, "{cls}");
+        assert_eq!(c_tr.style.layout.z_index, ZIndexVal::Auto, "{cls}");
+        assert_eq!(c_tr.computed_value("min-width"), "auto", "{cls}");
+        assert_eq!(c_tr.computed_value("min-height"), "auto", "{cls}");
+        assert_eq!(c_tr.computed_value("max-width"), "none", "{cls}");
+        assert_eq!(c_tr.computed_value("max-height"), "none", "{cls}");
+        assert_eq!(c_tr.computed_value("padding-top"), want_pad_top, "{cls}");
+    }
+}
+
+#[test]
+fn eof_backslash_newline_comment_and_theme_vars_eof_recovery_match_chrome_158() {
+    let base_env = Environment::full_cascade();
+
+    // 1. 样式表 EOF 闭合：\<newline>/*c*/ 后跟尾随空白不转义合成闭界符。
+    for (css, prop, want) in [
+        (
+            ".e { --x: var(--missing, foo\\\n/*c*/ ",
+            "--x",
+            "foo\u{FFFD}",
+        ),
+        (".e { --a: (foo\\\n/*c*/ ", "--a", "(foo\\\n)"),
+        (".e { --a: [foo\\\n/*c*/ ", "--a", "[foo\\\n]"),
+        (".e { --a: {foo\\\n/*c*/ ", "--a", "{foo\\\n}"),
+        (".e { --a: (foo\\\r\n/*c*/ ", "--a", "(foo\\\r\n)"),
+    ] {
+        let s = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+        let layers = StyleLayers {
+            utilities: &[&s],
+            ..StyleLayers::EMPTY
+        };
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_class("e")),
+            &Inherited::root(&base_env),
+            None,
+            &base_env,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value(prop), want, "css `{css:?}`");
+    }
+
+    // 2. ThemeVars::insert 与样式表统一执行 CSS Syntax 3 EOF 恢复，同时保持坏输入 IACVT。
+    let mut theme = ThemeVars::new();
+    theme.insert("--u1", r"url(foo\").unwrap();
+    theme.insert("--u2", "url(foo").unwrap();
+    theme.insert("--s1", "\"abc").unwrap();
+    theme.insert("--s2", "\"abc\\").unwrap();
+    theme.insert("--c1", "calc(1px + 2px").unwrap();
+    theme.insert("--p1", "(1 + 2").unwrap();
+    theme.insert("--b1", "[a").unwrap();
+    theme.insert("--r1", "{a").unwrap();
+    theme.insert("--cm1", "/* unclosed").unwrap();
+    theme.insert("--cm2", "10px /* unclosed").unwrap();
+    theme.insert("--bad1", "bad)").unwrap();
+    theme.insert("--bad2", "10px;").unwrap();
+    theme.insert("--bad3", "10px !important").unwrap();
+    theme.insert("--bad4", "\"abc\n").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..base_env
+    };
+    let use_sheet = CompiledSheet::parse_css(
+        r#"
+        :root {
+            background-image: var(--u1);
+            content: var(--s2);
+            padding-top: var(--c1);
+            padding-right: var(--cm2);
+            --out-u2: var(--u2, fb);
+            --out-s1: var(--s1, fb);
+            --out-p1: var(--p1, fb);
+            --out-b1: var(--b1, fb);
+            --out-r1: var(--r1, fb);
+            --out-cm1: var(--cm1, fb);
+            --out-bad1: var(--bad1, fb);
+            --out-bad2: var(--bad2, fb);
+            --out-bad3: var(--bad3, fb);
+            --out-bad4: var(--bad4, fb);
+        }
+        "#,
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&use_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let mut root_tree = ElementTree::new();
+    let root_id = root_tree.add_node(None, NodeFacts::new("html")).unwrap();
+    let tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::new(root_tree), root_id),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        tr.computed_value("background-image"),
+        "url(\"foo\u{FFFD}\")"
+    );
+    assert_eq!(tr.computed_value("content"), "\"abc\"");
+    assert_eq!(tr.computed_value("padding-top"), "3px");
+    assert_eq!(tr.computed_value("padding-right"), "10px");
+    assert_eq!(tr.computed_value("--out-u2"), "url(\"foo\")");
+    assert_eq!(tr.computed_value("--out-s1"), "\"abc\"");
+    assert_eq!(tr.computed_value("--out-p1"), "(1 + 2)");
+    assert_eq!(tr.computed_value("--out-b1"), "[a]");
+    assert_eq!(tr.computed_value("--out-r1"), "{a}");
+    assert_eq!(tr.computed_value("--out-cm1"), "");
+    assert_eq!(tr.computed_value("--out-bad1"), "fb");
+    assert_eq!(tr.computed_value("--out-bad2"), "fb");
+    assert_eq!(tr.computed_value("--out-bad3"), "fb");
+    assert_eq!(tr.computed_value("--out-bad4"), "fb");
 }

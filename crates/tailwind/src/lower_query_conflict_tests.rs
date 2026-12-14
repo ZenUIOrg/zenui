@@ -459,3 +459,82 @@ fn not_compound_variants_preserve_unforgiving_selector_list_parity() {
             .is_err()
     );
 }
+
+#[test]
+fn escaped_trailing_space_preserved_across_tailwind_lower_and_capability_checks() {
+    use zenui_style::cascade::CapabilityMatrix;
+
+    use crate::lower_at_rules::{
+        NormalizedAtRules, collect_hoisted_at_root, normalize_or_prune_at_rules,
+    };
+    use crate::lower_selector::{
+        combine_nested_selector, desugar_nested_parent_for_amp, prune_dead_selector_branches,
+    };
+
+    // 1. at-rule 规范化保留 `@container`/`@layer`/`@supports` 的转义尾空格。
+    let NormalizedAtRules::Live(at_rules) = normalize_or_prune_at_rules(vec![
+        ("@layer".to_owned(), r"  foo\   ".to_owned()),
+        ("@container".to_owned(), r"  foo\   ".to_owned()),
+        ("@supports".to_owned(), r"(--\ : 1)".to_owned()),
+    ]) else {
+        panic!("expected live at-rules");
+    };
+    assert_eq!(at_rules[0], ("@layer".to_owned(), r"foo\ ".to_owned()));
+    assert_eq!(at_rules[1], ("@container".to_owned(), r"foo\ ".to_owned()));
+    assert_eq!(
+        at_rules[2],
+        ("@supports".to_owned(), r"(--\ : 1)".to_owned())
+    );
+
+    // 2. 选择器组合、死分支裁剪与嵌套父选择器展开保留转义尾空格。
+    assert_eq!(
+        combine_nested_selector(".p", r"  #id\   ").unwrap(),
+        r".p #id\ "
+    );
+    assert_eq!(
+        prune_dead_selector_branches(r"  #id\   ").as_deref(),
+        Some(r"#id\ ")
+    );
+    assert_eq!(
+        desugar_nested_parent_for_amp(r"  #id\   , .a::before"),
+        r"#id\ "
+    );
+
+    // 3. `@root @property` 提升收集保留带转义尾空格的自定义属性名。
+    let mut hoisted = Vec::new();
+    collect_hoisted_at_root(
+        &AstNode::AtRoot {
+            nodes: vec![AstNode::AtRule {
+                name: "@property".to_owned(),
+                params: r"  --foo\   ".to_owned(),
+                nodes: vec![
+                    AstNode::Declaration {
+                        property: "syntax".to_owned(),
+                        value: Some("\"*\"".to_owned()),
+                        important: false,
+                    },
+                    AstNode::Declaration {
+                        property: "inherits".to_owned(),
+                        value: Some("false".to_owned()),
+                        important: false,
+                    },
+                ],
+            }],
+        },
+        &mut hoisted,
+        0,
+    )
+    .unwrap();
+    assert_eq!(hoisted[0].0, r"--foo\ ");
+
+    // 4. 能力门禁在 `CapabilityMatrix::CURRENT` 下放行转义尾空格选择器与 `@supports (--\ : 1)`。
+    let mut ds = DesignSystem::new();
+    assert!(
+        ds.lower_candidates_checked(&[r"[#id\_]:p-4"], CapabilityMatrix::CURRENT)
+            .is_ok()
+    );
+    assert!(
+        ds.lower_candidates_checked(&[r"[@supports_(--\_:1)]:p-4"], CapabilityMatrix::CURRENT)
+            .is_ok()
+    );
+}

@@ -166,9 +166,9 @@ pub(crate) struct AttrFallback<'a> {
     pub(crate) has_trailing_ws_after_token: bool,
 }
 
-/// 剥离字符串末尾的 CSS Syntax Level 3 空白字符（空格、制表、LF、CR、FF）。
+/// 剥离字符串末尾未转义的 CSS Syntax Level 3 空白字符，保留 `foo\ ` 与十六进制转义终止空格。
 pub(crate) fn trim_end_css_ws(s: &str) -> &str {
-    s.trim_end_matches([' ', '\t', '\n', '\r', '\x0C'])
+    zenui_css::lexer::trim_end_css_ascii_ws(s)
 }
 
 pub(crate) fn parse_attr_header<'a>(
@@ -315,7 +315,7 @@ pub(crate) fn finish_attr_type_syntax(
     syntax: Option<&PropertySyntax>,
 ) -> Option<String> {
     let clean = sanitize_css_nul(substituted);
-    let trimmed = clean.trim_ascii();
+    let trimmed = zenui_css::lexer::trim_css_ascii_ws(&clean);
     validate_declaration_value_str(trimmed, false, false).ok()?;
     if is_single_css_wide_keyword(trimmed) {
         // CSS Values 5 `attr(... type(<syntax>))`（含 `type(*)`）在嵌套替换后拒绝 CSS-wide 关键字，
@@ -413,7 +413,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
             }
-            let trimmed = attr_val.trim_ascii();
+            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
             if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),
@@ -889,7 +889,7 @@ fn eval_attr_in_custom_step_inner(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
-            let trimmed = attr_val.trim_ascii();
+            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
             if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
                 return Err(ResolveError::EvalDepthExceeded {
                     property: "attr()".to_owned(),

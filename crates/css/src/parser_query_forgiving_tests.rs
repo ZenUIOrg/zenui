@@ -771,3 +771,149 @@ fn eof_trailing_backslash_normalization_preserves_parity_and_comments() {
     .unwrap();
     assert_eq!(desc_rule.initial_value.as_deref(), Some("foo\u{FFFD}"));
 }
+
+#[test]
+fn trim_css_ascii_ws_and_trim_end_preserve_escapes_and_unclosed_tokens() {
+    use crate::lexer::{trim_css_ascii_ws, trim_end_css_ascii_ws};
+
+    for (input, want_end, want_both) in [
+        ("  foo  ", "  foo", "foo"),
+        (r"  foo\   ", r"  foo\ ", r"foo\ "),
+        (r"\ ", r"\ ", r"\ "),
+        (r"  \   ", r"  \ ", r"\ "),
+        (r"foo\20 ", r"foo\20 ", r"foo\20 "),
+        (r"foo\20  ", r"foo\20 ", r"foo\20 "),
+        (r"foo\a ", r"foo\a ", r"foo\a "),
+        (r"foo\a  ", r"foo\a ", r"foo\a "),
+        (r"foo\9 ", r"foo\9 ", r"foo\9 "),
+        (r"foo\\ ", r"foo\\", r"foo\\"),
+        (r"foo\\\ ", r"foo\\\ ", r"foo\\\ "),
+        ("foo\\\n", "foo\\\n", "foo\\\n"),
+        ("foo\\\n/*c*/  ", "foo\\\n/*c*/", "foo\\\n/*c*/"),
+        ("\"unclosed  ", "\"unclosed  ", "\"unclosed  "),
+        ("url(foo  ", "url(foo  ", "url(foo  "),
+        ("/* unclosed  ", "/* unclosed  ", "/* unclosed  "),
+        ("   ", "", ""),
+    ] {
+        assert_eq!(trim_end_css_ascii_ws(input), want_end, "end `{input:?}`");
+        assert_eq!(trim_css_ascii_ws(input), want_both, "both `{input:?}`");
+    }
+}
+
+#[test]
+fn recover_declaration_value_eof_recovers_open_constructs_and_preserves_invalid_guards() {
+    use crate::parser::recover_declaration_value_eof;
+
+    for (raw, want) in [
+        (r"url(foo\", "url(\"foo\u{FFFD}\")"),
+        ("url(foo", "url(\"foo\")"),
+        ("\"abc", "\"abc\""),
+        ("\"abc\\", "\"abc\""),
+        ("\"abc\\\\", "\"abc\\\\\""),
+        ("calc(1px + 2px", "calc(1px + 2px)"),
+        ("(1 + 2", "(1 + 2)"),
+        ("[a", "[a]"),
+        ("{a", "{a}"),
+        ("url(\"foo\\", "url(\"foo\")"),
+        ("/* unclosed", ""),
+        ("10px /* unclosed", "10px"),
+        ("(foo\\\n/*c*/ ", "(foo\\\n)"),
+        ("var(--missing, foo\\\n/*c*/ ", "var(--missing, foo\\\n)"),
+        (r"foo\", "foo\u{FFFD}"),
+        (r"foo\\", r"foo\\"),
+        // 畸形/顶层禁用记号必须保持原样，由下游校验拒绝。
+        ("10px;", "10px;"),
+        ("bad)", "bad)"),
+        ("\"abc\n", "\"abc\n"),
+        ("url(a b)", "url(a b)"),
+        ("10px !important", "10px !important"),
+        ("10px !important (1", "10px !important (1"),
+    ] {
+        assert_eq!(recover_declaration_value_eof(raw), want, "raw `{raw:?}`");
+    }
+
+    let deep = "(".repeat(70);
+    assert_eq!(recover_declaration_value_eof(&deep), deep);
+}
+
+#[test]
+fn escaped_trailing_space_in_preludes_and_restricted_selectors_survives_parsing() {
+    // Restricted 与 FullCascade 下选择器、@container、嵌套 @container 均保留转义尾空格。
+    let restricted =
+        parse_stylesheet(r"#esc_id\  { color: red; }", SelectorProfile::Restricted).unwrap();
+    let ParsedRule::Style { selector, .. } = &restricted.rules[0] else {
+        panic!("expected style rule");
+    };
+    assert_eq!(
+        selector.selectors[0].head.simples[0],
+        crate::selector::SimpleSelector::Id("esc_id ".to_owned())
+    );
+
+    let cq_sheet = parse_stylesheet(
+        r"@container a\  { .c { color: red; } } .c { @container b\  { color: blue; } }",
+        SelectorProfile::FullCascade,
+    )
+    .unwrap();
+    let mut names = Vec::new();
+    for rule in &cq_sheet.rules {
+        if let ParsedRule::Style { conditions, .. } = rule {
+            for cond in conditions.iter() {
+                if let RuleCondition::Container(list) = cond.as_ref() {
+                    names.push(list.queries[0].name.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(names, vec![Some("a ".to_owned()), Some("b ".to_owned())]);
+}
+
+#[test]
+fn container_unknown_boolean_emits_general_enclosed_and_eof_backslash_comment_survives() {
+    for unknown in ["(unknown-bool)", "(min-width)", "(max-width)", "(color)"] {
+        let cq = parse_container_query(unknown, SelectorProfile::FullCascade).unwrap();
+        assert!(
+            matches!(
+                cq.condition,
+                Some(ContainerCondition::Feature(ContainerFeature::Other(_)))
+            ),
+            "`{unknown}` must parse as general-enclosed Other, got {:?}",
+            cq.condition
+        );
+    }
+    for known in [
+        "(width)",
+        "(inline-size)",
+        "(height)",
+        "(block-size)",
+        "(aspect-ratio)",
+        "(orientation)",
+    ] {
+        let cq = parse_container_query(known, SelectorProfile::FullCascade).unwrap();
+        assert!(
+            matches!(
+                cq.condition,
+                Some(ContainerCondition::Feature(ContainerFeature::Boolean(_)))
+            ),
+            "`{known}` must remain Boolean, got {:?}",
+            cq.condition
+        );
+    }
+
+    for (css, want_raw) in [
+        (
+            ".e1 { --x: var(--missing, foo\\\n/*c*/ ",
+            "var(--missing, foo\\\n)",
+        ),
+        (".e2 { --a: (foo\\\n/*c*/ ", "(foo\\\n)"),
+        (".e3 { --a: [foo\\\n/*c*/ ", "[foo\\\n]"),
+        (".e4 { --a: {foo\\\n/*c*/ ", "{foo\\\n}"),
+        (".e5 { --a: (foo\\\r\n/*c*/ ", "(foo\\\r\n)"),
+        (".e6 { --a: (foo\\\n/*c1*//*c2*/ ", "(foo\\\n)"),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule for `{css:?}`");
+        };
+        assert_eq!(declarations[0].raw_value, want_raw, "case `{css:?}`");
+    }
+}

@@ -112,12 +112,14 @@ impl ResolveTrace {
                 if let Some(ref slots) = self.style.slots
                     && let Some(val) = slots.values.get(&cid)
                 {
-                    return val.as_valid().unwrap_or("").trim_ascii().to_owned();
+                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
+                        .to_owned();
                 }
                 if let Some(ref custom) = self.style.custom
                     && let Some(val) = custom.values.get(&cid)
                 {
-                    return val.as_valid().unwrap_or("").trim_ascii().to_owned();
+                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
+                        .to_owned();
                 }
                 String::new()
             }

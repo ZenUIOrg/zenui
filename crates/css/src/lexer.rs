@@ -259,6 +259,39 @@ pub fn normalize_eof_trailing_backslash_escape(input: &str) -> Cow<'_, str> {
     }
 }
 
+/// 剥离原始 CSS 文本末尾未转义的 ASCII 空白记号，保留转义空格（如 `foo\ `、`\ `）、
+/// 十六进制转义终止空格（如 `foo\a `、`foo\9 `）、反斜杠换行定界（`foo\\\n`）
+/// 以及 EOF 未闭合字符串/URL/注释内部的尾随空白。
+#[must_use]
+pub fn trim_end_css_ascii_ws(input: &str) -> &str {
+    if !input.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
+        return input;
+    }
+    let (tokens, eof_unclosed) = tokenize_tolerant_checked(input);
+    if eof_unclosed {
+        return input;
+    }
+    let Some(last) = tokens.last() else {
+        return input;
+    };
+    if matches!(last.token, CssToken::Whitespace) && last.span.offset + last.span.len == input.len()
+    {
+        let prev_is_backslash =
+            tokens.len() >= 2 && matches!(tokens[tokens.len() - 2].token, CssToken::Delim('\\'));
+        if !prev_is_backslash {
+            return &input[..last.span.offset];
+        }
+    }
+    input
+}
+
+/// 剥离原始 CSS 文本首尾未转义的 ASCII 空白：前导空白永远不可能被转义，
+/// 尾部通过 [`trim_end_css_ascii_ws`] 按 CSS 词法记号边界安全裁剪。
+#[must_use]
+pub fn trim_css_ascii_ws(input: &str) -> &str {
+    trim_end_css_ascii_ws(input.trim_ascii_start())
+}
+
 /// 按 CSS Values 5 `attr(<name> number | <unit>)` 语义消费首个 CSS 记号：
 /// 仅跳过前导 `/*…*/` 注释（绝不跳过前导空白），紧接首个记号须为有限 `<number-token>`
 /// （拒绝 `<dimension-token>` 与 `<percentage-token>`），并立即停止解析而不校验后续任意文本。

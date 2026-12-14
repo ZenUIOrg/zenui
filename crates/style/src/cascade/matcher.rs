@@ -806,8 +806,9 @@ fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&str> {
     tree.node(lang_node).and_then(node_lang_attr)
 }
 
-/// 校验元素 `lang` / `xml:lang` 属性值是否满足 BCP 47 良构子标签语法（`1*8ALPHA *("-" 1*8ALPHANUM)`）。
-fn is_valid_bcp47_lang_tag(lang: &str) -> bool {
+/// 校验元素 `lang` / `xml:lang` 属性值是否满足 RFC 4647 子标签语法（`1*8ALPHA *("-" 1*8ALPHANUM)`），
+/// 与 Chrome 158 `:lang()` 匹配边界保持一致。
+fn is_valid_rfc4647_lang_tag(lang: &str) -> bool {
     let mut subs = lang.split('-');
     let Some(first) = subs.next() else {
         return false;
@@ -835,9 +836,10 @@ fn is_valid_rfc4647_extended_range(range: &str) -> bool {
     })
 }
 
-/// 按 RFC 4647 扩展语言范围过滤算法匹配 `:lang(...)`（ASCII 大小写不敏感，支持 `*` 与子标签跳过，单字符子标签阻断跳过；畸形 BCP 47 标签或范围一律不匹配）。
+/// 按 RFC 4647 扩展语言范围过滤算法匹配 `:lang(...)`（ASCII 大小写不敏感，支持 `*` 与子标签跳过，
+/// 单字符子标签阻断跳过；不做 IANA 注册表规范化或 extlang 改写，与 Chrome 158 行为一致）。
 fn lang_matches_rfc4647(lang: &str, range: &str) -> bool {
-    if !is_valid_bcp47_lang_tag(lang) || !is_valid_rfc4647_extended_range(range) {
+    if !is_valid_rfc4647_lang_tag(lang) || !is_valid_rfc4647_extended_range(range) {
         return false;
     }
     let lang_subs: Vec<&str> = lang.split('-').collect();

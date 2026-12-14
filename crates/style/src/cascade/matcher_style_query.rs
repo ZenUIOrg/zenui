@@ -397,7 +397,7 @@ fn eval_container_attr(
             if active_attrs.iter().any(|a| a == &attr_key) {
                 return StyleSubstOutcome::Cycle(attr_key);
             }
-            let trimmed = attr_val.trim_ascii();
+            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
             if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
                 return StyleSubstOutcome::BudgetExceeded;
             }
@@ -559,7 +559,9 @@ fn substitute_container_vars_and_attrs(
 
 fn opt_trimmed_eq(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
-        (Some(lhs), Some(rhs)) => lhs.trim_ascii() == rhs.trim_ascii(),
+        (Some(lhs), Some(rhs)) => {
+            zenui_css::lexer::trim_css_ascii_ws(lhs) == zenui_css::lexer::trim_css_ascii_ws(rhs)
+        }
         (None, None) => true,
         _ => false,
     }

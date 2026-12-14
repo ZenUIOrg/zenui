@@ -121,24 +121,24 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
 /// 标准属性仅对本引擎 `StandardProperty` 中已实现且能被接受的声明返回 `true`，
 /// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
 fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
-    let prop_trimmed = property.trim_ascii();
-    if prop_trimmed.is_empty() {
+    // `property` 已由 `at_rule_supports` 解码为标识符文本（如 `--\ ` → `"-- "`），绝不可再做 `.trim_ascii()`。
+    if property.is_empty() {
         return false;
     }
     // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
     // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法。
-    if PropertyId::is_valid_custom_name(prop_trimmed) {
+    if PropertyId::is_valid_custom_name(property) {
         return validate_declaration_value_str(value, true, true).is_ok();
     }
-    let val_trimmed = value.trim_ascii();
+    let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
     if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
         return false;
     }
-    let lower = prop_trimmed.to_ascii_lowercase();
+    let lower = property.to_ascii_lowercase();
     let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
         return false;
     };
-    let decl_text = format!("{prop_trimmed}: {val_trimmed}");
+    let decl_text = format!("{property}: {val_trimmed}");
     let Ok(parsed) = parse_inline_style_full_cascade(&decl_text) else {
         return false;
     };
@@ -457,6 +457,10 @@ fn eval_container_query(
     // 同时不影响逗号列表中的其余合法容器查询分支。
     if query.features.iter().any(|f| match f {
         ContainerFeature::Other(_) => true,
+        ContainerFeature::Boolean(name) => !matches!(
+            name.as_str(),
+            "width" | "inline-size" | "height" | "block-size" | "aspect-ratio" | "orientation"
+        ),
         ContainerFeature::Style(sc) => style_condition_has_unsupported(sc),
         _ => false,
     }) {

@@ -973,7 +973,10 @@ fn parse_container_paren_depth(
         ] = trimmed
     {
         let lower = name.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "not" | "and" | "or") {
+        if matches!(
+            lower.as_str(),
+            "width" | "inline-size" | "height" | "block-size" | "aspect-ratio" | "orientation"
+        ) {
             let feat = ContainerFeature::Boolean(lower);
             out.push(feat.clone());
             return Ok(ContainerCondition::Feature(feat));

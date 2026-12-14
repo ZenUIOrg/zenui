@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::lexer::{CssToken, tokenize, trim_css_ascii_ws};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::CalcContext;
@@ -968,7 +968,7 @@ impl<'a> CustomResolver<'a> {
                         && let Some(v) = present
                         && !active_attrs.iter().any(|a| a == attr_name)
                     {
-                        let trimmed = v.trim_ascii();
+                        let trimmed = trim_css_ascii_ws(v);
                         if trimmed.len() <= MAX_VAR_EXPANDED_BYTES
                             && validate_declaration_value_str(trimmed, false, true).is_ok()
                         {
@@ -1466,7 +1466,7 @@ impl<'a> CustomResolver<'a> {
                 traces.insert(
                     id.as_str().to_owned(),
                     PropertyTrace {
-                        value: val.as_valid().unwrap_or("").trim_ascii().to_owned(),
+                        value: trim_css_ascii_ws(val.as_valid().unwrap_or("")).to_owned(),
                         winner: winner.clone(),
                         matched: matched.clone(),
                         invalid_at_computed_value_time: *iacvt,

@@ -388,7 +388,7 @@ pub(crate) fn eval_filter_list(
 
 pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
     match item {
-        CssValue::String(s) => s.trim_ascii().to_owned(),
+        CssValue::String(s) => s.clone(),
         CssValue::List {
             separator: ListSeparator::Space,
             items,
@@ -402,10 +402,9 @@ pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
             .join(" "),
         other => {
             if let Some(s) = super::value::extract_ident_text(other) {
-                s.trim_ascii().to_owned()
+                s.into_owned()
             } else {
-                serialize_css_value_raw(other)
-                    .trim_ascii()
+                zenui_css::lexer::trim_css_ascii_ws(&serialize_css_value_raw(other))
                     .trim_matches('"')
                     .trim_matches('\'')
                     .to_owned()

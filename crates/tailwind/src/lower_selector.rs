@@ -1,5 +1,6 @@
 //! Tailwind 下沉阶段的选择器拼接、`&` 代换与死分支裁剪辅助。
 
+use zenui_css::lexer::trim_css_ascii_ws;
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorProfile, SimpleSelector,
     parse_selector_list,
@@ -26,7 +27,7 @@ pub(crate) fn combine_nested_selector(
     let mut total_bytes = 0usize;
 
     for raw_branch in raw_branches {
-        let branch = raw_branch.trim_ascii();
+        let branch = trim_css_ascii_ws(raw_branch);
         let part = if branch.is_empty() {
             // Tailwind 4.3.5 在展平非嵌套任意变体（如 `[&.a,]`、`[,&.a]`、`[&.a,,&.b]`）时，
             // 空逗号分支等价于裸外层选择器（含逗号的外层按 `:is(outer)` 分组）。
@@ -113,7 +114,7 @@ pub(crate) fn prune_dead_selector_branches(selector: &str) -> Option<String> {
     let raw_branches = crate::candidate::split_top_level(selector, ',');
     let mut live_branches = Vec::with_capacity(raw_branches.len());
     for raw_branch in raw_branches {
-        let branch = raw_branch.trim_ascii();
+        let branch = trim_css_ascii_ws(raw_branch);
         if branch.is_empty() {
             return None;
         }
@@ -208,7 +209,7 @@ pub(crate) fn has_unquoted_double_colon(selector: &str) -> bool {
 
 /// 判定选择器串在顶层（括号、方括号与引号外）是否包含组合符（空白、`>`、`+`、`~`）。
 pub(crate) fn has_top_level_combinator(selector: &str) -> bool {
-    let trimmed = selector.trim_ascii();
+    let trimmed = trim_css_ascii_ws(selector);
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -431,7 +432,7 @@ fn complex_has_pseudo_element(sel: &ComplexSelector) -> bool {
 pub(crate) fn desugar_nested_parent_for_amp(parent_selector: &str) -> String {
     let mut live = Vec::new();
     for raw in crate::candidate::split_top_level(parent_selector, ',') {
-        let branch = raw.trim_ascii();
+        let branch = trim_css_ascii_ws(raw);
         if branch.is_empty() {
             continue;
         }

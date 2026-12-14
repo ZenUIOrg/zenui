@@ -6,7 +6,7 @@ use zenui_css::at_rule::{
     ContainerCondition, MediaCondition, parse_container_query, parse_media_query_list,
     parse_supports_condition,
 };
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::lexer::{CssToken, tokenize, trim_css_ascii_ws};
 use zenui_css::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorProfile, SimpleSelector,
     parse_selector_list, parse_selector_list_unforgiving,
@@ -247,7 +247,7 @@ fn extract_at_rule_prelude<'a>(
             CapabilityStatus::Unsupported { reason, suggestion },
         ));
     };
-    let params = raw[first.span.offset + first.span.len..].trim_ascii();
+    let params = trim_css_ascii_ws(&raw[first.span.offset + first.span.len..]);
     Ok((kw.to_ascii_lowercase(), params))
 }
 
@@ -611,7 +611,7 @@ pub(crate) fn prune_inactive_supports_ast(nodes: &mut Vec<AstNode>, matrix: Capa
         } => {
             if name.eq_ignore_ascii_case("@supports") {
                 let active = matrix
-                    .evaluate_supports_css(params.trim_ascii())
+                    .evaluate_supports_css(trim_css_ascii_ws(params))
                     .unwrap_or(false);
                 if !active {
                     return false;
@@ -1151,7 +1151,7 @@ fn check_arbitrary_variant(
     matrix: CapabilityMatrix,
     in_has: bool,
 ) -> Result<(), CapabilityError> {
-    let trimmed = selector.trim_ascii();
+    let trimmed = trim_css_ascii_ws(selector);
     if trimmed.is_empty() {
         return Err(CapabilityError::new(
             format!("[{selector}]"),
@@ -1348,20 +1348,19 @@ pub(crate) fn check_ast_nodes_capability(
                     ));
                 }
                 let child_forbid = if lower == "@supports" {
-                    let _ = parse_supports_condition(
-                        params.trim_ascii(),
-                        SelectorProfile::Restricted,
-                    )
-                    .map_err(|_| {
-                        CapabilityError::new(
-                            format!("{name} {params}"),
-                            CapabilityStatus::Unsupported {
-                                reason: "unsupported `@supports` condition emitted by utility",
-                                suggestion: "use a valid `@supports` query",
-                            },
-                        )
-                    })?;
-                    if !matrix.evaluate_supports_css(params.trim_ascii())? {
+                    let params_trimmed = trim_css_ascii_ws(params);
+                    parse_supports_condition(params_trimmed, SelectorProfile::Restricted).map_err(
+                        |_| {
+                            CapabilityError::new(
+                                format!("{name} {params}"),
+                                CapabilityStatus::Unsupported {
+                                    reason: "unsupported `@supports` condition emitted by utility",
+                                    suggestion: "use a valid `@supports` query",
+                                },
+                            )
+                        },
+                    )?;
+                    if !matrix.evaluate_supports_css(params_trimmed)? {
                         continue;
                     }
                     forbid_container_type
@@ -1380,7 +1379,7 @@ pub(crate) fn check_ast_nodes_capability(
                     // 先校验单标识符前奏/描述符名、禁止 `!important`、拒绝未闭合注释/尾反斜杠/顶层 `;`/失衡括号，
                     // 再交给 Tier-1 样式表门禁校验完整 `@property` 规则，杜绝字符串拼接逃逸。
                     let target = format!("{name} {params}");
-                    let params_trimmed = params.trim_ascii();
+                    let params_trimmed = trim_css_ascii_ws(params);
                     let decoded_name = decode_single_property_ident(params_trimmed)?;
                     let params_boundary_ok =
                         tokenize(&format!("{params_trimmed}  {{")).is_ok_and(|toks| {
@@ -1419,7 +1418,7 @@ pub(crate) fn check_ast_nodes_capability(
                                         },
                                     ));
                                 }
-                                let prop_trimmed = property.trim_ascii();
+                                let prop_trimmed = trim_css_ascii_ws(property);
                                 let decoded_prop = decode_single_property_ident(prop_trimmed)?;
                                 let prop_boundary_ok = tokenize(&format!("{prop_trimmed}:"))
                                     .is_ok_and(|toks| {

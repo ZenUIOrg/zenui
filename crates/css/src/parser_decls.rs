@@ -460,36 +460,7 @@ fn parse_single_declaration(
     }
     // 空白或纯注释自定义属性声明（`--x: ;`、`--x: /*c*/;`、`--x: !important`）均归一为空值 `""`；
     // 若容错词法器在 EOF 自动收口了未闭合字符串、`url(` 或定界符，补齐对应闭合符以保持下游可重解析。
-    let raw_value = if let Some(suffix) = eof_closer_suffix {
-        let orig_len = value_tokens.len().saturating_sub(suffix.len());
-        let orig_tokens = &value_tokens[..orig_len];
-        if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
-            crate::at_rule::render_tokens_raw(value_tokens)
-        } else {
-            // 若原始片段以未转义换行终止的反斜杠收尾（如 `var(--missing, foo\\\n`），保留其后的空白记号，
-            // 防止直接拼接合成闭合定界符 `suffix` 时把 `)` 误转义为 `\)`。
-            let preserve_ws_after_backslash = orig_tokens.len() >= 2
-                && matches!(
-                    orig_tokens[orig_tokens.len() - 1].token,
-                    CssToken::Whitespace
-                )
-                && matches!(
-                    orig_tokens[orig_tokens.len() - 2].token,
-                    CssToken::Delim('\\')
-                );
-            let mut s = if preserve_ws_after_backslash {
-                crate::lexer::normalize_token_slice(src, orig_tokens)
-            } else {
-                slice_source(src, orig_tokens)
-            };
-            s.push_str(suffix);
-            s
-        }
-    } else if has_eof_unclosed_trailing_leaf(src, value_tokens) {
-        crate::at_rule::render_tokens_raw(value_tokens)
-    } else {
-        slice_source(src, value_tokens)
-    };
+    let raw_value = assemble_eof_recovered_value(src, value_tokens, eof_closer_suffix);
     let is_property_initial_value = mode.is_property_rule() && property == "initial-value";
     if is_property_initial_value {
         // CSS Properties & Values Level 1：在 `FullCascade` 下，语法完好的 `var()`/`attr()`
@@ -544,6 +515,129 @@ fn parse_single_declaration(
         value,
         important,
     })
+}
+
+fn assemble_eof_recovered_value(
+    src: &str,
+    value_tokens: &[SpannedToken],
+    eof_closer_suffix: Option<&str>,
+) -> String {
+    if let Some(suffix) = eof_closer_suffix {
+        let orig_len = value_tokens.len().saturating_sub(suffix.len());
+        let orig_tokens = &value_tokens[..orig_len];
+        if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
+            crate::at_rule::render_tokens_raw(value_tokens)
+        } else {
+            // 若原始片段末尾有效记号是 `Delim('\\')`（其后可能跟一个或多个被注释切开的空白记号，
+            // 如 `var(--missing, foo\\\n/*c*/ `），必须保留紧随 `\` 后的首枚空白记号，
+            // 防止直接拼接合成闭合定界符 `suffix` 时把 `)` / `]` / `}` 误转义。
+            let last_non_ws = orig_tokens
+                .iter()
+                .rposition(|t| !matches!(t.token, CssToken::Whitespace));
+            let mut s = if let Some(idx) = last_non_ws
+                && matches!(orig_tokens[idx].token, CssToken::Delim('\\'))
+            {
+                let start = orig_tokens
+                    .iter()
+                    .position(|t| !matches!(t.token, CssToken::Whitespace))
+                    .unwrap_or(0);
+                if matches!(
+                    orig_tokens.get(idx + 1).map(|t| &t.token),
+                    Some(CssToken::Whitespace)
+                ) {
+                    crate::lexer::normalize_token_slice(src, &orig_tokens[start..=idx + 1])
+                } else {
+                    let mut out =
+                        crate::lexer::normalize_token_slice(src, &orig_tokens[start..=idx]);
+                    out.push('\n');
+                    out
+                }
+            } else {
+                slice_source(src, orig_tokens)
+            };
+            s.push_str(suffix);
+            s
+        }
+    } else if has_eof_unclosed_trailing_leaf(src, value_tokens) {
+        crate::at_rule::render_tokens_raw(value_tokens)
+    } else {
+        slice_source(src, value_tokens)
+    }
+}
+
+/// 按 CSS Syntax Level 3 EOF 恢复规则补齐孤立声明值中的未闭合字符串、未引号 `url(`、
+/// 注释与定界符（`(` / `[` / `{`），并统一将 NUL (`\0`) 与尾部悬空反斜杠转义归一为 `U+FFFD`。
+///
+/// 若输入包含顶层 `;` / `!`、未配对闭合定界符、`bad-string`/`bad-url` 或嵌套深度超出
+/// `MAX_VALUE_DEPTH`，则保留原样（仅做 NUL 替换），交由下游解析器按规范拒绝为无效值。
+pub(crate) fn recover_declaration_value_eof(raw: &str) -> String {
+    let sanitized: std::borrow::Cow<'_, str> = if raw.contains('\0') {
+        std::borrow::Cow::Owned(raw.replace('\0', "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let src = sanitized.as_ref();
+    let (mut tokens, eof_unclosed) = crate::lexer::tokenize_tolerant_checked(src);
+    let mut stack: Vec<DelimKind> = Vec::new();
+    for tok in &tokens {
+        match tok.token {
+            CssToken::BadString | CssToken::BadUrl => return src.to_owned(),
+            CssToken::Semicolon | CssToken::Delim('!') if stack.is_empty() => {
+                return src.to_owned();
+            }
+            CssToken::LeftParen | CssToken::Function(_) => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return src.to_owned();
+                }
+                stack.push(DelimKind::Paren);
+            }
+            CssToken::LeftBracket => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return src.to_owned();
+                }
+                stack.push(DelimKind::Bracket);
+            }
+            CssToken::LeftBrace => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return src.to_owned();
+                }
+                stack.push(DelimKind::Brace);
+            }
+            CssToken::RightParen if stack.pop() != Some(DelimKind::Paren) => {
+                return src.to_owned();
+            }
+            CssToken::RightBracket if stack.pop() != Some(DelimKind::Bracket) => {
+                return src.to_owned();
+            }
+            CssToken::RightBrace if stack.pop() != Some(DelimKind::Brace) => {
+                return src.to_owned();
+            }
+            _ => {}
+        }
+    }
+    if stack.is_empty() && !eof_unclosed {
+        return crate::lexer::normalize_eof_trailing_backslash_escape(src).into_owned();
+    }
+    let eof_closer_suffix = if stack.is_empty() {
+        None
+    } else {
+        let mut suffix = String::with_capacity(stack.len());
+        let eof_offset = src.len();
+        for kind in stack.into_iter().rev() {
+            let (tok, ch) = match kind {
+                DelimKind::Paren => (CssToken::RightParen, ')'),
+                DelimKind::Bracket => (CssToken::RightBracket, ']'),
+                DelimKind::Brace => (CssToken::RightBrace, '}'),
+            };
+            tokens.push(SpannedToken {
+                token: tok,
+                span: Span::new(eof_offset, 0),
+            });
+            suffix.push(ch);
+        }
+        Some(suffix)
+    };
+    assemble_eof_recovered_value(src, &tokens, eof_closer_suffix.as_deref())
 }
 
 fn has_eof_unclosed_trailing_leaf(src: &str, tokens: &[SpannedToken]) -> bool {

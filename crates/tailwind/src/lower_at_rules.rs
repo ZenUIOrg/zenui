@@ -6,7 +6,7 @@
 use zenui_css::at_rule::{
     parse_container_query_list, parse_media_query_list_full_cascade, parse_supports_condition,
 };
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize, trim_css_ascii_ws};
 use zenui_css::selector::SelectorProfile;
 use zenui_style::cascade::{SheetBuilder, SheetParseError};
 
@@ -33,7 +33,7 @@ pub(crate) fn collect_hoisted_at_root(
             params,
             nodes,
         } if name.eq_ignore_ascii_case("@property") => {
-            let prop_name = params.trim_ascii().to_owned();
+            let prop_name = trim_css_ascii_ws(params).to_owned();
             let mut descriptors: Vec<(String, String)> = Vec::new();
             for decl in nodes {
                 if let AstNode::Declaration {
@@ -152,7 +152,7 @@ pub(crate) enum NormalizedAtRules {
 pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> NormalizedAtRules {
     let mut out = Vec::with_capacity(at_rules.len());
     for (raw_name, raw_params) in at_rules {
-        let Ok(tokens) = tokenize(raw_name.trim_ascii()) else {
+        let Ok(tokens) = tokenize(&raw_name) else {
             return NormalizedAtRules::Pruned(out);
         };
         let mut non_ws = tokens
@@ -169,7 +169,7 @@ pub(crate) fn normalize_or_prune_at_rules(at_rules: Vec<(String, String)>) -> No
             return NormalizedAtRules::Pruned(out);
         }
         let lower = kw.to_ascii_lowercase();
-        let trimmed = raw_params.trim_ascii();
+        let trimmed = trim_css_ascii_ws(&raw_params);
         // `@media` 直接委托 `zenui-css` 的 `FullCascade` 容错前奏解析器（先于严格词法切分），
         // 确保含 `<bad-url>`/`<bad-string>` 的混合列表仅降级坏分支为 `not all`，
         // 同时拒绝未闭合分隔符、未闭合词法单元以及顶层 `;`/`{`/`}`。

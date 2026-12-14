@@ -853,7 +853,7 @@ fn attr_fallback_trims_trailing_whitespace_while_preserving_url_taint_parity() {
 }
 
 #[test]
-fn lang_pseudo_class_rejects_malformed_bcp47_ranges_and_tags() {
+fn lang_pseudo_class_matches_rfc4647_subtag_syntax_and_chrome_158_boundaries() {
     let env = Environment::full_cascade();
     let css = r#"
         :lang(åå) { order: 1; }
@@ -878,13 +878,15 @@ fn lang_pseudo_class_rejects_malformed_bcp47_ranges_and_tags() {
         ..StyleLayers::EMPTY
     };
 
-    // 畸形 BCP 47 范围与元素 lang 均合法解析但永不匹配（含 `:lang("*")` 与 `:lang(en)`）。
+    // 畸形 RFC 4647 子标签语法（含首子标签带数字 `a1`/`en1`、长度 > 8、空段等）均合法解析但永不匹配。
     for bad_lang in [
         "åå",
         "-",
         "-en",
         "en-",
         "en--us",
+        "a1",
+        "en1",
         "123",
         "en_US",
         "abcdefghi",
@@ -915,7 +917,8 @@ fn lang_pseudo_class_rejects_malformed_bcp47_ranges_and_tags() {
         );
     }
 
-    // 良构 BCP 47 标签仍按 RFC 4647 扩展范围过滤正常匹配。
+    // 符合 RFC 4647 `1*8ALPHA *("-" 1*8ALPHANUM)` 的标签按扩展范围过滤正常匹配（对齐 Chrome 158，
+    // 含 `en-a`/`en-1a`，且不做 IANA 注册表 `iw`→`he` 或 `zh-cmn`→`cmn` 改写）。
     let valid_tr = Resolve::resolve_layers_with_trace(
         &layers,
         &Facts::standalone(NodeFacts::new("div").with_attr("lang", "en-Latn-CH")),
@@ -939,7 +942,48 @@ fn lang_pseudo_class_rejects_malformed_bcp47_ranges_and_tags() {
     .unwrap();
     assert_eq!(long_valid_tr.style.layout.z_index, ZIndexVal::Integer(100));
 
-    // 子元素畸形 `lang="åå"` 遮蔽父元素 `lang="en"`，且字符串匹配 `[lang|="åå"]` 不受 BCP 47 限制。
+    for chrome_ok in ["en-a", "en-1a"] {
+        let tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_attr("lang", chrome_ok)),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(tr.computed_value("min-width"), "5px", "{chrome_ok}");
+    }
+
+    let canon_sheet = CompiledSheet::parse_css(
+        r":lang(he) { order: 1; } :lang(cmn) { z-index: 2; } :lang(zh) { min-width: 9px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .unwrap();
+    let canon_layers = StyleLayers {
+        utilities: &[&canon_sheet],
+        ..StyleLayers::EMPTY
+    };
+    let iw_tr = Resolve::resolve_layers_with_trace(
+        &canon_layers,
+        &Facts::standalone(NodeFacts::new("div").with_attr("lang", "iw")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(iw_tr.style.layout.order, 0);
+    let cmn_tr = Resolve::resolve_layers_with_trace(
+        &canon_layers,
+        &Facts::standalone(NodeFacts::new("div").with_attr("lang", "zh-cmn")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(cmn_tr.style.layout.z_index, ZIndexVal::Auto);
+    assert_eq!(cmn_tr.computed_value("min-width"), "9px");
+
+    // 子元素畸形 `lang="åå"` 遮蔽父元素 `lang="en"`，且字符串匹配 `[lang|="åå"]` 不受 RFC 4647 子标签语法限制。
     let mut tree = ElementTree::new();
     let parent = tree
         .add_node(None, NodeFacts::new("div").with_attr("lang", "en"))

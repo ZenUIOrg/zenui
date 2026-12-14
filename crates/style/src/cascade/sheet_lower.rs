@@ -62,7 +62,7 @@ impl SheetBuilder {
 
         for (raw_name, raw_params) in at_rules {
             let trimmed_name = raw_name.trim_ascii().to_ascii_lowercase();
-            let trimmed_params = raw_params.trim_ascii();
+            let trimmed_params = zenui_css::lexer::trim_css_ascii_ws(raw_params);
             match trimmed_name.as_str() {
                 "@media" => {
                     let mq = if is_current {
