@@ -294,6 +294,35 @@ fn is_single_css_wide_keyword(raw: &str) -> bool {
     )
 }
 
+/// `attr(... type(<syntax>))` 原始 HTML 属性值的预算检查、EOF 恢复与语法预检结果。
+pub(crate) enum AttrPrepareOutcome {
+    /// 恢复并校验通过的 `<declaration-value>` 文本。
+    Valid(String),
+    /// 含非法顶层 `;`/`!`、错配闭括号或畸形替换记号，应走回退/IACVT。
+    Invalid,
+    /// NUL 扩展长度、EOF 恢复后字节数或括号嵌套深度超出硬预算上限。
+    BudgetExceeded,
+}
+
+/// 统一对 `attr(... type(<syntax>))` 的 HTML 原始属性值执行 NUL 扩展预检、
+/// CSS Syntax 3 EOF 恢复、恢复后字节预算检查与 `<declaration-value>` 校验。
+pub(crate) fn prepare_attr_type_syntax_input(attr_val: &str) -> AttrPrepareOutcome {
+    let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
+    if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
+        return AttrPrepareOutcome::BudgetExceeded;
+    }
+    let recovered = zenui_css::parser::recover_declaration_value_eof(trimmed);
+    if recovered.len() > MAX_VAR_EXPANDED_BYTES {
+        return AttrPrepareOutcome::BudgetExceeded;
+    }
+    let cleaned = zenui_css::lexer::trim_css_ascii_ws(&recovered);
+    match validate_declaration_value_str(cleaned, false, true) {
+        Ok(()) => AttrPrepareOutcome::Valid(cleaned.to_owned()),
+        Err(err) if err.message().contains("maximum depth") => AttrPrepareOutcome::BudgetExceeded,
+        Err(_) => AttrPrepareOutcome::Invalid,
+    }
+}
+
 pub(crate) fn parse_allowed_attr_syntax(
     syntax_tokens: &[SpannedToken],
 ) -> Option<Option<PropertySyntax>> {
@@ -403,20 +432,20 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
             }
-            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
-            if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
-                return Err(ResolveError::EvalDepthExceeded {
-                    property: "attr()".to_owned(),
-                });
-            }
-            if validate_declaration_value_str(trimmed, false, true).is_err() {
-                return Ok(take_fallback(fallback_raw));
-            }
-            let sub_text = if has_real_var_or_attr_token(trimmed) {
+            let prepared = match prepare_attr_type_syntax_input(attr_val) {
+                AttrPrepareOutcome::Valid(s) => s,
+                AttrPrepareOutcome::Invalid => return Ok(take_fallback(fallback_raw)),
+                AttrPrepareOutcome::BudgetExceeded => {
+                    return Err(ResolveError::EvalDepthExceeded {
+                        property: "attr()".to_owned(),
+                    });
+                }
+            };
+            let sub_text = if has_real_var_or_attr_token(&prepared) {
                 active_attrs.push(attr_name.to_owned());
                 let inner_strict = strict_missing && fallback_raw.is_none();
                 let res = substitute_resolved_vars_with_attrs(
-                    trimmed,
+                    &prepared,
                     custom,
                     facts,
                     inner_strict,
@@ -437,7 +466,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
                     }
                 }
             } else {
-                trimmed.to_owned()
+                prepared
             };
             match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
                 Some(converted) => Ok(StandardAttrOutcome::Present(converted)),
@@ -879,29 +908,31 @@ fn eval_attr_in_custom_step_inner(
             if active_attrs.iter().any(|a| a == attr_name) {
                 return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
             }
-            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
-            if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
-                return Err(ResolveError::EvalDepthExceeded {
-                    property: "attr()".to_owned(),
-                });
-            }
-            if validate_declaration_value_str(trimmed, false, true).is_err() {
-                return eval_custom_attr_fallback(
-                    fallback_raw,
-                    facts,
-                    lookup_var,
-                    strict_missing,
-                    from_theme,
-                    active_attrs,
-                    depth,
-                    remaining_steps,
-                );
-            }
-            let sub_text = if has_real_var_or_attr_token(trimmed) {
+            let prepared = match prepare_attr_type_syntax_input(attr_val) {
+                AttrPrepareOutcome::Valid(s) => s,
+                AttrPrepareOutcome::Invalid => {
+                    return eval_custom_attr_fallback(
+                        fallback_raw,
+                        facts,
+                        lookup_var,
+                        strict_missing,
+                        from_theme,
+                        active_attrs,
+                        depth,
+                        remaining_steps,
+                    );
+                }
+                AttrPrepareOutcome::BudgetExceeded => {
+                    return Err(ResolveError::EvalDepthExceeded {
+                        property: "attr()".to_owned(),
+                    });
+                }
+            };
+            let sub_text = if has_real_var_or_attr_token(&prepared) {
                 active_attrs.push(attr_name.to_owned());
                 let inner_strict = strict_missing && fallback_raw.is_none();
                 let res = substitute_inside_attr_custom(
-                    trimmed,
+                    &prepared,
                     facts,
                     lookup_var,
                     inner_strict,
@@ -958,7 +989,7 @@ fn eval_attr_in_custom_step_inner(
                     }
                 }
             } else {
-                trimmed.to_owned()
+                prepared
             };
             match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
                 Some(converted) => Ok(CustomInnerAttr::Resolved {

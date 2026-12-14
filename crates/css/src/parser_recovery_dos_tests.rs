@@ -1091,3 +1091,118 @@ fn full_cascade_auto_closes_eof_blocks_and_declarations() {
     assert!(parse_inline_style("color: red; width: calc(10px + 20px").is_err());
     assert!(parse_inline_style("color: red; bogus; height: 10px;").is_err());
 }
+
+#[test]
+fn full_cascade_eof_layer_statements_and_at_rule_boundaries() {
+    // 1. 顶层与嵌套未闭合块内位于 EOF 且无分号的语句型 `@layer` 均按 CSS Syntax 3 恢复注册。
+    let top_two = parse_stylesheet("@layer a, b", SelectorProfile::FullCascade)
+        .expect("top-level EOF @layer a, b");
+    assert_eq!(top_two.layer_order, vec!["a", "b"]);
+    assert!(top_two.rules.is_empty());
+
+    let top_one =
+        parse_stylesheet("@layer a", SelectorProfile::FullCascade).expect("top-level EOF @layer a");
+    assert_eq!(top_one.layer_order, vec!["a"]);
+
+    let top_dotted = parse_stylesheet("@layer a.b, c.d", SelectorProfile::FullCascade)
+        .expect("top-level EOF dotted @layer");
+    assert_eq!(top_dotted.layer_order, vec!["a.b", "c.d"]);
+
+    let multi = parse_stylesheet("@layer a, b; @layer c", SelectorProfile::FullCascade)
+        .expect("chained EOF @layer");
+    assert_eq!(multi.layer_order, vec!["a", "b", "c"]);
+
+    let with_unclosed_comment =
+        parse_stylesheet("@layer a, b /* unclosed", SelectorProfile::FullCascade)
+            .expect("EOF @layer with unclosed comment");
+    assert_eq!(with_unclosed_comment.layer_order, vec!["a", "b"]);
+
+    let after_rule = parse_stylesheet(
+        ".x { color: red; } @layer a, b",
+        SelectorProfile::FullCascade,
+    )
+    .expect("rule followed by EOF @layer");
+    assert_eq!(after_rule.rules.len(), 1);
+    assert_eq!(after_rule.layer_order, vec!["a", "b"]);
+
+    let in_media = parse_stylesheet(
+        "@media (min-width: 1px) { @layer a, b",
+        SelectorProfile::FullCascade,
+    )
+    .expect("EOF @layer inside unclosed @media");
+    assert_eq!(in_media.layer_order, vec!["a", "b"]);
+    assert_eq!(in_media.layer_decls.len(), 2);
+    assert_eq!(in_media.layer_decls[0].conditions.len(), 1);
+
+    let in_layer = parse_stylesheet(
+        "@layer outer { @layer inner1, inner2",
+        SelectorProfile::FullCascade,
+    )
+    .expect("EOF @layer inside unclosed @layer");
+    assert_eq!(
+        in_layer.layer_order,
+        vec!["outer", "outer.inner1", "outer.inner2"]
+    );
+
+    let in_supports = parse_stylesheet(
+        "@supports (color: red) { @layer s1, s2",
+        SelectorProfile::FullCascade,
+    )
+    .expect("EOF @layer inside unclosed @supports");
+    assert_eq!(in_supports.layer_order, vec!["s1", "s2"]);
+    assert_eq!(in_supports.layer_decls[0].conditions.len(), 1);
+
+    let in_container = parse_stylesheet(
+        "@container (width > 1px) { @layer c1, c2",
+        SelectorProfile::FullCascade,
+    )
+    .expect("EOF @layer inside unclosed @container");
+    assert_eq!(in_container.layer_order, vec!["c1", "c2"]);
+
+    // 2. 块级/未知 `@` 规则及畸形 `@layer` 前奏在 EOF 均安全丢弃（0 条规则、0 条层注册）。
+    for ignored in [
+        "@layer",
+        "@media screen",
+        "@container foo (width > 1px)",
+        "@supports (color: red)",
+        "@starting-style",
+        "@property --x",
+        "@keyframes k",
+        "@unknown foo bar",
+        "@layer a, (unclosed",
+        "@layer a, b !important",
+        "@layer a, b, ",
+    ] {
+        let sheet = parse_stylesheet(ignored, SelectorProfile::FullCascade)
+            .unwrap_or_else(|e| panic!("FullCascade should ignore `{ignored}`: {e}"));
+        assert!(sheet.rules.is_empty(), "expected 0 rules for `{ignored}`");
+        assert!(
+            sheet.layer_order.is_empty(),
+            "expected 0 layers for `{ignored}`"
+        );
+    }
+
+    // 3. 样式规则块内尾部无分号 `@layer` / `@unknown` 不破坏先前声明且不注册层。
+    for nested_tail in [
+        ".x { color: red; @layer a, b",
+        ".x { color: red; @unknown foo",
+    ] {
+        let sheet = parse_stylesheet(nested_tail, SelectorProfile::FullCascade)
+            .expect("style block preserves prior decl before EOF at-rule");
+        assert_eq!(sheet.rules.len(), 1, "case `{nested_tail}`");
+        assert!(sheet.layer_order.is_empty(), "case `{nested_tail}`");
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule");
+        };
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].property, "color");
+    }
+
+    // 4. `SelectorProfile::Restricted` 对无 `;` / `{` 的 EOF `@` 规则保持 fail-closed。
+    for restricted_err in ["@layer a, b", "@media screen", "@keyframes k"] {
+        assert!(
+            parse_stylesheet(restricted_err, SelectorProfile::Restricted).is_err(),
+            "Restricted must reject EOF `{restricted_err}`"
+        );
+    }
+}

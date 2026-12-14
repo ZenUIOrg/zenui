@@ -873,14 +873,14 @@ pub(crate) fn to_xyz_d65_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
                     linear_srgb_to_xyz_d65(lr, lg, lb)
                 }
                 EvalColorSpace::Oklch => {
-                    let rad = c2.to_radians();
-                    let (lr, lg, lb) = oklab_to_linear_srgb(c0, c1 * rad.cos(), c1 * rad.sin());
+                    let (a, b) = polar_ab(c1, c2);
+                    let (lr, lg, lb) = oklab_to_linear_srgb(c0, a, b);
                     linear_srgb_to_xyz_d65(lr, lg, lb)
                 }
                 EvalColorSpace::Lab => lab_to_xyz_d65(c0, c1, c2),
                 EvalColorSpace::Lch => {
-                    let rad = c2.to_radians();
-                    lab_to_xyz_d65(c0, c1 * rad.cos(), c1 * rad.sin())
+                    let (a, b) = polar_ab(c1, c2);
+                    lab_to_xyz_d65(c0, a, b)
                 }
             }
         }
@@ -933,9 +933,8 @@ pub(crate) fn to_linear_srgb_tuple(c: EvaluatedColor) -> (f64, f64, f64) {
             ..
         } => {
             let l = channels[0].unwrap_or(0.0);
-            let ch = channels[1].unwrap_or(0.0);
-            let rad = channels[2].unwrap_or(0.0).to_radians();
-            oklab_to_linear_srgb(l, ch * rad.cos(), ch * rad.sin())
+            let (a, b) = polar_ab(channels[1].unwrap_or(0.0), channels[2].unwrap_or(0.0));
+            oklab_to_linear_srgb(l, a, b)
         }
         other => {
             let (x, y, z) = to_xyz_d65_tuple(other);
@@ -1006,9 +1005,8 @@ fn to_oklab_xyz(c: EvaluatedColor) -> (f64, f64, f64) {
             ..
         } => {
             let l = channels[0].unwrap_or(0.0);
-            let ch = channels[1].unwrap_or(0.0);
-            let rad = channels[2].unwrap_or(0.0).to_radians();
-            (l, ch * rad.cos(), ch * rad.sin())
+            let (a, b) = polar_ab(channels[1].unwrap_or(0.0), channels[2].unwrap_or(0.0));
+            (l, a, b)
         }
         other => {
             let (lr, lg, lb) = to_linear_srgb_tuple(other);
@@ -1034,9 +1032,8 @@ fn to_lab_xyz(c: EvaluatedColor) -> (f64, f64, f64) {
             ..
         } => {
             let l = channels[0].unwrap_or(0.0);
-            let ch = channels[1].unwrap_or(0.0);
-            let rad = channels[2].unwrap_or(0.0).to_radians();
-            (l, ch * rad.cos(), ch * rad.sin())
+            let (a, b) = polar_ab(channels[1].unwrap_or(0.0), channels[2].unwrap_or(0.0));
+            (l, a, b)
         }
         other => {
             let (x, y, z) = to_xyz_d65_tuple(other);
@@ -1219,43 +1216,151 @@ fn lab_to_xyz_d65(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     xyz_d50_to_d65(x, y, z)
 }
 
+fn polar_ab(c: f64, h_deg: f64) -> (f64, f64) {
+    let c = sanitize_nan(c);
+    let h = normalize_hue(h_deg);
+    let (sin, cos) = if h == 0.0 {
+        (0.0, 1.0)
+    } else if h == 90.0 {
+        (1.0, 0.0)
+    } else if h == 180.0 {
+        (0.0, -1.0)
+    } else if h == 270.0 {
+        (-1.0, 0.0)
+    } else {
+        h.to_radians().sin_cos()
+    };
+    let a = if c == 0.0 || cos == 0.0 { 0.0 } else { c * cos };
+    let b = if c == 0.0 || sin == 0.0 { 0.0 } else { c * sin };
+    (a, b)
+}
+
+fn non_finite_srgb_hue(r: f64, g: f64, b: f64) -> Option<f64> {
+    let norm = |v: f64| -> f64 {
+        if v == f64::INFINITY {
+            1.0
+        } else if v == f64::NEG_INFINITY {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    let (sr, sg, sb) = (norm(r), norm(g), norm(b));
+    let smax = sr.max(sg).max(sb);
+    let smin = sr.min(sg).min(sb);
+    let sd = smax - smin;
+    if sd.abs() < 1e-9 {
+        return None;
+    }
+    let h = if (smax - sr).abs() < 1e-9 {
+        60.0 * (((sg - sb) / sd) % 6.0)
+    } else if (smax - sg).abs() < 1e-9 {
+        60.0 * ((sb - sr) / sd + 2.0)
+    } else {
+        60.0 * ((sr - sg) / sd + 4.0)
+    };
+    Some(normalize_hue(h))
+}
+
 pub(crate) fn hsl_to_srgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
     let h = normalize_hue(h);
     let s = sanitize_nan(s);
     let l = sanitize_nan(l);
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = l - c / 2.0;
-    let (r1, g1, b1) = if h < 60.0 {
-        (c, x, 0.0)
-    } else if h < 120.0 {
-        (x, c, 0.0)
-    } else if h < 180.0 {
-        (0.0, c, x)
-    } else if h < 240.0 {
-        (0.0, x, c)
-    } else if h < 300.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
+    // CSS Color 4 `f(n) = l - s * min(l, 1 - l) * u_n`；按非有限/极点分支规避 `0 * inf` 与 `inf - inf` 产生 `NaN`。
+    let eval_channel = |n: f64| -> f64 {
+        let k = (n + h / 30.0) % 12.0;
+        let u = (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        if l.is_infinite() {
+            if s.is_infinite() {
+                if u == 0.0 {
+                    l
+                } else if s.is_sign_positive() == (u > 0.0) {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else if l.is_sign_positive() {
+                let coeff = 1.0 + s * u;
+                if coeff > 0.0 {
+                    f64::INFINITY
+                } else if coeff < 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    -s * u
+                }
+            } else {
+                let coeff = 1.0 - s * u;
+                if coeff > 0.0 {
+                    f64::NEG_INFINITY
+                } else if coeff < 0.0 {
+                    f64::INFINITY
+                } else {
+                    0.0
+                }
+            }
+        } else if s.is_infinite() {
+            let d = l.min(1.0 - l);
+            if d == 0.0 || u == 0.0 {
+                l
+            } else {
+                let a_pos = s.is_sign_positive() == (d > 0.0);
+                if a_pos == (u < 0.0) {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
+        } else {
+            let d = l.min(1.0 - l);
+            if d == 0.0 || s == 0.0 || u == 0.0 {
+                l
+            } else {
+                let a = s * d;
+                if a.is_infinite() {
+                    if a.is_sign_positive() == (u < 0.0) {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    l - a * u
+                }
+            }
+        }
     };
-    (r1 + m, g1 + m, b1 + m)
+    (eval_channel(0.0), eval_channel(8.0), eval_channel(4.0))
 }
 
 pub(crate) fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
+    let (r, g, b) = (sanitize_nan(r), sanitize_nan(g), sanitize_nan(b));
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
+    if !max.is_finite() || !min.is_finite() {
+        if max == min {
+            return (None, 0.0, max);
+        }
+        if max == f64::INFINITY && min == f64::NEG_INFINITY {
+            return (non_finite_srgb_hue(r, g, b), f64::INFINITY, 0.5);
+        }
+        let l = if max.is_infinite() { max } else { min };
+        return (None, 0.0, l);
+    }
+    let l = max * 0.5 + min * 0.5;
     let d = max - min;
     if d.abs() < 1e-9 || l.abs() < 1e-9 || (l - 1.0).abs() < 1e-9 {
         return (None, 0.0, l);
     }
-    let mut h = if (max - r).abs() < 1e-9 {
-        60.0 * (((g - b) / d) % 6.0)
-    } else if (max - g).abs() < 1e-9 {
-        60.0 * ((b - r) / d + 2.0)
+    let (scale, d_scaled) = if d.is_infinite() {
+        (0.5, max * 0.5 - min * 0.5)
     } else {
-        60.0 * ((r - g) / d + 4.0)
+        (1.0, d)
+    };
+    let mut h = if (max - r).abs() < 1e-9 {
+        60.0 * (((g * scale - b * scale) / d_scaled) % 6.0)
+    } else if (max - g).abs() < 1e-9 {
+        60.0 * ((b * scale - r * scale) / d_scaled + 2.0)
+    } else {
+        60.0 * ((r * scale - g * scale) / d_scaled + 4.0)
     };
     let mut s = (max - l) / l.min(1.0 - l);
     if s < 0.0 {
@@ -1305,20 +1410,36 @@ pub(crate) fn hwb_to_srgb(h: f64, w: f64, bk: f64) -> (f64, f64, f64) {
 }
 
 pub(crate) fn srgb_to_hwb(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
+    let (r, g, b) = (sanitize_nan(r), sanitize_nan(g), sanitize_nan(b));
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
-    let d = max - min;
     let w = min;
     let bk = 1.0 - max;
+    if !max.is_finite() || !min.is_finite() {
+        if max == f64::INFINITY && min == f64::NEG_INFINITY {
+            return (
+                non_finite_srgb_hue(r, g, b),
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            );
+        }
+        return (None, w, bk);
+    }
+    let d = max - min;
     if d.abs() < 1e-9 || w + bk >= 1.0 - 1e-9 {
         return (None, w, bk);
     }
-    let h = if (max - r).abs() < 1e-9 {
-        60.0 * (((g - b) / d) % 6.0)
-    } else if (max - g).abs() < 1e-9 {
-        60.0 * ((b - r) / d + 2.0)
+    let (scale, d_scaled) = if d.is_infinite() {
+        (0.5, max * 0.5 - min * 0.5)
     } else {
-        60.0 * ((r - g) / d + 4.0)
+        (1.0, d)
+    };
+    let h = if (max - r).abs() < 1e-9 {
+        60.0 * (((g * scale - b * scale) / d_scaled) % 6.0)
+    } else if (max - g).abs() < 1e-9 {
+        60.0 * ((b * scale - r * scale) / d_scaled + 2.0)
+    } else {
+        60.0 * ((r * scale - g * scale) / d_scaled + 4.0)
     };
     (Some(normalize_hue(h)), w, bk)
 }

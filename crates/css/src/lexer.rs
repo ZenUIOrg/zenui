@@ -225,8 +225,9 @@ fn leading_newline_len(ws: &str) -> usize {
 }
 
 /// 剥离记号切片首尾的 [`CssToken::Whitespace`]；若末尾有效记号是 [`CssToken::Delim`] `\\`
-/// （CSS Syntax Level 3 中 `\<newline>` 产生的非法转义边界），保留紧随其后的首枚空白记号，
-/// 防止下游切片或重词法化把 `foo\<newline>` 误折叠为 EOF 转义 `foo\u{FFFD}`。
+/// （CSS Syntax Level 3 中 `\<newline>` 产生的非法转义边界）或 [`CssToken::BadString`]
+/// （字符串遇未转义换行终止后将换行留在后续空白记号中），保留紧随其后的首枚空白记号，
+/// 防止下游切片或重词法化把 `foo\<newline>` 误折叠为 `foo\u{FFFD}` 或把 `"bad\n` 误恢复为合法串。
 #[must_use]
 pub fn trim_ws_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
     let start = tokens
@@ -238,7 +239,10 @@ pub fn trim_ws_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
         .rposition(|t| !matches!(t.token, CssToken::Whitespace))
         .map_or(start, |i| i + 1);
     if end > start
-        && matches!(tokens[end - 1].token, CssToken::Delim('\\'))
+        && matches!(
+            tokens[end - 1].token,
+            CssToken::Delim('\\') | CssToken::BadString
+        )
         && matches!(
             tokens.get(end).map(|t| &t.token),
             Some(CssToken::Whitespace)
@@ -255,7 +259,10 @@ fn trimmed_slice_end(src: &str, tokens: &[SpannedToken]) -> usize {
     };
     let full_end = last.span.offset + last.span.len;
     if tokens.len() >= 2
-        && matches!(tokens[tokens.len() - 2].token, CssToken::Delim('\\'))
+        && matches!(
+            tokens[tokens.len() - 2].token,
+            CssToken::Delim('\\') | CssToken::BadString
+        )
         && matches!(last.token, CssToken::Whitespace)
         && let Some(ws) = src.get(last.span.offset..full_end)
     {
@@ -324,8 +331,8 @@ pub fn normalize_eof_trailing_backslash_escape(input: &str) -> Cow<'_, str> {
 }
 
 /// 剥离原始 CSS 文本末尾未转义的 ASCII 空白记号，保留转义空格（如 `foo\ `、`\ `）、
-/// 十六进制转义终止空格（如 `foo\a `、`foo\9 `）、反斜杠换行定界（`foo\\\n`）
-/// 以及 EOF 未闭合字符串/URL/注释内部的尾随空白。
+/// 十六进制转义终止空格（如 `foo\a `、`foo\9 `）、反斜杠换行定界（`foo\\\n`）、
+/// `bad-string` 终止换行（`"bad\n`）以及 EOF 未闭合字符串/URL/注释内部的尾随空白。
 #[must_use]
 pub fn trim_end_css_ascii_ws(input: &str) -> &str {
     if !input.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
@@ -340,9 +347,12 @@ pub fn trim_end_css_ascii_ws(input: &str) -> &str {
     };
     if matches!(last.token, CssToken::Whitespace) && last.span.offset + last.span.len == input.len()
     {
-        let prev_is_backslash =
-            tokens.len() >= 2 && matches!(tokens[tokens.len() - 2].token, CssToken::Delim('\\'));
-        if !prev_is_backslash {
+        let prev_needs_newline = tokens.len() >= 2
+            && matches!(
+                tokens[tokens.len() - 2].token,
+                CssToken::Delim('\\') | CssToken::BadString
+            );
+        if !prev_needs_newline {
             return &input[..last.span.offset];
         }
         let nl = leading_newline_len(&input[last.span.offset..]);

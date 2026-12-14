@@ -214,7 +214,7 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
                 && is_computationally_independent(b)
                 && alpha.as_deref().is_none_or(is_computationally_independent)
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             is_computationally_independent(h)
                 && is_computationally_independent(s)
                 && is_computationally_independent(l)

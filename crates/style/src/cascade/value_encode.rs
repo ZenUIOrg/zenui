@@ -214,8 +214,14 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             stack.push(EncodeTask::Value(g));
             stack.push(EncodeTask::Value(r));
         }
-        CssColor::Hsl { h, s, l, alpha } => {
-            out.push_str("KL(");
+        CssColor::Hsl {
+            h,
+            s,
+            l,
+            alpha,
+            legacy_comma,
+        } => {
+            out.push_str(if *legacy_comma { "KLC(" } else { "KL(" });
             stack.push(EncodeTask::Char(')'));
             stack.push(EncodeTask::OptValue(alpha.as_deref()));
             stack.push(EncodeTask::Value(l));

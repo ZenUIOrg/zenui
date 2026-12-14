@@ -17,8 +17,9 @@ use super::property_syntax::{
 };
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
 use super::resolve_attr::{
-    AttrKind, eval_attr_number_value, eval_attr_unit_value, extract_active_pending_targets,
-    finish_attr_type_syntax, parse_allowed_attr_syntax, parse_attr_header, trim_end_css_ws,
+    AttrKind, AttrPrepareOutcome, eval_attr_number_value, eval_attr_unit_value,
+    extract_active_pending_targets, finish_attr_type_syntax, parse_allowed_attr_syntax,
+    parse_attr_header, prepare_attr_type_syntax_input, trim_end_css_ws,
 };
 use super::resolve_custom::{
     CustomLookup, CustomResolver, SlotState, WinningSource, is_typed_registration,
@@ -968,14 +969,16 @@ impl<'a> CustomResolver<'a> {
                         && let Some(v) = present
                         && !active_attrs.iter().any(|a| a == attr_name)
                     {
-                        let trimmed = trim_css_ascii_ws(v);
-                        if trimmed.len() <= MAX_VAR_EXPANDED_BYTES
-                            && validate_declaration_value_str(trimmed, false, true).is_ok()
-                        {
+                        let prepared = match prepare_attr_type_syntax_input(v) {
+                            AttrPrepareOutcome::Valid(s) => Some(s),
+                            AttrPrepareOutcome::Invalid => None,
+                            AttrPrepareOutcome::BudgetExceeded => return None,
+                        };
+                        if let Some(prepared) = prepared {
                             let mut nested_spans = Vec::new();
                             active_attrs.push(attr_name.to_owned());
                             let expanded_opt = self.expand_non_deferred_for_font(
-                                trimmed,
+                                &prepared,
                                 include_font_rel,
                                 depth + 1,
                                 from_theme_ctx,

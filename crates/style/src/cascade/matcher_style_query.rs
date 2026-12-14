@@ -21,8 +21,9 @@ use super::property::CustomPropId;
 use super::property_syntax::validate_syntax_value;
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_attr::{
-    AttrKind, eval_attr_number_value, eval_attr_unit_value, finish_attr_type_syntax,
-    parse_allowed_attr_syntax, parse_attr_header, trim_end_css_ws,
+    AttrKind, AttrPrepareOutcome, eval_attr_number_value, eval_attr_unit_value,
+    finish_attr_type_syntax, parse_allowed_attr_syntax, parse_attr_header,
+    prepare_attr_type_syntax_input, trim_end_css_ws,
 };
 use super::resolve_reset::{compute_used_color_scheme, evaluated_color_from_parts};
 use super::resolve_var::{
@@ -397,21 +398,17 @@ fn eval_container_attr(
             if active_attrs.iter().any(|a| a == &attr_key) {
                 return StyleSubstOutcome::Cycle(attr_key);
             }
-            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
-            if trimmed.len() > MAX_VAR_EXPANDED_BYTES {
-                return StyleSubstOutcome::BudgetExceeded;
-            }
-            if let Err(err) = validate_declaration_value_str(trimmed, false, true) {
-                return if err.message().contains("maximum depth") {
-                    StyleSubstOutcome::BudgetExceeded
-                } else {
-                    eval_fallback(fallback_raw, active_attrs, remaining_steps)
-                };
-            }
-            let sub_text = if has_real_var_or_attr_token(trimmed) {
+            let prepared = match prepare_attr_type_syntax_input(attr_val) {
+                AttrPrepareOutcome::Valid(s) => s,
+                AttrPrepareOutcome::Invalid => {
+                    return eval_fallback(fallback_raw, active_attrs, remaining_steps);
+                }
+                AttrPrepareOutcome::BudgetExceeded => return StyleSubstOutcome::BudgetExceeded,
+            };
+            let sub_text = if has_real_var_or_attr_token(&prepared) {
                 active_attrs.push(attr_key.clone());
                 let res = substitute_container_vars_and_attrs(
-                    trimmed,
+                    &prepared,
                     ctx,
                     prop_defs,
                     calc,
@@ -435,7 +432,7 @@ fn eval_container_attr(
                     StyleSubstOutcome::BudgetExceeded => return StyleSubstOutcome::BudgetExceeded,
                 }
             } else {
-                trimmed.to_owned()
+                prepared
             };
             match finish_attr_type_syntax(&sub_text, parsed_syntax.as_ref()) {
                 Some(converted) => StyleSubstOutcome::Value(converted),

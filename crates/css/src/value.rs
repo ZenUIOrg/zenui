@@ -416,6 +416,8 @@ pub enum CssColor {
         l: Box<CssValue>,
         /// 可选 alpha。
         alpha: Option<Box<CssValue>>,
+        /// 是否采用传统逗号语法（决定非相对 `hsl()` 是否将饱和度与亮度上限钳制在 `100%`）。
+        legacy_comma: bool,
     },
     /// `oklch(L C H [/ alpha])`。
     Oklch {

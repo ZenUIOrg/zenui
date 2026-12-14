@@ -266,6 +266,7 @@ pub(crate) fn parse_hsl(
         s: Box::new(args.c2),
         l: Box::new(args.c3),
         alpha: args.alpha.map(Box::new),
+        legacy_comma: args.comma_syntax,
     }))
 }
 

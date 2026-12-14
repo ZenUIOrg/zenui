@@ -1293,6 +1293,13 @@ pub(crate) fn take_prelude_and_block<'a>(
         }
         *pos += 1;
     }
+    if tolerant && mode == PreludeMode::AtRule {
+        // CSS Syntax Level 3：语句型 `@` 规则在 EOF 无 `;` 或 `{` 时按 EOF 隐式结束，
+        // 交由具体规则分支决定接受（如 `@layer a, b`）或丢弃（块级/未知 `@` 规则）。
+        let prelude_tokens = &tokens[prelude_start..*pos];
+        let prelude = slice_source_ref(src, prelude_tokens);
+        return Ok((prelude_tokens, prelude, None));
+    }
     Err(ParseError::new(
         "unexpected end of CSS input before `{` or `;`",
         start_offset,

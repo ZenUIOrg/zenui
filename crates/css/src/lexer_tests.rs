@@ -124,6 +124,10 @@ fn token_trimming_preserves_backslash_newline_boundary_and_strips_extra_spaces()
         ("foo\\\\\\\n  ", "foo\\\\\\\n", "foo\\\\\\\n", "foo\\\\\\\n"),
         (r"  foo\   ", r"foo\ ", r"foo\ ", r"  foo\ "),
         ("   \\\n  ", "\\\n", "\\\n", "   \\\n"),
+        ("\"bad\n", "\"bad\n", "\"bad\n", "\"bad\n"),
+        ("\"bad\r\n   ", "\"bad\r\n", "\"bad\r\n", "\"bad\r\n"),
+        ("'bad\r  ", "'bad\r", "'bad\r", "'bad\r"),
+        ("\"bad\x0C  ", "\"bad\x0C", "\"bad\x0C", "\"bad\x0C"),
     ] {
         let tokens = tokenize_tolerant(input);
         let trimmed = trim_ws_tokens(&tokens);

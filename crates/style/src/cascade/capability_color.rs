@@ -77,7 +77,7 @@ fn value_has_non_finite_calc(v: &CssValue) -> bool {
                 || value_has_non_finite_calc(b)
                 || alpha.as_deref().is_some_and(value_has_non_finite_calc)
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             value_has_non_finite_calc(h)
                 || value_has_non_finite_calc(s)
                 || value_has_non_finite_calc(l)
@@ -492,7 +492,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 && is_color_num_pct_channel(b)
                 && check_opt_alpha(alpha.as_deref())
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             is_color_angle_num_channel(h)
                 && is_color_num_pct_channel(s)
                 && is_color_num_pct_channel(l)

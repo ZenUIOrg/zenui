@@ -104,6 +104,7 @@ fn push_drop_color(stack: &mut Vec<DropItem>, color: &mut CssColor) {
             s: b,
             l: c,
             alpha,
+            ..
         }
         | CssColor::Oklch {
             l: a,
@@ -420,9 +421,15 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
                     frames.push(CloneFrame::Val(g));
                     frames.push(CloneFrame::Val(r));
                 }
-                CssColor::Hsl { h, s, l, alpha } => {
+                CssColor::Hsl {
+                    h,
+                    s,
+                    l,
+                    alpha,
+                    legacy_comma,
+                } => {
                     frames.push(CloneFrame::BuildColorTri {
-                        kind: 1,
+                        kind: if *legacy_comma { 2 } else { 1 },
                         has_alpha: alpha.is_some(),
                     });
                     if let Some(a) = alpha {
@@ -434,7 +441,7 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
                 }
                 CssColor::Oklch { l, c, h, alpha } => {
                     frames.push(CloneFrame::BuildColorTri {
-                        kind: 2,
+                        kind: 3,
                         has_alpha: alpha.is_some(),
                     });
                     if let Some(a) = alpha {
@@ -568,11 +575,12 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
                         b: Box::new(c),
                         alpha,
                     },
-                    1 => CssColor::Hsl {
+                    1 | 2 => CssColor::Hsl {
                         h: Box::new(a),
                         s: Box::new(b),
                         l: Box::new(c),
                         alpha,
+                        legacy_comma: kind == 2,
                     },
                     _ => CssColor::Oklch {
                         l: Box::new(a),
@@ -885,6 +893,34 @@ fn run_eq(initial: EqPair<'_>) -> bool {
                     }
                 }
                 (
+                    CssColor::Hsl {
+                        h: a1,
+                        s: a2,
+                        l: a3,
+                        alpha: aa,
+                        legacy_comma: la,
+                    },
+                    CssColor::Hsl {
+                        h: b1,
+                        s: b2,
+                        l: b3,
+                        alpha: ab,
+                        legacy_comma: lb,
+                    },
+                ) => {
+                    if la != lb {
+                        return false;
+                    }
+                    match (aa, ab) {
+                        (Some(xa), Some(xb)) => stack.push(EqPair::Val(xa, xb)),
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                    stack.push(EqPair::Val(a3, b3));
+                    stack.push(EqPair::Val(a2, b2));
+                    stack.push(EqPair::Val(a1, b1));
+                }
+                (
                     CssColor::Rgb {
                         r: a1,
                         g: a2,
@@ -895,20 +931,6 @@ fn run_eq(initial: EqPair<'_>) -> bool {
                         r: b1,
                         g: b2,
                         b: b3,
-                        alpha: ab,
-                    },
-                )
-                | (
-                    CssColor::Hsl {
-                        h: a1,
-                        s: a2,
-                        l: a3,
-                        alpha: aa,
-                    },
-                    CssColor::Hsl {
-                        h: b1,
-                        s: b2,
-                        l: b3,
                         alpha: ab,
                     },
                 )
@@ -1223,9 +1245,19 @@ fn run_dbg(initial: DbgOp<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     stack.push(DbgOp::Text(", g: "));
                     stack.push(DbgOp::Val(r));
                 }
-                CssColor::Hsl { h, s, l, alpha } => {
+                CssColor::Hsl {
+                    h,
+                    s,
+                    l,
+                    alpha,
+                    legacy_comma,
+                } => {
                     f.write_str("Hsl { h: ")?;
-                    stack.push(DbgOp::Text(" }"));
+                    stack.push(DbgOp::Text(if *legacy_comma {
+                        ", legacy_comma: true }"
+                    } else {
+                        ", legacy_comma: false }"
+                    }));
                     if let Some(a) = alpha {
                         stack.push(DbgOp::Text(")"));
                         stack.push(DbgOp::Val(a));

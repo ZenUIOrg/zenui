@@ -31,7 +31,7 @@ pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
                     .as_deref()
                     .is_some_and(css_value_contains_current_color)
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha }) => {
+        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
             css_value_contains_current_color(h)
                 || css_value_contains_current_color(s)
                 || css_value_contains_current_color(l)

@@ -73,13 +73,25 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
                 alpha: av,
             })
         }
-        CssColor::Hsl { h, s, l, alpha } => {
+        CssColor::Hsl {
+            h,
+            s,
+            l,
+            alpha,
+            legacy_comma,
+        } => {
             let hv = eval_angle_deg(h, ctx)?.map(normalize_hue);
-            // CSS Color 4: `hsl()` S/L 接受 `[0..100]` 数值或百分比，保留原生 `EvalColorSpace::Hsl` 与 `none` 通道。
-            let sv =
-                eval_percent_or_number(s, 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
-            let lv =
-                eval_percent_or_number(l, 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
+            // CSS Color 4：传统逗号 `hsl(h, s%, l%)` 将 S/L 钳制在 `[0%, 100%]`；
+            // 现代空白 `hsl(h s l)` 仅钳制下限 `>= 0%`，允许超出 `100%` 参与转换、混合与相对色求值。
+            let clamp_sl = |v: f64| {
+                if *legacy_comma {
+                    sanitize_bounded(v, 0.0, 100.0)
+                } else {
+                    sanitize_non_neg(v)
+                }
+            };
+            let sv = eval_percent_or_number(s, 100.0, ctx)?.map(clamp_sl);
+            let lv = eval_percent_or_number(l, 100.0, ctx)?.map(clamp_sl);
             let av = eval_alpha_opt(alpha.as_deref(), ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Hsl,

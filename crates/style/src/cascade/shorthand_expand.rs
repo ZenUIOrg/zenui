@@ -1233,8 +1233,31 @@ pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
                     )
                 }
             }
-            zenui_css::value::CssColor::Hsl { h, s, l, alpha } => {
-                if let Some(a) = alpha {
+            zenui_css::value::CssColor::Hsl {
+                h,
+                s,
+                l,
+                alpha,
+                legacy_comma,
+            } => {
+                if *legacy_comma {
+                    if let Some(a) = alpha {
+                        format!(
+                            "hsla({}, {}, {}, {})",
+                            serialize_css_value_raw(h),
+                            serialize_css_value_raw(s),
+                            serialize_css_value_raw(l),
+                            serialize_css_value_raw(a)
+                        )
+                    } else {
+                        format!(
+                            "hsl({}, {}, {})",
+                            serialize_css_value_raw(h),
+                            serialize_css_value_raw(s),
+                            serialize_css_value_raw(l)
+                        )
+                    }
+                } else if let Some(a) = alpha {
                     format!(
                         "hsl({} {} {} / {})",
                         serialize_css_value_raw(h),

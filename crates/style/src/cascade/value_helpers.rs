@@ -15,7 +15,7 @@ pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
                     || css_value_contains_var(b)
                     || alpha.as_deref().is_some_and(css_value_contains_var)
             }
-            CssColor::Hsl { h, s, l, alpha } => {
+            CssColor::Hsl { h, s, l, alpha, .. } => {
                 css_value_contains_var(h)
                     || css_value_contains_var(s)
                     || css_value_contains_var(l)
@@ -73,7 +73,7 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                     || css_value_contains_attr(b)
                     || alpha.as_deref().is_some_and(css_value_contains_attr)
             }
-            CssColor::Hsl { h, s, l, alpha } => {
+            CssColor::Hsl { h, s, l, alpha, .. } => {
                 css_value_contains_attr(h)
                     || css_value_contains_attr(s)
                     || css_value_contains_attr(l)

@@ -623,3 +623,33 @@ fn check_relative_color_math_fn_resists_deep_and_wide_asts() {
         &["r", "g", "b", "alpha"],
     ));
 }
+
+#[test]
+fn hsl_legacy_comma_flag_preserved_across_parse_clone_and_eq() {
+    let legacy = parse_value("hsl(0, 150%, 75%)").expect("legacy comma hsl");
+    let modern = parse_value("hsl(0 150% 75%)").expect("modern space hsl");
+    assert_ne!(legacy, modern);
+    assert!(matches!(
+        &legacy,
+        CssValue::Color(CssColor::Hsl {
+            legacy_comma: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &modern,
+        CssValue::Color(CssColor::Hsl {
+            legacy_comma: false,
+            ..
+        })
+    ));
+    assert_eq!(legacy.clone(), legacy);
+    assert_eq!(modern.clone(), modern);
+    assert_ne!(legacy.clone(), modern.clone());
+
+    let legacy_a = parse_value("hsla(0, 150%, 75%, 0.5)").expect("legacy comma hsla");
+    let modern_a = parse_value("hsla(0 150% 75% / 0.5)").expect("modern space hsla");
+    assert_ne!(legacy_a, modern_a);
+    assert_eq!(legacy_a.clone(), legacy_a);
+    assert_eq!(modern_a.clone(), modern_a);
+}

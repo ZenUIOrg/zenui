@@ -19,10 +19,10 @@ use super::resolve::{
     MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace, RawCandidate,
 };
 use super::resolve_attr::{
-    AttrActiveProbe, AttrKind, StandardAttrOutcome, StandardSubOutcome, consume_subst_step,
-    contains_attr_call_ascii, eval_attr_in_standard_prop, eval_attr_number_value,
-    eval_attr_unit_value, parse_allowed_attr_syntax, parse_attr_header,
-    probe_attr_type_syntax_active, trim_end_css_ws,
+    AttrActiveProbe, AttrKind, AttrPrepareOutcome, StandardAttrOutcome, StandardSubOutcome,
+    consume_subst_step, contains_attr_call_ascii, eval_attr_in_standard_prop,
+    eval_attr_number_value, eval_attr_unit_value, parse_allowed_attr_syntax, parse_attr_header,
+    prepare_attr_type_syntax_input, probe_attr_type_syntax_active, trim_end_css_ws,
 };
 use super::resolve_custom::{CustomLookup, CustomResolver, VarLookup};
 use super::shorthand::serialize_css_value_raw;
@@ -172,9 +172,11 @@ fn collect_all_var_ids(
                     && parse_allowed_attr_syntax(syntax_str).is_some()
                     && let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name))
                     && visited_attrs.insert(attr_name.to_owned())
+                    && let AttrPrepareOutcome::Valid(prepared) =
+                        prepare_attr_type_syntax_input(attr_val)
                 {
                     collect_all_var_ids(
-                        attr_val,
+                        &prepared,
                         facts,
                         visited_attrs,
                         out,
@@ -341,36 +343,22 @@ fn collect_active_var_ids(
                             && let Some(attr_val) = present
                             && !active_attrs.iter().any(|a| a == attr_name)
                         {
-                            let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
-                            if validate_declaration_value_str(trimmed, false, true).is_ok() {
-                                match probe_attr_type_syntax_active(
-                                    attr_name,
-                                    trimmed,
-                                    parsed_syntax.as_ref(),
-                                    facts,
-                                    lookup_var,
-                                    active_attrs,
-                                    depth,
-                                    remaining_steps,
-                                ) {
-                                    AttrActiveProbe::Succeeded => {
-                                        active_attrs.push(attr_name.to_owned());
-                                        collect_active_var_ids(
-                                            trimmed,
-                                            facts,
-                                            lookup_var,
-                                            active_attrs,
-                                            out,
-                                            seen,
-                                            depth + 1,
-                                            remaining_steps,
-                                        );
-                                        active_attrs.pop();
-                                    }
-                                    AttrActiveProbe::Fallback => {
-                                        if let Some(fb) = fb_raw {
+                            match prepare_attr_type_syntax_input(attr_val) {
+                                AttrPrepareOutcome::Valid(prepared) => {
+                                    match probe_attr_type_syntax_active(
+                                        attr_name,
+                                        &prepared,
+                                        parsed_syntax.as_ref(),
+                                        facts,
+                                        lookup_var,
+                                        active_attrs,
+                                        depth,
+                                        remaining_steps,
+                                    ) {
+                                        AttrActiveProbe::Succeeded => {
+                                            active_attrs.push(attr_name.to_owned());
                                             collect_active_var_ids(
-                                                fb,
+                                                &prepared,
                                                 facts,
                                                 lookup_var,
                                                 active_attrs,
@@ -379,21 +367,40 @@ fn collect_active_var_ids(
                                                 depth + 1,
                                                 remaining_steps,
                                             );
+                                            active_attrs.pop();
                                         }
+                                        AttrActiveProbe::Fallback => {
+                                            if let Some(fb) = fb_raw {
+                                                collect_active_var_ids(
+                                                    fb,
+                                                    facts,
+                                                    lookup_var,
+                                                    active_attrs,
+                                                    out,
+                                                    seen,
+                                                    depth + 1,
+                                                    remaining_steps,
+                                                );
+                                            }
+                                        }
+                                        AttrActiveProbe::BubbleCycle => {}
                                     }
-                                    AttrActiveProbe::BubbleCycle => {}
                                 }
-                            } else if let Some(fb) = fb_raw {
-                                collect_active_var_ids(
-                                    fb,
-                                    facts,
-                                    lookup_var,
-                                    active_attrs,
-                                    out,
-                                    seen,
-                                    depth + 1,
-                                    remaining_steps,
-                                );
+                                AttrPrepareOutcome::Invalid => {
+                                    if let Some(fb) = fb_raw {
+                                        collect_active_var_ids(
+                                            fb,
+                                            facts,
+                                            lookup_var,
+                                            active_attrs,
+                                            out,
+                                            seen,
+                                            depth + 1,
+                                            remaining_steps,
+                                        );
+                                    }
+                                }
+                                AttrPrepareOutcome::BudgetExceeded => {}
                             }
                         } else if !active_attrs.iter().any(|a| a == attr_name)
                             && let Some(fb) = fb_raw
