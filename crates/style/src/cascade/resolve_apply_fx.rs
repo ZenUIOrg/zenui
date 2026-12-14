@@ -737,3 +737,61 @@ pub(crate) fn format_canonical_symbols_fn(v: &CssValue) -> Option<String> {
     }
     Some(format!("symbols({})", parts.join(" ")))
 }
+
+/// 求值并按 CSS Scroll Snap 1 最短序列化规则规范化 `scroll-snap-align`（相同双值折叠为单值）。
+pub(crate) fn eval_scroll_snap_align(value: &CssValue) -> Option<String> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let check_kw = |v: &CssValue| -> Option<&'static str> {
+        let CssValue::Ident(s) = v else {
+            return None;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Some("none"),
+            "start" => Some("start"),
+            "end" => Some("end"),
+            "center" => Some("center"),
+            _ => None,
+        }
+    };
+    match items {
+        [a] => Some(check_kw(a)?.to_owned()),
+        [a, b] => {
+            let ka = check_kw(a)?;
+            let kb = check_kw(b)?;
+            if ka == kb {
+                Some(ka.to_owned())
+            } else {
+                Some(format!("{ka} {kb}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 求值并按 CSS Overflow 3 规范序序列化 `scrollbar-gutter`（`both-edges stable` -> `stable both-edges`）。
+pub(crate) fn eval_scrollbar_gutter(value: &CssValue) -> Option<String> {
+    let items = match value {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    match items {
+        [CssValue::Ident(s)] if s.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        [CssValue::Ident(s)] if s.eq_ignore_ascii_case("stable") => Some("stable".to_owned()),
+        [CssValue::Ident(a), CssValue::Ident(b)]
+            if (a.eq_ignore_ascii_case("stable") && b.eq_ignore_ascii_case("both-edges"))
+                || (a.eq_ignore_ascii_case("both-edges") && b.eq_ignore_ascii_case("stable")) =>
+        {
+            Some("stable both-edges".to_owned())
+        }
+        _ => None,
+    }
+}

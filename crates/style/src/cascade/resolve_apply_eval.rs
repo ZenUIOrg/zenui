@@ -629,8 +629,8 @@ pub(crate) fn eval_text_decoration_line(
         };
         let lower = s.to_ascii_lowercase();
         match lower.as_str() {
-            "none" if items.len() == 1 => {
-                return Some((TextDecorationLineFlags::NONE, "none".to_owned()));
+            "none" | "spelling-error" | "grammar-error" if items.len() == 1 => {
+                return Some((TextDecorationLineFlags::NONE, lower));
             }
             "underline" if !seen_u => {
                 seen_u = true;

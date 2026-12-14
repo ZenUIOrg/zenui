@@ -561,12 +561,12 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
         if matches!(kw.as_str(), "flex" | "grid" | "none") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "block" | "flow-root") {
+        if matches!(kw.as_str(), "block" | "flow" | "flow-root") {
             return Err(deferred(
                 "display",
                 raw_value,
                 "S02",
-                "`display: block` and `display: flow-root` land with the S02 block-flow box model",
+                "`display: block`, `display: flow`, and `display: flow-root` land with the S02 block-flow box model",
                 Some("use `display: flex`, `display: grid`, or `display: none` in S01"),
             ));
         }
@@ -810,12 +810,15 @@ fn check_s01_text_decoration(
         if matches!(kw.as_str(), "none" | "underline" | "line-through") {
             return Ok(());
         }
-        if matches!(kw.as_str(), "overline" | "blink") {
+        if matches!(
+            kw.as_str(),
+            "overline" | "blink" | "spelling-error" | "grammar-error"
+        ) {
             return Err(deferred(
                 prop_name,
                 raw_value,
                 "S03",
-                "`overline` and `blink` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
+                "`overline`, `blink`, `spelling-error`, and `grammar-error` text decorations land in step S03 (S01 supports `none`, `underline`, and `line-through`)",
                 Some("use `underline`, `line-through`, or `none` in S01"),
             ));
         }
@@ -884,12 +887,12 @@ fn check_s01_text_decoration(
         }
         if let Some(kw) = as_ident_lower(it) {
             match kw.as_str() {
-                "none" => {
+                "none" | "spelling-error" | "grammar-error" => {
                     if saw_none || seen_lines.iter().any(|&b| b) {
                         return Err(unsupported(
                             prop_name,
                             raw_value,
-                            "`none` cannot combine with other line keywords in `text-decoration`",
+                            "`none`, `spelling-error`, and `grammar-error` cannot combine with other line keywords in `text-decoration`",
                             "use `none`, `underline`, or `line-through`",
                         ));
                     }

@@ -13,7 +13,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::color_spaces::ExactColor;
 use super::computed::{ComputedStyle, Inherited, OverflowVal};
-use super::facts::Environment;
+use super::facts::{Environment, Facts, SystemColorPalette};
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
 use super::types::{
@@ -45,6 +45,39 @@ pub(crate) fn compute_used_color_scheme(
     }
 }
 
+/// 按使用态 `color-scheme` 选取有效系统色板：保留调用方显式传入的自定义色板与 `forced-colors` 宿主色板，
+/// 仅在未覆盖系统色板且使用深色方案时切换到 [`SystemColorPalette::dark`]。
+pub(crate) fn effective_system_colors(
+    env: &Environment,
+    used_color_scheme: ColorSchemePref,
+) -> SystemColorPalette {
+    if env.forced_colors == ForcedColorsPref::Active
+        || env.system_colors != SystemColorPalette::light()
+    {
+        return env.system_colors;
+    }
+    if used_color_scheme == ColorSchemePref::Dark {
+        SystemColorPalette::dark()
+    } else {
+        env.system_colors
+    }
+}
+
+/// 判定当前节点是否处于未覆写默认黑的根节点 `color` 上下文（用于让 `:root { color-scheme: dark }` 取深色 `CanvasText`）。
+pub(crate) fn is_default_root_color_context(
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+) -> bool {
+    facts.is_root()
+        && !inherited.from_parent
+        && parent_style.is_none()
+        && inherited.color == super::types::ColorRgba::BLACK
+        && inherited.color_css.is_none()
+        && inherited.color_system.is_none()
+        && inherited.color_exact.is_none()
+}
+
 /// 从指定颜色信息重建全精度 [`EvaluatedColor`]（优先使用无损 `ExactColor`，其次系统色与非 sRGB 文本）。
 pub(crate) fn evaluated_color_from_parts(
     rgba: super::types::ColorRgba,
@@ -57,12 +90,13 @@ pub(crate) fn evaluated_color_from_parts(
 ) -> EvaluatedColor {
     if let Some(exact) = exact {
         return match exact {
-            ExactColor::System(s, _) => EvaluatedColor::System(s, env.system_colors.get(s)),
+            // 继承父级系统色保留父元素已解析的 RGBA，不随子元素切换 `color-scheme` 重新查表。
+            ExactColor::System(s, resolved_rgba) => EvaluatedColor::System(s, resolved_rgba),
             other => other.to_evaluated(),
         };
     }
     if let Some(sys) = sys {
-        return EvaluatedColor::System(sys, env.system_colors.get(sys));
+        return EvaluatedColor::System(sys, rgba);
     }
     if let Some(css) = css
         && let Ok(parsed) = parse_inline_style(&format!("color: {css}"))
@@ -70,7 +104,7 @@ pub(crate) fn evaluated_color_from_parts(
     {
         let ctx = ColorEvalCtx {
             current_color: EvaluatedColor::from_rgba8(rgba),
-            system_colors: env.system_colors,
+            system_colors: effective_system_colors(env, used_color_scheme),
             used_color_scheme,
             calc: CalcContext {
                 root_font_size_px: inherited
@@ -127,6 +161,7 @@ pub(crate) fn reset_property_to_initial(
     inherited: &Inherited,
     env: &Environment,
     current_color: EvaluatedColor,
+    system_colors: SystemColorPalette,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
 ) {
@@ -252,12 +287,13 @@ pub(crate) fn reset_property_to_initial(
 
         // --- 文本与字体 ---
         P::Color => {
-            style.text.color = init.text.color;
+            // CSS Color 4：`color` 初始值为 `CanvasText`，按当前元素使用态配色方案解析。
+            let init_color = system_colors.canvas_text;
+            style.text.color = init_color;
             style.color_css = None;
             style.color_system = None;
             style.color_exact = None;
-            // 显式写入初始黑，确保后续 `currentColor` 读取重置后的颜色而非父色。
-            exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init.text.color));
+            exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(init_color));
         }
         P::FontFamily => style.text.font_family = init.text.font_family,
         P::FontSize => style.text.font_size = env.scaled_root_font_size(),
@@ -305,11 +341,10 @@ pub(crate) fn reset_property_to_initial(
         P::WhiteSpaceCollapse => style.text.white_space_collapse = init.text.white_space_collapse,
         P::WordBreak => style.text.word_break = init.text.word_break,
         P::OverflowWrap => style.text.overflow_wrap = init.text.overflow_wrap,
-        P::Hyphens | P::WebkitHyphens => style.text.hyphens = init.text.hyphens,
+        P::Hyphens => style.text.hyphens = init.text.hyphens,
         P::TabSize => style.text.tab_size = init.text.tab_size,
-        P::WebkitFontSmoothing | P::MozOsxFontSmoothing => {
-            style.text.font_smoothing = init.text.font_smoothing
-        }
+        P::WebkitFontSmoothing => style.text.font_smoothing = init.text.font_smoothing,
+        P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => {}
         P::WebkitLineClamp => style.text.line_clamp = init.text.line_clamp,
 
         // --- 绘制 ---
@@ -471,7 +506,7 @@ pub(crate) fn reset_property_to_initial(
                 Arc::make_mut(e).filter = None;
             }
         }
-        P::BackdropFilter | P::WebkitBackdropFilter => {
+        P::BackdropFilter => {
             if let Some(ref mut e) = style.effects {
                 Arc::make_mut(e).backdrop_filter = None;
             }

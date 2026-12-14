@@ -565,3 +565,65 @@ fn public_recursive_css_ast_types_survive_deep_trees_without_stack_overflow() {
     drop(mtok);
     drop(tok);
 }
+
+#[test]
+fn inline_tolerant_declaration_list_recovers_after_at_rule_blocks_only() {
+    use crate::parser::parse_inline_style_full_cascade;
+
+    // 1. 顶层 `@keyword ... { ... }` 块在配对外层 `}` 立即结束，后续合法声明完整恢复。
+    for (css, expected_props) in [
+        (
+            "@media { color: red; } background-color: green;",
+            vec!["background-color"],
+        ),
+        (
+            "@media (min-width: 1px) { a: 1 } background-color: green;",
+            vec!["background-color"],
+        ),
+        (
+            "@supports (display: flex) { color: red; } background-color: green;",
+            vec!["background-color"],
+        ),
+        (
+            "@layer foo { .a { color: red } } background-color: green;",
+            vec!["background-color"],
+        ),
+        (
+            "padding-top: 10px; @unknown { foo: { bar: 1 } } padding-bottom: 20px;",
+            vec!["padding-top", "padding-bottom"],
+        ),
+        (
+            "@foo bar; background-color: green;",
+            vec!["background-color"],
+        ),
+    ] {
+        let decls = parse_inline_style_full_cascade(css).expect(css);
+        let names: Vec<&str> = decls.iter().map(|d| d.property.as_str()).collect();
+        assert_eq!(names, expected_props, "inline `{css}`");
+    }
+
+    // 2. 非 `@` 语句中的 `{ ... }` 不会在 `}` 处提前切分，继续吞至 `;` 或 EOF。
+    for dropped in [
+        "foo { color: red; } background-color: green;",
+        "color: { red } background-color: green;",
+        ".a { color: red; } background-color: green;",
+        "&:hover { color: red; } background-color: green;",
+        "{ foo: bar } background-color: green;",
+    ] {
+        let decls = parse_inline_style_full_cascade(dropped).expect(dropped);
+        assert!(
+            decls.is_empty(),
+            "non-at-rule block must swallow trailing decl in `{dropped}`, got {decls:?}"
+        );
+    }
+
+    // 自定义属性保留原始 `{ ... }` 记号，不误拆后续声明。
+    let custom =
+        parse_inline_style_full_cascade("--x: { color: red; } background-color: green;").unwrap();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].property, "--x");
+    assert_eq!(
+        custom[0].raw_value,
+        "{ color: red; } background-color: green"
+    );
+}

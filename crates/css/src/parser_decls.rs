@@ -192,6 +192,13 @@ pub(crate) fn is_raw_decl_start(tokens: &[SpannedToken], mode: DeclListMode) -> 
     )
 }
 
+fn is_at_rule_start(tokens: &[SpannedToken]) -> bool {
+    tokens
+        .iter()
+        .find(|t| !matches!(t.token, CssToken::Whitespace))
+        .is_some_and(|t| matches!(t.token, CssToken::AtKeyword(_)))
+}
+
 pub(crate) fn parse_declaration_list(
     src: &str,
     tokens: &[SpannedToken],
@@ -200,6 +207,7 @@ pub(crate) fn parse_declaration_list(
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut stmt_is_raw = is_raw_decl_start(tokens, mode);
+    let mut stmt_is_at_rule = is_at_rule_start(tokens);
     let mut stmt_malformed = false;
     let mut stack: Vec<(DelimKind, usize)> = Vec::new();
     for idx in 0..=tokens.len() {
@@ -258,6 +266,20 @@ pub(crate) fn parse_declaration_list(
                     };
                     if stack.last().map(|(k, _)| *k) == Some(expected) {
                         stack.pop();
+                        // CSS Syntax 3：容错声明列表遇到顶层 `@keyword ... { ... }` 块时，
+                        // 配对外层 `}` 即结束该无效 at-rule 语句，确保紧随其后的合法声明正常恢复；
+                        // 非 `@` 语句仍继续吞至 `;` 或 EOF。
+                        if mode.is_tolerant_block()
+                            && stmt_is_at_rule
+                            && expected == DelimKind::Brace
+                            && stack.is_empty()
+                        {
+                            start = idx + 1;
+                            stmt_malformed = false;
+                            let rest = tokens.get(start..).unwrap_or(&[]);
+                            stmt_is_raw = is_raw_decl_start(rest, mode);
+                            stmt_is_at_rule = is_at_rule_start(rest);
+                        }
                     } else if mode.is_tolerant_block() {
                         // `FullCascade` 容错块按浏览器单声明容错语义丢弃含孤立闭括号的当前声明，
                         // 不中止同一块内其余合法声明或描述符。
@@ -277,7 +299,9 @@ pub(crate) fn parse_declaration_list(
         stmt_malformed = false;
         let raw_slice = &tokens[start..idx];
         start = idx + 1;
-        stmt_is_raw = is_raw_decl_start(tokens.get(start..).unwrap_or(&[]), mode);
+        let rest = tokens.get(start..).unwrap_or(&[]);
+        stmt_is_raw = is_raw_decl_start(rest, mode);
+        stmt_is_at_rule = is_at_rule_start(rest);
         if !stack.is_empty() {
             if !mode.is_tolerant_block() {
                 let open_offset = stack.last().expect("non-empty stack").1;

@@ -75,7 +75,7 @@ pub(crate) fn eval_single_image_fn(
     let mut prev_was_hint = false;
     for (rel_idx, arg) in stop_args.iter().enumerate() {
         let can_be_hint = rel_idx > 0 && rel_idx + 1 < stop_args.len() && !prev_was_hint;
-        if let Some((stop_txt, tmpl_opt, is_legacy)) =
+        if let Some((stop_txts, tmpl_opt, is_legacy)) =
             format_gradient_stop(arg, ctx, color_ctx, is_conic)
         {
             if !is_legacy {
@@ -83,11 +83,11 @@ pub(crate) fn eval_single_image_fn(
             }
             if let Some(t) = tmpl_opt {
                 has_cc_stop = true;
-                tmpl_stop_parts.push(t);
+                tmpl_stop_parts.extend(t);
             } else {
-                tmpl_stop_parts.push(stop_txt.clone());
+                tmpl_stop_parts.extend(stop_txts.iter().cloned());
             }
-            stop_parts.push(stop_txt);
+            stop_parts.extend(stop_txts);
             prev_was_hint = false;
         } else if can_be_hint && let Some(hint_txt) = format_gradient_hint(arg, ctx, is_conic) {
             tmpl_stop_parts.push(hint_txt.clone());
@@ -497,7 +497,7 @@ fn format_gradient_stop(
     ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     is_conic: bool,
-) -> Option<(String, Option<String>, bool)> {
+) -> Option<(Vec<String>, Option<Vec<String>>, bool)> {
     let items = match arg {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -512,14 +512,23 @@ fn format_gradient_stop(
     let color = eval_css_color(color_val, color_ctx)?;
     let color_tmpl = single_color_current_color_template(color_val, color_ctx);
     let is_legacy = color.is_legacy_srgb_serialization();
+    let color_css = color.to_css_string();
+    // CSS Images 4：双位置色标（`color pos1 pos2`）计算值展开为相邻同色双色标（`color pos1, color pos2`）。
+    if items.len() == 3 {
+        let p1 = format_gradient_stop_pos(&items[1], ctx, is_conic)?;
+        let p2 = format_gradient_stop_pos(&items[2], ctx, is_conic)?;
+        let out = vec![format!("{color_css} {p1}"), format!("{color_css} {p2}")];
+        let tmpl = color_tmpl.map(|ct| vec![format!("{ct} {p1}"), format!("{ct} {p2}")]);
+        return Some((out, tmpl, is_legacy));
+    }
     let mut pos_suffix = String::new();
-    for pos in &items[1..] {
+    if let Some(pos) = items.get(1) {
         let ptxt = format_gradient_stop_pos(pos, ctx, is_conic)?;
         pos_suffix.push(' ');
         pos_suffix.push_str(&ptxt);
     }
-    let out = format!("{}{pos_suffix}", color.to_css_string());
-    let tmpl = color_tmpl.map(|ct| format!("{ct}{pos_suffix}"));
+    let out = vec![format!("{color_css}{pos_suffix}")];
+    let tmpl = color_tmpl.map(|ct| vec![format!("{ct}{pos_suffix}")]);
     Some((out, tmpl, is_legacy))
 }
 

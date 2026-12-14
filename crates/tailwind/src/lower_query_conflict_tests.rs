@@ -637,7 +637,7 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
     assert_eq!(sh_tr.computed_value("grid-row-end"), "3");
     assert_eq!(sh_tr.computed_value("grid-column-end"), "4");
     assert_eq!(sh_tr.computed_value("grid-template-columns"), "200px");
-    assert_eq!(sh_tr.computed_value("grid-auto-flow"), "row dense");
+    assert_eq!(sh_tr.computed_value("grid-auto-flow"), "dense");
     assert_eq!(sh_tr.computed_value("animation-range-start"), "entry");
     assert_eq!(sh_tr.computed_value("animation-range-end"), "exit");
     assert_eq!(sh_tr.computed_value("mask-image"), "none");
@@ -660,6 +660,7 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
             "[animation-range:entry_0%_exit_100%]",
             "[animation-range-start:cover]",
         ],
+        ["[user-select:text]", "[-webkit-user-select:none]"],
     ] {
         let lowered = ds.lower_candidates(&pair).unwrap();
         assert!(
@@ -667,4 +668,38 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
             "expected shorthand/longhand conflict for {pair:?}"
         );
     }
+
+    // 4. Tailwind 供应商前缀成对工具类被规范属性覆写时，不会因枚举顺序被低优先级前缀反覆写。
+    let vendor_tr = resolve_lowered_classes(
+        &[
+            "select-none",
+            "[user-select:text]",
+            "hyphens-none",
+            "[hyphens:auto]",
+            "antialiased",
+            "[-webkit-font-smoothing:auto]",
+            "backdrop-blur-xs",
+            "[backdrop-filter:blur(8px)]",
+        ],
+        &Facts::standalone(
+            NodeFacts::new("div")
+                .with_class("select-none")
+                .with_class("[user-select:text]")
+                .with_class("hyphens-none")
+                .with_class("[hyphens:auto]")
+                .with_class("antialiased")
+                .with_class("[-webkit-font-smoothing:auto]")
+                .with_class("backdrop-blur-xs")
+                .with_class("[backdrop-filter:blur(8px)]"),
+        ),
+        &env,
+    );
+    assert_eq!(vendor_tr.computed_value("user-select"), "text");
+    assert_eq!(vendor_tr.computed_value("-webkit-user-select"), "text");
+    assert_eq!(vendor_tr.computed_value("hyphens"), "auto");
+    assert_eq!(vendor_tr.computed_value("-webkit-hyphens"), "");
+    assert_eq!(vendor_tr.computed_value("-webkit-font-smoothing"), "auto");
+    assert_eq!(vendor_tr.computed_value("-moz-osx-font-smoothing"), "");
+    assert_eq!(vendor_tr.computed_value("backdrop-filter"), "blur(8px)");
+    assert_eq!(vendor_tr.computed_value("-webkit-backdrop-filter"), "");
 }

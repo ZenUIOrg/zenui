@@ -938,4 +938,6 @@ mod resolve_values_and_invariants_tests;
 #[cfg(test)]
 mod resolve_var_attr_syntax_tests;
 #[cfg(test)]
+mod resolve_vendor_scheme_canon_tests;
+#[cfg(test)]
 mod tests;

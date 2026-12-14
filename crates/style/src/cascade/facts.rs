@@ -675,28 +675,28 @@ impl SystemColorPalette {
         }
     }
 
-    /// 深色高对比度默认系统色板。
+    /// 深色默认系统色板（对齐 Chrome 158 `color-scheme: dark` 系统色基线）。
     pub const fn dark() -> Self {
         Self {
-            canvas: ColorRgba::BLACK,
+            canvas: ColorRgba::new(18, 18, 18, 255),
             canvas_text: ColorRgba::WHITE,
             link_text: ColorRgba::new(158, 158, 255, 255),
             visited_text: ColorRgba::new(208, 173, 240, 255),
-            active_text: ColorRgba::new(255, 102, 102, 255),
-            button_face: ColorRgba::new(32, 32, 32, 255),
+            active_text: ColorRgba::new(255, 0, 0, 255),
+            button_face: ColorRgba::new(107, 107, 107, 255),
             button_text: ColorRgba::WHITE,
             button_border: ColorRgba::WHITE,
-            field: ColorRgba::BLACK,
+            field: ColorRgba::new(59, 59, 59, 255),
             field_text: ColorRgba::WHITE,
-            highlight: ColorRgba::new(26, 235, 255, 255),
-            highlight_text: ColorRgba::BLACK,
-            selected_item: ColorRgba::new(26, 235, 255, 255),
-            selected_item_text: ColorRgba::BLACK,
+            highlight: ColorRgba::new(25, 103, 210, 255),
+            highlight_text: ColorRgba::WHITE,
+            selected_item: ColorRgba::new(153, 200, 255, 255),
+            selected_item_text: ColorRgba::new(59, 59, 59, 255),
             mark: ColorRgba::new(255, 255, 0, 255),
             mark_text: ColorRgba::BLACK,
-            gray_text: ColorRgba::new(166, 166, 166, 255),
-            accent_color: ColorRgba::new(26, 235, 255, 255),
-            accent_color_text: ColorRgba::BLACK,
+            gray_text: ColorRgba::new(128, 128, 128, 255),
+            accent_color: ColorRgba::new(0, 117, 255, 255),
+            accent_color_text: ColorRgba::WHITE,
         }
     }
 

@@ -35,14 +35,15 @@ use super::resolve_inherit::reapply_current_color_expr;
 use super::resolve_reset::{
     apply_animation_duration_resolution, apply_border_style_width_zeroing, apply_forced_colors,
     apply_overflow_normalization, compute_used_color_scheme, copy_property_from_parent,
-    evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
+    effective_system_colors, evaluated_color_from_parts, is_default_root_color_context,
+    parent_evaluated_color, reset_property_to_initial,
 };
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
     StyleLayers,
 };
 use super::shorthand::{
-    ExpandedDecl, expand_shorthand_after_var, expand_to_physical, logical_to_physical,
+    ExpandedDecl, canonical_physical_prop, expand_shorthand_after_var, expand_to_physical,
     serialize_css_value_raw,
 };
 use super::types::{CascadeDirection, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
@@ -96,11 +97,15 @@ impl ResolveTrace {
         }
         match PropertyId::lookup_existing(property) {
             Some(PropertyId::Standard(std_prop)) => {
-                let target = if std_prop.is_logical() {
-                    logical_to_physical(std_prop, self.style.props.direction)
-                } else {
-                    std_prop
-                };
+                if matches!(
+                    std_prop,
+                    StandardProperty::WebkitHyphens
+                        | StandardProperty::WebkitBackdropFilter
+                        | StandardProperty::MozOsxFontSmoothing
+                ) {
+                    return String::new();
+                }
+                let target = canonical_physical_prop(std_prop, self.style.props.direction);
                 if target != std_prop
                     && let Some(entry) = self.properties.get(target.css_name())
                 {
@@ -344,7 +349,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         compute_used_color_scheme(inherited.color_scheme.as_deref(), env.color_scheme);
     let bootstrap_color_ctx = ColorEvalCtx {
         current_color: parent_evaluated_color(inherited, env, inherited_scheme),
-        system_colors: env.system_colors,
+        system_colors: effective_system_colors(env, inherited_scheme),
         used_color_scheme: inherited_scheme,
         calc: base_calc_ctx,
     };
@@ -399,10 +404,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
     }
     let used_color_scheme =
         compute_used_color_scheme(style.props.color_scheme.as_deref(), env.color_scheme);
+    let effective_palette = effective_system_colors(env, used_color_scheme);
     let parent_eval_color = parent_evaluated_color(inherited, env, used_color_scheme);
     let color_ctx_scheme = ColorEvalCtx {
         current_color: parent_eval_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: base_calc_ctx,
     };
@@ -425,7 +431,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     let color_ctx_for_font = ColorEvalCtx {
         current_color: parent_eval_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: font_size_ctx,
     };
@@ -543,7 +549,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     let color_ctx_post_fs = ColorEvalCtx {
         current_color: parent_eval_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: post_fs_calc_ctx,
     };
@@ -554,7 +560,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let line_height_ctx = post_fs_calc_ctx.with_percent_basis(style.text.font_size.to_f64_px());
     let color_ctx_for_lh = ColorEvalCtx {
         current_color: parent_eval_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: line_height_ctx,
     };
@@ -654,7 +660,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     };
     let color_ctx_self_color = ColorEvalCtx {
         current_color: parent_eval_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: elem_calc_ctx,
     };
@@ -679,12 +685,15 @@ pub(crate) fn resolve_layers_with_trace_inner(
             env,
             used_color_scheme,
         )
+    } else if is_default_root_color_context(facts, inherited, parent_style) {
+        style.text.color = effective_palette.canvas_text;
+        EvaluatedColor::from_rgba8(effective_palette.canvas_text)
     } else {
         parent_eval_color
     };
     let color_ctx_for_color = ColorEvalCtx {
         current_color: effective_parent_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: elem_calc_ctx,
     };
@@ -754,7 +763,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
     let color_ctx = ColorEvalCtx {
         current_color: resolved_color,
-        system_colors: env.system_colors,
+        system_colors: effective_palette,
         used_color_scheme,
         calc: elem_calc_ctx,
     };
@@ -1241,6 +1250,7 @@ fn eval_physical_slot(
                 inherited,
                 env,
                 color_ctx.current_color,
+                color_ctx.system_colors,
                 exact_colors,
                 current_color_props,
             );
@@ -1290,6 +1300,7 @@ fn eval_physical_slot(
                     inherited,
                     env,
                     color_ctx.current_color,
+                    color_ctx.system_colors,
                     exact_colors,
                     current_color_props,
                 );
@@ -1384,6 +1395,7 @@ fn eval_physical_slot(
                 inherited,
                 env,
                 color_ctx.current_color,
+                color_ctx.system_colors,
                 exact_colors,
                 current_color_props,
             );
@@ -1468,6 +1480,7 @@ fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) ->
     style.props.scrollbar_color = inherited.scrollbar_color;
     style.props.list_style_type = inherited.list_style_type.clone();
     style.props.list_style_position = inherited.list_style_position;
+    style.props.user_select = inherited.user_select;
     style.props.font_feature_settings = inherited.font_feature_settings.clone();
     style.props.font_variation_settings = inherited.font_variation_settings.clone();
     if let Some(leg) = inherited.legacy_justify_items {

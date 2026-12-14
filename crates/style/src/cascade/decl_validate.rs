@@ -996,7 +996,8 @@ pub(crate) fn is_valid_physical_longhand(
             ],
         ),
         P::TextOverflow => kw(v, &["clip", "ellipsis"]) || matches!(v, CssValue::String(_)),
-        P::Hyphens | P::WebkitHyphens => kw(v, &["none", "manual", "auto"]),
+        P::Hyphens => kw(v, &["none", "manual", "auto"]),
+        P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => false,
         P::WhiteSpaceCollapse => kw(
             v,
             &[
@@ -1071,7 +1072,6 @@ pub(crate) fn is_valid_physical_longhand(
         P::TextDecorationThickness => kw(v, &["auto", "from-font"]) || is_lp(v, false),
         P::TextUnderlineOffset => kw(v, &["auto"]) || is_lp(v, false),
         P::WebkitFontSmoothing => kw(v, &["auto", "antialiased", "subpixel-antialiased", "none"]),
-        P::MozOsxFontSmoothing => kw(v, &["auto", "grayscale"]),
         P::WebkitLineClamp => kw(v, &["none"]) || is_int(v, Some(1), raw_value),
         P::WebkitBoxOrient => kw(v, &["horizontal", "vertical", "inline-axis", "block-axis"]),
         P::UserSelect | P::WebkitUserSelect => kw(v, &["auto", "none", "text", "all"]),
@@ -1090,7 +1090,7 @@ pub(crate) fn is_valid_physical_longhand(
         }
         P::BoxShadow => is_valid_shadow_list(v, true),
         P::OutlineOffset => is_len(v, false),
-        P::Filter | P::BackdropFilter | P::WebkitBackdropFilter => is_valid_filter_list(v),
+        P::Filter | P::BackdropFilter => is_valid_filter_list(v),
         P::TransitionProperty => {
             if kw(v, &["none"]) {
                 return true;
@@ -1289,7 +1289,7 @@ pub(crate) fn canonical_display_value(
     use super::computed::DisplayVal;
     if let Some(single) = as_ident_lower(v) {
         return Some(match single.as_str() {
-            "block" => (DisplayVal::Block, "block"),
+            "block" | "flow" => (DisplayVal::Block, "block"),
             "inline" => (DisplayVal::Inline, "inline"),
             "inline-block" => (DisplayVal::InlineBlock, "inline-block"),
             "flow-root" | "-webkit-box" => (DisplayVal::FlowRoot, "flow-root"),
@@ -1310,6 +1310,8 @@ pub(crate) fn canonical_display_value(
             "table-column-group" => (DisplayVal::TableColumnGroup, "table-column-group"),
             "table-caption" => (DisplayVal::TableCaption, "table-caption"),
             "list-item" => (DisplayVal::ListItem, "list-item"),
+            "ruby" => (DisplayVal::Inline, "ruby"),
+            "ruby-text" => (DisplayVal::Inline, "ruby-text"),
             _ => return None,
         });
     }
@@ -1344,15 +1346,29 @@ pub(crate) fn canonical_display_value(
             | ("list-item", "block")
             | ("flow", "list-item")
             | ("list-item", "flow") => Some((DisplayVal::ListItem, "list-item")),
+            ("inline", "list-item") | ("list-item", "inline") => {
+                Some((DisplayVal::ListItem, "inline list-item"))
+            }
+            ("flow-root", "list-item") | ("list-item", "flow-root") => {
+                Some((DisplayVal::ListItem, "flow-root list-item"))
+            }
+            ("inline", "ruby") | ("ruby", "inline") => Some((DisplayVal::Inline, "ruby")),
+            ("block", "ruby") | ("ruby", "block") => Some((DisplayVal::Block, "block ruby")),
             _ => None,
         },
         [a, b, c] => {
             let mut set = [a.as_str(), b.as_str(), c.as_str()];
             set.sort_unstable();
-            if set == ["block", "flow", "list-item"] {
-                Some((DisplayVal::ListItem, "list-item"))
-            } else {
-                None
+            match set {
+                ["block", "flow", "list-item"] => Some((DisplayVal::ListItem, "list-item")),
+                ["flow", "inline", "list-item"] => Some((DisplayVal::ListItem, "inline list-item")),
+                ["block", "flow-root", "list-item"] => {
+                    Some((DisplayVal::ListItem, "flow-root list-item"))
+                }
+                ["flow-root", "inline", "list-item"] => {
+                    Some((DisplayVal::ListItem, "inline flow-root list-item"))
+                }
+                _ => None,
             }
         }
         _ => None,

@@ -780,7 +780,7 @@ fn flex_flow_grid_area_grid_template_grid_animation_range_and_mask_shorthands_ma
     assert_eq!(g_af_row.computed_value("grid-template-rows"), "none");
     assert_eq!(g_af_row.computed_value("grid-template-columns"), "subgrid");
     assert_eq!(g_af_row.computed_value("grid-auto-rows"), "40px");
-    assert_eq!(g_af_row.computed_value("grid-auto-flow"), "row dense");
+    assert_eq!(g_af_row.computed_value("grid-auto-flow"), "dense");
 
     for bad in [
         "(grid: auto-flow / auto-flow)",

@@ -403,7 +403,7 @@ pub(crate) fn expand_text_decoration(
         if let CssValue::Ident(s) = item {
             let lower = s.to_ascii_lowercase();
             match lower.as_str() {
-                "none" => {
+                "none" | "spelling-error" | "grammar-error" => {
                     if seen_line_none || !lines.is_empty() || line_run_closed {
                         return None;
                     }

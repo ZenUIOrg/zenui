@@ -252,14 +252,13 @@ pub(crate) fn format_computed_property_typed(
         P::WhiteSpaceCollapse => style.text.white_space_collapse.as_css_str().to_owned(),
         P::WordBreak => style.text.word_break.as_css_str().to_owned(),
         P::OverflowWrap => style.text.overflow_wrap.as_css_str().to_owned(),
-        P::Hyphens | P::WebkitHyphens => style.text.hyphens.as_css_str().to_owned(),
+        P::Hyphens => style.text.hyphens.as_css_str().to_owned(),
         P::TabSize => match style.text.tab_size {
             TabSizeVal::Number(f) => format_css_number(f.to_f64()),
             TabSizeVal::Px(px) => format_css_px(px.to_f64_px()),
         },
-        P::WebkitFontSmoothing | P::MozOsxFontSmoothing => {
-            style.text.font_smoothing.as_css_str().to_owned()
-        }
+        P::WebkitFontSmoothing => style.text.font_smoothing.as_css_str().to_owned(),
+        P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => String::new(),
         P::WebkitLineClamp => {
             if style.text.line_clamp == 0 {
                 "none".to_owned()
@@ -413,7 +412,7 @@ pub(crate) fn format_computed_property_typed(
             .and_then(|e| e.filter.as_deref())
             .unwrap_or("none")
             .to_owned(),
-        P::BackdropFilter | P::WebkitBackdropFilter => style
+        P::BackdropFilter => style
             .effects
             .as_ref()
             .and_then(|e| e.backdrop_filter.as_deref())
@@ -954,6 +953,8 @@ fn format_single_timing_fn(value: &CssValue, ctx: &CalcContext) -> String {
                 serialize_css_value_raw(value).to_ascii_lowercase()
             }
         }
+        CssValue::Ident(s) if s.eq_ignore_ascii_case("step-start") => "steps(1, start)".to_owned(),
+        CssValue::Ident(s) if s.eq_ignore_ascii_case("step-end") => "steps(1)".to_owned(),
         other => serialize_css_value_raw(other).to_ascii_lowercase(),
     }
 }

@@ -1022,14 +1022,16 @@ pub(crate) fn contains_rlh_unit(raw: &str) -> bool {
     })
 }
 
-/// 检测记号流中是否包含 `light-dark(` 函数调用。
+/// 检测记号流中是否包含依赖使用态 `color-scheme` 的表达式（`light-dark(` 或系统色关键字）。
 pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
     };
-    tokens.iter().any(
-        |t| matches!(&t.token, CssToken::Function(name) if name.eq_ignore_ascii_case("light-dark")),
-    )
+    tokens.iter().any(|t| match &t.token {
+        CssToken::Function(name) => name.eq_ignore_ascii_case("light-dark"),
+        CssToken::Ident(name) => zenui_css::value::SystemColor::from_css(name).is_some(),
+        _ => false,
+    })
 }
 
 /// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。

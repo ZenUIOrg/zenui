@@ -424,7 +424,7 @@ impl GridAutoFlowVal {
         match self {
             Self::Row => "row",
             Self::Column => "column",
-            Self::RowDense => "row dense",
+            Self::RowDense => "dense",
             Self::ColumnDense => "column dense",
         }
     }

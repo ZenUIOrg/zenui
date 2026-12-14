@@ -696,19 +696,33 @@ pub(super) fn is_valid_grid_tracks(
         return false;
     }
     if kw(&items[0], &["subgrid"]) {
-        return items[1..].iter().all(|item| {
-            is_valid_line_names_block(item)
-                || matches!(
-                    item,
-                    CssValue::Function { name, args }
-                        if name.eq_ignore_ascii_case("repeat")
-                            && args.len() == 2
-                            && (kw(&args[0], &["auto-fill"]) || is_int(&args[0], Some(1), None))
-                            && space_items(&args[1]).is_some_and(|sub| {
-                                !sub.is_empty() && sub.iter().all(is_valid_line_names_block)
-                            })
-                )
-        });
+        // CSS Grid 2：subgrid 行/列线名列表最多允许一个 `repeat(auto-fill, <line-names>+)`。
+        let mut auto_fill_count = 0usize;
+        for item in &items[1..] {
+            if is_valid_line_names_block(item) {
+                continue;
+            }
+            let CssValue::Function { name, args } = item else {
+                return false;
+            };
+            if !name.eq_ignore_ascii_case("repeat") || args.len() != 2 {
+                return false;
+            }
+            if kw(&args[0], &["auto-fill"]) {
+                auto_fill_count += 1;
+                if auto_fill_count > 1 {
+                    return false;
+                }
+            } else if !is_int(&args[0], Some(1), None) {
+                return false;
+            }
+            if !space_items(&args[1])
+                .is_some_and(|sub| !sub.is_empty() && sub.iter().all(is_valid_line_names_block))
+            {
+                return false;
+            }
+        }
+        return true;
     }
     let mut track_or_repeat = 0usize;
     let mut auto_repeat_count = 0usize;

@@ -37,8 +37,9 @@ use super::resolve_apply_eval::{
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
-    eval_text_indent, eval_text_shadow, eval_touch_action, extract_font_family_name,
-    is_generic_font_family, is_predefined_list_style_keyword,
+    eval_scroll_snap_align, eval_scrollbar_gutter, eval_text_indent, eval_text_shadow,
+    eval_touch_action, extract_font_family_name, is_generic_font_family,
+    is_predefined_list_style_keyword,
 };
 use super::resolve_current_color::scrollbar_color_template;
 use super::resolve_format::format_timing_fn;
@@ -463,7 +464,7 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::Hyphens | P::WebkitHyphens => {
+        P::Hyphens => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
@@ -522,21 +523,7 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: lower,
             }
         }
-        P::MozOsxFontSmoothing => {
-            let CssValue::Ident(s) = value else {
-                return Ok(None);
-            };
-            let lower = s.to_ascii_lowercase();
-            style.text.font_smoothing = match lower.as_str() {
-                "auto" => FontSmoothingVal::Auto,
-                "grayscale" => FontSmoothingVal::Antialiased,
-                _ => return Ok(None),
-            };
-            AppliedOutcome {
-                color: None,
-                css_text: lower,
-            }
-        }
+        P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => return Ok(None),
         P::WebkitLineClamp => {
             if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("none")) {
                 style.text.line_clamp = 0;
@@ -714,7 +701,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some(txt) = eval_background_or_mask_size(value, calc_ctx) else {
                 return Ok(None);
             };
-            style.paint.background_size = Some(Arc::from(txt.as_str()));
+            style.paint.background_size = (txt != "auto").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -773,7 +760,7 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
-        P::Filter | P::BackdropFilter | P::WebkitBackdropFilter => {
+        P::Filter | P::BackdropFilter => {
             let Some((txt, tmpl)) = eval_filter_list(value, calc_ctx, color_ctx) else {
                 return Ok(None);
             };
@@ -806,7 +793,13 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_will_change(value);
-            effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
+            if txt == "auto" {
+                if let Some(ref mut e) = style.effects {
+                    Arc::make_mut(e).will_change = None;
+                }
+            } else {
+                effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
+            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1021,18 +1014,17 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = eval_scroll_snap_type(value);
-            style.props.scroll_snap_type = Some(Arc::from(txt.as_str()));
+            style.props.scroll_snap_type = (txt != "none").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
             }
         }
         P::ScrollSnapAlign => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+            let Some(txt) = eval_scroll_snap_align(value) else {
                 return Ok(None);
-            }
-            let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            style.props.scroll_snap_align = Some(Arc::from(txt.as_str()));
+            };
+            style.props.scroll_snap_align = (txt != "none").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1042,7 +1034,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some(txt) = eval_touch_action(value) else {
                 return Ok(None);
             };
-            style.props.touch_action = Some(Arc::from(txt.as_str()));
+            style.props.touch_action = (txt != "auto").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1069,7 +1061,7 @@ pub(crate) fn apply_typography_and_effects(
                     }
                 }
             };
-            style.props.list_style_type = Some(Arc::from(txt.as_str()));
+            style.props.list_style_type = (txt != "disc").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1401,6 +1393,15 @@ pub(crate) fn apply_typography_and_effects(
                 css_text: txt,
             }
         }
+        P::ScrollbarGutter => {
+            let Some(txt) = eval_scrollbar_gutter(value) else {
+                return Ok(None);
+            };
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
         P::Appearance
         | P::BorderCollapse
         | P::BoxDecorationBreak
@@ -1415,7 +1416,6 @@ pub(crate) fn apply_typography_and_effects(
         | P::MaskMode
         | P::MaskOrigin
         | P::MaskType
-        | P::ScrollbarGutter
         | P::ScrollBehavior
         | P::ScrollSnapStop
         | P::TableLayout

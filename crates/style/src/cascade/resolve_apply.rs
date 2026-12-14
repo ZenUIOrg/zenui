@@ -574,7 +574,7 @@ pub(crate) fn apply_standard_longhand(
             let (val, canon) = match txt.as_str() {
                 "row" => (GridAutoFlowVal::Row, "row"),
                 "column" => (GridAutoFlowVal::Column, "column"),
-                "row dense" | "dense row" | "dense" => (GridAutoFlowVal::RowDense, "row dense"),
+                "row dense" | "dense row" | "dense" => (GridAutoFlowVal::RowDense, "dense"),
                 "column dense" | "dense column" => (GridAutoFlowVal::ColumnDense, "column dense"),
                 _ => return Ok(None),
             };

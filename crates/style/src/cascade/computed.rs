@@ -1018,6 +1018,8 @@ pub struct Inherited {
     pub list_style_type: Option<Arc<str>>,
     /// `list-style-position`
     pub list_style_position: ListStylePositionVal,
+    /// `user-select`
+    pub user_select: UserSelectVal,
     /// 沿树继承的自定义属性（未注册 `--*` 与 `inherits: true` 的 `@property`）。
     pub custom_props: Option<Arc<CustomProps>>,
     /// 父级非 sRGB `color` 的规范 CSS 文本（用于子元素全精度继承 `currentColor`）。
@@ -1129,6 +1131,7 @@ impl Inherited {
             scrollbar_color: props.scrollbar_color,
             list_style_type: props.list_style_type,
             list_style_position: props.list_style_position,
+            user_select: props.user_select,
             custom_props: None,
             color_css: None,
             color_system: None,
@@ -1340,6 +1343,7 @@ impl Inherited {
             scrollbar_color: parent.props.scrollbar_color,
             list_style_type: parent.props.list_style_type.clone(),
             list_style_position: parent.props.list_style_position,
+            user_select: parent.props.user_select,
             custom_props,
             color_css: parent.color_css.clone(),
             color_system: parent.color_system,

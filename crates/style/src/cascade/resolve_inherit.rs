@@ -12,7 +12,8 @@ use super::resolve_apply::apply_standard_longhand;
 use super::resolve_current_color::reparse_property_value;
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
-    evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
+    evaluated_color_from_parts, is_default_root_color_context, parent_evaluated_color,
+    reset_property_to_initial,
 };
 use super::types::{ForcedColorAdjust, ForcedColorsPref};
 
@@ -173,6 +174,15 @@ pub(crate) fn copy_property_from_parent(
                 );
                 return;
             }
+            if is_default_root_color_context(facts, inherited, parent_style) {
+                let root_color = color_ctx.system_colors.canvas_text;
+                style.text.color = root_color;
+                style.color_css = None;
+                style.color_system = None;
+                style.color_exact = None;
+                exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(root_color));
+                return;
+            }
             style.text.color = inherited.color;
             style.color_css = inherited.color_css.clone();
             style.color_system = inherited.color_system;
@@ -273,7 +283,7 @@ pub(crate) fn copy_property_from_parent(
             style.text.overflow_wrap = inherited.overflow_wrap;
             return;
         }
-        P::Hyphens | P::WebkitHyphens => {
+        P::Hyphens => {
             style.text.hyphens = inherited.hyphens;
             return;
         }
@@ -281,10 +291,15 @@ pub(crate) fn copy_property_from_parent(
             style.text.tab_size = inherited.tab_size;
             return;
         }
-        P::WebkitFontSmoothing | P::MozOsxFontSmoothing => {
+        P::WebkitFontSmoothing => {
             style.text.font_smoothing = inherited.font_smoothing;
             return;
         }
+        P::UserSelect | P::WebkitUserSelect => {
+            style.props.user_select = inherited.user_select;
+            return;
+        }
+        P::WebkitHyphens | P::MozOsxFontSmoothing | P::WebkitBackdropFilter => return,
         P::TextUnderlineOffset => {
             style.text.text_underline_offset = inherited.text_underline_offset;
             return;
@@ -417,6 +432,7 @@ pub(crate) fn copy_property_from_parent(
             inherited,
             env,
             current_color,
+            color_ctx.system_colors,
             exact_colors,
             current_color_props,
         );
@@ -725,7 +741,7 @@ pub(crate) fn copy_property_from_parent(
         P::Scale => copy_eff_opt(style, parent, |e| e.scale, |e, v| e.scale = v),
         P::Rotate => copy_eff_opt(style, parent, |e| e.rotate, |e, v| e.rotate = v),
         P::Filter => copy_eff_opt(style, parent, |e| e.filter.clone(), |e, v| e.filter = v),
-        P::BackdropFilter | P::WebkitBackdropFilter => copy_eff_opt(
+        P::BackdropFilter => copy_eff_opt(
             style,
             parent,
             |e| e.backdrop_filter.clone(),
@@ -839,7 +855,6 @@ pub(crate) fn copy_property_from_parent(
         ),
 
         // --- 节点属性 ---
-        P::UserSelect | P::WebkitUserSelect => style.props.user_select = parent.props.user_select,
         P::TouchAction => style.props.touch_action = parent.props.touch_action.clone(),
         P::Resize => style.props.resize = parent.props.resize,
         P::ScrollMarginTop => style.props.scroll_margin.top = parent.props.scroll_margin.top,
@@ -894,6 +909,9 @@ pub(crate) fn copy_property_from_parent(
         | P::TabSize
         | P::WebkitFontSmoothing
         | P::MozOsxFontSmoothing
+        | P::WebkitBackdropFilter
+        | P::UserSelect
+        | P::WebkitUserSelect
         | P::TextUnderlineOffset
         | P::Visibility
         | P::Cursor

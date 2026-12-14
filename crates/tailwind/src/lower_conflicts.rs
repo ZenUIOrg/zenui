@@ -452,6 +452,7 @@ fn expand_shorthand_conflict_slots(prop: &str) -> Option<&'static [&'static str]
             "grid-auto-flow",
         ],
         "animation-range" => &["animation-range-start", "animation-range-end"],
+        "-webkit-user-select" => &["user-select"],
         "mask" => &[
             "mask-image",
             "mask-position",

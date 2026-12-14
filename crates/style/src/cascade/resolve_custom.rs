@@ -1351,13 +1351,17 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(super) fn default_typed_color(&self, calc: CalcContext) -> ColorEvalCtx {
+        let used_color_scheme = super::resolve_reset::compute_used_color_scheme(
+            self.inherited.color_scheme.as_deref(),
+            self.env.color_scheme,
+        );
         ColorEvalCtx {
             current_color: EvaluatedColor::from_rgba8(self.inherited.color),
-            system_colors: self.env.system_colors,
-            used_color_scheme: super::resolve_reset::compute_used_color_scheme(
-                self.inherited.color_scheme.as_deref(),
-                self.env.color_scheme,
+            system_colors: super::resolve_reset::effective_system_colors(
+                self.env,
+                used_color_scheme,
             ),
+            used_color_scheme,
             calc,
         }
     }
@@ -1372,7 +1376,7 @@ impl<'a> CustomResolver<'a> {
         validate_syntax_value(syntax, raw, &calc, &color_ctx)
     }
 
-    /// `@property` `initial-value` 始终按初始配色方案（`ColorSchemePref::Light`）求值 `light-dark(...)`。
+    /// `@property` `initial-value` 始终按初始配色方案（`ColorSchemePref::Light`）求值 `light-dark(...)` 与系统色。
     pub(super) fn validate_typed_initial(
         &self,
         syntax: &PropertySyntax,
@@ -1381,7 +1385,10 @@ impl<'a> CustomResolver<'a> {
         let calc = self.default_typed_calc();
         let color_ctx = ColorEvalCtx {
             current_color: EvaluatedColor::from_rgba8(self.inherited.color),
-            system_colors: self.env.system_colors,
+            system_colors: super::resolve_reset::effective_system_colors(
+                self.env,
+                ColorSchemePref::Light,
+            ),
             used_color_scheme: ColorSchemePref::Light,
             calc,
         };

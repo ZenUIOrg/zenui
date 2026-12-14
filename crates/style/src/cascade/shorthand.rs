@@ -248,6 +248,17 @@ pub(crate) fn map_logical_longhand(
     }
 }
 
+/// 将逻辑长手及 CSS 遗留前缀别名映射到统一参与级联决胜的规范物理属性。
+pub(crate) fn canonical_physical_prop(
+    prop: StandardProperty,
+    dir: CascadeDirection,
+) -> StandardProperty {
+    match map_logical_longhand(prop, dir) {
+        StandardProperty::WebkitUserSelect => StandardProperty::UserSelect,
+        other => other,
+    }
+}
+
 /// 将任意标准声明按 `dir` 展开并映射为物理长手列表（供级联决胜使用）。
 pub(crate) fn expand_to_physical(
     prop: StandardProperty,
@@ -257,7 +268,7 @@ pub(crate) fn expand_to_physical(
 ) -> Vec<ExpandedDecl> {
     if !prop.is_shorthand() {
         return vec![ExpandedDecl::Direct {
-            target: map_logical_longhand(prop, dir),
+            target: canonical_physical_prop(prop, dir),
             value: value.clone(),
             raw_var_text: raw_var_text.map(str::to_owned),
         }];
@@ -369,7 +380,18 @@ pub(crate) fn shorthand_targets(
         P::All => StandardProperty::ALL
             .iter()
             .copied()
-            .filter(|p| !p.is_shorthand() && !p.is_logical() && *p != P::Direction)
+            .filter(|p| {
+                !p.is_shorthand()
+                    && !p.is_logical()
+                    && !matches!(
+                        *p,
+                        P::Direction
+                            | P::WebkitUserSelect
+                            | P::WebkitHyphens
+                            | P::WebkitBackdropFilter
+                            | P::MozOsxFontSmoothing
+                    )
+            })
             .collect(),
         P::Padding => vec![
             P::PaddingTop,

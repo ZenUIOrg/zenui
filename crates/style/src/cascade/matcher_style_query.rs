@@ -218,7 +218,7 @@ fn build_container_ctxs(
     );
     let color_ctx = ColorEvalCtx {
         current_color,
-        system_colors: env.system_colors,
+        system_colors: super::resolve_reset::effective_system_colors(env, used_scheme),
         used_color_scheme: used_scheme,
         calc,
     };
@@ -234,9 +234,17 @@ fn registered_initial_computed(
     if reg.syntax == PropertySyntax::Universal {
         return Some(iv.clone());
     }
-    // `@property` 的 `initial-value` 必须计算独立，`light-dark()` 固定在默认 `Light` 方案下求值，
+    // `@property` 的 `initial-value` 必须计算独立，`light-dark()` 与系统色固定在默认 `Light` 方案下求值，
     // 与 `resolve_custom::validate_typed_initial` 保持一致，避免深色容器误判初始值。
+    let initial_palette = if color_ctx.used_color_scheme == ColorSchemePref::Dark
+        && color_ctx.system_colors == super::facts::SystemColorPalette::dark()
+    {
+        super::facts::SystemColorPalette::light()
+    } else {
+        color_ctx.system_colors
+    };
     let initial_color_ctx = ColorEvalCtx {
+        system_colors: initial_palette,
         used_color_scheme: ColorSchemePref::Light,
         ..*color_ctx
     };
