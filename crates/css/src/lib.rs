@@ -19,6 +19,8 @@ mod at_rule_iter;
 mod at_rule_media;
 mod at_rule_supports;
 mod at_rule_tokens;
+#[cfg(test)]
+mod lexer_tests;
 mod named_colors;
 mod parser_decls;
 #[cfg(test)]

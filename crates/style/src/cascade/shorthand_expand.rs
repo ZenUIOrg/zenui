@@ -5,7 +5,7 @@ use zenui_css::value::{
 };
 
 use super::calc_eval::{EvalQty, eval_css_qty};
-use super::capability_calc::is_full_cascade_length_unit;
+use super::capability_calc::{calc_contains_percentage, is_full_cascade_length_unit};
 use super::color_eval::color_space_css_name;
 use super::decl_validate::dummy_calc_ctx;
 use super::property::StandardProperty;
@@ -986,14 +986,28 @@ pub(crate) fn expand_list_style(items: &[CssValue]) -> Option<Vec<(StandardPrope
 
 pub(crate) fn expand_columns(items: &[CssValue]) -> Option<Vec<(StandardProperty, CssValue)>> {
     use StandardProperty as P;
-    if items.is_empty() || items.len() > 2 {
+    // CSS Multicol 2：`<'column-width'> || <'column-count'> [ / <'column-height'> ]?`，
+    // 并始终将 `column-wrap` 重置为初始值 `auto`。
+    let mut slashes = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| matches!(v, CssValue::Delim('/')).then_some(i));
+    let (lhs_items, rhs_items) = if let Some(slash) = slashes.next() {
+        if slashes.next().is_some() {
+            return None;
+        }
+        (&items[..slash], Some(&items[slash + 1..]))
+    } else {
+        (items, None)
+    };
+    if lhs_items.is_empty() || lhs_items.len() > 2 {
         return None;
     }
     let mut width = CssValue::Ident("auto".to_owned());
     let mut count = CssValue::Ident("auto".to_owned());
     let mut seen_width = false;
     let mut seen_count = false;
-    for item in items {
+    for item in lhs_items {
         match item {
             CssValue::Number(n) if *n == 0.0 => {
                 if seen_width {
@@ -1021,12 +1035,12 @@ pub(crate) fn expand_columns(items: &[CssValue]) -> Option<Vec<(StandardProperty
                 seen_width = true;
                 width = item.clone();
             }
-            CssValue::Calc(_) => match calc_eval_kind(item) {
+            CssValue::Calc(expr) => match calc_eval_kind(item) {
                 Some(EvalQty::Number(_)) if !seen_count => {
                     seen_count = true;
                     count = item.clone();
                 }
-                Some(EvalQty::Px(_)) if !seen_width => {
+                Some(EvalQty::Px(_)) if !seen_width && !calc_contains_percentage(expr) => {
                     seen_width = true;
                     width = item.clone();
                 }
@@ -1036,10 +1050,38 @@ pub(crate) fn expand_columns(items: &[CssValue]) -> Option<Vec<(StandardProperty
             _ => return None,
         }
     }
+    let height = if let Some(rhs) = rhs_items {
+        let [rhs_item] = rhs else {
+            return None;
+        };
+        match rhs_item {
+            CssValue::Ident(s) if s.eq_ignore_ascii_case("auto") => {
+                CssValue::Ident("auto".to_owned())
+            }
+            CssValue::Number(n) if *n == 0.0 => CssValue::Dimension {
+                value: 0.0,
+                unit: Unit::Px,
+            },
+            CssValue::Dimension { value, unit }
+                if value.is_finite() && *value >= 0.0 && is_length_unit(unit) =>
+            {
+                rhs_item.clone()
+            }
+            CssValue::Calc(expr)
+                if !calc_contains_percentage(expr)
+                    && matches!(calc_eval_kind(rhs_item), Some(EvalQty::Px(_))) =>
+            {
+                rhs_item.clone()
+            }
+            _ => return None,
+        }
+    } else {
+        CssValue::Ident("auto".to_owned())
+    };
     Some(vec![
         (P::ColumnWidth, width),
         (P::ColumnCount, count),
-        (P::ColumnHeight, CssValue::Ident("auto".to_owned())),
+        (P::ColumnHeight, height),
         (P::ColumnWrap, CssValue::Ident("auto".to_owned())),
     ])
 }

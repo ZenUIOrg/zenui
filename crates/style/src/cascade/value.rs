@@ -1037,20 +1037,8 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     let clean = super::resolve_var::sanitize_css_nul(raw_value);
     let raw = clean.as_ref();
     let tokens = zenui_css::lexer::tokenize_tolerant(raw);
-    if tokens.is_empty() {
-        return String::new();
-    }
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace));
-    let Some(first) = start else {
-        return String::new();
-    };
-    let last = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, zenui_css::lexer::CssToken::Whitespace))
-        .unwrap_or(first);
-    zenui_css::lexer::normalize_token_slice(raw, &tokens[first..=last])
+    let trimmed = zenui_css::lexer::trim_ws_tokens(&tokens);
+    zenui_css::lexer::normalize_token_slice(raw, trimmed)
 }
 
 /// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。

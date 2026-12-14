@@ -853,24 +853,9 @@ pub(crate) fn split_var_args<'a>(
     if !matches!(inner[i].token, CssToken::Comma) {
         return None;
     }
-    // 跳过逗号后前导空白与闭合括号前尾部空白，与 Blink `var()` 回退解析一致：
-    // 仅含空白或注释的回退视作空串，非空回退起止于首尾非空白记号。
-    let mut fb_start = i + 1;
-    while fb_start < inner.len() && matches!(inner[fb_start].token, CssToken::Whitespace) {
-        fb_start += 1;
-    }
-    let mut fb_end = inner.len();
-    while fb_end > fb_start && matches!(inner[fb_end - 1].token, CssToken::Whitespace) {
-        fb_end -= 1;
-    }
-    let fb_slice = if fb_start < fb_end {
-        let start = inner[fb_start].span.offset;
-        let last = &inner[fb_end - 1];
-        let end = last.span.offset + last.span.len;
-        &src[start..end]
-    } else {
-        ""
-    };
+    // 跳过逗号后前导空白与闭合括号前尾部空白，同时保留 `Delim('\\')` 后的换行边界：
+    // 仅含空白或注释的回退视作空串，非空回退起止于安全记号边界。
+    let fb_slice = zenui_css::lexer::slice_trimmed_tokens(src, &inner[i + 1..]);
     Some((name.clone(), Some(fb_slice)))
 }
 

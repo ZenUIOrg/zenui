@@ -40,7 +40,7 @@ pub(crate) struct TreeIndex {
     type_pos: Vec<(usize, usize)>,
     /// 节点自身或任一祖先是否带有 `PseudoStateFlags::SCOPE`。
     has_scope_chain: Vec<bool>,
-    /// 节点自身或最近祖先声明非空 `lang`/`xml:lang` 的节点 ID（显式 `lang=""` 重置为 `None`）。
+    /// 节点自身或最近祖先声明非空 HTML `lang` 的节点 ID（显式 `lang=""` 重置为 `None`；无命名空间 HTML `xml:lang` 不参与 `:lang()`）。
     resolved_lang_node: Vec<Option<NodeId>>,
     /// 节点自身或最近祖先声明的 `NodeFacts.direction` / `dir` 方向提示。
     resolved_dir: Vec<Option<CascadeDirection>>,
@@ -73,7 +73,7 @@ fn single_node_dir(facts: &NodeFacts) -> Option<CascadeDirection> {
 }
 
 fn single_node_lang_attr(facts: &NodeFacts) -> Option<&str> {
-    facts.attr("lang").or_else(|| facts.attr("xml:lang"))
+    facts.attr("lang")
 }
 
 impl TreeIndex {

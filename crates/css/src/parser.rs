@@ -1300,15 +1300,7 @@ pub(crate) fn take_prelude_and_block<'a>(
 }
 
 pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    &tokens[start..end]
+    crate::lexer::trim_ws_tokens(tokens)
 }
 
 pub(crate) fn skip_ws_and_semis(tokens: &[SpannedToken], pos: &mut usize) {

@@ -909,6 +909,8 @@ mod resolve_edge_extra_tests;
 #[cfg(test)]
 mod resolve_edge_tests;
 #[cfg(test)]
+mod resolve_escape_hwb_columns_lang_tests;
+#[cfg(test)]
 mod resolve_hardening_parity_tests;
 #[cfg(test)]
 mod resolve_ident_attr_revert_tests;

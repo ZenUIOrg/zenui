@@ -376,9 +376,20 @@ fn fmt_opt_channel(v: Option<f64>) -> String {
 
 fn fmt_opt_pct_channel(v: Option<f64>) -> String {
     match v {
+        Some(x) if x.is_infinite() => {
+            if x.is_sign_positive() {
+                "calc(infinity * 1%)".to_owned()
+            } else {
+                "calc(-infinity * 1%)".to_owned()
+            }
+        }
         Some(x) => format!("{}%", fmt_color_float(x)),
         None => "none".to_owned(),
     }
+}
+
+pub(crate) fn sanitize_nan(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v }
 }
 
 pub(crate) fn sanitize_bounded(v: f64, lo: f64, hi: f64) -> f64 {
@@ -1210,6 +1221,8 @@ fn lab_to_xyz_d65(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 
 pub(crate) fn hsl_to_srgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
     let h = normalize_hue(h);
+    let s = sanitize_nan(s);
+    let l = sanitize_nan(l);
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
     let m = l - c / 2.0;
@@ -1253,13 +1266,42 @@ pub(crate) fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
 }
 
 pub(crate) fn hwb_to_srgb(h: f64, w: f64, bk: f64) -> (f64, f64, f64) {
+    let w = sanitize_nan(w);
+    let bk = sanitize_nan(bk);
+    if w == f64::INFINITY || bk == f64::INFINITY {
+        let gray = match (w == f64::INFINITY, bk == f64::INFINITY) {
+            (true, true) => 0.5,
+            (true, false) if bk == f64::NEG_INFINITY => f64::INFINITY,
+            (true, false) => 1.0,
+            (false, true) if w == f64::NEG_INFINITY => f64::NEG_INFINITY,
+            (false, true) => 0.0,
+            (false, false) => unreachable!(),
+        };
+        return (gray, gray, gray);
+    }
     if w + bk >= 1.0 {
         let gray = w / (w + bk);
         return (gray, gray, gray);
     }
     let (r, g, b) = hsl_to_srgb(h, 1.0, 0.5);
-    let factor = 1.0 - w - bk;
-    (r * factor + w, g * factor + w, b * factor + w)
+    let blend = |c: f64| -> f64 {
+        if c == 0.0 {
+            w
+        } else if c == 1.0 {
+            1.0 - bk
+        } else if w == f64::NEG_INFINITY && bk == f64::NEG_INFINITY {
+            if c > 0.5 {
+                f64::INFINITY
+            } else if c < 0.5 {
+                f64::NEG_INFINITY
+            } else {
+                0.5
+            }
+        } else {
+            c * (1.0 - bk) + (1.0 - c) * w
+        }
+    };
+    (blend(r), blend(g), blend(b))
 }
 
 pub(crate) fn srgb_to_hwb(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {

@@ -917,3 +917,96 @@ fn container_unknown_boolean_emits_general_enclosed_and_eof_backslash_comment_su
         assert_eq!(declarations[0].raw_value, want_raw, "case `{css:?}`");
     }
 }
+
+#[test]
+fn backslash_newline_boundaries_survive_eof_recovery_supports_style_and_lowered_parsers() {
+    use crate::at_rule::{SupportsCondition, parse_supports_condition};
+    use crate::parser::{
+        parse_property_descriptors_full_cascade, parse_single_lowered_declaration,
+        recover_declaration_value_eof,
+    };
+
+    // 1. `recover_declaration_value_eof` 在未闭合注释场景下保留 `\<newline>` 边界并剥离后续多余空格。
+    for (raw, want) in [
+        ("foo\\\n/* unclosed", "foo\\\n"),
+        ("foo\\\n   /* unclosed", "foo\\\n"),
+        ("foo\\\r\n/* unclosed", "foo\\\r\n"),
+    ] {
+        assert_eq!(recover_declaration_value_eof(raw), want, "raw `{raw:?}`");
+    }
+
+    // 2. `@supports` 声明与 `selector(...)` 保留 `\<newline>`（不折叠为 EOF 转义）。
+    for (query, want) in [
+        ("(animation-name: foo\\\n)", "foo\\\n"),
+        ("(animation-name: foo\\\n/*c*/)", "foo\\\n"),
+    ] {
+        let cond = parse_supports_condition(query, SelectorProfile::FullCascade).unwrap();
+        assert_eq!(
+            cond,
+            SupportsCondition::Declaration {
+                property: "animation-name".to_owned(),
+                value: want.to_owned(),
+            },
+            "supports `{query:?}`"
+        );
+    }
+    for (query, want_sel) in [
+        ("selector(.foo\\\n)", ".foo\\\n"),
+        ("selector(#foo\\\n)", "#foo\\\n"),
+    ] {
+        let cond = parse_supports_condition(query, SelectorProfile::FullCascade).unwrap();
+        assert_eq!(
+            cond,
+            SupportsCondition::Selector(want_sel.to_owned()),
+            "supports selector `{query:?}`"
+        );
+    }
+
+    // 3. `@container style(...)` 保留 `foo\\\n` 原文（含注释与 `!important` 剥离后）。
+    for query in [
+        "style(--a: foo\\\n)",
+        "style(--a: foo\\\n/*c*/)",
+        "style(--a: foo\\\n !important)",
+    ] {
+        let cq = parse_container_query(query, SelectorProfile::FullCascade).unwrap();
+        let Some(ContainerCondition::Feature(ContainerFeature::Style(StyleCondition::Feature(
+            StyleFeature::CustomProp {
+                value: Some(raw), ..
+            },
+        )))) = &cq.condition
+        else {
+            panic!("expected CustomProp style feature for `{query:?}`");
+        };
+        assert_eq!(raw, "foo\\\n", "style query `{query:?}`");
+    }
+
+    // 4. 样式表、结构化下沉声明与 `@property initial-value` 同步保留 `foo\\\n`。
+    for css in [
+        "#e { --a: foo\\\n/*c*/; }",
+        "#e { --a: foo\\\n !important; }",
+        "#e { --a: foo\\\n/* unclosed",
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).unwrap();
+        let ParsedRule::Style { declarations, .. } = &sheet.rules[0] else {
+            panic!("expected style rule for `{css:?}`");
+        };
+        assert_eq!(declarations[0].raw_value, "foo\\\n", "sheet `{css:?}`");
+    }
+
+    let lowered = parse_single_lowered_declaration("--a", "foo\\\n/*c*/", false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lowered.raw_value, "foo\\\n");
+
+    let prop_desc = parse_property_descriptors_full_cascade(
+        "--a",
+        &[
+            ("syntax".to_owned(), "\"<custom-ident>\"".to_owned()),
+            ("inherits".to_owned(), "false".to_owned()),
+            ("initial-value".to_owned(), "foo\\\n/*c*/".to_owned()),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(prop_desc.initial_value.as_deref(), Some("foo\\\n"));
+}

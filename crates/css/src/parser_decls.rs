@@ -528,33 +528,16 @@ fn assemble_eof_recovered_value(
         if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
             crate::at_rule::render_tokens_raw(value_tokens)
         } else {
-            // 若原始片段末尾有效记号是 `Delim('\\')`（其后可能跟一个或多个被注释切开的空白记号，
-            // 如 `var(--missing, foo\\\n/*c*/ `），必须保留紧随 `\` 后的首枚空白记号，
-            // 防止直接拼接合成闭合定界符 `suffix` 时把 `)` / `]` / `}` 误转义。
-            let last_non_ws = orig_tokens
-                .iter()
-                .rposition(|t| !matches!(t.token, CssToken::Whitespace));
-            let mut s = if let Some(idx) = last_non_ws
-                && matches!(orig_tokens[idx].token, CssToken::Delim('\\'))
-            {
-                let start = orig_tokens
-                    .iter()
-                    .position(|t| !matches!(t.token, CssToken::Whitespace))
-                    .unwrap_or(0);
-                if matches!(
-                    orig_tokens.get(idx + 1).map(|t| &t.token),
-                    Some(CssToken::Whitespace)
-                ) {
-                    crate::lexer::normalize_token_slice(src, &orig_tokens[start..=idx + 1])
-                } else {
-                    let mut out =
-                        crate::lexer::normalize_token_slice(src, &orig_tokens[start..=idx]);
-                    out.push('\n');
-                    out
-                }
-            } else {
-                slice_source(src, orig_tokens)
-            };
+            let trimmed = trim_ws(orig_tokens);
+            let mut s = crate::lexer::normalize_token_slice(src, trimmed);
+            // 防御性兜底：若 `orig_tokens` 末尾恰好为裸 `Delim('\\')`（无紧随换行空白），
+            // 补一枚 `\n` 防止直接拼接合成闭合定界符 `suffix` 时把 `)` / `]` / `}` 误转义。
+            if matches!(
+                trimmed.last().map(|t| &t.token),
+                Some(CssToken::Delim('\\'))
+            ) {
+                s.push('\n');
+            }
             s.push_str(suffix);
             s
         }

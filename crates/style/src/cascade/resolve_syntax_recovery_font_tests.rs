@@ -1276,13 +1276,9 @@ fn container_unknown_boolean_feature_poisons_or_branches_matching_chrome_158() {
 fn eof_backslash_newline_comment_and_theme_vars_eof_recovery_match_chrome_158() {
     let base_env = Environment::full_cascade();
 
-    // 1. 样式表 EOF 闭合：\<newline>/*c*/ 后跟尾随空白不转义合成闭界符。
+    // 1. 样式表 EOF 闭合：\<newline>/*c*/ 后跟尾随空白保留 `\` 与换行定界（不转义合成闭界符，亦不坍缩为 EOF 转义 `U+FFFD`）。
     for (css, prop, want) in [
-        (
-            ".e { --x: var(--missing, foo\\\n/*c*/ ",
-            "--x",
-            "foo\u{FFFD}",
-        ),
+        (".e { --x: var(--missing, foo\\\n/*c*/ ", "--x", "foo\\\n"),
         (".e { --a: (foo\\\n/*c*/ ", "--a", "(foo\\\n)"),
         (".e { --a: [foo\\\n/*c*/ ", "--a", "[foo\\\n]"),
         (".e { --a: {foo\\\n/*c*/ ", "--a", "{foo\\\n}"),

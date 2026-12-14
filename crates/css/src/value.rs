@@ -732,15 +732,7 @@ pub fn named_color_by_index(index: u8) -> Option<(&'static str, [u8; 4])> {
 }
 
 pub(crate) fn trim_ws(tokens: &[SpannedToken]) -> &[SpannedToken] {
-    let start = tokens
-        .iter()
-        .position(|t| !matches!(t.token, CssToken::Whitespace))
-        .unwrap_or(tokens.len());
-    let end = tokens
-        .iter()
-        .rposition(|t| !matches!(t.token, CssToken::Whitespace))
-        .map_or(start, |i| i + 1);
-    &tokens[start..end]
+    crate::lexer::trim_ws_tokens(tokens)
 }
 
 pub(crate) fn split_top_level_commas(

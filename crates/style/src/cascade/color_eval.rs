@@ -12,7 +12,7 @@ use super::calc_eval::{CalcContext, EvalQty, eval_calc_expr, eval_css_qty};
 pub(crate) use super::color_spaces::{EvalColorSpace, EvaluatedColor, color_space_css_name};
 use super::color_spaces::{
     from_space_components, hsl_to_srgb, hwb_to_srgb, interpolate_hue, normalize_hue,
-    sanitize_bounded, sanitize_non_neg, to_space_components,
+    sanitize_bounded, sanitize_nan, sanitize_non_neg, to_space_components,
 };
 use super::facts::SystemColorPalette;
 use super::types::{ColorRgba, ColorSchemePref};
@@ -139,8 +139,8 @@ fn eval_color_function(
                 return None;
             }
             let l = eval_percent_or_number(ch[0], 1.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 1.0));
-            let a = eval_percent_or_number(ch[1], 0.4, ctx)?;
-            let b = eval_percent_or_number(ch[2], 0.4, ctx)?;
+            let a = eval_percent_or_number(ch[1], 0.4, ctx)?.map(sanitize_nan);
+            let b = eval_percent_or_number(ch[2], 0.4, ctx)?.map(sanitize_nan);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Oklab,
@@ -170,8 +170,8 @@ fn eval_color_function(
             }
             let l =
                 eval_percent_or_number(ch[0], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
-            let a = eval_percent_or_number(ch[1], 125.0, ctx)?;
-            let b = eval_percent_or_number(ch[2], 125.0, ctx)?;
+            let a = eval_percent_or_number(ch[1], 125.0, ctx)?.map(sanitize_nan);
+            let b = eval_percent_or_number(ch[2], 125.0, ctx)?.map(sanitize_nan);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Lab,
@@ -201,10 +201,10 @@ fn eval_color_function(
                 return None;
             }
             let h = eval_angle_deg(ch[0], ctx)?.map(normalize_hue);
-            let w =
-                eval_percent_or_number(ch[1], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
-            let bk =
-                eval_percent_or_number(ch[2], 100.0, ctx)?.map(|v| sanitize_bounded(v, 0.0, 100.0));
+            // CSS Color 4：非相对 `hwb()` 仅钳制负白度/黑度至 `0%`，不提前上限截断至 `100%`，
+            // 以保留 `W + B >= 100%` 时的精确比例 `W / (W + B)` 与含 `none` 通道时的字面值。
+            let w = eval_percent_or_number(ch[1], 100.0, ctx)?.map(sanitize_non_neg);
+            let bk = eval_percent_or_number(ch[2], 100.0, ctx)?.map(sanitize_non_neg);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::Hwb,
@@ -221,9 +221,9 @@ fn eval_color_function(
                 return None;
             };
             let space = parse_color_fn_space(space_name)?;
-            let c1 = eval_percent_or_number(ch[1], 1.0, ctx)?;
-            let c2 = eval_percent_or_number(ch[2], 1.0, ctx)?;
-            let c3 = eval_percent_or_number(ch[3], 1.0, ctx)?;
+            let c1 = eval_percent_or_number(ch[1], 1.0, ctx)?.map(sanitize_nan);
+            let c2 = eval_percent_or_number(ch[2], 1.0, ctx)?.map(sanitize_nan);
+            let c3 = eval_percent_or_number(ch[3], 1.0, ctx)?.map(sanitize_nan);
             let alpha = eval_alpha_opt(alpha_val, ctx)?;
             Some(EvaluatedColor::Color {
                 space: EvalColorSpace::from_css_space(space),
@@ -607,16 +607,16 @@ fn eval_relative_rgb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
-    // CSS Color 5: 相对 `rgb()` 允许超 sRGB 色域浮点通道，不钳制到 `[0, 1]`。
+    // CSS Color 5: 相对 `rgb()` 允许超 sRGB 色域浮点通道，不钳制到 `[0, 1]`（仅将 `NaN` 归一为 `0`）。
     let r = bindings
         .eval_channel(ch[0], 255.0, false, ctx)?
-        .map(|v| v / 255.0);
+        .map(|v| sanitize_nan(v) / 255.0);
     let g = bindings
         .eval_channel(ch[1], 255.0, false, ctx)?
-        .map(|v| v / 255.0);
+        .map(|v| sanitize_nan(v) / 255.0);
     let b = bindings
         .eval_channel(ch[2], 255.0, false, ctx)?
-        .map(|v| v / 255.0);
+        .map(|v| sanitize_nan(v) / 255.0);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Srgb,
@@ -640,12 +640,16 @@ fn eval_relative_hsl(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
-    // CSS Color 5: 相对 `hsl()` 保留超 sRGB 宽色域通道（不钳制 `s`/`l` 到 `[0, 100]`）。
+    // CSS Color 5: 相对 `hsl()` 保留超 sRGB 宽色域通道（不钳制 `s`/`l` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
     let h = bindings
         .eval_channel(ch[0], 360.0, true, ctx)?
         .map(normalize_hue);
-    let s = bindings.eval_channel(ch[1], 100.0, false, ctx)?;
-    let l = bindings.eval_channel(ch[2], 100.0, false, ctx)?;
+    let s = bindings
+        .eval_channel(ch[1], 100.0, false, ctx)?
+        .map(sanitize_nan);
+    let l = bindings
+        .eval_channel(ch[2], 100.0, false, ctx)?
+        .map(sanitize_nan);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     if h.is_none() || s.is_none() || l.is_none() || alpha.is_none() {
         return Some(EvaluatedColor::Color {
@@ -681,12 +685,16 @@ fn eval_relative_hwb(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     if ch.len() != 3 {
         return None;
     }
-    // CSS Color 5: 相对 `hwb()` 保留超 sRGB 宽色域通道（不钳制 `w`/`b` 到 `[0, 100]`）。
+    // CSS Color 5: 相对 `hwb()` 保留超 sRGB 宽色域通道（不钳制 `w`/`b` 到 `[0, 100]`，仅将 `NaN` 归一为 `0`）。
     let h = bindings
         .eval_channel(ch[0], 360.0, true, ctx)?
         .map(normalize_hue);
-    let w = bindings.eval_channel(ch[1], 100.0, false, ctx)?;
-    let bk = bindings.eval_channel(ch[2], 100.0, false, ctx)?;
+    let w = bindings
+        .eval_channel(ch[1], 100.0, false, ctx)?
+        .map(sanitize_nan);
+    let bk = bindings
+        .eval_channel(ch[2], 100.0, false, ctx)?
+        .map(sanitize_nan);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     if h.is_none() || w.is_none() || bk.is_none() || alpha.is_none() {
         return Some(EvaluatedColor::Color {
@@ -725,8 +733,12 @@ fn eval_relative_oklab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluat
     let l = bindings
         .eval_channel(ch[0], 1.0, false, ctx)?
         .map(|v| sanitize_bounded(v, 0.0, 1.0));
-    let a = bindings.eval_channel(ch[1], 0.4, false, ctx)?;
-    let b = bindings.eval_channel(ch[2], 0.4, false, ctx)?;
+    let a = bindings
+        .eval_channel(ch[1], 0.4, false, ctx)?
+        .map(sanitize_nan);
+    let b = bindings
+        .eval_channel(ch[2], 0.4, false, ctx)?
+        .map(sanitize_nan);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Oklab,
@@ -785,8 +797,12 @@ fn eval_relative_lab(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Evaluated
     let l = bindings
         .eval_channel(ch[0], 100.0, false, ctx)?
         .map(|v| sanitize_bounded(v, 0.0, 100.0));
-    let a = bindings.eval_channel(ch[1], 125.0, false, ctx)?;
-    let b = bindings.eval_channel(ch[2], 125.0, false, ctx)?;
+    let a = bindings
+        .eval_channel(ch[1], 125.0, false, ctx)?
+        .map(sanitize_nan);
+    let b = bindings
+        .eval_channel(ch[2], 125.0, false, ctx)?
+        .map(sanitize_nan);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::Lab,
@@ -850,9 +866,15 @@ fn eval_relative_color_fn(rest: &[&CssValue], ctx: &ColorEvalCtx) -> Option<Eval
     if ch.len() != 3 {
         return None;
     }
-    let c0 = bindings.eval_channel(ch[0], 1.0, false, ctx)?;
-    let c1 = bindings.eval_channel(ch[1], 1.0, false, ctx)?;
-    let c2 = bindings.eval_channel(ch[2], 1.0, false, ctx)?;
+    let c0 = bindings
+        .eval_channel(ch[0], 1.0, false, ctx)?
+        .map(sanitize_nan);
+    let c1 = bindings
+        .eval_channel(ch[1], 1.0, false, ctx)?
+        .map(sanitize_nan);
+    let c2 = bindings
+        .eval_channel(ch[2], 1.0, false, ctx)?
+        .map(sanitize_nan);
     let alpha = bindings.eval_alpha(alpha_val, ctx)?;
     Some(EvaluatedColor::Color {
         space: EvalColorSpace::from_css_space(space),

@@ -227,31 +227,21 @@ pub(crate) fn parse_attr_header<'a>(
         if !matches!(inner[i].token, CssToken::Comma) {
             return None;
         }
-        // 剥离逗号后的前导空白与闭合括号前的尾部空白，并独立记录是否存在尾部空白记号供污点判定使用。
-        let mut fb_start_idx = i + 1;
-        while fb_start_idx < inner.len()
-            && matches!(inner[fb_start_idx].token, CssToken::Whitespace)
-        {
-            fb_start_idx += 1;
-        }
-        let mut fb_end_idx = inner.len();
-        while fb_end_idx > fb_start_idx
-            && matches!(inner[fb_end_idx - 1].token, CssToken::Whitespace)
-        {
-            fb_end_idx -= 1;
-        }
-        let fb = if fb_start_idx < fb_end_idx {
-            let start = inner[fb_start_idx].span.offset;
-            let last = &inner[fb_end_idx - 1];
-            let end = last.span.offset + last.span.len;
-            AttrFallback {
-                text: &src[start..end],
-                has_trailing_ws_after_token: fb_end_idx < inner.len(),
-            }
-        } else {
+        // 剥离逗号后的前导空白与闭合括号前的尾部空白（保留 `Delim('\\')` 后的换行边界），
+        // 并独立记录首个非空白记号之后是否存在尾部空白记号供污点判定使用。
+        let fb_raw_tokens = &inner[i + 1..];
+        let fb_trimmed = zenui_css::lexer::trim_ws_tokens(fb_raw_tokens);
+        let fb = if fb_trimmed.is_empty() {
             AttrFallback {
                 text: "",
                 has_trailing_ws_after_token: false,
+            }
+        } else {
+            AttrFallback {
+                text: zenui_css::lexer::slice_trimmed_tokens(src, fb_raw_tokens),
+                has_trailing_ws_after_token: fb_raw_tokens
+                    .last()
+                    .is_some_and(|t| matches!(t.token, CssToken::Whitespace)),
             }
         };
         Some(fb)

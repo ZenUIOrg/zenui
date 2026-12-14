@@ -537,4 +537,16 @@ fn escaped_trailing_space_preserved_across_tailwind_lower_and_capability_checks(
         ds.lower_candidates_checked(&[r"[@supports_(--\_:1)]:p-4"], CapabilityMatrix::CURRENT)
             .is_ok()
     );
+
+    // 5. Tailwind `[columns:2/100px]` 下沉至 `FULL_CASCADE` 正常展开 `column-count` / `column-height` 并重置 `column-wrap`。
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let tr = resolve_lowered_classes(
+        &["[columns:2/100px]"],
+        &Facts::standalone(NodeFacts::new("div").with_class("[columns:2/100px]")),
+        &env,
+    );
+    assert_eq!(tr.computed_value("column-count"), "2");
+    assert_eq!(tr.computed_value("column-width"), "auto");
+    assert_eq!(tr.computed_value("column-height"), "100px");
+    assert_eq!(tr.computed_value("column-wrap"), "auto");
 }

@@ -794,7 +794,7 @@ fn ancestor_chain_has_scope(tree: &ElementTree, node_id: NodeId) -> bool {
 }
 
 fn node_lang_attr(node: &NodeFacts) -> Option<&str> {
-    node.attr("lang").or_else(|| node.attr("xml:lang"))
+    node.attr("lang")
 }
 
 fn resolve_single_node_lang(node: &NodeFacts) -> Option<&str> {
@@ -806,8 +806,8 @@ fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&str> {
     tree.node(lang_node).and_then(node_lang_attr)
 }
 
-/// 校验元素 `lang` / `xml:lang` 属性值是否满足 RFC 4647 子标签语法（`1*8ALPHA *("-" 1*8ALPHANUM)`），
-/// 与 Chrome 158 `:lang()` 匹配边界保持一致。
+/// 校验元素 HTML `lang` 属性值是否满足 RFC 4647 子标签语法（`1*8ALPHA *("-" 1*8ALPHANUM)`），
+/// 与 Chrome 158 `:lang()` 匹配边界保持一致（无命名空间 HTML `xml:lang` 不参与 `:lang()`）。
 fn is_valid_rfc4647_lang_tag(lang: &str) -> bool {
     let mut subs = lang.split('-');
     let Some(first) = subs.next() else {
