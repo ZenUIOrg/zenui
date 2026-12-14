@@ -12,8 +12,7 @@ use super::resolve_apply::apply_standard_longhand;
 use super::resolve_current_color::reparse_property_value;
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
-    evaluated_color_from_parts, is_default_root_color_context, parent_evaluated_color,
-    reset_property_to_initial,
+    evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
 };
 use super::types::{ForcedColorAdjust, ForcedColorsPref};
 
@@ -172,15 +171,6 @@ pub(crate) fn copy_property_from_parent(
                         used_color_scheme,
                     ),
                 );
-                return;
-            }
-            if is_default_root_color_context(facts, inherited, parent_style) {
-                let root_color = color_ctx.system_colors.canvas_text;
-                style.text.color = root_color;
-                style.color_css = None;
-                style.color_system = None;
-                style.color_exact = None;
-                exact_colors.insert(P::Color, EvaluatedColor::from_rgba8(root_color));
                 return;
             }
             style.text.color = inherited.color;
@@ -468,12 +458,19 @@ pub(crate) fn copy_property_from_parent(
         P::PaddingRight => style.layout.padding.right = parent.layout.padding.right,
         P::PaddingBottom => style.layout.padding.bottom = parent.layout.padding.bottom,
         P::PaddingLeft => style.layout.padding.left = parent.layout.padding.left,
-        P::BorderTopWidth => style.layout.border_width.top = parent.layout.border_width.top,
-        P::BorderRightWidth => style.layout.border_width.right = parent.layout.border_width.right,
-        P::BorderBottomWidth => {
-            style.layout.border_width.bottom = parent.layout.border_width.bottom
+        P::BorderTopWidth => {
+            style.layout.border_width.top = parent.unzeroed_border_width_side(P::BorderTopWidth)
         }
-        P::BorderLeftWidth => style.layout.border_width.left = parent.layout.border_width.left,
+        P::BorderRightWidth => {
+            style.layout.border_width.right = parent.unzeroed_border_width_side(P::BorderRightWidth)
+        }
+        P::BorderBottomWidth => {
+            style.layout.border_width.bottom =
+                parent.unzeroed_border_width_side(P::BorderBottomWidth)
+        }
+        P::BorderLeftWidth => {
+            style.layout.border_width.left = parent.unzeroed_border_width_side(P::BorderLeftWidth)
+        }
         P::OverflowX => style.layout.overflow_x = parent.layout.overflow_x,
         P::OverflowY => style.layout.overflow_y = parent.layout.overflow_y,
         P::OverscrollBehaviorX => style.layout.overscroll_x = parent.layout.overscroll_x,

@@ -34,9 +34,10 @@ use super::resolve_format::{format_computed_property_default, format_computed_pr
 use super::resolve_inherit::reapply_current_color_expr;
 use super::resolve_reset::{
     apply_animation_duration_resolution, apply_border_style_width_zeroing, apply_forced_colors,
-    apply_overflow_normalization, compute_used_color_scheme, copy_property_from_parent,
-    effective_system_colors, evaluated_color_from_parts, is_default_root_color_context,
-    parent_evaluated_color, reset_property_to_initial,
+    apply_overflow_normalization, canonicalize_sparse_blocks, compute_used_color_scheme,
+    copy_property_from_parent, effective_system_colors, evaluated_color_from_parts,
+    initial_style_from_inherited, is_default_root_color_context, parent_evaluated_color,
+    reset_property_to_initial,
 };
 use super::sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, OriginLayerTable, RegisteredProperty,
@@ -667,8 +668,9 @@ pub(crate) fn resolve_layers_with_trace_inner(
     custom_state.finalize_lh_typed(&elem_calc_ctx, &color_ctx_self_color)?;
 
     // 阶段 6a：求值 `color`（`forced-color-adjust` 已在阶段 5a 定稿；`none` 继承父级未强制色，
-    // `preserve-parent-color` 继承父级已强制色；自身 `currentColor` 及 `color-mix(..., currentColor, ...)` 取父级计算色）。
-    let effective_parent_color = if env.forced_colors == ForcedColorsPref::Active
+    // `preserve-parent-color` 继承父级已强制色；自身 `currentColor` 及 `color: inherit|unset` 取父级计算色，
+    // 而根元素无作者胜出声明（含 `revert`/`revert-layer`）时默认取当前 `color-scheme` 的 `CanvasText`）。
+    let parent_color_for_self_eval = if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::None
         && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
     {
@@ -685,14 +687,18 @@ pub(crate) fn resolve_layers_with_trace_inner(
             env,
             used_color_scheme,
         )
-    } else if is_default_root_color_context(facts, inherited, parent_style) {
-        style.text.color = effective_palette.canvas_text;
-        EvaluatedColor::from_rgba8(effective_palette.canvas_text)
     } else {
         parent_eval_color
     };
+    let default_color_when_unmatched =
+        if is_default_root_color_context(facts, inherited, parent_style) {
+            style.text.color = effective_palette.canvas_text;
+            EvaluatedColor::from_rgba8(effective_palette.canvas_text)
+        } else {
+            parent_color_for_self_eval
+        };
     let color_ctx_for_color = ColorEvalCtx {
-        current_color: effective_parent_color,
+        current_color: parent_color_for_self_eval,
         system_colors: effective_palette,
         used_color_scheme,
         calc: elem_calc_ctx,
@@ -722,7 +728,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let resolved_color = exact_colors
         .get(&StandardProperty::Color)
         .copied()
-        .unwrap_or(effective_parent_color);
+        .unwrap_or(default_color_when_unmatched);
     if resolved_color.needs_exact_css_text() {
         style.color_css = Some(Arc::from(resolved_color.to_css_string().as_str()));
     } else {
@@ -834,6 +840,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         &mut prop_traces,
         record_trace,
     );
+    canonicalize_sparse_blocks(&mut style);
 
     // 写入自定义属性槽位与追踪表
     custom_state.commit_into_style(&mut style, &mut prop_traces, record_trace);
@@ -1423,69 +1430,4 @@ fn eval_physical_slot(
         );
     }
     Ok(())
-}
-
-fn initial_style_from_inherited(inherited: &Inherited, dir: CascadeDirection) -> ComputedStyle {
-    let mut style = ComputedStyle::initial();
-    style.props.direction = dir;
-    style.text.color = inherited.color;
-    style.color_css = inherited.color_css.clone();
-    style.color_system = inherited.color_system;
-    style.color_exact = inherited.color_exact;
-    style.root_font_size_px = inherited.root_font_size_px;
-    style.root_line_height_px = inherited.root_line_height_px;
-    style.computed_text_overrides = inherited.inherited_text_overrides.clone();
-    style.system_color_props = inherited.inherited_system_colors.clone();
-    style.ancestor_container_fonts = inherited.container_fonts.clone();
-    style.ancestor_style_containers = inherited.ancestor_style_containers.clone();
-    style.parent_custom_props_snapshot = inherited.custom_props.clone();
-    style.parent_slots_snapshot = inherited.parent_slots.clone();
-    style.has_parent = inherited.from_parent;
-    style.text.font_family = inherited.font_family;
-    style.text.font_size = inherited.font_size;
-    style.text.font_weight = inherited.font_weight;
-    style.font_weight_exact = inherited.font_weight_exact;
-    style.text.font_style = inherited.font_style;
-    style.text.font_stretch = inherited.font_stretch;
-    style.text.font_variant_caps = inherited.font_variant_caps;
-    style.text.font_variant_numeric = inherited.font_variant_numeric;
-    style.text.line_height = inherited.line_height;
-    style.line_height_exact = inherited.line_height_exact;
-    style.text.letter_spacing = inherited.letter_spacing;
-    style.text.word_spacing = inherited.word_spacing;
-    style.text.text_align = inherited.text_align;
-    style.text.text_indent = inherited.text_indent;
-    style.text.text_transform = inherited.text_transform;
-    style.text.text_wrap_mode = inherited.text_wrap_mode;
-    style.text.text_wrap_style = inherited.text_wrap_style;
-    style.text.white_space_collapse = inherited.white_space_collapse;
-    style.text.word_break = inherited.word_break;
-    style.text.overflow_wrap = inherited.overflow_wrap;
-    style.text.hyphens = inherited.hyphens;
-    style.text.tab_size = inherited.tab_size;
-    style.text.font_smoothing = inherited.font_smoothing;
-    style.text.text_underline_offset = inherited.text_underline_offset;
-    style.paint.text_shadow = inherited.text_shadow.clone();
-    style.paint.accent_color = inherited.accent_color;
-    style.paint.caret_color = inherited.caret_color;
-    style.paint.fill = inherited.fill;
-    style.paint.stroke = inherited.stroke;
-    style.paint.stroke_width = inherited.stroke_width;
-    style.layout.visibility = inherited.visibility;
-    style.props.cursor = inherited.cursor;
-    style.props.pointer_events = inherited.pointer_events;
-    style.props.forced_color_adjust = inherited.forced_color_adjust;
-    style.props.color_scheme = inherited.color_scheme.clone();
-    style.props.image_rendering = inherited.image_rendering;
-    style.props.scrollbar_color = inherited.scrollbar_color;
-    style.props.list_style_type = inherited.list_style_type.clone();
-    style.props.list_style_position = inherited.list_style_position;
-    style.props.user_select = inherited.user_select;
-    style.props.font_feature_settings = inherited.font_feature_settings.clone();
-    style.props.font_variation_settings = inherited.font_variation_settings.clone();
-    if let Some(leg) = inherited.legacy_justify_items {
-        style.layout.justify_items = leg.to_align_val();
-        style.legacy_justify_items = Some(leg);
-    }
-    style
 }

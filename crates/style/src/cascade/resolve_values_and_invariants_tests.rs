@@ -1280,12 +1280,14 @@ fn shorthands_gradients_validators_and_grid_single_source_invariants() {
     // 1. `animation` 简写：`none` 优先匹配 `fill-mode`、`ease` 首个占位 timing 后第二个落入 `name`。
     let tr_anim1 = resolve_box(".box { animation: 3s none backwards; }", &env);
     let eff1 = tr_anim1.style.effects.as_ref().expect("effects");
-    assert_eq!(eff1.animation_fill_mode.as_deref(), Some("none"));
+    assert_eq!(eff1.animation_fill_mode, None);
+    assert_eq!(tr_anim1.computed_value("animation-fill-mode"), "none");
     assert_eq!(eff1.animation_name.as_deref(), Some("backwards"));
 
     let tr_anim2 = resolve_box(".box { animation: 1s ease ease; }", &env);
     let eff2 = tr_anim2.style.effects.as_ref().expect("effects");
-    assert_eq!(eff2.animation_timing_function.as_deref(), Some("ease"));
+    assert_eq!(eff2.animation_timing_function, None);
+    assert_eq!(tr_anim2.computed_value("animation-timing-function"), "ease");
     assert_eq!(eff2.animation_name.as_deref(), Some("ease"));
 
     // 2. `list-style-type` 保留 `<string>` 与 `<custom-ident>` 原始大小写。

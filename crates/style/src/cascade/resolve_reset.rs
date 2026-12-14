@@ -12,7 +12,7 @@ use zenui_css::parser::parse_inline_style;
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
 use super::color_spaces::ExactColor;
-use super::computed::{ComputedStyle, Inherited, OverflowVal};
+use super::computed::{ComputedStyle, Effects, GridTracks, Inherited, OverflowVal};
 use super::facts::{Environment, Facts, SystemColorPalette};
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
@@ -771,12 +771,22 @@ pub(crate) fn reset_property_to_initial(
 
 pub(crate) use super::resolve_inherit::copy_property_from_parent;
 
-/// CSS 盒模型 used-value 修正：任意一侧 `border-style` 为 `none` 或 `hidden` 时该侧宽度归零。
+/// CSS 盒模型 used-value 修正：任意一侧 `border-style` 为 `none` 或 `hidden` 时该侧宽度归零，
+/// 同时仅当被归零侧的原始宽度偏离 CSS 初始值 `medium`(3px) 时快照归零前宽度，保证常规默认路径零差异且 `inherit` 精确对齐 Chrome 158。
 pub(crate) fn apply_border_style_width_zeroing(
     style: &mut ComputedStyle,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) {
+    let raw = style.layout.border_width;
+    let default_medium = FixedPx::from_px_i32(3);
+    let has_non_default_suppressed = (style.paint.border_style.top.suppresses_border_width()
+        && raw.top != default_medium)
+        || (style.paint.border_style.right.suppresses_border_width()
+            && raw.right != default_medium)
+        || (style.paint.border_style.bottom.suppresses_border_width()
+            && raw.bottom != default_medium)
+        || (style.paint.border_style.left.suppresses_border_width() && raw.left != default_medium);
     let sides = [
         (
             StandardProperty::BorderTopWidth,
@@ -816,6 +826,7 @@ pub(crate) fn apply_border_style_width_zeroing(
     for prop in zeroed_props {
         style.clear_text_override(prop);
     }
+    style.border_width_unzeroed = has_non_default_suppressed.then_some(raw);
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
@@ -1199,4 +1210,85 @@ pub(crate) fn apply_animation_duration_resolution(
             tr.value = resolved;
         }
     }
+}
+
+/// 将全默认值的稀疏块折叠回 `None`，保证 `ComputedStyle` 对等价 CSS 初始值满足结构 `Eq`。
+pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
+    if style.grid.as_deref() == Some(&GridTracks::default()) {
+        style.grid = None;
+    }
+    if style.effects.as_deref() == Some(&Effects::default()) {
+        style.effects = None;
+    }
+}
+
+/// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，
+/// 随后由 `apply_border_style_width_zeroing` 对 `border-style: none|hidden` 侧归零）。
+pub(crate) fn initial_style_from_inherited(
+    inherited: &Inherited,
+    dir: CascadeDirection,
+) -> ComputedStyle {
+    let mut style = ComputedStyle::initial();
+    style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
+    style.props.direction = dir;
+    style.text.color = inherited.color;
+    style.color_css = inherited.color_css.clone();
+    style.color_system = inherited.color_system;
+    style.color_exact = inherited.color_exact;
+    style.root_font_size_px = inherited.root_font_size_px;
+    style.root_line_height_px = inherited.root_line_height_px;
+    style.computed_text_overrides = inherited.inherited_text_overrides.clone();
+    style.system_color_props = inherited.inherited_system_colors.clone();
+    style.ancestor_container_fonts = inherited.container_fonts.clone();
+    style.ancestor_style_containers = inherited.ancestor_style_containers.clone();
+    style.parent_custom_props_snapshot = inherited.custom_props.clone();
+    style.parent_slots_snapshot = inherited.parent_slots.clone();
+    style.has_parent = inherited.from_parent;
+    style.text.font_family = inherited.font_family;
+    style.text.font_size = inherited.font_size;
+    style.text.font_weight = inherited.font_weight;
+    style.font_weight_exact = inherited.font_weight_exact;
+    style.text.font_style = inherited.font_style;
+    style.text.font_stretch = inherited.font_stretch;
+    style.text.font_variant_caps = inherited.font_variant_caps;
+    style.text.font_variant_numeric = inherited.font_variant_numeric;
+    style.text.line_height = inherited.line_height;
+    style.line_height_exact = inherited.line_height_exact;
+    style.text.letter_spacing = inherited.letter_spacing;
+    style.text.word_spacing = inherited.word_spacing;
+    style.text.text_align = inherited.text_align;
+    style.text.text_indent = inherited.text_indent;
+    style.text.text_transform = inherited.text_transform;
+    style.text.text_wrap_mode = inherited.text_wrap_mode;
+    style.text.text_wrap_style = inherited.text_wrap_style;
+    style.text.white_space_collapse = inherited.white_space_collapse;
+    style.text.word_break = inherited.word_break;
+    style.text.overflow_wrap = inherited.overflow_wrap;
+    style.text.hyphens = inherited.hyphens;
+    style.text.tab_size = inherited.tab_size;
+    style.text.font_smoothing = inherited.font_smoothing;
+    style.text.text_underline_offset = inherited.text_underline_offset;
+    style.paint.text_shadow = inherited.text_shadow.clone();
+    style.paint.accent_color = inherited.accent_color;
+    style.paint.caret_color = inherited.caret_color;
+    style.paint.fill = inherited.fill;
+    style.paint.stroke = inherited.stroke;
+    style.paint.stroke_width = inherited.stroke_width;
+    style.layout.visibility = inherited.visibility;
+    style.props.cursor = inherited.cursor;
+    style.props.pointer_events = inherited.pointer_events;
+    style.props.forced_color_adjust = inherited.forced_color_adjust;
+    style.props.color_scheme = inherited.color_scheme.clone();
+    style.props.image_rendering = inherited.image_rendering;
+    style.props.scrollbar_color = inherited.scrollbar_color;
+    style.props.list_style_type = inherited.list_style_type.clone();
+    style.props.list_style_position = inherited.list_style_position;
+    style.props.user_select = inherited.user_select;
+    style.props.font_feature_settings = inherited.font_feature_settings.clone();
+    style.props.font_variation_settings = inherited.font_variation_settings.clone();
+    if let Some(leg) = inherited.legacy_justify_items {
+        style.layout.justify_items = leg.to_align_val();
+        style.legacy_justify_items = Some(leg);
+    }
+    style
 }

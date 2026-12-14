@@ -133,7 +133,7 @@ fn format_single_animation_timeline(item: &CssValue, ctx: &CalcContext) -> Strin
     match item {
         CssValue::Ident(s) => {
             if s.starts_with("--") {
-                s.clone()
+                zenui_css::at_rule::escape_css_ident(s)
             } else {
                 s.to_ascii_lowercase()
             }

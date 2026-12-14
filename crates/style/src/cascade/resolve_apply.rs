@@ -530,12 +530,12 @@ pub(crate) fn apply_standard_longhand(
                 return Ok(None);
             };
             let lower = s.to_ascii_lowercase();
-            let v = match lower.as_str() {
-                "visible" => OverflowVal::Visible,
-                "hidden" => OverflowVal::Hidden,
-                "clip" => OverflowVal::Clip,
-                "scroll" => OverflowVal::Scroll,
-                "auto" => OverflowVal::Auto,
+            let (v, canon) = match lower.as_str() {
+                "visible" => (OverflowVal::Visible, "visible"),
+                "hidden" => (OverflowVal::Hidden, "hidden"),
+                "clip" => (OverflowVal::Clip, "clip"),
+                "scroll" => (OverflowVal::Scroll, "scroll"),
+                "auto" | "overlay" => (OverflowVal::Auto, "auto"),
                 _ => return Ok(None),
             };
             if prop == P::OverflowX {
@@ -545,7 +545,7 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: canon.to_owned(),
             }
         }
         P::OverscrollBehaviorX | P::OverscrollBehaviorY => {
@@ -589,12 +589,15 @@ pub(crate) fn apply_standard_longhand(
             else {
                 return Ok(None);
             };
-            let grid = Arc::make_mut(
-                style
-                    .grid
-                    .get_or_insert_with(|| Arc::new(GridTracks::default())),
-            );
-            grid.template_areas = Some(Arc::from(txt.as_str()));
+            let stored = (txt != "none").then(|| Arc::from(txt.as_str()));
+            if stored.is_some() || style.grid.is_some() {
+                let grid = Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                );
+                grid.template_areas = stored;
+            }
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -616,22 +619,29 @@ pub(crate) fn apply_standard_longhand(
             } else {
                 format_grid_tracks_value(value, calc_ctx)
             };
-            let grid = Arc::make_mut(
-                style
-                    .grid
-                    .get_or_insert_with(|| Arc::new(GridTracks::default())),
-            );
-            let slot: Arc<str> = Arc::from(txt.as_str());
-            match prop {
-                P::GridTemplateColumns => grid.template_columns = Some(slot),
-                P::GridTemplateRows => grid.template_rows = Some(slot),
-                P::GridAutoColumns => grid.auto_columns = Some(slot),
-                P::GridAutoRows => grid.auto_rows = Some(slot),
-                P::GridColumnStart => grid.column_start = Some(slot),
-                P::GridColumnEnd => grid.column_end = Some(slot),
-                P::GridRowStart => grid.row_start = Some(slot),
-                P::GridRowEnd => grid.row_end = Some(slot),
-                _ => {}
+            let default_txt = if matches!(prop, P::GridTemplateColumns | P::GridTemplateRows) {
+                "none"
+            } else {
+                "auto"
+            };
+            let stored = (txt != default_txt).then(|| Arc::from(txt.as_str()));
+            if stored.is_some() || style.grid.is_some() {
+                let grid = Arc::make_mut(
+                    style
+                        .grid
+                        .get_or_insert_with(|| Arc::new(GridTracks::default())),
+                );
+                match prop {
+                    P::GridTemplateColumns => grid.template_columns = stored,
+                    P::GridTemplateRows => grid.template_rows = stored,
+                    P::GridAutoColumns => grid.auto_columns = stored,
+                    P::GridAutoRows => grid.auto_rows = stored,
+                    P::GridColumnStart => grid.column_start = stored,
+                    P::GridColumnEnd => grid.column_end = stored,
+                    P::GridRowStart => grid.row_start = stored,
+                    P::GridRowEnd => grid.row_end = stored,
+                    _ => {}
+                }
             }
             AppliedOutcome {
                 color: None,

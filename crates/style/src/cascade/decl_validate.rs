@@ -713,7 +713,10 @@ pub(crate) fn is_valid_physical_longhand(
         | P::AlignSelf
         | P::JustifySelf => eval_align_for_prop(prop, v).is_some(),
         P::ColumnGap | P::RowGap => kw(v, &["normal"]) || is_lp(v, true),
-        P::OverflowX | P::OverflowY => kw(v, &["visible", "hidden", "clip", "scroll", "auto"]),
+        P::OverflowX | P::OverflowY => kw(
+            v,
+            &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
+        ),
         P::OverscrollBehaviorX | P::OverscrollBehaviorY => kw(v, &["auto", "contain", "none"]),
         P::ScrollBehavior => kw(v, &["auto", "smooth"]),
         P::BorderTopLeftRadius

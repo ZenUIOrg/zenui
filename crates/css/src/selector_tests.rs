@@ -864,3 +864,65 @@ fn legacy_single_colon_pseudo_elements_match_chrome_158() {
         .expect("forgiving `:is(.f, :before)` keeps `.f` and drops `:before`");
     assert_eq!(forgiving.specificity().as_array(), [0, 2, 0]);
 }
+
+#[test]
+fn collect_class_hooks_preserves_first_appearance_order_and_stack_safety() {
+    use super::{ComplexSelector, CompoundSelector, PseudoClass, SimpleSelector};
+    use crate::parse_stylesheet;
+
+    for (css, expected) in [
+        (".a:not(.b).c { color: red; }", vec!["a", "b", "c"]),
+        (
+            ".a:is(.b, .c).d:has(.e).f { color: red; }",
+            vec!["a", "b", "c", "d", "e", "f"],
+        ),
+        (
+            ":nth-child(2n of .a, .b).c { color: red; }",
+            vec!["a", "b", "c"],
+        ),
+        (
+            ":is(.a:not(.b).c).d { color: red; }",
+            vec!["a", "b", "c", "d"],
+        ),
+        (
+            ".a:not(.b).c > .d:where(.e).f { color: red; }",
+            vec!["a", "b", "c", "d", "e", "f"],
+        ),
+        (
+            ".a:not(.a).b:is(.b, .c) { color: red; }",
+            vec!["a", "b", "c"],
+        ),
+    ] {
+        let sheet = parse_stylesheet(css, SelectorProfile::FullCascade).expect(css);
+        assert_eq!(sheet.hooks, expected, "hooks order for `{css}`");
+    }
+
+    // 50,000 层嵌套 `:is(...)` 保持迭代栈安全并维持严格前序首次出现顺序。
+    let mut inner = parse_complex_selector(".leaf", SelectorProfile::FullCascade).unwrap();
+    for _ in 0..50_000 {
+        inner = ComplexSelector {
+            head: CompoundSelector {
+                element: None,
+                simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(vec![inner]))],
+                pseudo_element: None,
+            },
+            tail: Vec::new(),
+        };
+    }
+    let root = ComplexSelector {
+        head: CompoundSelector {
+            element: None,
+            simples: vec![
+                SimpleSelector::Class("first".to_owned()),
+                SimpleSelector::PseudoClass(PseudoClass::Is(vec![inner])),
+                SimpleSelector::Class("last".to_owned()),
+            ],
+            pseudo_element: None,
+        },
+        tail: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    root.collect_class_hooks_into(&mut out, &mut seen);
+    assert_eq!(out, vec!["first", "leaf", "last"]);
+}

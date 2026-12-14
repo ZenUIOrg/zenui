@@ -590,6 +590,9 @@ pub struct ComputedStyle {
     pub(crate) animation_duration_explicit: bool,
     /// `animation-duration` 中尚未随 `animation-timeline` 折叠的含 `auto` 原值串（供跨属性阶段与子元素 `inherit` 复用）。
     pub(crate) animation_duration_unresolved: Option<Arc<str>>,
+    /// 当任一被 `border-style: none|hidden` 归零的边声明了非 `medium`(3px) 宽度时保存归零前原始四边宽度
+    ///（供子元素 `border-*-width: inherit` 在 Chrome 158 语义下还原父级未归零宽度，常态保持 `None`）。
+    pub(crate) border_width_unzeroed: Option<BoxEdges<FixedPx>>,
 }
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
@@ -833,6 +836,38 @@ impl ComputedStyle {
     /// 构造带 CSS 规范初始值的计算样式。
     pub fn initial() -> Self {
         Self::default()
+    }
+
+    /// 返回指定边框边在 `border-style: none|hidden` 归零前的宽度（供子元素 `border-*-width: inherit` 读取）。
+    pub(crate) fn unzeroed_border_width_side(&self, prop: StandardProperty) -> FixedPx {
+        let (suppressed, current, raw) = match prop {
+            StandardProperty::BorderTopWidth => (
+                self.paint.border_style.top.suppresses_border_width(),
+                self.layout.border_width.top,
+                self.border_width_unzeroed.map(|b| b.top),
+            ),
+            StandardProperty::BorderRightWidth => (
+                self.paint.border_style.right.suppresses_border_width(),
+                self.layout.border_width.right,
+                self.border_width_unzeroed.map(|b| b.right),
+            ),
+            StandardProperty::BorderBottomWidth => (
+                self.paint.border_style.bottom.suppresses_border_width(),
+                self.layout.border_width.bottom,
+                self.border_width_unzeroed.map(|b| b.bottom),
+            ),
+            StandardProperty::BorderLeftWidth => (
+                self.paint.border_style.left.suppresses_border_width(),
+                self.layout.border_width.left,
+                self.border_width_unzeroed.map(|b| b.left),
+            ),
+            _ => return FixedPx::ZERO,
+        };
+        if suppressed {
+            raw.unwrap_or(FixedPx::from_px_i32(3))
+        } else {
+            current
+        }
     }
 
     pub(crate) fn set_text_override(&mut self, prop: StandardProperty, text: Arc<str>) {

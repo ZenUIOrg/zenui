@@ -225,38 +225,37 @@ fn build_container_ctxs(
     (calc, color_ctx)
 }
 
+struct ContainerEvalCtx<'a> {
+    calc: &'a CalcContext,
+    color_ctx: &'a ColorEvalCtx,
+    env: &'a Environment,
+}
+
 fn registered_initial_computed(
     reg: &RegisteredProperty,
-    calc: &CalcContext,
-    color_ctx: &ColorEvalCtx,
+    eval_ctx: &ContainerEvalCtx<'_>,
 ) -> Option<String> {
     let iv = reg.initial_value.as_ref()?;
     if reg.syntax == PropertySyntax::Universal {
         return Some(iv.clone());
     }
     // `@property` 的 `initial-value` 必须计算独立，`light-dark()` 与系统色固定在默认 `Light` 方案下求值，
-    // 与 `resolve_custom::validate_typed_initial` 保持一致，避免深色容器误判初始值。
-    let initial_palette = if color_ctx.used_color_scheme == ColorSchemePref::Dark
-        && color_ctx.system_colors == super::facts::SystemColorPalette::dark()
-    {
-        super::facts::SystemColorPalette::light()
-    } else {
-        color_ctx.system_colors
-    };
+    // 直接复用 `effective_system_colors` 与 `resolve_custom::validate_typed_initial` 保持一致，避免误判显式深色调色板。
+    let initial_palette =
+        super::resolve_reset::effective_system_colors(eval_ctx.env, ColorSchemePref::Light);
     let initial_color_ctx = ColorEvalCtx {
         system_colors: initial_palette,
         used_color_scheme: ColorSchemePref::Light,
-        ..*color_ctx
+        ..*eval_ctx.color_ctx
     };
-    validate_syntax_value(&reg.syntax, iv, calc, &initial_color_ctx)
+    validate_syntax_value(&reg.syntax, iv, eval_ctx.calc, &initial_color_ctx)
 }
 
 fn lookup_container_prop<'a>(
     id: Option<CustomPropId>,
     reg: Option<&RegisteredProperty>,
     ctx: &'a StyleContainerContext<'a>,
-    calc: &CalcContext,
-    color_ctx: &ColorEvalCtx,
+    eval_ctx: &ContainerEvalCtx<'_>,
 ) -> Option<Cow<'a, str>> {
     if let Some(cid) = id {
         if let Some(slots) = ctx.slots
@@ -270,15 +269,14 @@ fn lookup_container_prop<'a>(
             return val.as_valid().map(Cow::Borrowed);
         }
     }
-    reg.and_then(|r| registered_initial_computed(r, calc, color_ctx).map(Cow::Owned))
+    reg.and_then(|r| registered_initial_computed(r, eval_ctx).map(Cow::Owned))
 }
 
 fn lookup_parent_prop<'a>(
     id: Option<CustomPropId>,
     reg: Option<&RegisteredProperty>,
     ctx: &'a StyleContainerContext<'a>,
-    calc: &CalcContext,
-    color_ctx: &ColorEvalCtx,
+    eval_ctx: &ContainerEvalCtx<'_>,
 ) -> Option<Cow<'a, str>> {
     if ctx.has_parent
         && let Some(cid) = id
@@ -294,7 +292,7 @@ fn lookup_parent_prop<'a>(
             return val.as_valid().map(Cow::Borrowed);
         }
     }
-    reg.and_then(|r| registered_initial_computed(r, calc, color_ctx).map(Cow::Owned))
+    reg.and_then(|r| registered_initial_computed(r, eval_ctx).map(Cow::Owned))
 }
 
 /// 容器作用域 `var()` / `attr()` 替换结果：严格区分合法值、guaranteed-invalid、
@@ -312,8 +310,7 @@ fn eval_container_attr(
     inner: &[SpannedToken],
     ctx: &StyleContainerContext<'_>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
-    calc: &CalcContext,
-    color_ctx: &ColorEvalCtx,
+    eval_ctx: &ContainerEvalCtx<'_>,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -339,8 +336,7 @@ fn eval_container_attr(
                     raw_fb,
                     ctx,
                     prop_defs,
-                    calc,
-                    color_ctx,
+                    eval_ctx,
                     active,
                     depth + 1,
                     steps,
@@ -419,8 +415,7 @@ fn eval_container_attr(
                     &prepared,
                     ctx,
                     prop_defs,
-                    calc,
-                    color_ctx,
+                    eval_ctx,
                     active_attrs,
                     depth + 1,
                     remaining_steps,
@@ -456,8 +451,7 @@ fn substitute_container_vars_and_attrs(
     input: &str,
     ctx: &StyleContainerContext<'_>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
-    calc: &CalcContext,
-    color_ctx: &ColorEvalCtx,
+    eval_ctx: &ContainerEvalCtx<'_>,
     active_attrs: &mut Vec<String>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -492,15 +486,14 @@ fn substitute_container_vars_and_attrs(
             };
             let cid = CustomPropId::lookup_existing(&var_name);
             let reg = cid.and_then(|id| prop_defs.get(&id));
-            if let Some(val) = lookup_container_prop(cid, reg, ctx, calc, color_ctx) {
+            if let Some(val) = lookup_container_prop(cid, reg, ctx, eval_ctx) {
                 writer.push_substituted(&val);
             } else if let Some(fb) = fallback_raw {
                 match substitute_container_vars_and_attrs(
                     fb,
                     ctx,
                     prop_defs,
-                    calc,
-                    color_ctx,
+                    eval_ctx,
                     active_attrs,
                     depth + 1,
                     remaining_steps,
@@ -534,8 +527,7 @@ fn substitute_container_vars_and_attrs(
                 inner,
                 ctx,
                 prop_defs,
-                calc,
-                color_ctx,
+                eval_ctx,
                 active_attrs,
                 depth,
                 remaining_steps,
@@ -585,14 +577,19 @@ fn eval_style_feature(
     let cid = CustomPropId::lookup_existing(name);
     let reg = cid.and_then(|id| prop_defs.get(&id));
     let (calc, color_ctx) = build_container_ctxs(ctx, inherited, env);
-    let cur = lookup_container_prop(cid, reg, ctx, &calc, &color_ctx);
+    let eval_ctx = ContainerEvalCtx {
+        calc: &calc,
+        color_ctx: &color_ctx,
+        env,
+    };
+    let cur = lookup_container_prop(cid, reg, ctx, &eval_ctx);
 
     let Some(rhs_raw) = value.as_deref() else {
         // W3C CSS Conditional 5 布尔样式查询 `style(--x)`：当容器上的计算值与该属性的初始值不同时为真。
         // 已注册带初始值属性（含 `syntax: "*"`）遵循规范：等于初始值返回 `False`、覆写为其他值返回 `True`；
         // 未注册或无初始值的通用属性，任意合法非 guaranteed-invalid 值（含空值 `--empty: ;`）均为真。
         if let Some(r) = reg {
-            let init = registered_initial_computed(r, &calc, &color_ctx);
+            let init = registered_initial_computed(r, &eval_ctx);
             if r.syntax == PropertySyntax::Universal && init.is_none() {
                 return TriBool::from_bool(cur.is_some());
             }
@@ -607,17 +604,15 @@ fn eval_style_feature(
             // 始终求值为 `False`（使 `not style(--x: revert)` 为 `True`），绝不等同于 `initial`。
             CssWideKeyword::Revert | CssWideKeyword::RevertLayer => return TriBool::False,
             CssWideKeyword::Initial => {
-                reg.and_then(|r| registered_initial_computed(r, &calc, &color_ctx).map(Cow::Owned))
+                reg.and_then(|r| registered_initial_computed(r, &eval_ctx).map(Cow::Owned))
             }
-            CssWideKeyword::Inherit => lookup_parent_prop(cid, reg, ctx, &calc, &color_ctx),
+            CssWideKeyword::Inherit => lookup_parent_prop(cid, reg, ctx, &eval_ctx),
             CssWideKeyword::Unset => {
                 let is_inherited = reg.is_none_or(|r| r.inherits);
                 if is_inherited {
-                    lookup_parent_prop(cid, reg, ctx, &calc, &color_ctx)
+                    lookup_parent_prop(cid, reg, ctx, &eval_ctx)
                 } else {
-                    reg.and_then(|r| {
-                        registered_initial_computed(r, &calc, &color_ctx).map(Cow::Owned)
-                    })
+                    reg.and_then(|r| registered_initial_computed(r, &eval_ctx).map(Cow::Owned))
                 }
             }
         };
@@ -630,8 +625,7 @@ fn eval_style_feature(
         rhs_raw,
         ctx,
         prop_defs,
-        &calc,
-        &color_ctx,
+        &eval_ctx,
         &mut active_attrs,
         0,
         &mut remaining_steps,

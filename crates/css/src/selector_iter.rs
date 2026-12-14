@@ -1112,6 +1112,7 @@ fn eval_specificity(initial: SpecFrame<'_>) -> Specificity {
 enum HookItem<'a> {
     Complex(&'a ComplexSelector),
     Compound(&'a CompoundSelector),
+    Class(&'a str),
     Elem(&'a PseudoElement),
 }
 
@@ -1129,14 +1130,10 @@ fn collect_hooks_iter(initial: HookItem<'_>, out: &mut Vec<String>, seen: &mut H
                 if let Some(pe) = &comp.pseudo_element {
                     stack.push(HookItem::Elem(pe));
                 }
-                let mut pending = Vec::new();
-                for simple in &comp.simples {
+                // 逆序压栈以保证严格的前序首次出现顺序（例如 `.a:not(.b).c` 输出 `a, b, c`）。
+                for simple in comp.simples.iter().rev() {
                     match simple {
-                        SimpleSelector::Class(name) => {
-                            if seen.insert(name.clone()) {
-                                out.push(name.clone());
-                            }
-                        }
+                        SimpleSelector::Class(name) => stack.push(HookItem::Class(name)),
                         SimpleSelector::PseudoClass(
                             PseudoClass::Not(list)
                             | PseudoClass::Is(list)
@@ -1144,25 +1141,27 @@ fn collect_hooks_iter(initial: HookItem<'_>, out: &mut Vec<String>, seen: &mut H
                             | PseudoClass::NthChildOf(_, list)
                             | PseudoClass::NthLastChildOf(_, list),
                         ) => {
-                            for s in list {
-                                pending.push(HookItem::Complex(s));
+                            for s in list.iter().rev() {
+                                stack.push(HookItem::Complex(s));
                             }
                         }
                         SimpleSelector::PseudoClass(PseudoClass::Has(list)) => {
-                            for rel in list {
-                                pending.push(HookItem::Complex(&rel.selector));
+                            for rel in list.iter().rev() {
+                                stack.push(HookItem::Complex(&rel.selector));
                             }
                         }
                         SimpleSelector::PseudoClass(
                             PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner),
                         ) => {
-                            pending.push(HookItem::Compound(inner));
+                            stack.push(HookItem::Compound(inner));
                         }
                         _ => {}
                     }
                 }
-                for next in pending.into_iter().rev() {
-                    stack.push(next);
+            }
+            HookItem::Class(name) => {
+                if seen.insert(name.to_owned()) {
+                    out.push(name.to_owned());
                 }
             }
             HookItem::Elem(pe) => match pe {

@@ -25,15 +25,15 @@ use super::resolve_apply_bg::{
     eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    effects_mut, eval_animation_iteration_count, eval_background_attachment_list,
-    eval_background_box_list, eval_background_image, eval_background_repeat_list,
-    eval_bg_position_axis, eval_blend_mode_list, eval_border_style, eval_border_width,
-    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
-    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
-    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_single_image_fn, eval_text_decoration_line, eval_time_seconds, eval_transform_origin,
-    eval_transform_text, eval_translate, format_animation_name, format_font_family,
-    format_transition_property, format_value_with_lengths, format_will_change,
+    eval_animation_iteration_count, eval_background_attachment_list, eval_background_box_list,
+    eval_background_image, eval_background_repeat_list, eval_bg_position_axis,
+    eval_blend_mode_list, eval_border_style, eval_border_width, eval_content_value, eval_font_size,
+    eval_font_style, eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height,
+    eval_lp, eval_lp_or_auto, eval_object_position_value, eval_rotate, eval_scale,
+    eval_scroll_snap_type, eval_single_image_fn, eval_text_decoration_line, eval_time_seconds,
+    eval_transform_origin, eval_transform_text, eval_translate, format_animation_name,
+    format_font_family, format_transition_property, format_value_with_lengths, format_will_change,
+    set_eff_opt, set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -49,7 +49,7 @@ use super::resolve_format_fx::{
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
-    CascadeDirection, FixedFactor, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
+    CascadeDirection, FixedFactor, FixedMs, FixedPercent, FixedPx, FontFamilyId, ForcedColorAdjust,
     LengthPercentage, LengthPercentageOrAuto, MathF64,
 };
 
@@ -227,8 +227,13 @@ pub(crate) fn apply_typography_and_effects(
                 (SpacingVal::Normal, norm_txt.to_owned())
             } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, false) {
                 match lp {
-                    LengthPercentage::Px(px) if prop == P::LetterSpacing && px == FixedPx::ZERO => {
-                        (SpacingVal::Normal, "normal".to_owned())
+                    LengthPercentage::Px(px) if px == FixedPx::ZERO => {
+                        let norm_txt = if prop == P::WordSpacing {
+                            "0px"
+                        } else {
+                            "normal"
+                        };
+                        (SpacingVal::Normal, norm_txt.to_owned())
                     }
                     LengthPercentage::Px(px) => (SpacingVal::Px(px), raw_txt),
                     LengthPercentage::Percent(p) => (SpacingVal::Percent(p), raw_txt),
@@ -690,7 +695,7 @@ pub(crate) fn apply_typography_and_effects(
             if is_bg {
                 style.paint.background_blend_mode = v;
             } else {
-                effects_mut(style).mix_blend_mode = v;
+                set_eff_val(style, v, |e, x| e.mix_blend_mode = x);
             }
             AppliedOutcome {
                 color: None,
@@ -713,7 +718,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((val, txt)) = eval_translate(value, calc_ctx) else {
                 return Ok(None);
             };
-            effects_mut(style).translate = val;
+            set_eff_opt(style, val, |e, x| e.translate = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -723,7 +728,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((val, txt)) = eval_scale(value, calc_ctx) else {
                 return Ok(None);
             };
-            effects_mut(style).scale = val;
+            set_eff_opt(style, val, |e, x| e.scale = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -733,7 +738,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((val, txt)) = eval_rotate(value, calc_ctx) else {
                 return Ok(None);
             };
-            effects_mut(style).rotate = val;
+            set_eff_opt(style, val, |e, x| e.rotate = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -744,7 +749,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = eval_transform_text(value, calc_ctx);
-            effects_mut(style).transform = (txt != "none").then(|| Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "none", |e, x| e.transform = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -754,7 +759,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some((origin, txt)) = eval_transform_origin(value, calc_ctx) else {
                 return Ok(None);
             };
-            effects_mut(style).transform_origin = origin;
+            set_eff_opt(style, origin, |e, x| e.transform_origin = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -765,13 +770,13 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             };
             *current_color_template = tmpl;
-            let eff = effects_mut(style);
-            let stored = (txt != "none").then(|| Arc::from(txt.as_str()));
-            if prop == P::Filter {
-                eff.filter = stored;
-            } else {
-                eff.backdrop_filter = stored;
-            }
+            set_eff_str(style, &txt, "none", |e, x| {
+                if prop == P::Filter {
+                    e.filter = x;
+                } else {
+                    e.backdrop_filter = x;
+                }
+            });
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -782,7 +787,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_clip_path(value, calc_ctx);
-            effects_mut(style).clip_path = (txt != "none").then(|| Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "none", |e, x| e.clip_path = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -793,13 +798,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_will_change(value);
-            if txt == "auto" {
-                if let Some(ref mut e) = style.effects {
-                    Arc::make_mut(e).will_change = None;
-                }
-            } else {
-                effects_mut(style).will_change = Some(Arc::from(txt.as_str()));
-            }
+            set_eff_str(style, &txt, "auto", |e, x| e.will_change = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -812,17 +811,24 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             };
             match prop {
-                P::TransitionDuration => effects_mut(style).transition_duration = ms,
-                P::TransitionDelay => effects_mut(style).transition_delay = ms,
+                P::TransitionDuration => set_eff_val(style, ms, |e, x| e.transition_duration = x),
+                P::TransitionDelay => set_eff_val(style, ms, |e, x| e.transition_delay = x),
                 P::AnimationDuration => {
-                    effects_mut(style).animation_duration = ms;
-                    style.animation_duration_explicit = true;
-                    style.animation_duration_unresolved = txt
-                        .split(", ")
-                        .any(|part| part == "auto")
-                        .then(|| Arc::from(txt.as_str()));
+                    // 单层 `auto` 是 CSS Animations 2 初始值，归一回未显式声明态以保持 `ComputedStyle` 结构 `Eq`。
+                    if txt == "auto" {
+                        set_eff_val(style, FixedMs::ZERO, |e, x| e.animation_duration = x);
+                        style.animation_duration_explicit = false;
+                        style.animation_duration_unresolved = None;
+                    } else {
+                        set_eff_val(style, ms, |e, x| e.animation_duration = x);
+                        style.animation_duration_explicit = true;
+                        style.animation_duration_unresolved = txt
+                            .split(", ")
+                            .any(|part| part == "auto")
+                            .then(|| Arc::from(txt.as_str()));
+                    }
                 }
-                P::AnimationDelay => effects_mut(style).animation_delay = ms,
+                P::AnimationDelay => set_eff_val(style, ms, |e, x| e.animation_delay = x),
                 _ => {}
             }
             AppliedOutcome {
@@ -835,7 +841,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_transition_property(value);
-            effects_mut(style).transition_property = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "all", |e, x| e.transition_property = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -846,12 +852,13 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_timing_fn(value, calc_ctx);
-            let eff = effects_mut(style);
-            if prop == P::TransitionTimingFunction {
-                eff.transition_timing_function = Some(Arc::from(txt.as_str()));
-            } else {
-                eff.animation_timing_function = Some(Arc::from(txt.as_str()));
-            }
+            set_eff_str(style, &txt, "ease", |e, x| {
+                if prop == P::TransitionTimingFunction {
+                    e.transition_timing_function = x;
+                } else {
+                    e.animation_timing_function = x;
+                }
+            });
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -862,7 +869,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_animation_name(value);
-            effects_mut(style).animation_name = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "none", |e, x| e.animation_name = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -872,7 +879,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some(txt) = eval_animation_iteration_count(value, calc_ctx) else {
                 return Ok(None);
             };
-            effects_mut(style).animation_iteration_count = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "1", |e, x| e.animation_iteration_count = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -883,7 +890,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            effects_mut(style).animation_direction = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "normal", |e, x| e.animation_direction = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -894,7 +901,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            effects_mut(style).animation_fill_mode = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "none", |e, x| e.animation_fill_mode = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -905,7 +912,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = serialize_css_value_raw(value).to_ascii_lowercase();
-            effects_mut(style).animation_play_state = Some(Arc::from(txt.as_str()));
+            set_eff_str(style, &txt, "running", |e, x| e.animation_play_state = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1087,7 +1094,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             };
             *current_color_template = tmpl;
-            style.props.content = Some(Arc::from(txt.as_str()));
+            style.props.content = (txt != "normal").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1185,7 +1192,7 @@ pub(crate) fn apply_typography_and_effects(
             let Some(txt) = eval_object_position_value(value, calc_ctx) else {
                 return Ok(None);
             };
-            style.paint.object_position = Some(Arc::from(txt.as_str()));
+            style.paint.object_position = (txt != "50% 50%").then(|| Arc::from(txt.as_str()));
             AppliedOutcome {
                 color: None,
                 css_text: txt,

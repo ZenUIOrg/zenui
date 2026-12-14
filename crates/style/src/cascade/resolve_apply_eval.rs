@@ -892,7 +892,8 @@ pub(crate) fn eval_transform_origin(
     } else {
         format!("{xt} {yt}")
     };
-    Some((Some((xv, yv)), txt))
+    let stored = (txt != "50% 50%").then_some((xv, yv));
+    Some((stored, txt))
 }
 
 pub(crate) fn eval_time_seconds(
@@ -1380,5 +1381,37 @@ pub(crate) fn format_value_with_lengths(value: &CssValue, ctx: &CalcContext) -> 
                 .join(sep)
         }
         other => serialize_css_value_raw(other),
+    }
+}
+
+/// 稀疏写入 `Effects` 的 `Option` 字段：当写入 `None` 且 `style.effects` 尚未分配时不触发堆分配。
+pub(crate) fn set_eff_opt<T>(
+    style: &mut ComputedStyle,
+    val: Option<T>,
+    set: impl FnOnce(&mut Effects, Option<T>),
+) {
+    if val.is_some() || style.effects.is_some() {
+        set(effects_mut(style), val);
+    }
+}
+
+/// 稀疏写入 `Effects` 的 `Option<Arc<str>>` 字段：等于 CSS 初始串时规范为 `None` 且避免无效堆分配。
+pub(crate) fn set_eff_str(
+    style: &mut ComputedStyle,
+    txt: &str,
+    default_txt: &str,
+    set: impl FnOnce(&mut Effects, Option<Arc<str>>),
+) {
+    set_eff_opt(style, (txt != default_txt).then(|| Arc::from(txt)), set);
+}
+
+/// 稀疏写入 `Effects` 的值字段：当写入默认值且 `style.effects` 尚未分配时不触发堆分配。
+pub(crate) fn set_eff_val<T: Default + PartialEq>(
+    style: &mut ComputedStyle,
+    val: T,
+    set: impl FnOnce(&mut Effects, T),
+) {
+    if val != T::default() || style.effects.is_some() {
+        set(effects_mut(style), val);
     }
 }

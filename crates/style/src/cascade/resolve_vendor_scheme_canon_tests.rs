@@ -566,3 +566,593 @@ fn subgrid_auto_fill_cap_canonical_serializations_display_and_text_decoration_ma
         );
     }
 }
+
+#[test]
+fn overflow_overlay_style_query_dark_host_timeline_escape_and_empty_line_names() {
+    let env = Environment::full_cascade();
+
+    // 1. `overflow: overlay` 作为 `auto` 的遗留别名（含单值、逻辑属性与双值配对规范化）。
+    for q in [
+        "(overflow: overlay)",
+        "(overflow-x: overlay)",
+        "(overflow-y: overlay)",
+        "(overflow-inline: overlay)",
+        "(overflow-block: overlay)",
+        "(overflow: visible overlay)",
+        "(overflow: clip overlay)",
+    ] {
+        assert_eq!(
+            CapabilityMatrix::FULL_CASCADE.evaluate_supports_css(q),
+            Ok(true),
+            "supports `{q}`"
+        );
+    }
+    assert!(matches!(
+        CapabilityMatrix::CURRENT.check_inline_style_css("overflow: overlay"),
+        Err(CapabilityError {
+            status: CapabilityStatus::Unsupported { .. },
+            ..
+        })
+    ));
+
+    for (decl, want_x, want_y) in [
+        ("overflow: overlay;", "auto", "auto"),
+        ("overflow-x: overlay;", "auto", "auto"),
+        ("overflow-y: overlay;", "auto", "auto"),
+        ("overflow-inline: overlay;", "auto", "auto"),
+        ("overflow-block: overlay;", "auto", "auto"),
+        ("overflow: overlay hidden;", "auto", "hidden"),
+        ("overflow: hidden overlay;", "hidden", "auto"),
+        ("overflow: visible overlay;", "auto", "auto"),
+        ("overflow: overlay visible;", "auto", "auto"),
+        ("overflow: clip overlay;", "clip", "auto"),
+        ("overflow: overlay clip;", "auto", "clip"),
+        ("overflow: scroll overlay;", "scroll", "auto"),
+    ] {
+        let tr = resolve_full_standalone(
+            &format!("#e {{ {decl} }}"),
+            NodeFacts::new("div").with_id("e"),
+            &env,
+        );
+        assert_eq!(tr.computed_value("overflow-x"), want_x, "x `{decl}`");
+        assert_eq!(tr.computed_value("overflow-y"), want_y, "y `{decl}`");
+    }
+    let tr_overlay = resolve_full_standalone(
+        "#e { overflow: overlay; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    let tr_auto = resolve_full_standalone(
+        "#e { overflow: auto; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(tr_overlay.style, tr_auto.style);
+
+    // 2. `@container style()` 在宿主显式配置深色调色板时必须与 `validate_typed_initial` 一致。
+    let dark_host_css = r#"
+        @property --tc { syntax: "<color>"; inherits: true; initial-value: CanvasText; }
+        .box { color-scheme: dark; container-name: c; }
+        @container c style(--tc: initial) { .child { z-index: 10; } }
+        @container c style(--tc) { .child { opacity: 0.5; } }
+        @container c style(--tc: rgb(255, 255, 255)) { .child { order: 7; } }
+        @container c style(--tc: rgb(0, 0, 0)) { .child { order: 99; } }
+    "#;
+    for forced in [ForcedColorsPref::None, ForcedColorsPref::Active] {
+        let dark_host_env = Environment {
+            color_scheme: ColorSchemePref::Dark,
+            forced_colors: forced,
+            system_colors: SystemColorPalette::dark(),
+            ..Environment::full_cascade()
+        };
+        let (p_tr, c_tr) = resolve_parent_child(
+            dark_host_css,
+            NodeFacts::new("div").with_class("box"),
+            NodeFacts::new("div").with_class("child"),
+            &dark_host_env,
+        );
+        assert_eq!(p_tr.computed_value("--tc"), "rgb(255, 255, 255)");
+        assert_eq!(c_tr.computed_value("z-index"), "10");
+        assert_eq!(c_tr.computed_value("opacity"), "1");
+        assert_eq!(c_tr.computed_value("order"), "7");
+    }
+    // 对比默认浅色调色板宿主下的深色容器：`@property initial-value: CanvasText` 仍求值为黑色。
+    let (p_light_host, c_light_host) = resolve_parent_child(
+        dark_host_css,
+        NodeFacts::new("div").with_class("box"),
+        NodeFacts::new("div").with_class("child"),
+        &env,
+    );
+    assert_eq!(p_light_host.computed_value("--tc"), "rgb(0, 0, 0)");
+    assert_eq!(c_light_host.computed_value("z-index"), "10");
+    assert_eq!(c_light_host.computed_value("opacity"), "1");
+    assert_eq!(c_light_host.computed_value("order"), "99");
+
+    // 3. `animation-timeline` `<dashed-ident>` 按 CSSOM 转义序列化。
+    for (decl, want) in [
+        ("animation-timeline: --my\\ timeline;", "--my\\ timeline"),
+        (
+            "animation-timeline: --a, --my\\ b, scroll(), view();",
+            "--a, --my\\ b, scroll(), view()",
+        ),
+        ("animation-timeline: --\\ ;", "--\\ "),
+        ("animation-timeline: --123;", "--123"),
+        ("animation-timeline: --a\\!b;", "--a\\!b"),
+    ] {
+        let tr = resolve_full_standalone(
+            &format!("#e {{ {decl} }}"),
+            NodeFacts::new("div").with_id("e"),
+            &env,
+        );
+        assert_eq!(tr.computed_value("animation-timeline"), want, "`{decl}`");
+    }
+
+    // 4. 非 `subgrid` 轨道列表省略空 `<line-names>` `[]`，而 `subgrid` 保留 `[]` 占位。
+    for (decl, prop, want) in [
+        (
+            "grid-template-columns: [] 100px;",
+            "grid-template-columns",
+            "100px",
+        ),
+        (
+            "grid-template-columns: [] 100px [];",
+            "grid-template-columns",
+            "100px",
+        ),
+        (
+            "grid-template-columns: [a] 100px [] 200px [b];",
+            "grid-template-columns",
+            "[a] 100px 200px [b]",
+        ),
+        (
+            "grid-template-columns: repeat(2, [] 100px []);",
+            "grid-template-columns",
+            "repeat(2, 100px)",
+        ),
+        (
+            "grid-template-columns: repeat(auto-fill, [] 100px);",
+            "grid-template-columns",
+            "repeat(auto-fill, 100px)",
+        ),
+        (
+            "grid-template-columns: [a] repeat(2, [] 100px []) [b];",
+            "grid-template-columns",
+            "[a] repeat(2, 100px) [b]",
+        ),
+        (
+            "grid-template-columns: [my\\ name] 100px;",
+            "grid-template-columns",
+            "[my\\ name] 100px",
+        ),
+        (
+            "grid-template-columns: subgrid [] [];",
+            "grid-template-columns",
+            "subgrid [] []",
+        ),
+        (
+            "grid-template-columns: subgrid [a] [] [b];",
+            "grid-template-columns",
+            "subgrid [a] [] [b]",
+        ),
+        (
+            "grid-template-columns: subgrid repeat(auto-fill, []);",
+            "grid-template-columns",
+            "subgrid repeat(auto-fill, [])",
+        ),
+        (
+            "grid-template-columns: subgrid [a] repeat(2, []) [b];",
+            "grid-template-columns",
+            "subgrid [a] repeat(2, []) [b]",
+        ),
+        (
+            r#"grid-template: [] "a" 100px [] / [] 200px [];"#,
+            "grid-template-rows",
+            "100px",
+        ),
+        (
+            r#"grid-template: [] "a" 100px [] / [] 200px [];"#,
+            "grid-template-columns",
+            "200px",
+        ),
+    ] {
+        let tr = resolve_full_standalone(
+            &format!("#e {{ {decl} }}"),
+            NodeFacts::new("div").with_id("e"),
+            &env,
+        );
+        assert_eq!(tr.computed_value(prop), want, "`{decl}` ({prop})");
+    }
+    assert_eq!(
+        CapabilityMatrix::FULL_CASCADE
+            .evaluate_supports_css("(grid-template-columns: [a] [] 100px)"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn computed_style_eq_canonical_initial_values_and_animation_duration_auto() {
+    let env = Environment::full_cascade();
+    let baseline = resolve_full_standalone("", NodeFacts::new("div").with_id("e"), &env);
+    assert!(baseline.style.grid.is_none());
+    assert!(baseline.style.effects.is_none());
+
+    // 1. 所有显式 CSS 初始声明（含简写与等价形式）均须与空基线保持结构 `Eq`，且不分配稀疏块。
+    let explicit_all = resolve_full_standalone(
+        "#e { \
+            transform: none; translate: none; scale: none; rotate: none; \
+            filter: none; backdrop-filter: none; clip-path: none; \
+            mix-blend-mode: normal; transform-origin: center; \
+            will-change: auto; transition: all 0s ease 0s; animation: none; \
+            grid-template-columns: none; grid-template-rows: none; grid-template-areas: none; \
+            grid-auto-columns: auto; grid-auto-rows: auto; \
+            grid-column-start: auto; grid-column-end: auto; \
+            grid-row-start: auto; grid-row-end: auto; \
+            content: normal; object-position: center; word-spacing: 0px; \
+        }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert!(explicit_all.style.grid.is_none());
+    assert!(explicit_all.style.effects.is_none());
+    assert_eq!(explicit_all.style, baseline.style);
+
+    for single in [
+        "transform-origin: 50% 50%;",
+        "transform-origin: 50% 50% 0px;",
+        "animation-duration: auto;",
+        "animation-duration: initial;",
+        "object-position: 50% 50%;",
+        "word-spacing: normal;",
+        "word-spacing: 0px;",
+    ] {
+        let tr = resolve_full_standalone(
+            &format!("#e {{ {single} }}"),
+            NodeFacts::new("div").with_id("e"),
+            &env,
+        );
+        assert!(tr.style.effects.is_none(), "effects sparse for `{single}`");
+        assert!(tr.style.grid.is_none(), "grid sparse for `{single}`");
+        assert_eq!(tr.style, baseline.style, "Eq baseline for `{single}`");
+    }
+
+    // 2. 先写入非默认值再 `initial` 重置时，Stage 7 折叠稀疏块回 `None` 并恢复结构 `Eq`。
+    let reset_back = resolve_full_standalone(
+        "#e { transform: scale(2); grid-template-columns: 1fr; } \
+         #e { transform: initial; grid-template-columns: initial; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert!(reset_back.style.effects.is_none());
+    assert!(reset_back.style.grid.is_none());
+    assert_eq!(reset_back.style, baseline.style);
+
+    // 3. 显式 `animation-duration: 0s` 与初始 `auto` 必须保持可区分，且子元素 `inherit + scroll()` 精确对齐 Chrome 158。
+    let explicit_zero = resolve_full_standalone(
+        "#e { animation-duration: 0s; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_ne!(explicit_zero.style, baseline.style);
+    assert_eq!(explicit_zero.computed_value("animation-duration"), "0s");
+
+    for (parent_decl, child_decl, want_child) in [
+        (
+            "",
+            "animation-duration: inherit; animation-timeline: scroll();",
+            "auto",
+        ),
+        (
+            "animation-duration: auto;",
+            "animation-duration: inherit; animation-timeline: scroll();",
+            "auto",
+        ),
+        (
+            "animation-duration: initial;",
+            "animation-duration: inherit; animation-timeline: scroll();",
+            "auto",
+        ),
+        (
+            "animation: none;",
+            "animation-duration: inherit; animation-timeline: scroll();",
+            "auto",
+        ),
+        (
+            "animation-duration: 0s;",
+            "animation-duration: inherit; animation-timeline: scroll();",
+            "0s",
+        ),
+        (
+            "animation-duration: auto, auto;",
+            "animation-duration: inherit; animation-timeline: scroll(), auto;",
+            "auto, auto",
+        ),
+    ] {
+        let css = format!(".p {{ {parent_decl} }} .c {{ {child_decl} }}");
+        let (_, c_tr) = resolve_parent_child(
+            &css,
+            NodeFacts::new("div").with_class("p"),
+            NodeFacts::new("div").with_class("c"),
+            &env,
+        );
+        assert_eq!(
+            c_tr.computed_value("animation-duration"),
+            want_child,
+            "parent `{parent_decl}` -> child `{child_decl}`"
+        );
+    }
+}
+
+#[test]
+fn root_color_inherit_unset_current_color_and_border_width_medium_parity() {
+    let env_light = Environment::full_cascade();
+    let env_dark = Environment {
+        color_scheme: ColorSchemePref::Dark,
+        ..Environment::full_cascade()
+    };
+
+    // 1. 根元素 `:root` 在 `color-scheme: dark` 下的 `initial`/`inherit`/`unset`/`currentColor`/`revert`/`all` 矩阵。
+    for (css, env, want_color, want_border) in [
+        (
+            ":root { color-scheme: dark; }",
+            &env_light,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { color-scheme: dark; color: initial; }",
+            &env_light,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { color-scheme: dark; color: inherit; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: dark; color: unset; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: dark; color: currentColor; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: dark; color: color-mix(in srgb, currentColor 50%, red); }",
+            &env_light,
+            "color(srgb 0.5 0 0)",
+            "color(srgb 0.5 0 0)",
+        ),
+        (
+            ":root { color-scheme: dark; color: revert; }",
+            &env_light,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { color-scheme: dark; color: revert-layer; }",
+            &env_light,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { all: initial; color-scheme: dark; }",
+            &env_light,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { all: inherit; color-scheme: dark; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { all: unset; color-scheme: dark; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: dark; all: initial; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: light dark; color: initial; }",
+            &env_dark,
+            "rgb(255, 255, 255)",
+            "rgb(255, 255, 255)",
+        ),
+        (
+            ":root { color-scheme: light dark; color: inherit; }",
+            &env_dark,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: light dark; color: unset; }",
+            &env_dark,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+        (
+            ":root { color-scheme: light dark; color: initial; }",
+            &env_light,
+            "rgb(0, 0, 0)",
+            "rgb(0, 0, 0)",
+        ),
+    ] {
+        let root_node = NodeFacts::new("html").with_states(super::PseudoStateFlags::ROOT);
+        let tr = resolve_full_standalone(css, root_node, env);
+        assert_eq!(tr.computed_value("color"), want_color, "color `{css}`");
+        assert_eq!(
+            tr.computed_value("border-top-color"),
+            want_border,
+            "border-top-color `{css}`"
+        );
+        assert_eq!(
+            tr.computed_value("outline-color"),
+            want_border,
+            "outline-color `{css}`"
+        );
+        assert_eq!(
+            tr.computed_value("caret-color"),
+            want_border,
+            "caret-color `{css}`"
+        );
+        assert_eq!(
+            tr.computed_value("text-decoration-color"),
+            want_border,
+            "text-decoration-color `{css}`"
+        );
+    }
+
+    // 2. 初始 `border-width: medium`(3px) 仅在 `border-style: none|hidden` 时归零，且 `inherit` 对齐 Chrome 158。
+    let tr_solid = resolve_full_standalone(
+        ".x { border-style: solid; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    for side in [
+        "border-top-width",
+        "border-right-width",
+        "border-bottom-width",
+        "border-left-width",
+    ] {
+        assert_eq!(tr_solid.computed_value(side), "3px", "solid {side}");
+    }
+
+    let tr_top_solid = resolve_full_standalone(
+        ".x { border-top-style: solid; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    assert_eq!(tr_top_solid.computed_value("border-top-width"), "3px");
+    assert_eq!(tr_top_solid.computed_value("border-right-width"), "0px");
+    assert_eq!(tr_top_solid.computed_value("border-bottom-width"), "0px");
+    assert_eq!(tr_top_solid.computed_value("border-left-width"), "0px");
+
+    for decl in [
+        "border-style: solid; border-width: initial;",
+        "border-style: solid; border-width: unset;",
+        "border-style: solid; border-width: revert;",
+        "border-style: solid; border-width: var(--missing);",
+    ] {
+        let tr = resolve_full_standalone(
+            &format!(".x {{ {decl} }}"),
+            NodeFacts::new("div").with_class("x"),
+            &env_light,
+        );
+        assert_eq!(tr.computed_value("border-top-width"), "3px", "`{decl}`");
+    }
+
+    for decl in [
+        "border-style: none; border-width: 5px;",
+        "border-style: hidden; border-width: 5px;",
+    ] {
+        let tr = resolve_full_standalone(
+            &format!(".x {{ {decl} }}"),
+            NodeFacts::new("div").with_class("x"),
+            &env_light,
+        );
+        assert_eq!(tr.computed_value("border-top-width"), "0px", "`{decl}`");
+    }
+
+    // 父子 `border-width: inherit` 矩阵（对齐 Chrome 158）。
+    for (p_decl, c_decl, want_p, want_c) in [
+        (
+            "border-style: none; border-width: 5px;",
+            "border-style: solid; border-width: inherit;",
+            "0px",
+            "5px",
+        ),
+        (
+            "border-style: hidden; border-width: 5px;",
+            "border-style: solid; border-width: inherit;",
+            "0px",
+            "5px",
+        ),
+        (
+            "border-style: none;",
+            "border-style: solid; border-width: inherit;",
+            "0px",
+            "3px",
+        ),
+        (
+            "border-width: 0px;",
+            "border-style: solid; border-width: inherit;",
+            "0px",
+            "0px",
+        ),
+        (
+            "border-style: solid; border-width: 5px;",
+            "border-style: none; border-width: inherit;",
+            "5px",
+            "0px",
+        ),
+        (
+            "border-style: solid; border-width: 5px;",
+            "border-style: solid; border-width: inherit;",
+            "5px",
+            "5px",
+        ),
+    ] {
+        let css = format!(".p {{ {p_decl} }} .c {{ {c_decl} }}");
+        let (p_tr, c_tr) = resolve_parent_child(
+            &css,
+            NodeFacts::new("div").with_class("p"),
+            NodeFacts::new("div").with_class("c"),
+            &env_light,
+        );
+        assert_eq!(
+            p_tr.computed_value("border-top-width"),
+            want_p,
+            "parent `{p_decl}`"
+        );
+        assert_eq!(
+            c_tr.computed_value("border-top-width"),
+            want_c,
+            "child `{p_decl}` -> `{c_decl}`"
+        );
+    }
+
+    // `ComputedStyle` 结构 `Eq` 与兄弟 `outline-width`（不被 `outline-style: none` 归零）回归。
+    let base = resolve_full_standalone("", NodeFacts::new("div").with_class("x"), &env_light);
+    let bw_med = resolve_full_standalone(
+        ".x { border-width: medium; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    let bw_3 = resolve_full_standalone(
+        ".x { border-width: 3px; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    let solid_med = resolve_full_standalone(
+        ".x { border-style: solid; border-width: medium; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    assert_eq!(base.style, bw_med.style);
+    assert_eq!(base.style, bw_3.style);
+    assert_eq!(tr_solid.style, solid_med.style);
+    assert_eq!(
+        base.style.layout.border_width,
+        ComputedStyle::initial().layout.border_width
+    );
+
+    let tr_outline = resolve_full_standalone(
+        ".x { outline-style: none; outline-width: 5px; }",
+        NodeFacts::new("div").with_class("x"),
+        &env_light,
+    );
+    assert_eq!(tr_outline.computed_value("outline-width"), "5px");
+    assert_eq!(base.computed_value("outline-width"), "3px");
+}

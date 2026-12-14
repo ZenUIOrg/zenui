@@ -1088,8 +1088,23 @@ fn format_canonical_linear_fn(args: &[CssValue], ctx: &CalcContext) -> Option<St
     Some(format!("linear({})", rendered.join(", ")))
 }
 
-/// 格式化网格轨道列表（确保多轨道、`repeat()`、`minmax()` 与 `fit-content()` 中的无单位 `0` 统一输出 `0px`）。
+/// 格式化网格轨道列表（确保多轨道、`repeat()`、`minmax()` 与 `fit-content()` 中的无单位 `0` 统一输出 `0px`，
+/// 非 `subgrid` 轨道列表省略空 `<line-names>` `[]`，而 `subgrid` 中保留空 `[]` 占位）。
 pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> String {
+    let is_subgrid = match value {
+        CssValue::Ident(s) => s.eq_ignore_ascii_case("subgrid"),
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => items.first().is_some_and(
+            |first| matches!(first, CssValue::Ident(s) if s.eq_ignore_ascii_case("subgrid")),
+        ),
+        _ => false,
+    };
+    format_grid_tracks_inner(value, ctx, is_subgrid)
+}
+
+fn format_grid_tracks_inner(value: &CssValue, ctx: &CalcContext, is_subgrid: bool) -> String {
     match value {
         CssValue::Function { name, args } if name.eq_ignore_ascii_case("repeat") => {
             let mut rendered = Vec::with_capacity(args.len());
@@ -1100,7 +1115,7 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
                 {
                     rendered.push(n.max(1).to_string());
                 } else {
-                    rendered.push(format_grid_tracks_value(a, ctx));
+                    rendered.push(format_grid_tracks_inner(a, ctx, is_subgrid));
                 }
             }
             format!("repeat({})", rendered.join(", "))
@@ -1110,12 +1125,18 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
         {
             let rendered: Vec<String> = args
                 .iter()
-                .map(|a| format_grid_tracks_value(a, ctx))
+                .map(|a| format_grid_tracks_inner(a, ctx, is_subgrid))
                 .collect();
             format!("{}({})", name.to_ascii_lowercase(), rendered.join(", "))
         }
         CssValue::Ident(s) => s.to_ascii_lowercase(),
-        CssValue::BracketBlock(inner) => format!("[{}]", serialize_css_value_raw(inner)),
+        CssValue::BracketBlock(inner) => {
+            if !is_subgrid && matches!(inner.as_ref(), CssValue::Empty) {
+                String::new()
+            } else {
+                format!("[{}]", serialize_css_value_raw(inner))
+            }
+        }
         CssValue::Number(n) if *n == 0.0 => "0px".to_owned(),
         CssValue::Number(n) => format_css_number(*n),
         CssValue::Dimension {
@@ -1127,7 +1148,11 @@ pub(crate) fn format_grid_tracks_value(value: &CssValue, ctx: &CalcContext) -> S
             items,
         } => items
             .iter()
-            .map(|i| format_grid_tracks_value(i, ctx))
+            .filter(|i| {
+                is_subgrid
+                    || !matches!(i, CssValue::BracketBlock(inner) if matches!(inner.as_ref(), CssValue::Empty))
+            })
+            .map(|i| format_grid_tracks_inner(i, ctx, is_subgrid))
             .collect::<Vec<_>>()
             .join(" "),
         other => format_lp_text(other, ctx, true)
