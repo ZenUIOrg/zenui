@@ -986,15 +986,27 @@ impl DeferredMathNode {
                         }
                         EvalOp::Sin(is_deg) => {
                             let x = vals.pop().unwrap_or(f64::NAN);
-                            super::calc_eval::css_sin_deg(if is_deg { x } else { x.to_degrees() })
+                            super::calc_eval::css_sin_deg(if is_deg {
+                                x
+                            } else {
+                                super::calc_eval::css_rad_to_deg_safe(x)
+                            })
                         }
                         EvalOp::Cos(is_deg) => {
                             let x = vals.pop().unwrap_or(f64::NAN);
-                            super::calc_eval::css_cos_deg(if is_deg { x } else { x.to_degrees() })
+                            super::calc_eval::css_cos_deg(if is_deg {
+                                x
+                            } else {
+                                super::calc_eval::css_rad_to_deg_safe(x)
+                            })
                         }
                         EvalOp::Tan(is_deg) => {
                             let x = vals.pop().unwrap_or(f64::NAN);
-                            super::calc_eval::css_tan_deg(if is_deg { x } else { x.to_degrees() })
+                            super::calc_eval::css_tan_deg(if is_deg {
+                                x
+                            } else {
+                                super::calc_eval::css_rad_to_deg_safe(x)
+                            })
                         }
                         EvalOp::Asin => vals.pop().unwrap_or(f64::NAN).asin().to_degrees(),
                         EvalOp::Acos => vals.pop().unwrap_or(f64::NAN).acos().to_degrees(),

@@ -109,6 +109,20 @@ pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
     }
 }
 
+/// 将无单位弧度安全转换为角度：常规范围内直接 `r.to_degrees()` 保持 `sin(pi)==0` /
+/// `cos(pi/2)==0` / `tan(pi/2)==+inf` 位精确，仅当 `|r| > 3.13e306` 导致乘法上溢至 `±inf` 时先对 `2π` 取模。
+pub(crate) fn css_rad_to_deg_safe(r: f64) -> f64 {
+    if !r.is_finite() {
+        return r;
+    }
+    let deg = r.to_degrees();
+    if deg.is_finite() {
+        deg
+    } else {
+        r.rem_euclid(std::f64::consts::TAU).to_degrees()
+    }
+}
+
 pub(crate) fn css_sin_deg(d: f64) -> f64 {
     if !d.is_finite() {
         return f64::NAN;
@@ -790,7 +804,7 @@ fn eval_math_fn(
     };
     let angle_deg = |q: &EvalQty| -> Option<f64> {
         match q {
-            EvalQty::Number(r) => Some(r.to_degrees()),
+            EvalQty::Number(r) => Some(css_rad_to_deg_safe(*r)),
             EvalQty::Deg(d) => Some(*d),
             _ => None,
         }

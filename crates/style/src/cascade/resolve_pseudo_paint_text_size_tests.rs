@@ -605,3 +605,174 @@ fn animation_range_scroll_text_overflow_string_text_indent_flags_and_stretch_mat
         );
     }
 }
+
+#[test]
+fn content_normalizes_per_element_and_pseudo_element_target_and_preserves_eq() {
+    use super::CascadePseudoElement;
+
+    let env = Environment::full_cascade();
+    let resolve_target = |css: &str, node: NodeFacts, pseudo: Option<CascadePseudoElement>| {
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).unwrap();
+        let layers = StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        };
+        Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(node).with_pseudo_element(pseudo),
+            &Inherited::root(&env),
+            None,
+            &env,
+        )
+        .unwrap()
+    };
+
+    // 1. 普通元素：`undeclared` / `normal` / `none` / `initial` / `unset` / `revert-layer` / IACVT
+    //    一律规范为 `"normal"`（`props.content == None`）且满足 `ComputedStyle::Eq`。
+    let base_el = resolve_target("", NodeFacts::new("div").with_id("e"), None);
+    assert_eq!(base_el.computed_value("content"), "normal");
+    assert_eq!(base_el.style.props.content, None);
+    for decl in [
+        "content: normal;",
+        "content: none;",
+        "content: initial;",
+        "content: unset;",
+        "content: revert-layer;",
+        "content: var(--missing);",
+    ] {
+        let tr = resolve_target(
+            &format!("#e {{ {decl} }}"),
+            NodeFacts::new("div").with_id("e"),
+            None,
+        );
+        assert_eq!(tr.computed_value("content"), "normal", "element `{decl}`");
+        assert_eq!(tr.style.props.content, None, "element props `{decl}`");
+        assert_eq!(tr.style, base_el.style, "element Eq `{decl}`");
+    }
+    assert_eq!(
+        resolve_target(
+            r#"#e { content: ""; }"#,
+            NodeFacts::new("div").with_id("e"),
+            None
+        )
+        .computed_value("content"),
+        "\"\""
+    );
+    assert_eq!(
+        resolve_target(
+            r#"#e { content: "hi"; }"#,
+            NodeFacts::new("div").with_id("e"),
+            None
+        )
+        .computed_value("content"),
+        "\"hi\""
+    );
+
+    // 2. `::before` 与 `::after`：`undeclared` / `normal` / `none` / `initial` / `unset` / 空 `revert-layer` / IACVT
+    //    一律规范为 `"none"`（`props.content == Some("none")`）且满足 `ComputedStyle::Eq`。
+    for (pseudo, suffix) in [
+        (CascadePseudoElement::Before, "::before"),
+        (CascadePseudoElement::After, "::after"),
+    ] {
+        let base_pe = resolve_target("", NodeFacts::new("div").with_id("e"), Some(pseudo));
+        assert_eq!(base_pe.computed_value("content"), "none");
+        assert_eq!(base_pe.style.props.content.as_deref(), Some("none"));
+        for decl in [
+            "content: normal;",
+            "content: none;",
+            "content: initial;",
+            "content: unset;",
+            "content: revert-layer;",
+            "content: var(--missing);",
+        ] {
+            let tr = resolve_target(
+                &format!("#e{suffix} {{ {decl} }}"),
+                NodeFacts::new("div").with_id("e"),
+                Some(pseudo),
+            );
+            assert_eq!(tr.computed_value("content"), "none", "{suffix} `{decl}`");
+            assert_eq!(
+                tr.style.props.content.as_deref(),
+                Some("none"),
+                "{suffix} props `{decl}`"
+            );
+            assert_eq!(tr.style, base_pe.style, "{suffix} Eq `{decl}`");
+        }
+        let tr_rl = resolve_target(
+            &format!(
+                "@layer lo {{ #e{suffix} {{ content: \"lo\"; }} }} \
+                 @layer hi {{ #e{suffix} {{ content: revert-layer; }} }}"
+            ),
+            NodeFacts::new("div").with_id("e"),
+            Some(pseudo),
+        );
+        assert_eq!(tr_rl.computed_value("content"), "\"lo\"");
+        let tr_empty = resolve_target(
+            &format!("#e{suffix} {{ content: \"\"; }}"),
+            NodeFacts::new("div").with_id("e"),
+            Some(pseudo),
+        );
+        assert_eq!(tr_empty.computed_value("content"), "\"\"");
+    }
+
+    // 3. `::placeholder` 与 `::selection` 与普通元素一致：`undeclared` / `normal` / `none` 均规范为 `"normal"`。
+    for (pseudo, suffix) in [
+        (CascadePseudoElement::Placeholder, "::placeholder"),
+        (CascadePseudoElement::Selection, "::selection"),
+    ] {
+        for css in [
+            String::new(),
+            format!("#e{suffix} {{ content: normal; }}"),
+            format!("#e{suffix} {{ content: none; }}"),
+        ] {
+            let tr = resolve_target(&css, NodeFacts::new("input").with_id("e"), Some(pseudo));
+            assert_eq!(tr.computed_value("content"), "normal", "{suffix} `{css}`");
+        }
+    }
+
+    // 4. `content: inherit` 从普通元素（未声明/`normal`/`none`）继承至子元素保持 `"normal"`，
+    //    继承至 `::before`/`::after` 按目标伪元素规范为 `"none"`。
+    let inherit_css = r#"
+        #p { content: none; }
+        #c { content: inherit; }
+        #p::before { content: inherit; }
+        #p::after { content: inherit; }
+    "#;
+    let sheet = CompiledSheet::parse_css(inherit_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let p_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_id("p")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(p_tr.computed_value("content"), "normal");
+    let p_inherited = Inherited::from_parent(&p_tr.style);
+    let c_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("span").with_id("c")),
+        &p_inherited,
+        Some(&p_tr.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(c_tr.computed_value("content"), "normal");
+
+    for pseudo in [CascadePseudoElement::Before, CascadePseudoElement::After] {
+        let pe_tr = Resolve::resolve_layers_with_trace(
+            &layers,
+            &Facts::standalone(NodeFacts::new("div").with_id("p"))
+                .with_pseudo_element(Some(pseudo)),
+            &p_inherited,
+            Some(&p_tr.style),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(pe_tr.computed_value("content"), "none");
+    }
+}

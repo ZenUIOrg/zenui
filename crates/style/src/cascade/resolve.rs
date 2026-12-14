@@ -529,10 +529,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
     // 用当前元素最终 `font-size` 定稿仅依赖字号的 `@property`（`em`/`ex`/`ch`/`cap`/`ic`
     // 及 `:root` 下 `rem`/`rex`/`rch`/`rcap`/`ric`），供随后的 `line-height` 消费。
     if facts.is_root() {
-        style.root_font_size_px = Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
+        style.root_font_size_px.0 = Some(MathF64::from_f64(style.text.font_size.to_f64_px()));
     }
     let final_root_fs_px = style
         .root_font_size_px
+        .0
         .map_or(initial_root_fs_px, MathF64::to_f64);
     let post_fs_calc_ctx = CalcContext {
         root_font_size_px: final_root_fs_px,
@@ -638,10 +639,11 @@ pub(crate) fn resolve_layers_with_trace_inner(
         style.text.font_size.to_f64_px(),
     );
     if facts.is_root() {
-        style.root_line_height_px = Some(MathF64::from_f64(elem_lh_px));
+        style.root_line_height_px.0 = Some(MathF64::from_f64(elem_lh_px));
     }
     let final_root_lh_px = style
         .root_line_height_px
+        .0
         .map_or(initial_root_lh_px, MathF64::to_f64);
 
     // 阶段 5c：用当前元素最终 `font-size` 与 `line-height` 完成含 `lh` 的延迟已注册 `@property` 绝对化。
@@ -825,10 +827,16 @@ pub(crate) fn resolve_layers_with_trace_inner(
         )?;
     }
 
-    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛 + `forced-colors` 强制系统色）。
+    // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 归零边框宽度、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
     apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
+    super::resolve_reset::apply_content_normalization(
+        &mut style,
+        facts.pseudo_element,
+        &mut prop_traces,
+        record_trace,
+    );
     apply_forced_colors(
         &mut style,
         inherited,
@@ -847,17 +855,17 @@ pub(crate) fn resolve_layers_with_trace_inner(
     if facts.pseudo_element.is_none()
         && let Some(subject) = facts.subject()
     {
-        style.facts_container_type = match subject.container_type {
+        style.facts_container_type.0 = match subject.container_type {
             ContainerTypeFact::Normal => ContainerTypeVal::Normal,
             ContainerTypeFact::InlineSize => ContainerTypeVal::InlineSize,
             ContainerTypeFact::Size => ContainerTypeVal::Size,
         };
         if !subject.container_names.is_empty() {
-            style.facts_container_names = Some(Arc::from(subject.container_names.join(" ")));
+            style.facts_container_names.0 = Some(Arc::from(subject.container_names.join(" ")));
         }
-        style.outer_cq_w = outer_cq_w;
-        style.outer_cq_h = outer_cq_h;
-        style.facts_container_size = subject.container_size;
+        style.outer_cq_w.0 = outer_cq_w;
+        style.outer_cq_h.0 = outer_cq_h;
+        style.facts_container_size.0 = subject.container_size;
         if subject.has_effective_attrs() {
             style.container_attrs.0 = Some(Arc::new(subject.snapshot_attrs()));
         }

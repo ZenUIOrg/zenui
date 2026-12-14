@@ -1229,6 +1229,38 @@ pub(crate) fn apply_animation_duration_resolution(
     }
 }
 
+/// 按 CSS Content 3 与 Chrome 158 规则按目标元素/伪元素规范化 `content` 计算值：
+/// - `::before` / `::after` 上未声明、`normal`、初始态或 IACVT 回退均规范为 `"none"`；
+/// - 普通元素及 `::placeholder` / `::selection` 上显式 `none` 规范为 `"normal"`（`None`）。
+pub(crate) fn apply_content_normalization(
+    style: &mut ComputedStyle,
+    pseudo: Option<super::types::CascadePseudoElement>,
+    traces: &mut BTreeMap<String, PropertyTrace>,
+    record_trace: bool,
+) {
+    let is_generated_pseudo = matches!(
+        pseudo,
+        Some(
+            super::types::CascadePseudoElement::Before | super::types::CascadePseudoElement::After
+        )
+    );
+    if is_generated_pseudo {
+        if style.props.content.is_none() {
+            style.props.content = Some(Arc::from("none"));
+            style.clear_text_override(StandardProperty::Content);
+            if record_trace && let Some(tr) = traces.get_mut("content") {
+                tr.value = "none".to_owned();
+            }
+        }
+    } else if style.props.content.as_deref() == Some("none") {
+        style.props.content = None;
+        style.clear_text_override(StandardProperty::Content);
+        if record_trace && let Some(tr) = traces.get_mut("content") {
+            tr.value = "normal".to_owned();
+        }
+    }
+}
+
 /// 将全默认值的稀疏块折叠回 `None`，保证 `ComputedStyle` 对等价 CSS 初始值满足结构 `Eq`。
 pub(crate) fn canonicalize_sparse_blocks(style: &mut ComputedStyle) {
     if style.grid.as_deref() == Some(&GridTracks::default()) {
@@ -1252,15 +1284,15 @@ pub(crate) fn initial_style_from_inherited(
     style.color_css = inherited.color_css.clone();
     style.color_system = inherited.color_system;
     style.color_exact = inherited.color_exact;
-    style.root_font_size_px = inherited.root_font_size_px;
-    style.root_line_height_px = inherited.root_line_height_px;
+    style.root_font_size_px.0 = inherited.root_font_size_px;
+    style.root_line_height_px.0 = inherited.root_line_height_px;
     style.computed_text_overrides = inherited.inherited_text_overrides.clone();
     style.system_color_props = inherited.inherited_system_colors.clone();
-    style.ancestor_container_fonts = inherited.container_fonts.clone();
-    style.ancestor_style_containers = inherited.ancestor_style_containers.clone();
-    style.parent_custom_props_snapshot = inherited.custom_props.clone();
-    style.parent_slots_snapshot = inherited.parent_slots.clone();
-    style.has_parent = inherited.from_parent;
+    style.ancestor_container_fonts.0 = inherited.container_fonts.clone();
+    style.ancestor_style_containers.0 = inherited.ancestor_style_containers.clone();
+    style.parent_custom_props_snapshot.0 = inherited.custom_props.clone();
+    style.parent_slots_snapshot.0 = inherited.parent_slots.clone();
+    style.has_parent.0 = inherited.from_parent;
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;

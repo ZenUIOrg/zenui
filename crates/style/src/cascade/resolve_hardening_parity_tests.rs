@@ -1158,8 +1158,9 @@ fn deep_ancestor_container_chain_builds_compares_bounds_lookup_and_drops_without
             leaf_style = ComputedStyle::initial();
             leaf_style.props.container_type = ContainerTypeVal::InlineSize;
             leaf_style.props.container_name = Some(Arc::from("mid"));
-            leaf_style.ancestor_container_fonts = cur_inherited.container_fonts.clone();
-            leaf_style.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+            leaf_style.ancestor_container_fonts.0 = cur_inherited.container_fonts.clone();
+            leaf_style.ancestor_style_containers.0 =
+                cur_inherited.ancestor_style_containers.clone();
         }
         cur_inherited = Inherited::from_parent(&leaf_style);
     }
@@ -1179,8 +1180,8 @@ fn deep_ancestor_container_chain_builds_compares_bounds_lookup_and_drops_without
     for _ in 0..5_000usize {
         let mut step = ComputedStyle::initial();
         step.props.container_type = ContainerTypeVal::InlineSize;
-        step.ancestor_container_fonts = cur_inherited.container_fonts.clone();
-        step.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+        step.ancestor_container_fonts.0 = cur_inherited.container_fonts.clone();
+        step.ancestor_style_containers.0 = cur_inherited.ancestor_style_containers.clone();
         cur_inherited = Inherited::from_parent(&step);
     }
     let dbg = format!("{:?}", cur_inherited.container_fonts);

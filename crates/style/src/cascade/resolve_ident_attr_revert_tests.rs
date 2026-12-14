@@ -271,7 +271,7 @@ fn direct_css_values_5_attr_fallbacks_typed_units_shorthands_and_supports() {
     };
 
     for (cls, attr_pair, expected, expect_iacvt) in [
-        ("c1", None, "none", false),
+        ("c1", None, "normal", false),
         ("c2", None, "open-quote", false),
         ("c3", None, "counter(c)", false),
         ("c4", None, "\"a\" / \"alt\"", false),

@@ -1257,12 +1257,15 @@ pub(crate) enum FontDeferSubOutcome {
 }
 
 /// 在延迟 `font-size`/`line-height` 预展开路径中求值单个 `attr(...)`，
-/// 与标准/自定义属性求值器共享全类型循环检测与回退期间属性栈不变量。
+/// 与标准/自定义属性求值器共享全类型循环检测、回退期间属性栈与 `<syntax>` 预校验不变量。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_non_deferred_attr_for_font(
     raw: &str,
     inner: &[SpannedToken],
     facts: &Facts,
+    depth: usize,
+    from_theme: bool,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     active_attrs: &mut Vec<String>,
     remaining_steps: &mut usize,
     spans: &mut FontDeferSpanList,
@@ -1393,8 +1396,39 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     return FontDeferSubOutcome::Cycle(entry);
                 }
             };
+            // 即使子表达式命中延迟 `em`/`lh` 自定义属性，也必须先基于阶段 4 的初算类型值执行
+            // `finish_attr_type_syntax` 语法校验：若类型不匹配（如 `type(<color>)` 收到 `<length>`），
+            // 立即转走回退分支，避免把未激活的延迟变量泄漏给循环消解器造成误判 IACVT。
             let converted = if nested_hit_deferred {
-                Some(zenui_css::lexer::normalize_eof_trailing_backslash_escape(&sub).into_owned())
+                active_attrs.push(attr_name.to_owned());
+                let concrete = substitute_inside_attr_custom(
+                    &sub,
+                    facts,
+                    &|name| lookup_var(name),
+                    false,
+                    from_theme,
+                    active_attrs,
+                    depth + 1,
+                    remaining_steps,
+                );
+                active_attrs.pop();
+                match concrete {
+                    Ok(CustomInnerSub::Value {
+                        text: concrete_text,
+                        ..
+                    }) if finish_attr_type_syntax(&concrete_text, parsed_syntax.as_ref())
+                        .is_some() =>
+                    {
+                        Some(
+                            zenui_css::lexer::normalize_eof_trailing_backslash_escape(&sub)
+                                .into_owned(),
+                        )
+                    }
+                    Ok(CustomInnerSub::Cycle(entry)) if entry != attr_name => {
+                        return FontDeferSubOutcome::Cycle(entry);
+                    }
+                    _ => None,
+                }
             } else {
                 finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
             };

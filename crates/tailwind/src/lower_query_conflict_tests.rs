@@ -794,3 +794,211 @@ fn physical_and_logical_shorthand_conflict_detection_uses_ltr_rtl_intersection()
         );
     }
 }
+
+#[test]
+fn amp_splicing_wraps_gluing_continuations_and_type_prefixes_with_is_matching_tailwind_and_chrome()
+{
+    use zenui_style::cascade::{
+        ElementTree, Environment, Facts, Inherited, NodeFacts, PseudoStateFlags, Resolve,
+        StyleLayers, ThemeVars,
+    };
+
+    let mut ds = DesignSystem::new();
+    let mut theme = ThemeVars::new();
+    theme.insert("--spacing", "0.25rem").unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(theme),
+        ..Environment::full_cascade()
+    };
+
+    // 1. `&` 后紧接非复合起首/非分隔字符时必须包裹 `:is(...)` 并按 CSS 语法失效剪枝，绝不黏连伪造 hook。
+    for bad in [
+        "[&x]:p-4",
+        "[&.foo]:[&bar]:p-4",
+        "[&_d]:[&iv]:p-4",
+        "[&:focus]:[&-within]:p-4",
+        r"[&\31]:p-4",
+        "[&a,&b]:p-4",
+        "[&*]:p-4",
+        "[&|div]:p-4",
+        "[&/foo/]:p-4",
+        "[&1]:p-4",
+        "[&--foo]:p-4",
+        "[&-foo]:p-4",
+        "[&div]:p-4",
+        "[:is(&x)]:p-4",
+        "[:not(&x)]:p-4",
+        "[&:is(&x)]:p-4",
+        "group-[&x]:p-4",
+        "peer-[&x]:p-4",
+        "[&x]:before:p-4",
+    ] {
+        let lowered = ds.lower_candidates(&[bad]).expect("lower bad amp");
+        assert_eq!(
+            lowered.sheet.rule_count(),
+            0,
+            "invalid `&` continuation `{bad}` must prune to 0 live rules"
+        );
+        assert!(
+            lowered.sheet.hooks().is_empty(),
+            "invalid `{bad}` must not fabricate hooks: {:?}",
+            lowered.sheet.hooks()
+        );
+    }
+
+    // 验证即使节点刻意携带黏连后的假类名、后代 `<div>` 或 `:focus-within` 也不得命中。
+    let bad_all = ds
+        .lower_candidates(&[
+            "[&x]:p-4",
+            "[&.foo]:[&bar]:p-4",
+            "[&_d]:[&iv]:p-4",
+            "[&:focus]:[&-within]:p-4",
+        ])
+        .expect("lower bad batch");
+    let layers = StyleLayers {
+        utilities: &[&bad_all.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let tr_mutated = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(
+            NodeFacts::new("div")
+                .with_classes([
+                    "[&x]:p-4x",
+                    "[&.foo]:[&bar]:p-4",
+                    "foobar",
+                    "[&:focus]:[&-within]:p-4",
+                ])
+                .with_states(PseudoStateFlags::FOCUS_WITHIN),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(tr_mutated.computed_value("padding-top"), "0px");
+
+    // 2. 合法的 `&` 后接复合起首/组合符/伪类形式保持存活。
+    for ok in [
+        "[&.foo]:p-4",
+        "[&#id]:p-4",
+        "[&:hover]:p-4",
+        "[&::before]:p-4",
+        "[&[data-x]]:p-4",
+        "[&>div]:p-4",
+        "[&+div]:p-4",
+        "[&~div]:p-4",
+        "[&_div]:p-4",
+        "[&:is(&)]:p-4",
+        "[&&]:p-4",
+        "[&]:p-4",
+        "[div&]:p-4",
+        "[.foo&]:p-4",
+        "[*&]:p-4",
+        "[&_div]:[span&]:p-4",
+        "has-[&x]:p-4",
+    ] {
+        let lowered = ds.lower_candidates(&[ok]).expect("lower valid amp");
+        assert!(
+            lowered.sheet.rule_count() >= 1,
+            "valid `{ok}` must remain live"
+        );
+    }
+
+    // 3. 复合选择器内前接 `.foo` / `span` / `&` 且 `replacement` 以类型/`*` 开头时正确包裹 `:is(...)`。
+    let chained = ds
+        .lower_candidates(&[
+            "[div&]:[.foo&]:p-4",
+            "[div&]:[span&]:p-4",
+            "[div&]:[&&]:p-4",
+            "[*&]:[.foo&]:p-4",
+            "[*&]:[div&]:p-4",
+        ])
+        .expect("lower chained type prefix");
+    let c_layers = StyleLayers {
+        utilities: &[&chained.sheet],
+        ..StyleLayers::EMPTY
+    };
+    let match_div_foo = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("div").with_classes(["[div&]:[.foo&]:p-4", "foo"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_div_foo.computed_value("padding-top"), "16px");
+
+    // 绝不把 `.foo` + `div` 黏连为 `.foodiv` 命中 `<span class="foodiv">`。
+    let no_foodiv = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("span").with_classes(["[div&]:[.foo&]:p-4", "foodiv"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(no_foodiv.computed_value("padding-top"), "0px");
+
+    // `[div&]:[span&]:p-4` 展开为 `span:is(div.cls)`，绝不黏连为 `<spandiv>`。
+    let no_spandiv = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("spandiv").with_class("[div&]:[span&]:p-4")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(no_spandiv.computed_value("padding-top"), "0px");
+
+    // `[div&]:[&&]:p-4`、`[*&]:[.foo&]:p-4` 与 `[*&]:[div&]:p-4` 正常存活并命中。
+    let match_div_double = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("[div&]:[&&]:p-4")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_div_double.computed_value("padding-top"), "16px");
+
+    let match_star_foo = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("section").with_classes(["[*&]:[.foo&]:p-4", "foo"])),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_star_foo.computed_value("padding-top"), "16px");
+
+    let match_star_div = Resolve::resolve_layers_with_trace(
+        &c_layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("[*&]:[div&]:p-4")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(match_star_div.computed_value("padding-top"), "16px");
+
+    // 后代选择器 `[&_d]:[&iv]:p-4` 在真实树中也不得匹配 `<section><div></section>`。
+    let mut tree = ElementTree::new();
+    let root = tree
+        .add_node(
+            None,
+            NodeFacts::new("section").with_class("[&_d]:[&iv]:p-4"),
+        )
+        .unwrap();
+    let child = tree.add_node(Some(root), NodeFacts::new("div")).unwrap();
+    let tree = Arc::new(tree);
+    let child_tr = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), child),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(child_tr.computed_value("padding-top"), "0px");
+}

@@ -957,6 +957,15 @@ impl<'a> CustomResolver<'a> {
                     raw,
                     inner,
                     self.facts,
+                    depth,
+                    from_theme_ctx,
+                    &|var_name| {
+                        if from_theme_ctx && !self.facts.is_root() {
+                            self.lookup_isolated_theme_state(var_name)
+                        } else {
+                            self.lookup_custom_state(var_name)
+                        }
+                    },
                     active_attrs,
                     remaining_steps,
                     &mut nested_spans,

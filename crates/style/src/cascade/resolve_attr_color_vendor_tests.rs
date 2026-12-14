@@ -684,3 +684,350 @@ fn registered_url_and_image_syntax_quotes_url_function_strings() {
     assert_eq!(tr_auth.computed_value("--u"), "url(\"http://x/b.png\")");
     assert_eq!(tr_auth.computed_value("--img"), "url(\"http://x/c.png\")");
 }
+
+#[test]
+fn computed_style_eq_stays_transparent_to_container_ancestor_attrs_and_host_propagation_carriers() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        .a { container-type: inline-size; container-name: card; }
+        .b { order: 1; }
+        .use-cqw { width: 50cqw; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE).expect("parse");
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+
+    // 1. 具名/尺寸容器父节点类顺序重排（`["a", "b"]` vs `["b", "a"]`）与未使用的 `id`/`data-x` 差异：
+    //    父、子、孙三层的 `ComputedStyle` 均保持结构 `Eq`，而 `Inherited::from_parent` 保持差异敏感。
+    let parent_a = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(
+            NodeFacts::new("div")
+                .with_id("p-a")
+                .with_classes(["a", "b"])
+                .with_attr("data-unused", "1"),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let parent_b = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(
+            NodeFacts::new("div")
+                .with_id("p-b")
+                .with_classes(["b", "a"])
+                .with_attr("data-unused", "2"),
+        ),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(parent_a.style, parent_b.style);
+    let child_inherited_a = Inherited::from_parent(&parent_a.style);
+    let child_inherited_b = Inherited::from_parent(&parent_b.style);
+    assert_ne!(child_inherited_a, child_inherited_b);
+
+    let child_a = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("span")),
+        &child_inherited_a,
+        Some(&parent_a.style),
+        &env,
+    )
+    .unwrap();
+    let child_b = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("span")),
+        &child_inherited_b,
+        Some(&parent_b.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(child_a.style, child_b.style);
+    let grand_inherited_a = Inherited::from_parent(&child_a.style);
+    let grand_inherited_b = Inherited::from_parent(&child_b.style);
+    assert_ne!(grand_inherited_a, grand_inherited_b);
+
+    let grand_a = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("em")),
+        &grand_inherited_a,
+        Some(&child_a.style),
+        &env,
+    )
+    .unwrap();
+    let grand_b = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("em")),
+        &grand_inherited_b,
+        Some(&child_b.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(grand_a.style, grand_b.style);
+    assert_ne!(
+        Inherited::from_parent(&grand_a.style),
+        Inherited::from_parent(&grand_b.style)
+    );
+
+    // 2. 容器实测尺寸变化（300px vs 500px）不破坏容器自身与无关子节点的 `ComputedStyle::Eq`，
+    //    同时 `Inherited::from_parent` 灵敏感知尺寸变化并让 `50cqw` 子节点更新为 150px / 250px。
+    let sized_300 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("a").with_container(
+            super::ContainerTypeFact::InlineSize,
+            vec!["card".to_owned()],
+            Some((
+                super::FixedPx::from_px_i32(300),
+                super::FixedPx::from_px_i32(200),
+            )),
+        )),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    let sized_500 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("a").with_container(
+            super::ContainerTypeFact::InlineSize,
+            vec!["card".to_owned()],
+            Some((
+                super::FixedPx::from_px_i32(500),
+                super::FixedPx::from_px_i32(200),
+            )),
+        )),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(sized_300.style, sized_500.style);
+    let sized_inherited_300 = Inherited::from_parent(&sized_300.style);
+    let sized_inherited_500 = Inherited::from_parent(&sized_500.style);
+    assert_ne!(sized_inherited_300, sized_inherited_500);
+
+    let plain_child_300 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div")),
+        &sized_inherited_300,
+        Some(&sized_300.style),
+        &env,
+    )
+    .unwrap();
+    let plain_child_500 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div")),
+        &sized_inherited_500,
+        Some(&sized_500.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(plain_child_300.style, plain_child_500.style);
+
+    let cqw_child_300 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("use-cqw")),
+        &sized_inherited_300,
+        Some(&sized_300.style),
+        &env,
+    )
+    .unwrap();
+    let cqw_child_500 = Resolve::resolve_layers_with_trace(
+        &layers,
+        &Facts::standalone(NodeFacts::new("div").with_class("use-cqw")),
+        &sized_inherited_500,
+        Some(&sized_500.style),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(cqw_child_300.computed_value("width"), "150px");
+    assert_eq!(cqw_child_500.computed_value("width"), "250px");
+}
+
+#[test]
+fn deferred_font_shorthand_attr_type_syntax_validates_before_cycle_breaking() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --em { syntax: "<length>"; inherits: false; initial-value: 10px; }
+        @property --lh { syntax: "<length>"; inherits: false; initial-value: 13px; }
+        #a { --em: 2em; font: attr(data-a type(<color>), 20px) sans-serif; }
+        #b { --em: 2em; --f: attr(data-a type(<color>), 20px) sans-serif; font: var(--f); }
+        #c { --em: 2em; font: attr(data-a type(<length>), 20px) sans-serif; }
+        #d { --em: 2em; font: attr(data-a type(*), 20px) sans-serif; }
+        #e { --em: 2em; font: attr(data-a type(<length>), 20px) sans-serif; }
+        #f { --lh: 2lh; font: 20px / attr(data-a type(<color>), 1.5) sans-serif; }
+        #f-cyc { --lh: 2lh; font: 20px / attr(data-a type(<length>), 1.5) sans-serif; }
+        #g { --em: 2em; font: attr(data-a type(<length> | <color>), 20px) sans-serif; }
+        #h { --em: 2em; font: attr(data-a type(<length>), 20px) sans-serif; }
+        #i { --em: 2em; font: attr(data-a type(<color>), 20px) sans-serif; }
+        #mid-ok { --em: 2em; --mid: var(--em); font: attr(data-a type(<color>), 20px) sans-serif; }
+        #fb-cyc { --em: 2em; font: attr(data-a type(<color>), var(--em)) sans-serif; }
+        #unreg-ok { --u: 2em; font: attr(data-a type(<color>), 20px) sans-serif; }
+    "#;
+
+    // 1. 语法不匹配时走回退分支，绝不误断 `--em` / `--lh` / 包装变量或触发 `font` 简写 IACVT。
+    let tr_a = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("a")
+            .with_attr("data-a", "var(--em)"),
+        &env,
+    );
+    assert_eq!(tr_a.computed_value("font-size"), "20px");
+    assert_eq!(tr_a.computed_value("font-family"), "sans-serif");
+    assert_eq!(tr_a.computed_value("--em"), "40px");
+
+    let tr_b = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("b")
+            .with_attr("data-a", "var(--em)"),
+        &env,
+    );
+    assert_eq!(tr_b.computed_value("font-size"), "20px");
+    assert_eq!(tr_b.computed_value("--f"), "20px sans-serif");
+    assert_eq!(tr_b.computed_value("--em"), "40px");
+
+    let tr_e = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("e")
+            .with_attr("data-a", "var(--em) red"),
+        &env,
+    );
+    assert_eq!(tr_e.computed_value("font-size"), "20px");
+    assert_eq!(tr_e.computed_value("--em"), "40px");
+
+    let tr_f = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("f")
+            .with_attr("data-a", "var(--lh)"),
+        &env,
+    );
+    assert_eq!(tr_f.computed_value("font-size"), "20px");
+    assert_eq!(tr_f.computed_value("line-height"), "30px");
+    assert_eq!(tr_f.computed_value("--lh"), "60px");
+
+    let tr_i = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("i")
+            .with_attr("data-a", "calc(var(--em) + 4px)"),
+        &env,
+    );
+    assert_eq!(tr_i.computed_value("font-size"), "20px");
+    assert_eq!(tr_i.computed_value("--em"), "40px");
+
+    let tr_mid = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("mid-ok")
+            .with_attr("data-a", "var(--mid)"),
+        &env,
+    );
+    assert_eq!(tr_mid.computed_value("font-size"), "20px");
+    assert_eq!(tr_mid.computed_value("--em"), "40px");
+
+    let tr_unreg = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("unreg-ok")
+            .with_attr("data-a", "var(--u)"),
+        &env,
+    );
+    assert_eq!(tr_unreg.computed_value("font-size"), "20px");
+
+    // 2. 真实循环（语法匹配或回退自身引用延迟变量）必须继续正确破环并使 `font` 简写 IACVT。
+    for (id, attr_val) in [
+        ("c", "var(--em)"),
+        ("d", "var(--em)"),
+        ("g", "var(--em)"),
+        ("h", "calc(var(--em) + 4px)"),
+        ("fb-cyc", "var(--em)"),
+    ] {
+        let tr = resolve_full_standalone(
+            css,
+            NodeFacts::new("div")
+                .with_id(id)
+                .with_attr("data-a", attr_val),
+            &env,
+        );
+        assert_eq!(
+            tr.computed_value("font-size"),
+            "16px",
+            "real font-size cycle `#{id}` must break to IACVT"
+        );
+        assert_eq!(
+            tr.computed_value("--em"),
+            "10px",
+            "real cycle `#{id}` must reset --em to initial-value"
+        );
+    }
+
+    let tr_f_cyc = resolve_full_standalone(
+        css,
+        NodeFacts::new("div")
+            .with_id("f-cyc")
+            .with_attr("data-a", "var(--lh)"),
+        &env,
+    );
+    assert_eq!(tr_f_cyc.computed_value("font-size"), "16px");
+    assert_eq!(tr_f_cyc.computed_value("--lh"), "13px");
+}
+
+#[test]
+fn bare_number_trig_uses_radians_and_handles_large_finite_radians_without_overflow() {
+    let env = Environment::full_cascade();
+    let css = r#"
+        @property --n { syntax: "<number>"; inherits: false; initial-value: 0; }
+        #sin05 { opacity: calc(sin(0.5)); }
+        #cos05 { opacity: calc(cos(0.5)); }
+        #tan05 { opacity: calc(tan(0.5)); }
+        #sinrad { opacity: sin(0.5rad); }
+        #sindeg { opacity: sin(0.5deg); }
+        #sinpi { --n: sin(pi); }
+        #cospi2 { --n: cos(pi / 2); }
+        #tanpi2 { --n: tan(pi / 2); }
+        #invtanpi2 { --n: calc(1 / tan(pi / 2)); }
+        #big { --n: calc(sin(1e307) + 10); }
+        #big-def { width: calc(1px * (sin(1e307) + 10) + 10%); }
+    "#;
+    let check = |id: &str, prop: &str| {
+        resolve_full_standalone(css, NodeFacts::new("div").with_id(id), &env).computed_value(prop)
+    };
+    assert_eq!(check("sin05", "opacity"), "0.479426");
+    assert_eq!(check("cos05", "opacity"), "0.877583");
+    assert_eq!(check("tan05", "opacity"), "0.546302");
+    assert_eq!(check("sinrad", "opacity"), "0.479426");
+    assert_eq!(check("sindeg", "opacity"), "0.00872654");
+    assert_eq!(check("sinpi", "--n"), "0");
+    assert_eq!(check("cospi2", "--n"), "0");
+    // `tan(pi / 2)` 求得精确 `+inf`：注册 `<number>` 夹紧至 `f64::MAX`（`1.79769e+308`），
+    // 且倒数 `1 / tan(pi / 2)` 精确归零（不会被裸 `f64::tan` 的 `1.63312e16` 污染）。
+    assert_eq!(check("tanpi2", "--n"), "1.79769e+308");
+    assert_eq!(check("invtanpi2", "--n"), "0");
+
+    // 极大有限弧度（`|r| > 3.13e306`）不会因 `to_degrees()` 上溢退化为 `NaN` / `0`。
+    let big_val: f64 = check("big", "--n").parse().expect("finite number");
+    assert!(
+        (9.0..=11.0).contains(&big_val),
+        "sin(1e307) + 10 must stay finite in [9, 11], got {big_val}"
+    );
+    let big_def = check("big-def", "width");
+    let px_str = big_def
+        .strip_prefix("calc(10% + ")
+        .and_then(|rest| rest.strip_suffix("px)"))
+        .unwrap_or_else(|| panic!("expected `calc(10% + <finite>px)`, got `{big_def}`"));
+    let big_def_px: f64 = px_str.parse().expect("finite px term");
+    assert!(
+        (9.0..=11.0).contains(&big_def_px),
+        "deferred calc(1px * (sin(1e307) + 10) + 10%) px term must stay in [9, 11], got `{big_def}`"
+    );
+}
