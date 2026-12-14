@@ -366,7 +366,7 @@ pub(super) fn is_valid_calc_integer(expr: &CalcExpr, predicate: impl Fn(f64) -> 
 fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     use CalcType as T;
     let ty = match expr {
-        // 数值字面量必须有限（拒绝 `1e999` 溢出）；CSS 数学常量允许 `infinity`/`-infinity`/`pi`/`e`，仅拒绝 `NaN`。
+        // 合成的非有限 AST 数值节点直接拒绝；CSS 数学常量允许 `infinity`/`-infinity`/`pi`/`e`，仅拒绝 `NaN`。
         CalcExpr::Number(n) => n.is_finite().then_some(T::Number),
         CalcExpr::Const(c) => (!matches!(c, zenui_css::value::CalcConst::NaN)).then_some(T::Number),
         CalcExpr::Percentage(p) => p.is_finite().then_some(T::Percentage),

@@ -11,7 +11,10 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityMatrix;
 use super::decl_validate::is_valid_shorthand_component;
-use super::decl_validate_fn::{steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints};
+use super::decl_validate_fn::{
+    repeat_counts_have_strict_ints, steps_args_have_strict_ints,
+    top_level_non_zero_numbers_are_ints,
+};
 use super::property::StandardProperty;
 use super::resolve_custom::reparse_substituted_value;
 use super::shorthand_bg_font::{
@@ -23,6 +26,10 @@ use super::shorthand_expand::{
     expand_flex_shorthand, expand_grid_line_shorthand, expand_list_style, expand_outline_shorthand,
     expand_place_shorthand, expand_text_decoration, expand_text_wrap, expand_transition_shorthand,
     expand_white_space,
+};
+use super::shorthand_grid_flex::{
+    expand_animation_range, expand_flex_flow, expand_grid_area, expand_grid_shorthand,
+    expand_grid_template, expand_mask_shorthand,
 };
 use super::types::CascadeDirection;
 use super::value::css_value_contains_var;
@@ -322,8 +329,15 @@ pub(crate) fn expand_shorthand_after_var(
     }
     if matches!(
         shorthand,
-        StandardProperty::GridColumn | StandardProperty::GridRow
+        StandardProperty::GridColumn | StandardProperty::GridRow | StandardProperty::GridArea
     ) && !top_level_non_zero_numbers_are_ints(substituted_text, false)
+    {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::GridTemplate | StandardProperty::Grid
+    ) && !repeat_counts_have_strict_ints(substituted_text)
     {
         return None;
     }
@@ -567,11 +581,42 @@ pub(crate) fn shorthand_targets(
         P::Overflow => vec![P::OverflowX, P::OverflowY],
         P::OverscrollBehavior => vec![P::OverscrollBehaviorX, P::OverscrollBehaviorY],
         P::Flex => vec![P::FlexGrow, P::FlexShrink, P::FlexBasis],
+        P::FlexFlow => vec![P::FlexDirection, P::FlexWrap],
         P::PlaceContent => vec![P::AlignContent, P::JustifyContent],
         P::PlaceItems => vec![P::AlignItems, P::JustifyItems],
         P::PlaceSelf => vec![P::AlignSelf, P::JustifySelf],
+        P::GridArea => vec![
+            P::GridRowStart,
+            P::GridColumnStart,
+            P::GridRowEnd,
+            P::GridColumnEnd,
+        ],
         P::GridColumn => vec![P::GridColumnStart, P::GridColumnEnd],
         P::GridRow => vec![P::GridRowStart, P::GridRowEnd],
+        P::GridTemplate => vec![
+            P::GridTemplateRows,
+            P::GridTemplateColumns,
+            P::GridTemplateAreas,
+        ],
+        P::Grid => vec![
+            P::GridTemplateRows,
+            P::GridTemplateColumns,
+            P::GridTemplateAreas,
+            P::GridAutoRows,
+            P::GridAutoColumns,
+            P::GridAutoFlow,
+        ],
+        P::AnimationRange => vec![P::AnimationRangeStart, P::AnimationRangeEnd],
+        P::Mask => vec![
+            P::MaskImage,
+            P::MaskPosition,
+            P::MaskSize,
+            P::MaskRepeat,
+            P::MaskOrigin,
+            P::MaskClip,
+            P::MaskComposite,
+            P::MaskMode,
+        ],
         P::Outline => vec![P::OutlineWidth, P::OutlineStyle, P::OutlineColor],
         P::Background => vec![
             P::BackgroundColor,
@@ -954,8 +999,14 @@ pub(crate) fn expand_concrete_shorthand(
         P::PlaceSelf => expand_place_shorthand(&items, P::AlignSelf, P::JustifySelf),
 
         P::Flex => expand_flex_shorthand(&items),
+        P::FlexFlow => expand_flex_flow(&items),
+        P::GridArea => expand_grid_area(&items),
         P::GridColumn => expand_grid_line_shorthand(&items, P::GridColumnStart, P::GridColumnEnd),
         P::GridRow => expand_grid_line_shorthand(&items, P::GridRowStart, P::GridRowEnd),
+        P::GridTemplate => expand_grid_template(&items),
+        P::Grid => expand_grid_shorthand(&items),
+        P::AnimationRange => expand_animation_range(value),
+        P::Mask => expand_mask_shorthand(value),
         P::Outline => expand_outline_shorthand(&items),
         P::Background => expand_background_shorthand(value),
         P::BackgroundPosition => expand_background_position(value),

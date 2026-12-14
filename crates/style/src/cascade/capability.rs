@@ -1030,6 +1030,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::Bottom
         | P::Left
         | P::ZIndex
+        | P::GridArea
         | P::GridColumn
         | P::GridColumnStart
         | P::GridColumnEnd
@@ -1059,6 +1060,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::GridAutoRows
         | P::GridTemplateColumns
         | P::GridTemplateRows
+        | P::FlexFlow
         | P::FlexDirection
         | P::FlexWrap
         | P::AlignItems
@@ -1201,6 +1203,13 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "logical sizing and overflow properties land with the S02 box model",
             suggestion: Some("use `width`/`height` and `overflow-x`/`overflow-y` in S01"),
         },
+        P::GridTemplateAreas | P::GridTemplate | P::Grid => CapabilityStatus::Deferred {
+            step: "S02",
+            reason: "`grid-template-areas`, `grid-template`, and `grid` shorthands land in step S02",
+            suggestion: Some(
+                "use `grid-template-columns`, `grid-template-rows`, and `grid-auto-*` in S01",
+            ),
+        },
 
         // S03：绘制原语、逐角圆角、逐边颜色/样式、渐变、伪元素与排版扩展
         P::BorderStartRadius
@@ -1342,6 +1351,7 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
         | P::AnimationFillMode
         | P::AnimationPlayState
         | P::AnimationTimeline
+        | P::AnimationRange
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
         | P::ScrollSnapType
@@ -1402,7 +1412,8 @@ const fn standard_property_status(prop: StandardProperty) -> CapabilityStatus {
             reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
             suggestion: Some("use a translucent `background-color` via `color-mix(in oklab, ...)`"),
         },
-        P::MaskImage
+        P::Mask
+        | P::MaskImage
         | P::MaskComposite
         | P::MaskMode
         | P::MaskType

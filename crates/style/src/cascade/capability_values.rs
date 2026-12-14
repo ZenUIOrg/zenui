@@ -478,9 +478,11 @@ pub(super) fn check_property_value(
         P::TransitionDuration => check_s01_transition_duration(value, raw_value),
         P::TransitionTimingFunction => check_s01_transition_timing(value, raw_value),
         P::Transition => check_s01_transition_shorthand(value, raw_value),
-        P::GridColumn | P::GridRow => check_s01_grid_placement(prop_name, value, raw_value, true),
+        P::FlexFlow => check_s01_flex_flow(value, raw_value),
+        P::GridArea => check_s01_grid_placement(prop_name, value, raw_value, 3),
+        P::GridColumn | P::GridRow => check_s01_grid_placement(prop_name, value, raw_value, 1),
         P::GridColumnStart | P::GridColumnEnd | P::GridRowStart | P::GridRowEnd => {
-            check_s01_grid_placement(prop_name, value, raw_value, false)
+            check_s01_grid_placement(prop_name, value, raw_value, 0)
         }
         P::GridTemplateColumns | P::GridTemplateRows => {
             check_s01_grid_tracks(prop_name, value, raw_value, true)
@@ -496,6 +498,51 @@ pub(super) fn check_property_value(
             "register an explicit value validator in the S01 capability matrix",
         )),
     }
+}
+
+fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
+    if matches!(value, CssValue::Var { .. }) {
+        return Ok(());
+    }
+    let Some(items) = space_items(value) else {
+        return Err(unsupported(
+            "flex-flow",
+            raw_value,
+            "invalid `flex-flow` value",
+            "use `<flex-direction>` and/or `<flex-wrap>` (e.g. `column wrap`)",
+        ));
+    };
+    if items.is_empty() || items.len() > 2 {
+        return Err(unsupported(
+            "flex-flow",
+            raw_value,
+            "invalid `flex-flow` value",
+            "use `<flex-direction>` and/or `<flex-wrap>` (e.g. `column wrap`)",
+        ));
+    }
+    let (mut seen_dir, mut seen_wrap) = (false, false);
+    for item in items {
+        if matches!(item, CssValue::Var { .. }) {
+            continue;
+        }
+        match as_ident_lower(item).as_deref() {
+            Some("row" | "row-reverse" | "column" | "column-reverse") if !seen_dir => {
+                seen_dir = true;
+            }
+            Some("nowrap" | "wrap" | "wrap-reverse") if !seen_wrap => {
+                seen_wrap = true;
+            }
+            _ => {
+                return Err(unsupported(
+                    "flex-flow",
+                    raw_value,
+                    "invalid `flex-flow` keyword",
+                    "use `<flex-direction>` (`row`/`column`) and/or `<flex-wrap>` (`nowrap`/`wrap`)",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {

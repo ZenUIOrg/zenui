@@ -34,11 +34,11 @@ fn classify_position_item(v: &CssValue) -> Option<PosAxisKind> {
     }
 }
 
-fn is_bg_position_item(v: &CssValue) -> bool {
+pub(super) fn is_bg_position_item(v: &CssValue) -> bool {
     classify_position_item(v).is_some()
 }
 
-fn is_bg_size_item(v: &CssValue) -> bool {
+pub(super) fn is_bg_size_item(v: &CssValue) -> bool {
     if is_non_neg_length_or_pct_val(v) {
         return true;
     }
@@ -49,7 +49,7 @@ fn is_bg_size_item(v: &CssValue) -> bool {
     )
 }
 
-fn is_bg_image_item(v: &CssValue) -> bool {
+pub(super) fn is_bg_image_item(v: &CssValue) -> bool {
     match v {
         CssValue::Ident(s) => s.eq_ignore_ascii_case("none"),
         CssValue::Function { name, .. } => matches!(
@@ -292,7 +292,7 @@ pub(crate) fn expand_background_shorthand(
     ])
 }
 
-fn is_single_axis_repeat_kw(v: &CssValue) -> bool {
+pub(super) fn is_single_axis_repeat_kw(v: &CssValue) -> bool {
     matches!(
         v,
         CssValue::Ident(s)
@@ -303,7 +303,7 @@ fn is_single_axis_repeat_kw(v: &CssValue) -> bool {
     )
 }
 
-fn is_any_repeat_kw(v: &CssValue) -> bool {
+pub(super) fn is_any_repeat_kw(v: &CssValue) -> bool {
     is_single_axis_repeat_kw(v)
         || matches!(
             v,

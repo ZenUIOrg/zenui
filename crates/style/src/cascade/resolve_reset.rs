@@ -214,6 +214,11 @@ pub(crate) fn reset_property_to_initial(
                 Arc::make_mut(g).template_rows = None;
             }
         }
+        P::GridTemplateAreas => {
+            if let Some(ref mut g) = style.grid {
+                Arc::make_mut(g).template_areas = None;
+            }
+        }
         P::GridAutoColumns => {
             if let Some(ref mut g) = style.grid {
                 Arc::make_mut(g).auto_columns = None;
@@ -636,6 +641,12 @@ pub(crate) fn reset_property_to_initial(
         | P::ListStyleImage
         | P::Appearance
         | P::Columns
+        | P::FlexFlow
+        | P::GridArea
+        | P::Grid
+        | P::GridTemplate
+        | P::AnimationRange
+        | P::Mask
         | P::ColumnCount
         | P::ColumnWidth
         | P::ColumnHeight

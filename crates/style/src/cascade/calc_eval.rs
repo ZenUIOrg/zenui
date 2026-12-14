@@ -100,14 +100,12 @@ pub(crate) fn css_clamp_f64(n: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// CSS Values 4 非负无上界实数钳制：`NaN` / `-∞` 归零，`+∞` 饱和至 `f32::MAX`。
+/// CSS Values 4 非负无上界实数钳制：`NaN` / `-∞` 归零，`+∞` 与超 `f32::MAX` 有限数饱和至 `f32::MAX`。
 pub(crate) fn css_clamp_non_neg_unbounded(n: f64) -> f64 {
     if n.is_nan() || n <= 0.0 {
         0.0
-    } else if n.is_infinite() {
-        f64::from(f32::MAX)
     } else {
-        n
+        n.min(f64::from(f32::MAX))
     }
 }
 
@@ -587,7 +585,7 @@ fn eval_calc_expr_inner(
 
 fn eval_percentage(pct: f64, ctx: &CalcContext) -> EvalQty {
     if let Some(basis) = ctx.percent_basis_px {
-        EvalQty::Px(basis * pct / 100.0)
+        EvalQty::Px(pct * (basis / 100.0))
     } else {
         EvalQty::Percent(pct)
     }
@@ -605,25 +603,25 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Rem => Some(EvalQty::Px(value * ctx.root_font_size_px)),
         Unit::Em => Some(EvalQty::Px(value * ctx.elem_font_size_px)),
         Unit::Vw | Unit::Dvw | Unit::Svw | Unit::Lvw => {
-            Some(EvalQty::Px(value * ctx.viewport_width_px / 100.0))
+            Some(EvalQty::Px(value * (ctx.viewport_width_px / 100.0)))
         }
         Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
-            Some(EvalQty::Px(value * ctx.viewport_height_px / 100.0))
+            Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
         }
         Unit::Cqw | Unit::Cqi => ctx
             .container_width_px
-            .map(|w| EvalQty::Px(value * w / 100.0)),
+            .map(|w| EvalQty::Px(value * (w / 100.0))),
         Unit::Cqh | Unit::Cqb => ctx
             .container_height_px
-            .map(|h| EvalQty::Px(value * h / 100.0)),
+            .map(|h| EvalQty::Px(value * (h / 100.0))),
         Unit::Cqmin => ctx
             .container_width_px
             .zip(ctx.container_height_px)
-            .map(|(w, h)| EvalQty::Px(value * w.min(h) / 100.0)),
+            .map(|(w, h)| EvalQty::Px(value * (w.min(h) / 100.0))),
         Unit::Cqmax => ctx
             .container_width_px
             .zip(ctx.container_height_px)
-            .map(|(w, h)| EvalQty::Px(value * w.max(h) / 100.0)),
+            .map(|(w, h)| EvalQty::Px(value * (w.max(h) / 100.0))),
         // 无头纯 Rust 样式引擎不依赖字体光栅化与字形表；按 CSS Values & Units Level 4
         // 字体度量不可用时的确定性回退比例求值（ch/ex = 0.5em、cap = 0.7em、ic = 1em），
         // 保证跨平台确定性与零字体子系统耦合。
@@ -649,16 +647,16 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             "pc" => Some(EvalQty::Px(value * 16.0 * abs_scale)),
             "q" => Some(EvalQty::Px(value * (96.0 / 101.6) * abs_scale)),
             "vmin" | "svmin" | "lvmin" | "dvmin" => Some(EvalQty::Px(
-                value * ctx.viewport_width_px.min(ctx.viewport_height_px) / 100.0,
+                value * (ctx.viewport_width_px.min(ctx.viewport_height_px) / 100.0),
             )),
             "vmax" | "svmax" | "lvmax" | "dvmax" => Some(EvalQty::Px(
-                value * ctx.viewport_width_px.max(ctx.viewport_height_px) / 100.0,
+                value * (ctx.viewport_width_px.max(ctx.viewport_height_px) / 100.0),
             )),
             "vi" | "svi" | "lvi" | "dvi" => {
-                Some(EvalQty::Px(value * ctx.viewport_width_px / 100.0))
+                Some(EvalQty::Px(value * (ctx.viewport_width_px / 100.0)))
             }
             "vb" | "svb" | "lvb" | "dvb" => {
-                Some(EvalQty::Px(value * ctx.viewport_height_px / 100.0))
+                Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
             }
             "dppx" | "x" => Some(EvalQty::Dppx(value)),
             "dpi" => Some(EvalQty::Dppx(value / 96.0)),

@@ -349,6 +349,8 @@ pub struct GridTracks {
     pub template_columns: Option<Arc<str>>,
     /// `grid-template-rows`
     pub template_rows: Option<Arc<str>>,
+    /// `grid-template-areas`
+    pub template_areas: Option<Arc<str>>,
     /// `grid-auto-columns`
     pub auto_columns: Option<Arc<str>>,
     /// `grid-auto-rows`

@@ -483,7 +483,12 @@ pub(crate) fn apply_typography_and_effects(
                         css_text: format_css_number(clamped),
                     }
                 }
-                Some(EvalQty::Px(px)) if is_calc || (px.is_finite() && px >= 0.0) => {
+                Some(EvalQty::Px(px))
+                    if is_calc
+                        || (!px.is_nan()
+                            && px >= 0.0
+                            && !matches!(value, CssValue::Dimension { value: v, .. } if !v.is_finite())) =>
+                {
                     let clamped = css_clamp_non_neg_unbounded(px);
                     style.text.tab_size = TabSizeVal::Px(FixedPx::from_f64_px(clamped));
                     AppliedOutcome {

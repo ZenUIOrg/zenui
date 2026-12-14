@@ -583,6 +583,22 @@ pub(crate) fn apply_standard_longhand(
                 css_text: canon.to_owned(),
             }
         }
+        P::GridTemplateAreas => {
+            let Some(txt) = super::shorthand_grid_flex::parse_and_format_grid_template_areas(value)
+            else {
+                return Ok(None);
+            };
+            let grid = Arc::make_mut(
+                style
+                    .grid
+                    .get_or_insert_with(|| Arc::new(GridTracks::default())),
+            );
+            grid.template_areas = Some(Arc::from(txt.as_str()));
+            AppliedOutcome {
+                color: None,
+                css_text: txt,
+            }
+        }
         P::GridTemplateColumns
         | P::GridTemplateRows
         | P::GridAutoColumns

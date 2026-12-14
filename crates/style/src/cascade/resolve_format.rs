@@ -151,6 +151,12 @@ pub(crate) fn format_computed_property_typed(
             .and_then(|g| g.template_rows.as_deref())
             .unwrap_or("none")
             .to_owned(),
+        P::GridTemplateAreas => style
+            .grid
+            .as_ref()
+            .and_then(|g| g.template_areas.as_deref())
+            .unwrap_or("none")
+            .to_owned(),
         P::GridAutoColumns => style
             .grid
             .as_ref()
@@ -650,7 +656,13 @@ pub(crate) fn format_computed_property_typed(
         | P::MinBlockSize
         | P::MaxBlockSize
         | P::Flex
+        | P::FlexFlow
+        | P::GridArea
+        | P::Grid
+        | P::GridTemplate
         | P::Animation
+        | P::AnimationRange
+        | P::Mask
         | P::ScrollMargin
         | P::ScrollMarginInline
         | P::ScrollMarginBlock

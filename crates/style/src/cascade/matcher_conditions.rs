@@ -1217,7 +1217,22 @@ fn compare_aspect_ratio(w: f64, h: f64, op: RangeOp, mut num: f64, den: f64) -> 
     if num == 0.0 && den == 0.0 {
         num = 1.0;
     }
-    compare_range(w * den, op, h * num)
+    let lhs = w * den;
+    let rhs = h * num;
+    // 当正有限操作数交叉相乘同时溢出 `+inf`（如 `800 / 600` 对比 `1e400 / 1e400` 饱和后的
+    // `f64::MAX / f64::MAX`）时，退回比值比较以保留精确不等关系。
+    if lhs.is_infinite()
+        && rhs.is_infinite()
+        && w.is_finite()
+        && h.is_finite()
+        && num.is_finite()
+        && den.is_finite()
+        && h > 0.0
+        && den > 0.0
+    {
+        return compare_range(w / h, op, num / den);
+    }
+    compare_range(lhs, op, rhs)
 }
 
 fn compare_range(lhs: f64, op: RangeOp, rhs: f64) -> bool {

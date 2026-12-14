@@ -82,7 +82,9 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
         } => {
             let hv = eval_angle_deg(h, ctx)?.map(normalize_hue);
             // CSS Color 4：传统逗号 `hsl(h, s%, l%)` 将 S/L 钳制在 `[0%, 100%]`；
-            // 现代空白 `hsl(h s l)` 仅钳制下限 `>= 0%`，允许超出 `100%` 参与转换、混合与相对色求值。
+            // 现代空白 `hsl(h s l)` 仅钳制下限 `>= 0%`，允许超出 `100%` 参与转换、混合与相对色求值，
+            // 与 Chrome 158 `<style>` 样式表和 HTML `style=""` 解析路径一致（不复刻 Blink
+            // `CSSParserFastPaths` 在 `el.style`/`canvas` 上对字面百分比误钳制 `100%` 的历史差异）。
             let clamp_sl = |v: f64| {
                 if *legacy_comma {
                     sanitize_bounded(v, 0.0, 100.0)

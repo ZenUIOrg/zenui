@@ -493,6 +493,12 @@ pub(crate) fn copy_property_from_parent(
             |g| &g.template_rows,
             |g, v| g.template_rows = v,
         ),
+        P::GridTemplateAreas => copy_grid_field(
+            style,
+            parent,
+            |g| &g.template_areas,
+            |g, v| g.template_areas = v,
+        ),
         P::GridAutoColumns => copy_grid_field(
             style,
             parent,
@@ -958,6 +964,12 @@ pub(crate) fn copy_property_from_parent(
         | P::ListStyleImage
         | P::Appearance
         | P::Columns
+        | P::FlexFlow
+        | P::GridArea
+        | P::Grid
+        | P::GridTemplate
+        | P::AnimationRange
+        | P::Mask
         | P::ColumnCount
         | P::ColumnWidth
         | P::ColumnHeight

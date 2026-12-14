@@ -549,7 +549,7 @@ pub(super) fn is_valid_grid_line(v: &CssValue, raw_value: Option<&str>) -> bool 
     }
 }
 
-fn is_valid_line_names_block(v: &CssValue) -> bool {
+pub(super) fn is_valid_line_names_block(v: &CssValue) -> bool {
     let CssValue::BracketBlock(inner) = v else {
         return false;
     };
@@ -575,7 +575,7 @@ fn is_track_breadth(v: &CssValue) -> bool {
         )
 }
 
-fn is_track_size(v: &CssValue) -> bool {
+pub(super) fn is_track_size(v: &CssValue) -> bool {
     if is_track_breadth(v) {
         return true;
     }
@@ -609,7 +609,7 @@ fn is_fixed_size(v: &CssValue) -> bool {
 }
 
 /// 校验原始声明文本中所有 `repeat(...)` 首参字面数字均为严格 `<integer>`（拒绝 `repeat(1.0, 1fr)`）。
-fn repeat_counts_have_strict_ints(raw: &str) -> bool {
+pub(super) fn repeat_counts_have_strict_ints(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return true;
     };

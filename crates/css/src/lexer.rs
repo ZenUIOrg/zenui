@@ -1394,9 +1394,21 @@ impl<'a> Lexer<'a> {
             }
         }
         let raw = self.src[start..self.pos].to_owned();
-        let value: f64 = raw
+        let parsed: f64 = raw
             .parse()
             .map_err(|_| ParseError::new(format!("invalid CSS number `{raw}`"), start))?;
+        // CSS Values 4：语法层面对数值字面量不设上界；溢出 `f64` 范围的合法字面量（如 `1e400`、
+        // `-1e400` 或 310 位整数）按符号饱和到最大有限实数 `±f64::MAX`，保留原始 `raw` 与 `is_int`
+        // 语义，避免把合法字面量误归类为非有限浮点而中断整表或下沉批次。
+        let value = if parsed.is_infinite() {
+            if parsed.is_sign_negative() {
+                -f64::MAX
+            } else {
+                f64::MAX
+            }
+        } else {
+            parsed
+        };
         if self.peek() == Some('%') {
             self.bump();
             Ok(CssToken::Percentage { raw, value })

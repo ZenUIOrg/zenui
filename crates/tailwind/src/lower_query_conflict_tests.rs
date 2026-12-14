@@ -550,3 +550,84 @@ fn escaped_trailing_space_preserved_across_tailwind_lower_and_capability_checks(
     assert_eq!(tr.computed_value("column-height"), "100px");
     assert_eq!(tr.computed_value("column-wrap"), "auto");
 }
+
+#[test]
+fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect_conflicts() {
+    let env = tailwind_theme_env(Environment::full_cascade());
+    let big_int = "9".repeat(310);
+    let z_cls = format!("z-[{big_int}]");
+
+    // 1. 合法大数值字面量任意值候选正常下沉，不中断下沉批次。
+    let big_candidates = [
+        "[--big:1e400]",
+        "w-[1e400px]",
+        "min-w-[calc(1e400*1px)]",
+        "max-w-[min(1e400px,10px)]",
+        "opacity-[1e400]",
+        z_cls.as_str(),
+        "bg-[rgb(1e400_0_0)]",
+    ];
+    let mut big_node = NodeFacts::new("div");
+    for c in &big_candidates {
+        big_node = big_node.with_class(*c);
+    }
+    let big_tr = resolve_lowered_classes(&big_candidates, &Facts::standalone(big_node), &env);
+    assert_eq!(big_tr.computed_value("--big"), "1e400");
+    assert_eq!(big_tr.computed_value("width"), "3.35544e+07px");
+    assert_eq!(big_tr.computed_value("min-width"), "3.35544e+07px");
+    assert_eq!(big_tr.computed_value("max-width"), "10px");
+    assert_eq!(big_tr.computed_value("opacity"), "1");
+    assert_eq!(big_tr.style.layout.z_index, ZIndexVal::Integer(i32::MAX));
+    assert_eq!(big_tr.computed_value("background-color"), "rgb(255, 0, 0)");
+
+    // 2. 新注册标准简写经 Tailwind 任意属性下沉并正确展开长手。
+    let sh_candidates = [
+        "[flex-flow:column_wrap]",
+        "[grid-area:1/2/3/4]",
+        "[grid:auto-flow_dense/200px]",
+        "[animation-range:entry_0%_exit_100%]",
+        "[mask:none]",
+    ];
+    let mut sh_node = NodeFacts::new("div");
+    for c in &sh_candidates {
+        sh_node = sh_node.with_class(*c);
+    }
+    let sh_tr = resolve_lowered_classes(&sh_candidates, &Facts::standalone(sh_node), &env);
+    assert_eq!(sh_tr.computed_value("flex-direction"), "column");
+    assert_eq!(sh_tr.computed_value("flex-wrap"), "wrap");
+    assert_eq!(sh_tr.computed_value("grid-row-start"), "1");
+    assert_eq!(sh_tr.computed_value("grid-column-start"), "2");
+    assert_eq!(sh_tr.computed_value("grid-row-end"), "3");
+    assert_eq!(sh_tr.computed_value("grid-column-end"), "4");
+    assert_eq!(sh_tr.computed_value("grid-template-columns"), "200px");
+    assert_eq!(sh_tr.computed_value("grid-auto-flow"), "row dense");
+    assert_eq!(sh_tr.computed_value("animation-range-start"), "entry");
+    assert_eq!(sh_tr.computed_value("animation-range-end"), "exit");
+    assert_eq!(sh_tr.computed_value("mask-image"), "none");
+
+    let gt_tr = resolve_lowered_classes(
+        &["[grid-template:100px/200px]"],
+        &Facts::standalone(NodeFacts::new("div").with_class("[grid-template:100px/200px]")),
+        &env,
+    );
+    assert_eq!(gt_tr.computed_value("grid-template-rows"), "100px");
+    assert_eq!(gt_tr.computed_value("grid-template-columns"), "200px");
+
+    // 3. 冲突检测识别新简写与对应长手工具类的属性槽位冲突。
+    let mut ds = DesignSystem::new();
+    for pair in [
+        ["[grid-template:100px/200px]", "grid-cols-2"],
+        ["[grid:auto-flow_dense/100px]", "grid-flow-col"],
+        ["[mask:none]", "mask-no-repeat"],
+        [
+            "[animation-range:entry_0%_exit_100%]",
+            "[animation-range-start:cover]",
+        ],
+    ] {
+        let lowered = ds.lower_candidates(&pair).unwrap();
+        assert!(
+            !lowered.conflicts.is_empty(),
+            "expected shorthand/longhand conflict for {pair:?}"
+        );
+    }
+}

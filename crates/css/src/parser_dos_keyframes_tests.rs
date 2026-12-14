@@ -6,7 +6,7 @@ use crate::at_rule::{
     MAX_KEYFRAME_DECLS_PER_RULE, MAX_KEYFRAME_OFFSETS_PER_STOP, MAX_KEYFRAME_STOPS,
     MAX_LAYER_NAME_BYTES,
 };
-use crate::lexer::consume_first_attr_number;
+use crate::lexer::{CssToken, consume_first_attr_number, tokenize};
 use crate::parser::{ParsedRule, parse_stylesheet};
 use crate::selector::SelectorProfile;
 
@@ -152,4 +152,56 @@ fn consume_first_attr_number_matches_single_token_semantics() {
             "expected `{rejected}` to be rejected"
         );
     }
+}
+
+#[test]
+fn numeric_literals_overflowing_f64_saturate_to_finite_max_preserving_raw_and_is_int() {
+    let big_int = "9".repeat(310);
+    let neg_big_int = format!("-{big_int}");
+
+    let t_pos = tokenize("1e400").unwrap();
+    assert!(matches!(
+        &t_pos[0].token,
+        CssToken::Number { raw, value, is_int: false }
+            if raw == "1e400" && *value == f64::MAX
+    ));
+
+    let t_neg = tokenize("-1e400").unwrap();
+    assert!(matches!(
+        &t_neg[0].token,
+        CssToken::Number { raw, value, is_int: false }
+            if raw == "-1e400" && *value == -f64::MAX
+    ));
+
+    let t_dim = tokenize("1e400px").unwrap();
+    assert!(matches!(
+        &t_dim[0].token,
+        CssToken::Dimension { raw, value, unit }
+            if raw == "1e400" && *value == f64::MAX && unit == "px"
+    ));
+
+    let t_pct = tokenize("1e400%").unwrap();
+    assert!(matches!(
+        &t_pct[0].token,
+        CssToken::Percentage { raw, value }
+            if raw == "1e400" && *value == f64::MAX
+    ));
+
+    let t_int = tokenize(&big_int).unwrap();
+    assert!(matches!(
+        &t_int[0].token,
+        CssToken::Number { raw, value, is_int: true }
+            if raw == &big_int && *value == f64::MAX
+    ));
+
+    let t_neg_int = tokenize(&neg_big_int).unwrap();
+    assert!(matches!(
+        &t_neg_int[0].token,
+        CssToken::Number { raw, value, is_int: true }
+            if raw == &neg_big_int && *value == -f64::MAX
+    ));
+
+    assert_eq!(consume_first_attr_number("1e400"), Some(f64::MAX));
+    assert_eq!(consume_first_attr_number("-1e400"), Some(-f64::MAX));
+    assert_eq!(consume_first_attr_number(&big_int), Some(f64::MAX));
 }

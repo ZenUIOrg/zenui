@@ -20,8 +20,8 @@ use super::decl_validate_fn::{
     is_full_cascade_transform_fn, is_full_number, is_valid_animation_timeline, is_valid_clip_path,
     is_valid_color_scheme, is_valid_cursor, is_valid_custom_ident_excluding, is_valid_filter_list,
     is_valid_font_family, is_valid_grid_line, is_valid_grid_tracks, is_valid_position_value,
-    is_valid_shadow_list, is_valid_timing_fn, steps_args_have_strict_ints,
-    top_level_non_zero_numbers_are_ints,
+    is_valid_shadow_list, is_valid_timing_fn, repeat_counts_have_strict_ints,
+    steps_args_have_strict_ints, top_level_non_zero_numbers_are_ints,
 };
 use super::facts::SystemColorPalette;
 use super::property::StandardProperty;
@@ -33,6 +33,7 @@ use super::resolve_apply_eval::{
 use super::resolve_apply_fx::is_opentype_tag;
 use super::shorthand::{expand_concrete_shorthand, logical_to_physical};
 use super::shorthand_bg_font::normalize_position_1_or_2;
+use super::shorthand_grid_flex::parse_and_format_grid_template_areas;
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
 
 pub(super) fn dummy_calc_ctx() -> CalcContext {
@@ -111,8 +112,17 @@ pub(crate) fn is_valid_full_cascade_decl(
             }
             if matches!(
                 prop,
-                StandardProperty::GridColumn | StandardProperty::GridRow
+                StandardProperty::GridColumn
+                    | StandardProperty::GridRow
+                    | StandardProperty::GridArea
             ) && !top_level_non_zero_numbers_are_ints(raw, false)
+            {
+                return false;
+            }
+            if matches!(
+                prop,
+                StandardProperty::GridTemplate | StandardProperty::Grid
+            ) && !repeat_counts_have_strict_ints(raw)
             {
                 return false;
             }
@@ -693,6 +703,7 @@ pub(crate) fn is_valid_physical_longhand(
         P::BreakInside => kw(v, &["auto", "avoid", "avoid-page", "avoid-column"]),
         P::GridAutoColumns | P::GridAutoRows => is_valid_grid_tracks(v, false, None),
         P::GridTemplateColumns | P::GridTemplateRows => is_valid_grid_tracks(v, true, raw_value),
+        P::GridTemplateAreas => parse_and_format_grid_template_areas(v).is_some(),
         P::GridAutoFlow => space_items(v).is_some_and(|items| match items {
             [a] => kw(a, &["row", "column", "dense"]),
             [a, b] => {
@@ -1171,8 +1182,14 @@ pub(crate) fn is_valid_physical_longhand(
         | P::InsetInlineEnd
         | P::InsetBlockStart
         | P::InsetBlockEnd
+        | P::GridArea
         | P::GridColumn
         | P::GridRow
+        | P::Grid
+        | P::GridTemplate
+        | P::FlexFlow
+        | P::AnimationRange
+        | P::Mask
         | P::Margin
         | P::MarginInline
         | P::MarginBlock

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
@@ -201,16 +201,17 @@ pub(crate) fn eval_aspect_ratio(
             && denominator.is_finite()
             && *denominator >= 0.0 =>
         {
-            (*numerator, *denominator)
+            (
+                css_clamp_non_neg_unbounded(*numerator),
+                css_clamp_non_neg_unbounded(*denominator),
+            )
         }
         [a, CssValue::Delim('/'), b] => {
             let eval_part = |v: &CssValue| -> Option<f64> {
                 let is_calc = matches!(v, CssValue::Calc(_));
                 let val = eval_css_qty(v, ctx)?.to_number()?;
-                if is_calc {
+                if is_calc || (val.is_finite() && val >= 0.0) {
                     Some(css_clamp_non_neg_unbounded(val))
-                } else if val.is_finite() && val >= 0.0 {
-                    Some(val)
                 } else {
                     None
                 }
@@ -220,10 +221,8 @@ pub(crate) fn eval_aspect_ratio(
         [single] => {
             let is_calc = matches!(single, CssValue::Calc(_));
             let val = eval_css_qty(single, ctx)?.to_number()?;
-            let n = if is_calc {
+            let n = if is_calc || (val.is_finite() && val >= 0.0) {
                 css_clamp_non_neg_unbounded(val)
-            } else if val.is_finite() && val >= 0.0 {
-                val
             } else {
                 return None;
             };
@@ -910,7 +909,11 @@ pub(crate) fn eval_time_seconds(
         let EvalQty::Ms(raw_ms) = eval_css_qty(layer, ctx)? else {
             return None;
         };
-        if !is_calc && (!raw_ms.is_finite() || (non_negative && raw_ms < 0.0)) {
+        let literal_non_finite = matches!(
+            layer,
+            CssValue::Dimension { value, .. } if !value.is_finite()
+        );
+        if !is_calc && (literal_non_finite || raw_ms.is_nan() || (non_negative && raw_ms < 0.0)) {
             return None;
         }
         let ms_f = if raw_ms.is_nan() || (non_negative && raw_ms < 0.0) {
@@ -922,7 +925,19 @@ pub(crate) fn eval_time_seconds(
         if first_ms.is_none() {
             first_ms = Some(ms);
         }
-        let secs = ms_f / 1000.0;
+        let secs = match layer {
+            CssValue::Dimension {
+                value,
+                unit: Unit::S,
+            } if value.is_finite() => {
+                if non_negative && *value < 0.0 {
+                    0.0
+                } else {
+                    *value
+                }
+            }
+            _ => ms_f / 1000.0,
+        };
         parts.push(format!("{}s", format_css_number(secs)));
     }
     Some((first_ms?, parts.join(", ")))
@@ -1285,10 +1300,8 @@ pub(crate) fn eval_animation_iteration_count(
         }
         let is_calc = matches!(layer, CssValue::Calc(_));
         let n = eval_css_qty(layer, ctx)?.to_number()?;
-        let clamped = if is_calc {
+        let clamped = if is_calc || (n.is_finite() && n >= 0.0) {
             css_clamp_non_neg_unbounded(n)
-        } else if n.is_finite() && n >= 0.0 {
-            n
         } else {
             return None;
         };

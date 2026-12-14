@@ -241,6 +241,7 @@ define_standard_properties! {
     Order => ("order", inherited: false, shorthand: false, logical: false),
 
     // Grid 定位
+    GridArea => ("grid-area", inherited: false, shorthand: true, logical: false),
     GridColumn => ("grid-column", inherited: false, shorthand: true, logical: false),
     GridColumnStart => ("grid-column-start", inherited: false, shorthand: false, logical: false),
     GridColumnEnd => ("grid-column-end", inherited: false, shorthand: false, logical: false),
@@ -312,6 +313,7 @@ define_standard_properties! {
     AnimationFillMode => ("animation-fill-mode", inherited: false, shorthand: false, logical: false),
     AnimationPlayState => ("animation-play-state", inherited: false, shorthand: false, logical: false),
     AnimationTimeline => ("animation-timeline", inherited: false, shorthand: false, logical: false),
+    AnimationRange => ("animation-range", inherited: false, shorthand: true, logical: false),
     AnimationRangeStart => ("animation-range-start", inherited: false, shorthand: false, logical: false),
     AnimationRangeEnd => ("animation-range-end", inherited: false, shorthand: false, logical: false),
 
@@ -364,11 +366,15 @@ define_standard_properties! {
     BreakAfter => ("break-after", inherited: false, shorthand: false, logical: false),
 
     // Grid / Flex 容器与对齐
+    Grid => ("grid", inherited: false, shorthand: true, logical: false),
+    GridTemplate => ("grid-template", inherited: false, shorthand: true, logical: false),
+    GridTemplateAreas => ("grid-template-areas", inherited: false, shorthand: false, logical: false),
     GridAutoColumns => ("grid-auto-columns", inherited: false, shorthand: false, logical: false),
     GridAutoFlow => ("grid-auto-flow", inherited: false, shorthand: false, logical: false),
     GridAutoRows => ("grid-auto-rows", inherited: false, shorthand: false, logical: false),
     GridTemplateColumns => ("grid-template-columns", inherited: false, shorthand: false, logical: false),
     GridTemplateRows => ("grid-template-rows", inherited: false, shorthand: false, logical: false),
+    FlexFlow => ("flex-flow", inherited: false, shorthand: true, logical: false),
     FlexDirection => ("flex-direction", inherited: false, shorthand: false, logical: false),
     FlexWrap => ("flex-wrap", inherited: false, shorthand: false, logical: false),
     PlaceContent => ("place-content", inherited: false, shorthand: true, logical: false),
@@ -471,6 +477,7 @@ define_standard_properties! {
     BackgroundPositionY => ("background-position-y", inherited: false, shorthand: false, logical: false),
     BackgroundRepeat => ("background-repeat", inherited: false, shorthand: false, logical: false),
     BackgroundOrigin => ("background-origin", inherited: false, shorthand: false, logical: false),
+    Mask => ("mask", inherited: false, shorthand: true, logical: false),
     MaskImage => ("mask-image", inherited: false, shorthand: false, logical: false),
     MaskComposite => ("mask-composite", inherited: false, shorthand: false, logical: false),
     MaskMode => ("mask-mode", inherited: false, shorthand: false, logical: false),

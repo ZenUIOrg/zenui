@@ -229,8 +229,11 @@ fn backslash_newline_boundary_preserved_across_supports_theme_custom_props_and_s
 }
 
 #[test]
-fn hwb_proportional_normalization_infinity_and_color_nan_match_chrome_158() {
+fn hwb_proportional_normalization_and_non_finite_color_invariants() {
     let env = Environment::full_cascade();
+    // 有限与 `calc(nan)` 情形严格对齐 CSS Color 4 与 Chrome 158 `<style>` 计算值；
+    // 非有限相对色（`hwb(from red h 50% calc(-infinity))`）保持 `f64` 精确 `calc(±infinity)`
+    // 与无 `NaN` 符号一致，不复刻 Blink 内部 `f32` `±FLT_MAX` 溢出截断。
     for (expr, want) in [
         ("hwb(0 150% 50%)", "rgb(191, 191, 191)"),
         ("hwb(0 50% 150%)", "rgb(64, 64, 64)"),
@@ -492,9 +495,10 @@ fn html_xml_lang_does_not_override_lang_inheritance_in_lang_pseudo_class() {
 }
 
 #[test]
-fn modern_vs_legacy_hsl_clamping_and_infinity_math_match_chrome_158() {
+fn modern_vs_legacy_hsl_clamping_and_non_finite_color_space_invariants() {
     let env = Environment::full_cascade();
-    // 1. 现代空白 `hsl()`/`hsla()` 不上限钳制 S/L（仅下限 >= 0%），传统逗号语法仍钳制在 [0%, 100%]。
+    // 1. 现代空白 `hsl()`/`hsla()` 不上限钳制 S/L（仅下限 >= 0%），传统逗号语法钳制在 [0%, 100%]，
+    //    对齐 W3C CSS Color 4 与 Chrome 158 `<style>` / HTML `style=""` 解析（不同于 Blink `el.style`/`canvas` 快速路径）。
     let modern_cases = [
         ("hsl(0 150% 75%)", "rgb(255, 96, 96)"),
         ("hsl(0 150 75)", "rgb(255, 96, 96)"),
@@ -576,7 +580,8 @@ fn modern_vs_legacy_hsl_clamping_and_infinity_math_match_chrome_158() {
         "rgb(255, 96, 96)"
     );
 
-    // 3. 相对 `hsl(from ...)` 全极点与非有限 S/L、`color-mix(in hsl, ...)` 与极坐标 `oklch`/`lch` 无 `NaN` 泄漏。
+    // 3. 精确 IEEE-754 `f64` 相对 `hsl(from ...)` 全极点与非有限 S/L、`color-mix(in hsl, ...)` 与极坐标 `oklch`/`lch`
+    //    无 `NaN` 加固策略：零值与通道符号对齐 Chrome 158，保留 `calc(±infinity)`（不复刻 Blink `f32` `±1.7e36` 截断与 `oklch`/`lch` `NaN` 泄漏）。
     let inf_cases = [
         ("hsl(from white 0 calc(infinity) l)", "color(srgb 1 1 1)"),
         ("hsl(from black 0 calc(infinity) l)", "color(srgb 0 0 0)"),

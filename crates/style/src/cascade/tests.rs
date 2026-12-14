@@ -402,22 +402,22 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
         Some("\u{00A0}foo")
     );
 
-    // CSS 数学常量 `calc(NaN)` 规范驻留等价，溢出数字字面量 `1e999` 拒绝为 `NonFiniteNumber`；
+    // CSS 数学常量 `calc(NaN)` 规范驻留等价；语法合法的大字面量 `1e999`/`1e400` 在词法期饱和为有限 `f64::MAX`
+    // 并正常驻留，而合成的非有限 `CalcExpr::Number(f64::INFINITY)` 仍拒绝为 `NonFiniteNumber`；
     // `--x: \0foo` 与 `--x: \u{FFFD}foo` 驻留相等。
     let parsed_nan =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(NaN);").unwrap()[0]).unwrap();
     let parsed_nan_lower =
         Decl::try_from_parsed(&parse_inline_style("opacity: calc(nan);").unwrap()[0]).unwrap();
     assert_eq!(parsed_nan.value, parsed_nan_lower.value);
+    assert!(Decl::parse_inline("width: calc(1e999 * 1px)").is_ok());
+    assert!(Decl::parse_inline("--big: 1e400").is_ok());
     assert!(matches!(
-        Decl::parse_inline("width: calc(1e999 * 1px)"),
-        Err(DeclParseError::Intern(DeclInternError::NonFiniteNumber))
+        Value::try_from_css(&zenui_css::value::CssValue::Calc(
+            zenui_css::value::CalcExpr::Number(f64::INFINITY),
+        )),
+        Err(DeclInternError::NonFiniteNumber)
     ));
-    assert!(
-        CapabilityMatrix::CURRENT
-            .check_inline_style_css("width: calc(1e999 * 1px)")
-            .is_err()
-    );
     assert!(
         CapabilityMatrix::CURRENT
             .check_inline_style_css("border-radius: calc(infinity * 1px)")

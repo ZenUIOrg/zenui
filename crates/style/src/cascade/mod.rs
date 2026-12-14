@@ -63,6 +63,7 @@ pub mod sheet;
 mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
+mod shorthand_grid_flex;
 pub mod types;
 pub mod value;
 mod value_encode;
@@ -916,6 +917,8 @@ mod resolve_hardening_parity_tests;
 mod resolve_ident_attr_revert_tests;
 #[cfg(test)]
 mod resolve_invariants_extra_tests;
+#[cfg(test)]
+mod resolve_overflow_shorthand_tests;
 #[cfg(test)]
 mod resolve_parity_deep_tests;
 #[cfg(test)]
