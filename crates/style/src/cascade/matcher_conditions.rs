@@ -19,7 +19,7 @@ use super::capability::{CapabilityMatrix, CapabilityProfile};
 use super::computed::{ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited};
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::{ContainerTypeFact, Environment, Facts, FactsInner, PseudoStateFlags};
-use super::matcher_style_query::{StyleContainerContext, eval_style_condition};
+use super::matcher_style_query::{ContainerAttrs, StyleContainerContext, eval_style_condition};
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::sheet::RegisteredProperty;
 use super::types::{
@@ -549,6 +549,7 @@ fn eval_container_query(
             let attrs = inherited
                 .parent_attrs
                 .as_deref()
+                .map(ContainerAttrs::Map)
                 .or_else(|| direct_parent_facts_attrs(facts));
             StyleContainerContext::from_direct_parent(
                 inherited, attrs, root_fs, root_lh, outer_cq_w, outer_cq_h,
@@ -576,6 +577,7 @@ fn eval_container_query(
                 let attrs = inherited
                     .parent_attrs
                     .as_deref()
+                    .map(ContainerAttrs::Map)
                     .or_else(|| direct_parent_facts_attrs(facts));
                 Some(StyleContainerContext::from_direct_parent(
                     inherited,
@@ -737,19 +739,19 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
-fn direct_parent_facts_attrs(facts: &Facts) -> Option<&BTreeMap<String, String>> {
+fn direct_parent_facts_attrs(facts: &Facts) -> Option<ContainerAttrs<'_>> {
     if facts.pseudo_element.is_some() {
         return facts
             .subject()
-            .filter(|n| !n.attrs.is_empty())
-            .map(|n| &n.attrs);
+            .filter(|n| n.has_effective_attrs())
+            .map(ContainerAttrs::Node);
     }
     if let FactsInner::InTree { tree, node } = &facts.inner {
         return tree
             .parent(*node)
             .and_then(|p| tree.node(p))
-            .filter(|n| !n.attrs.is_empty())
-            .map(|n| &n.attrs);
+            .filter(|n| n.has_effective_attrs())
+            .map(ContainerAttrs::Node);
     }
     None
 }

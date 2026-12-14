@@ -1261,7 +1261,8 @@ pub(crate) fn format_transition_property(value: &CssValue) -> String {
             if let Some(s) = super::value::extract_ident_text(item) {
                 let lower = s.to_ascii_lowercase();
                 if matches!(lower.as_str(), "none" | "all")
-                    || super::property::StandardProperty::from_css_name(&lower).is_some()
+                    || super::property::StandardProperty::from_css_name(&lower)
+                        .is_some_and(|p| !p.is_rejected_in_full_cascade())
                 {
                     return lower;
                 }

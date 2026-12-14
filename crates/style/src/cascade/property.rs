@@ -578,6 +578,19 @@ define_standard_properties! {
     ForcedColorAdjust => ("forced-color-adjust", inherited: true, shorthand: false, logical: false),
 }
 
+impl StandardProperty {
+    /// 判断该属性是否属于在标准 `FULL_CASCADE` 浏览器语义下整条拒绝的遗留供应商前缀属性。
+    ///
+    /// 这三个属性仅保留在枚举中供 `CapabilityMatrix::CURRENT` 返回 `Deferred` 诊断；
+    /// 在标准解析、`@supports`、`transition-property` 与级联决胜中均等同于未知属性。
+    pub(crate) const fn is_rejected_in_full_cascade(self) -> bool {
+        matches!(
+            self,
+            Self::WebkitHyphens | Self::WebkitBackdropFilter | Self::MozOsxFontSmoothing
+        )
+    }
+}
+
 /// 统一属性标识：标准属性固定枚举 + 自定义属性驻留句柄。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PropertyId {

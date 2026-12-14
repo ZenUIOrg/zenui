@@ -1222,9 +1222,19 @@ fn format_validated_leaf_syntax(
             CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
             _ => zenui_css::lexer::trim_css_ascii_ws(raw).to_owned(),
         }),
-        PropertySyntax::Url | PropertySyntax::Image => {
-            Some(zenui_css::lexer::trim_css_ascii_ws(raw).to_owned())
-        }
+        PropertySyntax::Url | PropertySyntax::Image => Some(match val {
+            CssValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
+                if let [CssValue::String(u)] = args.as_slice() {
+                    format!(
+                        "url({})",
+                        super::resolve_custom::escape_css_string_literal(u)
+                    )
+                } else {
+                    zenui_css::lexer::trim_css_ascii_ws(raw).to_owned()
+                }
+            }
+            _ => zenui_css::lexer::trim_css_ascii_ws(raw).to_owned(),
+        }),
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }
 }

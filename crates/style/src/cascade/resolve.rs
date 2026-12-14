@@ -99,12 +99,7 @@ impl ResolveTrace {
         }
         match PropertyId::lookup_existing(property) {
             Some(PropertyId::Standard(std_prop)) => {
-                if matches!(
-                    std_prop,
-                    StandardProperty::WebkitHyphens
-                        | StandardProperty::WebkitBackdropFilter
-                        | StandardProperty::MozOsxFontSmoothing
-                ) {
+                if std_prop.is_rejected_in_full_cascade() {
                     return String::new();
                 }
                 let target = canonical_physical_prop(std_prop, self.style.props.direction);
@@ -219,17 +214,20 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let inline_ll = layer_table.inline_logical_layer();
     let lowered_inline = super::legacy_inline::lower_inline_batch(layers.inline)?;
     for (order, decl) in lowered_inline {
-        if let PropertyId::Standard(std_prop) = decl.property
-            && !matches!(decl.value, super::value::Value::Wide(_))
-        {
-            let css_val = decl.value.to_css_value();
-            let raw_opt = decl.value.raw_var_text();
-            if !super::decl_validate::is_valid_full_cascade_decl(
-                std_prop,
-                &css_val,
-                raw_opt.as_deref(),
-            ) {
+        if let PropertyId::Standard(std_prop) = decl.property {
+            if std_prop.is_rejected_in_full_cascade() {
                 continue;
+            }
+            if !matches!(decl.value, super::value::Value::Wide(_)) {
+                let css_val = decl.value.to_css_value();
+                let raw_opt = decl.value.raw_var_text();
+                if !super::decl_validate::is_valid_full_cascade_decl(
+                    std_prop,
+                    &css_val,
+                    raw_opt.as_deref(),
+                ) {
+                    continue;
+                }
             }
         }
         let importance = if decl.important {
@@ -860,8 +858,8 @@ pub(crate) fn resolve_layers_with_trace_inner(
         style.outer_cq_w = outer_cq_w;
         style.outer_cq_h = outer_cq_h;
         style.facts_container_size = subject.container_size;
-        if !subject.attrs.is_empty() {
-            style.container_attrs = Some(Arc::new(subject.attrs.clone()));
+        if subject.has_effective_attrs() {
+            style.container_attrs.0 = Some(Arc::new(subject.snapshot_attrs()));
         }
     }
 
@@ -1162,10 +1160,15 @@ fn eval_physical_slot(
                                 || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
                         {
                             reparse_substituted_value(prop.css_name(), &sub.text).filter(|v| {
-                                (matches!(v, CssValue::Wide(_))
-                                    || (!css_value_contains_var(v)
-                                        && !css_value_contains_attr(v)
-                                        && is_valid_physical_longhand(prop, v, Some(&sub.text))))
+                                !prop.is_rejected_in_full_cascade()
+                                    && (matches!(v, CssValue::Wide(_))
+                                        || (!css_value_contains_var(v)
+                                            && !css_value_contains_attr(v)
+                                            && is_valid_physical_longhand(
+                                                prop,
+                                                v,
+                                                Some(&sub.text),
+                                            )))
                                     && env
                                         .capability
                                         .check_substituted_property_value(prop, v, &sub.text)

@@ -957,9 +957,10 @@ fn is_html_case_insensitive_attr(name: &str) -> bool {
 }
 
 fn attr_matches(attr: &AttributeSelector, node: &NodeFacts) -> bool {
-    let Some(actual) = node.attr(&attr.name) else {
+    let Some(actual) = node.attr_value(&attr.name) else {
         return false;
     };
+    let actual = actual.as_ref();
     let Some(ref matcher) = attr.matcher else {
         return true;
     };

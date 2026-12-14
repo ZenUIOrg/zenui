@@ -703,3 +703,94 @@ fn overflowing_literals_and_new_grid_flex_mask_range_shorthands_lower_and_detect
     assert_eq!(vendor_tr.computed_value("backdrop-filter"), "blur(8px)");
     assert_eq!(vendor_tr.computed_value("-webkit-backdrop-filter"), "");
 }
+
+#[test]
+fn rejected_vendor_properties_are_dropped_during_lowering_without_spurious_conflicts() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 仅含被拒供应商前缀属性的任意属性工具类在下沉阶段直接丢弃（0 条规则）。
+    let only_vendor = ds
+        .lower_candidates(&[
+            "[-webkit-backdrop-filter:var(--x)]",
+            "[-webkit-hyphens:initial]",
+            "[-moz-osx-font-smoothing:inherit]",
+        ])
+        .expect("lower rejected vendor");
+    assert_eq!(only_vendor.sheet.rule_count(), 0);
+    assert!(only_vendor.conflicts.is_empty());
+
+    // 2. `backdrop-blur-xs` 下沉后不包含 `-webkit-backdrop-filter`，与被拒任意属性组合不产生虚假冲突。
+    let pair = ds
+        .lower_candidates(&["backdrop-blur-xs", "[-webkit-backdrop-filter:var(--x)]"])
+        .expect("lower backdrop pair");
+    assert!(pair.conflicts.is_empty(), "got: {:?}", pair.conflicts);
+    assert_eq!(pair.sheet.rule_count(), 1);
+}
+
+#[test]
+fn physical_and_logical_shorthand_conflict_detection_uses_ltr_rtl_intersection() {
+    let mut ds = DesignSystem::new();
+
+    // 1. 全边物理简写与行内/块轴逻辑简写或单侧长手在 LTR ∩ RTL 下必然重叠，必须检出冲突。
+    let positive_pairs: &[(&[&str], &str)] = &[
+        (&["p-4", "px-2"], "padding-inline"),
+        (&["p-4", "py-2"], "padding-block"),
+        (&["p-4", "ps-2"], "padding-inline-start"),
+        (&["m-4", "mx-2"], "margin-inline"),
+        (&["inset-0", "inset-x-2"], "inset-inline"),
+        (&["inset-0", "start-2"], "inset-inline-start"),
+        (&["border", "border-x-2"], "border-inline-width"),
+        (
+            &["border-red-500", "border-x-blue-500"],
+            "border-inline-color",
+        ),
+        (&["rounded-md", "rounded-s-lg"], "border-start-start-radius"),
+        (&["scroll-p-4", "scroll-px-2"], "scroll-padding-inline"),
+        (&["scroll-m-4", "scroll-mx-2"], "scroll-margin-inline"),
+        (&["overflow-hidden", "[overflow-inline:auto]"], "overflow-x"),
+        (
+            &["overscroll-contain", "[overscroll-behavior-inline:none]"],
+            "overscroll-behavior-x",
+        ),
+        (&["w-4", "[inline-size:10px]"], "width"),
+        (&["px-2", "pl-6"], "padding-left"),
+    ];
+    for &(cands, want_prop) in positive_pairs {
+        let out = ds.lower_candidates(cands).expect("lower positive");
+        assert!(
+            out.conflicts.iter().any(|w| w.property == want_prop),
+            "expected `{want_prop}` conflict for {cands:?}, got: {:?}",
+            out.conflicts
+        );
+    }
+
+    // 2. `p-4` 同时被 `px-2` 与 `py-2` 覆盖全部 4 条物理边时，`p-4` 标记为 `completely_shadowed`。
+    let full_shadow = ds
+        .lower_candidates(&["p-4", "px-2", "py-2"])
+        .expect("lower full shadow");
+    assert_eq!(full_shadow.conflicts.len(), 2);
+    assert!(
+        full_shadow
+            .conflicts
+            .iter()
+            .all(|w| w.overridden == "p-4" && w.completely_shadowed),
+        "expected p-4 completely_shadowed, got: {:?}",
+        full_shadow.conflicts
+    );
+
+    // 3. 仅在 LTR 下重合、RTL 下分槽的方向相关物理/逻辑对不得误报冲突。
+    let negative_pairs: &[&[&str]] = &[
+        &["ps-2", "pl-4"],
+        &["pe-2", "pr-4"],
+        &["start-2", "left-4"],
+        &["rounded-ss-lg", "rounded-tl-sm"],
+    ];
+    for &cands in negative_pairs {
+        let out = ds.lower_candidates(cands).expect("lower negative");
+        assert!(
+            out.conflicts.is_empty(),
+            "expected zero conflicts for direction-dependent {cands:?}, got: {:?}",
+            out.conflicts
+        );
+    }
+}

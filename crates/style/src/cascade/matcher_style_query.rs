@@ -15,7 +15,7 @@ use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::ColorEvalCtx;
 use super::color_spaces::ExactColor;
 use super::computed::{ContainerStyleSnapshot, CustomProps, Inherited, RegisteredProps};
-use super::facts::Environment;
+use super::facts::{Environment, NodeFacts};
 use super::matcher_conditions::TriBool;
 use super::property::CustomPropId;
 use super::property_syntax::validate_syntax_value;
@@ -33,6 +33,13 @@ use super::resolve_var::{
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::types::{ColorRgba, ColorSchemePref};
 use super::value::CascadeSystemColor;
+
+/// 查询容器的属性来源：来自快照的属性表，或直接引用元素节点以保留 `id`/`class` 投影。
+#[derive(Clone, Copy)]
+pub(crate) enum ContainerAttrs<'a> {
+    Map(&'a BTreeMap<String, String>),
+    Node(&'a NodeFacts),
+}
 
 /// 被选中查询容器的样式求值上下文（可来自直接父级 [`Inherited`] 或具名/尺寸祖先 [`ContainerStyleSnapshot`]）。
 #[derive(Clone, Copy)]
@@ -53,13 +60,13 @@ pub(crate) struct StyleContainerContext<'a> {
     pub(crate) color_system: Option<CascadeSystemColor>,
     pub(crate) color_exact: Option<ExactColor>,
     pub(crate) color_scheme: Option<&'a str>,
-    pub(crate) attrs: Option<&'a BTreeMap<String, String>>,
+    pub(crate) attrs: Option<ContainerAttrs<'a>>,
 }
 
 impl<'a> StyleContainerContext<'a> {
     pub(crate) fn from_direct_parent(
         inherited: &'a Inherited,
-        attrs: Option<&'a BTreeMap<String, String>>,
+        attrs: Option<ContainerAttrs<'a>>,
         root_font_size_px: f64,
         root_line_height_px: f64,
         outer_cq_w_px: f64,
@@ -116,17 +123,21 @@ impl<'a> StyleContainerContext<'a> {
             color_system: snap.color_system,
             color_exact: snap.color_exact,
             color_scheme: snap.color_scheme.as_deref(),
-            attrs: snap.attrs.as_deref(),
+            attrs: snap.attrs.as_deref().map(ContainerAttrs::Map),
         }
     }
 
-    fn attr(&self, name: &str) -> Option<&'a str> {
-        let map = self.attrs?;
-        if let Some(v) = map.get(name) {
-            return Some(v.as_str());
+    fn attr(&self, name: &str) -> Option<Cow<'a, str>> {
+        match self.attrs? {
+            ContainerAttrs::Map(map) => {
+                if let Some(v) = map.get(name) {
+                    return Some(Cow::Borrowed(v.as_str()));
+                }
+                let lower = name.to_ascii_lowercase();
+                map.get(&lower).map(|s| Cow::Borrowed(s.as_str()))
+            }
+            ContainerAttrs::Node(node) => node.attr_value(name),
         }
-        let lower = name.to_ascii_lowercase();
-        map.get(&lower).map(String::as_str)
     }
 }
 
@@ -328,31 +339,56 @@ fn eval_container_attr(
             StyleSubstOutcome::GuaranteedInvalid
         };
     }
+    let parsed_type_syntax = if let AttrKind::TypeSyntax(syntax_tokens) = kind {
+        let Some(ps) = parse_allowed_attr_syntax(syntax_tokens) else {
+            return StyleSubstOutcome::GuaranteedInvalid;
+        };
+        Some(ps)
+    } else {
+        None
+    };
+    // 与 `resolve_attr.rs` 及 Chrome 158 保持一致：HTML 属性查询按 ASCII 大小写不敏感，
+    // 但 `attr()` 环检测覆盖全部类型并在回退求值期间维持当前属性名在栈上，按原始 `attr_name` 精确比对。
+    if active_attrs.iter().any(|a| a == attr_name) {
+        return StyleSubstOutcome::Cycle(attr_name.to_owned());
+    }
     let eval_fallback =
         |fb: Option<&str>, active: &mut Vec<String>, steps: &mut usize| -> StyleSubstOutcome {
             match fb {
                 Some("") => StyleSubstOutcome::Value(String::new()),
-                Some(raw_fb) => match substitute_container_vars_and_attrs(
-                    raw_fb,
-                    ctx,
-                    prop_defs,
-                    eval_ctx,
-                    active,
-                    depth + 1,
-                    steps,
-                ) {
-                    StyleSubstOutcome::Value(s) => {
-                        StyleSubstOutcome::Value(trim_end_css_ws(&s).to_owned())
+                Some(raw_fb) => {
+                    active.push(attr_name.to_owned());
+                    let res = substitute_container_vars_and_attrs(
+                        raw_fb,
+                        ctx,
+                        prop_defs,
+                        eval_ctx,
+                        active,
+                        depth + 1,
+                        steps,
+                    );
+                    active.pop();
+                    match res {
+                        StyleSubstOutcome::Value(s) => {
+                            StyleSubstOutcome::Value(trim_end_css_ws(&s).to_owned())
+                        }
+                        StyleSubstOutcome::Cycle(entry) => {
+                            if entry == attr_name {
+                                StyleSubstOutcome::GuaranteedInvalid
+                            } else {
+                                StyleSubstOutcome::Cycle(entry)
+                            }
+                        }
+                        other => other,
                     }
-                    other => other,
-                },
+                }
                 None => StyleSubstOutcome::GuaranteedInvalid,
             }
         };
     let present = ctx.attr(attr_name);
     match kind {
         AttrKind::Legacy => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 return match try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                 {
                     Some(escaped) => StyleSubstOutcome::Value(escaped),
@@ -366,7 +402,7 @@ fn eval_container_attr(
             }
         }
         AttrKind::RawString => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 return match try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                 {
                     Some(escaped) => StyleSubstOutcome::Value(escaped),
@@ -376,7 +412,7 @@ fn eval_container_attr(
             eval_fallback(fallback_raw, active_attrs, remaining_steps)
         }
         AttrKind::Number => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_number_value(attr_val)
             {
                 return StyleSubstOutcome::Value(converted);
@@ -384,25 +420,18 @@ fn eval_container_attr(
             eval_fallback(fallback_raw, active_attrs, remaining_steps)
         }
         AttrKind::Unit(unit) => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_unit_value(attr_val, unit)
             {
                 return StyleSubstOutcome::Value(converted);
             }
             eval_fallback(fallback_raw, active_attrs, remaining_steps)
         }
-        AttrKind::TypeSyntax(syntax_tokens) => {
-            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_tokens) else {
-                return StyleSubstOutcome::GuaranteedInvalid;
-            };
-            let Some(attr_val) = present else {
+        AttrKind::TypeSyntax(_) => {
+            let parsed_syntax = parsed_type_syntax.flatten();
+            let Some(attr_val) = present.as_deref() else {
                 return eval_fallback(fallback_raw, active_attrs, remaining_steps);
             };
-            // 与 `resolve_attr.rs` 及 Chrome 158 保持一致：HTML 属性查询按 ASCII 大小写不敏感，
-            // 但 `attr()` 环检测按原始 `attr_name` 精确比对，保证 `--x: attr(...)` 与 `style(--x: attr(...))` 同值。
-            if active_attrs.iter().any(|a| a == attr_name) {
-                return StyleSubstOutcome::Cycle(attr_name.to_owned());
-            }
             let prepared = match prepare_attr_type_syntax_input(attr_val) {
                 AttrPrepareOutcome::Valid(s) => s,
                 AttrPrepareOutcome::Invalid => {

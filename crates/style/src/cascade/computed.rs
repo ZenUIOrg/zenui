@@ -580,8 +580,9 @@ pub struct ComputedStyle {
     pub(crate) outer_cq_h: Option<FixedPx>,
     /// `NodeFacts` 提供的本元素容器实测尺寸（供独立 `Inherited::from_parent` 链路传播 `cq*`）。
     pub(crate) facts_container_size: Option<(FixedPx, FixedPx)>,
-    /// 本元素属性快照（稀疏分配：仅属性表非空时写入，供后代 `@container style(... attr(...))` 读取容器属性）。
-    pub(crate) container_attrs: Option<Arc<BTreeMap<String, String>>>,
+    /// 本元素属性快照（稀疏分配：仅属性表或 `id`/`classes` 非空时写入，供后代 `@container style(... attr(...))` 读取容器属性；
+    /// DOM 属性不属于 CSS 计算样式，因此在 `ComputedStyle` 结构相等比较中保持透明）。
+    pub(crate) container_attrs: InheritedAttrsCarrier,
     /// 携带 `attr()` 污点的自定义属性集合（稀疏表，用于向下游 `<url>` 消费方传播 W3C CSS Values 5 安全污点）。
     pub(crate) attr_tainted_custom: Option<Arc<std::collections::BTreeSet<CustomPropId>>>,
     /// `justify-items: legacy <left|center|right>` 的可继承传统对齐状态（供后代 `legacy` / 初始值解析）。
@@ -597,6 +598,20 @@ pub struct ComputedStyle {
     /// 保证子元素 `inherit` 精确还原未展开周期且常态（`N % p == 0`）零额外堆分配与 `Eq` 等价。
     pub(crate) layer_inherit_seeds: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
 }
+
+/// 仅供 `Inherited::from_parent` 沿树传播宿主元素属性快照的内部包装器；
+/// DOM `id`/`class`/`data-*` 属性本身不属于 CSS 计算样式，因此在 `ComputedStyle` 的
+/// `PartialEq`/`Eq` 比较中始终透明，避免类顺序排列（如 `["a", "b"]` vs `["b", "a"]`）破坏样式差分。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InheritedAttrsCarrier(pub(crate) Option<Arc<BTreeMap<String, String>>>);
+
+impl PartialEq for InheritedAttrsCarrier {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for InheritedAttrsCarrier {}
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1332,7 +1347,7 @@ impl Inherited {
                         color_scheme: parent.props.color_scheme.clone(),
                         outer_cq_w: parent.outer_cq_w,
                         outer_cq_h: parent.outer_cq_h,
-                        attrs: parent.container_attrs.clone(),
+                        attrs: parent.container_attrs.0.clone(),
                     })
             } else {
                 parent.ancestor_style_containers.clone()
@@ -1428,7 +1443,7 @@ impl Inherited {
             parent_outer_cq_h: parent.outer_cq_h,
             nearest_inline_cq_w,
             nearest_block_cq_h,
-            parent_attrs: parent.container_attrs.clone(),
+            parent_attrs: parent.container_attrs.0.clone(),
             attr_tainted_custom,
             legacy_justify_items: parent.legacy_justify_items,
             from_parent: true,

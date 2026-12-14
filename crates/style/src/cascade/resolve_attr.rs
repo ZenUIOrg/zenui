@@ -43,8 +43,11 @@ pub(crate) enum StandardAttrOutcome<'a> {
     EmptyString,
     /// 回退分支存在且为空串。
     EmptyFallback,
-    /// 需要走该 `attr(...)` 自身的回退分支。
-    Fallback(&'a str),
+    /// 需要走该 `attr(...)` 自身的回退分支（携带属性名以便在回退期间继续保持环检测栈）。
+    Fallback {
+        attr_name: &'a str,
+        fallback: &'a str,
+    },
     /// 语法非法或转换失败且无回退（IACVT）。
     Invalid,
     /// 命中以指定属性名为入口的纯 `attr()` 环：跳过环内回退，冒泡至该入口 `attr()` 再触发其回退。
@@ -373,15 +376,30 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
     {
         return Ok(StandardAttrOutcome::Invalid);
     }
+    let parsed_type_syntax = if let AttrKind::TypeSyntax(syntax_str) = kind {
+        let Some(ps) = parse_allowed_attr_syntax(syntax_str) else {
+            return Ok(StandardAttrOutcome::Invalid);
+        };
+        Some(ps)
+    } else {
+        None
+    };
+    // CSS Values 5：无论何种 `attr()` 形式或属性是否存在，只要命中当前活跃属性栈即构成循环。
+    if active_attrs.iter().any(|a| a == attr_name) {
+        return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
+    }
     let take_fallback = |fb: Option<&'a str>| match fb {
         Some("") => StandardAttrOutcome::EmptyFallback,
-        Some(f) => StandardAttrOutcome::Fallback(f),
+        Some(f) => StandardAttrOutcome::Fallback {
+            attr_name,
+            fallback: f,
+        },
         None => StandardAttrOutcome::Invalid,
     };
-    let present = facts.subject().and_then(|n| n.attr(attr_name));
+    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
     match kind {
         AttrKind::Legacy => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 let escaped =
                     try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                         .ok_or_else(|| ResolveError::EvalDepthExceeded {
@@ -391,12 +409,15 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             }
             Ok(match fallback_raw {
                 Some("") => StandardAttrOutcome::EmptyFallback,
-                Some(fb) => StandardAttrOutcome::Fallback(fb),
+                Some(fb) => StandardAttrOutcome::Fallback {
+                    attr_name,
+                    fallback: fb,
+                },
                 None => StandardAttrOutcome::EmptyString,
             })
         }
         AttrKind::RawString => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 let escaped =
                     try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                         .ok_or_else(|| ResolveError::EvalDepthExceeded {
@@ -407,7 +428,7 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             Ok(take_fallback(fallback_raw))
         }
         AttrKind::Number => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_number_value(attr_val)
             {
                 return Ok(StandardAttrOutcome::Present(converted));
@@ -415,23 +436,18 @@ pub(crate) fn eval_attr_in_standard_prop<'a>(
             Ok(take_fallback(fallback_raw))
         }
         AttrKind::Unit(unit) => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_unit_value(attr_val, unit)
             {
                 return Ok(StandardAttrOutcome::Present(converted));
             }
             Ok(take_fallback(fallback_raw))
         }
-        AttrKind::TypeSyntax(syntax_str) => {
-            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return Ok(StandardAttrOutcome::Invalid);
-            };
-            let Some(attr_val) = present else {
+        AttrKind::TypeSyntax(_) => {
+            let parsed_syntax = parsed_type_syntax.flatten();
+            let Some(attr_val) = present.as_deref() else {
                 return Ok(take_fallback(fallback_raw));
             };
-            if active_attrs.iter().any(|a| a == attr_name) {
-                return Ok(StandardAttrOutcome::Cycle(attr_name.to_owned()));
-            }
             let prepared = match prepare_attr_type_syntax_input(attr_val) {
                 AttrPrepareOutcome::Valid(s) => s,
                 AttrPrepareOutcome::Invalid => return Ok(take_fallback(fallback_raw)),
@@ -723,6 +739,7 @@ enum CustomInnerAttr {
 
 #[allow(clippy::too_many_arguments)]
 fn eval_custom_attr_fallback(
+    attr_name: &str,
     fallback: Option<AttrFallback<'_>>,
     facts: &Facts,
     lookup_var: &impl Fn(&str) -> CustomLookup,
@@ -741,7 +758,10 @@ fn eval_custom_attr_fallback(
             attr_tainted: false,
         });
     }
-    match substitute_inside_attr_custom(
+    // 回退求值期间维持当前属性名在活跃栈上：若回退直接或间接再次引用同一属性名则按循环降为无效，
+    // 若命中更外层活跃属性名则继续向外冒泡。
+    active_attrs.push(attr_name.to_owned());
+    let sub_res = substitute_inside_attr_custom(
         fb.text,
         facts,
         lookup_var,
@@ -750,7 +770,9 @@ fn eval_custom_attr_fallback(
         active_attrs,
         depth + 1,
         remaining_steps,
-    )? {
+    );
+    active_attrs.pop();
+    match sub_res? {
         CustomInnerSub::Pending(deps) => Ok(CustomInnerAttr::Pending(deps)),
         CustomInnerSub::Value {
             text,
@@ -770,7 +792,13 @@ fn eval_custom_attr_fallback(
         }
         CustomInnerSub::MissingTheme(m) => Ok(CustomInnerAttr::MissingTheme(m)),
         CustomInnerSub::Invalid => Ok(CustomInnerAttr::Invalid),
-        CustomInnerSub::Cycle(entry) => Ok(CustomInnerAttr::Cycle(entry)),
+        CustomInnerSub::Cycle(entry) => {
+            if entry == attr_name {
+                Ok(CustomInnerAttr::Invalid)
+            } else {
+                Ok(CustomInnerAttr::Cycle(entry))
+            }
+        }
     }
 }
 
@@ -795,10 +823,34 @@ fn eval_attr_in_custom_step_inner(
     {
         return Ok(CustomInnerAttr::Invalid);
     }
-    let present = facts.subject().and_then(|n| n.attr(attr_name));
+    let parsed_type_syntax = if let AttrKind::TypeSyntax(syntax_str) = kind {
+        let Some(ps) = parse_allowed_attr_syntax(syntax_str) else {
+            return Ok(CustomInnerAttr::Invalid);
+        };
+        Some(ps)
+    } else {
+        None
+    };
+    if active_attrs.iter().any(|a| a == attr_name) {
+        return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
+    }
+    let eval_fb = |active: &mut Vec<String>, steps: &mut usize| {
+        eval_custom_attr_fallback(
+            attr_name,
+            fallback_raw,
+            facts,
+            lookup_var,
+            strict_missing,
+            from_theme,
+            active,
+            depth,
+            steps,
+        )
+    };
+    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
     match kind {
         AttrKind::Legacy => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 let escaped =
                     try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                         .ok_or_else(|| ResolveError::EvalDepthExceeded {
@@ -815,19 +867,10 @@ fn eval_attr_in_custom_step_inner(
                     attr_tainted: true,
                 });
             }
-            eval_custom_attr_fallback(
-                fallback_raw,
-                facts,
-                lookup_var,
-                strict_missing,
-                from_theme,
-                active_attrs,
-                depth,
-                remaining_steps,
-            )
+            eval_fb(active_attrs, remaining_steps)
         }
         AttrKind::RawString => {
-            if let Some(attr_val) = present {
+            if let Some(attr_val) = present.as_deref() {
                 let escaped =
                     try_escape_css_string_literal_bounded(attr_val, MAX_VAR_EXPANDED_BYTES)
                         .ok_or_else(|| ResolveError::EvalDepthExceeded {
@@ -838,19 +881,10 @@ fn eval_attr_in_custom_step_inner(
                     attr_tainted: true,
                 });
             }
-            eval_custom_attr_fallback(
-                fallback_raw,
-                facts,
-                lookup_var,
-                strict_missing,
-                from_theme,
-                active_attrs,
-                depth,
-                remaining_steps,
-            )
+            eval_fb(active_attrs, remaining_steps)
         }
         AttrKind::Number => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_number_value(attr_val)
             {
                 return Ok(CustomInnerAttr::Resolved {
@@ -858,19 +892,10 @@ fn eval_attr_in_custom_step_inner(
                     attr_tainted: true,
                 });
             }
-            eval_custom_attr_fallback(
-                fallback_raw,
-                facts,
-                lookup_var,
-                strict_missing,
-                from_theme,
-                active_attrs,
-                depth,
-                remaining_steps,
-            )
+            eval_fb(active_attrs, remaining_steps)
         }
         AttrKind::Unit(unit) => {
-            if let Some(attr_val) = present
+            if let Some(attr_val) = present.as_deref()
                 && let Some(converted) = eval_attr_unit_value(attr_val, unit)
             {
                 return Ok(CustomInnerAttr::Resolved {
@@ -878,50 +903,16 @@ fn eval_attr_in_custom_step_inner(
                     attr_tainted: true,
                 });
             }
-            eval_custom_attr_fallback(
-                fallback_raw,
-                facts,
-                lookup_var,
-                strict_missing,
-                from_theme,
-                active_attrs,
-                depth,
-                remaining_steps,
-            )
+            eval_fb(active_attrs, remaining_steps)
         }
-        AttrKind::TypeSyntax(syntax_str) => {
-            let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str) else {
-                return Ok(CustomInnerAttr::Invalid);
+        AttrKind::TypeSyntax(_) => {
+            let parsed_syntax = parsed_type_syntax.flatten();
+            let Some(attr_val) = present.as_deref() else {
+                return eval_fb(active_attrs, remaining_steps);
             };
-            let Some(attr_val) = present else {
-                return eval_custom_attr_fallback(
-                    fallback_raw,
-                    facts,
-                    lookup_var,
-                    strict_missing,
-                    from_theme,
-                    active_attrs,
-                    depth,
-                    remaining_steps,
-                );
-            };
-            if active_attrs.iter().any(|a| a == attr_name) {
-                return Ok(CustomInnerAttr::Cycle(attr_name.to_owned()));
-            }
             let prepared = match prepare_attr_type_syntax_input(attr_val) {
                 AttrPrepareOutcome::Valid(s) => s,
-                AttrPrepareOutcome::Invalid => {
-                    return eval_custom_attr_fallback(
-                        fallback_raw,
-                        facts,
-                        lookup_var,
-                        strict_missing,
-                        from_theme,
-                        active_attrs,
-                        depth,
-                        remaining_steps,
-                    );
-                }
+                AttrPrepareOutcome::Invalid => return eval_fb(active_attrs, remaining_steps),
                 AttrPrepareOutcome::BudgetExceeded => {
                     return Err(ResolveError::EvalDepthExceeded {
                         property: "attr()".to_owned(),
@@ -947,43 +938,14 @@ fn eval_attr_in_custom_step_inner(
                     CustomInnerSub::Value { text, .. } => text,
                     CustomInnerSub::MissingTheme(m) => {
                         if fallback_raw.is_some() {
-                            return eval_custom_attr_fallback(
-                                fallback_raw,
-                                facts,
-                                lookup_var,
-                                strict_missing,
-                                from_theme,
-                                active_attrs,
-                                depth,
-                                remaining_steps,
-                            );
+                            return eval_fb(active_attrs, remaining_steps);
                         }
                         return Ok(CustomInnerAttr::MissingTheme(m));
                     }
-                    CustomInnerSub::Invalid => {
-                        return eval_custom_attr_fallback(
-                            fallback_raw,
-                            facts,
-                            lookup_var,
-                            strict_missing,
-                            from_theme,
-                            active_attrs,
-                            depth,
-                            remaining_steps,
-                        );
-                    }
+                    CustomInnerSub::Invalid => return eval_fb(active_attrs, remaining_steps),
                     CustomInnerSub::Cycle(entry) => {
                         if entry == attr_name {
-                            return eval_custom_attr_fallback(
-                                fallback_raw,
-                                facts,
-                                lookup_var,
-                                strict_missing,
-                                from_theme,
-                                active_attrs,
-                                depth,
-                                remaining_steps,
-                            );
+                            return eval_fb(active_attrs, remaining_steps);
                         }
                         return Ok(CustomInnerAttr::Cycle(entry));
                     }
@@ -996,28 +958,10 @@ fn eval_attr_in_custom_step_inner(
                     value: converted,
                     attr_tainted: true,
                 }),
-                None => eval_custom_attr_fallback(
-                    fallback_raw,
-                    facts,
-                    lookup_var,
-                    strict_missing,
-                    from_theme,
-                    active_attrs,
-                    depth,
-                    remaining_steps,
-                ),
+                None => eval_fb(active_attrs, remaining_steps),
             }
         }
-        AttrKind::UnknownUnit => eval_custom_attr_fallback(
-            fallback_raw,
-            facts,
-            lookup_var,
-            strict_missing,
-            from_theme,
-            active_attrs,
-            depth,
-            remaining_steps,
-        ),
+        AttrKind::UnknownUnit => eval_fb(active_attrs, remaining_steps),
     }
 }
 
@@ -1296,4 +1240,176 @@ pub(crate) fn has_attr_tainted_url(text: &str, tainted_spans: &[(usize, usize)])
         }
     }
     false
+}
+
+/// 延迟 `font-size`/`line-height` 预展开路径中追踪包装自定义属性区间的字节范围列表。
+pub(crate) type FontDeferSpanList = Vec<(CustomPropId, usize, usize)>;
+
+/// 延迟 `font-size`/`line-height` 预展开路径中递归展开子表达式的回调签名。
+type FontDeferExpandFn<'a> = dyn FnMut(&str, &mut Vec<String>, &mut usize, &mut FontDeferSpanList) -> FontDeferSubOutcome
+    + 'a;
+
+/// 延迟 `font-size`/`line-height` 预展开路径中单个 `attr(...)` 或其递归子表达式的求值结果。
+pub(crate) enum FontDeferSubOutcome {
+    Value { text: String, hit_deferred: bool },
+    Invalid,
+    Cycle(String),
+}
+
+/// 在延迟 `font-size`/`line-height` 预展开路径中求值单个 `attr(...)`，
+/// 与标准/自定义属性求值器共享全类型循环检测与回退期间属性栈不变量。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_non_deferred_attr_for_font(
+    raw: &str,
+    inner: &[SpannedToken],
+    facts: &Facts,
+    active_attrs: &mut Vec<String>,
+    remaining_steps: &mut usize,
+    spans: &mut FontDeferSpanList,
+    expand_sub: &mut FontDeferExpandFn<'_>,
+) -> FontDeferSubOutcome {
+    if *remaining_steps == 0 {
+        return FontDeferSubOutcome::Invalid;
+    }
+    *remaining_steps -= 1;
+    let Some((attr_name, kind, fb_meta)) = parse_attr_header(raw, inner) else {
+        return FontDeferSubOutcome::Invalid;
+    };
+    let fb_raw = fb_meta.map(|f| f.text);
+    if let Some(fb) = fb_raw
+        && validate_declaration_value_str(fb, false, true).is_err()
+    {
+        return FontDeferSubOutcome::Invalid;
+    }
+    let parsed_type_syntax = if let AttrKind::TypeSyntax(s) = kind {
+        let Some(ps) = parse_allowed_attr_syntax(s) else {
+            return FontDeferSubOutcome::Invalid;
+        };
+        Some(ps)
+    } else {
+        None
+    };
+    if active_attrs.iter().any(|a| a == attr_name) {
+        return FontDeferSubOutcome::Cycle(attr_name.to_owned());
+    }
+    let eval_fallback = |active: &mut Vec<String>,
+                         steps: &mut usize,
+                         out_spans: &mut FontDeferSpanList,
+                         expand_fn: &mut FontDeferExpandFn<'_>| {
+        let Some(fb) = fb_raw else {
+            return FontDeferSubOutcome::Invalid;
+        };
+        if fb.is_empty() {
+            return FontDeferSubOutcome::Value {
+                text: String::new(),
+                hit_deferred: false,
+            };
+        }
+        active.push(attr_name.to_owned());
+        let res = expand_fn(fb, active, steps, out_spans);
+        active.pop();
+        match res {
+            FontDeferSubOutcome::Value { text, hit_deferred } => FontDeferSubOutcome::Value {
+                text: trim_end_css_ws(&text).to_owned(),
+                hit_deferred,
+            },
+            FontDeferSubOutcome::Invalid => FontDeferSubOutcome::Invalid,
+            FontDeferSubOutcome::Cycle(entry) => {
+                if entry == attr_name {
+                    FontDeferSubOutcome::Invalid
+                } else {
+                    FontDeferSubOutcome::Cycle(entry)
+                }
+            }
+        }
+    };
+    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+    match kind {
+        AttrKind::Legacy | AttrKind::RawString => {
+            if let Some(v) = present.as_deref() {
+                return match try_escape_css_string_literal_bounded(v, MAX_VAR_EXPANDED_BYTES) {
+                    Some(text) => FontDeferSubOutcome::Value {
+                        text,
+                        hit_deferred: false,
+                    },
+                    None => FontDeferSubOutcome::Invalid,
+                };
+            }
+            if matches!(kind, AttrKind::Legacy) && fb_raw.is_none() {
+                return FontDeferSubOutcome::Value {
+                    text: "\"\"".to_owned(),
+                    hit_deferred: false,
+                };
+            }
+            eval_fallback(active_attrs, remaining_steps, spans, expand_sub)
+        }
+        AttrKind::Number => {
+            if let Some(v) = present.as_deref()
+                && let Some(text) = eval_attr_number_value(v)
+            {
+                return FontDeferSubOutcome::Value {
+                    text,
+                    hit_deferred: false,
+                };
+            }
+            eval_fallback(active_attrs, remaining_steps, spans, expand_sub)
+        }
+        AttrKind::Unit(u) => {
+            if let Some(v) = present.as_deref()
+                && let Some(text) = eval_attr_unit_value(v, u)
+            {
+                return FontDeferSubOutcome::Value {
+                    text,
+                    hit_deferred: false,
+                };
+            }
+            eval_fallback(active_attrs, remaining_steps, spans, expand_sub)
+        }
+        AttrKind::TypeSyntax(_) => {
+            let parsed_syntax = parsed_type_syntax.flatten();
+            let Some(v) = present.as_deref() else {
+                return eval_fallback(active_attrs, remaining_steps, spans, expand_sub);
+            };
+            let prepared = match prepare_attr_type_syntax_input(v) {
+                AttrPrepareOutcome::Valid(s) => s,
+                AttrPrepareOutcome::Invalid => {
+                    return eval_fallback(active_attrs, remaining_steps, spans, expand_sub);
+                }
+                AttrPrepareOutcome::BudgetExceeded => return FontDeferSubOutcome::Invalid,
+            };
+            let mut nested_spans = Vec::new();
+            active_attrs.push(attr_name.to_owned());
+            let expanded = expand_sub(&prepared, active_attrs, remaining_steps, &mut nested_spans);
+            active_attrs.pop();
+            let (sub, nested_hit_deferred) = match expanded {
+                FontDeferSubOutcome::Value { text, hit_deferred } => (text, hit_deferred),
+                FontDeferSubOutcome::Invalid => {
+                    return eval_fallback(active_attrs, remaining_steps, spans, expand_sub);
+                }
+                FontDeferSubOutcome::Cycle(entry) => {
+                    if entry == attr_name {
+                        return eval_fallback(active_attrs, remaining_steps, spans, expand_sub);
+                    }
+                    return FontDeferSubOutcome::Cycle(entry);
+                }
+            };
+            let converted = if nested_hit_deferred {
+                Some(zenui_css::lexer::normalize_eof_trailing_backslash_escape(&sub).into_owned())
+            } else {
+                finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
+            };
+            if let Some(text) = converted {
+                if nested_hit_deferred {
+                    *spans = nested_spans;
+                }
+                FontDeferSubOutcome::Value {
+                    text,
+                    hit_deferred: nested_hit_deferred,
+                }
+            } else {
+                eval_fallback(active_attrs, remaining_steps, spans, expand_sub)
+            }
+        }
+        AttrKind::UnknownUnit => eval_fallback(active_attrs, remaining_steps, spans, expand_sub),
+    }
 }

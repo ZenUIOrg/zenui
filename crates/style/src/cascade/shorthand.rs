@@ -383,14 +383,8 @@ pub(crate) fn shorthand_targets(
             .filter(|p| {
                 !p.is_shorthand()
                     && !p.is_logical()
-                    && !matches!(
-                        *p,
-                        P::Direction
-                            | P::WebkitUserSelect
-                            | P::WebkitHyphens
-                            | P::WebkitBackdropFilter
-                            | P::MozOsxFontSmoothing
-                    )
+                    && !p.is_rejected_in_full_cascade()
+                    && !matches!(*p, P::Direction | P::WebkitUserSelect)
             })
             .collect(),
         P::Padding => vec![

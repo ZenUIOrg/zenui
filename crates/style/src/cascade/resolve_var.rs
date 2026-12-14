@@ -170,10 +170,10 @@ fn collect_all_var_ids(
             if let Some((attr_name, kind, fb)) = parse_attr_header(raw, inner) {
                 if let AttrKind::TypeSyntax(syntax_str) = kind
                     && parse_allowed_attr_syntax(syntax_str).is_some()
-                    && let Some(attr_val) = facts.subject().and_then(|n| n.attr(attr_name))
+                    && let Some(attr_val) = facts.subject().and_then(|n| n.attr_value(attr_name))
                     && visited_attrs.insert(attr_name.to_owned())
                     && let AttrPrepareOutcome::Valid(prepared) =
-                        prepare_attr_type_syntax_input(attr_val)
+                        prepare_attr_type_syntax_input(attr_val.as_ref())
                 {
                     collect_all_var_ids(
                         &prepared,
@@ -288,91 +288,57 @@ fn collect_active_var_ids(
             let inner = &tokens[i + 1..close_idx];
             if let Some((attr_name, kind, fb_meta)) = parse_attr_header(raw, inner) {
                 let fb_raw = fb_meta.map(|fb| fb.text);
-                let present = facts.subject().and_then(|n| n.attr(attr_name));
-                match kind {
-                    AttrKind::Legacy | AttrKind::RawString => {
-                        if present.is_none()
-                            && let Some(fb) = fb_raw
-                        {
-                            collect_active_var_ids(
-                                fb,
-                                facts,
-                                lookup_var,
-                                active_attrs,
-                                out,
-                                seen,
-                                depth + 1,
-                                remaining_steps,
-                            );
+                let fb_valid =
+                    fb_raw.is_none_or(|fb| validate_declaration_value_str(fb, false, true).is_ok());
+                let parsed_type_syntax = match kind {
+                    AttrKind::TypeSyntax(syntax_str) => match parse_allowed_attr_syntax(syntax_str)
+                    {
+                        Some(ps) => Some(ps),
+                        None => {
+                            i = close_idx + 1;
+                            continue;
                         }
-                    }
-                    AttrKind::Number => {
-                        if present.and_then(eval_attr_number_value).is_none()
-                            && let Some(fb) = fb_raw
-                        {
-                            collect_active_var_ids(
-                                fb,
-                                facts,
-                                lookup_var,
-                                active_attrs,
-                                out,
-                                seen,
-                                depth + 1,
-                                remaining_steps,
-                            );
+                    },
+                    _ => None,
+                };
+                if fb_valid && !active_attrs.iter().any(|a| a == attr_name) {
+                    let present = facts.subject().and_then(|n| n.attr_value(attr_name));
+                    let mut take_fallback = false;
+                    match kind {
+                        AttrKind::Legacy | AttrKind::RawString => {
+                            take_fallback = present.is_none();
                         }
-                    }
-                    AttrKind::Unit(u) => {
-                        if present.and_then(|v| eval_attr_unit_value(v, u)).is_none()
-                            && let Some(fb) = fb_raw
-                        {
-                            collect_active_var_ids(
-                                fb,
-                                facts,
-                                lookup_var,
-                                active_attrs,
-                                out,
-                                seen,
-                                depth + 1,
-                                remaining_steps,
-                            );
+                        AttrKind::Number => {
+                            take_fallback = present
+                                .as_deref()
+                                .and_then(eval_attr_number_value)
+                                .is_none();
                         }
-                    }
-                    AttrKind::TypeSyntax(syntax_str) => {
-                        if let Some(parsed_syntax) = parse_allowed_attr_syntax(syntax_str)
-                            && let Some(attr_val) = present
-                            && !active_attrs.iter().any(|a| a == attr_name)
-                        {
-                            match prepare_attr_type_syntax_input(attr_val) {
-                                AttrPrepareOutcome::Valid(prepared) => {
-                                    match probe_attr_type_syntax_active(
-                                        attr_name,
-                                        &prepared,
-                                        parsed_syntax.as_ref(),
-                                        facts,
-                                        lookup_var,
-                                        active_attrs,
-                                        depth,
-                                        remaining_steps,
-                                    ) {
-                                        AttrActiveProbe::Succeeded => {
-                                            active_attrs.push(attr_name.to_owned());
-                                            collect_active_var_ids(
-                                                &prepared,
-                                                facts,
-                                                lookup_var,
-                                                active_attrs,
-                                                out,
-                                                seen,
-                                                depth + 1,
-                                                remaining_steps,
-                                            );
-                                            active_attrs.pop();
-                                        }
-                                        AttrActiveProbe::Fallback => {
-                                            if let Some(fb) = fb_raw {
+                        AttrKind::Unit(u) => {
+                            take_fallback = present
+                                .as_deref()
+                                .and_then(|v| eval_attr_unit_value(v, u))
+                                .is_none();
+                        }
+                        AttrKind::TypeSyntax(_) => {
+                            let parsed_syntax = parsed_type_syntax.flatten();
+                            if let Some(attr_val) = present.as_deref() {
+                                match prepare_attr_type_syntax_input(attr_val) {
+                                    AttrPrepareOutcome::Valid(prepared) => {
+                                        match probe_attr_type_syntax_active(
+                                            attr_name,
+                                            &prepared,
+                                            parsed_syntax.as_ref(),
+                                            facts,
+                                            lookup_var,
+                                            active_attrs,
+                                            depth,
+                                            remaining_steps,
+                                        ) {
+                                            AttrActiveProbe::Succeeded => {
+                                                active_attrs.push(attr_name.to_owned());
                                                 collect_active_var_ids(
-                                                    fb,
+                                                    &prepared,
                                                     facts,
                                                     lookup_var,
                                                     active_attrs,
@@ -381,55 +347,36 @@ fn collect_active_var_ids(
                                                     depth + 1,
                                                     remaining_steps,
                                                 );
+                                                active_attrs.pop();
                                             }
+                                            AttrActiveProbe::Fallback => take_fallback = true,
+                                            AttrActiveProbe::BubbleCycle => {}
                                         }
-                                        AttrActiveProbe::BubbleCycle => {}
                                     }
+                                    AttrPrepareOutcome::Invalid => take_fallback = true,
+                                    AttrPrepareOutcome::BudgetExceeded => {}
                                 }
-                                AttrPrepareOutcome::Invalid => {
-                                    if let Some(fb) = fb_raw {
-                                        collect_active_var_ids(
-                                            fb,
-                                            facts,
-                                            lookup_var,
-                                            active_attrs,
-                                            out,
-                                            seen,
-                                            depth + 1,
-                                            remaining_steps,
-                                        );
-                                    }
-                                }
-                                AttrPrepareOutcome::BudgetExceeded => {}
+                            } else {
+                                take_fallback = true;
                             }
-                        } else if !active_attrs.iter().any(|a| a == attr_name)
-                            && let Some(fb) = fb_raw
-                        {
-                            collect_active_var_ids(
-                                fb,
-                                facts,
-                                lookup_var,
-                                active_attrs,
-                                out,
-                                seen,
-                                depth + 1,
-                                remaining_steps,
-                            );
+                        }
+                        AttrKind::UnknownUnit => {
+                            take_fallback = true;
                         }
                     }
-                    AttrKind::UnknownUnit => {
-                        if let Some(fb) = fb_raw {
-                            collect_active_var_ids(
-                                fb,
-                                facts,
-                                lookup_var,
-                                active_attrs,
-                                out,
-                                seen,
-                                depth + 1,
-                                remaining_steps,
-                            );
-                        }
+                    if take_fallback && let Some(fb) = fb_raw {
+                        active_attrs.push(attr_name.to_owned());
+                        collect_active_var_ids(
+                            fb,
+                            facts,
+                            lookup_var,
+                            active_attrs,
+                            out,
+                            seen,
+                            depth + 1,
+                            remaining_steps,
+                        );
+                        active_attrs.pop();
                     }
                 }
             }
@@ -1206,9 +1153,14 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                 StandardAttrOutcome::Present(rep) => writer.push_substituted_tainted(&rep),
                 StandardAttrOutcome::EmptyString => writer.push_substituted_tainted("\"\""),
                 StandardAttrOutcome::EmptyFallback => writer.push_substituted(""),
-                StandardAttrOutcome::Fallback(fb_raw) => {
-                    // W3C CSS Values 5：`attr()` 非空回退产出带有 `attr()` 污点；展开为空则不染污。
-                    match substitute_resolved_vars_with_attrs(
+                StandardAttrOutcome::Fallback {
+                    attr_name,
+                    fallback: fb_raw,
+                } => {
+                    // W3C CSS Values 5：`attr()` 回退求值期间保持当前属性名在活跃栈上，
+                    // 非空回退产出带有 `attr()` 污点，展开为空则不染污。
+                    active_attrs.push(attr_name.to_owned());
+                    let fb_res = substitute_resolved_vars_with_attrs(
                         fb_raw,
                         custom,
                         facts,
@@ -1217,7 +1169,9 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                         active_attrs,
                         depth + 1,
                         remaining_steps,
-                    )? {
+                    );
+                    active_attrs.pop();
+                    match fb_res? {
                         StandardSubOutcome::Value(sub_fb) => {
                             let trimmed = trim_end_css_ws(&sub_fb.text);
                             if !trimmed.trim_ascii().is_empty() {
@@ -1226,7 +1180,13 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
                                 writer.push_substituted(trimmed);
                             }
                         }
-                        other => return Ok(other),
+                        StandardSubOutcome::Invalid => return Ok(StandardSubOutcome::Invalid),
+                        StandardSubOutcome::Cycle(entry) => {
+                            if entry == attr_name {
+                                return Ok(StandardSubOutcome::Invalid);
+                            }
+                            return Ok(StandardSubOutcome::Cycle(entry));
+                        }
                     }
                 }
                 StandardAttrOutcome::Invalid => return Ok(StandardSubOutcome::Invalid),

@@ -3,6 +3,7 @@
 //! 全部数据结构按确定性顺序存储（`BTreeMap` / 有序切片），遍历不依赖哈希随机种子；
 //! 所有公开错误枚举标记 `#[non_exhaustive]`，不暴露 `zenui-css` 内部 AST 类型。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -277,12 +278,64 @@ impl NodeFacts {
     }
 
     /// 读取属性（键按 ASCII 小写查找）。
+    ///
+    /// 若 `attrs` 表未显式给出 `"id"` 或单个 `"class"`，则按 HTML 属性语义回退读取
+    /// `self.id` / 单元素 `self.classes`；多类 `classes` 在选择器与 `attr()` 求值期自动按单空格拼接。
     pub fn attr(&self, name: &str) -> Option<&str> {
         if let Some(v) = self.attrs.get(name) {
             return Some(v.as_str());
         }
         let lower = name.to_ascii_lowercase();
-        self.attrs.get(&lower).map(String::as_str)
+        if let Some(v) = self.attrs.get(&lower) {
+            return Some(v.as_str());
+        }
+        if lower == "id" {
+            return self.id.as_deref();
+        }
+        if lower == "class" && self.classes.len() == 1 {
+            return Some(self.classes[0].as_str());
+        }
+        None
+    }
+
+    /// 读取有效属性值（显式 `attrs` 优先；否则将 `id` 与 `classes` 投影为 HTML `id`/`class` 属性）。
+    pub(crate) fn attr_value(&self, name: &str) -> Option<Cow<'_, str>> {
+        if let Some(v) = self.attrs.get(name) {
+            return Some(Cow::Borrowed(v.as_str()));
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(v) = self.attrs.get(&lower) {
+            return Some(Cow::Borrowed(v.as_str()));
+        }
+        if lower == "id" {
+            return self.id.as_deref().map(Cow::Borrowed);
+        }
+        if lower == "class" && !self.classes.is_empty() {
+            return if self.classes.len() == 1 {
+                Some(Cow::Borrowed(self.classes[0].as_str()))
+            } else {
+                Some(Cow::Owned(self.classes.join(" ")))
+            };
+        }
+        None
+    }
+
+    /// 判断节点是否存在任一显式属性或可投影为 HTML 属性的 `id` / `classes`。
+    pub(crate) fn has_effective_attrs(&self) -> bool {
+        !self.attrs.is_empty() || self.id.is_some() || !self.classes.is_empty()
+    }
+
+    /// 构建包含 `id` / `class` 投影的属性快照，供祖先容器样式查询快照使用（显式 `attrs` 优先）。
+    pub(crate) fn snapshot_attrs(&self) -> BTreeMap<String, String> {
+        let mut map = self.attrs.clone();
+        if let Some(ref id) = self.id {
+            map.entry("id".to_owned()).or_insert_with(|| id.clone());
+        }
+        if !self.classes.is_empty() {
+            map.entry("class".to_owned())
+                .or_insert_with(|| self.classes.join(" "));
+        }
+        map
     }
 }
 

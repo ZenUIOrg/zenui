@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize, trim_css_ascii_ws};
-use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
+use zenui_css::value::CssWideKeyword;
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
@@ -17,9 +17,7 @@ use super::property_syntax::{
 };
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES, PropertyTrace};
 use super::resolve_attr::{
-    AttrKind, AttrPrepareOutcome, eval_attr_number_value, eval_attr_unit_value,
-    extract_active_pending_targets, finish_attr_type_syntax, parse_allowed_attr_syntax,
-    parse_attr_header, prepare_attr_type_syntax_input, trim_end_css_ws,
+    FontDeferSubOutcome, expand_non_deferred_attr_for_font, extract_active_pending_targets,
 };
 use super::resolve_custom::{
     CustomLookup, CustomResolver, SlotState, WinningSource, is_typed_registration,
@@ -31,8 +29,7 @@ use super::resolve_theme::{
 use super::resolve_var::{
     TokenSafeWriter, extract_active_referenced_custom_ids, extract_referenced_custom_ids,
     find_matching_paren, has_real_var_or_attr_token, parse_single_wide_keyword, split_var_args,
-    substitute_resolved_vars_for_font_size, tarjan_cyclic_nodes,
-    try_escape_css_string_literal_bounded, unscale_px_tokens,
+    substitute_resolved_vars_for_font_size, tarjan_cyclic_nodes, unscale_px_tokens,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 
@@ -774,17 +771,18 @@ impl<'a> CustomResolver<'a> {
         let mut spans: Vec<(CustomPropId, usize, usize)> = Vec::new();
         let mut active_attrs: Vec<String> = Vec::new();
         let mut remaining_steps = MAX_SUBST_STEPS;
-        let expanded = self
-            .expand_non_deferred_for_font(
-                raw,
-                include_font_rel,
-                0,
-                false,
-                &mut active_attrs,
-                &mut remaining_steps,
-                &mut spans,
-            )
-            .map_or_else(|| raw.to_owned(), |(s, _)| s);
+        let expanded = match self.expand_non_deferred_for_font(
+            raw,
+            include_font_rel,
+            0,
+            false,
+            &mut active_attrs,
+            &mut remaining_steps,
+            &mut spans,
+        ) {
+            FontDeferSubOutcome::Value { text, .. } => text,
+            FontDeferSubOutcome::Invalid | FontDeferSubOutcome::Cycle(_) => raw.to_owned(),
+        };
         let Ok(tokens) = tokenize(&expanded) else {
             return (expanded, Vec::new());
         };
@@ -828,11 +826,13 @@ impl<'a> CustomResolver<'a> {
         active_attrs: &mut Vec<String>,
         remaining_steps: &mut usize,
         spans: &mut Vec<(CustomPropId, usize, usize)>,
-    ) -> Option<(String, bool)> {
+    ) -> FontDeferSubOutcome {
         if depth > MAX_VAR_DEPTH || *remaining_steps == 0 {
-            return None;
+            return FontDeferSubOutcome::Invalid;
         }
-        let tokens = tokenize(raw).ok()?;
+        let Ok(tokens) = tokenize(raw) else {
+            return FontDeferSubOutcome::Invalid;
+        };
         let mut writer = TokenSafeWriter::with_capacity(raw.len());
         let mut prev_end = tokens.first().map_or(0, |t| t.span.offset);
         let mut hit_deferred = false;
@@ -844,7 +844,7 @@ impl<'a> CustomResolver<'a> {
                 && let Some(close_idx) = find_matching_paren(&tokens, i)
             {
                 if *remaining_steps == 0 {
-                    return None;
+                    return FontDeferSubOutcome::Invalid;
                 }
                 *remaining_steps -= 1;
                 let inner = &tokens[i + 1..close_idx];
@@ -880,7 +880,7 @@ impl<'a> CustomResolver<'a> {
                                 && has_real_var_or_attr_token(src)
                             {
                                 let mut nested_spans = Vec::new();
-                                let (sub, nested_hit_deferred) = self
+                                let (sub, nested_hit_deferred) = match self
                                     .expand_non_deferred_for_font(
                                         src,
                                         include_font_rel,
@@ -889,7 +889,12 @@ impl<'a> CustomResolver<'a> {
                                         active_attrs,
                                         remaining_steps,
                                         &mut nested_spans,
-                                    )?;
+                                    ) {
+                                    FontDeferSubOutcome::Value { text, hit_deferred } => {
+                                        (text, hit_deferred)
+                                    }
+                                    other => return other,
+                                };
                                 writer.push_substituted(&sub);
                                 if nested_hit_deferred {
                                     hit_deferred = true;
@@ -905,17 +910,25 @@ impl<'a> CustomResolver<'a> {
                             }
                         }
                         _ => {
-                            let fb_raw = fb?;
+                            let Some(fb_raw) = fb else {
+                                return FontDeferSubOutcome::Invalid;
+                            };
                             let mut nested_spans = Vec::new();
-                            let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
-                                fb_raw,
-                                include_font_rel,
-                                depth + 1,
-                                from_theme_ctx,
-                                active_attrs,
-                                remaining_steps,
-                                &mut nested_spans,
-                            )?;
+                            let (sub, nested_hit_deferred) = match self
+                                .expand_non_deferred_for_font(
+                                    fb_raw,
+                                    include_font_rel,
+                                    depth + 1,
+                                    from_theme_ctx,
+                                    active_attrs,
+                                    remaining_steps,
+                                    &mut nested_spans,
+                                ) {
+                                FontDeferSubOutcome::Value { text, hit_deferred } => {
+                                    (text, hit_deferred)
+                                }
+                                other => return other,
+                            };
                             writer.push_substituted(&sub);
                             if nested_hit_deferred {
                                 hit_deferred = true;
@@ -927,7 +940,7 @@ impl<'a> CustomResolver<'a> {
                         }
                     }
                     if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                        return None;
+                        return FontDeferSubOutcome::Invalid;
                     }
                     prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                     i = close_idx + 1;
@@ -938,109 +951,44 @@ impl<'a> CustomResolver<'a> {
                 && name.eq_ignore_ascii_case("attr")
                 && let Some(close_idx) = find_matching_paren(&tokens, i)
             {
-                if *remaining_steps == 0 {
-                    return None;
-                }
-                *remaining_steps -= 1;
                 let inner = &tokens[i + 1..close_idx];
-                let (attr_name, kind, fb_meta) = parse_attr_header(raw, inner)?;
-                let fb_raw = fb_meta.map(|f| f.text);
-                if let Some(fb) = fb_raw
-                    && validate_declaration_value_str(fb, false, true).is_err()
-                {
-                    return None;
-                }
-                let present = self.facts.subject().and_then(|n| n.attr(attr_name));
-                let direct_rep = match (kind, present) {
-                    (AttrKind::Legacy | AttrKind::RawString, Some(v)) => Some(
-                        try_escape_css_string_literal_bounded(v, MAX_VAR_EXPANDED_BYTES)?,
-                    ),
-                    (AttrKind::Legacy, None) if fb_raw.is_none() => Some("\"\"".to_owned()),
-                    (AttrKind::Number, Some(v)) => eval_attr_number_value(v),
-                    (AttrKind::Unit(u), Some(v)) => eval_attr_unit_value(v, u),
-                    _ => None,
-                };
-                if let Some(rep) = direct_rep {
-                    writer.push_substituted(&rep);
-                } else {
-                    let mut use_fallback = true;
-                    if let AttrKind::TypeSyntax(s) = kind
-                        && let Some(parsed_syntax) = parse_allowed_attr_syntax(s)
-                        && let Some(v) = present
-                        && !active_attrs.iter().any(|a| a == attr_name)
-                    {
-                        let prepared = match prepare_attr_type_syntax_input(v) {
-                            AttrPrepareOutcome::Valid(s) => Some(s),
-                            AttrPrepareOutcome::Invalid => None,
-                            AttrPrepareOutcome::BudgetExceeded => return None,
-                        };
-                        if let Some(prepared) = prepared {
-                            let mut nested_spans = Vec::new();
-                            active_attrs.push(attr_name.to_owned());
-                            let expanded_opt = self.expand_non_deferred_for_font(
-                                &prepared,
-                                include_font_rel,
-                                depth + 1,
-                                from_theme_ctx,
-                                active_attrs,
-                                remaining_steps,
-                                &mut nested_spans,
-                            );
-                            active_attrs.pop();
-                            if let Some((sub, nested_hit_deferred)) = expanded_opt {
-                                let converted = if nested_hit_deferred {
-                                    Some(
-                                        zenui_css::lexer::normalize_eof_trailing_backslash_escape(
-                                            &sub,
-                                        )
-                                        .into_owned(),
-                                    )
-                                } else {
-                                    finish_attr_type_syntax(&sub, parsed_syntax.as_ref())
-                                };
-                                if let Some(converted) = converted {
-                                    use_fallback = false;
-                                    writer.push_substituted(&converted);
-                                    if nested_hit_deferred {
-                                        hit_deferred = true;
-                                        let shift = writer.len().saturating_sub(converted.len());
-                                        for (nid, a, b) in nested_spans {
-                                            spans.push((nid, a + shift, b + shift));
-                                        }
-                                    }
-                                }
+                let mut nested_spans = Vec::new();
+                match expand_non_deferred_attr_for_font(
+                    raw,
+                    inner,
+                    self.facts,
+                    active_attrs,
+                    remaining_steps,
+                    &mut nested_spans,
+                    &mut |sub_raw, attrs, steps, sub_spans| {
+                        self.expand_non_deferred_for_font(
+                            sub_raw,
+                            include_font_rel,
+                            depth + 1,
+                            from_theme_ctx,
+                            attrs,
+                            steps,
+                            sub_spans,
+                        )
+                    },
+                ) {
+                    FontDeferSubOutcome::Value {
+                        text,
+                        hit_deferred: nested_hit_deferred,
+                    } => {
+                        writer.push_substituted(&text);
+                        if nested_hit_deferred {
+                            hit_deferred = true;
+                            let shift = writer.len().saturating_sub(text.len());
+                            for (nid, a, b) in nested_spans {
+                                spans.push((nid, a + shift, b + shift));
                             }
                         }
                     }
-                    if use_fallback {
-                        let fb = fb_raw?;
-                        if fb.is_empty() {
-                            writer.push_substituted("");
-                        } else {
-                            let mut nested_spans = Vec::new();
-                            let (sub, nested_hit_deferred) = self.expand_non_deferred_for_font(
-                                fb,
-                                include_font_rel,
-                                depth + 1,
-                                from_theme_ctx,
-                                active_attrs,
-                                remaining_steps,
-                                &mut nested_spans,
-                            )?;
-                            let trimmed_sub = trim_end_css_ws(&sub);
-                            writer.push_substituted(trimmed_sub);
-                            if nested_hit_deferred {
-                                hit_deferred = true;
-                                let shift = writer.len().saturating_sub(trimmed_sub.len());
-                                for (nid, a, b) in nested_spans {
-                                    spans.push((nid, a + shift, b + shift));
-                                }
-                            }
-                        }
-                    }
+                    other => return other,
                 }
                 if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                    return None;
+                    return FontDeferSubOutcome::Invalid;
                 }
                 prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                 i = close_idx + 1;
@@ -1055,7 +1003,10 @@ impl<'a> CustomResolver<'a> {
             prev_end = tok_end;
             i += 1;
         }
-        Some((writer.into_string(), hit_deferred))
+        FontDeferSubOutcome::Value {
+            text: writer.into_string(),
+            hit_deferred,
+        }
     }
 
     /// 在隔离主题求值路径中校验 `<declaration-value>` 并沿 `revert_layer_fallback` 链逐层回退直接 `revert-layer`。

@@ -31,11 +31,27 @@ pub(crate) fn compute_used_color_scheme(
     };
     let mut has_light = false;
     let mut has_dark = false;
-    for tok in raw.split_ascii_whitespace() {
-        if tok.eq_ignore_ascii_case("light") {
-            has_light = true;
-        } else if tok.eq_ignore_ascii_case("dark") {
-            has_dark = true;
+    // 带反斜杠转义时走 CSS 词法器解码单个 `<custom-ident>`，避免 `a\ dark` 或 `light\20 dark`
+    // 按空白切分后误判为独立的 `light` / `dark` 关键字。
+    if raw.contains('\\') {
+        if let Ok(tokens) = tokenize(raw) {
+            for tok in tokens {
+                if let CssToken::Ident(ident) = tok.token {
+                    if ident.eq_ignore_ascii_case("light") {
+                        has_light = true;
+                    } else if ident.eq_ignore_ascii_case("dark") {
+                        has_dark = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for tok in raw.split_ascii_whitespace() {
+            if tok.eq_ignore_ascii_case("light") {
+                has_light = true;
+            } else if tok.eq_ignore_ascii_case("dark") {
+                has_dark = true;
+            }
         }
     }
     match (has_light, has_dark) {

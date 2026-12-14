@@ -89,6 +89,11 @@ pub(crate) fn is_valid_full_cascade_decl(
     value: &CssValue,
     raw_value: Option<&str>,
 ) -> bool {
+    // 遗留供应商前缀属性在标准浏览器中等同于未知属性：连同 CSS-wide 关键字与 `var()`/`attr()`
+    // 一并按声明语法无效整条拒绝，不参与级联或 `@supports`。
+    if prop.is_rejected_in_full_cascade() {
+        return false;
+    }
     if matches!(value, CssValue::Wide(_)) {
         return true;
     }

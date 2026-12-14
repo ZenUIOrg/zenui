@@ -903,6 +903,8 @@ impl<'a> AnimateInput<'a> {
 #[cfg(test)]
 mod capability_tests;
 #[cfg(test)]
+mod resolve_attr_color_vendor_tests;
+#[cfg(test)]
 mod resolve_attr_cssom_cq_tests;
 #[cfg(test)]
 mod resolve_dos_parity_tests;

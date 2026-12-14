@@ -1119,3 +1119,100 @@ fn split_slash_alpha<'a>(
         Some((items.to_vec(), None))
     }
 }
+
+/// 按 CSS Color 4 传统 sRGB 8-bit alpha 序列化规则格式化 `rgb(...)` / `rgba(...)`：
+/// 将 alpha 量化为 `0..=255` 字节，优先输出可无损往返该字节的 2 位小数，否则输出 3 位小数并去除尾部零。
+pub(crate) fn format_legacy_srgb(rb: u8, gb: u8, bb: u8, alpha: f64) -> String {
+    let ab = u32::from(crate::theme::oklch::channel_to_byte(sanitize_bounded(
+        alpha, 0.0, 1.0,
+    )));
+    if ab == 255 {
+        return format!("rgb({rb}, {gb}, {bb})");
+    }
+    if ab == 0 {
+        return format!("rgba({rb}, {gb}, {bb}, 0)");
+    }
+    let p2 = (ab * 100 + 127) / 255;
+    if (p2 * 255 + 50) / 100 == ab {
+        let frac = format!("{p2:02}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("rgba({rb}, {gb}, {bb}, 0.{trimmed})")
+    } else {
+        let p3 = (ab * 1000 + 127) / 255;
+        let frac = format!("{p3:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("rgba({rb}, {gb}, {bb}, 0.{trimmed})")
+    }
+}
+
+#[inline]
+fn legacy_f32_channel_to_u8(c: f32) -> u8 {
+    let clamped = if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) };
+    ((clamped + 1e-7_f32) * 255.0_f32 + 0.5_f32).floor() as u8
+}
+
+#[inline]
+fn legacy_hsl_f32(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let eval = |n: f32| -> f32 {
+        let k = (n + h / 30.0_f32) % 12.0_f32;
+        let a = s * l.min(1.0_f32 - l);
+        let u = (k - 3.0_f32).min(9.0_f32 - k).clamp(-1.0_f32, 1.0_f32);
+        l - a * u
+    };
+    (eval(0.0), eval(8.0), eval(4.0))
+}
+
+/// 有限非 `none` 传统 `hsl()` 到 8-bit sRGB 的单精度量化路径（精确对齐 Blink CSS 计算值舍入）。
+pub(crate) fn hsl_to_legacy_srgb_bytes(h: f64, s_pct: f64, l_pct: f64) -> Option<(u8, u8, u8)> {
+    if !h.is_finite() || !s_pct.is_finite() || !l_pct.is_finite() {
+        return None;
+    }
+    let hf = normalize_hue(h) as f32;
+    let sf = (s_pct / 100.0) as f32;
+    let lf = (l_pct / 100.0) as f32;
+    if !hf.is_finite() || !sf.is_finite() || !lf.is_finite() {
+        return None;
+    }
+    let (r, g, b) = legacy_hsl_f32(hf, sf, lf);
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return None;
+    }
+    Some((
+        legacy_f32_channel_to_u8(r),
+        legacy_f32_channel_to_u8(g),
+        legacy_f32_channel_to_u8(b),
+    ))
+}
+
+/// 有限非 `none` 传统 `hwb()` 到 8-bit sRGB 的单精度量化路径（精确对齐 Blink CSS 计算值舍入）。
+pub(crate) fn hwb_to_legacy_srgb_bytes(h: f64, w_pct: f64, b_pct: f64) -> Option<(u8, u8, u8)> {
+    if !h.is_finite() || !w_pct.is_finite() || !b_pct.is_finite() {
+        return None;
+    }
+    let hf = normalize_hue(h) as f32;
+    let wf = (w_pct / 100.0) as f32;
+    let bf = (b_pct / 100.0) as f32;
+    if !hf.is_finite() || !wf.is_finite() || !bf.is_finite() {
+        return None;
+    }
+    let sum = wf + bf;
+    if !sum.is_finite() {
+        return None;
+    }
+    let (r, g, b) = if sum >= 1.0_f32 {
+        let gray = wf / sum;
+        (gray, gray, gray)
+    } else {
+        let (hr, hg, hb) = legacy_hsl_f32(hf, 1.0_f32, 0.5_f32);
+        let t = 1.0_f32 - sum;
+        (hr * t + wf, hg * t + wf, hb * t + wf)
+    };
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return None;
+    }
+    Some((
+        legacy_f32_channel_to_u8(r),
+        legacy_f32_channel_to_u8(g),
+        legacy_f32_channel_to_u8(b),
+    ))
+}

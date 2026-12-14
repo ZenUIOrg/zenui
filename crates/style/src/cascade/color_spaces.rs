@@ -168,22 +168,28 @@ impl EvaluatedColor {
                         channel_to_byte(a),
                     ),
                     EvalColorSpace::Hsl => {
-                        let (r, g, b) = hsl_to_srgb(c0, c1 / 100.0, c2 / 100.0);
-                        ColorRgba::new(
-                            channel_to_byte(r),
-                            channel_to_byte(g),
-                            channel_to_byte(b),
-                            channel_to_byte(a),
-                        )
+                        let (rb, gb, bb) = if channels.iter().all(Option::is_some)
+                            && let Some(bytes) =
+                                super::color_eval::hsl_to_legacy_srgb_bytes(c0, c1, c2)
+                        {
+                            bytes
+                        } else {
+                            let (r, g, b) = hsl_to_srgb(c0, c1 / 100.0, c2 / 100.0);
+                            (channel_to_byte(r), channel_to_byte(g), channel_to_byte(b))
+                        };
+                        ColorRgba::new(rb, gb, bb, channel_to_byte(a))
                     }
                     EvalColorSpace::Hwb => {
-                        let (r, g, b) = hwb_to_srgb(c0, c1 / 100.0, c2 / 100.0);
-                        ColorRgba::new(
-                            channel_to_byte(r),
-                            channel_to_byte(g),
-                            channel_to_byte(b),
-                            channel_to_byte(a),
-                        )
+                        let (rb, gb, bb) = if channels.iter().all(Option::is_some)
+                            && let Some(bytes) =
+                                super::color_eval::hwb_to_legacy_srgb_bytes(c0, c1, c2)
+                        {
+                            bytes
+                        } else {
+                            let (r, g, b) = hwb_to_srgb(c0, c1 / 100.0, c2 / 100.0);
+                            (channel_to_byte(r), channel_to_byte(g), channel_to_byte(b))
+                        };
+                        ColorRgba::new(rb, gb, bb, channel_to_byte(a))
                     }
                     _ => {
                         let (lr, lg, lb) = to_linear_srgb_tuple(self);
@@ -286,12 +292,7 @@ impl EvaluatedColor {
                 let rb = channel_to_byte(channels[0].unwrap_or(0.0));
                 let gb = channel_to_byte(channels[1].unwrap_or(0.0));
                 let bb = channel_to_byte(channels[2].unwrap_or(0.0));
-                let a = sanitize_bounded(alpha.unwrap_or(0.0), 0.0, 1.0);
-                if (a - 1.0).abs() < 1e-4 {
-                    format!("rgb({rb}, {gb}, {bb})")
-                } else {
-                    format!("rgba({rb}, {gb}, {bb}, {})", fmt_color_float(a))
-                }
+                super::color_eval::format_legacy_srgb(rb, gb, bb, alpha.unwrap_or(0.0))
             }
             Self::Color {
                 space: EvalColorSpace::Hsl | EvalColorSpace::Hwb,
@@ -300,13 +301,23 @@ impl EvaluatedColor {
             } => {
                 let has_none = channels.iter().any(Option::is_none) || alpha.is_none();
                 if !has_none {
-                    let (r, g, b) = to_srgb_rgb(self);
-                    return Self::Color {
-                        space: EvalColorSpace::LegacySrgb,
-                        channels: [Some(r), Some(g), Some(b)],
-                        alpha,
-                    }
-                    .to_css_string();
+                    let (c0, c1, c2) = (
+                        channels[0].unwrap_or(0.0),
+                        channels[1].unwrap_or(0.0),
+                        channels[2].unwrap_or(0.0),
+                    );
+                    let bytes = match self {
+                        Self::Color {
+                            space: EvalColorSpace::Hsl,
+                            ..
+                        } => super::color_eval::hsl_to_legacy_srgb_bytes(c0, c1, c2),
+                        _ => super::color_eval::hwb_to_legacy_srgb_bytes(c0, c1, c2),
+                    };
+                    let (rb, gb, bb) = bytes.unwrap_or_else(|| {
+                        let (r, g, b) = to_srgb_rgb(self);
+                        (channel_to_byte(r), channel_to_byte(g), channel_to_byte(b))
+                    });
+                    return super::color_eval::format_legacy_srgb(rb, gb, bb, alpha.unwrap_or(0.0));
                 }
                 let fn_name = match self {
                     Self::Color {
@@ -648,7 +659,9 @@ pub(crate) fn to_space_components(
         ColorSpace::Oklch => {
             let (l, oa, ob) = to_oklab_xyz(c);
             let ch = oa.hypot(ob);
-            let h = if ch < 1e-4 {
+            // 按 W3C CSS Color 4 参考阈值（`4e-6`）在双精度路径保留真实低彩度色相
+            //（而非 Blink 为 `f32` 噪声放宽的 `0.02`），同时可靠将纯白/中性灰（`~3.7e-8`）色相置 `none` 且保留原 `C`。
+            let h = if ch <= 4e-6 {
                 None
             } else {
                 Some(normalize_hue(ob.atan2(oa).to_degrees()))
@@ -662,8 +675,8 @@ pub(crate) fn to_space_components(
         ColorSpace::Lch => {
             let (l, la, lb) = to_lab_xyz(c);
             let ch = la.hypot(lb);
-            // Bradford D65->D50 浮点残差在纯白处约为 `1.03e-5`，阈值 `1e-3` 确保中性灰/纯白色相置 `none`。
-            let h = if ch < 1e-3 {
+            // Bradford D65->D50 双精度残差在纯白处约 `1.03e-5`；阈值 `1e-4` 留足安全裕度并保留低彩度色相。
+            let h = if ch <= 1e-4 {
                 None
             } else {
                 Some(normalize_hue(lb.atan2(la).to_degrees()))
@@ -1266,10 +1279,13 @@ pub(crate) fn hsl_to_srgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
     let h = normalize_hue(h);
     let s = sanitize_nan(s);
     let l = sanitize_nan(l);
-    // CSS Color 4 `f(n) = l - s * min(l, 1 - l) * u_n`；按非有限/极点分支规避 `0 * inf` 与 `inf - inf` 产生 `NaN`。
+    // CSS Color 4 `f(n) = l - s * min(l, 1 - l) * u_n`；以角度域 `(n * 30 + h) mod 360`
+    // 规避 `h / 30.0` 舍入抵消，并按非有限/极点分支杜绝 `0 * inf` 与 `inf - inf` 产生 `NaN`。
     let eval_channel = |n: f64| -> f64 {
-        let k = (n + h / 30.0) % 12.0;
-        let u = (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        let ang = (n * 30.0 + h).rem_euclid(360.0);
+        let u = ((ang - 90.0) / 30.0)
+            .min((270.0 - ang) / 30.0)
+            .clamp(-1.0, 1.0);
         if l.is_infinite() {
             if s.is_infinite() {
                 if u == 0.0 {
