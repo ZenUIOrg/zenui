@@ -1156,3 +1156,341 @@ fn root_color_inherit_unset_current_color_and_border_width_medium_parity() {
     assert_eq!(tr_outline.computed_value("outline-width"), "5px");
     assert_eq!(base.computed_value("outline-width"), "3px");
 }
+
+#[test]
+fn container_style_attr_cycle_key_case_matches_chrome_158() {
+    let env = Environment::full_cascade();
+
+    // 1. 直接大小写不同环：`data-a="attr(DATA-A type(*), red)"`，`--x` 与 `@container style()` 均按原始属性名判定环并求值为 `red`。
+    let css_direct = r#"
+        #p { container-type: normal; --x: attr(data-a type(*), blue); }
+        @container style(--x: attr(data-a type(*), blue)) { #c { color: green; } }
+        @container style(--x: red) { #c { z-index: 10; } }
+        @container style(--x: blue) { #c { order: 99; } }
+    "#;
+    let (p1, c1) = resolve_parent_child(
+        css_direct,
+        NodeFacts::new("div")
+            .with_id("p")
+            .with_attr("data-a", "attr(DATA-A type(*), red)"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(p1.computed_value("--x"), "red");
+    assert_eq!(c1.computed_value("color"), "rgb(0, 128, 0)");
+    assert_eq!(c1.computed_value("z-index"), "10");
+    assert_eq!(c1.computed_value("order"), "0");
+
+    // 2. 大写入口对比：`--x: attr(DATA-A ...)` 求值为 `red`，而查询 `attr(data-a ...)` 立即命中 `"data-a"` 环得 `blue`（不匹配）。
+    let css_upper = r#"
+        #p { container-type: normal; --x: attr(DATA-A type(*), blue); }
+        @container style(--x: attr(data-a type(*), blue)) { #c { color: green; } }
+    "#;
+    let (p2, c2) = resolve_parent_child(
+        css_upper,
+        NodeFacts::new("div")
+            .with_id("p")
+            .with_attr("data-a", "attr(data-a type(*), red)"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(p2.computed_value("--x"), "red");
+    assert_eq!(c2.computed_value("color"), "rgb(0, 0, 0)");
+
+    // 3. 互相引用环：`data-a -> data-b -> DATA-A -> data-b` 在 `data-b` 成环回退 `yellow`，查询与 `--x` 一致匹配。
+    let css_mutual = r#"
+        #p { container-type: normal; --x: attr(data-a type(*), blue); }
+        @container style(--x: attr(data-a type(*), blue)) { #c { color: green; } }
+        @container style(--x: attr(DATA-A type(*), blue)) { #c { order: 77; } }
+    "#;
+    let (p3, c3) = resolve_parent_child(
+        css_mutual,
+        NodeFacts::new("div")
+            .with_id("p")
+            .with_attr("data-a", "attr(data-b type(*), yellow)")
+            .with_attr("data-b", "attr(DATA-A type(*), red)"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(p3.computed_value("--x"), "yellow");
+    assert_eq!(c3.computed_value("color"), "rgb(0, 128, 0)");
+    assert_eq!(c3.computed_value("order"), "0");
+
+    // 4. 精确同大小写自环与内层回退重入外层环：两侧均回退外层 `blue` 并匹配。
+    for attr_val in [
+        "attr(data-a type(*), red)",
+        "attr(DATA-A type(*), attr(data-a type(*), orange))",
+    ] {
+        let (p4, c4) = resolve_parent_child(
+            css_direct,
+            NodeFacts::new("div")
+                .with_id("p")
+                .with_attr("data-a", attr_val),
+            NodeFacts::new("div").with_id("c"),
+            &env,
+        );
+        assert_eq!(p4.computed_value("--x"), "blue", "`{attr_val}`");
+        assert_eq!(c4.computed_value("color"), "rgb(0, 128, 0)", "`{attr_val}`");
+        assert_eq!(c4.computed_value("order"), "99", "`{attr_val}`");
+    }
+}
+
+#[test]
+fn background_and_mask_layer_list_normalization_inheritance_and_eq_match_chrome_158() {
+    let env = Environment::full_cascade();
+
+    // 1. 双图层默认扩展（含 `none, none`）：8 个 `background-*` 与 7 个 `mask-*` 子属性均按图层数扩展。
+    for bg_img in ["url(a.png), linear-gradient(red, blue)", "none, none"] {
+        let tr = resolve_full_standalone(
+            &format!("#a {{ background-image: {bg_img}; }}"),
+            NodeFacts::new("div").with_id("a"),
+            &env,
+        );
+        for (prop, want) in [
+            ("background-blend-mode", "normal, normal"),
+            ("background-repeat", "repeat, repeat"),
+            ("background-size", "auto, auto"),
+            ("background-position-x", "0%, 0%"),
+            ("background-position-y", "0%, 0%"),
+            ("background-origin", "padding-box, padding-box"),
+            ("background-clip", "border-box, border-box"),
+            ("background-attachment", "scroll, scroll"),
+        ] {
+            assert_eq!(tr.computed_value(prop), want, "`{bg_img}` -> {prop}");
+        }
+    }
+    for mask_img in ["url(a.svg), linear-gradient(red, blue)", "none, none"] {
+        let tr = resolve_full_standalone(
+            &format!("#a {{ mask-image: {mask_img}; mask-type: alpha; }}"),
+            NodeFacts::new("div").with_id("a"),
+            &env,
+        );
+        for (prop, want) in [
+            ("mask-repeat", "repeat, repeat"),
+            ("mask-size", "auto, auto"),
+            ("mask-position", "0% 0%, 0% 0%"),
+            ("mask-origin", "border-box, border-box"),
+            ("mask-clip", "border-box, border-box"),
+            ("mask-composite", "add, add"),
+            ("mask-mode", "match-source, match-source"),
+            ("mask-type", "alpha"),
+        ] {
+            assert_eq!(tr.computed_value(prop), want, "`{mask_img}` -> {prop}");
+        }
+    }
+
+    // 2. 循环扩展（`N=3, M=2`）与超长截断（`N=1` 与 `N=2`），以及函数/引号内部逗号词法保护。
+    let tr_cyclic = resolve_full_standalone(
+        "#a { \
+            background-image: url(a.png), url(b.png), url(c.png); \
+            background-blend-mode: multiply, screen; \
+            background-repeat: no-repeat, repeat-x; \
+            background-size: clamp(1px, 2%, 3px) auto, cover; \
+            background-position-x: min(50%, 5px), 10px; \
+            mask-image: url(a.svg), url(b.svg), url(c.svg); \
+            mask-composite: subtract, intersect; \
+         }",
+        NodeFacts::new("div").with_id("a"),
+        &env,
+    );
+    assert_eq!(
+        tr_cyclic.computed_value("background-blend-mode"),
+        "multiply, screen, multiply"
+    );
+    assert_eq!(
+        tr_cyclic.computed_value("background-repeat"),
+        "no-repeat, repeat-x, no-repeat"
+    );
+    assert_eq!(
+        tr_cyclic.computed_value("background-size"),
+        "clamp(1px, 2%, 3px) auto, cover, clamp(1px, 2%, 3px) auto"
+    );
+    assert_eq!(
+        tr_cyclic.computed_value("background-position-x"),
+        "min(50%, 5px), 10px, min(50%, 5px)"
+    );
+    assert_eq!(
+        tr_cyclic.computed_value("mask-composite"),
+        "subtract, intersect, subtract"
+    );
+
+    let tr_inner_comma = resolve_full_standalone(
+        r#"#a { background-image: url("a,b.png"); background-blend-mode: multiply, screen; }"#,
+        NodeFacts::new("div").with_id("a"),
+        &env,
+    );
+    assert_eq!(
+        tr_inner_comma.computed_value("background-blend-mode"),
+        "multiply"
+    );
+
+    let tr_imageset = resolve_full_standalone(
+        r#"#a { background-image: image-set(url("a.png") 1x, url("b.png") 2x); background-repeat: no-repeat, repeat; }"#,
+        NodeFacts::new("div").with_id("a"),
+        &env,
+    );
+    assert_eq!(tr_imageset.computed_value("background-repeat"), "no-repeat");
+
+    // 3. `inherit` 精确对齐 Chrome 158：父级超长截断后继承 + 不可整除周期（`N=3, M=2 -> child N=4` vs `M=3`）。
+    let (p_trunc, c_trunc) = resolve_parent_child(
+        "#p { background-image: url(a.png); background-blend-mode: multiply, screen; background-size: 10px, 20px; mask-repeat: no-repeat, space; } \
+         #c { background-image: url(a.png), url(b.png); background-blend-mode: inherit; background-size: inherit; mask-image: url(a.svg), url(b.svg); mask-repeat: inherit; }",
+        NodeFacts::new("div").with_id("p"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(p_trunc.computed_value("background-blend-mode"), "multiply");
+    assert_eq!(
+        c_trunc.computed_value("background-blend-mode"),
+        "multiply, multiply"
+    );
+    assert_eq!(
+        c_trunc.computed_value("background-size"),
+        "10px auto, 10px auto"
+    );
+    assert_eq!(
+        c_trunc.computed_value("mask-repeat"),
+        "no-repeat, no-repeat"
+    );
+
+    let (_, c_period2) = resolve_parent_child(
+        "#p { background-image: url(a), url(b), url(c); background-repeat: no-repeat, space; background-size: 10px, 20px; mask-image: url(a), url(b), url(c); mask-repeat: no-repeat, space; } \
+         #c { background-image: url(a), url(b), url(c), url(d); background-repeat: inherit; background-size: inherit; mask-image: url(a), url(b), url(c), url(d); mask-repeat: inherit; }",
+        NodeFacts::new("div").with_id("p"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(
+        c_period2.computed_value("background-repeat"),
+        "no-repeat, space, no-repeat, space"
+    );
+    assert_eq!(
+        c_period2.computed_value("background-size"),
+        "10px auto, 20px auto, 10px auto, 20px auto"
+    );
+    assert_eq!(
+        c_period2.computed_value("mask-repeat"),
+        "no-repeat, space, no-repeat, space"
+    );
+
+    let (_, c_period3) = resolve_parent_child(
+        "#p { background-image: url(a), url(b), url(c); background-repeat: no-repeat, space, no-repeat; mask-image: url(a), url(b), url(c); mask-repeat: no-repeat, space, no-repeat; } \
+         #c { background-image: url(a), url(b), url(c), url(d); background-repeat: inherit; mask-image: url(a), url(b), url(c), url(d); mask-repeat: inherit; }",
+        NodeFacts::new("div").with_id("p"),
+        NodeFacts::new("div").with_id("c"),
+        &env,
+    );
+    assert_eq!(
+        c_period3.computed_value("background-repeat"),
+        "no-repeat, space, no-repeat, no-repeat"
+    );
+    assert_eq!(
+        c_period3.computed_value("mask-repeat"),
+        "no-repeat, space, no-repeat, no-repeat"
+    );
+
+    // 4. `ComputedStyle` 结构 `Eq` 不变量（含 `forced-colors` 折叠渐变与非图层兄弟隔离）。
+    let a1 = resolve_full_standalone(
+        "#e { background-image: url(a.png); background-blend-mode: multiply, screen; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    let b1 = resolve_full_standalone(
+        "#e { background-image: url(a.png); background-blend-mode: multiply; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(a1.style, b1.style);
+
+    let a2 = resolve_full_standalone(
+        "#e { background-image: url(a.png), linear-gradient(red, blue); background-blend-mode: multiply; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    let b2 = resolve_full_standalone(
+        "#e { background-image: url(a.png), linear-gradient(red, blue); background-blend-mode: multiply, multiply; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(a2.style, b2.style);
+
+    let a3 = resolve_full_standalone(
+        "#e { background-image: url(a.png); background-blend-mode: normal, normal; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    let b3 = resolve_full_standalone(
+        "#e { background-image: url(a.png); }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(a3.style, b3.style);
+
+    let a4 = resolve_full_standalone(
+        "#e { background-image: url(a.png), url(b.png); background-size: auto; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    let b4 = resolve_full_standalone(
+        "#e { background-image: url(a.png), url(b.png); }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(a4.style, b4.style);
+
+    // `forced-colors: active` 将纯渐变双图层折叠为 `none` 后，背景子属性随之归一化回单图层。
+    let forced_env = Environment {
+        forced_colors: ForcedColorsPref::Active,
+        ..Environment::full_cascade()
+    };
+    let tr_forced = resolve_full_standalone(
+        "#e { background-image: linear-gradient(red, blue), linear-gradient(green, yellow); background-blend-mode: multiply, screen; }",
+        NodeFacts::new("div").with_id("e"),
+        &forced_env,
+    );
+    assert_eq!(tr_forced.computed_value("background-image"), "none");
+    assert_eq!(
+        tr_forced.computed_value("background-blend-mode"),
+        "multiply"
+    );
+
+    // 负向保护：`transition-*` 与 `animation-*` 绝不按 `transition-property`/`animation-name` 截断或扩展。
+    let tr_ta = resolve_full_standalone(
+        "#e { transition-property: opacity, transform; transition-duration: 1s; animation-name: a, b; animation-duration: 2s; }",
+        NodeFacts::new("div").with_id("e"),
+        &env,
+    );
+    assert_eq!(tr_ta.computed_value("transition-duration"), "1s");
+    assert_eq!(tr_ta.computed_value("transition-timing-function"), "ease");
+    assert_eq!(tr_ta.computed_value("animation-duration"), "2s");
+    assert_eq!(tr_ta.computed_value("animation-timing-function"), "ease");
+
+    // DoS 字节预算防线：大量 `none` 图层乘大计算项必须在分配前快速失败并返回 `EvalDepthExceeded`。
+    let many_layers = std::iter::repeat_n("none", 4_000)
+        .collect::<Vec<_>>()
+        .join(",");
+    let long_min = format!(
+        "min({})",
+        (1..=30)
+            .map(|i| format!("{i}px + {i}%"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let dos_css =
+        format!("#e {{ background-image: {many_layers}; background-position-x: {long_min}; }}");
+    let sheet = CompiledSheet::parse_css(&dos_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let res = Resolve::resolve_layers_with_trace(
+        &StyleLayers {
+            utilities: &[&sheet],
+            ..StyleLayers::EMPTY
+        },
+        &Facts::standalone(NodeFacts::new("div").with_id("e")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    );
+    assert!(matches!(
+        res,
+        Err(super::ResolveError::EvalDepthExceeded { .. })
+    ));
+}

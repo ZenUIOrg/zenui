@@ -593,6 +593,9 @@ pub struct ComputedStyle {
     /// 当任一被 `border-style: none|hidden` 归零的边声明了非 `medium`(3px) 宽度时保存归零前原始四边宽度
     ///（供子元素 `border-*-width: inherit` 在 Chrome 158 语义下还原父级未归零宽度，常态保持 `None`）。
     pub(crate) border_width_unzeroed: Option<BoxEdges<FixedPx>>,
+    /// 多图层 `background-*`/`mask-*` 仅当最小周期 `p` 不整除图层数 `N` 时保存截断后的周期种子，
+    /// 保证子元素 `inherit` 精确还原未展开周期且常态（`N % p == 0`）零额外堆分配与 `Eq` 等价。
+    pub(crate) layer_inherit_seeds: Option<Arc<BTreeMap<StandardProperty, Arc<str>>>>,
 }
 
 /// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
@@ -887,6 +890,29 @@ impl ComputedStyle {
                 self.computed_text_overrides = None;
             }
         }
+    }
+
+    pub(crate) fn set_layer_inherit_seed(&mut self, prop: StandardProperty, seed: Arc<str>) {
+        Arc::make_mut(
+            self.layer_inherit_seeds
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        )
+        .insert(prop, seed);
+    }
+
+    pub(crate) fn clear_layer_inherit_seed(&mut self, prop: StandardProperty) {
+        if let Some(ref mut map) = self.layer_inherit_seeds
+            && map.contains_key(&prop)
+        {
+            Arc::make_mut(map).remove(&prop);
+            if map.is_empty() {
+                self.layer_inherit_seeds = None;
+            }
+        }
+    }
+
+    pub(crate) fn layer_inherit_seed(&self, prop: StandardProperty) -> Option<&Arc<str>> {
+        self.layer_inherit_seeds.as_ref().and_then(|m| m.get(&prop))
     }
 
     pub(crate) fn set_system_color_prop(

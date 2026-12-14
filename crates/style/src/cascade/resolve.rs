@@ -32,6 +32,7 @@ use super::resolve_custom::{
 };
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_inherit::reapply_current_color_expr;
+use super::resolve_layers::apply_layer_list_normalization;
 use super::resolve_reset::{
     apply_animation_duration_resolution, apply_border_style_width_zeroing, apply_forced_colors,
     apply_overflow_normalization, canonicalize_sparse_blocks, compute_used_color_scheme,
@@ -840,6 +841,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         &mut prop_traces,
         record_trace,
     );
+    apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
     canonicalize_sparse_blocks(&mut style);
 
     // 写入自定义属性槽位与追踪表

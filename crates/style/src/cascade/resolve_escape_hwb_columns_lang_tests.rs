@@ -258,6 +258,21 @@ fn hwb_proportional_normalization_and_non_finite_color_invariants() {
         ),
         ("hwb(from red h calc(infinity) 50%)", "color(srgb 1 1 1)"),
         ("hwb(from red h 50% calc(infinity))", "color(srgb 0 0 0)"),
+        // 非相对 `hwb()` 的 `+infinity` 采用一致极限灰度（匹配相对色与 `1e400%` 溢出），
+        // 不复刻 Blink 产出非法 CSS `rgb(NaN, NaN, NaN)`（Chrome `CSS.supports` 为 `false`）的缺陷。
+        ("hwb(120 calc(infinity * 1%) 0%)", "rgb(255, 255, 255)"),
+        ("hwb(120 0% calc(infinity * 1%))", "rgb(0, 0, 0)"),
+        (
+            "hwb(120 calc(infinity * 1%) calc(infinity * 1%))",
+            "rgb(128, 128, 128)",
+        ),
+        ("hwb(120 1e400% 0%)", "rgb(255, 255, 255)"),
+        ("hwb(120 1e400% 1e400%)", "rgb(128, 128, 128)"),
+        ("hwb(120 calc(-infinity * 1%) 0%)", "rgb(0, 255, 0)"),
+        ("hwb(120 calc(NaN * 1%) 0%)", "rgb(0, 255, 0)"),
+        ("hwb(120 200% 0%)", "rgb(255, 255, 255)"),
+        ("hwb(120 200% 200%)", "rgb(128, 128, 128)"),
+        ("hwb(120 300% 100%)", "rgb(191, 191, 191)"),
         (
             "hwb(from red h calc(infinity) calc(infinity))",
             "color(srgb 0.5 0.5 0.5)",

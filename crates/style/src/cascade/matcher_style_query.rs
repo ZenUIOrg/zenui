@@ -398,9 +398,10 @@ fn eval_container_attr(
             let Some(attr_val) = present else {
                 return eval_fallback(fallback_raw, active_attrs, remaining_steps);
             };
-            let attr_key = attr_name.to_ascii_lowercase();
-            if active_attrs.iter().any(|a| a == &attr_key) {
-                return StyleSubstOutcome::Cycle(attr_key);
+            // 与 `resolve_attr.rs` 及 Chrome 158 保持一致：HTML 属性查询按 ASCII 大小写不敏感，
+            // 但 `attr()` 环检测按原始 `attr_name` 精确比对，保证 `--x: attr(...)` 与 `style(--x: attr(...))` 同值。
+            if active_attrs.iter().any(|a| a == attr_name) {
+                return StyleSubstOutcome::Cycle(attr_name.to_owned());
             }
             let prepared = match prepare_attr_type_syntax_input(attr_val) {
                 AttrPrepareOutcome::Valid(s) => s,
@@ -410,7 +411,7 @@ fn eval_container_attr(
                 AttrPrepareOutcome::BudgetExceeded => return StyleSubstOutcome::BudgetExceeded,
             };
             let sub_text = if has_real_var_or_attr_token(&prepared) {
-                active_attrs.push(attr_key.clone());
+                active_attrs.push(attr_name.to_owned());
                 let res = substitute_container_vars_and_attrs(
                     &prepared,
                     ctx,
@@ -427,7 +428,7 @@ fn eval_container_attr(
                         return eval_fallback(fallback_raw, active_attrs, remaining_steps);
                     }
                     StyleSubstOutcome::Cycle(entry) => {
-                        if entry == attr_key {
+                        if entry == attr_name {
                             return eval_fallback(fallback_raw, active_attrs, remaining_steps);
                         }
                         return StyleSubstOutcome::Cycle(entry);

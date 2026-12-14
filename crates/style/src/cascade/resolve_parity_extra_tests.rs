@@ -1021,7 +1021,10 @@ fn color_precision_gamut_gradients_negative_clamps_lang_host_and_color_scheme() 
          linear-gradient(to right in oklab, rgb(255, 0, 0), rgb(0, 0, 255)), \
          conic-gradient(from 45deg at 0% 50% in oklch, rgb(255, 0, 0), rgb(0, 0, 255))"
     );
-    assert_eq!(fx_tr.computed_value("background-size"), "0px 0%");
+    assert_eq!(
+        fx_tr.computed_value("background-size"),
+        "0px 0%, 0px 0%, 0px 0%, 0px 0%, 0px 0%"
+    );
     assert_eq!(fx_tr.computed_value("mask-size"), "0px auto");
     assert_eq!(fx_tr.computed_value("column-width"), "0px");
     assert_eq!(fx_tr.computed_value("border-spacing"), "0px 5px");

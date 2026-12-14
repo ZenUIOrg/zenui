@@ -113,17 +113,22 @@ pub(crate) fn copy_property_from_parent(
         }
         style.clear_current_color_expr(prop);
     }
+    style.clear_layer_inherit_seed(prop);
     let parent_override = if prop.is_inherited() {
         inherited
             .inherited_text_overrides
             .as_ref()
             .and_then(|m| m.get(&prop).cloned())
-    } else {
+    } else if prop != P::BackgroundSize {
         parent_style.and_then(|p| {
-            p.computed_text_overrides
-                .as_ref()
-                .and_then(|m| m.get(&prop).cloned())
+            p.layer_inherit_seed(prop).cloned().or_else(|| {
+                p.computed_text_overrides
+                    .as_ref()
+                    .and_then(|m| m.get(&prop).cloned())
+            })
         })
+    } else {
+        None
     };
     let parent_sys = if prop.is_inherited() {
         inherited
@@ -574,7 +579,12 @@ pub(crate) fn copy_property_from_parent(
             );
         }
         P::BackgroundImage => style.paint.background_image = parent.paint.background_image.clone(),
-        P::BackgroundSize => style.paint.background_size = parent.paint.background_size.clone(),
+        P::BackgroundSize => {
+            style.paint.background_size = parent
+                .layer_inherit_seed(P::BackgroundSize)
+                .map(|seed| (seed.as_ref() != "auto").then(|| Arc::clone(seed)))
+                .unwrap_or_else(|| parent.paint.background_size.clone());
+        }
         P::BackgroundPositionX => {
             style.paint.background_position_x = parent.paint.background_position_x
         }

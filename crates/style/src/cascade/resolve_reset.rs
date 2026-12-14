@@ -171,6 +171,7 @@ pub(crate) fn reset_property_to_initial(
     exact_colors.remove(&prop);
     current_color_props.remove(&prop);
     style.clear_text_override(prop);
+    style.clear_layer_inherit_seed(prop);
     style.clear_system_color_prop(prop);
     style.reset_current_color_to_initial(prop);
 

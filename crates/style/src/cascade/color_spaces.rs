@@ -1370,6 +1370,8 @@ pub(crate) fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (Option<f64>, f64, f64) {
     (Some(normalize_hue(h)), s, l)
 }
 
+// CSS Color 4 `hwb()` 转换：对 `+infinity` 采用极限灰度（`1.0`/`0.0`/`0.5`），
+// 对齐相对色 `hwb(from ...)` 与 `1e400%` 溢出行为，杜绝向计算值泄漏非法 CSS `rgb(NaN, NaN, NaN)`。
 pub(crate) fn hwb_to_srgb(h: f64, w: f64, bk: f64) -> (f64, f64, f64) {
     let w = sanitize_nan(w);
     let bk = sanitize_nan(bk);
@@ -1385,7 +1387,11 @@ pub(crate) fn hwb_to_srgb(h: f64, w: f64, bk: f64) -> (f64, f64, f64) {
         return (gray, gray, gray);
     }
     if w + bk >= 1.0 {
-        let gray = w / (w + bk);
+        let gray = if (w + bk).is_infinite() {
+            (w * 0.5) / (w * 0.5 + bk * 0.5)
+        } else {
+            w / (w + bk)
+        };
         return (gray, gray, gray);
     }
     let (r, g, b) = hsl_to_srgb(h, 1.0, 0.5);
